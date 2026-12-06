@@ -1,17 +1,19 @@
 use super::*;
 
-pub(crate) const ISSUER: &str = "urn:crab:integration:buildkite";
-pub(crate) const REVIEW_ISSUER: &str = "urn:crab:integration:coderabbit";
 pub(crate) const LEASE_MS: u64 = 30_000;
 pub(crate) const RUN_MS: u64 = 24 * 60 * 60 * 1000;
 
+/// An operator-authorized pipeline that Crab starts for each pull request head.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Installation {
+pub(crate) struct Pipeline {
+    pub provider: Provider,
     pub binding: Uuid,
+    // The server sets this from the operator binding on connect. A changed
+    // binding cannot start runs or count results for an older connection.
     #[serde(default)]
     pub revision: [u8; 32],
-    pub review: bool,
+    pub reviewer: Option<Reviewer>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -33,7 +35,7 @@ impl Target {
             base,
         } = self;
         format!(
-            "ci/v1/buildkite-target/{connection}/{credential}/{pull}/{oid}/{}",
+            "ci/v1/pipeline-target/{connection}/{credential}/{pull}/{oid}/{}",
             base.as_deref().unwrap_or("candidate")
         )
     }
@@ -50,7 +52,7 @@ impl Target {
 }
 
 fn check_key(connection: Uuid, credential: Uuid, pull: u64, oid: &str, candidate: bool) -> String {
-    format!("ci/v1/buildkite-check/{connection}/{credential}/{pull}/{oid}/{candidate}")
+    format!("ci/v1/pipeline-check/{connection}/{credential}/{pull}/{oid}/{candidate}")
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -67,7 +69,7 @@ pub(crate) struct Run {
 }
 
 fn run_key(id: Uuid) -> String {
-    format!("ci/v1/buildkite-run/{id}")
+    format!("ci/v1/pipeline-run/{id}")
 }
 
 fn active(
@@ -80,7 +82,7 @@ fn active(
     }
     Ok(connections(context)?
         .into_iter()
-        .find(|row| row.id == id && row.credential == credential && row.buildkite.is_some()))
+        .find(|row| row.id == id && row.credential == credential && row.pipeline().is_some()))
 }
 
 pub(crate) struct Get;
@@ -124,7 +126,7 @@ impl Read for Due {
         };
         let run = context
             .document::<Run>(&run_key(id))?
-            .ok_or(crate::cells::Error::Invalid("Missing Buildkite run"))?;
+            .ok_or(crate::cells::Error::Invalid("Missing pipeline run"))?;
         Ok(run.ready(timestamp(context.now_ms())?))
     }
 }
@@ -173,7 +175,7 @@ impl Mutation for Claim {
         let mut run = if let Some(id) = previous {
             context
                 .document::<Run>(&run_key(id))?
-                .ok_or(crate::cells::Error::Invalid("Missing Buildkite run"))?
+                .ok_or(crate::cells::Error::Invalid("Missing pipeline run"))?
         } else {
             Run {
                 id: request,
@@ -247,12 +249,10 @@ impl Mutation for Save {
             .as_ref()
             .is_none_or(|check| check.status < input.report.status)
         {
-            let head = run.target.oid.clone();
-            let actor = author(&connection, ISSUER, "Buildkite");
             let check = save_check(
                 context,
-                actor,
-                head,
+                connection.provider().author(connection.id),
+                run.target.oid.clone(),
                 connection.name.clone(),
                 run.check.as_ref(),
                 input.report,
@@ -393,8 +393,11 @@ impl Mutation for Review {
         let Some((mut run, connection)) = Get::execute(context, input.id)? else {
             return Ok(Rejected(false));
         };
-        let configured = connection.buildkite.as_ref().is_some_and(|row| row.review);
-        if !configured || run.target.base.is_none() || run.build.is_none() {
+        let Some(reviewer) = connection.pipeline().and_then(|pipeline| pipeline.reviewer) else {
+            return Ok(Rejected(false));
+        };
+        let reviewer = Provider::from(reviewer);
+        if run.target.base.is_none() || run.build.is_none() {
             return Ok(Rejected(false));
         }
         if let Some(saved) = run.review_digest {
@@ -406,23 +409,15 @@ impl Mutation for Review {
         }
         save_check(
             context,
-            author(&connection, REVIEW_ISSUER, "CodeRabbit"),
+            reviewer.author(connection.id),
             run.target.oid.clone(),
-            "CodeRabbit".into(),
+            reviewer.name().into(),
             None,
             input.report,
         )?;
         run.review_digest = Some(input.digest);
         context.put_document(&run_key(run.id), &run)?;
         Ok(Success(true))
-    }
-}
-
-fn author(connection: &Connection, issuer: &str, name: &str) -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: issuer.into(),
-        subject: connection.id.to_string(),
-        name: name.into(),
     }
 }
 
@@ -467,7 +462,7 @@ fn save_check(
         return Ok(detail.run);
     }
     Err(crate::cells::Error::Invalid(
-        "Buildkite check could not be recorded",
+        "Pipeline check could not be recorded",
     ))
 }
 

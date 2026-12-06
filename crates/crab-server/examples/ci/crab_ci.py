@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run from the trusted Buildkite control repository."""
+"""Run from the trusted control repository of a Crab CI pipeline."""
 
 import argparse
 import base64
@@ -16,7 +16,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 SHA = re.compile(r"[0-9a-f]{40}")
-REPO_PATH = re.compile(r"/ci/buildkite/([0-9a-f-]{36})/([0-9a-f-]{36})/(head\.git|base\.git|review)")
+REPO_PATH = re.compile(r"/ci/runs/([0-9a-f-]{36})/([0-9a-f-]{36})/(head\.git|base\.git|review)")
 
 
 def settings(side):
@@ -122,7 +122,7 @@ def findings(events, changed, exit_code):
         and not completion.get("reused", False)
     )
     if not complete:
-        description = "CodeRabbit could not confirm a complete review. Inspect the Buildkite job for details."
+        description = "CodeRabbit could not confirm a complete review. Inspect the CI job for details."
     elif completion.get("status") == "review_skipped":
         description = "There were no changes to review."
     else:

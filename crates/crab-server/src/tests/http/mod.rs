@@ -63,12 +63,12 @@ struct TestAuthFiles {
     download_url: Option<Url>,
 }
 
-type TestBuildkite = Box<dyn FnOnce(Uuid) -> crate::api::buildkite::Buildkite + Send>;
+type TestPipelines = Box<dyn FnOnce(Uuid) -> crate::api::Pipelines + Send>;
 type TestGitHubActions = Box<dyn FnOnce(Uuid) -> crate::api::GitHubActions + Send>;
 
 enum TestIntegration {
     GitHub(TestGitHubActions),
-    Buildkite(TestBuildkite),
+    Pipelines(TestPipelines),
 }
 
 pub(crate) struct Harness {
@@ -386,7 +386,7 @@ impl Harness {
         .await
     }
 
-    pub(crate) async fn with_buildkite(configure: TestBuildkite) -> Self {
+    pub(crate) async fn with_pipelines(configure: TestPipelines) -> Self {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), [42_u8; 32]).unwrap();
         let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
@@ -394,12 +394,12 @@ impl Harness {
             false,
             false,
             store,
-            "buildkite",
+            "pipelines",
             Some(TestAuthFiles {
                 state_key: Some(file.path().to_owned()),
                 ..Default::default()
             }),
-            Some(TestIntegration::Buildkite(configure)),
+            Some(TestIntegration::Pipelines(configure)),
             None,
             None,
         )
@@ -733,8 +733,8 @@ impl Harness {
                 Some(TestIntegration::GitHub(configure)) => {
                     server.github_actions = Some(configure(record.id))
                 }
-                Some(TestIntegration::Buildkite(configure)) => {
-                    server.buildkite = configure(record.id)
+                Some(TestIntegration::Pipelines(configure)) => {
+                    server.pipelines = configure(record.id)
                 }
                 None => {}
             }

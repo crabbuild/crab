@@ -161,15 +161,15 @@ async fn deliver(
         .ok_or(Error::NotFound)?;
     // Bound workflows accept only the operator's App signature. A previous
     // per-connection secret cannot impersonate that installation.
-    if row.app_managed() {
+    let Some(workflow) = row.workflow().filter(|workflow| !workflow.app_managed()) else {
         return Err(Error::NotFound);
-    }
+    };
     verify(secret(root, repository, &row).as_bytes(), &headers, &body)?;
     if let Some(incoming) = Incoming::parse(&headers, &body, false)? {
-        if incoming.payload.repository.id != row.github_repository {
+        if incoming.payload.repository.id != workflow.github_repository {
             return Err(Error::NotFound);
         }
-        receive(&server, &repo, &row, &incoming).await?;
+        receive(&server, &repo, &row, workflow, &incoming).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -200,16 +200,15 @@ async fn deliver_app(
         .repositories
         .by_id(repository)
         .ok_or(Error::NotFound)?;
-    for row in connections(&server, &repo)
-        .await?
-        .into_iter()
-        .filter(|row| {
-            row.app_managed()
-                && row.github_repository == payload.repository.id
-                && row.workflow == payload.workflow_run.workflow_id
-        })
-    {
-        receive(&server, &repo, &row, &incoming).await?;
+    for row in connections(&server, &repo).await? {
+        let Some(workflow) = row.workflow().filter(|workflow| {
+            workflow.app_managed()
+                && workflow.github_repository == payload.repository.id
+                && workflow.id == payload.workflow_run.workflow_id
+        }) else {
+            continue;
+        };
+        receive(&server, &repo, &row, workflow, &incoming).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -253,11 +252,12 @@ async fn receive(
     server: &Server,
     repo: &Repository,
     row: &stored::Connection,
+    workflow: &stored::Workflow,
     incoming: &Incoming,
 ) -> Result<()> {
     let payload = &incoming.payload;
     let run = &payload.workflow_run;
-    if run.workflow_id != row.workflow {
+    if run.workflow_id != workflow.id {
         return Ok(());
     }
     let (status, conclusion) = report_state(&payload.action, run)?;
@@ -286,7 +286,7 @@ async fn receive(
         };
         (oid, Some(dispatch))
     } else {
-        (push_target(server, repo, row, run).await?, None)
+        (push_target(server, repo, workflow, run).await?, None)
     };
     let report = CheckReportInput {
         status: status_code(status),
@@ -296,7 +296,7 @@ async fn receive(
             title: format!("GitHub Actions workflow run #{}", run.run_number),
             summary: format!(
                 "Attempt {} of workflow {} in {}.",
-                run.run_attempt, row.workflow, payload.repository.full_name
+                run.run_attempt, workflow.id, payload.repository.full_name
             ),
             text: None,
             steps: vec![],
@@ -311,8 +311,8 @@ async fn receive(
                 stored::Report {
                     delivery,
                     credential: row.credential,
-                    github_repository: row.github_repository,
-                    workflow: row.workflow,
+                    github_repository: workflow.github_repository,
+                    workflow: workflow.id,
                     run_id: run.id,
                     run_number: run.run_number,
                     attempt: run.run_attempt,
@@ -337,7 +337,7 @@ async fn receive(
 async fn push_target(
     server: &Server,
     repo: &Repository,
-    row: &stored::Connection,
+    workflow: &stored::Workflow,
     run: &WorkflowRun,
 ) -> Result<String> {
     let oid = statuses::parse_oid(&run.head_sha)?;
@@ -349,7 +349,8 @@ async fn push_target(
         .find(|prefix| branch.starts_with(prefix));
     Ok(match mirror {
         Some(prefix) => {
-            if run.head_repository.as_ref().map(|head| head.id) != Some(row.github_repository) {
+            if run.head_repository.as_ref().map(|head| head.id) != Some(workflow.github_repository)
+            {
                 return Err(Error::CommitNotFound);
             }
             if prefix == CANDIDATE_MIRROR_PREFIX {
@@ -360,7 +361,7 @@ async fn push_target(
                 let number = mirror_pull(repo.id, scope, prefix)?;
                 let queued =
                     pulls::candidate::require_check_target(server, repo, number, oid).await?;
-                if queued && row.dispatch.is_some() {
+                if queued && workflow.dispatch.is_some() {
                     return Err(Error::CommitNotFound);
                 }
                 oid.to_string()

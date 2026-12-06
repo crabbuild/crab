@@ -504,3 +504,30 @@ fn s3_listener_needs_a_state_key_its_own_port_and_a_root_url() {
         );
     }
 }
+
+#[test]
+fn pipeline_bindings_are_tagged_by_provider_and_unique() {
+    let binding = |provider: &str, extra: &str| {
+        format!(
+            "\n[[pipelines]]\nprovider='{provider}'\nid='{}'\ncrab_repository='{}'\norganization='acme'\npipeline='crab-ci'\npipeline_id='{}'\nbranch='main'\ncommit='{}'\ntoken_file='/run/secrets/ci-token'\n{extra}",
+            uuid::Uuid::from_u128(1),
+            uuid::Uuid::from_u128(2),
+            uuid::Uuid::from_u128(3),
+            "a".repeat(40),
+        )
+    };
+    let parse = |pipelines: String| {
+        toml::from_str::<Config>(&format!(
+            "listen='127.0.0.1:8788'\nmanagement_listen='127.0.0.1:8789'\n[storage]\nurl='s3://bucket/repositories'{CELLS}{pipelines}"
+        ))
+    };
+    assert!(parse(binding("jenkins", "")).is_err());
+    assert!(parse(binding("buildkite", "workflow=1")).is_err());
+    let mut config = parse(binding("buildkite", "")).unwrap();
+    config.auth = Some(toml::from_str(
+        "issuer='https://idp.example/'\nclient_id='crab'\npublic_url='https://crab.example/'\nstate_key_file='/run/secrets/state'",
+    ).unwrap());
+    assert!(config.validate().is_ok());
+    config.pipelines.push(config.pipelines[0].clone());
+    assert!(config.validate().is_err());
+}

@@ -13,6 +13,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
+import { providerName } from "@/lib/integrations";
 import { repoHref } from "@/lib/repository-route";
 import {
   AlertIcon,
@@ -384,14 +385,10 @@ export function BranchProtectionSettings({
                         const connection = connections.data?.items.find(
                           (item) => item.id === id,
                         );
-                        const provider =
-                          connection?.provider === "buildkite"
-                            ? "Buildkite"
-                            : "GitHub Actions";
                         return (
                           <Badge variant="outline" key={id}>
                             {connection
-                              ? `${provider} · ${connection.name}`
+                              ? `${providerName(connection.provider)} · ${connection.name}`
                               : "Required CI connection"}
                           </Badge>
                         );
@@ -616,7 +613,7 @@ export function BranchProtectionSettings({
             </label>
             {!hasRequiredChecks && (
               <p className="settings-help-inline">
-                Add a required check or workflow to use this setting.
+                Add a required check or CI connection to use this setting.
               </p>
             )}
             {chooseIntegrations ? (
@@ -655,8 +652,8 @@ export function BranchProtectionSettings({
                             }
                           />
                           {item.name} ·{" "}
-                          {item.provider === "buildkite"
-                            ? "Buildkite"
+                          {item.pipeline
+                            ? providerName(item.provider)
                             : `workflow ${item.workflow}`}
                         </label>
                       ))}
@@ -678,7 +675,7 @@ export function BranchProtectionSettings({
                                 })
                               }
                             />
-                            Disconnected workflow{" "}
+                            Disconnected CI connection{" "}
                             <code className="break-all">{id}</code>
                           </label>
                         ))}

@@ -9,7 +9,10 @@ use crate::{
         statuses::{self, StatusState},
     },
     app::{self, Result},
-    cells::repository::required_checks::{Get, Input, Reports, Run, Status},
+    cells::repository::{
+        integrations::Provider,
+        required_checks::{Get, Input, Reports, Run, Status},
+    },
     repository::Repository,
     server::Server,
 };
@@ -87,7 +90,7 @@ impl Report {
         })
     }
 
-    fn run(run: &Run, provider: Option<&'static str>) -> Result<Self> {
+    fn run(run: &Run, provider: Option<Provider>) -> Result<Self> {
         let status = checks::check_status(run.status)?;
         let conclusion = run.conclusion.map(checks::check_conclusion).transpose()?;
         let evidence = run.evidence.as_ref();
@@ -104,7 +107,7 @@ impl Report {
             run_id: Some(run.number),
             run_status: Some(status),
             conclusion,
-            provider: provider.unwrap_or("crab_check_run"),
+            provider: provider.map_or("crab_check_run", Provider::id),
         })
     }
 
@@ -147,7 +150,7 @@ pub(super) async fn load(
                         Vec::new()
                     },
                     queued_candidate,
-                    enabled_buildkite: server.buildkite.enabled(repo.id),
+                    pipelines: server.pipelines.installed(repo.id),
                 },
             )
             .await,
@@ -197,36 +200,18 @@ fn evaluate(rule: &BranchProtection, reports: Reports) -> Result<Vec<RequiredChe
             .connections
             .iter()
             .find(|connection| connection.id == *id);
-        let (context, report) = if let Some(run) =
-            connection.and_then(|connection| connection.run.as_ref())
-        {
-            (
-                run.name.clone(),
-                Report::run(
-                    run,
-                    Some(if connection.is_some_and(|row| row.buildkite) {
-                        "buildkite"
-                    } else {
-                        "github_actions"
-                    }),
-                )?,
-            )
-        } else if let Some(connection) = connection {
-            (
-                connection.name.clone(),
-                Report::waiting(
-                    if connection.buildkite {
-                        "buildkite"
-                    } else {
-                        "github_actions"
-                    },
-                    Some(if connection.buildkite {
-                        "Waiting for Buildkite on this commit."
-                    } else {
-                        "Waiting for GitHub Actions on this commit."
-                    }),
+        let (context, report) = if let Some(connection) = connection {
+            let provider = connection.provider;
+            match &connection.run {
+                Some(run) => (run.name.clone(), Report::run(run, Some(provider))?),
+                None => (
+                    connection.name.clone(),
+                    Report::waiting(
+                        provider.id(),
+                        Some(format!("Waiting for {} on this commit.", provider.name()).as_str()),
+                    ),
                 ),
-            )
+            }
         } else {
             (
                 "Required CI connection".into(),

@@ -15,14 +15,13 @@ use crate::cells::{
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Input {
     pub head: String,
-    #[serde(default)]
     pub pull: u64,
     pub candidate: Option<String>,
     pub contexts: Vec<String>,
     pub connections: Vec<Uuid>,
     pub queued_candidate: bool,
-    #[serde(default)]
-    pub enabled_buildkite: Vec<(Uuid, [u8; 32])>,
+    /// Operator pipeline bindings and revisions installed for the repository.
+    pub pipelines: Vec<(Uuid, [u8; 32])>,
 }
 
 #[derive(Deserialize, Serialize)]

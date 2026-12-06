@@ -37,8 +37,8 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == file_commands::Freeze::ID
         || id == git_publication::Decide::ID
         || id == git_publication::Finish::ID;
-    // Check reports and Git push attribution have independent storage. They
-    // can commit while the discussion index is being prepared.
+    // Check reports, pipeline runs and Git push attribution have independent
+    // storage. They can commit while the discussion index is being prepared.
     let maintenance = maintenance
         || matches!(
             id,
@@ -46,6 +46,9 @@ pub(in crate::cells) fn dispatch_mutation(
                 | CreateCheckRun::ID
                 | UpdateCheckRun::ID
                 | integrations::Record::ID
+                | integrations::pipelines::Claim::ID
+                | integrations::pipelines::Save::ID
+                | integrations::pipelines::Review::ID
                 | push_attribution::Record::ID
         );
     #[cfg(test)]
@@ -350,17 +353,17 @@ pub(in crate::cells) fn dispatch_mutation(
         webhooks::BulkRetry::ID => invoke_mutation::<webhooks::BulkRetry>(context, input),
         webhooks::sync::Reserve::ID => invoke_mutation::<webhooks::sync::Reserve>(context, input),
         webhooks::sync::Advance::ID => invoke_mutation::<webhooks::sync::Advance>(context, input),
-        integrations::buildkite::Claim::ID => {
-            invoke_mutation::<integrations::buildkite::Claim>(context, input)
+        integrations::pipelines::Claim::ID => {
+            invoke_mutation::<integrations::pipelines::Claim>(context, input)
         }
-        integrations::buildkite::Save::ID => {
-            invoke_mutation::<integrations::buildkite::Save>(context, input)
+        integrations::pipelines::Save::ID => {
+            invoke_mutation::<integrations::pipelines::Save>(context, input)
         }
-        integrations::buildkite::Retry::ID => {
-            invoke_mutation::<integrations::buildkite::Retry>(context, input)
+        integrations::pipelines::Retry::ID => {
+            invoke_mutation::<integrations::pipelines::Retry>(context, input)
         }
-        integrations::buildkite::Review::ID => {
-            invoke_mutation::<integrations::buildkite::Review>(context, input)
+        integrations::pipelines::Review::ID => {
+            invoke_mutation::<integrations::pipelines::Review>(context, input)
         }
         integrations::Edit::ID => invoke_mutation::<integrations::Edit>(context, input),
         integrations::Record::ID => invoke_mutation::<integrations::Record>(context, input),
@@ -698,11 +701,11 @@ pub(in crate::cells) fn dispatch_read(
         commit_closures::OpenStateVersion::ID => {
             invoke_read::<commit_closures::OpenStateVersion>(context, input)
         }
-        integrations::buildkite::Due::ID => {
-            invoke_read::<integrations::buildkite::Due>(context, input)
+        integrations::pipelines::Due::ID => {
+            invoke_read::<integrations::pipelines::Due>(context, input)
         }
-        integrations::buildkite::Get::ID => {
-            invoke_read::<integrations::buildkite::Get>(context, input)
+        integrations::pipelines::Get::ID => {
+            invoke_read::<integrations::pipelines::Get>(context, input)
         }
         integrations::List::ID => invoke_read::<integrations::List>(context, input),
         integrations::dispatches::Get::ID => {

@@ -2,21 +2,114 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub(crate) mod buildkite;
 pub(crate) mod dispatches;
+pub(crate) mod pipelines;
 
-const ISSUER: &str = "urn:crab:integration:github-actions";
-const ACTIVE: &str = "ci/v1/connections";
+// v2 stores each connection's source under a tag. v1 rows came from
+// unreleased builds and are not read.
+const ACTIVE: &str = "ci/v2/connections";
 const MAX_CONNECTIONS: usize = 16;
 const DELIVERY_HISTORY_LIMIT: usize = 50;
 
-pub(crate) fn check_connection(issuer: &str, subject: &str) -> Option<Uuid> {
-    matches!(
-        issuer,
-        ISSUER | buildkite::ISSUER | buildkite::REVIEW_ISSUER
-    )
-    .then(|| Uuid::parse_str(subject).ok())
-    .flatten()
+/// External services that publish check runs through a repository connection.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(try_from = "String", into = "&'static str")]
+pub(crate) enum Provider {
+    GithubActions,
+    Buildkite,
+    CodeRabbit,
+}
+
+impl Provider {
+    const ALL: [Self; 3] = [Self::GithubActions, Self::Buildkite, Self::CodeRabbit];
+
+    /// Stable identifier used by stored connections and API responses.
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::GithubActions => "github_actions",
+            Self::Buildkite => "buildkite",
+            Self::CodeRabbit => "coderabbit",
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::GithubActions => "GitHub Actions",
+            Self::Buildkite => "Buildkite",
+            Self::CodeRabbit => "CodeRabbit",
+        }
+    }
+
+    fn issuer(self) -> &'static str {
+        match self {
+            Self::GithubActions => "urn:crab:integration:github-actions",
+            Self::Buildkite => "urn:crab:integration:buildkite",
+            Self::CodeRabbit => "urn:crab:integration:coderabbit",
+        }
+    }
+
+    fn author(self, connection: Uuid) -> RepositoryAuthor {
+        RepositoryAuthor {
+            issuer: self.issuer().into(),
+            subject: connection.to_string(),
+            name: self.name().into(),
+        }
+    }
+}
+
+impl From<Provider> for &'static str {
+    fn from(provider: Provider) -> Self {
+        provider.id()
+    }
+}
+
+impl TryFrom<String> for Provider {
+    type Error = &'static str;
+
+    fn try_from(id: String) -> std::result::Result<Self, Self::Error> {
+        Self::ALL
+            .into_iter()
+            .find(|provider| provider.id() == id)
+            .ok_or("unknown integration provider")
+    }
+}
+
+/// Providers that publish advisory reviews from a pipeline's review step.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "Provider", into = "Provider")]
+pub(crate) enum Reviewer {
+    CodeRabbit,
+}
+
+impl Reviewer {
+    pub(crate) const ALL: [Self; 1] = [Self::CodeRabbit];
+}
+
+impl From<Reviewer> for Provider {
+    fn from(reviewer: Reviewer) -> Self {
+        match reviewer {
+            Reviewer::CodeRabbit => Self::CodeRabbit,
+        }
+    }
+}
+
+impl TryFrom<Provider> for Reviewer {
+    type Error = &'static str;
+
+    fn try_from(provider: Provider) -> std::result::Result<Self, Self::Error> {
+        Self::ALL
+            .into_iter()
+            .find(|reviewer| Provider::from(*reviewer) == provider)
+            .ok_or("integration provider does not publish reviews")
+    }
+}
+
+/// Provider and connection that published a check run, if a connection did.
+pub(crate) fn check_connection(issuer: &str, subject: &str) -> Option<(Provider, Uuid)> {
+    let provider = Provider::ALL
+        .into_iter()
+        .find(|provider| provider.issuer() == issuer)?;
+    Some((provider, Uuid::parse_str(subject).ok()?))
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -24,20 +117,61 @@ pub(crate) fn check_connection(issuer: &str, subject: &str) -> Option<Uuid> {
 pub(crate) struct Connection {
     pub id: Uuid,
     pub name: String,
-    pub github_repository: u64,
-    pub workflow: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub buildkite: Option<buildkite::Installation>,
     pub credential: Uuid,
+    pub source: Source,
+}
+
+/// Where a connection's check results come from.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Source {
+    /// GitHub Actions workflow runs reported through webhooks.
+    Workflow(Workflow),
+    /// An operator-authorized pipeline that Crab starts and polls.
+    Pipeline(pipelines::Pipeline),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Workflow {
+    pub github_repository: u64,
+    pub id: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     app_managed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch: Option<dispatches::Configuration>,
 }
 
-impl Connection {
+impl Workflow {
     pub(crate) fn app_managed(&self) -> bool {
         self.app_managed || self.dispatch.is_some()
+    }
+}
+
+impl Connection {
+    pub(crate) fn provider(&self) -> Provider {
+        match &self.source {
+            Source::Workflow(_) => Provider::GithubActions,
+            Source::Pipeline(pipeline) => pipeline.provider,
+        }
+    }
+
+    pub(crate) fn workflow(&self) -> Option<&Workflow> {
+        match &self.source {
+            Source::Workflow(workflow) => Some(workflow),
+            Source::Pipeline(_) => None,
+        }
+    }
+
+    pub(crate) fn pipeline(&self) -> Option<&pipelines::Pipeline> {
+        match &self.source {
+            Source::Pipeline(pipeline) => Some(pipeline),
+            Source::Workflow(_) => None,
+        }
+    }
+
+    pub(crate) fn dispatch(&self) -> Option<&dispatches::Configuration> {
+        self.workflow()?.dispatch.as_ref()
     }
 }
 
@@ -68,10 +202,10 @@ pub(crate) enum Change {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         app_managed: bool,
     },
-    ConnectBuildkite {
+    ConnectPipeline {
         id: Uuid,
         name: String,
-        installation: buildkite::Installation,
+        pipeline: pipelines::Pipeline,
     },
     Dispatch {
         id: Uuid,
@@ -121,75 +255,18 @@ impl Mutation for Edit {
                 workflow,
                 app_managed,
             } => {
-                checks::validate_name(&name)?;
                 validate_number(github_repository)?;
                 validate_number(workflow)?;
-                let new = Connection {
-                    id,
-                    name,
+                let source = Source::Workflow(Workflow {
                     github_repository,
-                    workflow,
-                    credential: id,
-                    buildkite: None,
+                    id: workflow,
                     app_managed,
                     dispatch: None,
-                };
-                if let Some(current) = rows.iter().find(|row| row.id == id) {
-                    return Ok(if current == &new {
-                        Success(Changed::Saved(new))
-                    } else {
-                        Rejected(Changed::Conflict)
-                    });
-                }
-                if context.document::<bool>(&revoked(id))?.is_some() {
-                    return Ok(Rejected(Changed::Conflict));
-                }
-                if settings::archived(context)? {
-                    return Ok(Rejected(Changed::Archived));
-                }
-                if rows.len() == MAX_CONNECTIONS {
-                    return Ok(Rejected(Changed::AtCapacity));
-                }
-                rows.push(new.clone());
-                Changed::Saved(new)
+                });
+                return connect(context, rows, id, name, source);
             }
-            Change::ConnectBuildkite {
-                id,
-                name,
-                installation,
-            } => {
-                checks::validate_name(&name)?;
-                let row = Connection {
-                    id,
-                    name,
-                    github_repository: 0,
-                    workflow: 0,
-                    credential: id,
-                    buildkite: Some(installation),
-                    app_managed: false,
-                    dispatch: None,
-                };
-                if let Some(current) = rows.iter().find(|current| current.id == id) {
-                    return Ok(if *current == row {
-                        Success(Changed::Saved(row))
-                    } else {
-                        Rejected(Changed::Conflict)
-                    });
-                }
-                if id.is_nil()
-                    || context.document::<bool>(&revoked(id))?.is_some()
-                    || rows.iter().any(|current| {
-                        current.buildkite.as_ref().map(|v| v.binding)
-                            == row.buildkite.as_ref().map(|v| v.binding)
-                    })
-                {
-                    return Ok(Rejected(Changed::Conflict));
-                }
-                if rows.len() >= MAX_CONNECTIONS {
-                    return Ok(Rejected(Changed::AtCapacity));
-                }
-                rows.push(row.clone());
-                Changed::Saved(row)
+            Change::ConnectPipeline { id, name, pipeline } => {
+                return connect(context, rows, id, name, Source::Pipeline(pipeline));
             }
             Change::Dispatch {
                 id,
@@ -205,16 +282,16 @@ impl Mutation for Edit {
                 let Some(current) = rows.iter_mut().find(|row| row.id == id) else {
                     return Ok(Rejected(Changed::NotFound));
                 };
-                if current.buildkite.is_some() {
-                    return Ok(Rejected(Changed::Conflict));
-                }
                 if current.credential != expected {
                     return Ok(Rejected(Changed::Conflict));
                 }
-                if current.dispatch == dispatch {
+                let Source::Workflow(workflow) = &mut current.source else {
+                    return Ok(Rejected(Changed::Conflict));
+                };
+                if workflow.dispatch == dispatch {
                     return Ok(Success(Changed::Saved(current.clone())));
                 }
-                if current.dispatch.as_ref().map(|config| config.id) != previous
+                if workflow.dispatch.as_ref().map(|config| config.id) != previous
                     || dispatch
                         .as_ref()
                         .is_some_and(|config| previous == Some(config.id))
@@ -238,8 +315,8 @@ impl Mutation for Edit {
                 }
                 // A workflow that used the operator's App cannot regain a
                 // per-connection signing key when queue dispatch is cleared.
-                current.app_managed = current.app_managed() || dispatch.is_some();
-                current.dispatch = dispatch;
+                workflow.app_managed = workflow.app_managed() || dispatch.is_some();
+                workflow.dispatch = dispatch;
                 Changed::Saved(current.clone())
             }
             Change::Rotate {
@@ -262,7 +339,11 @@ impl Mutation for Edit {
                 }
                 context.put_document(&retired(id, expected), &true)?;
                 current.credential = credential;
-                if let Some(config) = &mut current.dispatch {
+                if let Source::Workflow(Workflow {
+                    dispatch: Some(config),
+                    ..
+                }) = &mut current.source
+                {
                     context.put_document(
                         &format!("ci/v1/dispatch-retired/{id}/{}", config.id),
                         &true,
@@ -291,6 +372,52 @@ impl Mutation for Edit {
         context.put_document(ACTIVE, &rows)?;
         Ok(Success(saved))
     }
+}
+
+/// Stores a new connection. A replay of the same request returns the stored row.
+fn connect(
+    context: &mut Transaction<'_>,
+    mut rows: Vec<Connection>,
+    id: Uuid,
+    name: String,
+    source: Source,
+) -> crate::cells::Result<MutationResult<Changed>> {
+    use MutationResult::{Rejected, Success};
+    checks::validate_name(&name)?;
+    let row = Connection {
+        id,
+        name,
+        credential: id,
+        source,
+    };
+    if let Some(current) = rows.iter().find(|current| current.id == id) {
+        return Ok(if *current == row {
+            Success(Changed::Saved(row))
+        } else {
+            Rejected(Changed::Conflict)
+        });
+    }
+    // One connection per operator binding keeps each dispatched run
+    // attributable to a single required check.
+    let bound = row.pipeline().is_some_and(|new| {
+        rows.iter().any(|current| {
+            current
+                .pipeline()
+                .is_some_and(|old| old.binding == new.binding)
+        })
+    });
+    if id.is_nil() || bound || context.document::<bool>(&revoked(id))?.is_some() {
+        return Ok(Rejected(Changed::Conflict));
+    }
+    if settings::archived(context)? {
+        return Ok(Rejected(Changed::Archived));
+    }
+    if rows.len() >= MAX_CONNECTIONS {
+        return Ok(Rejected(Changed::AtCapacity));
+    }
+    rows.push(row.clone());
+    context.put_document(ACTIVE, &rows)?;
+    Ok(Success(Changed::Saved(row)))
 }
 
 fn revoked(id: Uuid) -> String {
@@ -402,12 +529,11 @@ struct Cursor {
     version: u64,
 }
 
-fn run_key(connection: &Connection, oid: &str, generation: Option<Uuid>) -> String {
-    let id = connection.id;
+fn run_key(id: Uuid, workflow: &Workflow, oid: &str, generation: Option<Uuid>) -> String {
     if let Some(generation) = generation {
         return format!("ci/v1/dispatched-runs/{id}/{generation}/{oid}");
     }
-    let scope = if connection.app_managed() {
+    let scope = if workflow.app_managed() {
         "app-runs"
     } else {
         "runs"
@@ -420,9 +546,8 @@ fn run_key(connection: &Connection, oid: &str, generation: Option<Uuid>) -> Stri
 pub(crate) struct RequiredConnection {
     pub id: Uuid,
     pub name: String,
+    pub provider: Provider,
     pub run: Option<checks::required::Run>,
-    #[serde(default)]
-    pub buildkite: bool,
 }
 
 pub(super) fn required_connections(
@@ -448,12 +573,23 @@ pub(super) fn required_connections(
         .into_iter()
         .filter(|row| required.contains(&row.id))
         .map(|row| {
-            if let Some(installation) = &row.buildkite {
-                let run = if input
-                    .enabled_buildkite
-                    .contains(&(installation.binding, installation.revision))
+            let run = match &row.source {
+                Source::Workflow(workflow) => workflow_result(
+                    context,
+                    row.id,
+                    workflow,
+                    oid,
+                    candidate && input.queued_candidate,
+                    include_evidence,
+                )?,
+                // A pipeline whose operator binding changed or was removed
+                // cannot satisfy the rule with results it reported earlier.
+                Source::Pipeline(pipeline)
+                    if input
+                        .pipelines
+                        .contains(&(pipeline.binding, pipeline.revision)) =>
                 {
-                    buildkite::required_result(
+                    pipelines::required_result(
                         context,
                         &row,
                         input.pull,
@@ -461,58 +597,58 @@ pub(super) fn required_connections(
                         candidate,
                         include_evidence,
                     )?
-                } else {
-                    None
-                };
-                return Ok(RequiredConnection {
-                    id: row.id,
-                    name: row.name,
-                    run,
-                    buildkite: true,
-                });
-            }
-            let generation = row
-                .dispatch
-                .as_ref()
-                .filter(|_| candidate && input.queued_candidate)
-                .map(|config| config.id);
-            let run = if let Some(cursor) =
-                context.document::<Cursor>(&run_key(&row, oid, generation))?
-            {
-                let detail = GetCheckRun::execute(
-                    context,
-                    CheckRunKey {
-                        oid: oid.to_owned(),
-                        number: cursor.number,
-                        baseline: None,
-                    },
-                )?
-                .ok_or(crate::cells::Error::Invalid(
-                    "Required workflow result is missing",
-                ))?;
-                if detail.run.version != cursor.version
-                    || check_connection(&detail.run.author.issuer, &detail.run.author.subject)
-                        != Some(row.id)
-                {
-                    return Err(crate::cells::Error::Invalid(
-                        "Required workflow result changed outside its connection",
-                    ));
                 }
-                Some(checks::required::Run::from_record(
-                    detail.run,
-                    include_evidence,
-                ))
-            } else {
-                None
+                Source::Pipeline(_) => None,
             };
             Ok(RequiredConnection {
+                provider: row.provider(),
                 id: row.id,
                 name: row.name,
                 run,
-                buildkite: false,
             })
         })
         .collect()
+}
+
+fn workflow_result(
+    context: &mut Transaction<'_>,
+    id: Uuid,
+    workflow: &Workflow,
+    oid: &str,
+    queued_candidate: bool,
+    include_evidence: bool,
+) -> crate::cells::Result<Option<checks::required::Run>> {
+    let generation = workflow
+        .dispatch
+        .as_ref()
+        .filter(|_| queued_candidate)
+        .map(|config| config.id);
+    let Some(cursor) = context.document::<Cursor>(&run_key(id, workflow, oid, generation))? else {
+        return Ok(None);
+    };
+    let detail = GetCheckRun::execute(
+        context,
+        CheckRunKey {
+            oid: oid.to_owned(),
+            number: cursor.number,
+            baseline: None,
+        },
+    )?
+    .ok_or(crate::cells::Error::Invalid(
+        "Required workflow result is missing",
+    ))?;
+    if detail.run.version != cursor.version
+        || check_connection(&detail.run.author.issuer, &detail.run.author.subject)
+            != Some((Provider::GithubActions, id))
+    {
+        return Err(crate::cells::Error::Invalid(
+            "Required workflow result changed outside its connection",
+        ));
+    }
+    Ok(Some(checks::required::Run::from_record(
+        detail.run,
+        include_evidence,
+    )))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -537,14 +673,19 @@ impl Mutation for Record {
     ) -> crate::cells::Result<MutationResult<Reported>> {
         use MutationResult::{Rejected, Success};
         let id = input.delivery.connection;
-        let Some(connection) = connections(context)?.into_iter().find(|row| row.id == id) else {
+        let Some(Connection {
+            name,
+            credential,
+            source: Source::Workflow(workflow),
+            ..
+        }) = connections(context)?.into_iter().find(|row| row.id == id)
+        else {
             return Ok(Rejected(Reported::Revoked));
         };
-        if connection.buildkite.is_some()
-            || connection.credential != input.credential
-            || connection.app_managed() != input.delivery.app_managed
-            || connection.github_repository != input.github_repository
-            || connection.workflow != input.workflow
+        if credential != input.credential
+            || workflow.app_managed() != input.delivery.app_managed
+            || workflow.github_repository != input.github_repository
+            || workflow.id != input.workflow
         {
             return Ok(Rejected(Reported::Revoked));
         }
@@ -594,7 +735,7 @@ impl Mutation for Record {
         } else {
             None
         };
-        let key = run_key(&connection, &input.oid, generation);
+        let key = run_key(id, &workflow, &input.oid, generation);
         let order = (input.run_number, input.attempt);
         let current = context.document::<Cursor>(&key)?;
         let same_run = current.as_ref().filter(|row| row.order == order);
@@ -631,11 +772,7 @@ impl Mutation for Record {
                 number: 0,
                 version: 0,
             };
-            let actor = RepositoryAuthor {
-                issuer: ISSUER.into(),
-                subject: id.to_string(),
-                name: "GitHub Actions".into(),
-            };
+            let actor = Provider::GithubActions.author(id);
             let submission_id = *Uuid::now_v7().as_bytes();
             let detail = if let Some(current) = same_run {
                 match UpdateCheckRun::execute(
@@ -663,7 +800,7 @@ impl Mutation for Record {
                         submission_id,
                         author: actor,
                         oid: input.oid,
-                        name: connection.name,
+                        name,
                         report: input.report,
                         scan: None,
                     },

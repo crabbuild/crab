@@ -272,6 +272,7 @@ fn validate_report(
 }
 
 fn run_view(run: &CheckRun) -> Value {
+    let integration = run.integration();
     json!({
         "id":run.number,
         "head_sha":run.oid,
@@ -281,13 +282,8 @@ fn run_view(run: &CheckRun) -> Value {
         "details_url":run.details_url,
         "output_title":run.output_title,
         "author":run.author.name,
-        "provider": match run.author.issuer.as_str() {
-            crate::cells::repository::integrations::buildkite::ISSUER => "buildkite",
-            crate::cells::repository::integrations::buildkite::REVIEW_ISSUER => "coderabbit",
-            _ if run.integration_id().is_some() => "github_actions",
-            _ => "crab",
-        },
-        "integration_id":run.integration_id(),
+        "provider":integration.map_or("crab", |(provider, _)| provider.id()),
+        "integration_id":integration.map(|(_, id)| id),
         "version":run.version,
         "started_at":run.started_at,
         "completed_at":run.completed_at,
@@ -595,7 +591,7 @@ async fn edit(
 }
 
 impl CheckRun {
-    pub(crate) fn integration_id(&self) -> Option<Uuid> {
+    fn integration(&self) -> Option<(crate::cells::repository::integrations::Provider, Uuid)> {
         crate::cells::repository::integrations::check_connection(
             &self.author.issuer,
             &self.author.subject,

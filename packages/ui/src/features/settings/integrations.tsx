@@ -7,33 +7,44 @@ import { Button } from "@/components/ui/button";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
+import { providerName, type IntegrationProvider } from "@/lib/integrations";
 import { IntegrationDeliveries } from "./integration-deliveries";
 
 export interface Connection {
   id: string;
   name: string;
-  provider?: "github_actions" | "buildkite";
-  pipeline?: string | null;
-  buildkite_binding?: string;
-  review?: boolean;
+  provider: IntegrationProvider;
+  credential_version: string;
   github_repository?: number;
   workflow?: number;
-  credential_version: string;
-  app_managed: boolean;
-  app_bound: boolean;
-  url: string;
+  app_managed?: boolean;
+  app_bound?: boolean;
+  url?: string;
   dispatch?: {
     id: string;
     repository: string;
     installation: number;
     branch: string;
   } | null;
+  // Present when Crab starts and polls an operator-authorized pipeline.
+  pipeline?: {
+    binding: string;
+    label: string | null;
+    reviewer: IntegrationProvider | null;
+  };
+}
+
+interface PipelineOption {
+  id: string;
+  provider: IntegrationProvider;
+  label: string;
 }
 
 export interface Connections {
   available: boolean;
   items: Connection[];
-  buildkite?: { id: string; pipeline: string }[];
+  pipelines: PipelineOption[];
+  reviewers: IntegrationProvider[];
 }
 
 interface Credentials {
@@ -41,6 +52,20 @@ interface Credentials {
   secret?: string;
   fetch_token?: string;
   review_token?: string;
+}
+
+export function connectionSource({
+  provider,
+  pipeline,
+  github_repository,
+  workflow,
+}: Connection) {
+  if (!pipeline)
+    return `GitHub repository ${github_repository} · workflow ${workflow}`;
+  const source = `${providerName(provider)} · ${pipeline.label ?? "pipeline unavailable"}`;
+  return pipeline.reviewer
+    ? `${source} · ${providerName(pipeline.reviewer)} review`
+    : source;
 }
 
 type Confirmation = { connection: Connection; kind: "rotate" | "disconnect" };
@@ -106,6 +131,7 @@ export function IntegrationSettings({
     }
   }
 
+  const reviewer = credentials?.connection.pipeline?.reviewer;
   return (
     <section className="settings-content" aria-labelledby="integrations-title">
       <div className="settings-title">
@@ -136,7 +162,7 @@ export function IntegrationSettings({
               The server operator manages its webhook secret.
             </p>
           )}
-          {credentials.connection.provider === "buildkite" && (
+          {credentials.connection.pipeline && (
             <p className="text-sm text-muted-foreground">
               Save the checkout token as <code>CRAB_CI_READ_TOKEN</code>
               {credentials.review_token && (
@@ -145,17 +171,17 @@ export function IntegrationSettings({
                   and the review token as <code>CRAB_REVIEW_TOKEN</code>
                 </>
               )}
-              . Use these secrets in trusted Buildkite steps.
+              . Use these secrets in trusted{" "}
+              {providerName(credentials.connection.provider)} steps.
             </p>
           )}
-          {credentials.fetch_token &&
-            credentials.connection.provider !== "buildkite" && (
-              <p className="text-sm text-muted-foreground">
-                Save the queue checkout token as{" "}
-                <code>CRAB_QUEUE_READ_TOKEN</code> in the connected GitHub
-                repository.
-              </p>
-            )}
+          {credentials.fetch_token && !credentials.connection.pipeline && (
+            <p className="text-sm text-muted-foreground">
+              Save the queue checkout token as{" "}
+              <code>CRAB_QUEUE_READ_TOKEN</code> in the connected GitHub
+              repository.
+            </p>
+          )}
           {[
             {
               id: "ci-url",
@@ -172,15 +198,14 @@ export function IntegrationSettings({
             },
             {
               id: "ci-fetch-token",
-              label:
-                credentials.connection.provider === "buildkite"
-                  ? "Checkout token"
-                  : "Queue checkout token",
+              label: credentials.connection.pipeline
+                ? "Checkout token"
+                : "Queue checkout token",
               value: credentials.fetch_token,
             },
             {
               id: "ci-review-token",
-              label: "CodeRabbit reporting token",
+              label: `${reviewer ? providerName(reviewer) : "Review"} reporting token`,
               value: credentials.review_token,
             },
           ]
@@ -228,7 +253,7 @@ export function IntegrationSettings({
       )}
       <Failure message={mutation.error} />
       <Result state={connections} timingLabel="CI connections">
-        {({ available, items, buildkite }) => (
+        {({ available, items, pipelines, reviewers }) => (
           <section
             className="settings-section"
             aria-labelledby="ci-connections-title"
@@ -237,7 +262,8 @@ export function IntegrationSettings({
               <div>
                 <h3 id="ci-connections-title">CI connections</h3>
                 <p>
-                  Connect a GitHub Actions workflow or a Buildkite pipeline.
+                  Connect a GitHub Actions workflow or a pipeline authorized by
+                  the server operator.
                 </p>
               </div>
             </header>
@@ -249,11 +275,12 @@ export function IntegrationSettings({
             ) : !repo.archived ? (
               <>
                 <ConnectForm pending={mutation.pending} onConnect={edit} />
-                <BuildkiteForm
-                  bindings={(buildkite ?? []).filter(
+                <PipelineForm
+                  options={pipelines.filter(
                     ({ id }) =>
-                      !items.some((item) => item.buildkite_binding === id),
+                      !items.some((item) => item.pipeline?.binding === id),
                   )}
+                  reviewers={reviewers}
                   pending={mutation.pending}
                   onConnect={edit}
                 />
@@ -269,11 +296,7 @@ export function IntegrationSettings({
                           {connection.name}
                         </strong>
                         <p className="text-sm text-muted-foreground">
-                          {connection.provider === "buildkite"
-                            ? (connection.pipeline ??
-                              "Buildkite pipeline unavailable")
-                            : `GitHub repository ${connection.github_repository} · workflow ${connection.workflow}`}
-                          {connection.review && " · CodeRabbit review"}
+                          {connectionSource(connection)}
                         </p>
                         {connection.app_managed && (
                           <p className="text-sm text-muted-foreground">
@@ -330,7 +353,7 @@ export function IntegrationSettings({
                           >
                             {connection.app_managed
                               ? "Rotate queue checkout token"
-                              : connection.provider === "buildkite"
+                              : connection.pipeline
                                 ? "Rotate credentials"
                                 : "Rotate secret"}
                           </Button>
@@ -355,7 +378,7 @@ export function IntegrationSettings({
                       <DispatchForm
                         key={connection.id}
                         connection={connection}
-                        available={connection.app_bound}
+                        available={!!connection.app_bound}
                         pending={mutation.pending}
                         onSave={edit}
                         onCancel={() => setDispatchConnection(undefined)}
@@ -365,16 +388,16 @@ export function IntegrationSettings({
                       <div
                         className="grid gap-2 rounded-md border bg-muted/50 p-3"
                         role="region"
-                        aria-label="Confirm workflow change"
+                        aria-label="Confirm connection change"
                       >
                         <p className="text-sm">
                           {confirmation.kind === "rotate"
-                            ? connection.provider === "buildkite"
-                              ? "Update the Buildkite secrets after rotating."
+                            ? confirmation.connection.pipeline
+                              ? `Update the ${providerName(confirmation.connection.provider)} secrets after rotating.`
                               : confirmation.connection.app_managed
                                 ? "Update the workflow’s checkout secret after rotating."
                                 : "Update the GitHub App with the new secret after rotating."
-                            : "Branch rules that require this workflow will block merges until the rule is updated."}
+                            : "Branch rules that require this connection will block merges until the rule is updated."}
                         </p>
                         <div className="flex flex-wrap gap-2">
                           <Button
@@ -545,85 +568,104 @@ function DispatchForm({
   );
 }
 
-function BuildkiteForm({
-  bindings,
+function PipelineForm({
+  options,
+  reviewers,
   pending,
   onConnect,
 }: {
-  bindings: NonNullable<Connections["buildkite"]>;
+  options: PipelineOption[];
+  reviewers: IntegrationProvider[];
   pending: boolean;
   onConnect: (value: object) => Promise<boolean>;
 }) {
   const [binding, setBinding] = useState("");
   const [name, setName] = useState("");
-  const [review, setReview] = useState(false);
+  const [reviewer, setReviewer] = useState("");
   const receipt = useSubmission();
-  if (!bindings.length) return null;
+  const option = options.find(({ id }) => id === binding);
+  const selected = reviewers.find((item) => item === reviewer);
+  if (!options.length) return null;
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!option) return;
     const change = {
-      kind: "connect_buildkite",
+      kind: "connect_pipeline",
       name: name.trim(),
-      installation: { binding, review },
+      pipeline: {
+        provider: option.provider,
+        binding,
+        reviewer: selected ?? null,
+      },
     };
     if (await onConnect({ ...change, id: receipt(change) })) {
       setBinding("");
       setName("");
-      setReview(false);
+      setReviewer("");
     }
   }
 
   return (
     <form
       onSubmit={submit}
-      aria-label="Connect Buildkite pipeline"
+      aria-label="Connect pipeline"
       className="grid gap-3 p-4"
     >
       <Field>
-        <FieldLabel htmlFor="buildkite-binding">Pipeline</FieldLabel>
+        <FieldLabel htmlFor="pipeline-binding">Pipeline</FieldLabel>
         <select
-          id="buildkite-binding"
+          id="pipeline-binding"
           className="rounded-md border bg-background p-2"
           value={binding}
           onChange={(event) => setBinding(event.target.value)}
           required
         >
           <option value="">Select a pipeline</option>
-          {bindings.map((item) => (
+          {options.map((item) => (
             <option key={item.id} value={item.id}>
-              {item.pipeline}
+              {`${providerName(item.provider)} · ${item.label}`}
             </option>
           ))}
         </select>
       </Field>
       <Field>
-        <FieldLabel htmlFor="buildkite-name">Check name</FieldLabel>
+        <FieldLabel htmlFor="pipeline-name">Check name</FieldLabel>
         <Input
-          id="buildkite-name"
+          id="pipeline-name"
           value={name}
           maxLength={100}
           onChange={(event) => setName(event.target.value)}
           required
         />
       </Field>
-      <label className="flex items-center gap-2 text-sm">
-        <input
-          type="checkbox"
-          checked={review}
-          onChange={(event) => setReview(event.target.checked)}
-        />
-        Publish advisory CodeRabbit reviews
-      </label>
-      {review && (
+      {reviewers.length > 0 && (
+        <Field>
+          <FieldLabel htmlFor="pipeline-reviewer">Advisory review</FieldLabel>
+          <select
+            id="pipeline-reviewer"
+            className="rounded-md border bg-background p-2"
+            value={reviewer}
+            onChange={(event) => setReviewer(event.target.value)}
+          >
+            <option value="">None</option>
+            {reviewers.map((item) => (
+              <option key={item} value={item}>
+                {providerName(item)}
+              </option>
+            ))}
+          </select>
+        </Field>
+      )}
+      {selected && (
         <p className="text-sm text-muted-foreground">
-          The review step sends pull request changes to CodeRabbit.
+          {`The review step sends pull request changes to ${providerName(selected)}.`}
         </p>
       )}
       <Button
         type="submit"
         className="w-fit"
-        disabled={pending || !binding || !name.trim()}
+        disabled={pending || !option || !name.trim()}
       >
         Connect pipeline
       </Button>

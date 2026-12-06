@@ -5,6 +5,7 @@ import type { DiscussionTotals, ListLabel } from "@/components/discussion/list";
 import type { DiscussionAuthor } from "@/components/discussion/author";
 import type { RepositoryAssignee } from "@/lib/contracts";
 import { type RepositoryLabel } from "@/lib/api";
+import type { IntegrationProvider } from "@/lib/integrations";
 import { type ReactionSummary } from "@/components/discussion/reactions";
 import { type InlineDiffThread } from "@/features/repository/diff/model";
 
@@ -44,8 +45,7 @@ export interface RequiredCheckReport {
   run_status?: "queued" | "in_progress" | "completed" | null;
   conclusion?: string | null;
   provider?:
-    | "github_actions"
-    | "buildkite"
+    | IntegrationProvider
     | "integration"
     | "crab_check_run"
     | "crab_status"

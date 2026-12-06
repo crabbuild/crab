@@ -1,0 +1,544 @@
+use std::{collections::BTreeMap, time::Duration};
+
+use futures_util::{StreamExt, stream};
+use serde::Deserialize;
+
+use super::*;
+use crate::cells::repository::{
+    CheckOutputRecord, CheckReportInput, ListPulls, SearchInput,
+    integrations::{Provider, pipelines as cell},
+};
+
+mod buildkite;
+mod transport;
+pub(super) use transport::{credentials, machine_path, routes};
+
+const INTERVAL: Duration = Duration::from_secs(5);
+// Claims without a confirmed build before the run needs an administrator.
+const MAX_UNCONFIRMED: u8 = 6;
+
+/// A CI service that runs operator-authorized pipelines for Crab.
+///
+/// Adapters record `Request::dispatch` on every build they start and accept
+/// only builds of the pinned pipeline that carry the same dispatch.
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait marks boxed futures must-use; Result is also must-use"
+)]
+#[async_trait::async_trait]
+trait Adapter: Send + Sync {
+    fn provider(&self) -> Provider;
+    /// Operator-facing pipeline name.
+    fn label(&self) -> String;
+    /// Fingerprint of the settings that a connection was authorized for.
+    fn revision(&self) -> [u8; 32];
+    fn url(&self, build: u64) -> String;
+    async fn start(&self, request: &Request) -> std::result::Result<Observed, ProviderError>;
+    /// Finds the build started for a dispatch whose reply was lost.
+    async fn find(&self, dispatch: Uuid) -> std::result::Result<Option<Observed>, ProviderError>;
+    async fn read(
+        &self,
+        dispatch: Uuid,
+        build: u64,
+    ) -> std::result::Result<Observed, ProviderError>;
+}
+
+/// The build Crab asks a provider to start.
+struct Request {
+    dispatch: Uuid,
+    message: String,
+    env: BTreeMap<&'static str, String>,
+}
+
+/// A provider build in Crab check terms.
+struct Observed {
+    number: u64,
+    status: CheckStatus,
+    conclusion: Option<CheckConclusion>,
+    /// Commit the trusted pipeline step reported testing.
+    tested: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum ProviderError {
+    /// The provider refused the request or returned a build outside the dispatch.
+    Rejected,
+    /// The outcome is unknown and the request may be repeated.
+    Unconfirmed,
+}
+
+/// Operator-authorized pipelines that repository administrators may connect.
+#[derive(Default)]
+pub(crate) struct Pipelines {
+    bindings: Vec<Binding>,
+}
+
+struct Binding {
+    id: Uuid,
+    repository: Uuid,
+    revision: [u8; 32],
+    adapter: Box<dyn Adapter>,
+}
+
+impl Pipelines {
+    pub(crate) async fn load(config: &[crate::PipelineBinding]) -> crate::Result<Self> {
+        let mut bindings = Vec::with_capacity(config.len());
+        for binding in config {
+            let adapter: Box<dyn Adapter> = match binding {
+                crate::PipelineBinding::Buildkite(config) => {
+                    Box::new(buildkite::Buildkite::load(config).await?)
+                }
+            };
+            let (id, repository) = binding.scope();
+            bindings.push(Binding {
+                id,
+                repository,
+                revision: adapter.revision(),
+                adapter,
+            });
+        }
+        Ok(Self { bindings })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.bindings.is_empty()
+    }
+
+    /// Bindings and revisions whose results count for required checks.
+    pub(in crate::api) fn installed(&self, repo: Uuid) -> Vec<(Uuid, [u8; 32])> {
+        self.repository(repo)
+            .map(|binding| (binding.id, binding.revision))
+            .collect()
+    }
+
+    /// Sets the revision of a pipeline an administrator connects.
+    pub(super) fn authorize(&self, repo: Uuid, pipeline: &mut cell::Pipeline) -> bool {
+        let Some(binding) = self.repository(repo).find(|binding| {
+            binding.id == pipeline.binding && binding.adapter.provider() == pipeline.provider
+        }) else {
+            return false;
+        };
+        pipeline.revision = binding.revision;
+        true
+    }
+
+    pub(super) fn options(&self, repo: Uuid) -> Vec<Value> {
+        self.repository(repo)
+            .map(|binding| {
+                json!({"id":binding.id, "provider":binding.adapter.provider(), "label":binding.adapter.label()})
+            })
+            .collect()
+    }
+
+    pub(super) fn label(&self, repo: Uuid, pipeline: &cell::Pipeline) -> Option<String> {
+        self.binding(repo, pipeline)
+            .map(|binding| binding.adapter.label())
+    }
+
+    /// The binding a connection was authorized for, while it is unchanged.
+    fn binding(&self, repo: Uuid, pipeline: &cell::Pipeline) -> Option<&Binding> {
+        self.repository(repo).find(|binding| {
+            binding.id == pipeline.binding
+                && binding.revision == pipeline.revision
+                && binding.adapter.provider() == pipeline.provider
+        })
+    }
+
+    fn repository(&self, repo: Uuid) -> impl Iterator<Item = &Binding> {
+        self.bindings
+            .iter()
+            .filter(move |binding| binding.repository == repo)
+    }
+}
+
+/// The build a run asks for, with the Crab checkout contract in its environment.
+fn request(origin: &str, repo: Uuid, run: &cell::Run, review: bool) -> Request {
+    let source = format!("{origin}{}{repo}/{}", transport::PREFIX, run.id);
+    let review = review && run.target.base.is_some();
+    Request {
+        dispatch: run.id,
+        message: format!("Crab PR #{} at {}", run.target.pull, run.target.oid),
+        env: BTreeMap::from([
+            ("CRAB_HEAD_SHA", run.target.oid.clone()),
+            ("CRAB_BASE_SHA", run.target.base.clone().unwrap_or_default()),
+            ("CRAB_HEAD_URL", format!("{source}/head.git")),
+            ("CRAB_BASE_URL", format!("{source}/base.git")),
+            (
+                "CRAB_REVIEW_URL",
+                if review {
+                    format!("{source}/review")
+                } else {
+                    String::new()
+                },
+            ),
+        ]),
+    }
+}
+
+async fn observe(
+    adapter: &dyn Adapter,
+    run: &cell::Run,
+    request: impl FnOnce() -> Request,
+) -> std::result::Result<Observed, ProviderError> {
+    if let Some(number) = run.build {
+        return adapter.read(run.id, number).await;
+    }
+    if run.attempts > 1 {
+        // Providers have no idempotent create. After a lost reply, an empty
+        // search does not prove that no build exists, so never start another.
+        return adapter
+            .find(run.id)
+            .await?
+            .ok_or(ProviderError::Unconfirmed);
+    }
+    adapter.start(&request()).await
+}
+
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    build: Option<u64>,
+    status: CheckStatus,
+    conclusion: Option<CheckConclusion>,
+    summary: String,
+}
+
+fn outcome(
+    provider: Provider,
+    run: &cell::Run,
+    observed: std::result::Result<Observed, ProviderError>,
+) -> Outcome {
+    let name = provider.name();
+    let blocked = |build, summary| Outcome {
+        build,
+        status: CheckStatus::Completed,
+        conclusion: Some(CheckConclusion::ActionRequired),
+        summary,
+    };
+    match observed {
+        // Only the trusted pipeline step can confirm which commit it tested.
+        Ok(build)
+            if build.conclusion == Some(CheckConclusion::Success)
+                && build.tested.as_deref() != Some(run.target.oid.as_str()) =>
+        {
+            blocked(
+                Some(build.number),
+                format!("{name} passed without confirming the exact Crab checkout."),
+            )
+        }
+        Ok(build) => Outcome {
+            build: Some(build.number),
+            status: build.status,
+            conclusion: build.conclusion,
+            summary: format!("{name} result for the exact Crab checkout."),
+        },
+        Err(ProviderError::Rejected) => blocked(
+            run.build,
+            format!("{name} rejected the request or returned a run outside this connection."),
+        ),
+        Err(ProviderError::Unconfirmed)
+            if run.build.is_none() && run.attempts >= MAX_UNCONFIRMED =>
+        {
+            blocked(
+                None,
+                format!(
+                    "{name} dispatch could not be confirmed. Check the pipeline for this dispatch ID."
+                ),
+            )
+        }
+        Err(ProviderError::Unconfirmed) => Outcome {
+            build: run.build,
+            status: CheckStatus::Queued,
+            conclusion: None,
+            summary: format!("Waiting for confirmation from {name}."),
+        },
+    }
+}
+
+async fn advance(
+    server: &Server,
+    repo: &Repository,
+    row: &stored::Connection,
+    target: cell::Target,
+) -> Result<()> {
+    let Some(pipeline) = row.pipeline() else {
+        return Ok(());
+    };
+    let Some(binding) = server.pipelines.binding(repo.id, pipeline) else {
+        return Ok(());
+    };
+    let Some(auth) = &server.auth else {
+        return Ok(());
+    };
+    let routed = app::repository_cell(server, repo)?;
+    if !app::query_output(
+        routed
+            .client
+            .query::<cell::Due>(
+                routed.target,
+                None,
+                cell::TargetKey {
+                    target: target.clone(),
+                    credential: row.credential,
+                },
+            )
+            .await,
+    )? {
+        return Ok(());
+    }
+    let Some(run) = app::command_output(
+        routed
+            .client
+            .command::<cell::Claim>(
+                routed.target,
+                app::mutation_identity()?,
+                cell::ClaimInput {
+                    target,
+                    credential: row.credential,
+                    request: Uuid::now_v7(),
+                },
+            )
+            .await,
+    )?
+    else {
+        return Ok(());
+    };
+    let provider = pipeline.provider;
+    let now = u64::try_from(crate::cells::unix_now_ms().map_err(Error::Cell)?)
+        .map_err(|_| Error::CellContract("Cell clock is negative"))?;
+    let outcome = if now.saturating_sub(run.created_at) >= cell::RUN_MS {
+        Outcome {
+            build: run.build,
+            status: CheckStatus::Completed,
+            conclusion: Some(CheckConclusion::TimedOut),
+            summary: format!(
+                "{} did not finish before the Crab run expired.",
+                provider.name()
+            ),
+        }
+    } else {
+        let observed = observe(binding.adapter.as_ref(), &run, || {
+            request(&auth.origin(), repo.id, &run, pipeline.reviewer.is_some())
+        })
+        .await;
+        outcome(provider, &run, observed)
+    };
+    app::command_output(
+        routed
+            .client
+            .command::<cell::Save>(
+                routed.target,
+                app::mutation_identity()?,
+                cell::SaveInput {
+                    id: run.id,
+                    lease: run.action_at,
+                    build: outcome.build,
+                    report: CheckReportInput {
+                        status: super::super::checks::status_code(outcome.status),
+                        conclusion: outcome
+                            .conclusion
+                            .map(super::super::checks::conclusion_code),
+                        details_url: outcome.build.map(|number| binding.adapter.url(number)),
+                        output: CheckOutputRecord {
+                            title: format!("{} · {}", provider.name(), row.name),
+                            summary: format!("{}\n\nDispatch: `{}`", outcome.summary, run.id),
+                            text: None,
+                            steps: vec![],
+                            annotations: vec![],
+                        },
+                    },
+                },
+            )
+            .await,
+    )?;
+    Ok(())
+}
+
+pub(in crate::api) async fn candidate(
+    server: &Server,
+    repo: &Repository,
+    pull: u64,
+    oid: &str,
+    required: &[Uuid],
+) -> Result<()> {
+    if server.pipelines.installed(repo.id).is_empty() {
+        return Ok(());
+    }
+    for row in connections(server, repo)
+        .await?
+        .into_iter()
+        .filter(|row| required.contains(&row.id))
+    {
+        advance(
+            server,
+            repo,
+            &row,
+            cell::Target {
+                connection: row.id,
+                pull,
+                oid: oid.into(),
+                base: None,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RetryRequest {
+    request_id: Uuid,
+}
+
+pub(super) async fn retry(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, connection, previous)): Path<(String, String, Uuid, Uuid)>,
+    Json(input): Json<RetryRequest>,
+) -> Result<Json<Value>> {
+    let repo = admin(&server, &principal, &(owner, name))?;
+    if !app::membership(&server, &principal, &repo)
+        .await?
+        .principal
+        .can_admin(repo.id)
+    {
+        return Err(Error::NotFound);
+    }
+    let routed = app::repository_cell(&server, &repo)?;
+    let get = async |id| {
+        app::query_output(
+            routed
+                .client
+                .query::<cell::Get>(routed.target, None, id)
+                .await,
+        )
+    };
+    if let Some((_, row)) = get(input.request_id).await?
+        && row.id == connection
+    {
+        return Ok(Json(json!({"queued":true})));
+    }
+    let (run, row) = get(previous).await?.ok_or(Error::NotFound)?;
+    let pipeline = row.pipeline().ok_or(Error::NotFound)?;
+    if row.id != connection || server.pipelines.binding(repo.id, pipeline).is_none() {
+        return Err(Error::NotFound);
+    }
+    let Some(live) = transport::live_head(&server, &repo, run.target.pull).await? else {
+        return Err(Error::Conflict);
+    };
+    if live.head != run.target.oid || Some(&live.base) != run.target.base.as_ref() {
+        return Err(Error::Conflict);
+    }
+    let retried = app::command_output(
+        routed
+            .client
+            .command::<cell::Retry>(
+                routed.target,
+                app::mutation_identity()?,
+                cell::RetryInput {
+                    connection,
+                    previous,
+                    request: input.request_id,
+                },
+            )
+            .await,
+    )?;
+    if !retried {
+        return Err(Error::Conflict);
+    }
+    Ok(Json(json!({"queued":true})))
+}
+
+async fn sweep(
+    server: &Server,
+    repo: &Repository,
+    before: Option<String>,
+) -> Result<Option<String>> {
+    let rows = connections(server, repo).await?;
+    let rows: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row.pipeline()
+                .is_some_and(|pipeline| server.pipelines.binding(repo.id, pipeline).is_some())
+        })
+        .collect();
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let routed = app::repository_cell(server, repo)?;
+    let page = app::query_output(
+        routed
+            .client
+            .query::<ListPulls>(
+                routed.target,
+                None,
+                SearchInput {
+                    before,
+                    query: Some("is:open".into()),
+                    limit: 20,
+                    ..Default::default()
+                },
+            )
+            .await,
+    )?;
+    stream::iter(page.items).for_each_concurrent(4, |item| {
+        let rows = &rows;
+        async move {
+            let result: Result<()> = async {
+                let Some(live) = transport::live_head(server, repo, item.number).await? else {
+                    return Ok(());
+                };
+                for row in rows {
+                    advance(server, repo, row, cell::Target {
+                        connection: row.id, pull: item.number, oid: live.head.clone(), base: Some(live.base.clone()),
+                    }).await?;
+                }
+                Ok(())
+            }.await;
+            if let Err(error) = result {
+                tracing::warn!(repository = %repo.id, pull = item.number, %error, "Pipeline run reconciliation deferred");
+            }
+        }
+    }).await;
+    Ok(page.next)
+}
+
+pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
+    let mut cursors = BTreeMap::new();
+    let mut interval = tokio::time::interval(INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = server.cancellation.cancelled() => return Ok(()),
+            _ = interval.tick() => {}
+        }
+        let repositories: std::collections::BTreeSet<_> = server
+            .pipelines
+            .bindings
+            .iter()
+            .map(|binding| binding.repository)
+            .collect();
+        for id in repositories {
+            let Some(repo) = server.repositories.by_id(id) else {
+                continue;
+            };
+            let before = cursors.remove(&id);
+            let result = tokio::select! {
+                () = server.cancellation.cancelled() => return Ok(()),
+                result = sweep(&server, &repo, before) => result,
+            };
+            match result {
+                Ok(Some(next)) => {
+                    cursors.insert(id, next);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(repository = %id, %error, "Pipeline repository reconciliation deferred")
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

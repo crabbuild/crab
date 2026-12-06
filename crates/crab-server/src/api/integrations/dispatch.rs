@@ -36,7 +36,7 @@ pub(super) fn fetch_secret(
     repository: Uuid,
     connection: &stored::Connection,
 ) -> Result<Option<String>> {
-    let Some(config) = connection.dispatch.as_ref() else {
+    let Some(config) = connection.dispatch() else {
         return Ok(None);
     };
     let mac = fetch_mac(root, repository, connection, config.id)?;
@@ -87,13 +87,16 @@ pub(super) async fn authorize_report(
     row: &stored::Connection,
     run: &WorkflowRun,
 ) -> Result<Option<(String, Uuid)>> {
-    let Some(config) = &row.dispatch else {
+    let Some(workflow) = row.workflow() else {
+        return Ok(None);
+    };
+    let Some(config) = &workflow.dispatch else {
         return Ok(None);
     };
     let github = server
         .github_actions
         .as_ref()
-        .filter(|github| github.permits(repo.id, row, config))
+        .filter(|github| github.permits(repo.id, workflow, config))
         .ok_or(Error::CommitNotFound)?;
     let Some((oid, id)) = run
         .display_title
@@ -106,7 +109,7 @@ pub(super) async fn authorize_report(
     let id = Uuid::parse_str(id).map_err(|_| Error::CommitNotFound)?;
     let commit = statuses::parse_oid(oid)?;
     if commit.to_string() != oid
-        || run.head_repository.as_ref().map(|head| head.id) != Some(row.github_repository)
+        || run.head_repository.as_ref().map(|head| head.id) != Some(workflow.github_repository)
         || run.head_branch.as_deref() != Some(config.branch.as_str())
     {
         return Err(Error::CommitNotFound);
@@ -169,10 +172,13 @@ pub(in crate::api) async fn start_required(
         if dispatch.as_ref().is_some_and(|state| !state.ready(now)) {
             continue;
         }
-        let Some(config) = &row.dispatch else {
+        let Some(workflow) = row.workflow() else {
             continue;
         };
-        if !github.permits(repo.id, &row, config) {
+        let Some(config) = &workflow.dispatch else {
+            continue;
+        };
+        if !github.permits(repo.id, workflow, config) {
             continue;
         }
         let commit = statuses::parse_oid(oid)?;
@@ -207,7 +213,7 @@ pub(in crate::api) async fn start_required(
         );
         let launched = tokio::select! {
             () = cancel.cancelled() => return Ok(()),
-            outcome = github.launch(&row, config, &reserved, oid, &source) => outcome,
+            outcome = github.launch(workflow, config, &reserved, oid, &source) => outcome,
         };
         let run = match launched {
             Ok(run) => Some(run),
@@ -238,7 +244,7 @@ pub(in crate::api) async fn view(
 ) -> Result<Vec<Value>> {
     let rows = connections(server, repo).await?;
     let mut results = vec![];
-    for row in rows.into_iter().filter(|row| row.dispatch.is_some()) {
+    for row in rows.into_iter().filter(|row| row.dispatch().is_some()) {
         let Some(Current {
             connection,
             dispatch: Some(state),
@@ -246,7 +252,7 @@ pub(in crate::api) async fn view(
         else {
             continue;
         };
-        let Some(config) = connection.dispatch else {
+        let Some(config) = connection.dispatch() else {
             continue;
         };
         let run_url = state
@@ -299,10 +305,12 @@ async fn checkout(
     if dispatch.id != id
         || dispatch.failed
         || !server.github_actions.as_ref().is_some_and(|github| {
-            connection
-                .dispatch
-                .as_ref()
-                .is_some_and(|config| github.permits(repo.id, &connection, config))
+            connection.workflow().is_some_and(|workflow| {
+                workflow
+                    .dispatch
+                    .as_ref()
+                    .is_some_and(|config| github.permits(repo.id, workflow, config))
+            })
         })
         || fetch_mac(root, repo.id, &connection, dispatch.generation)?
             .verify_slice(token.as_bytes())

@@ -15,43 +15,54 @@ async fn buildkite_runs_the_crab_head_and_reports_an_advisory_review() {
     let provider = Router::new().route("/builds", post(
         |State(requests): State<Arc<Mutex<Vec<Value>>>>, Json(request): Json<Value>| async move {
             let revision = request["env"]["CRAB_HEAD_SHA"].clone();
-            let dispatch = request["meta_data"][DISPATCH_KEY].clone();
+            let dispatch = request["meta_data"]["crab-dispatch"].clone();
             let mut requests = requests.lock().await;
             let number = requests.len() + 1;
             requests.push(request);
             Json(json!({
                 "number":number,"source":"api","state":"passed","pipeline":{"id":PIPELINE},
                 "commit":CONTROL_SHA,"branch":"main",
-                "meta_data":{(DISPATCH_KEY):dispatch,(TESTED_SHA_KEY):revision},
+                "meta_data":{"crab-dispatch":dispatch,"crab-tested-sha":revision},
             }))
         },
     )).with_state(Arc::clone(&requests));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let builds = format!("http://{}/builds", listener.local_addr().unwrap());
     let provider_task = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
-    let h = Harness::with_buildkite(Box::new(move |repo| Buildkite {
-        bindings: vec![Binding {
-            config: crate::BuildkiteBinding {
+    let h = Harness::with_pipelines(Box::new(move |repo| {
+        let config = crate::BuildkiteBinding {
+            id: BINDING,
+            crab_repository: repo,
+            organization: "org".into(),
+            pipeline: "ci".into(),
+            pipeline_id: PIPELINE,
+            branch: "main".into(),
+            commit: CONTROL_SHA.into(),
+            token_file: Default::default(),
+        };
+        Pipelines {
+            bindings: vec![Binding {
                 id: BINDING,
-                crab_repository: repo,
-                organization: "org".into(),
-                pipeline: "ci".into(),
-                pipeline_id: PIPELINE,
-                branch: "main".into(),
-                commit: CONTROL_SHA.into(),
-                token_file: Default::default(),
-            },
-            client: reqwest::Client::new(),
-            token: "fixture-only".into(),
-            builds,
-            revision: [42; 32],
-        }],
+                repository: repo,
+                revision: [42; 32],
+                adapter: Box::new(buildkite::Buildkite::fixture(config, builds)),
+            }],
+        }
     }))
     .await;
     let alice = h.login().await;
     let id = Uuid::now_v7();
-    let data = json!({"kind":"connect_buildkite","id":id,"name":"CI",
-        "installation":{"binding":BINDING,"review":true}});
+    // The provider must match the operator binding, and only a reviewer can review.
+    for (provider, reviewer) in [("github_actions", "coderabbit"), ("buildkite", "buildkite")] {
+        let refused = json!({"kind":"connect_pipeline","id":id,"name":"CI",
+            "pipeline":{"provider":provider,"binding":BINDING,"reviewer":reviewer}});
+        let refused = h
+            .write(reqwest::Method::POST, SETTINGS, &alice, refused)
+            .await;
+        assert!(refused.status().is_client_error(), "{provider} {reviewer}");
+    }
+    let data = json!({"kind":"connect_pipeline","id":id,"name":"CI",
+        "pipeline":{"provider":"buildkite","binding":BINDING,"reviewer":"coderabbit"}});
     let connected: Value = h
         .write(reqwest::Method::POST, SETTINGS, &alice, data)
         .await
@@ -241,14 +252,70 @@ async fn buildkite_runs_the_crab_head_and_reports_an_advisory_review() {
 }
 
 #[test]
-fn buildkite_skips_are_distinct_from_success() {
-    assert_eq!(
-        state("passed"),
-        (CheckStatus::Completed, Some(CheckConclusion::Success))
-    );
-    assert_eq!(
-        state("skipped"),
-        (CheckStatus::Completed, Some(CheckConclusion::Skipped))
-    );
-    assert_eq!(state("blocked"), (CheckStatus::InProgress, None));
+fn only_a_confirmed_exact_checkout_can_pass() {
+    let head = "a".repeat(40);
+    let run = |build: Option<u64>, attempts: u8| -> cell::Run {
+        serde_json::from_value(json!({
+            "id":Uuid::nil(), "credential":Uuid::nil(), "created_at":0, "action_at":0,
+            "target":{"connection":Uuid::nil(), "pull":1, "oid":head, "base":null},
+            "build":build, "attempts":attempts, "check":null, "review_digest":null,
+        }))
+        .unwrap()
+    };
+    let other = "b".repeat(40);
+    let observed = |conclusion, tested: Option<&str>| -> std::result::Result<_, ProviderError> {
+        Ok(Observed {
+            number: 7,
+            status: CheckStatus::Completed,
+            conclusion: Some(conclusion),
+            tested: tested.map(str::to_owned),
+        })
+    };
+    use CheckConclusion::*;
+    for (run, observed, expected) in [
+        (
+            run(None, 1),
+            observed(Success, Some(head.as_str())),
+            (Some(7), Some(Success)),
+        ),
+        (
+            run(None, 1),
+            observed(Success, Some(other.as_str())),
+            (Some(7), Some(ActionRequired)),
+        ),
+        (
+            run(None, 1),
+            observed(Success, None),
+            (Some(7), Some(ActionRequired)),
+        ),
+        (
+            run(None, 1),
+            observed(Failure, None),
+            (Some(7), Some(Failure)),
+        ),
+        (
+            run(Some(3), 1),
+            Err(ProviderError::Rejected),
+            (Some(3), Some(ActionRequired)),
+        ),
+        (
+            run(None, MAX_UNCONFIRMED),
+            Err(ProviderError::Unconfirmed),
+            (None, Some(ActionRequired)),
+        ),
+        (
+            run(Some(3), MAX_UNCONFIRMED),
+            Err(ProviderError::Unconfirmed),
+            (Some(3), None),
+        ),
+        (run(None, 1), Err(ProviderError::Unconfirmed), (None, None)),
+    ] {
+        let outcome = outcome(Provider::Buildkite, &run, observed);
+        assert_eq!(
+            (outcome.build, outcome.conclusion),
+            expected,
+            "{}",
+            outcome.summary
+        );
+    }
 }

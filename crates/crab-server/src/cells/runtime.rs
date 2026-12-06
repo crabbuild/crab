@@ -403,7 +403,7 @@ pub(crate) async fn test_node_with_application(
         auth: None,
         downloads: None,
         github_actions: None,
-        buildkite: Default::default(),
+        pipelines: Default::default(),
         notification_email: None,
         outbound_webhooks: vec![],
         s3_gateway: None,

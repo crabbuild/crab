@@ -15,15 +15,8 @@ import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { short } from "@/lib/format";
+import { providerName, type IntegrationProvider } from "@/lib/integrations";
 import { useState } from "react";
-
-function providerLabel(provider: string) {
-  return provider === "buildkite"
-    ? "Buildkite"
-    : provider === "coderabbit"
-      ? "CodeRabbit"
-      : "GitHub Actions";
-}
 
 type CheckStatus = "queued" | "in_progress" | "completed";
 type CheckConclusion =
@@ -68,7 +61,7 @@ interface CheckRun {
   details_url: string | null;
   output_title: string;
   author: string;
-  provider?: "crab" | "github_actions" | "buildkite" | "coderabbit";
+  provider?: "crab" | IntegrationProvider;
   version: number;
   started_at: number | null;
   completed_at: number | null;
@@ -256,7 +249,7 @@ export function CheckRuns({
                         <strong>{run.name}</strong>
                         <small>{label(run)}</small>
                         {run.provider && run.provider !== "crab" && (
-                          <small>{providerLabel(run.provider)}</small>
+                          <small>{providerName(run.provider)}</small>
                         )}
                       </span>
                     </Link>
@@ -371,7 +364,7 @@ function CheckRunDetail({
           <h3>{run.name}</h3>
           {run.provider && run.provider !== "crab" && (
             <p className="text-sm font-medium">
-              Provider · {providerLabel(run.provider)}
+              Provider · {providerName(run.provider)}
             </p>
           )}
           <p className="muted">

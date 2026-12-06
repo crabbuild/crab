@@ -14,6 +14,7 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
+import { providerName } from "@/lib/integrations";
 import { repoHref } from "@/lib/repository-route";
 import type { Connection } from "./integrations";
 
@@ -45,8 +46,10 @@ export function IntegrationDeliveries({
   csrf: string;
 }) {
   const [open, setOpen] = useState(false);
-  const buildkite = connection.provider === "buildkite";
-  const label = buildkite ? "Recent builds" : "Recent deliveries";
+  // Pipelines record Crab-started runs; workflows record accepted webhooks.
+  const pipeline = !!connection.pipeline;
+  const provider = providerName(connection.provider);
+  const label = pipeline ? "Recent runs" : "Recent deliveries";
   const path = endpoint(
     repo,
     `settings/integrations/${encodeURIComponent(connection.id)}/deliveries`,
@@ -58,7 +61,7 @@ export function IntegrationDeliveries({
   async function rerun(item: Delivery) {
     const path = endpoint(
       repo,
-      `settings/integrations/${connection.id}/builds/${item.id}/retry`,
+      `settings/integrations/${connection.id}/runs/${item.id}/retry`,
     );
     const accepted = await mutation.run<{ queued: boolean }>(path, "POST", {
       request_id: receipt({ id: item.id }),
@@ -81,9 +84,9 @@ export function IntegrationDeliveries({
         <DialogHeader className="pr-6">
           <DialogTitle>{label}</DialogTitle>
           <DialogDescription>
-            {buildkite
-              ? "The latest Buildkite dispatches and results"
-              : "The latest accepted GitHub Actions reports"}{" "}
+            {pipeline
+              ? `The latest ${provider} dispatches and results`
+              : `The latest accepted ${provider} reports`}{" "}
             for {connection.name}.
           </DialogDescription>
         </DialogHeader>
@@ -95,7 +98,7 @@ export function IntegrationDeliveries({
             disabled={request.loading}
             onClick={request.retry}
           >
-            {buildkite ? "Refresh builds" : "Refresh deliveries"}
+            {pipeline ? "Refresh runs" : "Refresh deliveries"}
           </Button>
         )}
         <Failure message={mutation.error} />
@@ -143,7 +146,7 @@ export function IntegrationDeliveries({
                           {item.oid}
                         </Link>
                       </dd>
-                      <dt>{buildkite ? "Dispatch ID" : "Delivery ID"}</dt>
+                      <dt>{pipeline ? "Dispatch ID" : "Delivery ID"}</dt>
                       <dd className="break-all font-mono">{item.id}</dd>
                     </dl>
                     {item.can_retry && !repo.archived && (
@@ -159,9 +162,7 @@ export function IntegrationDeliveries({
                     )}
                     {item.details_url && (
                       <a href={item.details_url} className="w-fit underline">
-                        {buildkite
-                          ? "Open Buildkite run"
-                          : "Open GitHub Actions run"}
+                        Open {provider} run
                       </a>
                     )}
                   </li>
@@ -169,7 +170,7 @@ export function IntegrationDeliveries({
               </ul>
             ) : (
               <p className="text-muted-foreground">
-                {buildkite ? "No builds yet." : "No accepted deliveries yet."}
+                {pipeline ? "No runs yet." : "No accepted deliveries yet."}
               </p>
             )
           }

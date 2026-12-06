@@ -82,7 +82,7 @@ fn load(context: &Transaction<'_>, key: &Key) -> crate::cells::Result<Option<Cur
     else {
         return Ok(None);
     };
-    let Some(config) = &connection.dispatch else {
+    let Some(config) = connection.dispatch() else {
         return Ok(None);
     };
     let dispatch = context
@@ -133,8 +133,7 @@ impl Mutation for Reserve {
         };
         if settings::archived(context)?
             || current.connection.credential != input.credential
-            || current.connection.dispatch.as_ref().map(|config| config.id)
-                != Some(input.generation)
+            || current.connection.dispatch().map(|config| config.id) != Some(input.generation)
             || input.id.is_nil()
         {
             return Ok(Rejected(None));

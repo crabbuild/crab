@@ -20,23 +20,24 @@ use super::{
 use crate::{
     app::{self, Error, Result},
     auth::Principal,
-    cells::repository::integrations as stored,
+    cells::repository::integrations::{self as stored, Reviewer},
     repository::Repository,
     server::Server,
 };
 
-pub(crate) mod buildkite;
 pub(super) mod dispatch;
 mod github;
 mod outbound;
 #[cfg(test)]
 mod outbound_tests;
+pub(crate) mod pipelines;
 mod webhook;
 pub(crate) use dispatch::ci_git_path;
 pub(crate) use github::GitHubActions;
+pub(crate) use pipelines::Pipelines;
 
 pub(crate) fn webhook_path(method: &axum::http::Method, path: &str) -> bool {
-    webhook::webhook_path(method, path) || buildkite::machine_path(method, path)
+    webhook::webhook_path(method, path) || pipelines::machine_path(method, path)
 }
 use webhook::{APP_WEBHOOK, WorkflowRun, one_header};
 
@@ -54,12 +55,12 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
             get(delivery_history),
         )
         .route(
-            "/api/repos/{owner}/{name}/settings/integrations/{connection}/builds/{run}/retry",
-            axum::routing::post(buildkite::retry).layer(DefaultBodyLimit::max(2048)),
+            "/api/repos/{owner}/{name}/settings/integrations/{connection}/runs/{run}/retry",
+            axum::routing::post(pipelines::retry).layer(DefaultBodyLimit::max(2048)),
         )
         .merge(webhook::routes())
         .merge(dispatch::routes())
-        .merge(buildkite::routes())
+        .merge(pipelines::routes())
         .merge(outbound::routes())
         .route_layer(middleware::from_fn_with_state(server, app::admit))
 }
@@ -88,11 +89,13 @@ pub(super) async fn candidate_mirror_ref(
     commit: gix_hash::ObjectId,
     queued: bool,
 ) -> Result<Option<String>> {
+    // Queue dispatch and pipelines check out the candidate themselves. Only
+    // push-triggered workflows need its mirror branch.
     if queued
-        && !connections(server, repo)
-            .await?
-            .iter()
-            .any(|row| row.dispatch.is_none() && row.buildkite.is_none())
+        && !connections(server, repo).await?.iter().any(|row| {
+            row.workflow()
+                .is_some_and(|workflow| workflow.dispatch.is_none())
+        })
     {
         return Ok(None);
     }
@@ -108,10 +111,10 @@ async fn mirror_ref(
     prefix: &str,
 ) -> Result<Option<String>> {
     if shared_key(server).is_none()
-        || connections(server, repo)
+        || !connections(server, repo)
             .await?
             .iter()
-            .all(|row| row.buildkite.is_some())
+            .any(|row| row.workflow().is_some())
     {
         return Ok(None);
     }
@@ -139,33 +142,37 @@ fn app_bound(server: &Server, repository: Uuid, github_repository: u64, workflow
 }
 
 fn view(server: &Server, repo: &Repository, connection: &stored::Connection) -> Value {
-    let origin = server
-        .auth
-        .as_ref()
-        .map(|auth| auth.origin())
-        .unwrap_or_default();
-    if let Some(installation) = &connection.buildkite {
-        let label = server.buildkite.label(repo.id, installation);
-        return json!({
-            "id": connection.id, "name":connection.name, "provider":"buildkite",
-            "pipeline":label, "buildkite_binding":installation.binding, "app_managed":false, "app_bound":false, "url":"",
-            "credential_version": connection.credential, "review":installation.review,
-        });
-    }
-    let managed = connection.app_managed();
-    let path = if managed {
-        APP_WEBHOOK.into()
-    } else {
-        format!("/webhooks/github-actions/{}/{}", repo.id, connection.id)
+    let mut view = match &connection.source {
+        stored::Source::Pipeline(pipeline) => json!({"pipeline":{
+            "binding":pipeline.binding, "label":server.pipelines.label(repo.id, pipeline),
+            "reviewer":pipeline.reviewer,
+        }}),
+        stored::Source::Workflow(workflow) => {
+            let origin = server
+                .auth
+                .as_ref()
+                .map(|auth| auth.origin())
+                .unwrap_or_default();
+            let managed = workflow.app_managed();
+            let path = if managed {
+                APP_WEBHOOK.into()
+            } else {
+                format!("/webhooks/github-actions/{}/{}", repo.id, connection.id)
+            };
+            json!({
+                "github_repository":workflow.github_repository, "workflow":workflow.id,
+                "dispatch":workflow.dispatch,
+                "app_managed": managed,
+                "app_bound": app_bound(server, repo.id, workflow.github_repository, workflow.id),
+                "url": format!("{origin}{path}"),
+            })
+        }
     };
-    json!({
-        "id":connection.id, "name":connection.name, "provider":"github_actions", "github_repository":connection.github_repository,
-        "workflow":connection.workflow, "credential_version":connection.credential,
-        "dispatch":connection.dispatch,
-        "app_managed": managed,
-        "app_bound": app_bound(server, repo.id, connection.github_repository, connection.workflow),
-        "url": format!("{origin}{path}"),
-    })
+    view["id"] = json!(connection.id);
+    view["name"] = json!(connection.name);
+    view["provider"] = json!(connection.provider());
+    view["credential_version"] = json!(connection.credential);
+    view
 }
 
 async fn settings(
@@ -187,7 +194,8 @@ async fn settings(
         .map(|row| view(&server, &repo, row))
         .collect::<Vec<_>>();
     Ok(Json(
-        json!({"available": shared_key(&server).is_some(), "items": items, "buildkite":server.buildkite.options(repo.id)}),
+        json!({"available": shared_key(&server).is_some(), "items": items,
+            "pipelines": server.pipelines.options(repo.id), "reviewers": Reviewer::ALL}),
     ))
 }
 
@@ -268,7 +276,7 @@ async fn edit(
     let key = shared_key(&server);
     if key.is_none() && !matches!(&change, stored::Change::Disconnect { .. }) {
         return Err(Error::Invalid(
-            "GitHub Actions requires a shared authentication state key",
+            "CI connections require a shared authentication state key",
         ));
     }
     if !app::membership(&server, &principal, &repo)
@@ -287,13 +295,12 @@ async fn edit(
     {
         *app_managed = app_bound(&server, repo.id, *github_repository, *workflow);
     }
-    if let stored::Change::ConnectBuildkite { installation, .. } = &mut change {
-        installation.revision = server
-            .buildkite
-            .revision(repo.id, installation.binding)
-            .ok_or(Error::Invalid(
-                "The server operator must authorize this Buildkite pipeline",
-            ))?;
+    if let stored::Change::ConnectPipeline { pipeline, .. } = &mut change
+        && !server.pipelines.authorize(repo.id, pipeline)
+    {
+        return Err(Error::Invalid(
+            "The server operator must authorize this pipeline",
+        ));
     }
     let dispatch_edit = matches!(&change, stored::Change::Dispatch { .. });
     if let stored::Change::Dispatch {
@@ -315,7 +322,8 @@ async fn edit(
             .into_iter()
             .find(|connection| connection.id == *id)
             .ok_or(Error::NotFound)?;
-        if !github.permits(repo.id, &connection, config) {
+        let workflow = connection.workflow().ok_or(Error::NotFound)?;
+        if !github.permits(repo.id, workflow, config) {
             return Err(Error::Invalid(
                 "The server operator must authorize this GitHub workflow and branch for this repository",
             ));
@@ -330,19 +338,19 @@ async fn edit(
     match outcome {
         stored::Changed::Saved(row) => {
             let key = key.ok_or(Error::CellContract("CI credential root is missing"))?;
-            if row.buildkite.is_some() {
-                let (checkout, review) = buildkite::credentials(key, repo.id, &row)?;
+            let Some(workflow) = row.workflow() else {
+                let (checkout, review) = pipelines::credentials(key, repo.id, &row)?;
                 return Ok(Json(json!({
                     "connection":view(&server, &repo, &row),
                     "fetch_token":checkout, "review_token":review,
                 })));
-            }
+            };
             let fetch_token = dispatch::fetch_secret(key, repo.id, &row)?;
             let mut result = json!({"connection":view(&server, &repo, &row)});
             if let Some(token) = fetch_token {
                 result["fetch_token"] = json!(token);
             }
-            if !dispatch_edit && !row.app_managed() {
+            if !dispatch_edit && !workflow.app_managed() {
                 result["secret"] = json!(secret(key, repo.id, &row));
             }
             Ok(Json(result))
@@ -351,7 +359,7 @@ async fn edit(
         stored::Changed::Conflict => Err(Error::Conflict),
         stored::Changed::NotFound => Err(Error::NotFound),
         stored::Changed::AtCapacity => Err(Error::Invalid(
-            "A repository can connect at most 16 workflows",
+            "A repository can have at most 16 CI connections",
         )),
         stored::Changed::Archived => Err(Error::Archived),
     }

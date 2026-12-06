@@ -24,7 +24,7 @@ pub struct Config {
     pub downloads: Option<DownloadConfig>,
     pub github_actions: Option<GitHubActionsConfig>,
     #[serde(default)]
-    pub buildkite: Vec<BuildkiteBinding>,
+    pub pipelines: Vec<PipelineBinding>,
     pub notification_email: Option<NotificationEmailConfig>,
     #[serde(default)]
     pub outbound_webhooks: Vec<WebhookDestination>,
@@ -68,7 +68,29 @@ pub struct NotificationEmailConfig {
     pub api_key_file: PathBuf,
 }
 
-/// One trusted Buildkite pipeline available to a repository administrator.
+/// One trusted CI pipeline available to a repository administrator.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "provider", rename_all = "snake_case")]
+pub enum PipelineBinding {
+    Buildkite(BuildkiteBinding),
+}
+
+impl PipelineBinding {
+    /// Binding ID and the Crab repository whose administrators may connect it.
+    pub(crate) fn scope(&self) -> (uuid::Uuid, uuid::Uuid) {
+        match self {
+            Self::Buildkite(binding) => (binding.id, binding.crab_repository),
+        }
+    }
+
+    fn valid(&self) -> bool {
+        match self {
+            Self::Buildkite(binding) => binding.valid(),
+        }
+    }
+}
+
+/// A Buildkite pipeline that Crab starts on a pinned control commit.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BuildkiteBinding {
@@ -80,6 +102,30 @@ pub struct BuildkiteBinding {
     pub branch: String,
     pub commit: String,
     pub token_file: PathBuf,
+}
+
+impl BuildkiteBinding {
+    fn valid(&self) -> bool {
+        !self.pipeline_id.is_nil()
+            && [&self.organization, &self.pipeline]
+                .into_iter()
+                .all(|name| {
+                    !name.is_empty()
+                        && name.len() <= 100
+                        && name
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                })
+            && self.branch.len() <= 255
+            && crab_git::validate_push_refname(&format!("refs/heads/{}", self.branch)).is_ok()
+            && self.commit.len() == 40
+            && self
+                .commit
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            && self.commit.bytes().any(|byte| byte != b'0')
+            && !self.token_file.as_os_str().is_empty()
+    }
 }
 
 /// Credentials and route bindings for the operator-managed GitHub App.
@@ -349,43 +395,19 @@ impl Config {
                 ));
             }
         }
-        if !self.buildkite.is_empty() {
+        if !self.pipelines.is_empty() {
             let mut bindings = HashSet::new();
             if self
                 .auth
                 .as_ref()
                 .is_none_or(|auth| auth.state_key_file.is_none())
-                || !self.buildkite.iter().all(|binding| {
-                    !binding.id.is_nil()
-                        && bindings.insert(binding.id)
-                        && !binding.crab_repository.is_nil()
-                        && !binding.pipeline_id.is_nil()
-                        && [&binding.organization, &binding.pipeline]
-                            .into_iter()
-                            .all(|name| {
-                                !name.is_empty()
-                                    && name.len() <= 100
-                                    && name
-                                        .bytes()
-                                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                            })
-                        && binding.branch.len() <= 255
-                        && crab_git::validate_push_refname(&format!(
-                            "refs/heads/{}",
-                            binding.branch
-                        ))
-                        .is_ok()
-                        && binding.commit.len() == 40
-                        && binding
-                            .commit
-                            .bytes()
-                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                        && binding.commit.bytes().any(|byte| byte != b'0')
-                        && !binding.token_file.as_os_str().is_empty()
+                || !self.pipelines.iter().all(|binding| {
+                    let (id, repository) = binding.scope();
+                    !id.is_nil() && bindings.insert(id) && !repository.is_nil() && binding.valid()
                 })
             {
                 return Err(Error::Config(
-                    "Buildkite requires a shared auth state key and unique, exact pipeline bindings",
+                    "CI pipelines require a shared auth state key and unique, exact bindings",
                 ));
             }
         }

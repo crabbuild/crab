@@ -14,7 +14,7 @@ use crate::{
     git,
 };
 
-const PREFIX: &str = "/ci/buildkite/";
+pub(super) const PREFIX: &str = "/ci/runs/";
 type Address = (Uuid, Uuid, String);
 
 pub(in crate::api::integrations) fn machine_path(method: &Method, path: &str) -> bool {
@@ -41,15 +41,15 @@ pub(in crate::api::integrations) fn machine_path(method: &Method, path: &str) ->
 pub(in crate::api::integrations) fn routes() -> Router<Arc<Server>> {
     Router::new()
         .route(
-            "/ci/buildkite/{repository}/{run}/{checkout}/info/refs",
+            "/ci/runs/{repository}/{run}/{checkout}/info/refs",
             get(advertise),
         )
         .route(
-            "/ci/buildkite/{repository}/{run}/{checkout}/git-upload-pack",
+            "/ci/runs/{repository}/{run}/{checkout}/git-upload-pack",
             post(fetch).layer(DefaultBodyLimit::max(git::MAX_BODY_BYTES)),
         )
         .route(
-            "/ci/buildkite/{repository}/{run}/review",
+            "/ci/runs/{repository}/{run}/review",
             post(review).layer(DefaultBodyLimit::max(256 * 1024)),
         )
 }
@@ -62,7 +62,7 @@ fn key(
 ) -> Result<Hmac<Sha256>> {
     let mut mac =
         Hmac::<Sha256>::new_from_slice(root).map_err(|_| Error::CellContract("Invalid CI key"))?;
-    mac.update(b"crab buildkite v1\0");
+    mac.update(b"crab pipeline v1\0");
     mac.update(repo.as_bytes());
     mac.update(row.id.as_bytes());
     mac.update(row.credential.as_bytes());
@@ -77,7 +77,10 @@ pub(in crate::api::integrations) fn credentials(
 ) -> Result<(String, Option<String>)> {
     let checkout =
         crate::api::encode_hex(&key(root, repo, row, b"checkout")?.finalize().into_bytes());
-    let review = if row.buildkite.as_ref().is_some_and(|value| value.review) {
+    let review = if row
+        .pipeline()
+        .is_some_and(|pipeline| pipeline.reviewer.is_some())
+    {
         Some(crate::api::encode_hex(
             &key(root, repo, row, b"review")?.finalize().into_bytes(),
         ))
@@ -153,14 +156,14 @@ async fn authorized(
             .await,
     )?
     .ok_or(Error::NotFound)?;
-    let installation = row.buildkite.as_ref().ok_or(Error::NotFound)?;
+    let pipeline = row.pipeline().ok_or(Error::NotFound)?;
     key(root, repo.id, &row, scope)?
         .verify_slice(signature.as_bytes())
         .map_err(|_| Error::NotFound)?;
     let now = u64::try_from(crate::cells::unix_now_ms().map_err(Error::Cell)?)
         .map_err(|_| Error::CellContract("Cell clock is negative"))?;
     if now.saturating_sub(run.created_at) >= cell::RUN_MS
-        || server.buildkite.installed(repo.id, installation).is_none()
+        || server.pipelines.binding(repo.id, pipeline).is_none()
     {
         return Err(Error::NotFound);
     }
@@ -261,18 +264,17 @@ async fn review(
     let token =
         one_header(&headers, "authorization").and_then(|value| value.strip_prefix("Bearer "));
     let (repo, run, connection) = authorized(&server, repository, id, token, b"review").await?;
-    let installation = connection
-        .buildkite
-        .as_ref()
-        .filter(|row| row.review)
+    let pipeline = connection
+        .pipeline()
+        .filter(|pipeline| pipeline.reviewer.is_some())
         .ok_or(Error::NotFound)?;
     let binding = server
-        .buildkite
-        .installed(repo.id, installation)
+        .pipelines
+        .binding(repo.id, pipeline)
         .ok_or(Error::NotFound)?;
     let build = run.build.ok_or(Error::Conflict)?;
     let input: ReviewReport =
-        serde_json::from_slice(&body).map_err(|_| Error::Invalid("Invalid CodeRabbit report"))?;
+        serde_json::from_slice(&body).map_err(|_| Error::Invalid("Invalid review report"))?;
     let live = live_head(&server, &repo, run.target.pull)
         .await?
         .ok_or(Error::NotFound)?;
@@ -303,7 +305,7 @@ async fn review(
                     report: CheckReportInput {
                         status: checks::status_code(CheckStatus::Completed),
                         conclusion: Some(checks::conclusion_code(conclusion)),
-                        details_url: Some(binding.url(build)),
+                        details_url: Some(binding.adapter.url(build)),
                         output: checks::output_record(input.output),
                     },
                 },

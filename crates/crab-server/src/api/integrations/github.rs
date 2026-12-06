@@ -6,7 +6,7 @@ use serde_json::json;
 use url::Url;
 use uuid::Uuid;
 
-use super::stored::{Connection, dispatches};
+use super::stored::{Workflow, dispatches};
 use crate::GitHubActionsBinding;
 
 const API_VERSION: &str = "2026-03-10";
@@ -174,13 +174,13 @@ impl GitHubActions {
     pub(super) fn permits(
         &self,
         repository: Uuid,
-        connection: &Connection,
+        workflow: &Workflow,
         config: &dispatches::Configuration,
     ) -> bool {
         self.bindings.iter().any(|binding| {
             binding.crab_repository == repository
-                && binding.github_repository == connection.github_repository
-                && binding.workflow == connection.workflow
+                && binding.github_repository == workflow.github_repository
+                && binding.workflow == workflow.id
                 && binding.installation == config.installation
                 && binding.branch == config.branch
         })
@@ -270,7 +270,7 @@ impl GitHubActions {
 
     pub(super) async fn launch(
         &self,
-        connection: &Connection,
+        connection: &Workflow,
         config: &dispatches::Configuration,
         dispatch: &dispatches::Dispatch,
         oid: &str,
@@ -298,7 +298,7 @@ impl GitHubActions {
         if repository.id != connection.github_repository {
             return Err(Error::Rejected);
         }
-        let workflow = format!("repos/{slug}/actions/workflows/{}", connection.workflow);
+        let workflow = format!("repos/{slug}/actions/workflows/{}", connection.id);
         let actor = self.actor().await?;
         let expected_title = format!("Crab queue {oid} {}", dispatch.id);
         if dispatch.attempts > 1 {
@@ -323,7 +323,7 @@ impl GitHubActions {
                 .filter(|run| {
                     run.display_title == expected_title
                         && run.event == "workflow_dispatch"
-                        && run.workflow_id == connection.workflow
+                        && run.workflow_id == connection.id
                         && run.head_branch.as_deref() == Some(config.branch.as_str())
                 })
                 .map(|run| run.id)

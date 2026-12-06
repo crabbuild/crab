@@ -134,7 +134,7 @@ pub(super) async fn reconcile(
             .iter()
             .filter_map(|check| check.integration)
             .collect();
-        crate::api::buildkite::candidate(server, repo, pull.number, &commit, &required).await?;
+        crate::api::pipelines::candidate(server, repo, pull.number, &commit, &required).await?;
         crate::api::integrations::dispatch::start_required(
             server,
             repo,
