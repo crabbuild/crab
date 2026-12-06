@@ -43,16 +43,22 @@ fn next(context: &Transaction<'_>) -> Result<Option<(i64, Uuid)>> {
 }
 
 fn schedule(context: &Transaction<'_>) -> Result<()> {
-    context.set_alarm(next(context)?.map(|(at, _)| at))
+    super::super::schedule_alarm(context)
+}
+
+pub(in crate::cells::organization) fn next_recovery(
+    context: &Transaction<'_>,
+) -> Result<Option<i64>> {
+    Ok(next(context)?.map(|(at, _)| at))
 }
 
 pub(in crate::cells) fn due(context: &Transaction<'_>) -> Result<Option<PendingIssue>> {
     let Some((at, id)) = next(context)? else {
-        context.set_alarm(None)?;
+        schedule(context)?;
         return Ok(None);
     };
     if at > context.now_ms() {
-        context.set_alarm(Some(at))?;
+        schedule(context)?;
         return Ok(None);
     }
     let mut saved = commands::Saved::load(context, id)?

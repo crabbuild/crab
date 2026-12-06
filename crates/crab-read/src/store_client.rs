@@ -6,6 +6,7 @@ use std::sync::{Arc, RwLock};
 use bytes::Bytes;
 use crab_cache::CacheKey;
 use crab_cache_store::{CachingStore, XorbReadHint, XorbReadMode};
+use crab_metadata::capsule_protocol::PointerCatalog;
 use crab_metadata::file_index_lookup::{
     FileIndexLookupSession, ShardLocation, SharedFileIndexLookup,
 };
@@ -54,6 +55,56 @@ pub trait XorbAvailability: Send + Sync {
 }
 
 const XORB_URL_PREFIX: &str = "crab-xorb://";
+const MAX_PROJECTED_SHARD_BYTES: u64 = 256 * 1024;
+const MAX_PROJECTED_XORB_HINTS: usize = 4096;
+
+pub(crate) struct ProjectionFile {
+    hash: MerkleHash,
+    size: u64,
+    shard: MerkleHash,
+    shard_size: u64,
+    xorb_sizes: HashMap<MerkleHash, u64>,
+    reader: tokio::sync::OnceCell<Arc<ShardReader>>,
+}
+
+impl ProjectionFile {
+    pub(crate) fn new(hash: MerkleHash, size: u64, selected: &PointerCatalog) -> Result<Self> {
+        let path = hash.hex();
+        let malformed = |reason: &str| ReadError::CorruptObject {
+            path: path.clone(),
+            reason: reason.into(),
+        };
+        let file = selected
+            .files()
+            .get(&path)
+            .ok_or(ReadError::UnauthorizedObject)?;
+        let shard = selected
+            .shards()
+            .get(file.shard_hash())
+            .ok_or_else(|| malformed("projection file has no captured shard"))?;
+        let parse_hash = |key: &str| {
+            MerkleHash::from_hex(key).map_err(|_| malformed("invalid captured dependency hash"))
+        };
+        let xorb_sizes = selected
+            .xorbs()
+            .iter()
+            .take(MAX_PROJECTED_XORB_HINTS)
+            .map(|(key, entry)| Ok((parse_hash(key)?, entry.encoded_size())))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            hash,
+            size,
+            shard: parse_hash(file.shard_hash())?,
+            shard_size: shard.encoded_size(),
+            xorb_sizes,
+            reader: tokio::sync::OnceCell::new(),
+        })
+    }
+
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+}
 
 /// Read-only Adapter implementing xet-core's `Client` trait.
 pub struct StoreClient {
@@ -63,6 +114,7 @@ pub struct StoreClient {
     file_index_lookup: Option<SharedFileIndexLookup>,
     shard_hints: SharedShardHints,
     captured_shard: tokio::sync::Mutex<Option<(ShardLocation, Arc<ShardReader>)>>,
+    projection_file: Option<Arc<ProjectionFile>>,
     metrics: Option<Arc<dyn ReadMetrics>>,
     availability: Option<Arc<dyn XorbAvailability>>,
     failures: Option<Arc<crate::error::OperationFailures>>,
@@ -88,6 +140,7 @@ impl StoreClient {
             file_index_lookup: None,
             shard_hints: Arc::new(RwLock::new(HashMap::new())),
             captured_shard: tokio::sync::Mutex::new(None),
+            projection_file: None,
             metrics: None,
             availability: None,
             failures: None,
@@ -168,6 +221,11 @@ impl StoreClient {
         self
     }
 
+    pub(crate) fn with_projection_file(mut self, file: Arc<ProjectionFile>) -> Self {
+        self.projection_file = Some(file);
+        self
+    }
+
     fn record_error(&self, error: ClientError) -> ClientError {
         match &self.failures {
             Some(failures) => failures.read_error(error),
@@ -199,6 +257,16 @@ impl StoreClient {
         &self,
         file_hash: &MerkleHash,
     ) -> ClientResult<Option<(Arc<ShardReader>, MerkleHash)>> {
+        if let Some(file) = &self.projection_file {
+            if file.hash != *file_hash {
+                return Err(self.map_read_error(ReadError::UnauthorizedObject));
+            }
+            let reader = self
+                .load_projected_shard(file)
+                .await
+                .map_err(|error| self.map_read_error(error))?;
+            return Ok(Some((reader, file.shard)));
+        }
         // A pointer hint alone cannot authorize an edge request or supply a size.
         if let Some(hint_hash) = self.shard_hint(file_hash)
             && !self.shard_uses_cdn(&hint_hash)
@@ -327,6 +395,10 @@ impl StoreClient {
         &self,
         file_hashes: &[MerkleHash],
     ) -> Result<Vec<Option<ShardLocation>>> {
+        if self.projection_file.is_some() {
+            // A single-file projection must never widen to a mutable lookup.
+            return Err(ReadError::UnauthorizedObject);
+        }
         if let Some(lookup) = &self.file_index_lookup {
             return lookup
                 .lookup_shards_batch(file_hashes)
@@ -352,6 +424,28 @@ impl StoreClient {
             .origin()
             .cdn_attempt(&self.router.shard_path(hash))
             .is_some()
+    }
+
+    async fn load_projected_shard(&self, file: &ProjectionFile) -> Result<Arc<ShardReader>> {
+        let path = self.router.shard_path(&file.shard);
+        tokio::select! {
+            biased;
+            () = self.cancellation.cancelled() => Err(ReadError::Cancelled),
+            result = async {
+                self.store.origin().check_cached_read(&path).await?;
+                let read = || async {
+                    let bytes = self.store.get_captured_shard(&path, file.shard, file.shard_size).await?;
+                    Ok(Arc::new(ShardReader::from_bytes(bytes, file.shard)))
+                };
+                // Retain small authenticated shard bodies within the bounded
+                // file cache. Larger shards still use the verified location.
+                if file.shard_size <= MAX_PROJECTED_SHARD_BYTES {
+                    file.reader.get_or_try_init(read).await.cloned()
+                } else {
+                    read().await
+                }
+            } => result,
+        }
     }
 
     async fn load_shard(&self, location: ShardLocation) -> Result<Arc<ShardReader>> {
@@ -822,11 +916,14 @@ impl Client for StoreClient {
             .iter()
             .map(|range| (range.start, range.end))
             .collect::<Vec<_>>();
-        let encoded_size = match &self.file_index_lookup {
-            Some(lookup) if self.store.origin().cdn_attempt(&xorb_path).is_some() => {
-                lookup.cached_xorb_encoded_size(&xorb_hash).await
+        let encoded_size = if self.store.origin().cdn_attempt(&xorb_path).is_some() {
+            match (&self.projection_file, &self.file_index_lookup) {
+                (Some(file), _) => file.xorb_sizes.get(&xorb_hash).copied(),
+                (_, Some(lookup)) => lookup.cached_xorb_encoded_size(&xorb_hash).await,
+                _ => None,
             }
-            _ => None,
+        } else {
+            None
         };
         let decoded = self.store
             .get_xorb_chunks_with_mode(&xorb_path, &xorb_hash, &ranges, self.xorb_read_mode,

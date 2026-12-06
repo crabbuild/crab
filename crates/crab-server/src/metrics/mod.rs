@@ -21,7 +21,7 @@ pub(crate) use webhooks::{WebhookAttemptStatus, WebhookHttpClass};
 
 const METHOD_COUNT: usize = 6;
 const OUTCOME_COUNT: usize = 7;
-const ADMISSION_COUNT: usize = 5;
+const ADMISSION_COUNT: usize = 7;
 const TRANSFER_REJECTION_COUNT: usize = 2;
 const PROJECTION_PROBE_RESULT_COUNT: usize = 3;
 const PROJECTION_PHASE_COUNT: usize = 1;
@@ -41,6 +41,8 @@ pub(crate) const ADMISSION_LABELS: [&str; ADMISSION_COUNT] = [
     "application",
     "maintenance",
     "bulk_read",
+    "dataset_page",
+    "dataset_projection",
 ];
 const TRANSFER_REJECTION_LABELS: [&str; TRANSFER_REJECTION_COUNT] = ["capacity", "coordination"];
 

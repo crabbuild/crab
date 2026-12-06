@@ -2,7 +2,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 mod artifact;
-pub use artifact::{ArtifactPointer, CapturedArtifact};
+pub use artifact::{ArtifactPointer, CapturedArtifact, ProjectedArtifact, ProjectionSession};
 mod buffer;
 mod chunk_page;
 pub use chunk_page::FileChunkPage;
@@ -28,7 +28,9 @@ use xet_runtime::utils::adjustable_semaphore::AdjustableSemaphore;
 use crab_metadata::file_index_lookup::SharedFileIndexLookup;
 use tokio_util::sync::CancellationToken;
 
-use crate::{ReadError, ReadMetrics, Result, StoreClient, XorbAvailability};
+use crate::{
+    ReadError, ReadMetrics, Result, StoreClient, XorbAvailability, store_client::ProjectionFile,
+};
 
 const HYDRATE_CONCURRENCY_TAG: &str = "crab-read";
 
@@ -88,20 +90,26 @@ impl ReadRuntimeBuilder {
     pub fn build(self) -> Result<ShardHydrator> {
         let concurrency = fixed_hydrate_concurrency(self.download_concurrency)?;
         let local = self.store.local_cache();
-        let directory = local.root().join("chunks");
-        let catalog = local.catalog().clone();
-        let chunk_cache = match crab_cache::XetChunkCacheHandle::open(&directory, catalog) {
-            Ok(handle) => Some(handle.cache),
-            Err(error) => {
-                tracing::warn!(
-                    family = "decoded-range",
-                    operation = "open",
-                    path = %directory.display(),
-                    recovery = "use-verified-origin",
-                    %error,
-                    "local cache unavailable"
-                );
-                None
+        let catalog = local.catalog();
+        let chunk_cache = if catalog.max_bytes() == Some(0) {
+            // No range can be read from a zero-budget disk cache. Opening it
+            // would still create and sync directories for each HTTP projection.
+            None
+        } else {
+            let directory = local.root().join("chunks");
+            match crab_cache::XetChunkCacheHandle::open(&directory, catalog.clone()) {
+                Ok(handle) => Some(handle.cache),
+                Err(error) => {
+                    tracing::warn!(
+                        family = "decoded-range",
+                        operation = "open",
+                        path = %directory.display(),
+                        recovery = "use-verified-origin",
+                        %error,
+                        "local cache unavailable"
+                    );
+                    None
+                }
             }
         };
         Ok(ShardHydrator {
@@ -117,6 +125,7 @@ impl ReadRuntimeBuilder {
             availability: self.availability,
             file_index_lookup: self.file_index_lookup,
             retention: None,
+            projection_file: None,
         })
     }
 }
@@ -133,6 +142,7 @@ pub struct ShardHydrator {
     availability: Option<Arc<dyn XorbAvailability>>,
     file_index_lookup: Option<SharedFileIndexLookup>,
     retention: Option<crab_coordination::read_retention_runtime::RetainedRead>,
+    projection_file: Option<Arc<ProjectionFile>>,
 }
 
 impl ShardHydrator {
@@ -419,8 +429,15 @@ impl ShardHydrator {
     where
         W: Write + Send + 'static,
     {
-        self.reconstruct_range_writer(ptr, range, |_| Ok(writer), file_index_lookup, cancel)
-            .await
+        self.reconstruct_range_writer(
+            ptr,
+            range,
+            |_| Ok(writer),
+            file_index_lookup,
+            cancel,
+            XorbReadMode::SelectiveCdn,
+        )
+        .await
     }
 
     async fn reconstruct_range_writer<W>(
@@ -430,6 +447,7 @@ impl ShardHydrator {
         open_writer: impl FnOnce(&CancellationToken) -> Result<W> + Send,
         file_index_lookup: Option<&SharedFileIndexLookup>,
         cancel: &CancellationToken,
+        mode: XorbReadMode,
     ) -> Result<u64>
     where
         W: Write + Send + 'static,
@@ -450,10 +468,7 @@ impl ShardHydrator {
         self.reconstruct_writer(
             ptr,
             open_writer,
-            Some((
-                FileRange::new(range.start, range.end),
-                XorbReadMode::SelectiveCdn,
-            )),
+            Some((FileRange::new(range.start, range.end), mode)),
             file_index_lookup,
             cancel,
         )
@@ -476,14 +491,15 @@ impl ShardHydrator {
 
     /// Prepare a verified content stream and its worker for a retained catalog.
     ///
-    /// The worker owns and closes the selected lookup. The caller must run and
-    /// drain it with the transfer's admission. Dropping the stream cancels it.
+    /// The worker closes an operation-owned lookup when present. The caller must
+    /// drain the worker with the transfer's admission.
     fn prepare_captured_range_stream(
         &self,
         pointer: &Pointer,
         range: std::ops::Range<u64>,
-        lookup: SharedFileIndexLookup,
+        lookup: Option<SharedFileIndexLookup>,
         cancel: &CancellationToken,
+        mode: XorbReadMode,
     ) -> Result<(ReconstructionStream, ReconstructionWork)> {
         let mut pointer = pointer.clone();
         // A pointer hint can name any shard in the physical store. The captured
@@ -492,7 +508,7 @@ impl ShardHydrator {
         let full = range == (0..pointer.size);
         let size = range.end.saturating_sub(range.start);
         let hash = pointer.file_hash;
-        let (stream, work) = stream::prepare(self, pointer, range, Some(lookup), cancel.clone())?;
+        let (stream, work) = stream::prepare(self, pointer, range, lookup, cancel.clone(), mode)?;
         Ok((verify_reconstruction_stream(stream, size, hash, full), work))
     }
 
@@ -614,6 +630,9 @@ impl ShardHydrator {
     ) -> StoreClient {
         let file_hash = MerkleHash::from(ptr.file_hash);
         let mut client = self.store_client();
+        if let Some(file) = &self.projection_file {
+            return client.with_projection_file(Arc::clone(file));
+        }
         if let Some(lookup) = file_index_lookup
             .cloned()
             .or_else(|| self.file_index_lookup.clone())
@@ -2280,6 +2299,16 @@ mod tests {
         super::ReadRuntimeBuilder::new(caching, layout, 2)
             .build()
             .expect("runtime")
+    }
+
+    #[test]
+    fn zero_disk_budget_leaves_the_decoded_cache_root_unopened() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("cache");
+        let hydrator = runtime(&root, 0);
+
+        assert!(hydrator.chunk_cache.is_none());
+        assert!(!root.exists());
     }
 
     #[cfg(unix)]

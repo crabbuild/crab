@@ -7,8 +7,8 @@ fn snapshot() -> RuntimeSnapshot {
         catalog_healthy: true,
         draining: false,
         receive_workers: 1,
-        admission_available: [16, 3, 8, 1, 12],
-        admission_capacity: [16, 4, 8, 2, 12],
+        admission_available: [16, 3, 8, 1, 12, 8, 2],
+        admission_capacity: [16, 4, 8, 2, 12, 8, 2],
     }
 }
 

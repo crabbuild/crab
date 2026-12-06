@@ -316,8 +316,7 @@ impl Tenants {
                     kind,
                     &Revision::Commit(located.commit),
                     &located.path,
-                    Method::GET,
-                    &headers,
+                    artifact_content::ContentRequest::immediate(Method::GET, &headers),
                 )
                 .await
                 .map_err(|error| response_error(error.into_response()))?;

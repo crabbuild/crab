@@ -1,0 +1,1227 @@
+use std::sync::Arc;
+
+use bytes::Bytes;
+use crab_metadata::capsule_protocol::PointerCatalog;
+use parquet::{
+    data_type::{ByteArray, ByteArrayType, Int64Type},
+    file::{
+        properties::WriterProperties, reader::FileReader, serialized_reader::SerializedFileReader,
+        writer::SerializedFileWriter,
+    },
+    schema::parser::parse_message_type,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::tests::{git, http::Harness, xet::publish_history};
+
+const MANIFEST: &[u8] = br#"{
+    "version": 1,
+    "configurations": [{"name":"default","splits":[
+        {"name":"train","files":["first.parquet","last.parquet"]},
+        {"name":"metadata","files":["store.sqlite"]}
+    ]}]
+}"#;
+
+const SHARDED_MANIFEST: &[u8] = br#"{"version":2,"configurations":[{"name":"default","splits":[{"name":"train","format":"parquet","schema":"schema.json","inventory":"inventory.json"}]}]}"#;
+const SHARDED_SCHEMA: &[u8] = br#"{"version":1,"equality":1,"fields":[
+    {"id":1,"name":"key","type":"int64","nullable":false,"source":["id"]},
+    {"id":2,"name":"label","type":"utf8","nullable":false,"source":["text"]},
+    {"id":3,"name":"description","type":"utf8","nullable":true,"source":["description"]}
+]}"#;
+
+fn parquet(rows: &[(i64, &str)]) -> Vec<u8> {
+    let schema = Arc::new(
+        parse_message_type("message rows { REQUIRED INT64 id; REQUIRED BINARY text (UTF8); }")
+            .unwrap(),
+    );
+    let properties = Arc::new(WriterProperties::builder().build());
+    let mut writer = SerializedFileWriter::new(Vec::new(), schema, properties).unwrap();
+    for row in rows {
+        let mut group = writer.next_row_group().unwrap();
+        let mut column = group.next_column().unwrap().unwrap();
+        column
+            .typed::<Int64Type>()
+            .write_batch(&[row.0], None, None)
+            .unwrap();
+        column.close().unwrap();
+        let mut column = group.next_column().unwrap().unwrap();
+        column
+            .typed::<ByteArrayType>()
+            .write_batch(&[ByteArray::from(row.1)], None, None)
+            .unwrap();
+        column.close().unwrap();
+        group.close().unwrap();
+    }
+    writer.into_inner().unwrap()
+}
+
+async fn publish(h: &Harness, name: &str) -> (String, [u8; 32]) {
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), name.into()))
+        .unwrap();
+    publish_repo(&repo).await
+}
+
+async fn publish_repo(repo: &crate::repository::Repository) -> (String, [u8; 32]) {
+    let ordinary = parquet(&[(1, "alpha"), (2, "Café")]);
+    let stored = parquet(&[(3, "café two"), (4, "omega")]);
+    let oid = Sha256::digest(&stored).into();
+    let pointer = crab_git::LfsPointer {
+        oid,
+        size: stored.len() as u64,
+        extensions: vec![],
+    }
+    .serialize();
+    crab_lfs::LfsObjectStore::new(repo.store.clone(), &repo.config.prefix)
+        .put(&oid, Bytes::from(stored))
+        .await
+        .unwrap();
+    let history = git::history_with_entries(&[
+        (super::MANIFEST, 0o100644, MANIFEST),
+        (".gitattributes", 0o100644, b"last.parquet filter=lfs\n"),
+        ("first.parquet", 0o100644, &ordinary),
+        ("last.parquet", 0o100644, &pointer),
+    ]);
+    let commit = publish_history(
+        &repo.layout,
+        "refs/heads/main",
+        history,
+        PointerCatalog::new(),
+    )
+    .await;
+    (commit, oid)
+}
+
+struct ManagedPreparation {
+    repo: Arc<crate::repository::Repository>,
+    status: String,
+    source: object_store::path::Path,
+}
+
+async fn submit_managed(
+    h: &Harness,
+    organization: uuid::Uuid,
+    cookie: &str,
+    name: &str,
+) -> ManagedPreparation {
+    use uuid::Uuid;
+
+    let creation = format!("/api/organizations/{organization}/repositories/creation");
+    let created = h
+        .write(
+            reqwest::Method::POST,
+            &creation,
+            cookie,
+            json!({"request_id":Uuid::now_v7(), "name":name, "description":""}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let id = serde_json::from_value(created["id"].clone()).unwrap();
+    let repo = h.server.repositories.by_id(id).unwrap();
+    let (rev, oid) = publish_repo(&repo).await;
+    let session = h.json("/api/session", cookie).await;
+    let response = h.http.post(format!(
+        "{}/api/repos/{}/{}/datasets/jobs", h.origin, repo.config.owner, repo.config.name
+    ))
+        .header("origin", &h.origin)
+        .header("cookie", cookie)
+        .header("x-csrf-token", session["csrf"].as_str().unwrap())
+        .header("x-crab-repository-id", repo.id.to_string())
+        .json(&json!({"operation":"prepare", "rev":rev, "config":"default", "split":"train", "request_id":Uuid::now_v7()}))
+        .send().await.unwrap();
+    let status = response.status();
+    if status != reqwest::StatusCode::ACCEPTED {
+        panic!(
+            "Preparation returned {status}: {}",
+            response.text().await.unwrap()
+        );
+    }
+    let status = response.headers()["location"].to_str().unwrap().to_owned();
+    let source = crab_lfs::LfsObjectStore::object_path_for_prefix(&repo.config.prefix, &oid);
+    ManagedPreparation {
+        repo,
+        status,
+        source,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_preparation_waits_for_organization_capacity() {
+    use crate::cells::{
+        Address,
+        organization::dataset_admission::{Release, Reserve},
+        repository::dataset_jobs::{Due, FenceTicket},
+    };
+
+    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let h =
+        Harness::new_with_store_and_prefix(false, false, store, "dataset-tenant-admission").await;
+    h.initialize_directory().await;
+    let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
+    let cookie = h.login().await;
+    let ManagedPreparation {
+        repo: running,
+        status: running_status,
+        ..
+    } = submit_managed(&h, organization, &cookie, "alpha").await;
+    let ManagedPreparation {
+        repo: waiting,
+        status: waiting_status,
+        ..
+    } = submit_managed(&h, organization, &cookie, "beta").await;
+    let cell = crate::app::repository_cell(&h.server, &running).unwrap();
+    let target = cell
+        .client
+        .query::<Due>(cell.target, None, super::index::scope(&running))
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let organization = Address::Organization(organization);
+    let identity = || crate::app::mutation_identity().unwrap();
+    let ticket = cell
+        .client
+        .command::<Reserve>(organization, identity(), target)
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+
+    assert!(
+        !super::index::prepare_due(&h.server, &waiting)
+            .await
+            .unwrap()
+    );
+    assert_eq!(h.json(&waiting_status, &cookie).await["state"], "queued");
+
+    cell.client
+        .command::<FenceTicket>(cell.target, identity(), ticket.clone())
+        .await
+        .unwrap();
+    cell.client
+        .command::<Release>(organization, identity(), ticket)
+        .await
+        .unwrap();
+    assert!(
+        super::index::prepare_due(&h.server, &waiting)
+            .await
+            .unwrap()
+    );
+    assert_eq!(h.json(&waiting_status, &cookie).await["state"], "ready");
+    assert!(
+        super::index::prepare_due(&h.server, &running)
+            .await
+            .unwrap()
+    );
+    assert_eq!(h.json(&running_status, &cookie).await["state"], "ready");
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dispatcher_serves_another_organization_before_returning_to_a_backlog() {
+    use crab_storage::test_support::{CountingObjectStore, ObjectReadKind};
+    use std::time::Duration;
+
+    let counter = Arc::new(CountingObjectStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let store = crab_storage::Store::new(counter.clone());
+    let h = Harness::new_with_store_and_prefix(false, false, store, "dataset-dispatch").await;
+    h.initialize_directory().await;
+    let (first, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
+    let (second, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
+    assert!(first < second);
+    let cookie = h.login().await;
+    let first_job = submit_managed(&h, first, &cookie, "alpha").await;
+    let backlog = submit_managed(&h, first, &cookie, "beta").await;
+    let other = submit_managed(&h, second, &cookie, "solo").await;
+    let maintenance = &h.server.maintenance_admission;
+    assert_eq!(maintenance.available_permits(), 2);
+    // Use one execution slot so reads expose dispatch order without relying
+    // on the wall-clock duration of any repository's preparation work.
+    let spare = maintenance.acquire().await.unwrap();
+    counter.reset();
+    let worker = tokio::spawn(super::run(Arc::clone(&h.server)));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for job in [&first_job, &backlog, &other] {
+            loop {
+                let state = h.json(&job.status, &cookie).await;
+                match state["state"].as_str().unwrap() {
+                    "ready" => break,
+                    "queued" | "running" | "retrying" => {
+                        tokio::time::sleep(Duration::from_millis(40)).await
+                    }
+                    _ => panic!("Unexpected preparation outcome: {state}"),
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let requests = counter.requests();
+    let first_body = |job: &ManagedPreparation| {
+        requests
+            .iter()
+            .position(|request| {
+                request.kind != ObjectReadKind::Head && request.location == job.source.as_ref()
+            })
+            .unwrap()
+    };
+    let (a, b, c) = (
+        first_body(&first_job),
+        first_body(&backlog),
+        first_body(&other),
+    );
+    assert!(
+        a.min(b) < c && c < a.max(b),
+        "Second organization should run between the first organization's jobs"
+    );
+    drop(spare);
+    h.close().await;
+    worker.await.unwrap().unwrap();
+}
+
+async fn ready(h: &Harness, root: &str, query: &str, cookie: &str) -> Value {
+    request_preparation(h, root, query, cookie)
+        .await
+        .error_for_status()
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let response = h
+                .http
+                .get(format!("{}{root}/index?{query}", h.origin))
+                .header("cookie", cookie)
+                .send()
+                .await
+                .unwrap();
+            if response.status() == reqwest::StatusCode::ACCEPTED {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+            return response
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+        }
+    })
+    .await
+    .unwrap()
+}
+
+pub(super) async fn request_preparation(
+    h: &Harness,
+    root: &str,
+    query: &str,
+    cookie: &str,
+) -> reqwest::Response {
+    let fields: std::collections::HashMap<_, _> =
+        url::form_urlencoded::parse(query.as_bytes()).collect();
+    h.write(reqwest::Method::POST, &format!("{root}/jobs"), cookie, json!({
+        "operation":"prepare", "rev":fields["rev"], "config":fields["config"], "split":fields["split"], "request_id":uuid::Uuid::now_v7()
+    })).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_and_viewer_share_repository_grants_and_pinned_shard_order() {
+    let h = Harness::new(false).await;
+    h.add_repository("library").await;
+    h.add_repository("empty").await;
+    let (commit, source_oid) = publish(&h, "private").await;
+    publish(&h, "library").await;
+    let alice = h.login().await;
+    let catalog = h.json("/api/datasets", &alice).await;
+    assert_eq!(
+        catalog["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["library", "private"],
+    );
+    assert_eq!(
+        h.json("/api/datasets?q=library", &alice).await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        h.json("/api/datasets?after=team%2Flibrary", &alice).await["items"][0]["name"],
+        "private"
+    );
+    let anonymous = h.json("/api/datasets", "").await;
+    assert_eq!(anonymous["items"], json!([]));
+
+    let root = "/api/repos/team/private/datasets";
+    let train = format!("rev={commit}&config=default&split=train");
+    let splits = h.json(&format!("{root}/splits?rev={commit}"), &alice).await;
+    assert_eq!(splits["commit"], commit);
+    assert_eq!(splits["splits"][0]["viewer"], true);
+    assert_eq!(splits["splits"][1]["viewer"], false);
+
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
+    let scope = crate::cells::repository::dataset_jobs::Scope {
+        repository: repo.id,
+        ownership_epoch: repo.ownership_epoch,
+        placement_generation: repo.identity.placement_generation(),
+    };
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    for (cookie, can_schedule) in [(&bob, false), (&alice, true)] {
+        let pending = h
+            .http
+            .get(format!("{}{root}/search?{train}&query=café", h.origin))
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pending.status(), reqwest::StatusCode::ACCEPTED);
+        let before = cell
+            .client
+            .query::<crate::cells::repository::dataset_jobs::Due>(cell.target, None, scope)
+            .await
+            .unwrap();
+        assert!(before.output.is_none());
+        let launch = request_preparation(&h, root, &train, cookie).await;
+        assert_eq!(
+            launch.status(),
+            if can_schedule {
+                reqwest::StatusCode::ACCEPTED
+            } else {
+                reqwest::StatusCode::FORBIDDEN
+            }
+        );
+        let due = cell
+            .client
+            .query::<crate::cells::repository::dataset_jobs::Due>(cell.target, None, scope)
+            .await
+            .unwrap();
+        assert_eq!(
+            due.output.map(|target| target.split.commit),
+            can_schedule.then(|| commit.clone())
+        );
+    }
+    let worker = tokio::spawn(super::run(Arc::clone(&h.server)));
+    let index = ready(&h, root, &train, &alice).await;
+    assert_eq!(
+        index,
+        json!({"state":"ready","commit":commit,"rows":4,"converted_parquet":false})
+    );
+    // A cold viewer read must load the published index without opening any
+    // shard, even when the original payload is temporarily unavailable.
+    crab_lfs::LfsObjectStore::new(repo.store.clone(), &repo.config.prefix)
+        .delete(&source_oid)
+        .await
+        .unwrap();
+
+    let profile = h.json(&format!("{root}/profile?{train}"), &alice).await;
+    assert_eq!(profile["commit"], commit);
+    assert_eq!(profile["rows"], 4);
+    let id = &profile["columns"][0];
+    assert_eq!(id["name"], "id");
+    assert_eq!(id["numeric"]["min"], "1");
+    assert_eq!(id["numeric"]["max"], "4");
+    assert_eq!(
+        id["numeric"]["bins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|bin| bin["count"].as_u64().unwrap())
+            .sum::<u64>(),
+        4
+    );
+    let first = h
+        .json(&format!("{root}/rows?{train}&offset=1&length=2"), &alice)
+        .await;
+    assert_eq!(
+        first["rows"],
+        json!([
+            {"row_idx":1,"row":{"id":2,"text":"Café"}},
+            {"row_idx":2,"row":{"id":3,"text":"café two"}}
+        ])
+    );
+    assert_eq!(first["next_offset"], 3);
+    let last = h
+        .json(&format!("{root}/rows?{train}&offset=3"), &alice)
+        .await;
+    assert_eq!(last["next_offset"], Value::Null);
+    assert_eq!(last["rows"][0]["row"]["id"], 4);
+
+    let search = h
+        .json(
+            &format!("{root}/search?{train}&query=CAF%C3%89&column=text&length=1"),
+            &alice,
+        )
+        .await;
+    assert_eq!(search["rows"][0]["row_idx"], 1);
+    assert_eq!(search["next_offset"], 2);
+    let filtered = h
+        .json(
+            &format!("{root}/filter?{train}&column=id&op=gt&value=2"),
+            &alice,
+        )
+        .await;
+    assert_eq!(filtered["rows"][0]["row"]["id"], 3);
+    assert_eq!(filtered["rows"][1]["row"]["id"], 4);
+
+    for (query, status) in [
+        ("rev=main", reqwest::StatusCode::BAD_REQUEST),
+        (
+            "rev=ffffffffffffffffffffffffffffffffffffffff",
+            reqwest::StatusCode::NOT_FOUND,
+        ),
+    ] {
+        assert_eq!(
+            h.http
+                .get(format!("{}{root}/splits?{query}", h.origin))
+                .header("cookie", &alice)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            status
+        );
+    }
+
+    let catalog = h.server.catalog().unwrap();
+    let mut members = catalog.membership("team", "private").await.unwrap().members;
+    members.retain(|member| member.subject != "bob-id");
+    catalog
+        .set_members("team", "private", members, false)
+        .await
+        .unwrap();
+    let remaining = h.json("/api/datasets", &bob).await;
+    assert!(
+        remaining["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["name"] != "private")
+    );
+    for route in ["rows", "profile"] {
+        assert_eq!(
+            h.http
+                .get(format!("{}{root}/{route}?{train}", h.origin))
+                .header("cookie", &bob)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NOT_FOUND,
+        );
+    }
+    h.close().await;
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_preparation_replays_commands_and_fences_cancelled_workers() {
+    use crate::cells::repository::dataset_jobs::{
+        self, Advance, Claim, ClaimRequest, LeaseUpdate, Update,
+    };
+    let h = Harness::new(false).await;
+    let (rev, _) = publish(&h, "private").await;
+    let cookie = h.login().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let root = "/api/repos/team/private/datasets/jobs";
+    let id = uuid::Uuid::now_v7();
+    let request = |id: uuid::Uuid| json!({"operation":"prepare","rev":rev,"config":"default","split":"train","request_id":id});
+    let first = h
+        .write(reqwest::Method::POST, root, &cookie, request(id))
+        .await;
+    assert_eq!(first.status(), reqwest::StatusCode::ACCEPTED);
+    let location = first.headers()["location"].to_str().unwrap().to_owned();
+    let view: Value = first.json().await.unwrap();
+    assert_eq!(view["state"], "queued");
+    let replay = h
+        .write(reqwest::Method::POST, root, &cookie, request(id))
+        .await;
+    assert_eq!(replay.status(), reqwest::StatusCode::ACCEPTED);
+    assert_eq!(replay.json::<Value>().await.unwrap()["id"], view["id"]);
+
+    let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
+    let scope = super::index::scope(&repo);
+    let target = cell
+        .client
+        .query::<dataset_jobs::Due>(cell.target, None, scope)
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let claim = || {
+        cell.client.command::<Claim>(
+            cell.target,
+            crate::app::mutation_identity().unwrap(),
+            ClaimRequest {
+                target: target.clone(),
+                ticket: None,
+            },
+        )
+    };
+    let before = claim().await.unwrap().output.unwrap();
+    assert_eq!(h.json(&location, &cookie).await["state"], "running");
+    let cancel_path = format!("{location}/cancel");
+    let conflict = h
+        .write(
+            reqwest::Method::POST,
+            &cancel_path,
+            &cookie,
+            json!({"request_id":id}),
+        )
+        .await;
+    assert_eq!(conflict.status(), reqwest::StatusCode::CONFLICT);
+    let cancel_id = uuid::Uuid::now_v7();
+    let cancel = || {
+        h.write(
+            reqwest::Method::POST,
+            &cancel_path,
+            &cookie,
+            json!({"request_id":cancel_id}),
+        )
+    };
+    assert_eq!(
+        cancel()
+            .await
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["state"],
+        "cancelled"
+    );
+    assert_eq!(h.json(&location, &cookie).await["state"], "cancelled");
+    let renewed = cell
+        .client
+        .command::<Advance>(
+            cell.target,
+            crate::app::mutation_identity().unwrap(),
+            LeaseUpdate {
+                target: target.clone(),
+                attempt: before.attempt,
+                update: Update::Renew,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!renewed.output);
+
+    let replay = h
+        .write(reqwest::Method::POST, root, &cookie, request(id))
+        .await;
+    assert_eq!(
+        replay
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["state"],
+        "cancelled"
+    );
+    let restart = h
+        .write(
+            reqwest::Method::POST,
+            root,
+            &cookie,
+            request(uuid::Uuid::now_v7()),
+        )
+        .await;
+    assert_eq!(
+        restart
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["state"],
+        "queued"
+    );
+    let after = claim().await.unwrap().output.unwrap();
+    assert!(after.attempt > before.attempt);
+    assert_eq!(
+        cancel()
+            .await
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["state"],
+        "running"
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_conversion_publishes_parquet_and_serves_indexed_rows() {
+    let h = Harness::new(false).await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let history = git::history_with_entries(&[
+        (super::MANIFEST, 0o100644, br#"{"version":1,"configurations":[{"name":"default","splits":[
+            {"name":"train","files":["reviews.jsonl"]},{"name":"labels","files":["labels.csv"]}
+        ]}]}"#),
+        ("reviews.jsonl", 0o100644, b"{\"id\":1,\"review\":\"Early CAF\xc3\x89\",\"tags\":[1,2],\"serial\":9007199254740992}\n{\"id\":3,\"review\":\"Later review\",\"serial\":9007199254740993}\n"),
+        ("labels.csv", 0o100644, b"id,label\n1,\"approved, verified\"\n"),
+    ]);
+    let commit = publish_history(
+        &repo.layout,
+        "refs/heads/main",
+        history,
+        PointerCatalog::new(),
+    )
+    .await;
+    let worker = tokio::spawn(super::run(Arc::clone(&h.server)));
+    let alice = h.login().await;
+    let root = "/api/repos/team/private/datasets";
+    let query = format!("rev={commit}&config=default&split=train");
+    assert_eq!(
+        ready(&h, root, &query, &alice).await["converted_parquet"],
+        true
+    );
+    let profile = h.json(&format!("{root}/profile?{query}"), &alice).await;
+    let tags = &profile["columns"][3];
+    assert_eq!(tags["name"], "tags");
+    assert_eq!(tags["absent"], 1);
+    assert_eq!(tags["nulls"], 0);
+    assert_eq!(tags["types"]["array"], 1);
+    let serial = &profile["columns"][2]["numeric"];
+    assert_eq!(serial["min"], "9007199254740992");
+    assert_eq!(serial["max"], "9007199254740993");
+    assert_eq!(serial["bins"][0]["count"], 2);
+    let review = &profile["columns"][1];
+    assert_eq!(
+        review["categories"],
+        json!([{"value":"Early CAFÉ","count":1},{"value":"Later review","count":1}])
+    );
+    let filter = h
+        .json(
+            &format!("{root}/filter?{query}&column=id&op=ge&value=2"),
+            &alice,
+        )
+        .await;
+    assert_eq!(
+        filter["rows"],
+        json!([{"row_idx":1,"row":{"id":3,"review":"Later review","serial":9007199254740993u64}}])
+    );
+    let search = h
+        .json(&format!("{root}/search?{query}&query=CAF%C3%89"), &alice)
+        .await;
+    assert_eq!(search["rows"][0]["row"]["tags"], json!([1, 2]));
+    let export = h
+        .http
+        .get(format!("{}{root}/parquet?{query}", h.origin))
+        .header("cookie", &alice)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let parquet = SerializedFileReader::new(export).unwrap();
+    assert_eq!(
+        parquet
+            .get_row_iter(None)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .to_json_value()["id"],
+        1
+    );
+    let csv = format!("rev={commit}&config=default&split=labels");
+    assert_eq!(ready(&h, root, &csv, &alice).await["rows"], 1);
+    let filtered = h
+        .json(
+            &format!("{root}/filter?{csv}&column=label&op=eq&value=%22approved%2C%20verified%22"),
+            &alice,
+        )
+        .await;
+    assert_eq!(filtered["rows"][0]["row"]["id"], "1");
+    h.close().await;
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sharded_viewer_reuses_native_ranges_and_binds_continuations_to_revision() {
+    use crate::tests::auth_state::{DelayedAuth, PausedPut};
+    use crab_storage::{
+        Store,
+        test_support::{CountingObjectStore, ObjectReadKind},
+    };
+    use tracing::instrument::WithSubscriber;
+
+    let origin = Arc::new(DelayedAuth::default());
+    let counter = Arc::new(CountingObjectStore::new(origin.clone()));
+    let h = Harness::new_with_store(false, false, Store::new(counter.clone())).await;
+    h.initialize_directory().await;
+    let cookie = h.login().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let first = parquet(&[(1, "alpha"), (9_007_199_254_740_993, "large id")]);
+    let (native, catalog) = native_parquet(&repo.layout, &first).await;
+    let (last, last_catalog) = native_parquet(&repo.layout, &parquet(&[(10, "before")])).await;
+    let mut old_catalog = catalog.clone();
+    old_catalog.apply(&last_catalog).unwrap();
+    let native_objects: Vec<_> = old_catalog
+        .xorbs()
+        .keys()
+        .map(|hash| repo.layout.xorb_path(hash))
+        .collect();
+    let native_shards: Vec<_> = old_catalog
+        .shards()
+        .keys()
+        .map(|hash| repo.layout.shard_path(hash))
+        .collect();
+    let old = publish_sharded(&repo.layout, "refs/heads/main", &native, &last, old_catalog).await;
+    let trace = tracing_subscriber::fmt()
+        .with_env_filter("crab_server::api::datasets::index=debug")
+        .with_test_writer()
+        .finish();
+    let root = "/api/repos/team/private/datasets";
+    let selectors = format!("rev={old}&config=default&split=train");
+    let prefix = repo.layout.read_retention_prefix();
+    let claims = || async {
+        repo.store
+            .list_prefix(&prefix)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|object| object.location.as_ref().ends_with("/claim"))
+            .count()
+    };
+    let before_preparation = claims().await;
+    let worker = tokio::spawn(super::run(Arc::clone(&h.server)).with_subscriber(trace));
+    let index = ready(&h, root, &selectors, &cookie).await;
+    assert_eq!(index["sharded"], true);
+    assert_eq!(index["rows"], 3);
+    assert_eq!(index["equality_field"], 1);
+    let prior = claims().await;
+    assert_eq!(
+        prior,
+        before_preparation + 1,
+        "native shards share the preparation catalog"
+    );
+    let path = format!("{root}/rows?{selectors}&length=1&columns=1");
+    let page_capacity = h.server.dataset_reads.available_permits();
+    let request_capacity = h.server.dataset_requests.available_permits();
+    let (entered, entered_capture) = tokio::sync::oneshot::channel();
+    let (complete_capture, release) = tokio::sync::oneshot::channel();
+    *origin.next_create_prefix.lock().unwrap() = Some(PausedPut {
+        path: prefix.clone(),
+        entered,
+        release,
+    });
+    let page = {
+        let pending = h.json(&path, &cookie);
+        tokio::pin!(pending);
+        tokio::select! {
+            entered = entered_capture => entered.unwrap(),
+            _ = &mut pending => panic!("page finished before catalog registration"),
+            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("page did not reach catalog registration"),
+        }
+        assert_eq!(h.server.dataset_reads.available_permits(), page_capacity);
+        assert_eq!(
+            h.server.dataset_requests.available_permits(),
+            request_capacity - 1
+        );
+        complete_capture.send(()).unwrap();
+        pending.await
+    };
+    assert_eq!(page["rows"], json!([{"row_idx":0,"row":{"key":"1"}}]));
+    assert_eq!(page["next_offset"], 1);
+    assert_eq!(claims().await, prior + 1);
+    let cursor = page["next_cursor"].as_str().unwrap();
+    counter.reset();
+    let continued = h.json(&format!("{path}&cursor={cursor}"), &cookie).await;
+    assert_eq!(
+        continued["rows"],
+        json!([{"row_idx":1,"row":{"key":"9007199254740993"}}])
+    );
+    assert!(
+        counter.requests().iter().all(|request| {
+            request.kind == ObjectReadKind::Head
+                || !native_objects
+                    .iter()
+                    .chain(&native_shards)
+                    .any(|path| request.location == path.as_ref())
+        }),
+        "paging within a native shard should reuse the verified recipe and xorb ranges"
+    );
+    let mut ordinary_transfers = Vec::new();
+    for _ in 0..h.server.transfer_admission.available_permits() {
+        ordinary_transfers.push(
+            h.server
+                .acquire_transfer(&h.server.cancellation)
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(h.server.transfer_admission.available_permits(), 0);
+    let across_shards = h
+        .json(
+            &format!("{root}/rows?{selectors}&length=3&columns=1"),
+            &cookie,
+        )
+        .await;
+    for permit in ordinary_transfers {
+        permit.release().await;
+    }
+    assert_eq!(
+        across_shards["rows"],
+        json!([
+            {"row_idx":0,"row":{"key":"1"}},
+            {"row_idx":1,"row":{"key":"9007199254740993"}},
+            {"row_idx":2,"row":{"key":"10"}}
+        ])
+    );
+    assert_eq!(
+        claims().await,
+        prior + 1,
+        "sequential pages across both native shards share the retained catalog"
+    );
+    let first_request = h.server.cancellation.child_token();
+    let view = repo.revalidate(&h.server, &first_request).await.unwrap();
+    let held = crate::api::artifact_content::ProjectedRead::open(
+        &h.server,
+        &repo,
+        &first_request,
+        &h.server.dataset_indexes.projections,
+        &view.source.journal_state_digest,
+        None,
+    )
+    .await
+    .unwrap();
+    let claim_count = claims().await;
+    let wrong_size = std::str::from_utf8(&native).unwrap().replace(
+        &format!("size {}\n", first.len()),
+        &format!("size {}\n", first.len() + 1),
+    );
+    let wrong_size = crab_read::ArtifactPointer::parse(wrong_size.as_bytes()).unwrap();
+    assert!(matches!(
+        held.bind(wrong_size).await,
+        Err(crab_read::ReadError::CorruptObject { .. })
+    ));
+    first_request.cancel();
+    let cancelled = crab_read::ArtifactPointer::parse(&native).unwrap();
+    assert!(matches!(
+        held.bind(cancelled).await,
+        Err(crab_read::ReadError::Cancelled)
+    ));
+    let shared = h.json(&path, &cookie).await;
+    assert_eq!(shared["rows"], page["rows"]);
+    assert_eq!(claims().await, claim_count, "a live view shares its claim");
+
+    let wrong_projection = h
+        .http
+        .get(format!(
+            "{}{root}/rows?{selectors}&length=1&columns=2&cursor={cursor}",
+            h.origin
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_projection.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // The next revision can publish while every old source-body read fails.
+    // A selective query for the replacement also excludes the native shard.
+    for object in &native_objects {
+        counter.block_body_reads_for(object);
+    }
+    counter.reset();
+    let new = publish_sharded(
+        &repo.layout,
+        "refs/heads/next",
+        &native,
+        &parquet(&[(20, "after")]),
+        catalog,
+    )
+    .await;
+    let view = repo
+        .revalidate(&h.server, &h.server.cancellation)
+        .await
+        .unwrap();
+    let fresh = crate::api::artifact_content::ProjectedRead::open(
+        &h.server,
+        &repo,
+        &h.server.cancellation,
+        &h.server.dataset_indexes.projections,
+        &view.source.journal_state_digest,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        claims().await,
+        claim_count + 1,
+        "a new view needs its own claim"
+    );
+    drop((held, fresh));
+    let selected = format!("rev={new}&config=default&split=train");
+    assert_eq!(ready(&h, root, &selected, &cookie).await["rows"], 3);
+    let filtered = h
+        .json(
+            &format!("{root}/filter?{selected}&column=key&op=eq&value=20&columns=2"),
+            &cookie,
+        )
+        .await;
+    assert_eq!(
+        filtered["rows"],
+        json!([{"row_idx":2,"row":{"label":"after"}}])
+    );
+    assert_eq!(filtered["next_cursor"], Value::Null);
+    assert!(counter.requests().iter().all(|request| {
+        request.kind == ObjectReadKind::Head
+            || !native_objects
+                .iter()
+                .any(|path| request.location == path.as_ref())
+    }));
+    for object in &native_objects {
+        counter.unblock_body_reads_for(object);
+    }
+    let deep = h
+        .json(
+            &format!("{root}/rows?{selectors}&offset=2&columns=2,3"),
+            &cookie,
+        )
+        .await;
+    assert_eq!(
+        deep["rows"],
+        json!([{"row_idx":2,"row":{"label":"before"}}])
+    );
+    let wrong_revision = h
+        .http
+        .get(format!(
+            "{}{root}/rows?{selected}&length=1&columns=1&cursor={cursor}",
+            h.origin
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_revision.status(), reqwest::StatusCode::BAD_REQUEST);
+    let unauthorized = h
+        .http
+        .get(format!("{}{path}", h.origin))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    h.close().await;
+    worker.await.unwrap().unwrap();
+    for claim in repo.store.list_prefix(&prefix).await.unwrap() {
+        if claim.location.as_ref().ends_with("/claim") {
+            assert!(
+                crab_coordination::read_retention::load_read_retention_root(
+                    repo.store.inner(),
+                    &claim.location,
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sharded_preparation_resumes_after_a_completed_page_without_reopening_it() {
+    use crate::cells::repository::dataset_jobs::CHECKPOINT_SHARDS;
+    use crab_storage::{
+        Store,
+        test_support::{CountingObjectStore, ObjectReadKind},
+    };
+    use object_store::path::Path;
+
+    let counter = Arc::new(CountingObjectStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let h = Harness::new_with_store(false, false, Store::new(counter.clone())).await;
+    h.initialize_directory().await;
+    let cookie = h.login().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let (first, mut catalog) = native_parquet(&repo.layout, &parquet(&[(1, "checkpointed")])).await;
+    let first_objects: Vec<_> = catalog
+        .xorbs()
+        .keys()
+        .map(|hash| repo.layout.xorb_path(hash))
+        .collect();
+    let (last, tail_catalog) = native_parquet(&repo.layout, &parquet(&[(2, "resumed")])).await;
+    let remaining_objects: Vec<_> = tail_catalog
+        .xorbs()
+        .keys()
+        .map(|hash| repo.layout.xorb_path(hash))
+        .collect();
+    catalog.apply(&tail_catalog).unwrap();
+    let paths = (0..=CHECKPOINT_SHARDS)
+        .map(|index| format!("shard-{index:04}.parquet"))
+        .collect::<Vec<_>>();
+    let shards = paths
+        .iter()
+        .map(|path| json!({"path":path}))
+        .collect::<Vec<_>>();
+    let page = serde_json::to_vec(&json!({"version":1,"shards":shards})).unwrap();
+    let mut entries = vec![
+        (super::MANIFEST, 0o100644, SHARDED_MANIFEST),
+        ("schema.json", 0o100644, SHARDED_SCHEMA),
+        (
+            "inventory.json",
+            0o100644,
+            br#"{"version":1,"pages":["page.json"]}"#.as_slice(),
+        ),
+        ("page.json", 0o100644, page.as_slice()),
+    ];
+    entries.extend(paths.iter().enumerate().map(|(index, path)| {
+        let bytes = if index == CHECKPOINT_SHARDS as usize {
+            &last
+        } else {
+            &first
+        };
+        (path.as_str(), 0o100644, bytes.as_slice())
+    }));
+    let commit = publish_history(
+        &repo.layout,
+        "refs/heads/main",
+        git::history_with_entries(&entries),
+        catalog,
+    )
+    .await;
+    let root = "/api/repos/team/private/datasets";
+    let query = format!("rev={commit}&config=default&split=train");
+    let response = request_preparation(&h, root, &query, &cookie).await;
+    assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
+    for path in &remaining_objects {
+        counter.block_body_reads_for(path);
+    }
+    counter.reset();
+    assert!(
+        super::index::prepare_due(&h.server, &repo)
+            .await
+            .is_ok_and(|worked| worked)
+    );
+    assert!(counter.requests().iter().any(|request| {
+        request.kind != ObjectReadKind::Head
+            && remaining_objects
+                .iter()
+                .any(|path| path.as_ref() == request.location)
+    }));
+
+    // The retry must get the completed prefix from the Cell checkpoint.
+    // Disable both the old shard body and its cross-job reuse lookup.
+    let reuse = counter
+        .requests()
+        .into_iter()
+        .find(|request| request.location.contains("/verified/"))
+        .map(|request| Path::from(request.location))
+        .unwrap();
+    for path in first_objects.iter().chain(std::iter::once(&reuse)) {
+        counter.block_body_reads_for(path);
+    }
+    for path in &remaining_objects {
+        counter.unblock_body_reads_for(path);
+    }
+    counter.reset();
+    let worker = tokio::spawn(super::run(Arc::clone(&h.server)));
+    assert_eq!(
+        ready(&h, root, &query, &cookie).await["rows"],
+        CHECKPOINT_SHARDS + 1
+    );
+    assert!(counter.requests().iter().all(|request| {
+        request.kind == ObjectReadKind::Head
+            || first_objects
+                .iter()
+                .chain(std::iter::once(&reuse))
+                .all(|path| path.as_ref() != request.location)
+    }));
+
+    for path in &first_objects {
+        counter.unblock_body_reads_for(path);
+    }
+    let page = h
+        .json(
+            &format!(
+                "{root}/rows?{query}&offset={}&length=2&columns=1",
+                CHECKPOINT_SHARDS - 1
+            ),
+            &cookie,
+        )
+        .await;
+    assert_eq!(
+        page["rows"],
+        json!([
+            {"row_idx":CHECKPOINT_SHARDS - 1,"row":{"key":"1"}},
+            {"row_idx":CHECKPOINT_SHARDS,"row":{"key":"2"}}
+        ])
+    );
+    h.close().await;
+    worker.await.unwrap().unwrap();
+}
+
+async fn publish_sharded(
+    layout: &crab_storage::StoreLayout<crab_storage::Store>,
+    reference: &str,
+    native: &[u8],
+    last: &[u8],
+    catalog: PointerCatalog,
+) -> String {
+    let inventory = br#"{"version":1,"pages":["first.json","last.json"]}"#;
+    let history = git::history_with_entries(&[
+        (super::MANIFEST, 0o100644, SHARDED_MANIFEST),
+        ("schema.json", 0o100644, SHARDED_SCHEMA),
+        ("inventory.json", 0o100644, inventory),
+        (
+            "first.json",
+            0o100644,
+            br#"{"version":1,"shards":[{"path":"first.parquet"}]}"#,
+        ),
+        (
+            "last.json",
+            0o100644,
+            br#"{"version":1,"shards":[{"path":"last.parquet"}]}"#,
+        ),
+        ("first.parquet", 0o100644, native),
+        ("last.parquet", 0o100644, last),
+    ]);
+    publish_history(layout, reference, history, catalog).await
+}
+
+async fn native_parquet(
+    layout: &crab_storage::StoreLayout<crab_storage::Store>,
+    bytes: &[u8],
+) -> (Vec<u8>, PointerCatalog) {
+    let scratch = tempfile::tempdir().unwrap();
+    let input = scratch.path().join("shard.parquet");
+    std::fs::write(&input, bytes).unwrap();
+    crate::tests::xet::stage_native_file(layout, &input, scratch.path()).await
+}

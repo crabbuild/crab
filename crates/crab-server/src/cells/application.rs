@@ -10,6 +10,7 @@ use uuid::Uuid;
 use super::{Address, Error, Result, catalog, directory, organization, repository};
 
 mod catalog_recovery;
+mod dataset_recovery;
 mod issue_transfer_recovery;
 mod project_issue_recovery;
 
@@ -406,7 +407,9 @@ impl Cell for ApplicationCell {
             let request = match event {
                 Invocation::Fetch(request) => request,
                 Invocation::Alarm { .. } if self.class == organization::CLASS => {
-                    project_issue_recovery::alarm(&context).await?;
+                    let project = project_issue_recovery::alarm(&context).await;
+                    dataset_recovery::alarm(&context).await?;
+                    project?;
                     return Ok(Output::Done);
                 }
                 Invocation::Alarm { .. } if self.class == repository::CLASS => {

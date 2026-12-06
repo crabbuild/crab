@@ -16,12 +16,24 @@ use crate::{app, auth::Principal, git::lfs, server::Server};
 mod delivery;
 mod native;
 pub(crate) use delivery::serve;
+pub(super) use native::{ProjectedRead, ProjectionOpenError, ProjectionReuse};
 
 /// Which pointer format a stored file uses.
 #[derive(Clone, Copy, serde::Serialize, Deserialize)]
 pub(crate) enum Kind {
     Lfs,
     Crab,
+}
+
+pub(crate) struct ContentRequest<'a> {
+    method: Method,
+    headers: &'a HeaderMap,
+}
+
+impl<'a> ContentRequest<'a> {
+    pub(crate) fn immediate(method: Method, headers: &'a HeaderMap) -> Self {
+        Self { method, headers }
+    }
 }
 
 #[derive(Deserialize)]
@@ -66,7 +78,13 @@ pub(super) async fn download(
             .await;
     }
     let mut response = stored_content(
-        &server, &principal, &entry, kind, &revision, &path, method, &headers,
+        &server,
+        &principal,
+        &entry,
+        kind,
+        &revision,
+        &path,
+        ContentRequest::immediate(method, &headers),
     )
     .await?;
     response.headers_mut().insert(
@@ -91,8 +109,7 @@ pub(crate) async fn stored_content(
     kind: Kind,
     revision: &Revision,
     path: &GitPath,
-    method: Method,
-    headers: &HeaderMap,
+    request: ContentRequest<'_>,
 ) -> Result<Response, ApiError> {
     let cancellation = server.cancellation.child_token();
     let _cancel_on_drop = cancellation.clone().drop_guard();
@@ -131,12 +148,12 @@ pub(crate) async fn stored_content(
     // The verified commit and path supply the only allowed object identity and size.
     if let Some((capture, view)) = captured {
         let pointer = crab_read::ArtifactPointer::parse(&object.data)?;
-        return native::download(server, entry, capture, view, pointer, method, headers).await;
+        return native::download(server, entry, capture, view, pointer, request).await;
     }
     let transfer = async {
         let pointer = LfsPointer::parse(&object.data).map_err(lfs::Error::from)?;
         lfs::validate_size(pointer.size, &entry.store)?;
-        lfs::download_object(server, entry, &pointer, method, headers).await
+        lfs::download_object(server, entry, &pointer, request.method, request.headers).await
     }
     .await;
     Ok(transfer.into_response())

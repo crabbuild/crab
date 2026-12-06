@@ -53,6 +53,21 @@ export type SessionMode = "local" | "oidc" | "github";
 export type Session = { sign_in_id: string | null, authenticated: boolean, mode: SessionMode, user: SessionIdentity | null, csrf: string | null, can_sign_up: boolean, avatar?: AvatarConfig, };
 
 // prettier-ignore
+export type DatasetJobOperation = "prepare";
+
+// prettier-ignore
+export type DatasetJobRequest = { operation: DatasetJobOperation, rev: string, config: string, split: string, request_id: string, };
+
+// prettier-ignore
+export type DatasetJobState = "queued" | "running" | "retrying" | "ready" | "failed" | "cancelled";
+
+// prettier-ignore
+export type DatasetJobProgress = { completed_shards: number, total_shards: number, };
+
+// prettier-ignore
+export type DatasetJob = { id: string, commit: string, config: string, split: string, state: DatasetJobState, attempt: number, progress: DatasetJobProgress | null, retry_after_ms: number | null, message: string | null, };
+
+// prettier-ignore
 export type MergeQueueState = "waiting" | "preparing" | "candidate_scheduled" | "publishing";
 
 // prettier-ignore

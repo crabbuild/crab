@@ -31,6 +31,8 @@ pub enum XorbReadMode {
     Selective,
     /// Read selectively at the edge and keep other sources on the whole-object path.
     SelectiveCdn,
+    /// Authenticate metadata and read selected chunks without installing a full xorb.
+    ReadOnlyRanges,
 }
 
 /// Xorb coordinates captured from the selected catalog and reconstruction shard.
@@ -129,7 +131,7 @@ impl CachingStore {
         path: &Path,
         xorb_hash: &MerkleHash,
     ) -> Result<Vec<ChunkMeta>> {
-        let _fill_guard = self.xorb_reads.lock(xorb_hash).await;
+        let _fill_guard = self.xorb_reads.lock(self.xorb_namespace, xorb_hash).await;
         self.origin.check_cached_read(path).await?;
         let edge = self.origin.cdn_attempt(path);
         for source in [XorbSource::Local, XorbSource::Service]
@@ -173,7 +175,7 @@ impl CachingStore {
             return Ok((Bytes::new(), vec![0]));
         }
         self.origin.check_cached_read(path).await?;
-        let key = XorbReadKey::new(*xorb_hash, ranges, mode);
+        let key = XorbReadKey::new(self.xorb_namespace, *xorb_hash, ranges, mode);
         if let Some(result) = key.as_ref().and_then(|key| self.xorb_reads.get(key)) {
             self.observe_cache_read(CacheSource::Memory, CacheReadOutcome::Hit, result.0.len());
             if !result.0.is_empty() {
@@ -181,7 +183,7 @@ impl CachingStore {
             }
             return Ok(result);
         }
-        let _fill_guard = self.xorb_reads.lock(xorb_hash).await;
+        let _fill_guard = self.xorb_reads.lock(self.xorb_namespace, xorb_hash).await;
         self.origin.check_cached_read(path).await?;
         if let Some(result) = key.as_ref().and_then(|key| self.xorb_reads.get(key)) {
             self.observe_cache_read(CacheSource::Memory, CacheReadOutcome::Hit, result.0.len());
@@ -308,7 +310,8 @@ impl CachingStore {
         let install = mode == XorbReadMode::Selective;
         if !matches!(
             (mode, source),
-            (XorbReadMode::Selective, _) | (XorbReadMode::SelectiveCdn, XorbSource::Cdn(_))
+            (XorbReadMode::Selective | XorbReadMode::ReadOnlyRanges, _)
+                | (XorbReadMode::SelectiveCdn, XorbSource::Cdn(_))
         ) {
             return self
                 .complete_xorb_ranges(path, xorb_hash, ranges, source, hint.encoded_size, false)
@@ -322,7 +325,12 @@ impl CachingStore {
             Self::validate_xorb_size(path, size)?;
             let full_span = matches!(ranges, [(0, end)] if *end > 0
                 && Some(*end as usize) == hint.chunk_count);
-            if edge.range_chunk_bytes(size).is_none() || full_span && edge.admits(size, None) {
+            if mode == XorbReadMode::ReadOnlyRanges && edge.range_chunk_bytes(size).is_none() {
+                return Ok(None);
+            }
+            if mode != XorbReadMode::ReadOnlyRanges
+                && (edge.range_chunk_bytes(size).is_none() || full_span && edge.admits(size, None))
+            {
                 // A shard's full-span hint skips the metadata round trip.
                 // The whole-object reader still authenticates the xorb and chunks.
                 return self
@@ -333,6 +341,8 @@ impl CachingStore {
                 encoded_size: Some(size),
                 ..hint
             }
+        } else if mode == XorbReadMode::ReadOnlyRanges {
+            hint
         } else {
             XorbReadHint::default()
         };
@@ -344,7 +354,8 @@ impl CachingStore {
             (XorbSource::Cdn(edge), Some(size)) => edge.admits(size, None),
             _ => true,
         };
-        if full_admitted
+        if mode != XorbReadMode::ReadOnlyRanges
+            && full_admitted
             && (ranges_cover_all_chunks(plan.chunks.len(), ranges)
                 || requested_bytes.saturating_mul(2) >= plan.payload_len)
         {
@@ -621,6 +632,7 @@ impl CachingStore {
 
 #[derive(PartialEq, Eq, Hash)]
 struct XorbReadKey {
+    namespace: [u8; 32],
     xorb_hash: MerkleHash,
     ranges: Vec<(u32, u32)>,
     mode: XorbReadMode,
@@ -639,7 +651,12 @@ impl XorbReadKey {
             .saturating_add(std::mem::size_of::<CachedXorbRead>())
     }
 
-    fn new(xorb_hash: MerkleHash, ranges: &[(u32, u32)], mode: XorbReadMode) -> Option<Self> {
+    fn new(
+        namespace: [u8; 32],
+        xorb_hash: MerkleHash,
+        ranges: &[(u32, u32)],
+        mode: XorbReadMode,
+    ) -> Option<Self> {
         // The map and eviction queue each retain a key. Skip this optional
         // result cache before cloning a range list that cannot fit its budget.
         let charge = ranges
@@ -653,6 +670,7 @@ impl XorbReadKey {
         owned.try_reserve_exact(ranges.len()).ok()?;
         owned.extend_from_slice(ranges);
         Some(Self {
+            namespace,
             xorb_hash,
             ranges: owned,
             mode,
@@ -666,6 +684,7 @@ struct CachedXorbRead {
     charge: usize,
 }
 
+#[derive(Default)]
 struct XorbReadCache {
     entries: HashMap<XorbReadKey, CachedXorbRead>,
     insertion_order: VecDeque<XorbReadKey>,
@@ -687,23 +706,27 @@ impl XorbReadCache {
     }
 }
 
-pub(super) struct XorbReadState {
+/// Bounded memory cache for authenticated decoded xorb ranges.
+pub struct VerifiedXorbCache {
     cache: std::sync::Mutex<XorbReadCache>,
     fill_locks: Box<[tokio::sync::Mutex<()>]>,
 }
 
-impl XorbReadState {
-    pub(super) fn new() -> Self {
+impl Default for VerifiedXorbCache {
+    fn default() -> Self {
         Self {
-            cache: std::sync::Mutex::new(XorbReadCache {
-                entries: HashMap::new(),
-                insertion_order: VecDeque::new(),
-                charged_bytes: 0,
-            }),
+            cache: std::sync::Mutex::default(),
             fill_locks: std::iter::repeat_with(|| tokio::sync::Mutex::new(()))
                 .take(XORB_READ_LOCK_STRIPES)
                 .collect(),
         }
+    }
+}
+
+impl VerifiedXorbCache {
+    /// Drop retained results after the caller drains active reads.
+    pub fn clear(&self) {
+        *self.cache_guard() = XorbReadCache::default();
     }
 
     fn get(&self, key: &XorbReadKey) -> Option<(Bytes, Vec<u32>)> {
@@ -739,7 +762,9 @@ impl XorbReadState {
         {
             return;
         }
-        let Some(queued_key) = XorbReadKey::new(key.xorb_hash, &key.ranges, key.mode) else {
+        let Some(queued_key) =
+            XorbReadKey::new(key.namespace, key.xorb_hash, &key.ranges, key.mode)
+        else {
             return;
         };
         let charge = key.retained_charge(
@@ -767,8 +792,13 @@ impl XorbReadState {
         );
     }
 
-    async fn lock(&self, xorb_hash: &MerkleHash) -> tokio::sync::MutexGuard<'_, ()> {
+    async fn lock(
+        &self,
+        namespace: [u8; 32],
+        xorb_hash: &MerkleHash,
+    ) -> tokio::sync::MutexGuard<'_, ()> {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        namespace.hash(&mut hasher);
         xorb_hash.hash(&mut hasher);
         let index = hasher.finish() as usize % self.fill_locks.len();
         self.fill_locks[index].lock().await

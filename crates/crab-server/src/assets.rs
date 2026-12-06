@@ -30,7 +30,7 @@ pub(crate) async fn serve(request: Request) -> Response {
         [
             "-",
             "profile" | "notifications" | "code-search" | "discussion-search" | "organizations"
-            | "public" | "work" | "repositories" | "settings" | "new" | "import",
+            | "public" | "work" | "repositories" | "datasets" | "settings" | "new" | "import",
         ]
         | ["-", "notifications", "watched" | "subscriptions"]
         | ["-", "repositories", "personal" | "new" | "import"]
@@ -70,9 +70,17 @@ pub(crate) async fn serve(request: Request) -> Response {
                 || (components.len() == 3
                     && matches!(
                         components[2],
-                        "code-search" | "fork-compare" | "forks" | "projects" | "rulesets"
+                        "code-search"
+                            | "fork-compare"
+                            | "forks"
+                            | "projects"
+                            | "rulesets"
+                            | "datasets"
                     ))
-                || matches!(components.as_slice(), [_, _, "fork-compare", _])
+                || matches!(
+                    components.as_slice(),
+                    [_, _, "fork-compare" | "datasets", _]
+                )
                 || matches!(components.as_slice(), [_, _, "projects", id]
                     if uuid::Uuid::parse_str(id).is_ok_and(|id| !id.is_nil()))
                 || matches!(
@@ -168,6 +176,12 @@ mod tests {
             ("/team/repo.name/releases/tag/v1.0.0", StatusCode::OK),
             ("/team/repo.name/settings/access", StatusCode::OK),
             ("/team/repo.name/code-search", StatusCode::OK),
+            ("/team/repo.name/datasets", StatusCode::OK),
+            ("/team/repo.name/datasets/feature%2Fx", StatusCode::OK),
+            (
+                "/team/repo.name/datasets/main/unknown",
+                StatusCode::NOT_FOUND,
+            ),
             ("/team/repo.name/projects", StatusCode::OK),
             (
                 "/team/repo.name/projects/01900000-0000-7000-8000-000000000001",
@@ -212,6 +226,7 @@ mod tests {
             ),
             ("/-/profile", StatusCode::OK),
             ("/-/code-search", StatusCode::OK),
+            ("/-/datasets", StatusCode::OK),
             (
                 "/-/code-search?organization=01900000-0000-7000-8000-000000000001&q=match",
                 StatusCode::OK,

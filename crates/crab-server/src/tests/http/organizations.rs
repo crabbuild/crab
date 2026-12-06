@@ -66,7 +66,7 @@ pub(crate) async fn bootstrap_on(
         .await
         .unwrap();
     cells.initialize(Address::Organization(id)).await.unwrap();
-    let handle = format!("crab-eng-{}", &id.simple().to_string()[..8]);
+    let handle = format!("eng-{}", id.simple());
     cells
         .command::<crate::cells::directory::organizations::ClaimOrganizationHandle>(
             Address::Directory,

@@ -5,6 +5,9 @@ const MAX_ACTIVE_CELLS: usize = 10_000;
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 const FILE_DESCRIPTOR_RESERVE_MINIMUM: usize = 128;
+// A projection may hold hydration buffers, verified chunks, selected
+// Parquet data and decoded values until its reader and decoder finish.
+const DATASET_PROJECTION_MEMORY_BYTES: u64 = 512 * MIB;
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub(crate) struct CellRuntimeBudget {
@@ -79,6 +82,14 @@ impl CellRuntimeBudget {
 }
 
 impl CellCapacityReport {
+    pub(super) fn dataset_projection_slots(&self) -> usize {
+        let by_memory = (self.resources.memory_bytes / 2) / DATASET_PROJECTION_MEMORY_BYTES;
+        self.resources
+            .job_credits
+            .min(usize::try_from(by_memory).unwrap_or(usize::MAX))
+            .clamp(1, crate::transfer_admission::DATASET_PROJECTION_CAPACITY)
+    }
+
     pub(super) fn read_runtime(&self) -> crab_remote_git::RuntimeOptions {
         let mut options = crab_remote_git::RuntimeOptions {
             max_decode_concurrency: self.resources.job_credits.clamp(1, 16),
@@ -172,6 +183,16 @@ mod tests {
         assert_eq!(options.max_decode_concurrency, 1);
         assert!(snapshot.resident_capacity_bytes <= 256 * MIB as usize);
         runtime.shutdown().await;
+    }
+
+    #[test]
+    fn dataset_projection_slots_follow_local_memory_and_cpu() {
+        for (memory, jobs, expected) in [(1, 16, 1), (4, 16, 4), (4, 2, 2), (32, 16, 8)] {
+            let mut resources = local_resources(memory * GIB, 32 * GIB, 1024);
+            resources.job_credits = jobs;
+            let report = CellCapacityReport::from_resources(resources).unwrap();
+            assert_eq!(report.dataset_projection_slots(), expected);
+        }
     }
 
     #[test]

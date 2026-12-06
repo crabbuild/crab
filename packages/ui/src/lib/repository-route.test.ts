@@ -44,6 +44,16 @@ describe("GitHub repository addresses", () => {
     ],
     [{}, "/team/repo.name", { view: "code" }],
     [
+      {
+        view: "datasets",
+        rev: "refs/heads/feature/x",
+        config: "test data",
+        split: "train",
+      },
+      "/team/repo.name/datasets/feature%2Fx?config=test+data&split=train",
+      { view: "datasets", rev: "feature/x" },
+    ],
+    [
       { rev: "refs/heads/feature/x", path: hex("src"), kind: "Tree" },
       "/team/repo.name/tree/feature%2Fx/src",
       { rev: "feature/x", path: hex("src"), kind: "Tree" },

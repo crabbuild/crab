@@ -250,13 +250,22 @@ the stream cancels pending source work; successful completion still requires
 consuming it through EOF, where late source and integrity errors surface.
 Range verification does not establish the whole-file BLAKE3 hash.
 
+`ProjectionSession` keeps one retained catalog and hydrator for projections
+across files in a bounded operation. Bind each authorized pointer to that
+catalog before reading it. Each range verifies chunks and its result length
+through EOF and closes its own lookup. The caller holds transfer admission and
+private metadata staging until all range workers finish. Independent sessions
+can use a common `VerifiedXorbCache` with an authority-specific namespace.
+Catalog authorization, retention, and range verification remain part of every
+session.
+
 The operation token also reaches download admission, availability checks and
 chunk transport. Xet waits for source futures during its final writer join;
 these reads must observe cancellation for destination cleanup to finish.
 
 `ReadRuntimeBuilder` attaches the decoded-range cache using the object cache's
-resolved root and budget. Callers cannot accidentally omit range reuse;
-unavailable or unsafe cache storage degrades to verified origin reads.
+resolved root and budget. A zero-byte disk budget leaves that cache unopened.
+Unavailable or unsafe cache storage degrades to verified origin reads.
 
 StoreClient reads and fills the decoded-range cache while holding the term's
 download permit and reconstruction buffer admission. It caches each requested

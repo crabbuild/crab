@@ -1,7 +1,7 @@
 //! Private management routes, health checks, and runtime metrics.
 
 use super::{
-    APP_ADMISSION_CAPACITY, BULK_READ_CAPACITY, GIT_ADMISSION_CAPACITY,
+    APP_ADMISSION_CAPACITY, BULK_READ_CAPACITY, DATASET_READ_CAPACITY, GIT_ADMISSION_CAPACITY,
     MAINTENANCE_ADMISSION_CAPACITY, READ_ADMISSION_CAPACITY, Server,
 };
 use crate::Result;
@@ -158,6 +158,8 @@ async fn render_metrics(State(server): State<Arc<Server>>) -> Response {
             server.app_admission.available_permits(),
             server.maintenance_admission.available_permits(),
             server.bulk_reads.available_permits(),
+            server.dataset_reads.available_permits(),
+            server.dataset_projections.available_permits(),
         ],
         admission_capacity: [
             READ_ADMISSION_CAPACITY,
@@ -165,6 +167,8 @@ async fn render_metrics(State(server): State<Arc<Server>>) -> Response {
             APP_ADMISSION_CAPACITY,
             MAINTENANCE_ADMISSION_CAPACITY,
             BULK_READ_CAPACITY,
+            DATASET_READ_CAPACITY,
+            server.dataset_projections.local_capacity(),
         ],
     });
     if let Some(services) = &server.native_services {

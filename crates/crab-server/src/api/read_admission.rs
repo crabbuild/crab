@@ -2,6 +2,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use axum::{
@@ -20,6 +21,7 @@ use crate::server::Server;
 pub(crate) struct Admission {
     _total: OwnedSemaphorePermit,
     _bulk: Option<OwnedSemaphorePermit>,
+    _dataset: Option<OwnedSemaphorePermit>,
 }
 
 pub(super) fn acquire(server: &Server, action: Action) -> Result<Admission, TryAcquireError> {
@@ -35,6 +37,42 @@ pub(super) fn acquire(server: &Server, action: Action) -> Result<Admission, TryA
 
 pub(crate) fn acquire_bulk(server: &Server) -> Result<Admission, TryAcquireError> {
     reserve(server, true)
+}
+
+pub(super) async fn acquire_dataset(server: &Server) -> Result<Admission, TryAcquireError> {
+    // Reserve the dataset share before competing for bulk capacity. A dataset
+    // burst leaves slots available for ordinary bulk reads and metadata.
+    let queued = async {
+        let dataset = server
+            .dataset_reads
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| TryAcquireError::Closed)?;
+        let bulk = server
+            .bulk_reads
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| TryAcquireError::Closed)?;
+        let total = server
+            .admission
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| TryAcquireError::Closed)?;
+        Ok(Admission {
+            _total: total,
+            _bulk: Some(bulk),
+            _dataset: Some(dataset),
+        })
+    };
+    tokio::select! {
+        () = server.cancellation.cancelled() => Err(TryAcquireError::Closed),
+        result = tokio::time::timeout(Duration::from_secs(2), queued) => {
+            result.map_err(|_| TryAcquireError::NoPermits)?
+        }
+    }
 }
 
 /// Admits a listing or metadata read, which never takes bulk capacity.
@@ -61,6 +99,7 @@ fn reserve(server: &Server, bulk: bool) -> Result<Admission, TryAcquireError> {
     Ok(Admission {
         _total: total,
         _bulk: bulk,
+        _dataset: None,
     })
 }
 
@@ -176,5 +215,26 @@ mod tests {
             ),
             (16, 12)
         );
+    }
+
+    #[tokio::test]
+    async fn dataset_burst_reserves_capacity_for_other_bulk_reads() {
+        let server = server();
+        let mut pages = Vec::new();
+        for _ in 0..server.dataset_reads.available_permits() {
+            pages.push(acquire_dataset(&server).await.unwrap());
+        }
+        let waiting = acquire_dataset(&server);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        let ordinary = (0..4)
+            .map(|_| acquire_bulk(&server).unwrap())
+            .collect::<Vec<_>>();
+        let metadata = (0..4)
+            .map(|_| acquire_metadata(&server).unwrap())
+            .collect::<Vec<_>>();
+        drop(pages.pop());
+        assert!(waiting.await.is_ok());
+        drop((ordinary, metadata, pages));
     }
 }

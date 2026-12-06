@@ -1,0 +1,43 @@
+export const MANIFEST_PATH = "crab-datasets.json";
+export type FilterKind = "text" | "boolean" | "number" | "null";
+export type FilterSeed = { column: string; kind: FilterKind };
+
+export type DatasetSplit = {
+  config: string;
+  split: string;
+  files: string[];
+  viewer: boolean;
+  sharded?: boolean;
+};
+
+export type DatasetManifest = {
+  commit: string;
+  card: string | null;
+  splits: DatasetSplit[];
+};
+
+export function pathHex(value: unknown) {
+  if (
+    typeof value !== "string" ||
+    value.split("/").some((part) => !part || part === "." || part === "..") ||
+    value.includes("\0")
+  )
+    throw new Error(
+      "Use a repository-relative file path in the dataset manifest.",
+    );
+  const bytes = new TextEncoder().encode(value);
+  if (
+    bytes.length > 4096 ||
+    new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes) !== value
+  )
+    throw new Error(
+      "Dataset manifest paths must be valid UTF-8 up to 4096 bytes.",
+    );
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join(
+    "",
+  );
+}
+
+export function datasetPath(value: string | null) {
+  return value && /^(?:[0-9a-f]{2}){1,4096}$/.test(value) ? value : undefined;
+}

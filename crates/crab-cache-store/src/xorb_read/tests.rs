@@ -1,6 +1,61 @@
 use super::*;
 
 #[tokio::test]
+async fn read_only_ranges_keep_high_coverage_on_verified_partial_reads() {
+    use crab_storage::test_support::CountingObjectStore;
+    use crab_xet::xorb::{
+        builder::{RunId, XorbBuilder},
+        format::Chunk,
+    };
+    use object_store::{ObjectStoreExt, memory::InMemory};
+    use std::sync::Arc;
+
+    let mut builder = XorbBuilder::new();
+    for value in [b"first", b"other", b"third"] {
+        builder
+            .push(&Chunk::new(Bytes::from_static(value)), RunId(0))
+            .unwrap();
+    }
+    let xorb = builder.finalize().unwrap().pop().unwrap();
+    let path = crab_storage::canonical_global_content_path("xorbs", &xorb.hash.hex());
+    let inner = Arc::new(InMemory::new());
+    inner.put(&path, xorb.bytes.clone().into()).await.unwrap();
+    let origin = Arc::new(CountingObjectStore::new(inner));
+    let temp = tempfile::tempdir().unwrap();
+    let cache = Arc::new(crab_cache::LocalCache::new(temp.path().join("cache")));
+    let store = CachingStore::new_with_local_cache(
+        crab_storage::Store::new(origin.clone()),
+        crate::CacheConfig::default(),
+        cache.clone(),
+    )
+    .unwrap();
+    let (body, offsets) = store
+        .get_xorb_chunks_with_mode(
+            &path,
+            &xorb.hash,
+            &[(0, 2)],
+            XorbReadMode::ReadOnlyRanges,
+            XorbReadHint {
+                encoded_size: Some(xorb.bytes.len() as u64),
+                chunk_count: Some(3),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(body, Bytes::from_static(b"firstother"));
+    assert_eq!(offsets, [0, 5, 10]);
+    assert_eq!(origin.counts().full, 0);
+    assert!(origin.response_bytes() < xorb.bytes.len() as u64);
+    assert!(
+        cache
+            .get_read_xorb_if_present(&xorb.hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn delayed_decode_failure_preserves_a_healthy_refill() {
     use crate::CacheConfig;
     use crab_cache::{CacheCatalog, LocalCache};
@@ -63,6 +118,7 @@ async fn delayed_decode_failure_preserves_a_healthy_refill() {
 
 fn key(id: u64) -> XorbReadKey {
     XorbReadKey::new(
+        [0; 32],
         MerkleHash::from([id, 0, 0, 0]),
         &[(0, 1)],
         XorbReadMode::Whole,
@@ -72,7 +128,7 @@ fn key(id: u64) -> XorbReadKey {
 
 #[test]
 fn retained_slice_does_not_pin_the_complete_xorb() {
-    let state = XorbReadState::new();
+    let state = VerifiedXorbCache::default();
     let body = Bytes::from(vec![7; 8 * 1024 * 1024]);
     let value = (body.slice(1024..1027), vec![0, 3]);
     state.insert(key(1), &value);
@@ -85,9 +141,10 @@ fn retained_slice_does_not_pin_the_complete_xorb() {
 
 #[test]
 fn charge_includes_both_range_keys_and_offsets() {
-    let state = XorbReadState::new();
+    let state = VerifiedXorbCache::default();
     let ranges = vec![(0, 1); 1024];
-    let key = XorbReadKey::new(MerkleHash::default(), &ranges, XorbReadMode::Whole).unwrap();
+    let key =
+        XorbReadKey::new([0; 32], MerkleHash::default(), &ranges, XorbReadMode::Whole).unwrap();
     let value = (Bytes::from_static(b"abc"), vec![0, 3]);
     state.insert(key, &value);
 
@@ -115,7 +172,7 @@ fn charge_includes_both_range_keys_and_offsets() {
 
 #[test]
 fn byte_pressure_evicts_before_retaining_another_result() {
-    let state = XorbReadState::new();
+    let state = VerifiedXorbCache::default();
     let value = (
         Bytes::from(vec![1; XORB_READ_CACHE_MAX_BYTES / 4]),
         vec![0, (XORB_READ_CACHE_MAX_BYTES / 4) as u32],
@@ -132,7 +189,7 @@ fn byte_pressure_evicts_before_retaining_another_result() {
 
 #[test]
 fn small_results_cannot_grow_unbounded_bookkeeping() {
-    let state = XorbReadState::new();
+    let state = VerifiedXorbCache::default();
     let value = (Bytes::from_static(b"a"), vec![0, 1]);
     for id in 0..=XORB_READ_CACHE_MAX_ENTRIES {
         state.insert(key(id as u64), &value);
@@ -150,7 +207,7 @@ fn small_results_cannot_grow_unbounded_bookkeeping() {
 
 #[test]
 fn oversized_key_capacity_is_not_retained() {
-    let state = XorbReadState::new();
+    let state = VerifiedXorbCache::default();
     let mut oversized = key(1);
     oversized.ranges =
         Vec::with_capacity(XORB_READ_CACHE_MAX_BYTES / std::mem::size_of::<(u32, u32)>());
@@ -163,7 +220,7 @@ fn oversized_key_capacity_is_not_retained() {
 
 #[test]
 fn empty_results_do_not_occupy_cache_entries() {
-    let state = XorbReadState::new();
+    let state = VerifiedXorbCache::default();
     state.insert(key(1), &(Bytes::new(), vec![0]));
     let cache = state.cache_guard();
     assert!(cache.entries.is_empty());
@@ -173,13 +230,26 @@ fn empty_results_do_not_occupy_cache_entries() {
 
 #[test]
 fn duplicate_insertion_keeps_the_verified_original() {
-    let state = XorbReadState::new();
+    let state = VerifiedXorbCache::default();
     let original = (Bytes::from_static(b"a"), vec![0, 1]);
     state.insert(key(1), &original);
     let before = state.cache_guard().charged_bytes;
     state.insert(key(1), &(Bytes::from_static(b"different"), vec![0, 9]));
     assert_eq!(state.get(&key(1)).unwrap(), original);
     assert_eq!(state.cache_guard().charged_bytes, before);
+}
+
+#[test]
+fn shared_cache_keeps_identical_ranges_in_their_storage_namespace() {
+    let state = VerifiedXorbCache::default();
+    let source = key(1);
+    let mut other = key(1);
+    other.namespace = [1; 32];
+    let data = (Bytes::from_static(b"a"), vec![0, 1]);
+    state.insert(source, &data);
+
+    assert_eq!(state.get(&key(1)), Some(data));
+    assert!(state.get(&other).is_none());
 }
 
 #[tokio::test]
@@ -263,6 +333,7 @@ async fn verified_xorb_chunks_report_their_delivery_source() {
         XorbReadMode::Whole,
         XorbReadMode::Selective,
         XorbReadMode::SelectiveCdn,
+        XorbReadMode::ReadOnlyRanges,
     ]
     .into_iter()
     .flat_map(|mode| [(mode, true), (mode, false)])
@@ -367,7 +438,10 @@ async fn verified_xorb_chunks_report_their_delivery_source() {
             assert_eq!(bytes, expected);
             assert_eq!(offsets, [0, expected.len() as u32]);
         }
-        if mode == XorbReadMode::SelectiveCdn {
+        if matches!(
+            mode,
+            XorbReadMode::SelectiveCdn | XorbReadMode::ReadOnlyRanges
+        ) {
             let size = xorb.bytes.len();
             let metadata_start = size - FOOTER_SIZE - 3 * CHUNK_META_ENTRY_SIZE;
             let parser = XorbParser::parse(xorb.bytes.clone()).unwrap();

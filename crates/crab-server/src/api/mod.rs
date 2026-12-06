@@ -10,6 +10,8 @@ mod checks;
 mod comment_visibility;
 mod contents;
 mod conversation;
+mod dataset_timing;
+pub(crate) mod datasets;
 pub(crate) mod discussion_attachments;
 mod discussion_bulk;
 mod discussion_creation;
@@ -563,6 +565,7 @@ pub(crate) fn routes(server: Arc<Server>) -> axum::Router<Arc<Server>> {
         .merge(integrations::routes(Arc::clone(&server)))
         .merge(crate::auth::deploy_tokens::routes(Arc::clone(&server)))
         .merge(conversation::routes(Arc::clone(&server)))
+        .merge(datasets::routes())
         .merge(discussion_lock::routes(Arc::clone(&server)))
         .merge(edit_history::routes(Arc::clone(&server)))
         .merge(duplicates::routes(Arc::clone(&server)))
