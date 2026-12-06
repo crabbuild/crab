@@ -766,15 +766,15 @@ async fn background_conversion_publishes_parquet_and_serves_indexed_rows() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sharded_viewer_reuses_native_ranges_and_binds_continuations_to_revision() {
+    use crate::tests::auth_state::{DelayedAuth, PausedPut};
     use crab_storage::{
         Store,
         test_support::{CountingObjectStore, ObjectReadKind},
     };
     use tracing::instrument::WithSubscriber;
 
-    let counter = Arc::new(CountingObjectStore::new(Arc::new(
-        object_store::memory::InMemory::new(),
-    )));
+    let origin = Arc::new(DelayedAuth::default());
+    let counter = Arc::new(CountingObjectStore::new(origin.clone()));
     let h = Harness::new_with_store(false, false, Store::new(counter.clone())).await;
     h.initialize_directory().await;
     let cookie = h.login().await;
@@ -828,7 +828,31 @@ async fn sharded_viewer_reuses_native_ranges_and_binds_continuations_to_revision
         "native shards share the preparation catalog"
     );
     let path = format!("{root}/rows?{selectors}&length=1&columns=1");
-    let page = h.json(&path, &cookie).await;
+    let page_capacity = h.server.dataset_reads.available_permits();
+    let request_capacity = h.server.dataset_requests.available_permits();
+    let (entered, entered_capture) = tokio::sync::oneshot::channel();
+    let (complete_capture, release) = tokio::sync::oneshot::channel();
+    *origin.next_create_prefix.lock().unwrap() = Some(PausedPut {
+        path: prefix.clone(),
+        entered,
+        release,
+    });
+    let page = {
+        let pending = h.json(&path, &cookie);
+        tokio::pin!(pending);
+        tokio::select! {
+            entered = entered_capture => entered.unwrap(),
+            _ = &mut pending => panic!("page finished before catalog registration"),
+            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("page did not reach catalog registration"),
+        }
+        assert_eq!(h.server.dataset_reads.available_permits(), page_capacity);
+        assert_eq!(
+            h.server.dataset_requests.available_permits(),
+            request_capacity - 1
+        );
+        complete_capture.send(()).unwrap();
+        pending.await
+    };
     assert_eq!(page["rows"], json!([{"row_idx":0,"row":{"key":"1"}}]));
     assert_eq!(page["next_offset"], 1);
     assert_eq!(claims().await, prior + 1);

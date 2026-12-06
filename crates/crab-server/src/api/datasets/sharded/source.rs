@@ -118,6 +118,7 @@ pub(in crate::api::datasets) struct Reader<'a> {
     pub(in crate::api::datasets) data: &'a Dataset,
     pub(in crate::api::datasets) cancel: &'a CancellationToken,
     pub(in crate::api::datasets) timing: Option<&'a ReadTiming>,
+    admission: Option<&'a rows::PageAdmission<'a>>,
     native: OnceCell<ProjectedRead>,
     reuse: &'a ProjectionReuse,
 }
@@ -130,7 +131,7 @@ impl<'a> Reader<'a> {
         data: &'a Dataset,
         cancel: &'a CancellationToken,
         reuse: &'a ProjectionReuse,
-        timing: Option<&'a ReadTiming>,
+        admission: Option<&'a rows::PageAdmission<'a>>,
     ) -> Self {
         Self {
             server,
@@ -138,7 +139,8 @@ impl<'a> Reader<'a> {
             repo,
             data,
             cancel,
-            timing,
+            timing: admission.map(|admission| admission.timing),
+            admission,
             native: OnceCell::new(),
             reuse,
         }
@@ -147,7 +149,13 @@ impl<'a> Reader<'a> {
     async fn projection(&self) -> Result<&ProjectedRead, Problem> {
         self.native
             .get_or_try_init(|| async {
-                ProjectedRead::open(
+                // Every native page enters projection admission without an
+                // active page slot. Acquiring in the opposite order can
+                // strand pages waiting on each other's permits.
+                if let Some(admission) = self.admission {
+                    admission.release().await;
+                }
+                let read = ProjectedRead::open(
                     self.server,
                     self.repo,
                     self.cancel,
@@ -160,7 +168,11 @@ impl<'a> Reader<'a> {
                 .map_err(|error| match error {
                     ProjectionOpenError::Busy => Problem::Content(StatusCode::TOO_MANY_REQUESTS),
                     ProjectionOpenError::Content(error) => (*error).into(),
-                })
+                })?;
+                if let Some(admission) = self.admission {
+                    admission.acquire(self.server).await?;
+                }
+                Ok(read)
             })
             .await
     }

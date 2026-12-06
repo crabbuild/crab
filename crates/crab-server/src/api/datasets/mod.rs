@@ -74,6 +74,8 @@ enum Problem {
     Manifest(#[source] Option<serde_json::Error>),
     #[error("Dataset read timed out")]
     Timeout,
+    #[error("Dataset page capacity is busy")]
+    Busy,
     #[error("Stored dataset content could not be read")]
     Content(StatusCode),
     #[error("The selected split uses a format that requires Data Studio")]
@@ -109,6 +111,7 @@ impl IntoResponse for Problem {
         let (status, code) = match self {
             Self::Api(error) => return (*error).into_response(),
             Self::Access(error) => return error.into_response(),
+            Self::Busy => return read_admission::busy().into_response(),
             Self::Manifest(_) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_dataset_manifest"),
             Self::Unsupported => (
                 StatusCode::UNPROCESSABLE_ENTITY,

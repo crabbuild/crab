@@ -1,4 +1,5 @@
 use serde_json::Value;
+use tokio::sync::Mutex;
 
 use super::*;
 use crate::api::dataset_timing::{Phase, ReadTiming};
@@ -141,6 +142,26 @@ pub(super) struct Row {
     pub(super) row: Value,
 }
 
+pub(super) struct PageAdmission<'a> {
+    pub(super) timing: &'a ReadTiming,
+    active: Mutex<Option<read_admission::Admission>>,
+}
+
+impl PageAdmission<'_> {
+    pub(super) async fn acquire(&self, server: &Server) -> Result<(), Problem> {
+        let admission = Phase::Queue
+            .measure(Some(self.timing), read_admission::acquire_dataset(server))
+            .await
+            .map_err(|_| Problem::Busy)?;
+        *self.active.lock().await = Some(admission);
+        Ok(())
+    }
+
+    pub(super) async fn release(&self) {
+        drop(self.active.lock().await.take());
+    }
+}
+
 async fn page(
     server: Arc<Server>,
     principal: Principal,
@@ -155,12 +176,18 @@ async fn page(
     }
     let timing = ReadTiming::default();
     let measured = Some(&timing);
-    let admission = Phase::Queue
-        .measure(measured, read_admission::acquire_dataset(&server))
-        .await;
-    let Ok(admission) = admission else {
+    // Bound the whole request while it moves between the page and
+    // projection queues. The page slot can be released during setup.
+    let Ok(_request) = server.dataset_requests.try_acquire() else {
         return Ok(([("server-timing", timing.header())], read_admission::busy()).into_response());
     };
+    let admission = PageAdmission {
+        timing: &timing,
+        active: Mutex::new(None),
+    };
+    if admission.acquire(&server).await.is_err() {
+        return Ok(([("server-timing", timing.header())], read_admission::busy()).into_response());
+    }
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
     let response = tokio::time::timeout(DEADLINE, async {
@@ -187,7 +214,7 @@ async fn page(
                 &data,
                 &cancel,
                 &server.dataset_indexes.projections,
-                measured,
+                Some(&admission),
             );
             index::page(
                 &reader,
@@ -215,8 +242,13 @@ async fn page(
     .await
     .map_err(|_| Problem::Timeout)?;
     let response = match response {
-        Ok(response) => read_admission::retain(response, admission),
-        Err(error @ Problem::Content(StatusCode::TOO_MANY_REQUESTS)) => error.into_response(),
+        Ok(response) => {
+            let admission = admission.active.into_inner().ok_or(index::Error::Invalid)?;
+            read_admission::retain(response, admission)
+        }
+        Err(error @ (Problem::Busy | Problem::Content(StatusCode::TOO_MANY_REQUESTS))) => {
+            error.into_response()
+        }
         Err(error) => return Err(error),
     };
     Ok(([("server-timing", timing.header())], response).into_response())

@@ -42,7 +42,6 @@ pub(crate) fn acquire_bulk(server: &Server) -> Result<Admission, TryAcquireError
 pub(super) async fn acquire_dataset(server: &Server) -> Result<Admission, TryAcquireError> {
     // Reserve the dataset share before competing for bulk capacity. A dataset
     // burst leaves slots available for ordinary bulk reads and metadata.
-    let _waiting = server.dataset_read_wait.try_acquire()?;
     let queued = async {
         let dataset = server
             .dataset_reads

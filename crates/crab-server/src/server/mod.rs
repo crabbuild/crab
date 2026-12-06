@@ -33,9 +33,9 @@ pub(crate) const MAX_RELEASE_ASSET_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 const READ_ADMISSION_CAPACITY: usize = 16;
 const BULK_READ_CAPACITY: usize = 12;
-const DATASET_READ_WAIT_CAPACITY: usize = 32;
 const GIT_ADMISSION_CAPACITY: usize = 4;
 const DATASET_READ_CAPACITY: usize = BULK_READ_CAPACITY - GIT_ADMISSION_CAPACITY;
+const DATASET_REQUEST_CAPACITY: usize = DATASET_READ_CAPACITY + 32;
 const APP_ADMISSION_CAPACITY: usize = 8;
 const MAINTENANCE_ADMISSION_CAPACITY: usize = 2;
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(110);
@@ -75,7 +75,7 @@ pub(crate) struct Server {
     pub(crate) admission: Arc<Semaphore>,
     pub(crate) bulk_reads: Arc<Semaphore>,
     pub(crate) dataset_reads: Arc<Semaphore>,
-    pub(crate) dataset_read_wait: Semaphore,
+    pub(crate) dataset_requests: Semaphore,
     pub(crate) transfer_admission: TransferAdmission,
     pub(crate) dataset_projections: TransferAdmission,
     pub(crate) local_staging: crate::local_disk::LocalStaging,
@@ -129,7 +129,7 @@ impl Server {
             admission: Arc::new(Semaphore::new(READ_ADMISSION_CAPACITY)),
             bulk_reads: Arc::new(Semaphore::new(BULK_READ_CAPACITY)),
             dataset_reads: Arc::new(Semaphore::new(DATASET_READ_CAPACITY)),
-            dataset_read_wait: Semaphore::new(DATASET_READ_WAIT_CAPACITY),
+            dataset_requests: Semaphore::new(DATASET_REQUEST_CAPACITY),
             dataset_projections: transfer_admission
                 .dataset_projections(crate::transfer_admission::DATASET_PROJECTION_CAPACITY),
             transfer_admission,
@@ -531,7 +531,7 @@ pub async fn serve(config: Config) -> Result<()> {
         admission: Arc::new(Semaphore::new(READ_ADMISSION_CAPACITY)),
         bulk_reads: Arc::new(Semaphore::new(BULK_READ_CAPACITY)),
         dataset_reads: Arc::new(Semaphore::new(DATASET_READ_CAPACITY)),
-        dataset_read_wait: Semaphore::new(DATASET_READ_WAIT_CAPACITY),
+        dataset_requests: Semaphore::new(DATASET_REQUEST_CAPACITY),
         transfer_admission,
         dataset_projections,
         local_staging,
