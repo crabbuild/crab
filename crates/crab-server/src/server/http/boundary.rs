@@ -97,7 +97,12 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     let machine_request = crate::api::webhook_path(request.method(), request.uri().path())
         || crate::api::ci_git_path(request.method(), request.uri().path())
         || crate::auth::scim::machine_path(request.uri().path());
-    let integration_request = integration_api_path(request.uri().path());
+    let dataset_request = matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) && repository_tail(request.uri().path())
+        .is_some_and(dataset_integration);
+    let integration_request = integration_api_path(request.uri().path()) || dataset_request;
     let token_request = integration_request && request.headers().contains_key("authorization");
     let authentication_started = Instant::now();
     let mut bad_credentials = false;
@@ -173,7 +178,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     let mut denied = (protected || git_request)
         && !principal.authenticated()
         && !anonymous_membership
-        && !public_read;
+        && (!public_read || (dataset_request && token_request));
     let unsafe_method = !matches!(
         *request.method(),
         axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
@@ -515,6 +520,31 @@ fn public_account_action(method: &axum::http::Method, uri: &axum::http::Uri) -> 
     )
 }
 
+fn repository_tail(path: &str) -> Option<&str> {
+    let mut parts = path.strip_prefix("/api/repos/")?.splitn(3, '/');
+    let owner = parts.next()?;
+    let repository = parts.next()?;
+    parts
+        .next()
+        .filter(|_| !owner.is_empty() && !repository.is_empty())
+}
+
+fn dataset_integration(tail: &str) -> bool {
+    if tail == "datasets/source" {
+        return true;
+    }
+    let Some(path) = tail.strip_prefix("datasets/content/") else {
+        return false;
+    };
+    let mut parts = path.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(rev), Some("git" | "lfs" | "crab" | "converted"), Some(file), None)
+            if rev.len() == 40 && rev.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && file.ends_with(".parquet")
+    )
+}
+
 fn public_read_route(method: &axum::http::Method, uri: &axum::http::Uri) -> bool {
     use axum::http::Method;
     let path = uri.path();
@@ -531,45 +561,43 @@ fn public_read_route(method: &axum::http::Method, uri: &axum::http::Uri) -> bool
     // and verify publication and repository access in their download handler.
     matches!(path, "/api/repos" | "/api/datasets")
         || public_attachment(path)
-        || path
-            .strip_prefix("/api/repos/")
-            .and_then(|path| path.splitn(3, '/').nth(2))
-            .is_some_and(|tail| {
-                public_discussion(tail)
-                    || tail.strip_prefix("datasets/jobs/").is_some_and(|id| {
-                        id.len() == 64 && id.bytes().all(|value| value.is_ascii_hexdigit())
-                    })
-                    || matches!(
-                        tail,
-                        "refs"
-                            | "star"
-                            | "commit"
-                            | "commits"
-                            | "tree"
-                            | "tree-attribution"
-                            | "search"
-                            | "blob"
-                            | "asset"
-                            | "file"
-                            | "file-preview"
-                            | "changes"
-                            | "diff"
-                            | "blame"
-                            | "archive"
-                            | "lfs-content"
-                            | "crab-content"
-                            | "code-search"
-                            | "forks"
-                            | "properties"
-                            | "datasets/splits"
-                            | "datasets/rows"
-                            | "datasets/search"
-                            | "datasets/filter"
-                            | "datasets/index"
-                            | "datasets/profile"
-                            | "datasets/parquet"
-                    )
-            })
+        || repository_tail(path).is_some_and(|tail| {
+            public_discussion(tail)
+                || dataset_integration(tail)
+                || tail.strip_prefix("datasets/jobs/").is_some_and(|id| {
+                    id.len() == 64 && id.bytes().all(|value| value.is_ascii_hexdigit())
+                })
+                || matches!(
+                    tail,
+                    "refs"
+                        | "star"
+                        | "commit"
+                        | "commits"
+                        | "tree"
+                        | "tree-attribution"
+                        | "search"
+                        | "blob"
+                        | "asset"
+                        | "file"
+                        | "file-preview"
+                        | "changes"
+                        | "diff"
+                        | "blame"
+                        | "archive"
+                        | "lfs-content"
+                        | "crab-content"
+                        | "code-search"
+                        | "forks"
+                        | "properties"
+                        | "datasets/splits"
+                        | "datasets/rows"
+                        | "datasets/search"
+                        | "datasets/filter"
+                        | "datasets/index"
+                        | "datasets/profile"
+                        | "datasets/parquet"
+                )
+        })
 }
 
 fn public_attachment(path: &str) -> bool {

@@ -95,6 +95,156 @@ async fn publish_repo(repo: &crate::repository::Repository) -> (String, [u8; 32]
     (commit, oid)
 }
 
+async fn dataset_read_token(h: &Harness) -> String {
+    let cookie = h.login().await;
+    let token: Value = h
+        .write(
+            reqwest::Method::POST,
+            "/api/git-token",
+            &cookie,
+            json!({"owner":"team", "repository":"private", "access":"read"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    token["token"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_dataset_reads_pin_inventory_and_stream_private_parquet() {
+    let h = Harness::new(false).await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let first = parquet(&[(1, "first")]);
+    let last = parquet(&[(2, "last")]);
+    let (native, catalog) = native_parquet(&repo.layout, &first).await;
+    let commit = publish_sharded(&repo.layout, "refs/heads/main", &native, &last, catalog).await;
+    let token = dataset_read_token(&h).await;
+    let root = format!("{}/api/repos/team/private/datasets", h.origin);
+    let source = format!("{root}/source?split=train");
+    assert_eq!(
+        h.http.get(&source).send().await.unwrap().status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    let page = |url: String| {
+        let request = h.http.get(url).basic_auth("crab", Some(&token));
+        async move {
+            request
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let first_page = page(format!("{source}&rev=main")).await;
+    assert_eq!(first_page["commit"], commit);
+    assert_eq!(first_page["next"], json!({"page":1,"offset":0}));
+    assert_eq!(
+        first_page["files"][0],
+        format!("{commit}/crab/66697273742e70617271756574.parquet")
+    );
+    let last_page = page(format!("{source}&rev={commit}&page=1")).await;
+    assert!(last_page["next"].is_null());
+    assert_eq!(
+        last_page["files"][0],
+        format!("{commit}/git/6c6173742e70617271756574.parquet")
+    );
+    assert_eq!(
+        h.http
+            .get(format!("{source}&rev=main&page=1"))
+            .basic_auth("crab", Some(&token))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+
+    for (page, bytes) in [(first_page, first), (last_page, last)] {
+        let url = format!("{root}/content/{}", page["files"][0].as_str().unwrap());
+        let head = h
+            .http
+            .head(&url)
+            .basic_auth("crab", Some(&token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head.status(), reqwest::StatusCode::OK);
+        assert_eq!(head.headers()["content-length"], bytes.len().to_string());
+        let range = h
+            .http
+            .get(url)
+            .basic_auth("crab", Some(&token))
+            .header("range", "bytes=-4")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(range.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(range.bytes().await.unwrap(), &bytes[bytes.len() - 4..]);
+    }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires python with datasets, fsspec HTTP, pandas, polars, and torch"]
+async fn hugging_face_reads_a_private_git_and_lfs_split() {
+    let h = Harness::new(false).await;
+    let (commit, _) = publish(&h, "private").await;
+    let token = dataset_read_token(&h).await;
+    let mut script = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../packages/ui/src/features/repository/datasets/python-example.py"
+    ))
+    .replace(
+        "# Dataset selection",
+        r#"
+from base64 import b64encode
+import os
+endpoint = os.environ["DATASET_TEST_SERVER"] + "/api/repos/team/private/datasets"
+params = {"rev": os.environ["DATASET_TEST_COMMIT"], "config": "default", "split": "train"}
+token = os.environ["DATASET_TEST_TOKEN"]
+auth = ("crab", token)
+secret = b64encode(f"crab:{token}".encode()).decode("ascii")
+headers = {"Authorization": f"Basic {secret}"}
+"#,
+    );
+    script.push_str(
+        r#"
+assert data.with_format("pandas")[:]["id"].tolist() == [1, 2, 3, 4]
+assert data.with_format("polars")[:]["id"].to_list() == [1, 2, 3, 4]
+assert data.with_format("torch")[:]["id"].tolist() == [1, 2, 3, 4]
+stream = load_dataset("parquet", data_files=files, split="train", storage_options=storage_options, streaming=True)
+assert [row["id"] for row in stream] == [1, 2, 3, 4]
+"#,
+    );
+    let scratch = tempfile::tempdir().unwrap();
+    let result = tokio::process::Command::new("python")
+        .args(["-B", "-c", &script])
+        .env("HF_HOME", scratch.path())
+        .env("DATASET_TEST_SERVER", &h.origin)
+        .env("DATASET_TEST_COMMIT", &commit)
+        .env("DATASET_TEST_TOKEN", &token)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    h.close().await;
+}
+
 struct ManagedPreparation {
     repo: Arc<crate::repository::Repository>,
     status: String,
@@ -691,10 +841,18 @@ async fn background_conversion_publishes_parquet_and_serves_indexed_rows() {
         PointerCatalog::new(),
     )
     .await;
-    let worker = tokio::spawn(super::run(Arc::clone(&h.server)));
     let alice = h.login().await;
     let root = "/api/repos/team/private/datasets";
     let query = format!("rev={commit}&config=default&split=train");
+    let pending = h
+        .http
+        .get(format!("{}{root}/source?{query}", h.origin))
+        .header("cookie", &alice)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pending.status(), reqwest::StatusCode::CONFLICT);
+    let worker = tokio::spawn(super::run(Arc::clone(&h.server)));
     assert_eq!(
         ready(&h, root, &query, &alice).await["converted_parquet"],
         true
@@ -740,6 +898,24 @@ async fn background_conversion_publishes_parquet_and_serves_indexed_rows() {
         .bytes()
         .await
         .unwrap();
+    let source = h.json(&format!("{root}/source?{query}"), &alice).await;
+    let converted = h
+        .http
+        .get(format!(
+            "{}{root}/content/{}",
+            h.origin,
+            source["files"][0].as_str().unwrap()
+        ))
+        .header("cookie", &alice)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(export, converted);
     let parquet = SerializedFileReader::new(export).unwrap();
     assert_eq!(
         parquet

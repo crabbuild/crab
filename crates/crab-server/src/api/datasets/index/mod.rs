@@ -102,7 +102,11 @@ pub(super) struct Key {
 }
 
 impl Key {
-    fn new(repo: &Repository, commit: gix_hash::ObjectId, split: &SplitView<'_>) -> Self {
+    pub(super) fn new(
+        repo: &Repository,
+        commit: gix_hash::ObjectId,
+        split: &SplitView<'_>,
+    ) -> Self {
         Self {
             scope: scope(repo),
             commit,
@@ -207,7 +211,11 @@ impl IndexService {
     }
 }
 
-async fn observe(server: &Server, repo: &Repository, key: &Key) -> Result<Option<Status>, Problem> {
+pub(super) async fn observe(
+    server: &Server,
+    repo: &Repository,
+    key: &Key,
+) -> Result<Option<Status>, Problem> {
     let cell = app::repository_cell(server, repo)?;
     let seen = cell
         .client

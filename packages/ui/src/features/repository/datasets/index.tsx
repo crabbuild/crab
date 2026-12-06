@@ -42,6 +42,7 @@ import { queryFormat } from "../files/previews/data/query";
 import { RevisionPicker } from "../refs/picker";
 import { IndexedRows } from "./indexed-rows";
 import { SplitProfile } from "./profile";
+import { UseDatasetWith } from "./use-with";
 import {
   type DatasetManifest,
   type FilterSeed,
@@ -512,6 +513,19 @@ function DatasetSplits({
               Manifest
             </Link>
           </Button>
+          {split?.viewer && (
+            <UseDatasetWith
+              key={key}
+              repo={repo}
+              rev={rev}
+              config={config}
+              split={split.split}
+              needsConversion={
+                !split.sharded &&
+                !split.files.every((file) => /\.parquet$/i.test(file))
+              }
+            />
+          )}
         </div>
       </div>
       {split ? (

@@ -39,10 +39,10 @@ impl<'a> ContentRequest<'a> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Parameters {
-    rev: String,
-    path_hex: String,
+    pub(super) rev: String,
+    pub(super) path_hex: String,
     #[serde(default)]
-    download: bool,
+    pub(super) download: bool,
 }
 
 pub(super) async fn download(

@@ -1137,6 +1137,23 @@ per split, 128 MiB of uncompressed Parquet data per row group, and a 512 MiB
 index. A converted Parquet file can be up to 384 MiB. A revision publishes its
 index, profile, and any conversion together after the artifacts are complete.
 
+### Load a split with an external client
+
+`GET /datasets/source` accepts `split`, an optional `config` (the first
+configuration by default), and an optional `rev` (symbolic HEAD by default).
+The first request accepts a ref or a full commit ID. The response contains
+the resolved `commit`, an ordered page of `files`, and a nullable `next`
+position. When `next` is present, send its `page` and `offset` with the same
+selection and the resolved commit as `rev`.
+
+Append each file entry to the repository's `/datasets/content/` URL. These
+commit-pinned URLs support GET, HEAD, and single ranges for Git, Git LFS,
+Crab-managed, and converted Parquet. Loading a split awaiting conversion
+returns HTTP 409 with `dataset_parquet_pending`. Use a repository-scoped Git
+read token with HTTP Basic authentication for private files and manifests. Data
+Studio's Python examples collect these URLs and pass them to Hugging Face's
+`datasets.load_dataset`.
+
 ### Browse sharded Parquet
 
 A version-2 `crab-datasets.json` declares an ordered inventory and a schema at

@@ -365,6 +365,41 @@ load into browser memory and have a 50 MiB interactive preview limit. See
 [repository preview APIs](repository-apis.md#render-repository-content-safely) for the underlying
 delivery and workload limits.
 
+### Use a dataset in Python
+
+Select a configuration and split in Data Studio. Open **Use with…**, choose
+Hugging Face Datasets, pandas, Polars, PyArrow, NumPy, PyTorch, TensorFlow, JAX,
+or Spark, and copy the example. It includes the selected commit so the same
+code can reproduce the read after the branch moves.
+
+Run the installation command shown in Data Studio. The example gets the
+ordered Parquet URLs from Crab Server and passes them to Hugging Face's
+`datasets.load_dataset`. For a private dataset, create a read token under
+**Git access** and enter it when the example prompts. Public datasets need no
+token.
+
+If you already have the Parquet URLs for a public split, pass them directly as
+`urls`:
+
+```python
+from datasets import load_dataset
+
+data = load_dataset("parquet", data_files=urls, split="train")
+frame = data.with_format("polars")[:1000]
+```
+
+The loader returns a Hugging Face `Dataset`. Pass `streaming=True` to get an
+`IterableDataset` and iterate over rows or batches. For example,
+`data.with_format("pandas").iter(batch_size=1000)` yields DataFrames. The Spark
+example moves a small Arrow sample to Spark. For distributed reads of large
+committed Parquet files, use [Crab's S3 listener](s3.md#serve-s3-to-accounts)
+with Spark's Parquet reader.
+
+Committed Parquet can be read as soon as the commit is visible. For CSV, TSV,
+JSON or JSON Lines, prepare the split in Data Studio and wait for its Parquet
+conversion to be ready. External readers see the physical Parquet schema.
+Data Studio's version-2 schema can give those columns different display names.
+
 ### Migrate a Hugging Face dataset
 
 From the Crab source checkout, use the snapshot importer to download a Hub

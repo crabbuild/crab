@@ -2897,6 +2897,88 @@ test("Git LFS previews load on request and respect the stored file size", async 
   expect(artifactReads).toHaveLength(previewReads);
 });
 
+test("Data Studio copies a private split example at the selected commit", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route(
+    (url) => url.pathname === "/api/repos",
+    (route) =>
+      route.fulfill({
+        json: {
+          repositories: [
+            {
+              id: "00000000-0000-4000-8000-000000000099",
+              owner: "team",
+              name: "project",
+              description: "",
+              visibility: "private",
+              access: "write",
+            },
+          ],
+        },
+      }),
+  );
+  await page.route("**/api/repos/team/project/datasets/**", (route) =>
+    route.fulfill({
+      json: route.request().url().includes("/splits?")
+        ? {
+            commit: oid,
+            card: null,
+            splits: [
+              {
+                config: "reviews",
+                split: "validation",
+                files: [],
+                viewer: true,
+                sharded: true,
+              },
+            ],
+          }
+        : { state: "pending", job: null },
+    }),
+  );
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      value: {
+        async writeText(text: string) {
+          sessionStorage.setItem("copied-dataset-example", text);
+        },
+      },
+    });
+  });
+  await page.goto("/team/project/datasets/main");
+  const trigger = page.getByRole("button", { name: "Use with…" });
+  await trigger.click();
+  await expect(page.getByRole("menuitem")).toHaveText([
+    "Hugging Face Datasets",
+    "pandas",
+    "Polars",
+    "PyArrow",
+    "NumPy",
+    "PyTorch",
+    "TensorFlow",
+    "JAX",
+    "Spark",
+  ]);
+  await page.getByRole("menuitem", { name: "Polars", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Use with Polars" });
+  await dialog.getByRole("button", { name: "Copy Python" }).click();
+  await expect(dialog.getByRole("status")).toHaveText("Copied");
+  const copied = await page.evaluate(() =>
+    sessionStorage.getItem("copied-dataset-example"),
+  );
+  expect(copied).toContain("from datasets import load_dataset");
+  expect(copied).toContain('load_dataset("parquet", data_files=files');
+  expect(copied).toContain(`"rev": "${oid}"`);
+  expect(copied).toContain('"config": "reviews"');
+  expect(copied).toContain('"split": "validation"');
+  expect(copied).toContain('token = getpass("Crab Git read token: ")');
+  expect(copied).toContain('with_format("polars")');
+  await page.keyboard.press("Escape");
+  await expect(trigger).toBeFocused();
+});
+
 test("Data Studio browses, charts, and filters a pinned index on mobile", async ({
   page,
 }) => {
