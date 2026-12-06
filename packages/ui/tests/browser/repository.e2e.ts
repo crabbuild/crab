@@ -2897,6 +2897,464 @@ test("Git LFS previews load on request and respect the stored file size", async 
   expect(artifactReads).toHaveLength(previewReads);
 });
 
+test("Data Studio copies runnable private split examples at the selected commit", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  let next: { page: number; offset: number } | null = null;
+  await page.route(
+    (url) => url.pathname === "/api/repos",
+    (route) =>
+      route.fulfill({
+        json: {
+          repositories: [
+            {
+              id: "00000000-0000-4000-8000-000000000099",
+              owner: "team",
+              name: "project",
+              description: "",
+              visibility: "private",
+              access: "write",
+            },
+          ],
+        },
+      }),
+  );
+  const file = `${oid}/git/66697273742e70617271756574.parquet`;
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const { pathname, searchParams } = new URL(route.request().url());
+    if (pathname.endsWith("/source")) {
+      expect(Object.fromEntries(searchParams)).toEqual({
+        rev: oid,
+        config: "reviews",
+        split: "validation",
+      });
+      return route.fulfill({ json: { commit: oid, files: [file], next } });
+    }
+    return route.fulfill({
+      json: pathname.endsWith("/splits")
+        ? {
+            commit: oid,
+            card: null,
+            splits: [
+              {
+                config: "reviews",
+                split: "validation",
+                files: [],
+                viewer: true,
+                sharded: true,
+              },
+            ],
+          }
+        : { state: "pending", job: null },
+    });
+  });
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      value: {
+        async writeText(text: string) {
+          sessionStorage.setItem("copied-dataset-example", text);
+        },
+      },
+    });
+  });
+  await page.goto("/team/project/datasets/main");
+  const trigger = page.getByRole("button", { name: "Use with…" });
+  await trigger.click();
+  await expect(page.getByRole("menuitem")).toHaveText([
+    "Hugging Face Datasets",
+    "pandas",
+    "Polars",
+    "PyArrow",
+    "NumPy",
+    "PyTorch",
+    "TensorFlow",
+    "JAX",
+    "Spark",
+  ]);
+  await page.getByRole("menuitem", { name: "Polars", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Use with Polars" });
+  await dialog.getByRole("button", { name: "Copy Python" }).click();
+  await expect(dialog.getByRole("status")).toHaveText("Copied");
+  const copied = await page.evaluate(() =>
+    sessionStorage.getItem("copied-dataset-example"),
+  );
+  const highlighted = dialog.locator('pre[aria-label="Python example"] code');
+  expect(await highlighted.textContent()).toBe(copied);
+  await expect(highlighted.locator("span.text-info").first()).toBeVisible();
+  await expect(highlighted.locator("span.text-success").first()).toBeVisible();
+  expect(copied).toContain('sys.executable, "-m", "pip", "install",');
+  expect(copied).toContain('"polars",');
+  expect(copied).toContain("from datasets import load_dataset");
+  expect(copied).toContain(
+    `${new URL(page.url()).origin}/api/repos/team/project/datasets/content/${file}`,
+  );
+  expect(copied).toContain('"parquet", data_files=files');
+  expect(copied).not.toContain("with requests.Session");
+  expect(copied).toContain('token = getpass("Crab Git read token: ")');
+  expect(copied).toContain('with_format("polars")');
+  await page.keyboard.press("Escape");
+  await expect(trigger).toBeFocused();
+
+  next = { page: 1, offset: 0 };
+  await trigger.click();
+  await page.getByRole("menuitem", { name: "PyTorch", exact: true }).click();
+  const large = page.getByRole("dialog", { name: "Use with PyTorch" });
+  await large.getByRole("button", { name: "Copy Python" }).click();
+  const paged = await page.evaluate(() =>
+    sessionStorage.getItem("copied-dataset-example"),
+  );
+  expect(paged).toContain('"torch",');
+  expect(paged).toContain(`"rev": "${oid}"`);
+  expect(paged).toContain('params.update(page["next"])');
+  expect(paged).toContain('with_format("torch")');
+});
+
+async function routePythonSplit(page: Page) {
+  await page.route("**/api/repos/team/project/datasets/splits?*", (route) =>
+    route.fulfill({
+      json: {
+        commit: oid,
+        card: null,
+        splits: [
+          {
+            config: "default",
+            split: "train",
+            viewer: true,
+            sharded: true,
+            files: [],
+          },
+        ],
+      },
+    }),
+  );
+  await page.route("**/api/repos/team/project/datasets/rows?*", (route) => {
+    const { searchParams } = new URL(route.request().url());
+    expect(Object.fromEntries(searchParams)).toEqual({
+      rev: oid,
+      config: "default",
+      split: "train",
+      length: "100",
+    });
+    expect(route.request().headers()["x-crab-repository-id"]).toBeTruthy();
+    return route.fulfill({
+      json: {
+        commit: oid,
+        config: "default",
+        split: "train",
+        rows: [
+          { row_idx: 0, row: { score: 4 } },
+          { row_idx: 1, row: { score: 8 } },
+        ],
+        next_offset: null,
+        next_cursor: "later",
+      },
+    });
+  });
+}
+
+test("Data Studio resizes and docks its Python panes without leaving the workbench", async ({
+  page,
+}) => {
+  await routePythonSplit(page);
+  await page.goto("/team/project/datasets/main?panel=python");
+  const workbench = page.getByRole("region", { name: "Python workbench" });
+  const output = workbench.getByRole("region", { name: "Python output" });
+  const editor = workbench.getByRole("textbox", { name: "Python code" });
+  await workbench.evaluate((node) => node.scrollIntoView({ block: "start" }));
+  await expect.poll(async () => (await workbench.boundingBox())?.y).toBe(0);
+
+  const baseline = (await output.boundingBox())!.height;
+  const separator = workbench.getByRole("separator", {
+    name: "Resize output pane",
+  });
+  await expect(separator).toHaveAttribute("aria-orientation", "horizontal");
+  await separator.press("ArrowUp");
+  await expect
+    .poll(async () => (await output.boundingBox())?.height)
+    .toBeGreaterThan(baseline);
+
+  await output.getByRole("button", { name: "Dock output to right" }).click();
+  await expect(separator).toHaveAttribute("aria-orientation", "vertical");
+  const bounds = (await separator.boundingBox())!;
+  const outputWidth = (await output.boundingBox())!.width;
+  await page.mouse.move(
+    bounds.x + bounds.width / 2,
+    bounds.y + bounds.height / 2,
+  );
+  await page.mouse.down();
+  await page.mouse.move(bounds.x - 50, bounds.y + bounds.height / 2, {
+    steps: 5,
+  });
+  await page.mouse.up();
+  await expect
+    .poll(async () => (await output.boundingBox())?.width)
+    .toBeGreaterThan(outputWidth);
+
+  await workbench
+    .getByRole("button", { name: "Full screen", exact: true })
+    .click();
+  await expect(
+    page.getByRole("dialog", { name: "Python workbench" }),
+  ).toBeVisible();
+  expect(
+    await page
+      .getByRole("link", { name: "Python workbench" })
+      .evaluate((link) => {
+        (link as HTMLElement).focus();
+        return link === document.activeElement;
+      }),
+  ).toBe(false);
+  expect(
+    await workbench.evaluate((node) => {
+      const bounds = node.getBoundingClientRect();
+      return (
+        bounds.top === 0 &&
+        bounds.left === 0 &&
+        bounds.width === innerWidth &&
+        bounds.height === innerHeight
+      );
+    }),
+  ).toBe(true);
+
+  await workbench.getByRole("button", { name: "Examples" }).click();
+  await page.getByRole("menuitem", { name: "Count values" }).click();
+  await expect(editor).toContainText("from collections import Counter");
+  await workbench.getByRole("button", { name: "New Python file" }).click();
+  const fileDialog = page.getByRole("dialog", { name: "New Python file" });
+  await fileDialog
+    .getByRole("textbox", { name: "File path" })
+    .fill("helpers.py");
+  await fileDialog.getByRole("button", { name: "Create file" }).click();
+  await editor.fill('message = "kept when exiting"');
+  await expectNoAccessibilityViolations(page);
+  await page.keyboard.press("Escape");
+  await expect(
+    workbench.getByRole("button", { name: "Full screen", exact: true }),
+  ).toBeFocused();
+  await expect(editor).toContainText('message = "kept when exiting"');
+
+  await page.setViewportSize({ width: 390, height: 740 });
+  await page.reload();
+  await expect(
+    workbench.getByRole("button", { name: "Show files" }),
+  ).toHaveAttribute("aria-expanded", "false");
+  await expect(separator).toHaveAttribute("aria-orientation", "horizontal");
+  await workbench.getByRole("button", { name: "Show files" }).click();
+  await expect(
+    workbench.getByRole("button", { name: "helpers.py" }),
+  ).toBeVisible();
+  await workbench
+    .getByRole("button", { name: "Full screen", exact: true })
+    .click();
+  await expect(
+    workbench.getByRole("button", { name: "Exit full screen" }),
+  ).toBeVisible();
+  await expect(
+    workbench.getByRole("button", { name: "Run Python" }),
+  ).toBeInViewport();
+  expect(await workbench.evaluate((node) => node.scrollWidth)).toBe(390);
+});
+
+test("Data Studio runs Python on the pinned split in a stoppable browser worker", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  await routePythonSplit(page);
+
+  const workerRequests: string[] = [];
+  page.context().on("request", (request) => {
+    if (request.url().includes("pyodide.asm.wasm"))
+      workerRequests.push(request.url());
+  });
+  await page.goto("/team/project/datasets/main?panel=python");
+  await expect(
+    page.getByRole("link", { name: "Python workbench" }),
+  ).toHaveAttribute("aria-current", "page");
+  const workbench = page.getByRole("region", { name: "Python workbench" });
+  await expect(workbench.getByText("First 2 rows in rows")).toBeVisible();
+  expect(workerRequests).toHaveLength(0);
+  const editor = workbench.getByRole("textbox", { name: "Python code" });
+  const actions = workbench.getByRole("button", {
+    name: "Python code actions",
+  });
+  await expect(actions).toBeEnabled({ timeout: 30_000 });
+  await workbench.getByRole("button", { name: "Run Python" }).click();
+  const table = workbench.getByRole("table", { name: "Python result" });
+  await expect(table.getByRole("cell", { name: "8", exact: true })).toBeVisible(
+    { timeout: 45_000 },
+  );
+  expect(workerRequests.length).toBeGreaterThan(0);
+
+  await editor.fill('total = sum(row["score"] for row in rows)\nprint(total)');
+  await editor.press("Control+Enter");
+  await expect(workbench.getByLabel("Python console")).toHaveText("12");
+  await editor.fill("total * 2");
+  await workbench.getByRole("button", { name: "Run Python" }).click();
+  await expect(workbench.getByText("24", { exact: true })).toBeVisible();
+
+  await workbench.getByRole("button", { name: "Minimize output" }).click();
+  const showOutput = workbench.getByRole("button", { name: "Show output" });
+  await expect(showOutput).toBeFocused();
+  await expect(
+    workbench.getByRole("region", { name: "Python output" }),
+  ).toHaveCount(0);
+  await editor.fill("total * 3");
+  await editor.press("Control+Enter");
+  await showOutput.click();
+  await expect(workbench.getByText("36", { exact: true })).toBeVisible();
+
+  await workbench.getByRole("button", { name: "New Python file" }).click();
+  await page
+    .getByRole("textbox", { name: "File path" })
+    .fill("metrics/summary.py");
+  await page.getByRole("button", { name: "Create file" }).click();
+  await editor.fill(
+    'def total(rows):\n    return sum(row["score"] for row in rows)',
+  );
+  await workbench
+    .getByRole("button", { name: "analysis.py", exact: true })
+    .click();
+  await editor.fill("from metrics.summary import total\ntotal(rows)");
+  await workbench.getByRole("button", { name: "Run Python" }).click();
+  await expect(workbench.getByText("12", { exact: true })).toBeVisible();
+
+  await workbench.getByRole("button", { name: "metrics/summary.py" }).click();
+  await editor.fill(
+    'def total(rows):\n    return 2 * sum(row["score"] for row in rows)',
+  );
+  await workbench
+    .getByRole("button", { name: "analysis.py", exact: true })
+    .click();
+  await workbench.getByRole("button", { name: "Run Python" }).click();
+  await expect(workbench.getByText("24", { exact: true })).toBeVisible();
+
+  await page.reload();
+  await expect(
+    workbench.getByRole("button", { name: "metrics/summary.py" }),
+  ).toBeVisible();
+  await expect(editor).toContainText("from metrics.summary import total");
+  await expect(actions).toBeEnabled({ timeout: 30_000 });
+
+  await editor.fill("message: str = 42");
+  const diagnostic = workbench.locator(".cm-lintRange-error");
+  await expect(diagnostic).toHaveCount(1);
+  await diagnostic.hover();
+  await expect(page.getByText(/not assignable to declared type/)).toBeVisible();
+  await actions.click();
+  await page.getByRole("menuitem", { name: "Show problems" }).click();
+  const problems = workbench.locator(".cm-panel-lint");
+  await expect(problems).toContainText("not assignable to declared type");
+  await problems.getByRole("button", { name: "close", exact: true }).click();
+
+  await editor.fill('message = "sample"\nmessage.up');
+  await editor.press("Control+Space");
+  await expect(
+    page.getByRole("option", { name: "upper", exact: true }),
+  ).toBeVisible();
+  await editor.press("Escape");
+
+  await editor.fill("from metrics.summary import total\ntotal");
+  await editor.press("End");
+  await editor.press("ArrowLeft");
+  await actions.click();
+  await page.getByRole("menuitem", { name: "Go to definition" }).click();
+  await expect(
+    workbench.getByRole("button", { name: "metrics/summary.py" }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await expect(editor).toContainText("def total");
+  await workbench
+    .getByRole("button", { name: "analysis.py", exact: true })
+    .click();
+  await editor.fill("from metrics.summary import total\ntotal(");
+  await actions.click();
+  await page.getByRole("menuitem", { name: "Signature help" }).click();
+  await expect(workbench.locator(".cm-lsp-signature-tooltip")).toContainText(
+    "(rows: Unknown) -> int",
+  );
+
+  await editor.fill("from metrics.summary import total\ntotal");
+  await editor.press("End");
+  await editor.press("ArrowLeft");
+  await actions.click();
+  await page.getByRole("menuitem", { name: "Find references" }).click();
+  const references = workbench.getByRole("listbox", { name: "Reference list" });
+  await expect(references).toBeVisible();
+  await references.press("Escape");
+  await actions.click();
+  await page.getByRole("menuitem", { name: "Rename symbol" }).click();
+  const rename = workbench.locator(".cm-lsp-rename-panel input[name=name]");
+  await rename.fill("sum_scores");
+  await rename.press("Enter");
+  await expect(editor).toContainText("from metrics.summary import sum_scores");
+  await workbench.getByRole("button", { name: "metrics/summary.py" }).click();
+  await expect(editor).toContainText("def sum_scores");
+  await workbench
+    .getByRole("button", { name: "analysis.py", exact: true })
+    .click();
+
+  await editor.fill('raise ValueError("Check the sample")');
+  await workbench.getByRole("button", { name: "Run Python" }).click();
+  await expect(workbench.getByRole("alert")).toContainText("Check the sample");
+
+  await editor.fill("while True:\n    pass");
+  await workbench.getByRole("button", { name: "Run Python" }).click();
+  await expect(workbench.getByText("Running analysis…")).toBeVisible();
+  await workbench.getByRole("button", { name: "Stop", exact: true }).click();
+  await expect(
+    workbench.getByText("Python session cleared.", { exact: false }),
+  ).toBeVisible();
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await editor.fill("len(rows)");
+  await workbench.getByRole("button", { name: "Run Python" }).click();
+  await expect(workbench.getByText("2", { exact: true })).toBeVisible({
+    timeout: 45_000,
+  });
+
+  await editor.fill(
+    [
+      'print("Before the diagram")',
+      'display({"image/svg+xml": \'<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="80" height="40" fill="green"/></svg>\'}, raw=True)',
+      'display({"text/html": \'<strong>Analysis notes</strong><script>document.body.dataset.pythonMarkup = "ran"</script>\'}, raw=True)',
+      'display({"application/json": {"total": 12}}, raw=True)',
+      'display({"text/markdown": "### A flow diagram\\n" + chr(96)*3 + "mermaid\\nflowchart LR\\n    A[Load sample] --> B[Plot results]\\n" + chr(96)*3}, raw=True)',
+      'display({"application/vnd.vegalite.v5+json": {"mark": "bar", "data": {"values": [{"label": "Scores", "value": 12}]}, "encoding": {"x": {"field": "label"}, "y": {"field": "value", "type": "quantitative"}}}}, raw=True)',
+      'print("After the diagram")',
+    ].join("\n"),
+  );
+  await workbench.getByRole("button", { name: "Run Python" }).click();
+  const output = workbench.getByRole("region", { name: "Python output" });
+  await expect(
+    output.getByRole("img", { name: "Python figure" }),
+  ).toBeVisible();
+  await expect(output.getByText("Analysis notes")).toBeVisible();
+  await expect(output.getByLabel("Python JSON")).toContainText('"total": 12');
+  await expect(
+    output.getByRole("heading", { name: "A flow diagram" }),
+  ).toBeVisible();
+  const diagram = output.locator('[data-streamdown="mermaid-block"]');
+  await diagram.scrollIntoViewIfNeeded();
+  await expect(
+    diagram.locator('[data-streamdown="mermaid"] svg').filter({
+      hasText: "Plot results",
+    }),
+  ).toBeVisible({ timeout: 20000 });
+  await expect(
+    output.getByRole("img", { name: "Python chart" }).locator("canvas"),
+  ).toBeVisible();
+  await expect(output.getByLabel("Python console").first()).toHaveText(
+    "Before the diagram",
+  );
+  await expect(output.getByLabel("Python console").last()).toHaveText(
+    "After the diagram",
+  );
+  expect(
+    await page.locator("body").getAttribute("data-python-markup"),
+  ).toBeNull();
+  await expectNoAccessibilityViolations(page);
+});
+
 test("Data Studio browses, charts, and filters a pinned index on mobile", async ({
   page,
 }) => {

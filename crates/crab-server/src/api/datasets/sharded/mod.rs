@@ -26,6 +26,22 @@ const SHARD_BYTES: u64 = 512 * 1024;
 const MAX_PATH_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INDEX_COLUMN_BYTES: u64 = 32 * 1024 * 1024;
 
+pub(super) async fn inventory_page(
+    data: &Dataset,
+    declaration: &Declaration,
+    page: usize,
+) -> Result<(Vec<String>, bool), Problem> {
+    let (schema, pages) = declaration.resolve(data).await?;
+    let path = pages
+        .get(page)
+        .ok_or_else(|| input("Invalid dataset inventory page"))?;
+    let shards = inventory::read_page(data, path, &schema).await?;
+    Ok((
+        shards.into_iter().map(|shard| shard.path).collect(),
+        page + 1 < pages.len(),
+    ))
+}
+
 #[derive(Deserialize, Serialize)]
 struct Root {
     schema: Schema,

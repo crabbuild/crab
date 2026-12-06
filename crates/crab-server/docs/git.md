@@ -6,7 +6,7 @@ The Clone menu exposes `/git/{owner}/{name}.git`. Git uses protocol version 2 fo
 
 ### Create a scoped Git token
 
-Signed-in members create a repository-scoped token under **Git access**. Read scope permits fetch and LFS download. Write scope also permits push, status reporting, and LFS upload when membership permits those actions.
+Signed-in members create a repository-scoped token under **Git access**. Read scope permits fetch, LFS download, and [Python dataset reads](browser.md#use-a-dataset-in-python). Write scope also permits push, status reporting, and LFS upload when membership permits those actions.
 
 Use `crab` as the username and the token as the password. Store the credential in a credential manager.
 

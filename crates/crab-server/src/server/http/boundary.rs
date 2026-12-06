@@ -15,6 +15,52 @@ use uuid::Uuid;
 
 use super::moved;
 
+const PAGE_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https://extensions.duckdb.org; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; img-src 'self' data: blob:; media-src 'self' blob:; frame-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
+fn python_worker_policy(path: &str, origin: &str) -> Option<axum::http::HeaderValue> {
+    let name = path
+        .strip_prefix("/assets/python-worker-")?
+        .strip_suffix(".js")?;
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return None;
+    }
+    // Installed Python packages execute in this worker. The asset prefix lets
+    // it boot Pyodide without granting fetch access to authenticated Crab APIs.
+    const PYODIDE_CDN: &str = "https://cdn.jsdelivr.net/pyodide/";
+    let uri = origin.parse::<axum::http::Uri>().ok()?;
+    let host = uri.host()?.trim_matches(['[', ']']);
+    // CSP host sources can match DNS names and 127.0.0.1. Other IP hosts
+    // boot the same pinned runtime from Pyodide's distribution instead.
+    let assets = if host != "127.0.0.1" && host.parse::<IpAddr>().is_ok() {
+        PYODIDE_CDN.to_owned()
+    } else {
+        format!("{origin}/assets/")
+    };
+    axum::http::HeaderValue::from_str(&format!(
+        "default-src 'none'; script-src {assets} 'wasm-unsafe-eval'; connect-src {assets} https://pypi.org https://files.pythonhosted.org {PYODIDE_CDN}"
+    )).ok()
+}
+
+#[cfg(test)]
+#[test]
+fn python_worker_can_fetch_runtime_assets_and_packages_only() {
+    let origin = "https://crab.example";
+    let policy = python_worker_policy("/assets/python-worker-2T_v3.js", origin).unwrap();
+    assert_eq!(
+        policy,
+        "default-src 'none'; script-src https://crab.example/assets/ 'wasm-unsafe-eval'; connect-src https://crab.example/assets/ https://pypi.org https://files.pythonhosted.org https://cdn.jsdelivr.net/pyodide/"
+    );
+    assert!(python_worker_policy("/assets/python-worker-directory/nested.js", origin).is_none());
+    assert!(python_worker_policy("/assets/duckdb-worker-2T_v3.js", origin).is_none());
+    let ip_policy =
+        python_worker_policy("/assets/python-worker-2T_v3.js", "http://[::1]:8788").unwrap();
+    assert!(!ip_policy.to_str().unwrap().contains("[::1]"));
+}
+
 pub(super) async fn protect(
     State(server): State<Arc<Server>>,
     request: Request,
@@ -87,6 +133,17 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     if !valid_host {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let response_policy = if request.uri().path().starts_with("/assets/python-worker-") {
+        let origin = server
+            .auth
+            .as_ref()
+            .map(crate::auth::Authentication::origin)
+            .or_else(|| host.map(|host| format!("http://{host}")));
+        origin.and_then(|origin| python_worker_policy(request.uri().path(), &origin))
+    } else {
+        None
+    }
+    .unwrap_or_else(|| axum::http::HeaderValue::from_static(PAGE_POLICY));
     // A delegated request carries the principal its outer GitHub API request
     // authenticated. Extensions never cross the network, so none is forged.
     let delegated = request
@@ -97,7 +154,12 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     let machine_request = crate::api::webhook_path(request.method(), request.uri().path())
         || crate::api::ci_git_path(request.method(), request.uri().path())
         || crate::auth::scim::machine_path(request.uri().path());
-    let integration_request = integration_api_path(request.uri().path());
+    let dataset_request = matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) && repository_tail(request.uri().path())
+        .is_some_and(dataset_integration);
+    let integration_request = integration_api_path(request.uri().path()) || dataset_request;
     let token_request = integration_request && request.headers().contains_key("authorization");
     let authentication_started = Instant::now();
     let mut bad_credentials = false;
@@ -173,7 +235,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     let mut denied = (protected || git_request)
         && !principal.authenticated()
         && !anonymous_membership
-        && !public_read;
+        && (!public_read || (dataset_request && token_request));
     let unsafe_method = !matches!(
         *request.method(),
         axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
@@ -482,13 +544,17 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         .headers_mut()
         .entry("cache-control")
         .or_insert(axum::http::HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert("content-security-policy", response_policy);
     (
         [
             ("x-content-type-options", "nosniff"),
             ("referrer-policy", "same-origin"),
-            ("content-security-policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https://extensions.duckdb.org; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; img-src 'self' data: blob:; media-src 'self' blob:; frame-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"),
-        ], response,
-    ).into_response()
+        ],
+        response,
+    )
+        .into_response()
 }
 
 fn public_account_action(method: &axum::http::Method, uri: &axum::http::Uri) -> bool {
@@ -515,6 +581,31 @@ fn public_account_action(method: &axum::http::Method, uri: &axum::http::Uri) -> 
     )
 }
 
+fn repository_tail(path: &str) -> Option<&str> {
+    let mut parts = path.strip_prefix("/api/repos/")?.splitn(3, '/');
+    let owner = parts.next()?;
+    let repository = parts.next()?;
+    parts
+        .next()
+        .filter(|_| !owner.is_empty() && !repository.is_empty())
+}
+
+fn dataset_integration(tail: &str) -> bool {
+    if tail == "datasets/source" {
+        return true;
+    }
+    let Some(path) = tail.strip_prefix("datasets/content/") else {
+        return false;
+    };
+    let mut parts = path.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(rev), Some("git" | "lfs" | "crab" | "converted"), Some(file), None)
+            if rev.len() == 40 && rev.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && file.ends_with(".parquet")
+    )
+}
+
 fn public_read_route(method: &axum::http::Method, uri: &axum::http::Uri) -> bool {
     use axum::http::Method;
     let path = uri.path();
@@ -531,45 +622,43 @@ fn public_read_route(method: &axum::http::Method, uri: &axum::http::Uri) -> bool
     // and verify publication and repository access in their download handler.
     matches!(path, "/api/repos" | "/api/datasets")
         || public_attachment(path)
-        || path
-            .strip_prefix("/api/repos/")
-            .and_then(|path| path.splitn(3, '/').nth(2))
-            .is_some_and(|tail| {
-                public_discussion(tail)
-                    || tail.strip_prefix("datasets/jobs/").is_some_and(|id| {
-                        id.len() == 64 && id.bytes().all(|value| value.is_ascii_hexdigit())
-                    })
-                    || matches!(
-                        tail,
-                        "refs"
-                            | "star"
-                            | "commit"
-                            | "commits"
-                            | "tree"
-                            | "tree-attribution"
-                            | "search"
-                            | "blob"
-                            | "asset"
-                            | "file"
-                            | "file-preview"
-                            | "changes"
-                            | "diff"
-                            | "blame"
-                            | "archive"
-                            | "lfs-content"
-                            | "crab-content"
-                            | "code-search"
-                            | "forks"
-                            | "properties"
-                            | "datasets/splits"
-                            | "datasets/rows"
-                            | "datasets/search"
-                            | "datasets/filter"
-                            | "datasets/index"
-                            | "datasets/profile"
-                            | "datasets/parquet"
-                    )
-            })
+        || repository_tail(path).is_some_and(|tail| {
+            public_discussion(tail)
+                || dataset_integration(tail)
+                || tail.strip_prefix("datasets/jobs/").is_some_and(|id| {
+                    id.len() == 64 && id.bytes().all(|value| value.is_ascii_hexdigit())
+                })
+                || matches!(
+                    tail,
+                    "refs"
+                        | "star"
+                        | "commit"
+                        | "commits"
+                        | "tree"
+                        | "tree-attribution"
+                        | "search"
+                        | "blob"
+                        | "asset"
+                        | "file"
+                        | "file-preview"
+                        | "changes"
+                        | "diff"
+                        | "blame"
+                        | "archive"
+                        | "lfs-content"
+                        | "crab-content"
+                        | "code-search"
+                        | "forks"
+                        | "properties"
+                        | "datasets/splits"
+                        | "datasets/rows"
+                        | "datasets/search"
+                        | "datasets/filter"
+                        | "datasets/index"
+                        | "datasets/profile"
+                        | "datasets/parquet"
+                )
+        })
 }
 
 fn public_attachment(path: &str) -> bool {

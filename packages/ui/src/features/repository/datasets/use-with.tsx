@@ -1,0 +1,279 @@
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { endpoint, useRequest, type Repository } from "@/lib/api";
+import { ChevronDownIcon, CodeIcon, CopyIcon } from "@primer/octicons-react";
+import { useRef, useState } from "react";
+import pythonExample from "./python-example.py?raw";
+import { PythonCode } from "./python-syntax";
+
+const libraries = [
+  { name: "Hugging Face Datasets", package: "", example: "" },
+  {
+    name: "pandas",
+    package: "pandas",
+    example: 'frame = data.with_format("pandas")[:1000]',
+  },
+  {
+    name: "Polars",
+    package: "polars",
+    example: 'frame = data.with_format("polars")[:1000]',
+  },
+  {
+    name: "PyArrow",
+    package: "pyarrow",
+    example: 'table = data.with_format("arrow")[:1000]',
+  },
+  {
+    name: "NumPy",
+    package: "numpy",
+    example: 'arrays = data.with_format("numpy")[:1000]',
+  },
+  {
+    name: "PyTorch",
+    package: "torch",
+    example: 'torch_data = data.with_format("torch")',
+  },
+  {
+    name: "TensorFlow",
+    package: "tensorflow",
+    example: "batches = data.to_tf_dataset(batch_size=32)",
+  },
+  {
+    name: "JAX",
+    package: "jax",
+    example: 'arrays = data.with_format("jax")[:1000]',
+  },
+  {
+    name: "Spark",
+    package: "pyspark>=4",
+    example: [
+      "from pyspark.sql import SparkSession",
+      "",
+      "spark = SparkSession.builder.getOrCreate()",
+      'frame = spark.createDataFrame(data.with_format("arrow")[:1000])',
+    ].join("\n"),
+  },
+] as const;
+
+type Library = (typeof libraries)[number];
+type Selection = {
+  repo: Pick<Repository, "id" | "owner" | "name" | "visibility">;
+  rev: string;
+  config: string;
+  split: string;
+};
+
+type SourcePage = {
+  commit: string;
+  files: string[];
+  next: { page: number; offset: number } | null;
+};
+
+const MAX_INLINE_URL_CHARS = 4096;
+
+function snippet(
+  { repo, rev, config, split }: Selection,
+  library: Library,
+  source: URL,
+  page: SourcePage,
+) {
+  const packages = ["datasets>=4.8,<6", "fsspec[http]", "requests>=2.32"];
+  if (library.package) packages.push(library.package);
+  const setup = [
+    "import subprocess",
+    "import sys",
+    "",
+    "subprocess.run([",
+    '    sys.executable, "-m", "pip", "install",',
+    ...packages.map((name) => `    ${JSON.stringify(name)},`),
+    "], check=True)",
+  ];
+  const privateRepo = repo.visibility === "private";
+  const credentials = privateRepo
+    ? [
+        "from base64 import b64encode",
+        "from getpass import getpass",
+        "",
+        'token = getpass("Crab Git read token: ")',
+        'secret = b64encode(f"crab:{token}".encode()).decode("ascii")',
+        'headers = {"Authorization": f"Basic {secret}"}',
+      ]
+    : ["headers = {}"];
+
+  // Keep a large inventory out of the clipboard while keeping it runnable as one block.
+  const urls = page.files.map((file) => `${source.href}/content/${file}`);
+  const inline =
+    page.next === null &&
+    urls.reduce((size, url) => size + url.length, 0) <= MAX_INLINE_URL_CHARS;
+  let code: string[];
+  if (inline) {
+    const protocol = JSON.stringify(source.protocol.slice(0, -1));
+    code = [
+      "from datasets import load_dataset",
+      "",
+      ...(privateRepo ? [...credentials, ""] : []),
+      `files = ${JSON.stringify(urls, null, 4)}`,
+      "data = load_dataset(",
+      '    "parquet", data_files=files, split="train",',
+      ...(privateRepo
+        ? [`    storage_options={${protocol}: {"headers": headers}},`]
+        : []),
+      ")",
+    ];
+  } else {
+    const selection = [
+      `endpoint = ${JSON.stringify(source.href)}`,
+      `params = ${JSON.stringify({ rev, config, split }, null, 4)}`,
+      "",
+      ...credentials,
+      privateRepo ? 'auth = ("crab", token)' : "auth = None",
+    ];
+    code = [
+      pythonExample
+        .replace("# Dataset selection", () => selection.join("\n"))
+        .trimEnd(),
+    ];
+  }
+  return [
+    ...setup,
+    "",
+    ...code,
+    ...(library.example ? ["", library.example] : []),
+  ].join("\n");
+}
+
+export function UseDatasetWith(selection: Selection) {
+  const [library, setLibrary] = useState<Library | null>(null);
+  const [copyStatus, setCopyStatus] = useState("");
+  const trigger = useRef<HTMLButtonElement>(null);
+  const { repo, rev, config, split } = selection;
+  const source = new URL(endpoint(repo, "datasets"), window.location.origin);
+  source.search = "";
+  const privateRepo = repo.visibility === "private";
+  const insecure =
+    privateRepo &&
+    source.protocol !== "https:" &&
+    !["localhost", "127.0.0.1", "[::1]"].includes(source.hostname);
+  const files = useRequest<SourcePage>(
+    library && !insecure
+      ? endpoint(repo, "datasets/source", { rev, config, split })
+      : null,
+    repo.id,
+  );
+  const page = files.data;
+  const invalid = page && (page.commit !== rev || !page.files.length);
+  const code =
+    library && page && !invalid && !insecure
+      ? snippet(selection, library, source, page)
+      : "";
+  return (
+    <>
+      <DropdownMenu modal={false}>
+        <DropdownMenuTrigger asChild>
+          <Button ref={trigger} variant="outline" size="sm">
+            <CodeIcon /> Use with… <ChevronDownIcon />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent
+          align="end"
+          className="w-48"
+          onCloseAutoFocus={(event) => {
+            if (library) event.preventDefault();
+          }}
+        >
+          {libraries.map((item) => (
+            <DropdownMenuItem
+              key={item.name}
+              onSelect={() => {
+                setCopyStatus("");
+                setLibrary(item);
+              }}
+            >
+              {item.name}
+            </DropdownMenuItem>
+          ))}
+        </DropdownMenuContent>
+      </DropdownMenu>
+      <Dialog
+        open={library !== null}
+        onOpenChange={(open) => !open && setLibrary(null)}
+      >
+        <DialogContent
+          className="flex max-h-[calc(100dvh-2rem)] flex-col overflow-hidden sm:max-w-2xl"
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            trigger.current?.focus();
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>Use with {library?.name}</DialogTitle>
+            <DialogDescription>
+              Paste and run this block in a notebook or Python environment. It
+              installs the dependencies and loads this split.
+              {privateRepo &&
+                " Enter a read token from Git access when prompted."}
+            </DialogDescription>
+          </DialogHeader>
+          {insecure && (
+            <p role="alert">
+              Open this private dataset over HTTPS to copy Python.
+            </p>
+          )}
+          {files.loading && (
+            <p role="status">Getting the files for this split…</p>
+          )}
+          {(files.error || invalid) && (
+            <div className="flex flex-wrap items-center gap-2">
+              <p role="alert">
+                {files.error ?? "Crab returned an invalid file list."}
+              </p>
+              <Button variant="outline" size="sm" onClick={files.retry}>
+                Retry
+              </Button>
+            </div>
+          )}
+          {code && (
+            <div className="flex min-h-0 flex-col overflow-hidden rounded-md border">
+              <div className="flex flex-wrap items-center gap-2 border-b bg-muted/40 px-3 py-2">
+                <span className="mr-auto inline-flex items-center gap-1.5 text-xs font-medium">
+                  <CodeIcon /> Python
+                </span>
+                <span role="status" className="text-xs text-muted-foreground">
+                  {copyStatus}
+                </span>
+                <Button
+                  size="sm"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(code);
+                      setCopyStatus("Copied");
+                    } catch {
+                      setCopyStatus(
+                        "Clipboard unavailable. Select the example to copy it.",
+                      );
+                    }
+                  }}
+                >
+                  <CopyIcon /> Copy Python
+                </Button>
+              </div>
+              <PythonCode code={code} />
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+}

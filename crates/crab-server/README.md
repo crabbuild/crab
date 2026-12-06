@@ -15,7 +15,7 @@ deploy. Historical runtime receipts do not qualify this implementation.
 | Area | What you get | Details |
 | --- | --- | --- |
 | Browse | Files, history, blame, search, previews, and GitHub-style URLs | [Repository browser](docs/browser.md), [browser APIs](docs/repository-apis.md) |
-| Datasets | Commit-pinned splits, DuckDB over Parquet, SQLite workbench, and Hugging Face snapshots | [Data Studio](docs/browser.md#data-studio) |
+| Datasets | Commit-pinned splits, SQL workbench, Hugging Face snapshots, and Python library integration | [Data Studio](docs/browser.md#data-studio) |
 | Git | Clone, fetch, and push with scoped tokens; Git LFS | [Git transport](docs/git.md) |
 | Collaboration | Issues, pull requests, reviews, labels, milestones, and merges | [Collaboration](docs/collaboration.md) |
 | Checks | Commit statuses, check runs, and required checks | [Checks](docs/checks.md) |

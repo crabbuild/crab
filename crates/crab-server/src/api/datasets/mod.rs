@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use super::{ApiError, catalog, query, read_admission, representation, revalidation};
 use crate::{app, auth::Principal, repository::Repository, server::Server};
 
+mod external;
 mod index;
 pub(super) mod jobs;
 mod rows;
@@ -82,6 +83,10 @@ enum Problem {
     Unsupported,
     #[error("This dataset capability is unavailable for the selected split")]
     Capability,
+    #[error("Prepare this split in Data Studio before loading its Parquet conversion")]
+    ParquetPending,
+    #[error("{0}")]
+    Conversion(String),
     #[error("Dataset query exceeds the interactive read budget")]
     Budget,
     #[error(transparent)]
@@ -121,12 +126,13 @@ impl IntoResponse for Problem {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "dataset_capability_unavailable",
             ),
+            Self::ParquetPending => (StatusCode::CONFLICT, "dataset_parquet_pending"),
             Self::Budget => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "dataset_query_budget_exceeded",
             ),
             Self::Timeout => (StatusCode::GATEWAY_TIMEOUT, "dataset_timeout"),
-            Self::Index(index::Error::Input(_)) => (
+            Self::Index(index::Error::Input(_)) | Self::Conversion(_) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "dataset_conversion_failed",
             ),
@@ -319,6 +325,7 @@ fn no_store(response: impl IntoResponse) -> Response {
 pub(super) fn routes() -> Router<Arc<Server>> {
     Router::new()
         .merge(jobs::routes())
+        .merge(external::routes())
         .route("/api/datasets", get(discover))
         .route("/api/repos/{owner}/{name}/datasets/splits", get(splits))
         .route("/api/repos/{owner}/{name}/datasets/rows", get(rows::read))

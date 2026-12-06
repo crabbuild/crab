@@ -3,6 +3,10 @@
 Root `AGENTS.md` and `crates/AGENTS.md` apply. Read
 `crates/crab-server/README.md` for crate usage.
 
+Data Studio's Python example and its server test share the template under
+`packages/ui/src/features/repository/datasets/`. Keep it in sync with the
+dataset source API.
+
 Path forms in this guide:
 
 - Paths that start with `crates/` or `packages/` are repository-root-relative.
