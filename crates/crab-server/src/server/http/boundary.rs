@@ -318,6 +318,20 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                     authorization_error = Some(app::Error::NotFound.into_response());
                 }
             }
+        } else if public_attachment(request.uri().path())
+            && let Some(repository) = params
+                .as_ref()
+                .and_then(|params| params.get("repository_id"))
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .and_then(|id| server.repositories.by_id(id))
+        {
+            match app::membership(&server, &principal, &repository).await {
+                Ok(current) => {
+                    resolved_repository_id = Some(repository.id);
+                    principal = current.principal.scoped_to_repository(Some(repository.id));
+                }
+                Err(error) => authorization_error = Some(error.into_response()),
+            }
         } else if !protected
             && !git_request
             && !unsafe_method
@@ -378,7 +392,15 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         )
         .await
         {
-            super::owner::Dispatch::Local(local) => request = local,
+            super::owner::Dispatch::Local(local) => {
+                principal = principal.with_repository_owner(
+                    local
+                        .extensions()
+                        .get::<Arc<super::owner::Admission>>()
+                        .cloned(),
+                );
+                request = local;
+            }
             super::owner::Dispatch::Response(response) => return response,
         }
     }

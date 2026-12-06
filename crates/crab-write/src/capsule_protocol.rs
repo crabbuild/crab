@@ -1,6 +1,6 @@
 //! Capsule publication through independently mutable ref heads and transaction records.
 
-use std::time::Instant;
+use std::{future::Future, pin::Pin, time::Instant};
 
 use bytes::Bytes;
 use crab_metadata::capsule_protocol::{
@@ -386,13 +386,29 @@ pub async fn publish_prepared(
     router: &StoreLayout<Store>,
     prepared: PreparedCapsulePublication,
 ) -> Result<RootSnapshot> {
+    publish_prepared_checked(router, prepared, None).await
+}
+
+/// A caller's final authority check before a capsule becomes visible.
+pub type VisibilityCheck<'a> =
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> + Sync + 'a;
+
+/// Publish a prepared capsule after checking caller authority at visibility.
+///
+/// A failed check aborts any invisible prepared heads. Storage outcome
+/// recovery still applies once the conditional visibility write is attempted.
+pub async fn publish_prepared_checked(
+    router: &StoreLayout<Store>,
+    prepared: PreparedCapsulePublication,
+    check: Option<&VisibilityCheck<'_>>,
+) -> Result<RootSnapshot> {
     let PreparedCapsulePublication {
         base,
         transaction,
         refs,
         ..
     } = prepared;
-    publish_refs(router, base, &transaction, refs).await
+    publish_refs(router, base, &transaction, refs, check).await
 }
 
 /// Upload a streamed leaf run, then publish it through the same ref heads.
@@ -524,7 +540,7 @@ pub async fn publish_streamed(
         return Err(WriteError::Cancelled);
     }
     let refs = prepared.into_iter().map(|(prepared, _)| prepared).collect();
-    publish_refs(router, base, transaction, refs).await
+    publish_refs(router, base, transaction, refs, None).await
 }
 
 async fn publish_refs(
@@ -532,6 +548,7 @@ async fn publish_refs(
     base: RootSnapshot,
     transaction: &CapsuleTransaction,
     refs: Vec<PreparedRefHead>,
+    check: Option<&VisibilityCheck<'_>>,
 ) -> Result<RootSnapshot> {
     let transaction_id = transaction.id()?;
 
@@ -540,6 +557,9 @@ async fn publish_refs(
             .into_iter()
             .next()
             .ok_or_else(|| WriteError::Internal("single-ref publication disappeared".to_owned()))?;
+        if let Some(check) = check {
+            check().await?;
+        }
         let started = Instant::now();
         let committed = commit_single_ref(router, prepared).await;
         tracing::info!(
@@ -567,7 +587,7 @@ async fn publish_refs(
         None => None,
     };
     let started = Instant::now();
-    let committed = commit_multi_ref(router, &transaction_id, &activation_id, refs).await;
+    let committed = commit_multi_ref(router, &transaction_id, &activation_id, refs, check).await;
     tracing::info!(
         phase = "ref_transaction",
         %transaction_id,
@@ -710,6 +730,7 @@ pub async fn materialize_coordinated_publication(
         &descriptor.transaction_id,
         &descriptor.activation_id,
         refs,
+        None,
     )
     .await?;
     if let Some(intent) = plan_intent {
@@ -793,7 +814,14 @@ pub async fn materialize_coordinated_repair(
     upload_immutable_runs(router, compacted).await?;
     let refs = prepared.into_iter().map(|(prepared, _)| prepared).collect();
     let activation_id = activation_id(&descriptor.transaction_id);
-    commit_multi_ref(router, &descriptor.transaction_id, &activation_id, refs).await?;
+    commit_multi_ref(
+        router,
+        &descriptor.transaction_id,
+        &activation_id,
+        refs,
+        None,
+    )
+    .await?;
     let root = verify_ref_epoch(router, &base).await?;
     Ok(CoordinatedRepairOutcome {
         root,
@@ -1434,6 +1462,7 @@ async fn commit_multi_ref(
     transaction_id: &str,
     activation_id: &str,
     prepared: Vec<PreparedRefHead>,
+    check: Option<&VisibilityCheck<'_>>,
 ) -> Result<()> {
     let conflict_ref = prepared
         .first()
@@ -1461,9 +1490,13 @@ async fn commit_multi_ref(
         },
     };
     let (written, error) = ref_commit::write_heads(router, activation_id, prepared).await;
+    let error = match (error, check) {
+        (None, Some(check)) => check().await.err(),
+        (error, _) => error,
+    };
     if let Some(error) = error {
-        // Every started write has settled before abort and conditional cleanup.
-        // Otherwise a late successful write could escape the rollback inventory.
+        // Prepared heads remain invisible until the activation record commits.
+        // Drain every preparation write and abort before conditional cleanup.
         abort_transaction(router, &path, &preparing, record_etag).await;
         rollback_ref_heads(router, &written).await;
         return Err(error);

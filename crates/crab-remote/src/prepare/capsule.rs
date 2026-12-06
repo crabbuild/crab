@@ -558,10 +558,22 @@ impl CapsuleArtifacts {
     /// call. The caller must retain its original ref leases and GC fences until
     /// the returned outcome is known and all lease cleanup has completed.
     pub async fn commit(
+        self,
+        plan_id: Option<&str>,
+        namespace_ttl: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<CapsuleCommitOutcome> {
+        self.commit_checked(plan_id, namespace_ttl, cancel, None)
+            .await
+    }
+
+    /// Commit under the caller's additional check at the visibility boundary.
+    pub async fn commit_checked(
         mut self,
         plan_id: Option<&str>,
         namespace_ttl: Duration,
         cancel: &CancellationToken,
+        visibility: Option<&crab_write::capsule_protocol::VisibilityCheck<'_>>,
     ) -> Result<CapsuleCommitOutcome> {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -605,7 +617,7 @@ impl CapsuleArtifacts {
                     if scoped.is_cancelled() {
                         return Err(crab_write::WriteError::Cancelled);
                     }
-                    crab_write::capsule_protocol::publish_prepared(&commit_layout, prepared).await
+                    publish_with_visibility(&commit_layout, prepared, visibility, &scoped).await
                 },
             )
             .await
@@ -620,7 +632,7 @@ impl CapsuleArtifacts {
             match prepared {
                 Ok(_) if cancel.is_cancelled() => Err(crab_write::WriteError::Cancelled),
                 Ok(prepared) => {
-                    crab_write::capsule_protocol::publish_prepared(&self.layout, prepared).await
+                    publish_with_visibility(&self.layout, prepared, visibility, cancel).await
                 }
                 Err(error) => Err(error),
             }
@@ -650,6 +662,26 @@ impl CapsuleArtifacts {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+async fn publish_with_visibility(
+    layout: &crab_storage::StoreLayout<crab_storage::Store>,
+    prepared: crab_write::capsule_protocol::PreparedCapsulePublication,
+    visibility: Option<&crab_write::capsule_protocol::VisibilityCheck<'_>>,
+    cancel: &CancellationToken,
+) -> crab_write::Result<crab_write::capsule_protocol::RootSnapshot> {
+    let check = || -> std::pin::Pin<Box<dyn std::future::Future<Output = crab_write::Result<()>> + Send + '_>> {
+        Box::pin(async {
+            if let Some(visibility) = visibility {
+                visibility().await?;
+            }
+            if cancel.is_cancelled() {
+                return Err(crab_write::WriteError::Cancelled);
+            }
+            Ok(())
+        })
+    };
+    crab_write::capsule_protocol::publish_prepared_checked(layout, prepared, Some(&check)).await
 }
 
 async fn upload_capsule_content(

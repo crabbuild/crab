@@ -39,6 +39,25 @@ pub(crate) enum Surface {
 #[derive(Clone)]
 struct Forwarded(Arc<Binding>);
 
+pub(crate) struct Admission {
+    repository: Uuid,
+    proof: OwnerProof,
+}
+
+impl Admission {
+    pub(crate) fn new(repository: Uuid, proof: OwnerProof) -> Self {
+        Self { repository, proof }
+    }
+
+    pub(crate) async fn verify(&self, server: &Server) -> crate::cells::Result<()> {
+        let client = server.cells().ok_or(crate::cells::Error::Unavailable)?;
+        if client.repository_owner(self.repository).await? != self.proof {
+            return Err(crate::cells::Error::Unavailable);
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct Routing {
     node: OwnerNode,
     client: reqwest::Client,
@@ -57,7 +76,7 @@ pub(crate) enum Dispatch {
 
 pub(crate) async fn dispatch(
     server: &Server,
-    request: Request,
+    mut request: Request,
     repository: Option<Uuid>,
     surface: Surface,
 ) -> Dispatch {
@@ -96,20 +115,21 @@ pub(crate) async fn dispatch(
         // Every forwarded request re-enters the public boundary. Binding the
         // proof to this process and epoch prevents forwarding loops and stale
         // owners from starting a handler after a handoff.
-        return if local && forwarded.0.proof == proof {
-            tracing::debug!(
-                event = "repository_owner_request",
-                repository = %repo,
-                owner = %proof.node.name,
-                epoch = proof.epoch,
-                "accepted forwarded repository request"
-            );
-            Dispatch::Local(request)
-        } else {
-            Dispatch::Response(unavailable())
-        };
+        if !local || forwarded.0.proof != proof {
+            return Dispatch::Response(unavailable());
+        }
+        tracing::debug!(
+            event = "repository_owner_request",
+            repository = %repo,
+            owner = %proof.node.name,
+            epoch = proof.epoch,
+            "accepted forwarded repository request"
+        );
     }
     if local {
+        request
+            .extensions_mut()
+            .insert(Arc::new(Admission::new(repo, proof)));
         return Dispatch::Local(request);
     }
     let binding = Binding {

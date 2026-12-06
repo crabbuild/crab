@@ -250,7 +250,9 @@ impl S3Access for SharedKeys {
             .get(&credentials.access_key)
             .map(|(_, principal)| principal.clone())
             .ok_or_else(|| s3_error!(AccessDenied))?;
-        cx.extensions_mut().insert(principal);
+        let admission = cx.extensions_mut().get::<Arc<owner::Admission>>().cloned();
+        cx.extensions_mut()
+            .insert(principal.with_repository_owner(admission));
         Ok(())
     }
 }

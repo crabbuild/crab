@@ -25,6 +25,8 @@ use super::{
 pub(super) struct Loaded {
     pub(super) revision: u64,
     pub(super) document: Arc<CatalogDocument>,
+    manifest: Arc<Manifest>,
+    shards: Arc<BTreeMap<u16, Arc<str>>>,
 }
 
 // The top-level snapshot keeps the existing cross-record commit boundary for
@@ -46,7 +48,7 @@ fn shard(id: Uuid) -> u16 {
     1 + u16::from(hash.as_bytes()[0]) % SHARD_COUNT
 }
 
-fn encode(document: &CatalogDocument) -> Result<BTreeMap<u16, String>, CatalogError> {
+fn encode(document: &CatalogDocument) -> Result<BTreeMap<u16, Arc<str>>, CatalogError> {
     let mut head = document.clone();
     let mut shards = BTreeMap::<u16, Shard>::new();
     for record in std::mem::take(&mut head.repositories) {
@@ -91,26 +93,26 @@ fn encode(document: &CatalogDocument) -> Result<BTreeMap<u16, String>, CatalogEr
             .former_grants
             .insert(id, grants);
     }
-    let mut encoded = BTreeMap::from([(0, serde_json::to_string(&head)?)]);
+    let mut encoded = BTreeMap::from([(0, Arc::<str>::from(serde_json::to_string(&head)?))]);
     for (shard, contents) in shards {
-        encoded.insert(shard, serde_json::to_string(&contents)?);
+        encoded.insert(shard, Arc::from(serde_json::to_string(&contents)?));
     }
-    if encoded.values().map(String::len).sum::<usize>() as u64 > MAX_CATALOG_BYTES {
+    if encoded.values().map(|shard| shard.len()).sum::<usize>() as u64 > MAX_CATALOG_BYTES {
         return Err(CatalogError::Invalid("catalog exceeds its byte limit"));
     }
     Ok(encoded)
 }
 
-fn decode(mut shards: BTreeMap<u16, String>) -> Result<CatalogDocument, CatalogError> {
+fn decode(shards: &BTreeMap<u16, Arc<str>>) -> Result<CatalogDocument, CatalogError> {
     let head = shards
-        .remove(&0)
+        .get(&0)
         .ok_or(CatalogError::Invalid("catalog snapshot header is missing"))?;
-    let mut document: CatalogDocument = serde_json::from_str(&head)?;
+    let mut document: CatalogDocument = serde_json::from_str(head)?;
     if document.schema_version != SCHEMA_VERSION {
         return Err(CatalogError::Invalid("unsupported catalog schema"));
     }
-    for encoded in shards.into_values() {
-        let state: Shard = serde_json::from_str(&encoded)?;
+    for (_, encoded) in shards.range(1..) {
+        let state: Shard = serde_json::from_str(encoded)?;
         document.repositories.extend(state.repositories);
         document.deleted_repositories.extend(state.deleted);
         document.retired_imports.extend(state.retired);
@@ -276,30 +278,41 @@ impl CatalogStore {
         if revision == 0 {
             return Ok((Arc::new(CatalogDocument::default()), None));
         }
-        if let Some(cached) = self
-            .cellar_latest
-            .read()
-            .await
-            .as_ref()
-            .filter(|entry| entry.revision == revision)
-        {
+        let cached = self.cellar_latest.read().await.clone();
+        if let Some(cached) = cached.as_ref().filter(|entry| entry.revision == revision) {
             return Ok((cached.document.clone(), revision_token(revision)));
         }
-        let shards = stream::iter(head.output.0.into_iter().map(|(shard, pages)| async move {
-            Ok::<_, CatalogError>((
-                shard,
-                load_pages(client, shard, pages, MAX_CATALOG_BYTES as usize).await?,
-            ))
+        // Cached shard bytes are usable only when the fresh committed manifest
+        // names the exact same ordered pages. A grant change cannot retain the
+        // previous contents of the affected shard.
+        let manifest = Arc::new(head.output);
+        let shards = stream::iter(manifest.0.clone().into_iter().map(|(shard, pages)| {
+            let reusable = cached
+                .as_ref()
+                .filter(|entry| entry.manifest.0.get(&shard) == Some(&pages))
+                .and_then(|entry| entry.shards.get(&shard))
+                .cloned();
+            async move {
+                let contents = match reusable {
+                    Some(contents) => contents,
+                    None => Arc::from(
+                        load_pages(client, shard, pages, MAX_CATALOG_BYTES as usize).await?,
+                    ),
+                };
+                Ok::<_, CatalogError>((shard, contents))
+            }
         }))
         .buffer_unordered(8)
         .try_collect::<BTreeMap<_, _>>()
         .await?;
-        let document = decode(shards)?;
+        let document = decode(&shards)?;
         document.validate(&self.root)?;
         let document = Arc::new(document);
         self.cache_cellar(Loaded {
             revision,
             document: document.clone(),
+            manifest,
+            shards: Arc::new(shards),
         })
         .await;
         Ok((document, revision_token(revision)))
@@ -319,7 +332,7 @@ impl CatalogStore {
         }
         let encoded = encode(document)?;
         let mut previous_shards = head.output.0;
-        let manifest = stream::iter(encoded.into_iter().map(|(shard, contents)| {
+        let manifest = stream::iter(encoded.clone().into_iter().map(|(shard, contents)| {
             let previous = previous_shards.remove(&shard);
             async move {
                 let pages = stage_pages(client, shard, &contents, previous).await?;
@@ -329,7 +342,7 @@ impl CatalogStore {
         .buffer_unordered(8)
         .try_collect::<BTreeMap<_, _>>()
         .await?;
-        let manifest = Manifest(manifest);
+        let manifest = Arc::new(Manifest(manifest));
         let address = Address::Catalog(Partition::Manifest);
         if head.receipt.revision == 0 {
             client.initialize(address).await?;
@@ -342,7 +355,7 @@ impl CatalogStore {
                 mutation()?,
                 Commit {
                     expected: head.receipt.revision,
-                    manifest,
+                    manifest: manifest.as_ref().clone(),
                 },
             )
             .await?;
@@ -352,6 +365,8 @@ impl CatalogStore {
         self.cache_cellar(Loaded {
             revision,
             document: Arc::new(document.clone()),
+            manifest,
+            shards: Arc::new(encoded),
         })
         .await;
         Ok(true)

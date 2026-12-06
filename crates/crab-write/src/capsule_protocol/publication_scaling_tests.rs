@@ -78,6 +78,39 @@ async fn prepared_refs(router: &StoreLayout<Store>, count: usize) -> PreparedCap
 }
 
 #[tokio::test]
+async fn failed_visibility_check_leaves_refs_unpublished_and_retryable() {
+    for count in [1, 2] {
+        let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+        let router = StoreLayout::new(store, format!("repositories/guarded-{count}"));
+        let prepared = prepared_refs(&router, count).await;
+        let base = prepared.base.clone();
+        let transaction = prepared.transaction.clone();
+        let reject = || -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
+            Box::pin(std::future::ready(Err(WriteError::Cancelled)))
+        };
+        assert!(matches!(
+            publish_prepared_checked(&router, prepared, Some(&reject)).await,
+            Err(WriteError::Cancelled)
+        ));
+        for edit in transaction.edits() {
+            let head = read_ref_head(&router, base.record().root(), edit.ref_name())
+                .await
+                .unwrap();
+            assert_eq!(head.visible.oid(), edit.expected_old());
+        }
+        let retry = prepare_publication(
+            &router,
+            base,
+            &transaction,
+            super::tests::capsule(&transaction),
+        )
+        .await
+        .unwrap();
+        publish_prepared(&router, retry).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn preparation_reuses_owned_capsule_bytes_and_preserves_shared_snapshots() {
     for shared in [false, true] {
         let router = StoreLayout::new(
@@ -147,6 +180,7 @@ async fn multi_ref_commit_bounds_parallel_writes_and_preserves_every_ref() {
         &transaction_id,
         &activation_id(&transaction_id),
         prepared.refs,
+        None,
     )
     .await
     .unwrap();
@@ -191,7 +225,7 @@ async fn failed_multi_ref_commit_drains_writes_and_leaves_all_refs_old() {
     });
     observer.maximum.store(0, Ordering::Relaxed);
     observer.total.store(0, Ordering::Relaxed);
-    commit_multi_ref(&router, &transaction_id, &activation, prepared.refs)
+    commit_multi_ref(&router, &transaction_id, &activation, prepared.refs, None)
         .await
         .expect_err("a failed head must prevent atomic activation");
     assert_eq!(observer.active.load(Ordering::Relaxed), 0);

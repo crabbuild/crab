@@ -625,6 +625,12 @@ pub(crate) async fn upload(
             }
             let entry = repository(&worker_server, &principal, &owner, &name, true)?;
             ensure_active(&worker_server, &principal, &entry).await?;
+            if let Some(admission) = principal.repository_owner() {
+                admission
+                    .verify(&worker_server)
+                    .await
+                    .map_err(|source| Error::Settings(Box::new(app::Error::Cell(source))))?;
+            }
             let lfs = LfsObjectStore::new(entry.store.clone(), &entry.config.prefix);
             // Once multipart publication starts, drain it through completion/abort.
             // Dropping this future on disconnect could strand uploaded parts.

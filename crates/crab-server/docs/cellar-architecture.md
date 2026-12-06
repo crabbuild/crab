@@ -71,7 +71,8 @@ a mutation touches multiple shards.
 10,000 records, including deleted repositories and retired imports. Unchanged
 shards reuse data already committed to Cellar. A reader checks the current
 manifest before reusing its cached snapshot. A cold reader reconstructs and
-validates the snapshot from the referenced pages. The server materializes
+validates the snapshot from the referenced pages. A warm reader reuses shards
+whose committed page lists are unchanged. The server materializes
 and verifies ready repositories when it installs a new catalog revision.
 Manifest publication serializes catalog commits across the storage root.
 [Catalog snapshots](../src/catalog/cellar.rs), [Catalog installation](../src/server/mod.rs)
@@ -232,18 +233,21 @@ update across takeover. Keep Git's ref leases and publication proofs in force.
 
 **Serving path.** Crab resolves the name against a materialized Cellar catalog
 snapshot. A native query confirms the active Repository Cell owner and epoch.
-Named browser/API routes, smart Git and LFS, and S3 object requests dispatch
-locally on that owner or relay over private mTLS. The receiving node rechecks
-the UUID and owner proof, and applies the public protocol's credential and
-access checks. Bodies stream outside the typed Cell command envelope. Git
-publication retains its existing ref leases and receipts. Fencing an already
-admitted Git publication against a later Cellar handoff remains to be qualified.
+Named browser and API routes, UUID-addressed discussion attachment downloads,
+smart Git and LFS, and S3 object requests dispatch locally on that owner or relay
+over private mTLS. The receiving node rechecks the UUID, owner proof, original
+credential, and current access. Bodies stream outside the Cell command envelope.
+Git checks the admitted owner epoch before making the ref update visible. LFS
+checks it after staging and before finalization. Ref leases, conditional writes, and
+receipts govern publication and recovery. Cellar ownership and the provider CAS
+are separate operations. A takeover during an already-issued visibility CAS
+still requires an atomic publication fence.
 [Public owner dispatch](../src/server/http/owner.rs),
 [S3 object routing](../src/s3/mod.rs),
 [Git publication leases](../src/git/receive/publish.rs)
 
-The lower panels follow the existing PR and project workflows through the
-proposed repository owner boundary.
+The lower panels show where pull requests and organization projects cross
+between repository, Git, and organization state.
 
 - **Pull requests.** PR detail and review state come from the base Repository
   Cell. Comparisons use Git snapshots, including a fork's head when applicable.

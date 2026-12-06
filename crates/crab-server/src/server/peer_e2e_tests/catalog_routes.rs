@@ -228,12 +228,15 @@ async fn public_http_uses_the_cellar_catalog_and_executes_on_the_current_owner()
         .install_catalog(catalog.load().await.unwrap().0)
         .await
         .unwrap();
+    let retired_catalog = root.path(".crab/http-server/v1/catalog.json");
     assert!(matches!(
-        root.store
-            .head(&root.path(".crab/http-server/v1/catalog.json"))
-            .await,
+        root.store.head(&retired_catalog).await,
         Err(crab_storage::StorageError::NotFound { .. })
     ));
+    root.store
+        .put_exact(&retired_catalog, bytes::Bytes::from_static(b"invalid"))
+        .await
+        .unwrap();
 
     let second = Host::start_with_catalog(
         local.path(),
@@ -304,7 +307,10 @@ async fn public_http_uses_the_cellar_catalog_and_executes_on_the_current_owner()
     assert_eq!(batch.status(), StatusCode::OK);
     assert_eq!(first.owner_requests.load(Ordering::Relaxed), 4);
 
-    let mut stale = second.cells.client.repository_owner(new.id).await.unwrap();
+    let proof = second.cells.client.repository_owner(new.id).await.unwrap();
+    let before_handoff = crate::server::http::owner::Admission::new(new.id, proof.clone());
+    before_handoff.verify(first_server).await.unwrap();
+    let mut stale = proof;
     stale.epoch += 1;
     let rejected = second
         .transport
@@ -336,6 +342,10 @@ async fn public_http_uses_the_cellar_catalog_and_executes_on_the_current_owner()
     assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
 
     first.stop(ShutdownMode::Handoff).await;
+    assert!(matches!(
+        before_handoff.verify(second.server.as_ref().unwrap()).await,
+        Err(crate::cells::Error::Unavailable)
+    ));
     assert_eq!(
         second
             .cells

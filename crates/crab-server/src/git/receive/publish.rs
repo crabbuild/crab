@@ -1937,8 +1937,21 @@ async fn commit_authorized(
         // cannot use an unproven publication to meet a review requirement.
         tracing::warn!(repository = %entry.id, ?error, "Git push attribution was not recorded");
     }
+    let visibility = || -> std::pin::Pin<Box<dyn std::future::Future<Output = crab_write::Result<()>> + Send + '_>> {
+        Box::pin(async {
+            if let Some(admission) = principal.repository_owner() {
+                admission.verify(server).await.map_err(|source| {
+                    crab_write::WriteError::PublicationAuthority(Box::new(source))
+                })?;
+            }
+            Ok(())
+        })
+    };
+    let visibility = principal
+        .repository_owner()
+        .map(|_| &visibility as &crab_write::capsule_protocol::VisibilityCheck<'_>);
     let outcome = artifacts
-        .commit(plan_id, TTL, cancel)
+        .commit_checked(plan_id, TTL, cancel, visibility)
         .await
         .map_err(validate::map_error)?;
     if let crab_remote::prepare::CapsuleCommitOutcome::Committed { transaction_id } = &outcome {
