@@ -107,7 +107,7 @@ pub(super) async fn measure(
     commit: &str,
     same: &Case,
     spread: &[Case],
-) {
+) -> Value {
     assert_eq!(spread.len(), READERS);
     for readers in [1, 8, 16, READERS] {
         let cohorts = [
@@ -139,15 +139,14 @@ pub(super) async fn measure(
         .unwrap();
     let token = token["token"].as_str().unwrap();
     counter.reset();
-    let baseline = peers(h, cookie, token, commit).await;
-    eprintln!(
-        "dataset-peer-baseline {baseline} reads={}",
-        measure_reads(counter)
-    );
-    assert_eq!(baseline["git_fetch"]["correct"], PEER_READERS);
-    assert_eq!(baseline["repository_refs"]["correct"], PEER_READERS);
+    let baseline = json!({
+        "peers": peers(h, cookie, token, commit).await,
+        "reads": measure_reads(counter),
+    });
+    eprintln!("dataset-peer-baseline {baseline}");
 
     evict_dataset_caches(h).await;
+    let mut waves = serde_json::Map::new();
     for condition in ["cold", "warm"] {
         eprintln!("dataset-mixed-probe {condition}");
         let (dataset, peers) = tokio::join!(
@@ -163,5 +162,7 @@ pub(super) async fn measure(
             "puts": counter.put_requests(),
         });
         eprintln!("dataset-mixed-result {condition} {evidence}");
+        waves.insert(condition.to_owned(), evidence);
     }
+    json!({"baseline": baseline, "waves": waves})
 }

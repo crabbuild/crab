@@ -649,7 +649,7 @@ async fn rustfs_dataset_pilot() {
     let new_case = Case::row_page("updated", &selectors(&updated), last, last + 1, None, 1);
     assert!(request(&h, &cookie, &head, &old_case).await.correct);
     assert!(request(&h, &cookie, &updated, &new_case).await.correct);
-    traffic::measure(&h, &counter, &cookie, &head, &cases[1], &spread).await;
+    let mixed = traffic::measure(&h, &counter, &cookie, &head, &cases[1], &spread).await;
     h.close().await;
     worker.await.unwrap().unwrap();
 
@@ -662,6 +662,7 @@ async fn rustfs_dataset_pilot() {
         "ordered_expected_rows_sha256": super::super::representation::encode_hex(&answers.finalize()),
         "ingest_ns": ingest_ns, "build": build, "operations": operations, "update": update,
         "spread": { "ordered_expected_rows_sha256": super::super::representation::encode_hex(&spread_answers), "waves": spread_waves },
+        "mixed": mixed,
     });
     serde_json::to_writer(
         File::create(workspace.join("observations.json")).unwrap(),

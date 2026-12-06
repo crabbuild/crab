@@ -27,8 +27,10 @@ SOURCE_SHA256 = "b71b7874a14d2f006e63fcf95bbc77b5eb7789efa2167c9d5842b75b55ef4a5
 EXPECTED_ROWS_SHA256 = "440924132034c219a6deb32b0e76d879d029c3fa9afbed2f36c7d6c884908b9e"
 TIERS = {"mb", "gb", "sharded-smoke"}
 READERS = 32
+PEER_READERS = 4
 PILOT_OPERATIONS = ("first", "deep", "equality", "miss")
 PILOT_READ_FIELDS = SAMPLE_FIELDS - {"duration_ns"} | {"source_response_bytes"}
+READER_FIELDS = {"readers", "correct", "statuses", "durations_ns"}
 
 
 def require(condition: bool, detail: str) -> None:
@@ -60,7 +62,7 @@ def verify(path: Path, tier: str) -> dict:
         "schema", "version", "tier", "run_id", "entry_point", "provider", "host", "build",
         "measurement", "resources", "derived_storage", "observations",
     }, "unexpected or missing report fields")
-    version = 1 if tier == "mb" else 2
+    version = 1 if tier == "mb" else 3
     require(report["schema"] == "crab.dataset-scale" and type(report["version"]) is int
             and report["version"] == version, "unsupported report schema")
     require(tier in TIERS and report["tier"] == tier, "unsupported or mismatched qualification tier")
@@ -180,27 +182,75 @@ def pilot_reads(sample: object, name: str, count: int | None = None) -> dict:
     return sample
 
 
-def verify_wave(wave: object, name: str, gb: bool) -> dict:
-    require(isinstance(wave, dict) and set(wave) == {
-        "duration_ns", "readers", "correct", "statuses", "durations_ns", "reads",
-    }, f"missing wave for {name}")
-    require(wave["readers"] == READERS and wave["correct"] == READERS
-            and wave["statuses"] == {"200": READERS}, f"wrong or incomplete concurrent results for {name}")
-    duration = integer(wave["duration_ns"], f"{name} wave duration", 1)
+def verify_readers(wave: dict, name: str, count: int) -> list[int]:
+    require(integer(wave["readers"], f"{name}.readers") == count
+            and integer(wave["correct"], f"{name}.correct") == count,
+            f"wrong or incomplete concurrent results for {name}")
+    statuses = wave["statuses"]
+    require(isinstance(statuses, dict) and set(statuses) == {"200"}
+            and integer(statuses["200"], f"{name} successful statuses") == count,
+            f"unexpected response statuses for {name}")
     samples_ns = wave["durations_ns"]
-    require(isinstance(samples_ns, list) and len(samples_ns) == READERS, f"incomplete durations for {name}")
+    require(isinstance(samples_ns, list) and len(samples_ns) == count, f"incomplete durations for {name}")
     times = [integer(item, f"{name} reader duration", 1) for item in samples_ns]
-    require(times == sorted(times) and max(times) <= duration, f"invalid duration distribution for {name}")
+    require(times == sorted(times), f"unordered reader durations for {name}")
+    return times
+
+
+def verify_dataset_wave(wave: dict, name: str) -> list[int]:
+    duration = integer(wave["duration_ns"], f"{name} wave duration", 1)
+    times = verify_readers(wave, name, READERS)
+    require(times[-1] <= duration, f"reader lasted longer than {name} wave")
+    return times
+
+
+def verify_wave(wave: object, name: str, gb: bool) -> dict:
+    require(isinstance(wave, dict) and set(wave) == READER_FIELDS | {"duration_ns", "reads"},
+            f"missing wave for {name}")
+    times = verify_dataset_wave(wave, name)
     if gb:
         bound = 3_000_000_000 if name.startswith("cold_") else 750_000_000
         require(times[30] <= bound, f"{name} exceeds the 32-reader p95 latency gate")
     return pilot_reads(wave["reads"], f"{name} wave aggregate", READERS)
 
 
+def verify_peers(peers: object, name: str) -> None:
+    require(isinstance(peers, dict) and set(peers) == {"git_fetch", "repository_refs"},
+            f"missing Git or repository-ref peers for {name}")
+    for kind, sample in peers.items():
+        require(isinstance(sample, dict) and set(sample) == READER_FIELDS,
+                f"invalid {kind} sample for {name}")
+        verify_readers(sample, f"{name} {kind}", PEER_READERS)
+
+
+def verify_mixed(mixed: object) -> None:
+    require(isinstance(mixed, dict) and set(mixed) == {"baseline", "waves"},
+            "missing mixed dataset and Git traffic")
+    baseline = mixed["baseline"]
+    require(isinstance(baseline, dict) and set(baseline) == {"peers", "reads"},
+            "missing mixed-traffic peer baseline")
+    verify_peers(baseline["peers"], "peer baseline")
+    pilot_reads(baseline["reads"], "peer baseline")
+    waves = mixed["waves"]
+    require(isinstance(waves, dict) and set(waves) == {"cold", "warm"},
+            "missing cold or warm mixed traffic")
+    for condition, wave in waves.items():
+        name = f"{condition} mixed traffic"
+        require(isinstance(wave, dict) and set(wave) == {"dataset", "peers", "reads", "puts"},
+                f"missing observations for {name}")
+        dataset = wave["dataset"]
+        require(isinstance(dataset, dict) and set(dataset) == READER_FIELDS | {"duration_ns"},
+                f"missing dataset cohort for {name}")
+        verify_dataset_wave(dataset, f"{name} dataset")
+        verify_peers(wave["peers"], name)
+        pilot_reads(wave["reads"], name)
+        integer(wave["puts"], f"{name} puts")
+
+
 def verify_pilot(data: dict, tier: str) -> None:
     require(isinstance(data, dict) and set(data) == {
         "fixture", "commit", "rows", "shards", "stored_source_bytes", "decoded_payload_bytes",
-        "source_sha256", "ordered_expected_rows_sha256", "ingest_ns", "build", "operations", "update", "spread",
+        "source_sha256", "ordered_expected_rows_sha256", "ingest_ns", "build", "operations", "update", "spread", "mixed",
     }, "unexpected or missing native pilot observations")
     gb = tier == "gb"
     shard_count, payload = (40, 65_536) if gb else (5, 4096)
@@ -257,6 +307,7 @@ def verify_pilot(data: dict, tier: str) -> None:
     require(verify_wave(waves["cold"], "cold_spread", gb)["source_response_bytes"] > 0,
             "cold spread wave read no native payload")
     verify_wave(waves["warm"], "warm_spread", gb)
+    verify_mixed(data["mixed"])
 
     update = data["update"]
     require(isinstance(update, dict) and set(update) == {

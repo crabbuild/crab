@@ -256,7 +256,7 @@ def main() -> None:
         raise RuntimeError("the test binary changed during dataset qualification")
     report = {
         "schema": "crab.dataset-scale",
-        "version": 1 if args.tier == "mb" else 2,
+        "version": 1 if args.tier == "mb" else 3,
         "tier": args.tier,
         "run_id": args.run_id,
         "entry_point": "repository_http",
@@ -278,6 +278,8 @@ def main() -> None:
         cold_cache_policy = observations.pop("cold_cache_policy", None)
         if not isinstance(cold_cache_policy, str) or not cold_cache_policy:
             raise RuntimeError("the test binary did not report its dataset cache policy")
+        if not isinstance(observations.get("mixed"), dict):
+            raise RuntimeError("the test binary did not report its mixed traffic observations")
         report["measurement"].update(
             cold_first=cold_cache_policy,
             warm="same server after the preceding reads for the same operation",

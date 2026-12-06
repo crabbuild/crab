@@ -336,8 +336,9 @@ verifiers passed (`dataset-capture-admission-cellar-smoke.json` and
 `dataset-capture-admission-cellar-smoke-b.json`). The first cold mixed wave
 returned 20 of 32 dataset pages with 12 page-admission rejections. The repeat
 and both warm mixed waves returned all 32. All Git and ref peers completed.
-Mixed results are checked from the run log. Include them in the automated
-pilot gate before claiming qualification.
+The version 3 sharded report includes the peer baseline and cold and warm
+mixed waves. Both waves require all 32 dataset results, all four Git fetches,
+and all four ref responses. The verifier checks each cohort independently.
 
 The harness reports are worktree build artifacts. Archive their sanitized
 equivalents alongside the exact release build during qualification.
@@ -354,8 +355,10 @@ reservations under the existing node disk budget.
 Each page keeps a separate transfer slot, cancellation token, and grant checks.
 During a cold catalog capture, the initializer holds one deployment
 projection slot through registration and blocking setup, then uses it for
-its page. Other requests join the capture under their existing dataset page
-admission and acquire their projection slots after the catalog is ready.
+its page. An interactive request holds a bounded request reservation as it
+moves between admission stages. It releases active page capacity before
+waiting for a native catalog or projection slot and reacquires page capacity
+before reading ranges. Background preparation uses its existing worker budget.
 Each pointer resolves from the pinned Git snapshot and binds to the retained
 catalog before its ranges are read. Each retained catalog keeps up to 64
 verified file bindings and rechecks the committed pointer's declared size at

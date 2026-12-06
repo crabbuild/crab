@@ -23,6 +23,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Test the qualification verifier
+        run: python3 -B -m unittest discover -s crab/scripts/e2e -p test_verify_dataset_scale_report.py
+
       - name: Preflight and build the embedded UI
         run: |
           set -euo pipefail
@@ -49,7 +52,7 @@ jobs:
           python3 crab/scripts/verify-dataset-scale-report.py --require-tier "$DATASET_QUALIFICATION_TIER" \
             "$CARGO_TARGET_DIR/dataset-a.json" --compare "$CARGO_TARGET_DIR/dataset-b.json"
 
-      - name: Retain verified dataset evidence
+      - name: Retain dataset qualification evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
