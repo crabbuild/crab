@@ -12,6 +12,14 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
@@ -76,8 +84,6 @@ const PAGE_SIZE = "25";
 const MAX_COLUMNS = 40;
 type Position = { offset: string } | { cursor: string };
 const FIRST_PAGE: Position[] = [{ offset: "0" }];
-const SELECT =
-  "h-8 w-full min-w-0 rounded-md border border-input bg-background px-2 text-sm focus-visible:outline-ring";
 const POLL = {
   interval: (data: Index | Page) =>
     "state" in data && data.state === "pending" ? preparationPoll(data) : null,
@@ -101,8 +107,10 @@ function FilterForm({
   seed?: FilterSeed;
 }) {
   const list = useId();
+  const filterId = useId();
   const [kind, setKind] = useState<string>(seed?.kind ?? "text");
   const [op, setOp] = useState("eq");
+  const [boolValue, setBoolValue] = useState("true");
   const [error, setError] = useState("");
   const scalar = kind === "boolean" || kind === "null";
   return (
@@ -113,7 +121,8 @@ function FilterForm({
         event.preventDefault();
         const values = new FormData(event.currentTarget);
         const column = String(values.get("column") ?? "");
-        const input = String(values.get("value") ?? "");
+        const input =
+          kind === "boolean" ? boolValue : String(values.get("value") ?? "");
         const value =
           kind === "text"
             ? JSON.stringify(input)
@@ -147,13 +156,14 @@ function FilterForm({
           ))}
         </datalist>
       </label>
-      <label className="grid min-w-28 flex-1 gap-1.5 text-xs font-medium">
-        Type
-        <select
-          className={SELECT}
+      <div className="grid min-w-28 flex-1 gap-1.5">
+        <label htmlFor={`${filterId}-type`} className="text-xs font-medium">
+          Type
+        </label>
+        <Select
           value={kind}
-          onChange={(event) => {
-            const type = event.target.value;
+          onValueChange={(type) => {
+            if (!type) return;
             setKind(type);
             setError("");
             if (
@@ -163,35 +173,83 @@ function FilterForm({
               setOp("eq");
           }}
         >
-          <option value="text">Text</option>
-          <option value="number">Number</option>
-          <option value="boolean">Boolean</option>
-          <option value="null">Null</option>
-        </select>
-      </label>
-      <label className="grid min-w-28 flex-1 gap-1.5 text-xs font-medium">
-        Comparison
-        <select
-          className={SELECT}
+          <SelectTrigger id={`${filterId}-type`} className="w-full">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent
+            position="popper"
+            align="start"
+            className="border border-border"
+          >
+            <SelectGroup>
+              <SelectItem value="text">Text</SelectItem>
+              <SelectItem value="number">Number</SelectItem>
+              <SelectItem value="boolean">Boolean</SelectItem>
+              <SelectItem value="null">Null</SelectItem>
+            </SelectGroup>
+          </SelectContent>
+        </Select>
+      </div>
+      <div className="grid min-w-28 flex-1 gap-1.5">
+        <label htmlFor={`${filterId}-op`} className="text-xs font-medium">
+          Comparison
+        </label>
+        <Select
           value={op}
-          onChange={(event) => setOp(event.target.value)}
+          onValueChange={(next) => {
+            if (next) setOp(next);
+          }}
         >
-          {OPERATORS.slice(0, scalar ? 2 : undefined).map(([value, label]) => (
-            <option key={value} value={value}>
-              {label}
-            </option>
-          ))}
-        </select>
-      </label>
-      {kind !== "null" && (
-        <label className="grid min-w-28 flex-1 gap-1.5 text-xs font-medium">
-          Value
-          {kind === "boolean" ? (
-            <select className={SELECT} name="value">
-              <option value="true">True</option>
-              <option value="false">False</option>
-            </select>
-          ) : (
+          <SelectTrigger id={`${filterId}-op`} className="w-full">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent
+            position="popper"
+            align="start"
+            className="border border-border"
+          >
+            <SelectGroup>
+              {OPERATORS.slice(0, scalar ? 2 : undefined).map(
+                ([value, label]) => (
+                  <SelectItem key={value} value={value}>
+                    {label}
+                  </SelectItem>
+                ),
+              )}
+            </SelectGroup>
+          </SelectContent>
+        </Select>
+      </div>
+      {kind !== "null" &&
+        (kind === "boolean" ? (
+          <div className="grid min-w-28 flex-1 gap-1.5">
+            <label htmlFor={`${filterId}-bool`} className="text-xs font-medium">
+              Value
+            </label>
+            <Select
+              value={boolValue}
+              onValueChange={(next) => {
+                if (next) setBoolValue(next);
+              }}
+            >
+              <SelectTrigger id={`${filterId}-bool`} className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent
+                position="popper"
+                align="start"
+                className="border border-border"
+              >
+                <SelectGroup>
+                  <SelectItem value="true">True</SelectItem>
+                  <SelectItem value="false">False</SelectItem>
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+          </div>
+        ) : (
+          <label className="grid min-w-28 flex-1 gap-1.5 text-xs font-medium">
+            Value
             <Input
               key={kind}
               name="value"
@@ -200,9 +258,8 @@ function FilterForm({
               required={kind === "number"}
               aria-invalid={!!error}
             />
-          )}
-        </label>
-      )}
+          </label>
+        ))}
       <Button type="submit" size="sm" variant="secondary">
         <CheckIcon /> Apply filter
       </Button>
