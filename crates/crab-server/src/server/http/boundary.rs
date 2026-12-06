@@ -318,10 +318,10 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                     authorization_error = Some(app::Error::NotFound.into_response());
                 }
             }
-        } else if public_attachment(request.uri().path())
+        } else if let Some(param) = uuid_repository_parameter(request.uri().path())
             && let Some(repository) = params
                 .as_ref()
-                .and_then(|params| params.get("repository_id"))
+                .and_then(|params| params.get(param))
                 .and_then(|id| Uuid::parse_str(id).ok())
                 .and_then(|id| server.repositories.by_id(id))
         {
@@ -568,6 +568,14 @@ fn public_attachment(path: &str) -> bool {
         .is_some_and(|(repo, attachment)| {
             Uuid::parse_str(repo).is_ok() && Uuid::parse_str(attachment).is_ok()
         })
+}
+
+fn uuid_repository_parameter(path: &str) -> Option<&'static str> {
+    if public_attachment(path) {
+        return Some("repository_id");
+    }
+    let (_, action) = path.strip_prefix("/api/repositories/")?.split_once('/')?;
+    matches!(action, "mirror" | "mirror/sync" | "mirror/credential").then_some("repository")
 }
 
 fn public_discussion(tail: &str) -> bool {

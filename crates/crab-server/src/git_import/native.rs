@@ -29,6 +29,7 @@ use object_store::path::Path;
 use tokio_util::sync::CancellationToken;
 
 use super::{ImportError, remote::Remote};
+use crate::git::receive::fence::Fence;
 
 mod intent;
 
@@ -729,16 +730,14 @@ fn creation(name: &str, oid: Option<&str>) -> Result<RefUpdate, ImportError> {
 pub(super) async fn publish_updates(
     server: &crate::server::Server,
     repository: &crate::repository::Repository,
+    fence: Option<&Fence>,
     staged: Option<(&Staged, &Path)>,
     discovered: &Discovered,
     updates: Vec<RefUpdate>,
-    rules: &super::workflow::ImportRules,
     lfs: LfsSource<'_>,
     cancel: &CancellationToken,
 ) -> Result<(), ImportError> {
-    let fence = crate::git::receive::fence::Fence::start(server, None, repository, cancel)
-        .await
-        .map_err(|error| ImportError::Publication(Box::new(error)))?;
+    let rules = super::workflow::ImportRules::unattended(server, repository).await?;
     let names = updates
         .iter()
         .map(|update| update.name.clone())
@@ -918,9 +917,7 @@ pub(super) async fn publish_updates(
             if cancel.is_cancelled() {
                 return Err(ImportError::Cancelled);
             }
-            let authorize = fence
-                .as_ref()
-                .map(|fence| fence.authorizer(server, repository));
+            let authorize = fence.map(|fence| fence.authorizer(server, repository));
             match indexed {
                 Some((pack, hasher, prefix, staged, path)) => {
                     let run = run(&transaction, staged, pack, hasher, sections)?;
@@ -962,7 +959,7 @@ pub(super) async fn publish_updates(
                     .await?;
                 }
             }
-            if let Some(fence) = &fence {
+            if let Some(fence) = fence {
                 fence.finished(server, repository).await;
             }
             Ok(())
@@ -977,12 +974,10 @@ pub(super) async fn publish_updates(
 pub(super) async fn follow_head(
     server: &crate::server::Server,
     repository: &crate::repository::Repository,
+    fence: Option<&Fence>,
     head: &str,
     cancel: &CancellationToken,
 ) -> Result<(), ImportError> {
-    let fence = crate::git::receive::fence::Fence::start(server, None, repository, cancel)
-        .await
-        .map_err(|error| ImportError::Publication(Box::new(error)))?;
     let view = repository
         .open_ref_view()
         .await
@@ -1013,7 +1008,7 @@ pub(super) async fn follow_head(
                     crate::git::receive::fence::retarget(
                         server,
                         repository,
-                        fence.as_ref(),
+                        fence,
                         view.root_snapshot().clone(),
                         crate::cells::repository::git_publication::Head {
                             expected: view.head().to_owned(),

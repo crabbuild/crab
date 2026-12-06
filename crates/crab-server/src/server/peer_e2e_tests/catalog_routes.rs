@@ -307,6 +307,18 @@ async fn public_http_uses_the_cellar_catalog_and_executes_on_the_current_owner()
     assert_eq!(batch.status(), StatusCode::OK);
     assert_eq!(first.owner_requests.load(Ordering::Relaxed), 4);
 
+    let mirror = http
+        .post(format!(
+            "{}/api/repositories/{}/mirror/sync",
+            second.origin, new.id
+        ))
+        .send()
+        .await
+        .unwrap();
+    // This ordinary repository has no mirror. The owner returns that decision.
+    assert_eq!(mirror.status(), StatusCode::NOT_FOUND);
+    assert_eq!(first.owner_requests.load(Ordering::Relaxed), 5);
+
     let proof = second.cells.client.repository_owner(new.id).await.unwrap();
     let before_handoff = crate::server::http::owner::Admission::new(new.id, proof.clone());
     before_handoff.verify(first_server).await.unwrap();

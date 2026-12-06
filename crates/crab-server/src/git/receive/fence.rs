@@ -27,7 +27,8 @@ impl Fence {
         repo: &Repository,
         cancel: &CancellationToken,
     ) -> Result<Option<Self>> {
-        if server.catalog().is_none() {
+        #[cfg(test)]
+        if server.catalog().is_none_or(|catalog| catalog.is_fixture()) {
             return Ok(None);
         }
         let client = server.cells().ok_or_else(unavailable)?;
@@ -37,11 +38,11 @@ impl Fence {
         {
             Some(epoch) => epoch,
             None => {
-                client
-                    .repository_owner(repo.id)
-                    .await
-                    .map_err(authority)?
-                    .epoch
+                let proof = client.repository_owner(repo.id).await.map_err(authority)?;
+                if !server.owns_repository(&proof) {
+                    return Err(unavailable());
+                }
+                proof.epoch
             }
         };
         recover_and_reap(server, repo, epoch, cancel).await?;

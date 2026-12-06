@@ -1039,6 +1039,11 @@ pub(crate) struct GitImportReservation {
 
 impl CatalogStore {
     #[cfg(test)]
+    pub(crate) fn is_fixture(&self) -> bool {
+        matches!(&self.backend, CatalogBackend::Fixture)
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(root: StorageRoot) -> Self {
         let path = root.path(CATALOG_FIXTURE_PATH);
         Self {

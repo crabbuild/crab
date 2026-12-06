@@ -269,6 +269,9 @@ credential, and current access. Bodies stream outside the Cell command envelope.
 Git ref transactions record their decision in the Repository Cell before provider
 visibility. LFS checks the admitted owner after staging and before finalization.
 Ref leases, conditional writes, and receipts govern materialization and recovery.
+Mirror API requests use their repository UUID for owner dispatch. A scheduled
+mirror sync runs on the owner and uses the same admitted epoch for streamed ref
+updates and symbolic HEAD.
 [Public owner dispatch](../src/server/http/owner.rs),
 [S3 object routing](../src/s3/mod.rs),
 [Git publication leases](../src/git/receive/publish.rs)

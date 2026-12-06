@@ -162,6 +162,13 @@ async fn git_publication_decisions_survive_handoff_and_reject_displaced_epoch() 
         Some(root),
     )
     .await;
+    let replica = second.server.as_ref().unwrap();
+    let remote = replica.repositories.by_id(fixtures[0].0).unwrap();
+    assert!(
+        fence::Fence::start(replica, None, &remote, &CancellationToken::new())
+            .await
+            .is_err()
+    );
     first.stop(ShutdownMode::Handoff).await;
     let server = second.server.as_ref().unwrap();
     for (repository, epoch, decision, transaction, plan, delayed) in fixtures {
