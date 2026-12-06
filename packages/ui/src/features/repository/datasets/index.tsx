@@ -26,6 +26,7 @@ import {
   GitCommitIcon,
   GraphIcon,
   TableIcon,
+  TerminalIcon,
 } from "@primer/octicons-react";
 import { lazy, Suspense, useCallback, useId, useMemo, useState } from "react";
 import {
@@ -56,6 +57,7 @@ const DataWorkbench = lazy(() =>
     default: module.DataWorkbench,
   })),
 );
+const PythonWorkbench = lazy(() => import("./python-workbench"));
 const MANIFEST_HEX = pathHex(MANIFEST_PATH);
 
 type Address = { repo: Repository; rev: string };
@@ -351,10 +353,12 @@ function DatasetSplits({
   const files = useMemo(() => split?.files.map(pathHex) ?? [], [split]);
   const requestedPanel = params.get("panel");
   const panel =
-    !split?.sharded &&
-    (requestedPanel === "sql" || requestedPanel === "profile")
-      ? requestedPanel
-      : undefined;
+    requestedPanel === "python" && split?.viewer
+      ? "python"
+      : !split?.sharded &&
+          (requestedPanel === "sql" || requestedPanel === "profile")
+        ? requestedPanel
+        : undefined;
   const showingSql = panel === "sql" || !split?.viewer;
   const showingProfile = panel === "profile" && !showingSql;
   const filterColumn = params.get("filter_column");
@@ -449,45 +453,61 @@ function DatasetSplits({
               : `${split.files.length.toLocaleString()} ${split.files.length === 1 ? "file" : "files"}`}
           </span>
         )}
-        {split?.viewer && !split.sharded && (
+        {split?.viewer && (
           <nav
             aria-label="Split views"
             className="flex flex-wrap items-center gap-1.5 sm:border-l sm:pl-3"
           >
-            <Button
-              asChild
-              size="sm"
-              variant={showingSql || showingProfile ? "outline" : "secondary"}
-            >
+            <Button asChild size="sm" variant={panel ? "outline" : "secondary"}>
               <Link
                 href={href({ config, split: split.split })}
-                aria-current={showingSql || showingProfile ? undefined : "page"}
+                aria-current={panel ? undefined : "page"}
               >
                 <TableIcon /> Rows
               </Link>
             </Button>
+            {!split.sharded && (
+              <>
+                <Button
+                  asChild
+                  size="sm"
+                  variant={showingProfile ? "secondary" : "outline"}
+                >
+                  <Link
+                    href={href({
+                      config,
+                      split: split.split,
+                      panel: "profile",
+                    })}
+                    aria-current={showingProfile ? "page" : undefined}
+                  >
+                    <GraphIcon /> Profile
+                  </Link>
+                </Button>
+                <Button
+                  asChild
+                  size="sm"
+                  variant={showingSql ? "secondary" : "outline"}
+                >
+                  <Link
+                    href={href({ config, split: split.split, panel: "sql" })}
+                    aria-current={showingSql ? "page" : undefined}
+                  >
+                    <CodeIcon /> SQL workbench
+                  </Link>
+                </Button>
+              </>
+            )}
             <Button
               asChild
               size="sm"
-              variant={showingProfile ? "secondary" : "outline"}
+              variant={panel === "python" ? "secondary" : "outline"}
             >
               <Link
-                href={href({ config, split: split.split, panel: "profile" })}
-                aria-current={showingProfile ? "page" : undefined}
+                href={href({ config, split: split.split, panel: "python" })}
+                aria-current={panel === "python" ? "page" : undefined}
               >
-                <GraphIcon /> Profile
-              </Link>
-            </Button>
-            <Button
-              asChild
-              size="sm"
-              variant={showingSql ? "secondary" : "outline"}
-            >
-              <Link
-                href={href({ config, split: split.split, panel: "sql" })}
-                aria-current={showingSql ? "page" : undefined}
-              >
-                <CodeIcon /> SQL workbench
+                <TerminalIcon /> Python workbench
               </Link>
             </Button>
           </nav>
@@ -520,17 +540,30 @@ function DatasetSplits({
               rev={rev}
               config={config}
               split={split.split}
-              needsConversion={
-                !split.sharded &&
-                !split.files.every((file) => /\.parquet$/i.test(file))
-              }
             />
           )}
         </div>
       </div>
       {split ? (
         <>
-          {showingSql ? (
+          {panel === "python" ? (
+            <Suspense
+              fallback={
+                <div className="notice" role="status">
+                  <Spinner /> Loading Python workbench…
+                </div>
+              }
+            >
+              <PythonWorkbench
+                key={key}
+                repo={repo}
+                rev={rev}
+                config={config}
+                split={split.split}
+                csrf={csrf}
+              />
+            </Suspense>
+          ) : showingSql ? (
             <DatasetWorkbench
               key={key}
               repo={repo}

@@ -17,6 +17,7 @@
   "dependencies": {
     "@codemirror/autocomplete": "6.20.3",
     "@codemirror/commands": "6.11.0",
+    "@codemirror/lang-python": "6.2.1",
     "@codemirror/lang-sql": "6.10.0",
     "@codemirror/language": "6.12.4",
     "@codemirror/state": "6.7.4",
@@ -41,6 +42,7 @@
     "hyllama": "0.2.2",
     "lucide-react": "1.61.0",
     "pdfjs-dist": "6.3.289",
+    "pyodide": "314.0.8",
     "radix-ui": "1.8.1",
     "react": "19.2.4",
     "react-day-picker": "10.0.2",
@@ -78,6 +80,7 @@
     "tailwindcss": "4.3.3",
     "typescript": "5.9.3",
     "vite": "7.3.7",
+    "vite-plugin-static-copy": "3.4.0",
     "vitest": "4.1.12"
   }
 }

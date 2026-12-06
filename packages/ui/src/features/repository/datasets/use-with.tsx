@@ -12,10 +12,11 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { endpoint, type Repository } from "@/lib/api";
+import { endpoint, useRequest, type Repository } from "@/lib/api";
 import { ChevronDownIcon, CodeIcon, CopyIcon } from "@primer/octicons-react";
 import { useRef, useState } from "react";
 import pythonExample from "./python-example.py?raw";
+import { PythonCode } from "./python-syntax";
 
 const libraries = [
   { name: "Hugging Face Datasets", package: "", example: "" },
@@ -56,7 +57,7 @@ const libraries = [
   },
   {
     name: "Spark",
-    package: '"pyspark>=4"',
+    package: "pyspark>=4",
     example: [
       "from pyspark.sql import SparkSession",
       "",
@@ -68,50 +69,115 @@ const libraries = [
 
 type Library = (typeof libraries)[number];
 type Selection = {
-  repo: Pick<Repository, "owner" | "name" | "visibility">;
+  repo: Pick<Repository, "id" | "owner" | "name" | "visibility">;
   rev: string;
   config: string;
   split: string;
-  needsConversion: boolean;
 };
 
-function snippet({ repo, rev, config, split }: Selection, library: Library) {
-  const source = new URL(endpoint(repo, "datasets"), window.location.origin);
-  source.search = "";
-  const selection = [
-    `endpoint = ${JSON.stringify(source.href)}`,
-    `params = ${JSON.stringify({ rev, config, split }, null, 4)}`,
+type SourcePage = {
+  commit: string;
+  files: string[];
+  next: { page: number; offset: number } | null;
+};
+
+const MAX_INLINE_URL_CHARS = 4096;
+
+function snippet(
+  { repo, rev, config, split }: Selection,
+  library: Library,
+  source: URL,
+  page: SourcePage,
+) {
+  const packages = ["datasets>=4.8,<6", "fsspec[http]", "requests>=2.32"];
+  if (library.package) packages.push(library.package);
+  const setup = [
+    "import subprocess",
+    "import sys",
+    "",
+    "subprocess.run([",
+    '    sys.executable, "-m", "pip", "install",',
+    ...packages.map((name) => `    ${JSON.stringify(name)},`),
+    "], check=True)",
   ];
-  if (repo.visibility === "private") {
-    selection.unshift(
-      "from base64 import b64encode",
-      "from getpass import getpass",
+  const privateRepo = repo.visibility === "private";
+  const credentials = privateRepo
+    ? [
+        "from base64 import b64encode",
+        "from getpass import getpass",
+        "",
+        'token = getpass("Crab Git read token: ")',
+        'secret = b64encode(f"crab:{token}".encode()).decode("ascii")',
+        'headers = {"Authorization": f"Basic {secret}"}',
+      ]
+    : ["headers = {}"];
+
+  // Keep a large inventory out of the clipboard while keeping it runnable as one block.
+  const urls = page.files.map((file) => `${source.href}/content/${file}`);
+  const inline =
+    page.next === null &&
+    urls.reduce((size, url) => size + url.length, 0) <= MAX_INLINE_URL_CHARS;
+  let code: string[];
+  if (inline) {
+    const protocol = JSON.stringify(source.protocol.slice(0, -1));
+    code = [
+      "from datasets import load_dataset",
       "",
-    );
-    selection.push(
-      "",
-      "origin = urlsplit(endpoint)",
-      'if origin.scheme != "https" and origin.hostname not in {"localhost", "127.0.0.1", "::1"}:',
-      '    raise ValueError("Use HTTPS for a private Crab dataset.")',
-      'token = getpass("Crab Git read token: ")',
-      'auth = ("crab", token)',
-      'secret = b64encode(f"crab:{token}".encode()).decode("ascii")',
-      'headers = {"Authorization": f"Basic {secret}"}',
-    );
+      ...(privateRepo ? [...credentials, ""] : []),
+      `files = ${JSON.stringify(urls, null, 4)}`,
+      "data = load_dataset(",
+      '    "parquet", data_files=files, split="train",',
+      ...(privateRepo
+        ? [`    storage_options={${protocol}: {"headers": headers}},`]
+        : []),
+      ")",
+    ];
   } else {
-    selection.push("auth = None", "headers = {}");
+    const selection = [
+      `endpoint = ${JSON.stringify(source.href)}`,
+      `params = ${JSON.stringify({ rev, config, split }, null, 4)}`,
+      "",
+      ...credentials,
+      privateRepo ? 'auth = ("crab", token)' : "auth = None",
+    ];
+    code = [
+      pythonExample
+        .replace("# Dataset selection", () => selection.join("\n"))
+        .trimEnd(),
+    ];
   }
-  const code = pythonExample
-    .replace("# Dataset selection", () => selection.join("\n"))
-    .trimEnd();
-  return library.example ? `${code}\n\n${library.example}` : code;
+  return [
+    ...setup,
+    "",
+    ...code,
+    ...(library.example ? ["", library.example] : []),
+  ].join("\n");
 }
 
 export function UseDatasetWith(selection: Selection) {
   const [library, setLibrary] = useState<Library | null>(null);
   const [copyStatus, setCopyStatus] = useState("");
   const trigger = useRef<HTMLButtonElement>(null);
-  const code = library ? snippet(selection, library) : "";
+  const { repo, rev, config, split } = selection;
+  const source = new URL(endpoint(repo, "datasets"), window.location.origin);
+  source.search = "";
+  const privateRepo = repo.visibility === "private";
+  const insecure =
+    privateRepo &&
+    source.protocol !== "https:" &&
+    !["localhost", "127.0.0.1", "[::1]"].includes(source.hostname);
+  const files = useRequest<SourcePage>(
+    library && !insecure
+      ? endpoint(repo, "datasets/source", { rev, config, split })
+      : null,
+    repo.id,
+  );
+  const page = files.data;
+  const invalid = page && (page.commit !== rev || !page.files.length);
+  const code =
+    library && page && !invalid && !insecure
+      ? snippet(selection, library, source, page)
+      : "";
   return (
     <>
       <DropdownMenu modal={false}>
@@ -145,7 +211,7 @@ export function UseDatasetWith(selection: Selection) {
         onOpenChange={(open) => !open && setLibrary(null)}
       >
         <DialogContent
-          className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-xl"
+          className="flex max-h-[calc(100dvh-2rem)] flex-col overflow-hidden sm:max-w-2xl"
           onCloseAutoFocus={(event) => {
             event.preventDefault();
             trigger.current?.focus();
@@ -154,49 +220,58 @@ export function UseDatasetWith(selection: Selection) {
           <DialogHeader>
             <DialogTitle>Use with {library?.name}</DialogTitle>
             <DialogDescription>
-              Install the dependencies, then run the Python example.
-              {selection.repo.visibility === "private" &&
-                " Create a read token under Git access for this private dataset."}
-              {selection.needsConversion &&
-                " This split needs a prepared Parquet conversion. Check its status in Rows."}
+              Paste and run this block in a notebook or Python environment. It
+              installs the dependencies and loads this split.
+              {privateRepo &&
+                " Enter a read token from Git access when prompted."}
             </DialogDescription>
           </DialogHeader>
-          <pre className="overflow-x-auto rounded-md border bg-muted/40 p-3 text-xs">
-            <code>
-              {[
-                'python -m pip install "datasets>=4.8,<6" "fsspec[http]" "requests>=2.32"',
-                library?.package,
-              ]
-                .filter(Boolean)
-                .join(" ")}
-            </code>
-          </pre>
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            <span role="status" className="text-xs text-muted-foreground">
-              {copyStatus}
-            </span>
-            <Button
-              size="sm"
-              onClick={async () => {
-                try {
-                  await navigator.clipboard.writeText(code);
-                  setCopyStatus("Copied");
-                } catch {
-                  setCopyStatus(
-                    "Clipboard unavailable. Select the example to copy it.",
-                  );
-                }
-              }}
-            >
-              <CopyIcon /> Copy Python
-            </Button>
-          </div>
-          <pre
-            aria-label="Python example"
-            className="overflow-x-auto rounded-md border bg-muted/40 p-3 text-xs leading-relaxed"
-          >
-            <code>{code}</code>
-          </pre>
+          {insecure && (
+            <p role="alert">
+              Open this private dataset over HTTPS to copy Python.
+            </p>
+          )}
+          {files.loading && (
+            <p role="status">Getting the files for this split…</p>
+          )}
+          {(files.error || invalid) && (
+            <div className="flex flex-wrap items-center gap-2">
+              <p role="alert">
+                {files.error ?? "Crab returned an invalid file list."}
+              </p>
+              <Button variant="outline" size="sm" onClick={files.retry}>
+                Retry
+              </Button>
+            </div>
+          )}
+          {code && (
+            <div className="flex min-h-0 flex-col overflow-hidden rounded-md border">
+              <div className="flex flex-wrap items-center gap-2 border-b bg-muted/40 px-3 py-2">
+                <span className="mr-auto inline-flex items-center gap-1.5 text-xs font-medium">
+                  <CodeIcon /> Python
+                </span>
+                <span role="status" className="text-xs text-muted-foreground">
+                  {copyStatus}
+                </span>
+                <Button
+                  size="sm"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(code);
+                      setCopyStatus("Copied");
+                    } catch {
+                      setCopyStatus(
+                        "Clipboard unavailable. Select the example to copy it.",
+                      );
+                    }
+                  }}
+                >
+                  <CopyIcon /> Copy Python
+                </Button>
+              </div>
+              <PythonCode code={code} />
+            </div>
+          )}
         </DialogContent>
       </Dialog>
     </>

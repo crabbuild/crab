@@ -365,18 +365,33 @@ load into browser memory and have a 50 MiB interactive preview limit. See
 [repository preview APIs](repository-apis.md#render-repository-content-safely) for the underlying
 delivery and workload limits.
 
+### Analyze a split in the browser
+
+Open **Python workbench** for an indexed split to work with up to 100 rows
+from the selected commit. The workbench loads the sample through the current
+browser session and makes it available as a list of dictionaries named
+**rows**. Pick an example or edit the Python and select **Run Python**. Use
+**Ctrl+Enter** or **Command+Enter** to run from the editor.
+
+Crab serves Pyodide with the application and runs the code in a browser worker.
+The workbench supports the bundled Python standard library. Results and
+printed output appear next to the editor. Python variables persist between
+runs in the workbench. **Stop** and **Reset session** clear the Python session
+and keep the editor contents.
+
 ### Use a dataset in Python
 
 Select a configuration and split in Data Studio. Open **Use with…**, choose
 Hugging Face Datasets, pandas, Polars, PyArrow, NumPy, PyTorch, TensorFlow, JAX,
-or Spark, and copy the example. It includes the selected commit so the same
-code can reproduce the read after the branch moves.
+or Spark, then select **Copy Python**. Paste the entire block into a notebook
+cell or run it in a Python virtual environment. It installs the dependencies
+and loads the selected split.
 
-Run the installation command shown in Data Studio. The example gets the
-ordered Parquet URLs from Crab Server and passes them to Hugging Face's
+Data Studio includes the ordered, commit-pinned Parquet URLs for small file
+lists. When the inventory spans multiple pages or its URLs are long, the same
+block discovers the files as it runs. Both use Hugging Face's
 `datasets.load_dataset`. For a private dataset, create a read token under
-**Git access** and enter it when the example prompts. Public datasets need no
-token.
+**Git access** and enter it when prompted.
 
 If you already have the Parquet URLs for a public split, pass them directly as
 `urls`:

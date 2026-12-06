@@ -54,22 +54,26 @@ export function buildManifest(): Plugin {
     },
     // closeBundle also runs after failed builds. Bind inputs only after Rollup
     // has successfully written the output, so old assets cannot be certified.
-    async writeBundle() {
-      if ((await lstat(output)).isSymbolicLink())
-        throw new Error("Frontend output directory cannot be a symlink.");
-      const current = await hashes(root, inputs);
-      if (JSON.stringify(current) !== JSON.stringify(captured))
-        throw new Error(
-          "UI inputs changed during the build. Rebuild before embedding the application.",
+    writeBundle: {
+      order: "post",
+      sequential: true,
+      async handler() {
+        if ((await lstat(output)).isSymbolicLink())
+          throw new Error("Frontend output directory cannot be a symlink.");
+        const current = await hashes(root, inputs);
+        if (JSON.stringify(current) !== JSON.stringify(captured))
+          throw new Error(
+            "UI inputs changed during the build. Rebuild before embedding the application.",
+          );
+        const assets = await hashes(
+          output,
+          (await readdir(output)).filter((name) => name !== manifest),
         );
-      const assets = await hashes(
-        output,
-        (await readdir(output)).filter((name) => name !== manifest),
-      );
-      await writeFile(
-        join(output, manifest),
-        JSON.stringify({ schema: 1, inputs: captured, assets }) + "\n",
-      );
+        await writeFile(
+          join(output, manifest),
+          JSON.stringify({ schema: 1, inputs: captured, assets }) + "\n",
+        );
+      },
     },
   };
 }

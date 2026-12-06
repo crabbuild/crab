@@ -2897,10 +2897,11 @@ test("Git LFS previews load on request and respect the stored file size", async 
   expect(artifactReads).toHaveLength(previewReads);
 });
 
-test("Data Studio copies a private split example at the selected commit", async ({
+test("Data Studio copies runnable private split examples at the selected commit", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
+  let next: { page: number; offset: number } | null = null;
   await page.route(
     (url) => url.pathname === "/api/repos",
     (route) =>
@@ -2919,9 +2920,19 @@ test("Data Studio copies a private split example at the selected commit", async 
         },
       }),
   );
-  await page.route("**/api/repos/team/project/datasets/**", (route) =>
-    route.fulfill({
-      json: route.request().url().includes("/splits?")
+  const file = `${oid}/git/66697273742e70617271756574.parquet`;
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const { pathname, searchParams } = new URL(route.request().url());
+    if (pathname.endsWith("/source")) {
+      expect(Object.fromEntries(searchParams)).toEqual({
+        rev: oid,
+        config: "reviews",
+        split: "validation",
+      });
+      return route.fulfill({ json: { commit: oid, files: [file], next } });
+    }
+    return route.fulfill({
+      json: pathname.endsWith("/splits")
         ? {
             commit: oid,
             card: null,
@@ -2936,8 +2947,8 @@ test("Data Studio copies a private split example at the selected commit", async 
             ],
           }
         : { state: "pending", job: null },
-    }),
-  );
+    });
+  });
   await page.addInitScript(() => {
     Object.defineProperty(navigator, "clipboard", {
       value: {
@@ -2968,15 +2979,128 @@ test("Data Studio copies a private split example at the selected commit", async 
   const copied = await page.evaluate(() =>
     sessionStorage.getItem("copied-dataset-example"),
   );
+  const highlighted = dialog.locator('pre[aria-label="Python example"] code');
+  expect(await highlighted.textContent()).toBe(copied);
+  await expect(highlighted.locator("span.text-info").first()).toBeVisible();
+  await expect(highlighted.locator("span.text-success").first()).toBeVisible();
+  expect(copied).toContain('sys.executable, "-m", "pip", "install",');
+  expect(copied).toContain('"polars",');
   expect(copied).toContain("from datasets import load_dataset");
-  expect(copied).toContain('load_dataset("parquet", data_files=files');
-  expect(copied).toContain(`"rev": "${oid}"`);
-  expect(copied).toContain('"config": "reviews"');
-  expect(copied).toContain('"split": "validation"');
+  expect(copied).toContain(
+    `${new URL(page.url()).origin}/api/repos/team/project/datasets/content/${file}`,
+  );
+  expect(copied).toContain('"parquet", data_files=files');
+  expect(copied).not.toContain("with requests.Session");
   expect(copied).toContain('token = getpass("Crab Git read token: ")');
   expect(copied).toContain('with_format("polars")');
   await page.keyboard.press("Escape");
   await expect(trigger).toBeFocused();
+
+  next = { page: 1, offset: 0 };
+  await trigger.click();
+  await page.getByRole("menuitem", { name: "PyTorch", exact: true }).click();
+  const large = page.getByRole("dialog", { name: "Use with PyTorch" });
+  await large.getByRole("button", { name: "Copy Python" }).click();
+  const paged = await page.evaluate(() =>
+    sessionStorage.getItem("copied-dataset-example"),
+  );
+  expect(paged).toContain('"torch",');
+  expect(paged).toContain(`"rev": "${oid}"`);
+  expect(paged).toContain('params.update(page["next"])');
+  expect(paged).toContain('with_format("torch")');
+});
+
+test("Data Studio runs Python on the pinned split in a stoppable browser worker", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  await page.route("**/api/repos/team/project/datasets/splits?*", (route) =>
+    route.fulfill({
+      json: {
+        commit: oid,
+        card: null,
+        splits: [
+          {
+            config: "default",
+            split: "train",
+            viewer: true,
+            sharded: true,
+            files: [],
+          },
+        ],
+      },
+    }),
+  );
+  await page.route("**/api/repos/team/project/datasets/rows?*", (route) => {
+    const { searchParams } = new URL(route.request().url());
+    expect(Object.fromEntries(searchParams)).toEqual({
+      rev: oid,
+      config: "default",
+      split: "train",
+      length: "100",
+    });
+    expect(route.request().headers()["x-crab-repository-id"]).toBeTruthy();
+    return route.fulfill({
+      json: {
+        commit: oid,
+        config: "default",
+        split: "train",
+        rows: [
+          { row_idx: 0, row: { score: 4 } },
+          { row_idx: 1, row: { score: 8 } },
+        ],
+        next_offset: null,
+        next_cursor: "later",
+      },
+    });
+  });
+
+  const workerRequests: string[] = [];
+  page.context().on("request", (request) => {
+    if (request.url().includes("pyodide.asm.wasm"))
+      workerRequests.push(request.url());
+  });
+  await page.goto("/team/project/datasets/main?panel=python");
+  await expect(
+    page.getByRole("link", { name: "Python workbench" }),
+  ).toHaveAttribute("aria-current", "page");
+  const workbench = page.getByRole("region", { name: "Python workbench" });
+  await expect(workbench.getByText("First 2 rows in rows")).toBeVisible();
+  expect(workerRequests).toHaveLength(0);
+  const editor = workbench.getByRole("textbox", { name: "Python code" });
+  await workbench.getByRole("button", { name: "Run Python" }).click();
+  const table = workbench.getByRole("table", { name: "Python result" });
+  await expect(table.getByRole("cell", { name: "8", exact: true })).toBeVisible(
+    { timeout: 45_000 },
+  );
+  expect(workerRequests.length).toBeGreaterThan(0);
+
+  await editor.fill('total = sum(row["score"] for row in rows)\nprint(total)');
+  await editor.press("Control+Enter");
+  await expect(workbench.getByLabel("Python console")).toHaveText("12");
+  await editor.fill("total * 2");
+  await workbench.getByRole("button", { name: "Run Python" }).click();
+  await expect(workbench.getByText("24", { exact: true })).toBeVisible();
+
+  await editor.fill('raise ValueError("Check the sample")');
+  await workbench.getByRole("button", { name: "Run Python" }).click();
+  await expect(workbench.getByRole("alert")).toContainText("Check the sample");
+
+  await editor.fill("while True:\n    pass");
+  await workbench.getByRole("button", { name: "Run Python" }).click();
+  await expect(workbench.getByText("Running analysis…")).toBeVisible();
+  await workbench.getByRole("button", { name: "Stop", exact: true }).click();
+  await expect(
+    workbench.getByText("Python session cleared.", { exact: false }),
+  ).toBeVisible();
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await editor.fill("len(rows)");
+  await workbench.getByRole("button", { name: "Run Python" }).click();
+  await expect(workbench.getByText("2", { exact: true })).toBeVisible({
+    timeout: 45_000,
+  });
+  await expectNoAccessibilityViolations(page);
 });
 
 test("Data Studio browses, charts, and filters a pinned index on mobile", async ({
