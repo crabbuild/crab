@@ -33,11 +33,11 @@ impl Forking {
 impl CatalogStore {
     pub(crate) async fn change_forking(
         &self,
-        revision: u64,
+        authorized: &CatalogDocument,
         repository: Uuid,
         input: Forking,
     ) -> Result<CatalogDocument, CatalogError> {
-        self.edit_metadata(revision, repository, |record| {
+        self.edit_metadata(authorized, repository, |record| {
             let current = record.forking;
             if input.allowed == current.allowed {
                 return Ok(false);
@@ -51,6 +51,7 @@ impl CatalogStore {
             };
             Ok(true)
         })
-        .await
+        .await?
+        .ok_or(CatalogError::Conflict)
     }
 }

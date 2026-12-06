@@ -250,11 +250,10 @@ pub(super) async fn current_scope(
     }
     let catalog = server.catalog().ok_or(Error::NotFound)?;
     match catalog
-        .membership(&repo.config.owner, &repo.config.name)
+        .membership_for_repository(repo.id, &repo.config.owner, &repo.config.name)
         .await
     {
-        Ok(current) => Ok(current.repository_id == repo.id
-            && current.ownership_epoch == repo.ownership_epoch
+        Ok(current) => Ok(current.ownership_epoch == repo.ownership_epoch
             && current
                 .organization
                 .is_some_and(|value| value.id == organization)),

@@ -2,25 +2,28 @@ use crab_server::{Config, Result, catalog::CatalogStore};
 use tokio_util::sync::CancellationToken;
 
 pub(super) async fn run(config: &Config, owner: &str, name: &str) -> Result<()> {
-    let catalog = CatalogStore::from_config(config)?;
-    let cancel = CancellationToken::new();
-    #[cfg(unix)]
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    #[cfg(unix)]
-    let termination = terminate.recv();
-    #[cfg(not(unix))]
-    let termination = std::future::pending::<()>();
-    let shutdown = async {
-        tokio::select! {
-            signal = tokio::signal::ctrl_c() => signal,
-            _ = termination => Ok(()),
-        }
-    };
-    let root = finish_on_shutdown(
-        catalog.upgrade_repository_format(owner, name, &cancel),
-        &cancel,
-        shutdown,
-    )
+    let root = CatalogStore::with_config(config, async |catalog| {
+        let cancel = CancellationToken::new();
+        #[cfg(unix)]
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        #[cfg(unix)]
+        let termination = terminate.recv();
+        #[cfg(not(unix))]
+        let termination = std::future::pending::<()>();
+        let shutdown = async {
+            tokio::select! {
+                signal = tokio::signal::ctrl_c() => signal,
+                _ = termination => Ok(()),
+            }
+        };
+        finish_on_shutdown(
+            catalog.upgrade_repository_format(owner, name, &cancel),
+            &cancel,
+            shutdown,
+        )
+        .await
+    })
     .await?;
     println!(
         "{}",

@@ -177,7 +177,7 @@ async fn commit(
     }
     let published = catalog
         .rename_repository(
-            document.version,
+            &document,
             Rename {
                 repository,
                 expected_version: change.version,

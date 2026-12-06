@@ -135,6 +135,20 @@ impl CellClient {
         Ok(())
     }
 
+    pub(crate) async fn repository_owner(&self, id: Uuid) -> Result<application::OwnerProof> {
+        let reply = self
+            .call(
+                Address::Repository(id),
+                application::REPOSITORY_OWNER,
+                None,
+                (),
+                None,
+                REQUEST_BUDGET,
+            )
+            .await?;
+        Ok(serde_json::from_value(reply.output)?)
+    }
+
     pub(crate) async fn command<C: Mutation>(
         &self,
         target: impl Into<Address>,

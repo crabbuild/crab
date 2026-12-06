@@ -306,7 +306,8 @@ submissions before HTTP effects.
 | `api/notifications/team_requests.rs` | Pages Directory candidates for team review requests. |
 | `catalog/` | Durable catalog persistence and membership. Atomic complete ACL edits and the audit outbox. Binds repository and organization UUIDs and audits grant replacements. Tests stay with this owner. |
 | `catalog/mod.rs` | Applies the reserved visibility at the catalog write that makes the repository ready. |
-| `catalog/audit.rs` | Records event-time scope and chain links in the catalog CAS outbox. |
+| `catalog/audit.rs` | Records event-time scope and chain links in the catalog outbox. |
+| `cells/catalog/transaction.rs` | Versions catalog participants and resolves prepared values against durable transaction decisions. |
 | `catalog/outside_removal.rs` | Commits outside-collaborator revocations across live and deleted repositories with their audit receipt. |
 | `catalog/membership_changes/` | Commits departure and managed projection grant/fork edits and their recovery record together. |
 | `catalog/transfer.rs` | Commits transfer consent, the complete address and grant change, and the membership audit together. |
@@ -314,7 +315,7 @@ submissions before HTTP effects.
 | `api/catalog.rs` | Personal and organization repository creation, using the durable catalog reservation and the shared Git and Cell initializer. |
 | `api/repository_transfer/` | Checks current source and destination authorities. Prepares destination property values in the receiving Organization Cell. |
 | `api/repository_name/` | Binds the rename action to the durable repository UUID. |
-| `server/repository_route.rs` | Serves historical addresses from the shared catalog. |
+| `server/repository_route.rs` | Resolves catalog name claims and checks current grants before redirecting. |
 | `repository/access.rs` | Resolves current owner grants. Grants an organization fork creator Write. |
 | `app::membership` | Applies owner grants alongside repository members and groups across browser and Git. |
 | `app::require_related_read` | Checks the upstream grant separately before fork actions read or publish upstream data. |

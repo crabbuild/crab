@@ -3,6 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod address;
 pub(crate) use address::Address;
 pub(crate) mod application;
+pub(crate) mod catalog;
 mod client;
 pub(crate) mod directory;
 mod initializer;
@@ -10,7 +11,7 @@ pub(crate) mod organization;
 pub(crate) mod planning;
 mod records;
 pub(crate) mod runtime;
-pub(crate) use initializer::prepare_repository;
+pub(crate) use initializer::with_maintenance;
 pub(crate) mod repository;
 
 pub(crate) use application::MutationIdentity;

@@ -1,19 +1,36 @@
 use std::sync::Arc;
 
-use crab_storage::{ETag, StorageError};
-use serde::Deserialize;
+use crab_storage::ETag;
 
-use super::{
-    CachedCatalog, CatalogDocument, CatalogError, CatalogStore, MAX_CATALOG_BYTES,
-    MembershipSnapshot, SCHEMA_VERSION, stable_identity,
-};
+use super::{CatalogBackend, CatalogDocument, CatalogError, CatalogStore, MembershipSnapshot};
 
-#[derive(Deserialize)]
+#[cfg(test)]
+#[derive(serde::Deserialize)]
 struct CatalogSchema {
     schema_version: u32,
 }
 
 impl CatalogStore {
+    pub(crate) async fn named_binding(
+        &self,
+        owner: &str,
+        name: &str,
+    ) -> Result<Option<(uuid::Uuid, bool)>, CatalogError> {
+        let key = super::rename::name_key(owner, name);
+        match &self.backend {
+            CatalogBackend::Cellar(client) => self.cellar_name(client, &key).await,
+            #[cfg(test)]
+            CatalogBackend::Fixture => {
+                let (document, _) = self.load_snapshot().await?;
+                Ok(document.repositories.iter().find_map(|record| {
+                    record.names().find_map(|(binding, canonical)| {
+                        (binding == key).then_some((record.id, canonical))
+                    })
+                }))
+            }
+        }
+    }
+
     pub async fn load(&self) -> Result<(CatalogDocument, Option<ETag>), CatalogError> {
         let (document, etag) = self.load_snapshot().await?;
         Ok((document.as_ref().clone(), etag))
@@ -22,6 +39,17 @@ impl CatalogStore {
     pub(crate) async fn load_snapshot(
         &self,
     ) -> Result<(Arc<CatalogDocument>, Option<ETag>), CatalogError> {
+        match &self.backend {
+            CatalogBackend::Cellar(client) => self.load_cellar(client).await,
+            #[cfg(test)]
+            CatalogBackend::Fixture => self.load_fixture().await,
+        }
+    }
+
+    #[cfg(test)]
+    async fn load_fixture(&self) -> Result<(Arc<CatalogDocument>, Option<ETag>), CatalogError> {
+        use super::{CachedCatalog, MAX_CATALOG_BYTES, SCHEMA_VERSION, stable_identity};
+        use crab_storage::StorageError;
         let previous = self.latest.read().await.clone();
         if let Some(previous) = previous {
             // Every reuse needs a fresh provider token, or a warm reader could
@@ -75,14 +103,44 @@ impl CatalogStore {
         owner: &str,
         name: &str,
     ) -> Result<MembershipSnapshot, CatalogError> {
+        let repository = match &self.backend {
+            CatalogBackend::Cellar(client) => {
+                let key = super::rename::name_key(owner, name);
+                let Some((id, true)) = self.cellar_name(client, &key).await? else {
+                    return Err(CatalogError::NotFound);
+                };
+                Some(id)
+            }
+            #[cfg(test)]
+            CatalogBackend::Fixture => None,
+        };
         let (document, _) = self.load_snapshot().await?;
         let record = document
             .repositories
             .iter()
             .find(|record| {
-                record.owner.eq_ignore_ascii_case(owner) && record.name.eq_ignore_ascii_case(name)
+                repository.is_none_or(|id| record.id == id)
+                    && record.owner.eq_ignore_ascii_case(owner)
+                    && record.name.eq_ignore_ascii_case(name)
             })
             .ok_or(CatalogError::NotFound)?;
         document.membership_snapshot(record)
+    }
+
+    pub(crate) async fn membership_for_repository(
+        &self,
+        id: uuid::Uuid,
+        owner: &str,
+        name: &str,
+    ) -> Result<MembershipSnapshot, CatalogError> {
+        match &self.backend {
+            CatalogBackend::Cellar(client) => self.cellar_membership(client, id, owner, name).await,
+            #[cfg(test)]
+            CatalogBackend::Fixture => {
+                let (document, _) = self.load_snapshot().await?;
+                let record = super::cellar::bound_record(&document.repositories, id, owner, name)?;
+                document.membership_snapshot(record)
+            }
+        }
     }
 }

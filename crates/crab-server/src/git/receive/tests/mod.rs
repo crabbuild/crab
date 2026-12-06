@@ -2,7 +2,8 @@ use crate::tests::git::{git, success};
 
 mod faults;
 pub(crate) use faults::{
-    fault_plan_intent, fault_plan_receipt, hold_policy_lease, reject_plan_commit,
+    fault_plan_intent, fault_plan_receipt, hold_activation_commit, hold_policy_lease,
+    reject_plan_commit,
 };
 mod sdk;
 

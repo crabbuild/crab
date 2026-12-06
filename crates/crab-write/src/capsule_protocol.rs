@@ -1,6 +1,6 @@
 //! Capsule publication through independently mutable ref heads and transaction records.
 
-use std::time::Instant;
+use std::{future::Future, pin::Pin, time::Instant};
 
 use bytes::Bytes;
 use crab_metadata::capsule_protocol::{
@@ -386,13 +386,58 @@ pub async fn publish_prepared(
     router: &StoreLayout<Store>,
     prepared: PreparedCapsulePublication,
 ) -> Result<RootSnapshot> {
+    publish_prepared_checked(router, prepared, None).await
+}
+
+/// A caller's final authority check before a capsule becomes visible.
+pub type VisibilityCheck<'a> =
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> + Sync + 'a;
+
+/// Record the immutable capsule decision before any visible provider write.
+pub type PublicationDecision<'a> = dyn Fn(
+        crab_coordination::write_coordinator::CoordinatedCapsulePublication,
+    ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>>
+    + Send
+    + Sync
+    + 'a;
+
+/// Publish ref heads only after an external authority durably decides the capsule.
+pub async fn publish_prepared_authorized(
+    router: &StoreLayout<Store>,
+    prepared: PreparedCapsulePublication,
+    authorize: Option<&PublicationDecision<'_>>,
+) -> Result<RootSnapshot> {
+    let Some(authorize) = authorize else {
+        return publish_prepared(router, prepared).await;
+    };
+    if !authorize(prepared.coordinated_publication()?).await? {
+        return Err(WriteError::Cancelled);
+    }
+    // The intent and materialization can both be recovered after the decision.
+    async {
+        let publication = coordinate_prepared_publication(router, prepared).await?;
+        materialize_coordinated_publication(router, publication).await
+    }
+    .await
+    .map_err(|error| WriteError::PublicationAuthority(Box::new(error)))
+}
+
+/// Publish a prepared capsule after checking caller authority at visibility.
+///
+/// A failed check aborts any invisible prepared heads. Storage outcome
+/// recovery still applies once the conditional visibility write is attempted.
+pub async fn publish_prepared_checked(
+    router: &StoreLayout<Store>,
+    prepared: PreparedCapsulePublication,
+    check: Option<&VisibilityCheck<'_>>,
+) -> Result<RootSnapshot> {
     let PreparedCapsulePublication {
         base,
         transaction,
         refs,
         ..
     } = prepared;
-    publish_refs(router, base, &transaction, refs).await
+    publish_refs(router, base, &transaction, refs, check).await
 }
 
 /// Upload a streamed leaf run, then publish it through the same ref heads.
@@ -409,6 +454,19 @@ pub async fn publish_streamed(
     run: &crab_metadata::capsule_protocol::StreamedLeafRun,
     body: std::sync::Arc<dyn crab_storage::MultipartUploadSource>,
     cancel: &tokio_util::sync::CancellationToken,
+) -> Result<RootSnapshot> {
+    publish_streamed_authorized(router, base, transaction, run, body, cancel, None).await
+}
+
+/// Stream and verify the immutable run before asking its visibility authority to commit.
+pub async fn publish_streamed_authorized(
+    router: &StoreLayout<Store>,
+    base: RootSnapshot,
+    transaction: &CapsuleTransaction,
+    run: &crab_metadata::capsule_protocol::StreamedLeafRun,
+    body: std::sync::Arc<dyn crab_storage::MultipartUploadSource>,
+    cancel: &tokio_util::sync::CancellationToken,
+    authorize: Option<&PublicationDecision<'_>>,
 ) -> Result<RootSnapshot> {
     base.record().root().require_current_format()?;
     if let Some(fence) = base.record().root().gc_fence() {
@@ -524,7 +582,24 @@ pub async fn publish_streamed(
         return Err(WriteError::Cancelled);
     }
     let refs = prepared.into_iter().map(|(prepared, _)| prepared).collect();
-    publish_refs(router, base, transaction, refs).await
+    let Some(authorize) = authorize else {
+        return publish_refs(router, base, transaction, refs, None).await;
+    };
+    let descriptor = coordinated_publication_descriptor(
+        base.record().digest(),
+        &transaction_id,
+        run.hash(),
+        run.size(),
+    );
+    if !authorize(descriptor.clone()).await? {
+        return Err(WriteError::Cancelled);
+    }
+    async {
+        let intent = coordinated_plan(router, transaction, &descriptor).await?;
+        materialize_authorized_refs(router, base, transaction, refs, &descriptor, intent).await
+    }
+    .await
+    .map_err(|error| WriteError::PublicationAuthority(Box::new(error)))
 }
 
 async fn publish_refs(
@@ -532,6 +607,7 @@ async fn publish_refs(
     base: RootSnapshot,
     transaction: &CapsuleTransaction,
     refs: Vec<PreparedRefHead>,
+    check: Option<&VisibilityCheck<'_>>,
 ) -> Result<RootSnapshot> {
     let transaction_id = transaction.id()?;
 
@@ -540,6 +616,9 @@ async fn publish_refs(
             .into_iter()
             .next()
             .ok_or_else(|| WriteError::Internal("single-ref publication disappeared".to_owned()))?;
+        if let Some(check) = check {
+            check().await?;
+        }
         let started = Instant::now();
         let committed = commit_single_ref(router, prepared).await;
         tracing::info!(
@@ -567,7 +646,7 @@ async fn publish_refs(
         None => None,
     };
     let started = Instant::now();
-    let committed = commit_multi_ref(router, &transaction_id, &activation_id, refs).await;
+    let committed = commit_multi_ref(router, &transaction_id, &activation_id, refs, check).await;
     tracing::info!(
         phase = "ref_transaction",
         %transaction_id,
@@ -660,8 +739,29 @@ pub async fn prepare_coordinated_publication_with_ref_head_bases(
         push_ref_head_bases,
     )
     .await?;
+    coordinate_prepared_publication(router, prepared).await
+}
+
+/// Persist the plan intent for a prepared publication using its coordinated activation.
+pub async fn coordinate_prepared_publication(
+    router: &StoreLayout<Store>,
+    prepared: PreparedCapsulePublication,
+) -> Result<CoordinatedPreparedCapsulePublication> {
     let descriptor = prepared.coordinated_publication()?;
-    let plan_intent = match transaction.plan_id() {
+    let plan_intent = coordinated_plan(router, &prepared.transaction, &descriptor).await?;
+    Ok(CoordinatedPreparedCapsulePublication {
+        prepared,
+        descriptor,
+        plan_intent,
+    })
+}
+
+async fn coordinated_plan(
+    router: &StoreLayout<Store>,
+    transaction: &CapsuleTransaction,
+    descriptor: &crab_coordination::write_coordinator::CoordinatedCapsulePublication,
+) -> Result<Option<crab_metadata::capsule_protocol::CapsulePlanReceipt>> {
+    Ok(match transaction.plan_id() {
         Some(_) => Some(
             crab_metadata::capsule_protocol::prepare_capsule_plan(
                 router.store(),
@@ -672,11 +772,6 @@ pub async fn prepare_coordinated_publication_with_ref_head_bases(
             .await?,
         ),
         None => None,
-    };
-    Ok(CoordinatedPreparedCapsulePublication {
-        prepared,
-        descriptor,
-        plan_intent,
     })
 }
 
@@ -696,6 +791,17 @@ pub async fn materialize_coordinated_publication(
         refs,
         ..
     } = prepared;
+    materialize_authorized_refs(router, base, &transaction, refs, &descriptor, plan_intent).await
+}
+
+async fn materialize_authorized_refs(
+    router: &StoreLayout<Store>,
+    base: RootSnapshot,
+    transaction: &CapsuleTransaction,
+    refs: Vec<PreparedRefHead>,
+    descriptor: &crab_coordination::write_coordinator::CoordinatedCapsulePublication,
+    plan_intent: Option<crab_metadata::capsule_protocol::CapsulePlanReceipt>,
+) -> Result<RootSnapshot> {
     let transaction_id = transaction.id()?;
     if transaction_id != descriptor.transaction_id
         || base.record().digest() != descriptor.base_root_digest
@@ -710,6 +816,7 @@ pub async fn materialize_coordinated_publication(
         &descriptor.transaction_id,
         &descriptor.activation_id,
         refs,
+        None,
     )
     .await?;
     if let Some(intent) = plan_intent {
@@ -793,7 +900,14 @@ pub async fn materialize_coordinated_repair(
     upload_immutable_runs(router, compacted).await?;
     let refs = prepared.into_iter().map(|(prepared, _)| prepared).collect();
     let activation_id = activation_id(&descriptor.transaction_id);
-    commit_multi_ref(router, &descriptor.transaction_id, &activation_id, refs).await?;
+    commit_multi_ref(
+        router,
+        &descriptor.transaction_id,
+        &activation_id,
+        refs,
+        None,
+    )
+    .await?;
     let root = verify_ref_epoch(router, &base).await?;
     Ok(CoordinatedRepairOutcome {
         root,
@@ -1434,6 +1548,7 @@ async fn commit_multi_ref(
     transaction_id: &str,
     activation_id: &str,
     prepared: Vec<PreparedRefHead>,
+    check: Option<&VisibilityCheck<'_>>,
 ) -> Result<()> {
     let conflict_ref = prepared
         .first()
@@ -1461,9 +1576,13 @@ async fn commit_multi_ref(
         },
     };
     let (written, error) = ref_commit::write_heads(router, activation_id, prepared).await;
+    let error = match (error, check) {
+        (None, Some(check)) => check().await.err(),
+        (error, _) => error,
+    };
     if let Some(error) = error {
-        // Every started write has settled before abort and conditional cleanup.
-        // Otherwise a late successful write could escape the rollback inventory.
+        // Prepared heads remain invisible until the activation record commits.
+        // Drain every preparation write and abort before conditional cleanup.
         abort_transaction(router, &path, &preparing, record_etag).await;
         rollback_ref_heads(router, &written).await;
         return Err(error);
@@ -1488,12 +1607,12 @@ async fn commit_multi_ref(
             Ok((actual, _)) => {
                 let actual =
                     crab_metadata::capsule_protocol::CapsuleTransactionRecord::decode(&actual)?;
-                rollback_ref_heads(router, &written).await;
                 if actual.activation_id() == activation_id
                     && actual.transaction_id() == transaction_id
                     && actual.status()
                         == crab_metadata::capsule_protocol::CapsuleTransactionStatus::Aborted
                 {
+                    rollback_ref_heads(router, &written).await;
                     return Err(WriteError::RefChanged {
                         ref_name: conflict_ref,
                         path: path.to_string(),
@@ -1506,7 +1625,8 @@ async fn commit_multi_ref(
                 });
             }
             Err(verification) => {
-                rollback_ref_heads(router, &written).await;
+                // A delayed provider CAS can still commit. Keep its prepared
+                // heads until a durable abort proves it cannot become visible.
                 return Err(WriteError::CapsuleCommitUncertain {
                     transaction_id: transaction_id.to_owned(),
                     source: Box::new(source),

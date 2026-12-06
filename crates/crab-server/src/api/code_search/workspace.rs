@@ -144,7 +144,6 @@ async fn search_page(
             paths: PATHS_PER_REPOSITORY,
             results: left,
             duration: Duration::from_secs(6),
-            use_index: true,
         };
         let scan = match scan_repository(server, repo, pattern, window, cancel).await {
             Ok(scan) => scan,

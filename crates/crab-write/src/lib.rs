@@ -96,6 +96,8 @@ pub enum WriteError {
     Internal(String),
     #[error("publication cancelled")]
     Cancelled,
+    #[error("publication authority could not be confirmed")]
+    PublicationAuthority(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 /// Shared publication result preserving dependency errors.

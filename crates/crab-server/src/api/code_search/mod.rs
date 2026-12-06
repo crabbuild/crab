@@ -158,12 +158,6 @@ pub(super) async fn search(
             paths: PAGE_ENTRIES,
             results: limit,
             duration: Duration::from_secs(20),
-            use_index: pattern.has_symbols
-                || params.rev.as_deref().is_none_or(|revision| {
-                    revision == "HEAD"
-                        || revision.strip_prefix("refs/heads/").unwrap_or(revision)
-                            == repo.config.default_branch
-                }),
         },
         &cancellation,
     )
@@ -275,7 +269,6 @@ struct Window<'a> {
     paths: usize,
     results: usize,
     duration: Duration,
-    use_index: bool,
 }
 
 struct Scan {
@@ -301,6 +294,15 @@ async fn scan_repository(
 ) -> Result<Scan, ApiError> {
     let opened = repo.revalidate(server, cancellation).await?;
     let repository = &opened.git;
+    // The repository runtime can outlive a symbolic HEAD change. Use the
+    // freshly pinned refs to decide whether an explicit branch uses the index.
+    let use_index = pattern.has_symbols
+        || window.rev.is_none_or(|revision| {
+            revision == "HEAD"
+                || repository.refs().head.as_ref().is_some_and(|head| {
+                    revision == head.name || head.name.strip_prefix("refs/heads/") == Some(revision)
+                })
+        });
     let revision = match window.resume {
         Some(resume) => Revision::Commit(resume.commit),
         None => query::revision(repository, window.rev)?,
@@ -332,7 +334,7 @@ async fn scan_repository(
                 verified: 0,
             });
         }
-        if window.use_index {
+        if use_index {
             match code_index::load(server, repo, snapshot.root_tree_oid()).await {
                 Ok(Some(index)) => {
                     if let Some(rows) = &index.rows {

@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 754" role="img" aria-labelledby="title description">
+  <title id="title">Move an issue between two Repository Cells</title>
+  <desc id="description">The Crab transfer handler captures a versioned issue from the source Cell and stages bounded frames privately in the destination Cell. The destination reserves a number. The source rechecks the capture, retires the issue, and records a move decision and alarm atomically. The handler publishes that decision at the destination. If interrupted, the source alarm can retry publication. The source acknowledges recovery after the destination reply passes its durability gate.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .title { fill: #f8fafc; font-size: 27px; font-weight: 700; }
+      .subtitle { fill: #b5c3d6; font-size: 16px; }
+      .name { fill: #f8fafc; font-size: 17px; font-weight: 700; }
+      .detail { fill: #d0daea; font-size: 15px; }
+      .edge { fill: #d0daea; font-size: 15px; font-weight: 500; }
+      .region { font-size: 13px; font-weight: 700; letter-spacing: 1.3px; }
+      .note { fill: #d0daea; font-size: 15px; }
+      .code { fill: #d0daea; font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 14px; }
+    </style>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#1a2940" stroke-width=".6"/>
+    </pattern>
+    <marker id="cyan" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#22d3ee"/></marker>
+    <marker id="green" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#34d399"/></marker>
+    <marker id="violet" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#a78bfa"/></marker>
+    <marker id="amber" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#fbbf24"/></marker>
+    <marker id="slate" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#94a3b8"/></marker>
+    <marker id="blue" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#60a5fa"/></marker>
+  </defs>
+  <rect x="0" y="0" width="1200" height="754" rx="18" fill="#0f172a"/>
+  <rect x="0" y="0" width="1200" height="754" rx="18" fill="url(#grid)"/>
+  <text x="36" y="48" class="title" text-anchor="start">Move an issue between two Repository Cells</text>
+  <text x="36" y="75" class="subtitle" text-anchor="start">Each owner commits its own steps. A durable source decision lets publication resume after interruption.</text>
+  <path d="M190 171 V679" fill="none" stroke="#52647e" stroke-width="1" stroke-dasharray="5 6"/>
+  <path d="M600 171 V679" fill="none" stroke="#52647e" stroke-width="1" stroke-dasharray="5 6"/>
+  <path d="M1010 171 V679" fill="none" stroke="#52647e" stroke-width="1" stroke-dasharray="5 6"/>
+  <rect x="47" y="104" width="287" height="67" rx="10" fill="#222445" stroke="#a78bfa" stroke-width="1.4"/>
+  <text x="190" y="133" class="name" text-anchor="middle">Source Repository Cell</text>
+  <text x="190" y="154" class="detail" text-anchor="middle">Repository A · issue #42</text>
+  <rect x="457" y="104" width="287" height="67" rx="10" fill="#102e2e" stroke="#34d399" stroke-width="1.4"/>
+  <text x="600" y="133" class="name" text-anchor="middle">Crab HTTP coordinator</text>
+  <text x="600" y="154" class="detail" text-anchor="middle">Authorize both repositories</text>
+  <rect x="867" y="104" width="287" height="67" rx="10" fill="#222445" stroke="#a78bfa" stroke-width="1.4"/>
+  <text x="1010" y="133" class="name" text-anchor="middle">Destination Repository Cell</text>
+  <text x="1010" y="154" class="detail" text-anchor="middle">Repository B</text>
+  <path d="M594 210 H197" fill="none" stroke="#34d399" stroke-width="1.6" marker-end="url(#green)"/>
+  <text x="395" y="201" class="edge" text-anchor="middle">Capture issue version and bounded frames</text>
+  <path d="M196 256 H593" fill="none" stroke="#a78bfa" stroke-width="1.6" stroke-dasharray="7 5" marker-end="url(#violet)"/>
+  <text x="395" y="247" class="edge" text-anchor="middle">Return source-bound capture</text>
+  <path d="M606 302 H1003" fill="none" stroke="#34d399" stroke-width="1.6" marker-end="url(#green)"/>
+  <text x="805" y="293" class="edge" text-anchor="middle">Stage frames privately and reserve issue #17</text>
+  <path d="M1004 348 H607" fill="none" stroke="#a78bfa" stroke-width="1.6" stroke-dasharray="7 5" marker-end="url(#violet)"/>
+  <text x="805" y="339" class="edge" text-anchor="middle">Return reservation with capture binding</text>
+  <path d="M594 394 H197" fill="none" stroke="#34d399" stroke-width="1.6" marker-end="url(#green)"/>
+  <text x="395" y="385" class="edge" text-anchor="middle">Retire issue if the capture still matches</text>
+  <path d="M184 424 H165" fill="none" stroke="#a78bfa" stroke-width="1.6"/>
+  <rect x="33" y="411" width="132" height="86" rx="10" fill="#222445" stroke="#a78bfa" stroke-width="1.4"/>
+  <text x="99" y="439" class="name" text-anchor="middle">Source write</text>
+  <text x="99" y="460" class="detail" text-anchor="middle">Move decision</text>
+  <text x="99" y="481" class="detail" text-anchor="middle">Recovery alarm</text>
+  <path d="M196 459 H593" fill="none" stroke="#a78bfa" stroke-width="1.6" stroke-dasharray="7 5" marker-end="url(#violet)"/>
+  <text x="395" y="450" class="edge" text-anchor="middle">Return durable move decision</text>
+  <path d="M606 507 H1003" fill="none" stroke="#34d399" stroke-width="1.6" marker-end="url(#green)"/>
+  <text x="805" y="498" class="edge" text-anchor="middle">Publish issue #17 from the decision</text>
+  <path d="M1004 551 H607" fill="none" stroke="#a78bfa" stroke-width="1.6" stroke-dasharray="7 5" marker-end="url(#violet)"/>
+  <text x="805" y="542" class="edge" text-anchor="middle">Return published location after proof</text>
+  <rect x="52" y="567" width="1096" height="113" rx="8" fill="#161f33" stroke="#657894" stroke-width="1.4" stroke-dasharray="6 5"/>
+  <text x="67" y="589" class="region" text-anchor="start" fill="#c0cfe1">RECOVERY IF PUBLICATION IS INTERRUPTED</text>
+  <path d="M196 622 H1003" fill="none" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#amber)"/>
+  <text x="600" y="613" class="edge" text-anchor="middle">Source alarm retries the same destination publication</text>
+  <path d="M1004 665 H197" fill="none" stroke="#fbbf24" stroke-width="1.6" stroke-dasharray="7 5" marker-end="url(#amber)"/>
+  <text x="600" y="656" class="edge" text-anchor="middle">Durable reply lets the source acknowledge the move</text>
+  <text x="52" y="722" class="note" text-anchor="start">Old links follow the published destination after access checks. Staged data stays private until publication.</text>
+</svg>

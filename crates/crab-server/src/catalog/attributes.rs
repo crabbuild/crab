@@ -89,12 +89,12 @@ impl Attributes {
 impl CatalogStore {
     pub(crate) async fn change_attributes(
         &self,
-        expected_revision: u64,
+        authorized: &CatalogDocument,
         repository: Uuid,
         mut input: Attributes,
-    ) -> Result<CatalogDocument, CatalogError> {
+    ) -> Result<Option<CatalogDocument>, CatalogError> {
         input.normalize()?;
-        self.edit_metadata(expected_revision, repository, |record| {
+        self.edit_metadata(authorized, repository, |record| {
             let current = &record.attributes;
             if current.homepage == input.homepage
                 && current.license == input.license

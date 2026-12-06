@@ -80,7 +80,7 @@ normalized provider, account/container, and root prefix match.
 ```mermaid
 flowchart TB
     Root[(provider root)]
-    Catalog[.crab/http-server/v1/catalog.json]
+    Catalog[Catalog partitions under .crab/cellar/]
     Auth[.crab/http-server/v1/auth/...]
     Service[your-team/service]
     Docs[your-team/docs]

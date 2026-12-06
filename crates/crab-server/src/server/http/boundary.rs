@@ -136,7 +136,13 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     let protected = request.uri().path().starts_with("/api/")
         && request.uri().path() != "/api/session"
         && !github_request;
-    let public_read = public_read_route(request.method(), request.uri())
+    let public_read = (public_read_route(request.method(), request.uri())
+        || (github_request
+            && request.uri().path().starts_with("/api/v3/repos/")
+            && matches!(
+                *request.method(),
+                axum::http::Method::GET | axum::http::Method::HEAD
+            )))
         && !machine_request
         && (!git_request || !request.headers().contains_key("authorization"));
     if public_read
@@ -224,7 +230,9 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     if !denied && !rejected_mutation && (principal.authenticated() || public_read) {
         let address = params.as_ref().and_then(|params| {
             let owner = params.get("owner")?.as_str();
-            let name = params.get("name")?.as_str();
+            let name = params
+                .get(if github_request { "repo" } else { "name" })?
+                .as_str();
             let name = if git_request {
                 name.strip_suffix(".git")?
             } else {
@@ -310,6 +318,20 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                     authorization_error = Some(app::Error::NotFound.into_response());
                 }
             }
+        } else if let Some(param) = uuid_repository_parameter(request.uri().path())
+            && let Some(repository) = params
+                .as_ref()
+                .and_then(|params| params.get(param))
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .and_then(|id| server.repositories.by_id(id))
+        {
+            match app::membership(&server, &principal, &repository).await {
+                Ok(current) => {
+                    resolved_repository_id = Some(repository.id);
+                    principal = current.principal.scoped_to_repository(Some(repository.id));
+                }
+                Err(error) => authorization_error = Some(error.into_response()),
+            }
         } else if !protected
             && !git_request
             && !unsafe_method
@@ -336,6 +358,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         }
     }
     if public_read
+        && !github_request
         && principal.is_anonymous()
         && request.uri().path() != "/api/repos"
         && !public_attachment(request.uri().path())
@@ -352,6 +375,34 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         // of the live routing key. Its refreshed grant must still match the
         // captured UUID; absent/invalid identity denies repository access.
         principal = principal.scoped_to_repository(requested_repository);
+    }
+    if !bad_credentials
+        && !denied
+        && !rejected_mutation
+        && authorization_error.is_none()
+        && redirect.is_none()
+        && !delegated_request
+        && principal.import_grant().is_none()
+    {
+        match super::owner::dispatch(
+            &server,
+            request,
+            resolved_repository_id,
+            super::owner::Surface::Public,
+        )
+        .await
+        {
+            super::owner::Dispatch::Local(local) => {
+                principal = principal.with_repository_owner(
+                    local
+                        .extensions()
+                        .get::<Arc<super::owner::Admission>>()
+                        .cloned(),
+                );
+                request = local;
+            }
+            super::owner::Dispatch::Response(response) => return response,
+        }
     }
     let check_archive = !denied
         && !rejected_mutation
@@ -517,6 +568,14 @@ fn public_attachment(path: &str) -> bool {
         .is_some_and(|(repo, attachment)| {
             Uuid::parse_str(repo).is_ok() && Uuid::parse_str(attachment).is_ok()
         })
+}
+
+fn uuid_repository_parameter(path: &str) -> Option<&'static str> {
+    if public_attachment(path) {
+        return Some("repository_id");
+    }
+    let (_, action) = path.strip_prefix("/api/repositories/")?.split_once('/')?;
+    matches!(action, "mirror" | "mirror/sync" | "mirror/credential").then_some("repository")
 }
 
 fn public_discussion(tail: &str) -> bool {

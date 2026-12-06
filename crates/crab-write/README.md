@@ -24,6 +24,10 @@ Callers with cancellation-sensitive immutable preparation can use
 them. Publication must be awaited through outcome resolution, even if renewal
 fails after that boundary.
 
+Server callers with a live admission check can use
+`publish_prepared_checked`. The check runs before the single-ref CAS or the
+multi-ref activation CAS. A rejected check aborts and rolls back prepared heads.
+
 Preparation consumes its verified capsule so a leaf run can extend the owned
 payload allocation instead of retaining another full copy. Callers retaining a
 separate immutable snapshot clone explicitly; that snapshot stays unchanged.

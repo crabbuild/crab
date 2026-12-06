@@ -28,12 +28,14 @@ enum Fault {
     PlanIntentWrite,
     LostMarkerReply,
     LostMarkerReadback,
+    LostActivationReadback,
     RejectedMarker,
     RejectedPlanCommit,
     CancelAfterHead,
     CancelAfterMarker,
     ReadinessAfterMarker,
     HoldPolicyLease,
+    HoldActivationCommit,
 }
 
 #[derive(Debug)]
@@ -137,9 +139,9 @@ pub(crate) fn reject_plan_commit() -> (Store, impl Fn(bool)) {
     })
 }
 
-pub(crate) struct HeldPolicyLease(Arc<FaultStore>);
+pub(crate) struct HeldProviderWrite(Arc<FaultStore>);
 
-impl HeldPolicyLease {
+impl HeldProviderWrite {
     pub(crate) fn arm(&self) {
         self.0.fail_plan_io.store(true, Ordering::SeqCst);
     }
@@ -151,7 +153,7 @@ impl HeldPolicyLease {
             }
         })
         .await
-        .expect("push did not reach the publication policy lease");
+        .expect("push did not reach the held provider write");
     }
 
     pub(crate) fn resume(&self) {
@@ -159,28 +161,39 @@ impl HeldPolicyLease {
     }
 }
 
-impl Drop for HeldPolicyLease {
+impl Drop for HeldProviderWrite {
     fn drop(&mut self) {
         self.resume();
     }
 }
 
-pub(crate) fn hold_policy_lease(prefix: &str) -> (Store, HeldPolicyLease) {
-    let backing = Arc::new(FaultStore {
-        inner: Arc::new(object_store::memory::InMemory::new()),
-        marker_prefix: String::new(),
-        root_path: crab_coordination::push_lock::internal_lock_path(
+pub(crate) fn hold_policy_lease(prefix: &str) -> (Store, HeldProviderWrite) {
+    hold_provider_write(
+        Fault::HoldPolicyLease,
+        crab_coordination::push_lock::internal_lock_path(
             prefix,
             crate::storage_root::POLICY_LEASE_RESOURCE,
         )
         .unwrap(),
+    )
+}
+
+pub(crate) fn hold_activation_commit() -> (Store, HeldProviderWrite) {
+    hold_provider_write(Fault::HoldActivationCommit, String::new())
+}
+
+fn hold_provider_write(fault: Fault, root_path: String) -> (Store, HeldProviderWrite) {
+    let backing = Arc::new(FaultStore {
+        inner: Arc::new(object_store::memory::InMemory::new()),
+        marker_prefix: String::new(),
+        root_path,
         head_path: String::new(),
         committed: AtomicBool::new(false),
         fail_plan_io: AtomicBool::new(false),
         cancel: CancellationToken::new(),
-        fault: Fault::HoldPolicyLease,
+        fault,
     });
-    (Store::new(backing.clone()), HeldPolicyLease(backing))
+    (Store::new(backing.clone()), HeldProviderWrite(backing))
 }
 
 #[async_trait::async_trait]
@@ -224,7 +237,24 @@ impl ObjectStore for FaultStore {
         if marker && matches!(self.fault, Fault::RejectedMarker) {
             return Err(disconnected());
         }
+        let lose_activation = matches!(self.fault, Fault::LostActivationReadback)
+            && location.as_ref().contains("/v2/transactions/records/")
+            && CapsuleTransactionRecord::decode(&bytes::Bytes::from(payload.clone()))
+                .is_ok_and(|record| record.status() == CapsuleTransactionStatus::Committed);
+        if matches!(self.fault, Fault::HoldActivationCommit)
+            && location.as_ref().contains("/v2/transactions/records/")
+            && CapsuleTransactionRecord::decode(&bytes::Bytes::from(payload.clone()))
+                .is_ok_and(|record| record.status() == CapsuleTransactionStatus::Committed)
+            && self.fail_plan_io.swap(false, Ordering::SeqCst)
+        {
+            self.committed.store(true, Ordering::SeqCst);
+            self.cancel.cancelled().await;
+        }
         let result = self.inner.put_opts(location, payload, options).await?;
+        if lose_activation {
+            self.committed.store(true, Ordering::SeqCst);
+            return Err(disconnected());
+        }
         if marker && !matches!(self.fault, Fault::HoldPolicyLease) {
             self.committed
                 .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -261,6 +291,12 @@ impl ObjectStore for FaultStore {
         if matches!(self.fault, Fault::LostMarkerReadback)
             && self.committed.load(std::sync::atomic::Ordering::SeqCst)
             && location.as_ref().starts_with(&self.marker_prefix)
+        {
+            return Err(disconnected());
+        }
+        if matches!(self.fault, Fault::LostActivationReadback)
+            && self.committed.load(Ordering::SeqCst)
+            && location.as_ref().contains("/v2/transactions/records/")
         {
             return Err(disconnected());
         }
@@ -329,9 +365,10 @@ async fn body() -> (Vec<u8>, String) {
     (body, oid)
 }
 
-const FAULTS: [Fault; 6] = [
+const FAULTS: [Fault; 7] = [
     Fault::LostMarkerReply,
     Fault::LostMarkerReadback,
+    Fault::LostActivationReadback,
     Fault::RejectedMarker,
     Fault::CancelAfterHead,
     Fault::ReadinessAfterMarker,
@@ -869,6 +906,7 @@ async fn exercise(mut server: Arc<Server>, fault: Fault, body: &[u8], oid: &str)
         fault,
         Fault::LostMarkerReply
             | Fault::LostMarkerReadback
+            | Fault::LostActivationReadback
             | Fault::RejectedMarker
             | Fault::CancelAfterHead
             | Fault::CancelAfterMarker

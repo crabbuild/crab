@@ -515,6 +515,9 @@ Send a new description with that version to `PUT` on the same route. An
 outdated version returns HTTP 409 when the submitted text differs from the
 current description. Retry the same text to recover a lost response while it
 is still current. An archived repository requires unarchiving before editing.
+If another change advances the catalog during a description, topics, or
+attributes edit, Crab makes a bounded retry with fresh grants and archive
+state. The submitted field version still determines whether the edit conflicts.
 
 ## Classify a repository with topics
 

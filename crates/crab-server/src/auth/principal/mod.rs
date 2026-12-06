@@ -50,9 +50,22 @@ pub(crate) struct Principal {
     repository_scope: RepositoryScope,
     allow_public_reads: bool,
     public_read: Option<Uuid>,
+    repository_owner: Option<Arc<crate::server::http::owner::Admission>>,
 }
 
 impl Principal {
+    pub(crate) fn with_repository_owner(
+        mut self,
+        owner: Option<Arc<crate::server::http::owner::Admission>>,
+    ) -> Self {
+        self.repository_owner = owner;
+        self
+    }
+
+    pub(crate) fn repository_owner(&self) -> Option<&crate::server::http::owner::Admission> {
+        self.repository_owner.as_deref()
+    }
+
     pub(crate) fn anonymous() -> Self {
         Self {
             credential: Credential::Anonymous,
@@ -60,6 +73,7 @@ impl Principal {
             repository_scope: RepositoryScope::Unrestricted,
             allow_public_reads: false,
             public_read: None,
+            repository_owner: None,
         }
     }
     pub(crate) fn local() -> Self {
@@ -69,6 +83,7 @@ impl Principal {
             repository_scope: RepositoryScope::Unrestricted,
             allow_public_reads: false,
             public_read: None,
+            repository_owner: None,
         }
     }
     pub(super) fn user(session: Arc<Session>) -> Self {
@@ -78,6 +93,7 @@ impl Principal {
             repository_scope: RepositoryScope::Unrestricted,
             allow_public_reads: false,
             public_read: None,
+            repository_owner: None,
         }
     }
     pub(super) fn token(token: Arc<super::personal_tokens::PersonalToken>) -> Self {
@@ -87,6 +103,7 @@ impl Principal {
             repository_scope: RepositoryScope::Unrestricted,
             allow_public_reads: false,
             public_read: None,
+            repository_owner: None,
         }
     }
 
@@ -97,6 +114,7 @@ impl Principal {
             repository_scope: RepositoryScope::Unrestricted,
             allow_public_reads: false,
             public_read: None,
+            repository_owner: None,
         }
     }
 
@@ -125,6 +143,7 @@ impl Principal {
             repository_scope: RepositoryScope::Unrestricted,
             allow_public_reads: false,
             public_read: None,
+            repository_owner: None,
         }
     }
     pub(super) fn automation(credential: super::automation::Credential) -> Self {
@@ -134,6 +153,7 @@ impl Principal {
             repository_scope: RepositoryScope::Unrestricted,
             allow_public_reads: false,
             public_read: None,
+            repository_owner: None,
         }
     }
 
@@ -171,6 +191,7 @@ impl Principal {
             repository_scope: RepositoryScope::Target(repository),
             allow_public_reads: false,
             public_read: None,
+            repository_owner: None,
         }
     }
     pub(crate) fn is_deploy(&self) -> bool {
@@ -188,6 +209,7 @@ impl Principal {
             repository_scope: RepositoryScope::Target(repository),
             allow_public_reads: false,
             public_read: None,
+            repository_owner: None,
         }
     }
     pub(crate) fn import_grant(&self) -> Option<&crate::git_import::ReceiveGrant> {
@@ -203,6 +225,7 @@ impl Principal {
             repository_scope: RepositoryScope::Target(repository),
             allow_public_reads: false,
             public_read: None,
+            repository_owner: None,
         }
     }
     pub(crate) fn is_auto_merge(&self) -> bool {
@@ -269,10 +292,15 @@ impl Principal {
             return None;
         }
         match &self.credential {
-            Credential::Git(token) if token.close_related_issues && token.active() => {
-                Some(Self::user(Arc::clone(&token.session)).scoped_to_repository(Some(related)))
-            }
-            Credential::AutoMerge(actor) => Some(Self::auto_merge(related, actor.clone())),
+            Credential::Git(token) if token.close_related_issues && token.active() => Some(
+                Self::user(Arc::clone(&token.session))
+                    .scoped_to_repository(Some(related))
+                    .with_repository_owner(self.repository_owner.clone()),
+            ),
+            Credential::AutoMerge(actor) => Some(
+                Self::auto_merge(related, actor.clone())
+                    .with_repository_owner(self.repository_owner.clone()),
+            ),
             _ => self.related_read(origin, related),
         }
     }
@@ -283,7 +311,7 @@ impl Principal {
         }
         // Resolve an independent grant from the browser credential. A Git
         // token or worker scoped to the origin cannot read another repository.
-        if let Some(session) = self.user_session() {
+        let related = if let Some(session) = self.user_session() {
             Some(Self::user(Arc::clone(session)))
         } else if let Credential::Token(token) = &self.credential {
             Some(Self::token(Arc::clone(token)))
@@ -293,7 +321,8 @@ impl Principal {
             Some(Self::local())
         } else {
             None
-        }
+        }?;
+        Some(related.with_repository_owner(self.repository_owner.clone()))
     }
     /// Whether a human account is acting, through a browser session or one
     /// of its own personal access tokens or S3 access keys.

@@ -32,7 +32,7 @@ SDK runs one native Cell per repository, plus Cells for organizations and the
 account directory. Cellar owns Cell execution, leases, routing, SQLite/LTX
 persistence, and output durability.
 
-Git objects and the catalog stay in their Crab storage paths. Issues, pull
+Git objects stay in their Crab storage paths. Catalog shards persist through Cellar. Issues, pull
 requests, reviews, checks, releases, and browse projections live in the
 repository's Cell. Peer servers talk over private mutual TLS.
 

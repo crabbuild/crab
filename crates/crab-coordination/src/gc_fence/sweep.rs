@@ -113,7 +113,12 @@ async fn finish(
     );
     // The owned lease releases control if the scan is cancelled or fails.
     // A sweep is never exposed before every slot is checked.
-    let writer_epoch = match scan(&lease.inner, &control).await {
+    let admission = async {
+        let epoch = scan(&lease.inner, &control).await?;
+        super::publication_pin::ensure_empty(store, domain).await?;
+        Ok(epoch)
+    };
+    let writer_epoch = match admission.await {
         Ok(epoch) => epoch,
         Err(error) => {
             let _ = lease.release().await;

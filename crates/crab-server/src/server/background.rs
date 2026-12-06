@@ -9,8 +9,9 @@ use crate::{
     },
     repository::{MaintenanceSchedule, MaintenanceTrigger},
 };
+use futures_util::StreamExt;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
@@ -20,6 +21,50 @@ const PROJECTION_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 const PROJECTION_SWEEP_BATCH: usize = 16;
 const PROJECTION_RETRY_BASE: Duration = Duration::from_secs(10);
 const PROJECTION_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
+
+pub(super) async fn sweep_git_publications(server: Arc<Server>) -> Result<()> {
+    let Some(catalog) = server.catalog() else {
+        return Ok(());
+    };
+    let root = catalog.root();
+    let global = root.path(".crab").to_string();
+    loop {
+        tokio::select! {
+            () = server.cancellation.cancelled() => return Ok(()),
+            () = tokio::time::sleep(Duration::from_secs(10)) => {}
+        }
+        let pins = crab_coordination::PublicationPin::repositories(root.store.inner(), &global)?;
+        let mut batches = pins.chunks(16);
+        loop {
+            let batch = tokio::select! {
+                () = server.cancellation.cancelled() => return Ok(()),
+                batch = batches.next() => batch,
+            };
+            let Some(batch) = batch else { break };
+            let mut seen = HashSet::new();
+            for repository in batch {
+                let id = match repository {
+                    Ok(id) if seen.insert(id) => id,
+                    Ok(_) => continue,
+                    Err(error) => {
+                        tracing::warn!(%error, "Git publication recovery listing failed");
+                        continue;
+                    }
+                };
+                if let Some(repo) = server.repositories.by_id(id)
+                    && let Err(error) = crate::git::receive::fence::recover_on_owner(
+                        &server,
+                        &repo,
+                        &server.cancellation,
+                    )
+                    .await
+                {
+                    tracing::debug!(repository = %id, %error, "Git publication recovery deferred");
+                }
+            }
+        }
+    }
+}
 
 pub(super) async fn sweep_notification_filing(server: Arc<Server>) -> Result<()> {
     let Some(cells) = server.cells() else {

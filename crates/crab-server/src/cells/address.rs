@@ -12,6 +12,7 @@ pub(crate) enum Address {
     Repository(Uuid),
     Directory,
     Organization(Uuid),
+    Catalog(super::catalog::Partition),
 }
 
 impl Address {
@@ -20,6 +21,7 @@ impl Address {
             Self::Repository(id) => id.to_string(),
             Self::Directory => "directory".into(),
             Self::Organization(id) => id.to_string(),
+            Self::Catalog(partition) => partition.to_string(),
         }
     }
 
@@ -28,6 +30,7 @@ impl Address {
             Self::Repository(_) => super::repository::CLASS,
             Self::Directory => super::directory::CLASS,
             Self::Organization(_) => super::organization::CLASS,
+            Self::Catalog(_) => super::catalog::CLASS,
         }
     }
 
@@ -36,6 +39,7 @@ impl Address {
             Self::Repository(_) => super::repository::NAMESPACE,
             Self::Directory => super::directory::NAMESPACE,
             Self::Organization(_) => super::organization::NAMESPACE,
+            Self::Catalog(_) => super::catalog::NAMESPACE,
         }
     }
 
@@ -44,12 +48,16 @@ impl Address {
             Self::Repository(id) => format!("/repositories/{id}"),
             Self::Directory => "/directory".into(),
             Self::Organization(id) => format!("/organizations/{id}"),
+            Self::Catalog(partition) => format!("/catalog/{partition}"),
         }
     }
 
     pub(crate) fn parse(path: &str) -> super::Result<Self> {
         if path == "/directory" {
             return Ok(Self::Directory);
+        }
+        if let Some(partition) = path.strip_prefix("/catalog/") {
+            return super::catalog::Partition::parse(partition).map(Self::Catalog);
         }
         if let Some(id) = path.strip_prefix("/organizations/") {
             return Uuid::parse_str(id)

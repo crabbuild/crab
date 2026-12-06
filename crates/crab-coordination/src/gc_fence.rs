@@ -20,6 +20,7 @@ use crate::push_lock::{
 };
 
 mod inspection;
+mod publication_pin;
 #[cfg(test)]
 mod renewal_tests;
 mod state;
@@ -29,6 +30,7 @@ mod tests;
 mod upgrade;
 mod writer;
 pub use inspection::{CoordinationHolderKind, DomainInspection, inspect_domain};
+pub use publication_pin::PublicationPin;
 use state::*;
 pub use upgrade::upgrade_gc_fence;
 

@@ -1,7 +1,11 @@
 //! Materialize and atomically install repository catalog snapshots.
 
 use super::Repository;
-use crate::{Result, catalog::CatalogStore};
+use crate::{
+    Result,
+    catalog::{CatalogDocument, CatalogRecord, CatalogStore, RepositoryApplicationState},
+    cells::CellClient,
+};
 use crab_remote_git::RepositoryIdentity;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -17,6 +21,12 @@ pub(crate) struct RepositoryIndex {
     version: u64,
     pub(super) by_name: BTreeMap<(String, String), Arc<Repository>>,
     by_id: HashMap<Uuid, (String, String)>,
+    catalog: Arc<HashMap<Uuid, Arc<CatalogEntry>>>,
+}
+
+struct CatalogEntry {
+    record: CatalogRecord,
+    repository: Arc<Repository>,
 }
 
 impl RepositorySet {
@@ -82,6 +92,41 @@ impl RepositorySet {
         tracing::info!(catalog_version = version, "repository catalog refreshed");
     }
 
+    pub(crate) async fn install_catalog(
+        &self,
+        catalog: &CatalogStore,
+        document: CatalogDocument,
+        cells: &CellClient,
+    ) -> Result<()> {
+        let previous = {
+            let current = self
+                .current
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if document.version <= current.version {
+                return Ok(());
+            }
+            Arc::clone(&current.catalog)
+        };
+        let unverified = document
+            .repositories
+            .iter()
+            .filter(|record| {
+                record.application == RepositoryApplicationState::CellReady
+                    && previous.get(&record.id).is_none_or(|entry| {
+                        entry.record.prefix != record.prefix
+                            || entry.record.placement_generation != record.placement_generation
+                    })
+            })
+            .map(|record| record.id)
+            .collect::<Vec<_>>();
+        // A previously installed placement has already crossed the readiness
+        // gate. New placements are all verified before replacing either index.
+        cells.verify_repositories(unverified).await?;
+        self.replace(materialize_with_previous(catalog, document, &previous).await?);
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn get_mut(&mut self, key: &(String, String)) -> Option<&mut Repository> {
         self.current
@@ -132,40 +177,67 @@ impl RepositoryIndex {
             version,
             by_name,
             by_id,
+            catalog: Arc::new(HashMap::new()),
         }
     }
 }
 
 pub(crate) async fn materialize(
     catalog: &CatalogStore,
-    document: crate::catalog::CatalogDocument,
+    document: CatalogDocument,
+) -> Result<RepositoryIndex> {
+    materialize_with_previous(catalog, document, &HashMap::new()).await
+}
+
+async fn materialize_with_previous(
+    catalog: &CatalogStore,
+    document: CatalogDocument,
+    previous: &HashMap<Uuid, Arc<CatalogEntry>>,
 ) -> Result<RepositoryIndex> {
     let version = document.version;
     let mut repositories = BTreeMap::new();
-    for record in document.repositories.into_iter().filter(|record| {
-        record.application == crate::catalog::RepositoryApplicationState::CellReady
-    }) {
-        let repository = materialize_record(catalog, &record).await?;
-        // Pending imports use the native materializer before the catalog
-        // publishes readiness. Attach viewer bindings only in the live index.
-        let root = catalog.root();
-        let read_layout = crate::server::storage::repository_read_layout(root, &repository.layout)
-            .await?
-            .map(|layout| {
-                RepositoryIdentity::new(
-                    format!("cdn:{}", root.provider_namespace),
-                    layout.repo_prefix().to_owned(),
-                    record.placement_generation,
-                )
-                .map(|identity| (layout, identity))
+    let mut entries = HashMap::new();
+    for record in document
+        .repositories
+        .into_iter()
+        .filter(|record| record.application == RepositoryApplicationState::CellReady)
+    {
+        let entry = if let Some(entry) = previous
+            .get(&record.id)
+            .filter(|entry| entry.record == record)
+        {
+            Arc::clone(entry)
+        } else {
+            let repository = materialize_record(catalog, &record).await?;
+            // Pending imports use the native materializer before the catalog
+            // publishes readiness. Attach viewer bindings only in the live index.
+            let root = catalog.root();
+            let read_layout =
+                crate::server::storage::repository_read_layout(root, &repository.layout)
+                    .await?
+                    .map(|layout| {
+                        RepositoryIdentity::new(
+                            format!("cdn:{}", root.provider_namespace),
+                            layout.repo_prefix().to_owned(),
+                            record.placement_generation,
+                        )
+                        .map(|identity| (layout, identity))
+                    })
+                    .transpose()?;
+            Arc::new(CatalogEntry {
+                record,
+                repository: Arc::new(repository.with_read_layout(read_layout)),
             })
-            .transpose()?;
+        };
         repositories.insert(
-            (record.owner, record.name),
-            Arc::new(repository.with_read_layout(read_layout)),
+            (entry.record.owner.clone(), entry.record.name.clone()),
+            Arc::clone(&entry.repository),
         );
+        entries.insert(entry.record.id, entry);
     }
-    Ok(RepositoryIndex::new(version, repositories))
+    let mut index = RepositoryIndex::new(version, repositories);
+    index.catalog = Arc::new(entries);
+    Ok(index)
 }
 
 pub(crate) async fn materialize_record(
@@ -217,6 +289,67 @@ pub(crate) async fn materialize_record(
 mod tests {
     use super::*;
     use crab_storage::Store;
+
+    #[tokio::test]
+    async fn catalog_refresh_reuses_unchanged_repositories() {
+        let storage = Store::new(Arc::new(object_store::memory::InMemory::new()));
+        let catalog = CatalogStore::new(crate::storage_root::StorageRoot::memory(
+            storage,
+            "catalog-refresh",
+        ));
+        let mut records = Vec::new();
+        for name in ["unchanged", "edited"] {
+            let record = catalog
+                .create_repository(
+                    "team".into(),
+                    name.into(),
+                    format!("team/{name}"),
+                    "main".into(),
+                    String::new(),
+                    Vec::new(),
+                )
+                .await
+                .unwrap();
+            catalog.mark_cell_ready(record.id).await.unwrap();
+            records.push(record);
+        }
+        let (initial, _) = catalog.load().await.unwrap();
+        let previous = materialize(&catalog, initial).await.unwrap();
+        let unchanged = &previous.catalog[&records[0].id].repository;
+        // The refreshed edit must still install if an unrelated Git placement
+        // is temporarily unavailable. The reused runtime can report that error.
+        unchanged
+            .store
+            .delete(&unchanged.layout.capsule_root_path())
+            .await
+            .unwrap();
+        catalog
+            .set_members(
+                "team",
+                "edited",
+                vec![crate::RepositoryMember {
+                    subject: "maintainer".into(),
+                    name: "Maintainer".into(),
+                    access: crate::RepositoryAccess::Write,
+                }],
+                false,
+            )
+            .await
+            .unwrap();
+        let (document, _) = catalog.load().await.unwrap();
+        let refreshed = materialize_with_previous(&catalog, document, &previous.catalog)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            unchanged,
+            &refreshed.catalog[&records[0].id].repository
+        ));
+        assert_eq!(
+            refreshed.catalog[&records[1].id].repository.config.members[0].subject,
+            "maintainer"
+        );
+    }
+
     #[tokio::test]
     async fn delayed_catalog_materialization_preserves_newer_membership() {
         let store = Store::new(Arc::new(object_store::memory::InMemory::new()));

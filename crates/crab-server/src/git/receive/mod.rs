@@ -21,6 +21,7 @@ use crate::{
     server::Server,
 };
 
+pub(crate) mod fence;
 mod fork_lfs;
 mod fork_merge;
 mod fork_sync;
@@ -1177,5 +1178,6 @@ async fn publish_ref(
 mod tests;
 #[cfg(test)]
 pub(crate) use tests::{
-    fault_plan_intent, fault_plan_receipt, hold_policy_lease, reject_plan_commit,
+    fault_plan_intent, fault_plan_receipt, hold_activation_commit, hold_policy_lease,
+    reject_plan_commit,
 };

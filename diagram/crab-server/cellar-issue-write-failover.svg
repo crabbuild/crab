@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1016" role="img" aria-labelledby="title description">
+  <title id="title">When a Cellar node dies during an issue write</title>
+  <desc id="description">Node A owns the Repository Cell and attempts an atomic write of the issue, submission reservation, and native receipt. A dies before the browser receives a reply. The browser retries with the original repository UUID, request ID, and payload. After A's node lease expires, Cellar recovers A's fleet log if required, conditionally claims ownership for Node B at a new epoch, and restores the same Cell from LTX. If the original transaction survived, B returns the original issue number. If it is absent from recovered state, B creates one issue and records its reservation. A retry inside a surviving HTTP handler can instead reuse the native envelope and replay its receipt.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .title { fill: #f8fafc; font-size: 27px; font-weight: 700; }
+      .subtitle { fill: #b5c3d6; font-size: 16px; }
+      .name { fill: #f8fafc; font-size: 17px; font-weight: 700; }
+      .detail, .edge { fill: #d0daea; font-size: 15px; }
+      .edge { font-weight: 500; }
+      .code { font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 14px; }
+      .alert { fill: #fda4af; }
+      .life { fill: none; stroke: #52647e; stroke-width: 1; stroke-dasharray: 5 6; }
+      .arrow { fill: none; stroke-width: 1.6; }
+      .request { stroke: #22d3ee; marker-end: url(#cyan); }
+      .write { stroke: #a78bfa; marker-end: url(#violet); }
+      .route { stroke: #34d399; marker-end: url(#green); }
+      .storage { stroke: #fbbf24; marker-end: url(#amber); }
+      .return { stroke-dasharray: 7 5; }
+    </style>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#1a2940" stroke-width=".6"/>
+    </pattern>
+    <marker id="cyan" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#22d3ee"/></marker>
+    <marker id="violet" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#a78bfa"/></marker>
+    <marker id="green" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#34d399"/></marker>
+    <marker id="amber" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#fbbf24"/></marker>
+  </defs>
+
+  <rect width="1200" height="1016" rx="18" fill="#0f172a"/>
+  <rect width="1200" height="1016" rx="18" fill="url(#grid)"/>
+  <text x="36" y="48" class="title">When a Cellar node dies during an issue write</text>
+  <text x="36" y="75" class="subtitle">A new owner restores the same Repository Cell. Its recovered state determines how the retry resolves.</text>
+
+  <path d="M132 170V915 M406 170V330 M711 170V674 M1031 170V653" class="life"/>
+  <rect x="36" y="105" width="192" height="65" rx="10" fill="#102c3b" stroke="#22d3ee"/>
+  <rect x="290" y="105" width="232" height="65" rx="10" fill="#222445" stroke="#a78bfa"/>
+  <rect x="595" y="105" width="232" height="65" rx="10" fill="#102e2e" stroke="#34d399"/>
+  <rect x="898" y="105" width="266" height="65" rx="10" fill="#332b27" stroke="#fbbf24"/>
+  <g text-anchor="middle">
+    <text x="132" y="132" class="name">Browser / API client</text>
+    <text x="132" y="153" class="detail">Public submission</text>
+    <text x="406" y="132" class="name">Node A</text>
+    <text x="406" y="153" class="detail">Original Cell owner</text>
+    <text x="711" y="132" class="name">Node B</text>
+    <text x="711" y="153" class="detail">Surviving Crab / Cellar node</text>
+    <text x="1031" y="132" class="name">Shared durability state</text>
+    <text x="1031" y="153" class="detail">Bucket and fleet logs</text>
+  </g>
+
+  <path d="M138 218H399" class="arrow request"/>
+  <text x="269" y="208" class="edge code" text-anchor="middle">POST issue with request_id K</text>
+  <path d="M412 264H439" class="arrow" stroke="#a78bfa"/>
+  <rect x="439" y="240" width="464" height="69" rx="9" fill="#222445" stroke="#a78bfa"/>
+  <text x="457" y="267" class="name">A attempts one SQLite transaction</text>
+  <text x="457" y="289" class="detail">Issue, submission reservation, and native receipt</text>
+
+  <path d="M400 324l12 12m0-12-12 12" stroke="#fb7185" stroke-width="2.6" stroke-linecap="round"/>
+  <text x="422" y="335" class="edge alert">A dies before the HTTP reply reaches the caller</text>
+  <path d="M398 357H140" class="arrow return" stroke="#fb7185"/>
+  <text x="269" y="348" class="edge alert" text-anchor="middle">Write outcome is uncertain</text>
+
+  <path d="M139 405H704" class="arrow request"/>
+  <text x="422" y="395" class="edge" text-anchor="middle">Retry with the same repository UUID, request_id K, and payload</text>
+  <path d="M717 458H1024" class="arrow storage"/>
+  <text x="870" y="448" class="edge" text-anchor="middle">Read Cell owner and A’s node lease</text>
+  <path d="M1025 502H718" class="arrow storage return"/>
+  <text x="870" y="492" class="edge" text-anchor="middle">A’s node lease has expired</text>
+  <path d="M717 547H1024" class="arrow storage"/>
+  <text x="870" y="537" class="edge" text-anchor="middle">Recover A’s fleet log if required</text>
+  <path d="M717 592H1024" class="arrow storage"/>
+  <text x="870" y="582" class="edge" text-anchor="middle">Claim a new epoch with a conditional write</text>
+  <path d="M1025 641H718" class="arrow storage return"/>
+  <text x="870" y="631" class="edge" text-anchor="middle">Restore SQLite from recovered LTX</text>
+
+  <rect x="486" y="674" width="450" height="46" rx="9" fill="#102e2e" stroke="#34d399"/>
+  <text x="711" y="703" class="name" text-anchor="middle">B looks up K in the restored Cell</text>
+  <path d="M711 720V738H312V755" class="arrow route"/>
+  <path d="M711 738H888V755" class="arrow route"/>
+
+  <rect x="61" y="755" width="502" height="93" rx="10" fill="#222445" stroke="#a78bfa"/>
+  <text x="81" y="784" class="name">The original transaction survived</text>
+  <text x="81" y="807" class="detail">The submission already maps to an issue number.</text>
+  <text x="81" y="829" class="detail">Check the payload and return the original issue.</text>
+  <rect x="637" y="755" width="502" height="93" rx="10" fill="#102e2e" stroke="#34d399"/>
+  <text x="657" y="784" class="name">The transaction is absent after recovery</text>
+  <text x="657" y="807" class="detail">The issue and submission reservation are both absent.</text>
+  <text x="657" y="829" class="detail">Create one issue and commit its reservation together.</text>
+
+  <path d="M312 848V871H711 M888 848V871H711V915" class="arrow" stroke="#34d399"/>
+  <path d="M704 915H139" class="arrow request return"/>
+  <text x="422" y="905" class="edge" text-anchor="middle">Return the issue after durability proof and response enrichment</text>
+
+  <rect x="36" y="950" width="1128" height="40" rx="7" fill="#17243a"/>
+  <text x="52" y="976" class="detail">On unavailability, a surviving handler can resend the native envelope once. The Cell replays a matching receipt.</text>
+</svg>

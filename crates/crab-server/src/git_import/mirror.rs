@@ -32,9 +32,10 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{ImportError, native, remote::Remote, workflow::ImportRules};
+use super::{ImportError, native, remote::Remote};
 use crate::{
-    app, auth::Principal, repository::Repository, server::Server, storage_root::StorageRoot,
+    app, auth::Principal, git::receive::fence::Fence, repository::Repository, server::Server,
+    storage_root::StorageRoot,
 };
 
 /// Minimum time between unattended syncs of one mirror.
@@ -102,8 +103,9 @@ pub(super) async fn store_credential(
 async fn sync(
     server: &Arc<Server>,
     repository: &Arc<Repository>,
-    unattended: bool,
+    principal: Option<&Principal>,
 ) -> Result<Status, ImportError> {
+    let unattended = principal.is_none();
     let catalog = server.catalog().ok_or(ImportError::Unavailable)?;
     let source = repository.mirror.clone().ok_or(ImportError::NotFound)?;
     // The allowlist bounds where the server fetches from, for every sync.
@@ -150,8 +152,14 @@ async fn sync(
             {
                 return Err(ImportError::NotFound);
             }
+            // Both the streamed ref transaction and its HEAD update must use
+            // the epoch that admitted the sync before it fetched upstream data.
+            let fence = Fence::start(server, principal, repository, &cancel)
+                .await
+                .map_err(|error| ImportError::Publication(Box::new(error)))?;
             let token = load_credential(server, &root, repository.id, &source).await?;
-            let outcome = pull(server, repository, &source, token.as_deref(), &cancel).await;
+            let outcome = pull(server, repository, fence.as_ref(), &source, token.as_deref(), &cancel)
+                .await;
             if let Err(error) = &outcome {
                 tracing::warn!(repository = %repository.id, error = ?error, "Git mirror sync failed");
             }
@@ -232,7 +240,7 @@ async fn stop(server: &Arc<Server>, repository: &Arc<Repository>) -> Result<(), 
         .map_err(ImportError::Setup)
 }
 
-/// Sync every mirror this replica serves, at most once per [`INTERVAL`] each.
+/// Sync mirrors this replica owns, at most once per [`INTERVAL`] each.
 pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
     loop {
         tokio::select! {
@@ -250,7 +258,7 @@ pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
                 return Ok(());
             }
             // A sync that ran recorded its outcome in the mirror's status.
-            if let Err(error) = sync(&server, &repository, true).await {
+            if let Err(error) = sync(&server, &repository, None).await {
                 tracing::debug!(repository = %repository.id, error = ?error, "Git mirror sync skipped");
             }
         }
@@ -260,6 +268,7 @@ pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
 async fn pull(
     server: &Arc<Server>,
     repository: &Arc<Repository>,
+    fence: Option<&Fence>,
     source: &str,
     token: Option<&str>,
     cancel: &CancellationToken,
@@ -299,14 +308,13 @@ async fn pull(
             let haves = haves.into_iter().collect::<Vec<_>>();
             Some(native::stage(&root.store, &path, &remote, &wants, &haves, cancel).await?)
         };
-        let rules = ImportRules::unattended(server, repository).await?;
         let published = native::publish_updates(
             server,
             repository,
+            fence,
             staged.as_ref().map(|staged| (staged, &path)),
             &upstream,
             updates,
-            &rules,
             native::LfsSource { url: source, token },
             cancel,
         )
@@ -318,7 +326,7 @@ async fn pull(
         }
         published?;
     }
-    native::follow_head(server, repository, &head, cancel).await?;
+    native::follow_head(server, repository, fence, &head, cancel).await?;
     Ok(changed)
 }
 
@@ -591,7 +599,7 @@ pub(super) async fn request_sync(
     let worker = Arc::clone(&server);
     let mirror = Arc::clone(&active);
     server.receives.spawn(async move {
-        if let Err(error) = sync(&worker, &mirror, false).await {
+        if let Err(error) = sync(&worker, &mirror, Some(&principal)).await {
             tracing::warn!(repository = %mirror.id, error = ?error, "Git mirror sync request failed");
         }
     });

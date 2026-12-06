@@ -38,6 +38,17 @@ pub(crate) struct Rename {
 }
 
 impl CatalogRecord {
+    pub(super) fn names(&self) -> impl Iterator<Item = (String, bool)> + '_ {
+        std::iter::once((name_key(&self.owner, &self.name), true)).chain(
+            self.naming.iter().flat_map(|state| {
+                state
+                    .aliases
+                    .iter()
+                    .map(|alias| (name_key(&alias.owner, &alias.name), false))
+            }),
+        )
+    }
+
     pub(crate) fn name_version(&self) -> u32 {
         self.naming.as_ref().map_or(0, |state| state.version)
     }
@@ -56,6 +67,14 @@ impl CatalogRecord {
         self.transfer = None;
         Ok(())
     }
+}
+
+pub(super) fn name_key(owner: &str, name: &str) -> String {
+    format!(
+        "{}/{}",
+        owner.to_ascii_lowercase(),
+        name.to_ascii_lowercase()
+    )
 }
 
 impl CatalogDocument {
@@ -167,16 +186,14 @@ impl CatalogDocument {
 impl CatalogStore {
     pub(crate) async fn rename_repository(
         &self,
-        expected_revision: u64,
+        authorized: &CatalogDocument,
         input: Rename,
     ) -> Result<CatalogDocument, CatalogError> {
         if input.request.is_nil() || !valid_repository_component(&input.name) {
             return Err(CatalogError::Invalid("Enter a valid repository name"));
         }
-        let (mut document, etag) = self.load_for_mutation().await?;
-        // The caller authorized this exact catalog revision, including the
-        // source ACL. A concurrent catalog change requires fresh authorization.
-        if document.version != expected_revision {
+        let (mut document, etag) = self.load().await?;
+        if !document.matches_repository_context(authorized, input.repository) {
             return Err(CatalogError::Conflict);
         }
         let current = document
@@ -208,8 +225,11 @@ impl CatalogStore {
             .ok_or(CatalogError::Invalid("catalog version overflowed"))?;
         document.normalize();
         document.validate(&self.root)?;
-        if self.write_document(&document, etag).await? {
-            Ok(document)
+        if self
+            .commit_document(&document, etag, Some(input.repository))
+            .await?
+        {
+            Ok(self.load().await?.0)
         } else {
             Err(CatalogError::Conflict)
         }

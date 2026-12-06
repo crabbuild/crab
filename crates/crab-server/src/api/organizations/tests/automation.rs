@@ -292,7 +292,7 @@ async fn automation_follows_renames_and_a_returned_repository_requires_a_new_gra
     let (current, _) = catalog.load_snapshot().await.unwrap();
     let renamed = catalog
         .rename_repository(
-            current.version,
+            &current,
             Rename {
                 repository,
                 request: Uuid::now_v7(),

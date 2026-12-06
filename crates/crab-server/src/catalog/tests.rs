@@ -23,6 +23,177 @@ fn actor() -> MembershipActor {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn native_catalog_keeps_committed_membership_audit_in_cellar() {
+    let local = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = crate::cells::runtime::test_node(local.path(), listener.local_addr().unwrap()).await;
+    let root = StorageRoot::memory(crab_storage::Store::new(Arc::new(InMemory::new())), "audit");
+    let catalog = CatalogStore::with_cells(root.clone(), node.client.clone());
+    let repository = catalog
+        .create_repository(
+            "team".into(),
+            "project".into(),
+            "team/project".into(),
+            "main".into(),
+            String::new(),
+            vec![RepositoryMember {
+                subject: "synthetic-admin".into(),
+                name: "Synthetic Admin".into(),
+                access: RepositoryAccess::Admin,
+            }],
+        )
+        .await
+        .unwrap();
+    let reopened = CatalogStore::with_cells(root.clone(), node.client.clone());
+    let bound = reopened
+        .membership_for_repository(repository.id, "team", "project")
+        .await
+        .unwrap();
+    let named = catalog.membership("team", "project").await.unwrap();
+    // The request path reads the UUID authority's revision. The operator
+    // surface returns the catalog snapshot revision for whole-catalog policy CAS.
+    assert_eq!(
+        bound,
+        MembershipSnapshot {
+            revision: bound.revision,
+            ..named
+        }
+    );
+    assert!(matches!(
+        reopened
+            .membership_for_repository(repository.id, "team", "Project")
+            .await,
+        Err(CatalogError::NotFound)
+    ));
+    let (snapshot, _) = reopened.load().await.unwrap();
+    assert!(snapshot.pending_membership_audit.is_none());
+    let head = snapshot.membership_audit_head.as_deref().unwrap();
+    let name = head
+        .rsplit_once('/')
+        .unwrap()
+        .1
+        .strip_suffix(".json")
+        .unwrap();
+    let (revision, id) = name.split_once('-').unwrap();
+    let position = audit::Position {
+        revision: revision.parse().unwrap(),
+        id: id.parse().unwrap(),
+    };
+    let event = reopened.audit_record(&snapshot, position).await.unwrap();
+    assert!(
+        matches!(event, audit::AccessAudit::Repository(event) if event.repository_id == Some(repository.id))
+    );
+    assert!(matches!(
+        root.store.head(&root.path(head)).await,
+        Err(StorageError::NotFound { .. })
+    ));
+    crate::cells::runtime::finish_shutdown(
+        node.node
+            .shutdown(::cellar::sdk::ShutdownMode::Preserve)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn independent_edits_can_commit_from_the_same_catalog_capture() {
+    use crate::cells::catalog::Partition;
+
+    let local = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = crate::cells::runtime::test_node(local.path(), listener.local_addr().unwrap()).await;
+    let root = StorageRoot::memory(
+        crab_storage::Store::new(Arc::new(InMemory::new())),
+        "independent",
+    );
+    let catalog = CatalogStore::with_cells(root.clone(), node.client.clone());
+    let reserve = |name: &'static str, request_id| {
+        let catalog = catalog.clone();
+        async move {
+            let record = catalog
+                .reserve_browser_repository(
+                    BrowserNamespace::Personal("team".into()),
+                    BrowserCreation {
+                        request_id,
+                        name: name.into(),
+                        description: String::new(),
+                        visibility: visibility::Visibility::Private,
+                        properties: Default::default(),
+                        add_readme: false,
+                        gitignore_template: None,
+                        license_template: None,
+                    },
+                    actor(),
+                    vec![admin()],
+                )
+                .await
+                .unwrap();
+            catalog.initialize_repository(record.id).await.unwrap();
+            record
+        }
+    };
+    let request = Uuid::from_u128(1);
+    let other = (2..=32)
+        .map(Uuid::from_u128)
+        .find(|id| {
+            Partition::rows(browser_repository_id("team", *id))
+                != Partition::rows(browser_repository_id("team", request))
+        })
+        .unwrap();
+    let alpha = reserve("alpha", request).await;
+    let beta = reserve("beta", other).await;
+    assert_ne!(Partition::rows(alpha.id), Partition::rows(beta.id));
+    let other_node = CatalogStore::with_cells(root, node.client.clone());
+    let (capture, _) = catalog.load().await.unwrap();
+    let (left, right) = tokio::join!(
+        catalog.change_description(
+            &capture,
+            alpha.id,
+            description::Description {
+                description: "first edit".into(),
+                version: 0,
+            }
+        ),
+        other_node.change_description(
+            &capture,
+            beta.id,
+            description::Description {
+                description: "second edit".into(),
+                version: 0,
+            }
+        )
+    );
+    assert!(left.unwrap().is_some());
+    assert!(right.unwrap().is_some());
+    let (after, _) = catalog.load().await.unwrap();
+    assert_eq!(after.version, capture.version + 2);
+    assert_eq!(
+        after
+            .repository_by_id(alpha.id)
+            .unwrap()
+            .description()
+            .description,
+        "first edit"
+    );
+    assert_eq!(
+        after
+            .repository_by_id(beta.id)
+            .unwrap()
+            .description()
+            .description,
+        "second edit"
+    );
+    crate::cells::runtime::finish_shutdown(
+        node.node
+            .shutdown(::cellar::sdk::ShutdownMode::Preserve)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+}
+
 #[tokio::test]
 async fn group_only_access_edits_are_audited_and_member_commands_preserve_them() {
     let catalog = catalog();
@@ -248,7 +419,7 @@ async fn membership_audit_chain_survives_storage_root_relocation() {
     let restored_root = StorageRoot::memory(store, "repositories/restored");
     restored_root
         .store
-        .put_overwrite(&restored_root.path(CATALOG_RELATIVE_PATH), catalog_body)
+        .put_overwrite(&restored_root.path(CATALOG_FIXTURE_PATH), catalog_body)
         .await
         .unwrap();
     let restored = CatalogStore::new(restored_root.clone());
@@ -872,7 +1043,7 @@ async fn organization_audit_retains_each_side_of_a_transfer_and_survives_root_re
     assert_eq!(document.organization_audit_start(current), Some(shared));
     let restored = CatalogStore::new(StorageRoot::memory(catalog.root.store.clone(), "restored"));
     for path in [
-        CATALOG_RELATIVE_PATH.to_string(),
+        CATALOG_FIXTURE_PATH.to_string(),
         legacy,
         former_history.path(),
         shared.path(),
