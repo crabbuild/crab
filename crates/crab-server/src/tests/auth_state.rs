@@ -17,6 +17,7 @@ pub(crate) struct DelayedAuth {
     inner: object_store::memory::InMemory,
     pub(crate) next: std::sync::Mutex<Option<PausedPut>>,
     pub(crate) next_create: std::sync::Mutex<Option<PausedPut>>,
+    pub(crate) next_create_prefix: std::sync::Mutex<Option<PausedPut>>,
     pub(crate) fail_update_reply: std::sync::Mutex<Option<object_store::path::Path>>,
     pub(crate) fail_create_reply: std::sync::Mutex<Option<object_store::path::Path>>,
     pub(crate) fail_create_reply_prefix: std::sync::Mutex<Option<object_store::path::Path>>,
@@ -51,6 +52,18 @@ impl object_store::ObjectStore for DelayedAuth {
             let mut next = self.next_create.lock().unwrap();
             if matches!(&options.mode, object_store::PutMode::Create)
                 && next.as_ref().is_some_and(|gate| gate.path == *path)
+            {
+                next.take()
+            } else {
+                None
+            }
+        });
+        let paused = paused.or_else(|| {
+            let mut next = self.next_create_prefix.lock().unwrap();
+            if matches!(&options.mode, object_store::PutMode::Create)
+                && next
+                    .as_ref()
+                    .is_some_and(|gate| path.prefix_match(&gate.path).is_some())
             {
                 next.take()
             } else {

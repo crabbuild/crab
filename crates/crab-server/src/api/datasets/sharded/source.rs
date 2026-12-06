@@ -7,7 +7,7 @@ use tokio::sync::OnceCell;
 
 use super::*;
 use crate::api::{
-    artifact_content::{ProjectedRead, ProjectionReuse},
+    artifact_content::{ProjectedRead, ProjectionOpenError, ProjectionReuse},
     dataset_timing::{Phase, ReadTiming},
 };
 
@@ -156,8 +156,11 @@ impl<'a> Reader<'a> {
                     self.timing,
                 )
                 .boxed()
-                .await?
-                .ok_or(Problem::Content(StatusCode::TOO_MANY_REQUESTS))
+                .await
+                .map_err(|error| match error {
+                    ProjectionOpenError::Busy => Problem::Content(StatusCode::TOO_MANY_REQUESTS),
+                    ProjectionOpenError::Content(error) => (*error).into(),
+                })
             })
             .await
     }

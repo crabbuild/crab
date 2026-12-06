@@ -255,6 +255,30 @@ pub(in crate::api) struct ProjectedRead {
     _cancel_on_drop: DropGuard,
 }
 
+#[derive(Debug)]
+pub(in crate::api) enum ProjectionOpenError {
+    Busy,
+    Content(Box<ApiError>),
+}
+
+impl From<ApiError> for ProjectionOpenError {
+    fn from(error: ApiError) -> Self {
+        Self::Content(Box::new(error))
+    }
+}
+
+impl From<transfer_admission::Error> for ProjectionOpenError {
+    fn from(error: transfer_admission::Error) -> Self {
+        match error {
+            transfer_admission::Error::Busy => Self::Busy,
+            transfer_admission::Error::Cancelled => ApiError::from(ReadError::Cancelled).into(),
+            transfer_admission::Error::Coordination(error) => {
+                ApiError::from(ReadError::from(error)).into()
+            }
+        }
+    }
+}
+
 impl ProjectedRead {
     // Reuse needs the state digest from this request's origin-revalidated view.
     // Each reader still holds its own permit and authorizes its own pointer.
@@ -265,67 +289,53 @@ impl ProjectedRead {
         reuse: &ProjectionReuse,
         state: &str,
         timing: Option<&ReadTiming>,
-    ) -> Result<Option<Self>, ApiError> {
+    ) -> Result<Self, ProjectionOpenError> {
         let cancel = cancellation.child_token();
         let cancel_on_drop = cancel.clone().drop_guard();
-        let permit = Phase::ProjectionWait
-            .measure(timing, server.acquire_dataset_projection(&cancel))
-            .await;
-        let permit = match permit {
-            Ok(permit) => Arc::new(permit),
-            Err(transfer_admission::Error::Busy) => return Ok(None),
-            Err(transfer_admission::Error::Cancelled) => return Err(ReadError::Cancelled.into()),
-            Err(transfer_admission::Error::Coordination(error)) => {
-                return Err(ReadError::from(error).into());
-            }
-        };
         let key = ProjectionKey::new(entry, state.into());
-        let runtime = match reuse.retained(&key).await {
-            Some(runtime) => runtime,
-            None => Self::capture(server, entry, &cancel, &permit, reuse, timing).await?,
+        let admit = || async {
+            Phase::ProjectionWait
+                .measure(timing, server.acquire_dataset_projection(&cancel))
+                .await
+                .map(Arc::new)
         };
-        runtime.retained.pin().map_err(ReadError::from)?;
-        Ok(Some(Self {
-            runtime,
-            permit,
-            cancel,
-            _cancel_on_drop: cancel_on_drop,
-        }))
-    }
-
-    async fn capture(
-        server: &Server,
-        entry: &Repository,
-        cancel: &CancellationToken,
-        permit: &Arc<transfer_admission::TransferPermit>,
-        reuse: &ProjectionReuse,
-        timing: Option<&ReadTiming>,
-    ) -> Result<Arc<ProjectionRuntime>, ApiError> {
-        let capture = Phase::Capture
-            .measure(timing, Capture::observe(server, &entry.layout))
-            .await?;
-        let view = Phase::GitView
-            .measure(timing, entry.open_git_view())
-            .await?;
-        let slot = reuse
-            .slot(server, ProjectionKey::new(entry, view.state_digest()))
-            .await;
-        let waiting = Phase::SharedProjection.start(timing);
-        let runtime = slot
-            .get_or_try_init(|| async {
+        let mut initial_permit = None;
+        let runtime = if let Some(runtime) = reuse.retained(&key).await {
+            runtime
+        } else {
+            let capture = Phase::Capture
+                .measure(timing, Capture::observe(server, &entry.layout))
+                .await
+                .map_err(ApiError::from)?;
+            let view = Phase::GitView
+                .measure(timing, entry.open_git_view())
+                .await
+                .map_err(ApiError::from)?;
+            let slot = reuse
+                .slot(server, ProjectionKey::new(entry, view.state_digest()))
+                .await;
+            let waiting = Phase::SharedProjection.start(timing);
+            let initialize = slot.get_or_try_init(|| async {
                 drop(waiting);
-                let catalog = view.pointer_catalog_lookup(&entry.layout, MAX_CATALOG_BYTES)?;
+                // The initializer alone needs a deployment slot. Waiting
+                // pages remain under their existing request admission.
+                let permit = admit().await?;
+                let catalog = view
+                    .pointer_catalog_lookup(&entry.layout, MAX_CATALOG_BYTES)
+                    .map_err(ApiError::from)?;
                 let retained = Phase::Retain
                     .measure(timing, capture.retain(&entry.layout, &view, &catalog))
-                    .await?;
+                    .await
+                    .map_err(ApiError::from)?;
                 let _setup = Phase::Setup.start(timing);
                 let staging = Arc::new(
                     server
                         .local_staging
-                        .create(CACHE_METADATA_BYTES, cancel)
+                        .create(CACHE_METADATA_BYTES, &cancel)
                         .await
                         .map_err(io::Error::other)
-                        .map_err(ReadError::from)?,
+                        .map_err(ReadError::from)
+                        .map_err(ApiError::from)?,
                 );
                 let cache = Arc::clone(&staging);
                 let layout = entry.layout.clone();
@@ -337,7 +347,7 @@ impl ProjectedRead {
                     identity.update(&entry.identity.placement_generation().to_be_bytes());
                     (Arc::clone(ranges), *identity.finalize().as_bytes())
                 });
-                let setup_permit = Arc::clone(permit);
+                let setup_permit = Arc::clone(&permit);
                 let session_retention = retained.clone();
                 let session = tokio::task::spawn_blocking(move || {
                     // Request cancellation can detach this blocking setup.
@@ -351,15 +361,38 @@ impl ProjectedRead {
                     )
                 })
                 .await
-                .map_err(|error| ReadError::Io(io::Error::other(error)))??;
-                Ok::<_, ApiError>(Arc::new(ProjectionRuntime {
+                .map_err(|error| ReadError::Io(io::Error::other(error)))
+                .and_then(|outcome| outcome)
+                .map_err(ApiError::from)?;
+                // The initializer uses the same slot for its first page.
+                initial_permit = Some(permit);
+                Ok::<_, ProjectionOpenError>(Arc::new(ProjectionRuntime {
                     session: Arc::new(session),
                     retained,
                     _staging: staging,
                 }))
-            })
-            .await?;
-        Ok(Arc::clone(runtime))
+            });
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ApiError::from(ReadError::Cancelled).into()),
+                result = initialize => Arc::clone(result?),
+            }
+        };
+        let permit = match initial_permit {
+            Some(permit) => permit,
+            None => admit().await?,
+        };
+        runtime
+            .retained
+            .pin()
+            .map_err(ReadError::from)
+            .map_err(ApiError::from)?;
+        Ok(Self {
+            runtime,
+            permit,
+            cancel,
+            _cancel_on_drop: cancel_on_drop,
+        })
     }
 
     pub(in crate::api) async fn bind(
@@ -514,6 +547,73 @@ pub(super) async fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{
+        auth_state::{DelayedAuth, PausedGet, PausedPut},
+        git,
+        http::Harness,
+        xet::publish_history,
+    };
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_waiting_projection_leaves_payload_capacity_available() {
+        let origin = Arc::new(DelayedAuth::default());
+        let h = Harness::new_with_store(false, false, Store::new(origin.clone())).await;
+        h.initialize_directory().await;
+        let repo = h
+            .server
+            .repositories
+            .get(&("team".into(), "private".into()))
+            .unwrap();
+        publish_history(
+            &repo.layout,
+            "refs/heads/main",
+            git::history_with_entries(&[("data", 0o100644, b"test")]),
+            crab_metadata::capsule_protocol::PointerCatalog::new(),
+        )
+        .await;
+        let view = repo.open_git_view().await.unwrap();
+        let cancel = h.server.cancellation.child_token();
+        let reuse = ProjectionReuse::default();
+        let admission = &h.server.dataset_projections;
+        let available = admission.available_permits();
+        let (entered, wait_for_capture) = tokio::sync::oneshot::channel();
+        let (release_capture, release) = tokio::sync::oneshot::channel();
+        *origin.next_create_prefix.lock().unwrap() = Some(PausedPut {
+            path: repo.layout.read_retention_prefix(),
+            entered,
+            release,
+        });
+        let state = view.state_digest();
+        let lead = ProjectedRead::open(&h.server, &repo, &cancel, &reuse, &state, None);
+        tokio::pin!(lead);
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("catalog capture did not reach the provider"),
+            entered = wait_for_capture => entered.unwrap(),
+            _ = &mut lead => panic!("catalog capture finished before its provider write"),
+        }
+
+        let (entered, wait_for_view) = tokio::sync::oneshot::channel();
+        let (release_view, release) = tokio::sync::oneshot::channel();
+        *origin.next_get.lock().unwrap() = Some(PausedGet {
+            path: repo.layout.capsule_root_path(),
+            entered,
+            release,
+        });
+        let next = ProjectedRead::open(&h.server, &repo, &cancel, &reuse, &state, None);
+        tokio::pin!(next);
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("the next reader did not start its origin view"),
+            entered = wait_for_view => entered.unwrap(),
+            _ = &mut next => panic!("the second reader bypassed the in-flight capture"),
+        }
+        release_view.send(()).unwrap();
+        assert!(futures_util::poll!(&mut next).is_pending());
+        assert_eq!(admission.available_permits(), available - 1);
+
+        release_capture.send(()).unwrap();
+        let (first, second) = tokio::try_join!(lead, next).unwrap();
+        assert!(Arc::ptr_eq(&first.runtime, &second.runtime));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn cached_projection_slots_expire_without_new_requests() {

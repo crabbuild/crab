@@ -892,7 +892,6 @@ async fn sharded_viewer_reuses_native_ranges_and_binds_continuations_to_revision
         None,
     )
     .await
-    .unwrap()
     .unwrap();
     let claim_count = claims().await;
     let wrong_size = std::str::from_utf8(&native).unwrap().replace(
@@ -953,7 +952,6 @@ async fn sharded_viewer_reuses_native_ranges_and_binds_continuations_to_revision
         None,
     )
     .await
-    .unwrap()
     .unwrap();
     assert_eq!(
         claims().await,

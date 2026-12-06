@@ -341,6 +341,10 @@ revalidation. Eviction drops the cache's ownership and drains active reads
 under the original claim. The cache can hold up to 64 MiB of idle staging
 reservations under the existing node disk budget.
 Each page keeps a separate transfer slot, cancellation token, and grant checks.
+During a cold catalog capture, the initializer holds one deployment
+projection slot through registration and blocking setup, then uses it for
+its page. Other requests join the capture under their existing dataset page
+admission and acquire their projection slots after the catalog is ready.
 Each pointer resolves from the pinned Git snapshot and binds to the retained
 catalog before its ranges are read. Each retained catalog keeps up to 64
 verified file bindings and rechecks the committed pointer's declared size at
