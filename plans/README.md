@@ -554,3 +554,22 @@ Execute R0 first, then the packet dependency graph in Plan 020. The existing
 indexed-read ledger, Plans 017/018, and large-repository track retain their wider
 delivery gates. Source changes and local fixtures do not establish hosted-provider
 latency, total resident-memory bounds, or whole-product readiness.
+
+## Dataset production scale track
+
+| Plan | Title | Priority | Effort | Depends on | Status |
+|---|---|---|---|---|---|
+| [022](022-dataset-production-scale.md) | Deliver production-scale datasets for teams and enterprises | P0 | L | Existing dataset viewer, verified content readers, native authorization | 10 GiB SOLO READS AND REPLACEMENT CHECKED · 32-READER GATE OPEN |
+
+The 115 MiB verifier passed. At 10 GiB, solo queries and one-shard reuse passed,
+and 32-reader payload waves were incomplete. On the 81 MiB retest, shared
+retention raised spread completion to 23 of 32 cold and 24 of 32 warm. The
+verifier still rejected incomplete waves. Fenced page
+checkpoints, explicit preparation controls, one durable preparation slot per
+managed organization, and round-robin dispatch within a replica have local
+proof. Prioritize projection admission and release overhead, then replay the
+concurrent gate. Work on durable quota accounting in parallel. Complete concurrent delivery,
+bounded discovery, and cross-replica recovery before the first 10 GiB cloud
+pilot. D3 extends ingest, search, filters, profiles, and exports to 100 GiB.
+D4 adds isolated SQL, audit, retention, restore, and provider qualification
+at 1 TiB.
