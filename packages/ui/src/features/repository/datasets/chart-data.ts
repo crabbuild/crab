@@ -1,24 +1,87 @@
 export type DatasetRow = { row_idx: number; row: Record<string, unknown> };
 export type ChartKind =
+  | "bar"
   | "distribution"
   | "line"
+  | "area"
   | "scatter"
+  | "box"
   | "categories"
+  | "pie"
+  | "heatmap"
   | "missing";
-export type ChartSelection = { kind?: ChartKind; x?: string; y?: string };
+export type AggregateKind = "sum" | "mean" | "median" | "min" | "max" | "raw";
+export type ChartSelection = {
+  kind?: ChartKind;
+  x?: string;
+  y?: string;
+  group?: string;
+  aggregate?: AggregateKind;
+};
 export type PlotPoint = {
   row?: number;
-  x?: number;
-  y?: number;
+  x?: number | string;
+  y?: number | string;
   start?: number;
   end?: number;
   label?: string;
+  group?: string;
+  value?: number;
+  share?: number;
   count?: number;
+  min?: number;
+  q1?: number;
+  median?: number;
+  q3?: number;
+  max?: number;
   segment?: number;
 };
 
+export type PlotOptions = {
+  group?: string;
+  aggregate?: AggregateKind;
+  xTemporal?: boolean;
+};
+
+const SAFE_INT_STRING = /^-?(?:0|[1-9]\d{0,15})$/;
+const ISO_TEMPORAL =
+  /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+
 const numeric = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value);
+
+export function toNumeric(
+  value: unknown,
+  allowNumericString = false,
+): number | undefined {
+  if (numeric(value)) return value;
+  if (typeof value === "bigint") {
+    const converted = Number(value);
+    return Number.isFinite(converted) ? converted : undefined;
+  }
+  if (
+    allowNumericString &&
+    typeof value === "string" &&
+    SAFE_INT_STRING.test(value)
+  ) {
+    const converted = Number(value);
+    return Number.isFinite(converted) ? converted : undefined;
+  }
+  return undefined;
+}
+
+export function toTemporal(value: unknown): string | undefined {
+  if (value instanceof Date && !Number.isNaN(value.getTime())) {
+    return value.toISOString();
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (ISO_TEMPORAL.test(trimmed) && !Number.isNaN(Date.parse(trimmed))) {
+      return trimmed;
+    }
+  }
+  return undefined;
+}
 
 function category(value: unknown) {
   if (typeof value === "boolean") return String(value);
@@ -26,13 +89,82 @@ function category(value: unknown) {
     return value.trim() ? value : "(blank text)";
 }
 
+function rowLabel(value: unknown): string | undefined {
+  if (value === null || value === undefined) return undefined;
+  if (typeof value === "boolean") return String(value);
+  if (typeof value === "number" || typeof value === "bigint")
+    return String(value);
+  if (value instanceof Date && !Number.isNaN(value.getTime()))
+    return value.toISOString();
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    const label = trimmed ? value : "(blank text)";
+    return label.length > 80 ? `${label.slice(0, 77)}...` : label;
+  }
+  return undefined;
+}
+
+function isNumericStringColumn(rows: DatasetRow[], name: string) {
+  let sawString = false;
+  for (const { row } of rows) {
+    const value = row[name];
+    if (value === null || value === undefined) continue;
+    if (typeof value === "number" || typeof value === "bigint") continue;
+    if (typeof value === "string" && SAFE_INT_STRING.test(value)) {
+      sawString = true;
+      continue;
+    }
+    return false;
+  }
+  return sawString;
+}
+
+function isTemporalColumn(rows: DatasetRow[], name: string) {
+  let saw = false;
+  for (const { row } of rows) {
+    const value = row[name];
+    if (value === null || value === undefined) continue;
+    if (toTemporal(value) === undefined) return false;
+    saw = true;
+  }
+  return saw;
+}
+
 export function chartColumns(rows: DatasetRow[], names: string[]) {
+  const numericStrings = new Set(
+    names.filter((name) => isNumericStringColumn(rows, name)),
+  );
   return {
-    numeric: names.filter((name) => rows.some(({ row }) => numeric(row[name]))),
+    numeric: names.filter(
+      (name) =>
+        numericStrings.has(name) ||
+        rows.some(({ row }) => toNumeric(row[name]) !== undefined),
+    ),
     categories: names.filter((name) =>
       rows.some(({ row }) => category(row[name]) !== undefined),
     ),
+    temporal: names.filter((name) => isTemporalColumn(rows, name)),
+    all: names,
   };
+}
+
+function quantile(sorted: number[], p: number): number {
+  if (sorted.length === 1) return sorted[0];
+  const index = (sorted.length - 1) * p;
+  const lo = Math.floor(index);
+  const hi = Math.ceil(index);
+  if (lo === hi) return sorted[lo];
+  const fraction = index - lo;
+  return sorted[lo] * (1 - fraction) + sorted[hi] * fraction;
+}
+
+function aggregateValues(values: number[], kind: AggregateKind): number {
+  if (kind === "sum") return values.reduce((a, b) => a + b, 0);
+  if (kind === "mean") return values.reduce((a, b) => a + b, 0) / values.length;
+  if (kind === "min") return Math.min(...values);
+  if (kind === "max") return Math.max(...values);
+  const sorted = [...values].sort((a, b) => a - b);
+  return quantile(sorted, 0.5);
 }
 
 export function plotRows(
@@ -41,6 +173,7 @@ export function plotRows(
   kind: ChartKind,
   x?: string,
   y?: string,
+  options: PlotOptions = {},
 ): { points: PlotPoint[]; included: number } {
   if (kind === "missing") {
     const points = columns
@@ -55,16 +188,61 @@ export function plotRows(
       .sort((a, b) => b.count - a.count);
     return { points, included: rows.length };
   }
-  if (
-    (kind !== "line" && x === undefined) ||
-    ((kind === "line" || kind === "scatter") && y === undefined)
-  )
-    return { points: [], included: 0 };
+
+  const xNumericStr = x ? isNumericStringColumn(rows, x) : false;
+  const yNumericStr = y ? isNumericStringColumn(rows, y) : false;
+  const groupNumericStr = options.group
+    ? isNumericStringColumn(rows, options.group)
+    : false;
+
+  if (kind === "bar") {
+    if (x === undefined || y === undefined) return { points: [], included: 0 };
+    const mode = options.aggregate ?? "raw";
+    if (mode === "raw") {
+      const points: PlotPoint[] = [];
+      for (const { row_idx, row } of rows) {
+        if (points.length >= 40) break;
+        const label = rowLabel(row[x]);
+        const value = toNumeric(row[y], yNumericStr);
+        if (label === undefined || value === undefined) continue;
+        points.push({ row: row_idx + 1, label, value });
+      }
+      return { points, included: points.length };
+    }
+    const buckets = new Map<string, number[]>();
+    let included = 0;
+    for (const { row } of rows) {
+      const label = rowLabel(row[x]);
+      const value = toNumeric(row[y], yNumericStr);
+      if (label === undefined || value === undefined) continue;
+      let list = buckets.get(label);
+      if (!list) {
+        list = [];
+        buckets.set(label, list);
+      }
+      list.push(value);
+      included++;
+    }
+    const points = [...buckets.entries()]
+      .map(([label, values]) => ({
+        label,
+        value: aggregateValues(values, mode),
+        count: values.length,
+      }))
+      .sort(
+        (a, b) =>
+          (b.value ?? 0) - (a.value ?? 0) || a.label.localeCompare(b.label),
+      )
+      .slice(0, 30);
+    return { points, included };
+  }
+
   if (kind === "categories") {
+    if (x === undefined) return { points: [], included: 0 };
     const counts = new Map<string, number>();
     let included = 0;
     for (const { row } of rows) {
-      const value = row[x ?? ""];
+      const value = row[x];
       const label = category(value);
       if (label === undefined) continue;
       // Keep typed values and literal placeholder text in distinct bars.
@@ -82,8 +260,131 @@ export function plotRows(
       included,
     };
   }
+
+  if (kind === "pie") {
+    if (x === undefined) return { points: [], included: 0 };
+    const totals = new Map<string, number>();
+    let included = 0;
+    for (const { row } of rows) {
+      const label = category(row[x]);
+      if (label === undefined) continue;
+      const weight = y !== undefined ? toNumeric(row[y], yNumericStr) : 1;
+      if (weight === undefined || weight <= 0) continue;
+      totals.set(label, (totals.get(label) ?? 0) + weight);
+      included++;
+    }
+    const sorted = [...totals.entries()].sort(
+      (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
+    );
+    const grandTotal = sorted.reduce((sum, [, val]) => sum + val, 0);
+    if (!grandTotal) return { points: [], included: 0 };
+    const top = sorted.slice(0, 8).map(([label, value]) => ({
+      label,
+      value,
+      share: Math.round((value / grandTotal) * 1000) / 10,
+    }));
+    if (sorted.length > 8) {
+      const rest = sorted.slice(8).reduce((sum, [, val]) => sum + val, 0);
+      top.push({
+        label: "Other",
+        value: rest,
+        share: Math.round((rest / grandTotal) * 1000) / 10,
+      });
+    }
+    return { points: top, included };
+  }
+
+  if (kind === "box") {
+    if (y === undefined) return { points: [], included: 0 };
+    const buckets = new Map<string, number[]>();
+    let included = 0;
+    for (const { row } of rows) {
+      const value = toNumeric(row[y], yNumericStr);
+      if (value === undefined) continue;
+      const group = x ? category(row[x]) : "All rows";
+      if (group === undefined) continue;
+      let list = buckets.get(group);
+      if (!list) {
+        list = [];
+        buckets.set(group, list);
+      }
+      list.push(value);
+      included++;
+    }
+    const points = [...buckets.entries()]
+      .map(([label, values]) => {
+        const sorted = [...values].sort((a, b) => a - b);
+        return {
+          label,
+          min: sorted[0],
+          q1: quantile(sorted, 0.25),
+          median: quantile(sorted, 0.5),
+          q3: quantile(sorted, 0.75),
+          max: sorted[sorted.length - 1],
+          count: sorted.length,
+        };
+      })
+      .sort((a, b) => b.median - a.median || a.label.localeCompare(b.label))
+      .slice(0, 20);
+    return { points, included };
+  }
+
+  if (kind === "heatmap") {
+    if (x === undefined || y === undefined) return { points: [], included: 0 };
+    const cells = new Map<string, { x: string; y: string; values: number[] }>();
+    const xTotals = new Map<string, number>();
+    const yTotals = new Map<string, number>();
+    let included = 0;
+    for (const { row } of rows) {
+      const xv = category(row[x]);
+      const yv = category(row[y]);
+      if (xv === undefined || yv === undefined) continue;
+      const metric = options.group
+        ? toNumeric(row[options.group], groupNumericStr)
+        : 1;
+      if (metric === undefined) continue;
+      const key = `${xv}\u0000${yv}`;
+      let cell = cells.get(key);
+      if (!cell) {
+        cell = { x: xv, y: yv, values: [] };
+        cells.set(key, cell);
+      }
+      cell.values.push(metric);
+      xTotals.set(xv, (xTotals.get(xv) ?? 0) + 1);
+      yTotals.set(yv, (yTotals.get(yv) ?? 0) + 1);
+      included++;
+    }
+    const keepX = new Set(
+      [...xTotals.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 20)
+        .map(([k]) => k),
+    );
+    const keepY = new Set(
+      [...yTotals.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 20)
+        .map(([k]) => k),
+    );
+    const mode = options.aggregate ?? (options.group ? "mean" : "sum");
+    const points: PlotPoint[] = [];
+    for (const cell of cells.values()) {
+      if (!keepX.has(cell.x) || !keepY.has(cell.y)) continue;
+      points.push({
+        x: cell.x,
+        y: cell.y,
+        value: aggregateValues(cell.values, mode),
+        count: cell.values.length,
+      });
+    }
+    return { points, included };
+  }
+
   if (kind === "distribution") {
-    const values = rows.map(({ row }) => row[x ?? ""]).filter(numeric);
+    if (x === undefined) return { points: [], included: 0 };
+    const values = rows
+      .map(({ row }) => toNumeric(row[x], xNumericStr))
+      .filter((value): value is number => value !== undefined);
     if (!values.length) return { points: [], included: 0 };
     const min = Math.min(...values);
     const max = Math.max(...values);
@@ -111,15 +412,48 @@ export function plotRows(
     }
     return { points, included: values.length };
   }
-  let segment = 0;
+
+  if (
+    (kind === "scatter" && x === undefined) ||
+    ((kind === "line" || kind === "area" || kind === "scatter") &&
+      y === undefined)
+  )
+    return { points: [], included: 0 };
+
+  const seriesSegments = new Map<string, number>();
+  const seriesColumn = options.group;
+  const xTemporal = Boolean(x && options.xTemporal);
+  let included = 0;
   const points = rows.flatMap(({ row_idx, row }) => {
-    const vertical = row[y ?? ""];
-    const horizontal = kind === "line" ? row_idx + 1 : row[x ?? ""];
-    if (!numeric(vertical) || !numeric(horizontal)) {
-      segment++;
+    const vertical = toNumeric(row[y ?? ""], yNumericStr);
+    const horizontal =
+      (kind === "line" || kind === "area") &&
+      (x === undefined || x === "__row__")
+        ? row_idx + 1
+        : xTemporal
+          ? toTemporal(row[x ?? ""])
+          : toNumeric(row[x ?? ""], xNumericStr);
+    const group = seriesColumn ? category(row[seriesColumn]) : undefined;
+    const valid =
+      vertical !== undefined &&
+      horizontal !== undefined &&
+      (!seriesColumn || group !== undefined);
+    if (!valid) {
+      const key = group ?? "";
+      seriesSegments.set(key, (seriesSegments.get(key) ?? 0) + 1);
       return [];
     }
-    return [{ row: row_idx + 1, x: horizontal, y: vertical, segment }];
+    const segment = seriesSegments.get(group ?? "") ?? 0;
+    included++;
+    return [
+      {
+        row: row_idx + 1,
+        x: horizontal,
+        y: vertical,
+        segment,
+        ...(group !== undefined ? { group } : {}),
+      },
+    ];
   });
-  return { points, included: points.length };
+  return { points, included };
 }

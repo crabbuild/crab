@@ -6,21 +6,15 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
-import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import {
-  InputGroup,
-  InputGroupAddon,
-  InputGroupInput,
-} from "@/components/ui/input-group";
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+  lazy,
+  Suspense,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ColumnsIcon,
   DownloadIcon,
@@ -33,7 +27,13 @@ import {
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { DataTable } from "./explorer";
 import { QueryPlan } from "./plan";
-import { displayCell, type TableData } from "../model";
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupInput,
+} from "@/components/ui/input-group";
+import type { TableData } from "../model";
+import type { ChartSelection, DatasetRow } from "../../../datasets/chart-data";
 import {
   defaultDataQuery,
   MAX_QUERY_ROWS,
@@ -45,6 +45,8 @@ import {
   type QuerySource,
 } from "./query";
 import { SqlEditor, type SqlEditorHandle } from "./editor";
+
+const DataCharts = lazy(() => import("../../../datasets/charts"));
 
 type Props = QuerySource & { historyId?: string };
 
@@ -108,129 +110,55 @@ function downloadResult(data: TableData, format: "csv" | "json", name: string) {
   window.setTimeout(() => URL.revokeObjectURL(href), 0);
 }
 
-function isNumericColumn(data: TableData, column: number) {
-  const values = data.rows
-    .slice(0, 100)
-    .map((row) => row[column])
-    .filter((value) => value !== null && value !== undefined);
-  return (
-    values.length > 0 &&
-    values.every(
-      (value) => typeof value === "number" || typeof value === "bigint",
-    )
-  );
-}
-
 function ResultChart({ data }: { data: TableData }) {
-  const id = useId();
-  const numeric = useMemo(
-    () =>
-      data.columns.flatMap((_, index) =>
-        isNumericColumn(data, index) ? [index] : [],
-      ),
-    [data],
-  );
-  const [x, setX] = useState(0);
-  const [y, setY] = useState(numeric[0] ?? 0);
+  const { columns, rows } = useMemo(() => {
+    const counts = new Map<string, number>();
+    const names = data.columns.map((raw) => {
+      const seen = (counts.get(raw) ?? 0) + 1;
+      counts.set(raw, seen);
+      return seen === 1 ? raw : `${raw} (${seen})`;
+    });
+    const mapped: DatasetRow[] = data.rows.map((cells, row_idx) => {
+      const record: Record<string, unknown> = {};
+      for (let index = 0; index < names.length; index++) {
+        record[names[index]] = cells[index];
+      }
+      return { row_idx, row: record };
+    });
+    return { columns: names, rows: mapped };
+  }, [data]);
+  const [selection, setSelection] = useState<ChartSelection>({});
+  const schemaKey = columns.join("\u0000");
   useEffect(() => {
-    setX(0);
-    setY(numeric[0] ?? 0);
-  }, [data, numeric]);
-  if (!numeric.length)
+    setSelection({});
+  }, [schemaKey]);
+
+  if (!rows.length)
     return (
       <div className="data-chart-empty" role="status">
-        Choose a query with at least one numeric column to create a chart.
+        Run a query that returns rows to create a chart.
       </div>
     );
-  const rows = data.rows.slice(0, 40);
-  const values = rows.map((row) => {
-    const value = Number(row[y] ?? 0);
-    return Number.isFinite(value) ? value : 0;
-  });
-  const minimum = Math.min(0, ...values);
-  const maximum = Math.max(0, ...values);
-  const span = Math.max(maximum - minimum, 1);
-  const zero = ((0 - minimum) / span) * 100;
+
   return (
-    <section className="data-chart" aria-label="Query result chart">
-      <FieldGroup className="data-chart-controls">
-        <Field>
-          <FieldLabel htmlFor={`${id}-label`}>Label</FieldLabel>
-          <Select
-            value={String(x)}
-            onValueChange={(value) => setX(Number(value))}
-          >
-            <SelectTrigger id={`${id}-label`} className="w-full">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent position="popper" align="start">
-              <SelectGroup>
-                {data.columns.map((column, index) => (
-                  <SelectItem key={`${column}:${index}`} value={String(index)}>
-                    {column}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
-        </Field>
-        <Field>
-          <FieldLabel htmlFor={`${id}-value`}>Value</FieldLabel>
-          <Select
-            value={String(y)}
-            onValueChange={(value) => setY(Number(value))}
-          >
-            <SelectTrigger id={`${id}-value`} className="w-full">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent position="popper" align="start">
-              <SelectGroup>
-                {numeric.map((index) => (
-                  <SelectItem
-                    key={`${data.columns[index]}:${index}`}
-                    value={String(index)}
-                  >
-                    {data.columns[index]}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
-        </Field>
-        <span className="muted">First {rows.length} result rows</span>
-      </FieldGroup>
-      <div className="data-chart-bars">
-        {rows.map((row, index) => {
-          const value = values[index];
-          const point = ((value - minimum) / span) * 100;
-          return (
-            <div className="data-chart-row" key={index}>
-              <span className="data-chart-label" title={displayCell(row[x])}>
-                {displayCell(row[x])}
-              </span>
-              <span
-                className="data-chart-track"
-                role="img"
-                aria-label={`${displayCell(row[x])}: ${displayCell(row[y])}`}
-              >
-                <span
-                  className="data-chart-zero"
-                  style={{ left: `${zero}%` }}
-                />
-                <span
-                  className={`data-chart-bar${value < 0 ? " negative" : ""}`}
-                  style={{
-                    left: `${Math.min(zero, point)}%`,
-                    width: `${Math.max(Math.abs(point - zero), 1)}%`,
-                  }}
-                />
-              </span>
-              <code>{displayCell(row[y])}</code>
-            </div>
-          );
-        })}
-      </div>
-    </section>
+    <div className="data-chart">
+      <Suspense
+        fallback={
+          <div className="data-chart-empty" role="status">
+            <Spinner /> Loading charts…
+          </div>
+        }
+      >
+        <DataCharts
+          rows={rows}
+          columns={columns}
+          selection={selection}
+          onChange={setSelection}
+          defaultKind="bar"
+          ariaLabel="Query result chart"
+        />
+      </Suspense>
+    </div>
   );
 }
 
