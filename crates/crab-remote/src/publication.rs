@@ -84,6 +84,24 @@ pub struct PublicationLeases {
 }
 
 impl PublicationLeases {
+    /// Persist recovery protection in both GC domains before committing a decision.
+    pub async fn pin_publication(
+        &self,
+        pin: crab_coordination::PublicationPin,
+    ) -> Result<(), Error> {
+        if self.fences.is_empty() {
+            return Err(CoordinationError::Configuration {
+                key: pin.attempt.to_string(),
+                origin: "publication recovery requires GC writer admission".into(),
+            }
+            .into());
+        }
+        for (lease, _) in &self.fences {
+            lease.pin_publication(pin).await?;
+        }
+        Ok(())
+    }
+
     /// Return the number of owned ref or batch leases.
     #[must_use]
     pub fn len(&self) -> usize {

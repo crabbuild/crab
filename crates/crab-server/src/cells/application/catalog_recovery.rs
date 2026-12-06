@@ -102,7 +102,11 @@ pub(super) async fn alarm(context: &Context) -> Result<()> {
     }
     let now_ms = super::super::unix_now_ms()?;
     let work = storage
-        .transaction_sync(|storage| Ok(catalog::next_name_work(&Transaction { storage, now_ms })?))
+        .transaction_sync(|storage| {
+            Ok(catalog::next_name_work(&Transaction::alarm(
+                storage, now_ms,
+            ))?)
+        })
         .map_err(Error::sdk)?;
     let result = match work {
         Some(NameWork::Reserve(intent)) => reserve(context, &storage, intent).await,
@@ -118,7 +122,7 @@ pub(super) async fn alarm(context: &Context) -> Result<()> {
 async fn sweep_snapshot(context: &Context, storage: &Storage) -> Result<()> {
     let now_ms = super::super::unix_now_ms()?;
     let work = storage
-        .transaction_sync(|storage| Ok(snapshot::next_sweep(&Transaction { storage, now_ms })?))
+        .transaction_sync(|storage| Ok(snapshot::next_sweep(&Transaction::alarm(storage, now_ms))?))
         .map_err(Error::sdk)?;
     let Some(work) = work else {
         return Ok(());
@@ -135,7 +139,7 @@ async fn sweep_snapshot(context: &Context, storage: &Storage) -> Result<()> {
     };
     storage
         .transaction_sync(|storage| {
-            snapshot::finish_sweep(&Transaction { storage, now_ms }, work, next)?;
+            snapshot::finish_sweep(&Transaction::alarm(storage, now_ms), work, next)?;
             Ok(())
         })
         .map_err(Error::sdk)
@@ -159,7 +163,12 @@ async fn reserve(context: &Context, storage: &Storage, intent: Box<NameIntent>) 
     let now_ms = super::super::unix_now_ms()?;
     storage
         .transaction_sync(|storage| {
-            catalog::record_reservation(&Transaction { storage, now_ms }, intent, name, outcome)?;
+            catalog::record_reservation(
+                &Transaction::alarm(storage, now_ms),
+                intent,
+                name,
+                outcome,
+            )?;
             Ok(())
         })
         .map_err(Error::sdk)
@@ -185,7 +194,7 @@ async fn settle(context: &Context, storage: &Storage, settlement: Settlement) ->
     let now_ms = super::super::unix_now_ms()?;
     storage
         .transaction_sync(|storage| {
-            catalog::acknowledge_settlement(&Transaction { storage, now_ms }, &settlement)?;
+            catalog::acknowledge_settlement(&Transaction::alarm(storage, now_ms), &settlement)?;
             Ok(())
         })
         .map_err(Error::sdk)

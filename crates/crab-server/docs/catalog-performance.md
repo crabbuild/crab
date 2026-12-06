@@ -74,6 +74,35 @@ measured HTTP operations do not call the Git publication path. A separate
 fault test verified that the fix preserves the committed result when the caller
 cancels after a prepared ref write.
 
+## Load-capped catalog refresh comparison
+
+The follow-up reuses the same optimized Cellar baseline (`0d419684ea8`) and
+builds it again with only the Rust changes from `dc3b1379e08` in
+`repository/catalog.rs` and `server/mod.rs`. This isolates the cost of retaining
+unchanged runtime entries and verifying new placements.
+Both deployments had a 4/4 owner split. Three trials sent 1,056 requests using
+the `both` route shape with eight workers. The benchmark required a one-minute
+host load average at or below 12 before and after every timed sample. Observed
+samples ranged from 8.90 to 11.70. Both deployments shared the host and disk.
+
+| Request | Before success/s | Scoped refresh success/s | Before p95 | Scoped refresh p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Exact-name catalog lookup | 1,229 | 1,580 | 20.3 ms | 10.1 ms |
+| Repository description edit | 0.618 | 0.776 | 12.88 s | 11.05 s |
+| Issue read | 125.9 | 102.6 | 289.6 ms | 335.4 ms |
+| Issue create | 7.29 | 6.95 | 1.31 s | 2.47 s |
+
+The scoped refresh accepted about 26% more description edits per second and
+had 14% lower p95. The baseline accepted 39 of 48 edits and the scoped refresh
+accepted 37 of 48. All other edits returned HTTP 409. Every timed issue read,
+issue create, and catalog lookup succeeded. The shared manifest still serializes
+catalog writes, and steady-state issue results varied across the short trials.
+
+To repeat this comparison, run the harness command above with the two Cellar
+binaries and add `--route both --max-load 12`. The load guard can reject a
+sample when unrelated work raises host load. An isolated deployment remains
+necessary for provider latency and saturation measurements.
+
 ## Production qualification
 
 The focused catalog tests covered page-batch atomicity, snapshot and audit
@@ -81,18 +110,16 @@ retention, metadata retries, and stale field versions. The public two-node
 handoff test reported an incomplete shutdown proof in a parallel test run, then
 passed in isolation, including on the build with the Git publication drain fix.
 
-- Use an epoch-checked Git commit decision at the visibility authority. Recover
-  that decision before accepting another write to the affected refs, and
-  qualify delayed provider writes and lost replies under owner takeover. Cover
-  smart Git, browser edits, pull merges, and background Git writers.
+- Qualify the Repository Cell's Git publication decisions on deployment
+  providers. Test process loss, delayed CAS, lost replies, and recovery pin
+  listing. Enforce exclusive managed writer access to the repository prefix.
 - Move name, repository metadata, and prefix commits to independently
   versioned authorities with durable rename, uniqueness, and grant decisions.
   Cover reservation races, rename recovery, fork grant revocation, and audit
   retention. The snapshot manifest remains the shared catalog commit point.
 - Measure owner discovery, peer relay, grant checks, and commit durability
-  separately. Catalog installation also verifies and materializes every ready
-  repository on a new revision. Bound installation work to affected repositories
-  while preserving readiness checks for newly admitted placements.
+  separately. Catalog refresh now reuses unchanged runtimes and continues to
+  verify newly admitted placements.
   [Owner dispatch](../src/server/http/owner.rs), [Catalog installation](../src/server/mod.rs)
 - Run the same benchmark and fault cases on deployment providers, with
   production authentication, network topology, catalog sizes, and retention.

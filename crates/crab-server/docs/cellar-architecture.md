@@ -73,8 +73,9 @@ a mutation touches multiple shards.
 shards reuse data already committed to Cellar. A reader checks the current
 manifest before reusing its cached snapshot. A cold reader reconstructs and
 validates the snapshot from the referenced pages. A warm reader reuses shards
-whose committed page lists are unchanged. The server materializes
-and verifies ready repositories when it installs a new catalog revision.
+whose committed page lists are unchanged. The server materializes and verifies
+ready repositories at startup. Later installs retain unchanged repository
+runtimes and verify newly admitted placements.
 Each shard read or stage command carries up to 16 pages. Staging commits the
 whole batch in one Cell transaction before the manifest can reference it.
 Once a repository UUID is known, grant checks use the catalog header, the UUID's
@@ -265,27 +266,34 @@ Named browser and API routes, UUID-addressed discussion attachment downloads,
 smart Git and LFS, and S3 object requests dispatch locally on that owner or relay
 over private mTLS. The receiving node rechecks the UUID, owner proof, original
 credential, and current access. Bodies stream outside the Cell command envelope.
-Git checks the admitted owner epoch before making the ref update visible. LFS
-checks it after staging and before finalization. Ref leases, conditional writes, and
-receipts govern publication and recovery. Cellar ownership and the provider CAS
-are separate operations. A takeover during an already-issued visibility CAS
-still requires an atomic publication fence.
+Git ref transactions record their decision in the Repository Cell before provider
+visibility. LFS checks the admitted owner after staging and before finalization.
+Ref leases, conditional writes, and receipts govern materialization and recovery.
 [Public owner dispatch](../src/server/http/owner.rs),
 [S3 object routing](../src/s3/mod.rs),
 [Git publication leases](../src/git/receive/publish.rs)
 
-**Git publication fence still to implement.** Persist an epoch-checked decision
-in the Repository Cell for an exact prepared Git transaction. Bind the
-decision to the repository UUID, placement, captured ref bases, and immutable
-publication descriptor. Only a durable decision permits object-store
-materialization. The replacement owner must recover pending decisions before
-the affected refs can receive another write, applying the same publication proof
-if the reply or original owner disappears. Object-store writers and maintenance
-must preserve pending decisions as they already share the ref and GC fences.
-The existing coordinated writer separates immutable preparation from regional
-materialization. Qualification must hold an old owner's write at the provider
-during a real takeover, for both one ref and multiple refs, and cover loss of
-the decision reply and loss of the materialization reply.
+**Git publication and recovery.** A smart Git push, browser or API-generated
+ref update, or mirror ref sync stages an immutable capsule under the existing ref
+leases. The publisher creates recovery pins in both GC domains, then asks the
+Repository Cell to authorize that exact capsule under its captured owner epoch.
+The decision binds the repository UUID, placement, and ref bases. Symbolic HEAD
+retargeting uses the same decision with the expected HEAD, destination branch,
+and destination OID. After Cellar acknowledges the decision, the provider can
+materialize the stored result. An uncertain provider reply keeps the prepared
+heads available for recovery.
+
+The active owner scans recovery pins. The next admitted writer also recovers
+pending work before proceeding. Recovery keeps the plan and ref leases while
+it checks existing commitment and repairs the transaction or receipt. The
+Repository Cell records materialization before the publisher releases the
+pins. A delayed provider CAS can apply an already-decided transaction or lose
+to its recovery. Displaced epochs cannot decide a new transaction. GC waits
+while an unresolved decision can still depend on staged bytes.
+
+Direct bucket writers can still change visibility outside the Repository Cell
+decision. Deployment qualification must enforce the managed writer boundary,
+and exercise the provider's conditional writes and recovery pin listing.
 [Coordinated publication](../../crab-write/src/capsule_protocol.rs),
 [Ref leases and GC fences](../../crab-remote/src/publication.rs)
 

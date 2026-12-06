@@ -35,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 mod capsule;
 mod native;
 
+pub use crab_write::capsule_protocol::PublicationDecision;
 #[cfg(feature = "local")]
 pub use native::StagedSource;
 pub use native::{HydratedSource, NativeSource, prepare_native_content};

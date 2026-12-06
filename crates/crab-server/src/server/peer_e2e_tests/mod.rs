@@ -13,6 +13,7 @@ mod credential_recovery;
 mod deploy_audit;
 mod file_recovery;
 mod flow_audit;
+mod git_publication;
 mod pending_credentials;
 mod process;
 mod protected_pull;

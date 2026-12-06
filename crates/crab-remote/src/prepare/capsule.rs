@@ -563,19 +563,17 @@ impl CapsuleArtifacts {
         namespace_ttl: Duration,
         cancel: &CancellationToken,
     ) -> Result<CapsuleCommitOutcome> {
-        self.commit_checked(plan_id, namespace_ttl, cancel, None)
+        self.commit_authorized(plan_id, namespace_ttl, cancel, None)
             .await
     }
 
-    /// Commit under the caller's additional check at the visibility boundary.
-    /// Once publication starts, drain it under the retained leases. The check
-    /// can reject expired authority while staged ref heads are still invisible.
-    pub async fn commit_checked(
+    /// Commit under the caller's durable authorization before provider visibility.
+    pub async fn commit_authorized(
         mut self,
         plan_id: Option<&str>,
         namespace_ttl: Duration,
         cancel: &CancellationToken,
-        visibility: Option<&crab_write::capsule_protocol::VisibilityCheck<'_>>,
+        authorize: Option<&PublicationDecision<'_>>,
     ) -> Result<CapsuleCommitOutcome> {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -619,10 +617,10 @@ impl CapsuleArtifacts {
                     if scoped.is_cancelled() {
                         return Err(crab_write::WriteError::Cancelled);
                     }
-                    crab_write::capsule_protocol::publish_prepared_checked(
+                    crab_write::capsule_protocol::publish_prepared_authorized(
                         &commit_layout,
                         prepared,
-                        visibility,
+                        authorize,
                     )
                     .await
                 },
@@ -639,10 +637,10 @@ impl CapsuleArtifacts {
             match prepared {
                 Ok(_) if cancel.is_cancelled() => Err(crab_write::WriteError::Cancelled),
                 Ok(prepared) => {
-                    crab_write::capsule_protocol::publish_prepared_checked(
+                    crab_write::capsule_protocol::publish_prepared_authorized(
                         &self.layout,
                         prepared,
-                        visibility,
+                        authorize,
                     )
                     .await
                 }
@@ -665,12 +663,13 @@ impl CapsuleArtifacts {
                 }
                 Ok(CapsuleCommitOutcome::Committed { transaction_id })
             }
-            Err(error @ crab_write::WriteError::CapsuleCommitUncertain { .. }) => {
-                Ok(CapsuleCommitOutcome::Indeterminate {
-                    transaction_id,
-                    source: Box::new(error),
-                })
-            }
+            Err(
+                error @ (crab_write::WriteError::CapsuleCommitUncertain { .. }
+                | crab_write::WriteError::PublicationAuthority(_)),
+            ) => Ok(CapsuleCommitOutcome::Indeterminate {
+                transaction_id,
+                source: Box::new(error),
+            }),
             Err(error) => Err(error.into()),
         }
     }

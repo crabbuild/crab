@@ -43,11 +43,24 @@ pub(crate) struct SqlResultSet {
 pub(crate) struct Transaction<'a> {
     storage: &'a Storage,
     now_ms: i64,
+    owner_epoch: Option<u64>,
 }
 
-impl Transaction<'_> {
+impl<'a> Transaction<'a> {
+    fn alarm(storage: &'a Storage, now_ms: i64) -> Self {
+        Self {
+            storage,
+            now_ms,
+            owner_epoch: None,
+        }
+    }
+
     pub(crate) fn now_ms(&self) -> i64 {
         self.now_ms
+    }
+
+    pub(crate) fn owner_epoch(&self) -> Result<u64> {
+        self.owner_epoch.ok_or(Error::Unavailable)
     }
 
     pub(crate) fn apply<T>(
@@ -61,6 +74,7 @@ impl Transaction<'_> {
                 let mut application = Transaction {
                     storage,
                     now_ms: self.now_ms,
+                    owner_epoch: self.owner_epoch,
                 };
                 let result = operation(&mut application)?;
                 if matches!(result, MutationResult::Rejected(_)) {
@@ -463,7 +477,11 @@ impl Cell for ApplicationCell {
                 {
                     return Err(Error::Invalid("Cell route and request authority disagree").into());
                 }
-                let mut transaction = Transaction { storage, now_ms };
+                let mut transaction = Transaction {
+                    storage,
+                    now_ms,
+                    owner_epoch: context.identity().map(|identity| identity.epoch),
+                };
                 let create = request.operation == INITIALIZE && request.mutation.is_none();
                 match request.target {
                     Address::Repository(id) => repository::initialize(

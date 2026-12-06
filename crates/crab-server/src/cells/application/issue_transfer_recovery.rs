@@ -7,7 +7,7 @@ pub(super) async fn alarm(context: &Context) -> Result<()> {
     let storage = context.storage().map_err(Error::sdk)?;
     let now_ms = crate::cells::unix_now_ms()?;
     let work = storage
-        .transaction_sync(|storage| Ok(publication::due(&Transaction { storage, now_ms })?))
+        .transaction_sync(|storage| Ok(publication::due(&Transaction::alarm(storage, now_ms))?))
         .map_err(Error::sdk)?;
     let result = match work {
         Some(Recovery::Publish(decision)) => publish(context, &storage, decision).await,
@@ -36,7 +36,7 @@ async fn publish(context: &Context, storage: &Storage, decision: Decision) -> Re
     let now_ms = crate::cells::unix_now_ms()?;
     storage
         .transaction_sync(|storage| {
-            publication::acknowledged(&Transaction { storage, now_ms }, &decision)?;
+            publication::acknowledged(&Transaction::alarm(storage, now_ms), &decision)?;
             Ok(())
         })
         .map_err(Error::sdk)
@@ -52,7 +52,7 @@ async fn fence(context: &Context, storage: &Storage, reservation: Reservation) -
     let now_ms = crate::cells::unix_now_ms()?;
     storage
         .transaction_sync(|storage| {
-            publication::fenced(&Transaction { storage, now_ms }, &reservation, outcome)?;
+            publication::fenced(&Transaction::alarm(storage, now_ms), &reservation, outcome)?;
             Ok(())
         })
         .map_err(Error::sdk)

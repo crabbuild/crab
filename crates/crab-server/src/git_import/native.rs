@@ -736,6 +736,9 @@ pub(super) async fn publish_updates(
     lfs: LfsSource<'_>,
     cancel: &CancellationToken,
 ) -> Result<(), ImportError> {
+    let fence = crate::git::receive::fence::Fence::start(server, None, repository, cancel)
+        .await
+        .map_err(|error| ImportError::Publication(Box::new(error)))?;
     let names = updates
         .iter()
         .map(|update| update.name.clone())
@@ -915,6 +918,9 @@ pub(super) async fn publish_updates(
             if cancel.is_cancelled() {
                 return Err(ImportError::Cancelled);
             }
+            let authorize = fence
+                .as_ref()
+                .map(|fence| fence.authorizer(server, repository));
             match indexed {
                 Some((pack, hasher, prefix, staged, path)) => {
                     let run = run(&transaction, staged, pack, hasher, sections)?;
@@ -925,26 +931,39 @@ pub(super) async fn publish_updates(
                         pack_length: run.pack_length(),
                         suffix: run.suffix().clone(),
                     });
-                    crab_write::capsule_protocol::publish_streamed(
+                    crab_write::capsule_protocol::publish_streamed_authorized(
                         &repository.layout,
                         base,
                         &transaction,
                         &run,
                         body,
                         &cancel,
+                        authorize.as_deref(),
                     )
                     .await?;
                 }
                 None => {
                     let capsule = Capsule::build(&transaction, Vec::new(), sections)?;
-                    crab_write::capsule_protocol::publish(
+                    let prepared = crab_write::capsule_protocol::prepare_publication(
                         &repository.layout,
                         base,
                         &transaction,
                         capsule,
                     )
                     .await?;
+                    if cancel.is_cancelled() {
+                        return Err(ImportError::Cancelled);
+                    }
+                    crab_write::capsule_protocol::publish_prepared_authorized(
+                        &repository.layout,
+                        prepared,
+                        authorize.as_deref(),
+                    )
+                    .await?;
                 }
+            }
+            if let Some(fence) = &fence {
+                fence.finished(server, repository).await;
             }
             Ok(())
         },
@@ -961,6 +980,9 @@ pub(super) async fn follow_head(
     head: &str,
     cancel: &CancellationToken,
 ) -> Result<(), ImportError> {
+    let fence = crate::git::receive::fence::Fence::start(server, None, repository, cancel)
+        .await
+        .map_err(|error| ImportError::Publication(Box::new(error)))?;
     let view = repository
         .open_ref_view()
         .await
@@ -985,14 +1007,19 @@ pub(super) async fn follow_head(
                         .open_ref_view()
                         .await
                         .map_err(ImportError::Setup)?;
-                    if view.head() == head || !view.refs().contains_key(head) {
+                    let Some(oid) = view.refs().get(head).filter(|_| view.head() != head) else {
                         return Ok::<_, ImportError>(());
-                    }
-                    crab_write::capsule_protocol::retarget_head(
-                        &repository.layout,
+                    };
+                    crate::git::receive::fence::retarget(
+                        server,
+                        repository,
+                        fence.as_ref(),
                         view.root_snapshot().clone(),
-                        view.head(),
-                        head,
+                        crate::cells::repository::git_publication::Head {
+                            expected: view.head().to_owned(),
+                            branch: head.to_owned(),
+                            oid: oid.clone(),
+                        },
                     )
                     .await?;
                     Ok(())

@@ -148,6 +148,13 @@ impl Server {
     pub(crate) fn cells(&self) -> Option<Arc<crate::cells::CellClient>> {
         self.cells.clone()
     }
+
+    pub(crate) fn owns_repository(&self, proof: &crate::cells::application::OwnerProof) -> bool {
+        self.owner_routing
+            .as_ref()
+            .is_some_and(|routing| routing.is_local(proof))
+    }
+
     pub(crate) fn catalog(&self) -> Option<CatalogStore> {
         self.catalog.clone()
     }
@@ -576,6 +583,7 @@ pub async fn serve(config: Config) -> Result<()> {
                   });
                   let refresh = server.clone();
                   background.spawn(async move { background::refresh_catalog(refresh).await; Ok(()) });
+                  background.spawn(background::sweep_git_publications(server.clone()));
                   let projection = server.clone();
                   background.spawn(async move { background::sweep_projections(projection).await });
                   background.spawn(crate::repository::code_index::run(server.clone()));

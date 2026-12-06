@@ -17,10 +17,9 @@ pub(super) async fn alarm(context: &Context) -> Result<()> {
     let now_ms = crate::cells::unix_now_ms()?;
     let issue = storage
         .transaction_sync(|storage| {
-            Ok(organization::projects::due(&Transaction {
-                storage,
-                now_ms,
-            })?)
+            Ok(organization::projects::due(&Transaction::alarm(
+                storage, now_ms,
+            ))?)
         })
         .map_err(Error::sdk)?;
     let Some(issue) = issue else { return Ok(()) };
@@ -39,7 +38,7 @@ pub(super) async fn alarm(context: &Context) -> Result<()> {
         storage
             .transaction_sync(|storage| {
                 organization::projects::ResolveIssue::execute(
-                    &mut Transaction { storage, now_ms },
+                    &mut Transaction::alarm(storage, now_ms),
                     organization::projects::ResolveInput {
                         request_id: issue.request_id,
                         digest: issue.digest,

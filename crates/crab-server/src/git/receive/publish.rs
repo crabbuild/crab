@@ -16,11 +16,16 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     CandidatePublication, MERGE_CANDIDATE_PREFIX, PullPublication, ReceiveError, Result,
-    check_cancelled, merge_candidate_ref, validate,
+    check_cancelled,
+    fence::{self, Fence},
+    merge_candidate_ref, validate,
 };
 use crate::{
     auth::Principal,
-    cells::repository::collaboration::links::{commits, keywords},
+    cells::repository::{
+        collaboration::links::{commits, keywords},
+        git_publication::Head,
+    },
     repository::{MaintenanceTrigger, Repository, commit_closures, settings},
     server::{Server, webhooks},
 };
@@ -178,6 +183,7 @@ enum Recovery {
 }
 
 struct PublishAttempt {
+    fence: Option<Fence>,
     directory: Arc<crate::local_disk::StagingDirectory>,
     plan_id: Option<String>,
     stack: Option<crate::api::stacked_pulls::Stack>,
@@ -336,6 +342,7 @@ pub(crate) async fn publish_default_branch(
     if !current.principal.can_admin(entry.id) {
         return Err(ReceiveError::Forbidden);
     }
+    let fence = Fence::start(server, Some(principal), &entry, cancel).await?;
     let leased_entry = Arc::clone(&entry);
     crab_remote::publication::with_leases(
         &entry.store,
@@ -368,11 +375,16 @@ pub(crate) async fn publish_default_branch(
                         if !current.principal.can_admin(entry.id) {
                             return Err(ReceiveError::Forbidden);
                         }
-                        match crab_write::capsule_protocol::retarget_head(
-                            &entry.layout,
+                        match fence::retarget(
+                            server,
+                            entry,
+                            fence.as_ref(),
                             view.root_snapshot().clone(),
-                            expected_head,
-                            branch,
+                            Head {
+                                expected: expected_head.to_owned(),
+                                branch: branch.to_owned(),
+                                oid: expected_oid,
+                            },
                         )
                         .await
                         {
@@ -484,6 +496,13 @@ async fn run_request(
     if !current.principal.can_write(entry.id) {
         return Err(ReceiveError::Forbidden);
     }
+    let fence = if input.defer_readiness {
+        // The import grant writes an unpublished destination under its job
+        // lease. Its Repository Cell is prepared after Git snapshot verification.
+        None
+    } else {
+        Fence::start(server, Some(principal), &entry, cancel).await?
+    };
     let stack = if let (Publication::PullBranch(edit), [update]) =
         (&input.publication, request.updates.as_slice())
         && update.new.is_none()
@@ -550,6 +569,7 @@ async fn run_request(
         }
     });
     let attempt = PublishAttempt {
+        fence,
         directory,
         plan_id: plan_id.clone(),
         stack,
@@ -774,6 +794,7 @@ fn sends_publication_webhook(
 }
 
 struct RefMutation<'a> {
+    fence: Option<&'a Fence>,
     updates: &'a [crab_git::receive_plan::RefUpdate],
     previous: &'a crab_read::capsule_protocol::CapsuleRepositoryView,
     publication: &'a Publication,
@@ -1103,6 +1124,7 @@ async fn publish_attempt(
         .then(|| updated_default(&request.updates, view.head()))
         .flatten();
     let mut mutation = RefMutation {
+        fence: attempt.fence.as_ref(),
         updates: &request.updates,
         previous: &view,
         publication: &input.publication,
@@ -1937,23 +1959,22 @@ async fn commit_authorized(
         // cannot use an unproven publication to meet a review requirement.
         tracing::warn!(repository = %entry.id, ?error, "Git push attribution was not recorded");
     }
-    let visibility = || -> std::pin::Pin<Box<dyn std::future::Future<Output = crab_write::Result<()>> + Send + '_>> {
-        Box::pin(async {
-            if let Some(admission) = principal.repository_owner() {
-                admission.verify(server).await.map_err(|source| {
-                    crab_write::WriteError::PublicationAuthority(Box::new(source))
-                })?;
-            }
-            Ok(())
-        })
-    };
-    let visibility = principal
-        .repository_owner()
-        .map(|_| &visibility as &crab_write::capsule_protocol::VisibilityCheck<'_>);
-    let outcome = artifacts
-        .commit_checked(plan_id, TTL, cancel, visibility)
-        .await
-        .map_err(validate::map_error)?;
+    let outcome = if let Some(fence) = mutation.fence {
+        let decide = fence.authorizer(server, entry);
+        let outcome = artifacts
+            .commit_authorized(plan_id, TTL, cancel, Some(decide.as_ref()))
+            .await;
+        if matches!(
+            &outcome,
+            Ok(crab_remote::prepare::CapsuleCommitOutcome::Committed { .. })
+        ) {
+            fence.finished(server, entry).await;
+        }
+        outcome
+    } else {
+        artifacts.commit(plan_id, TTL, cancel).await
+    }
+    .map_err(validate::map_error)?;
     if let crab_remote::prepare::CapsuleCommitOutcome::Committed { transaction_id } = &outcome {
         if let Some(publication) = closing_publication {
             commit_closures::finish(server, entry, publication).await;
@@ -1961,17 +1982,27 @@ async fn commit_authorized(
         if !bypassed.is_empty() {
             tracing::info!(repository = %entry.id, %transaction_id, rulesets = ?bypassed, "Git publication used ruleset bypass");
         }
-        if let Some((root, expected_head, head)) = mutation.initial_head
-            && let Err(error) = crab_write::capsule_protocol::retarget_head(
-                &entry.layout,
+        if let Some((root, expected, branch)) = mutation.initial_head
+            && let Some(oid) = mutation
+                .updates
+                .iter()
+                .find(|update| update.name == branch)
+                .and_then(|update| update.new)
+            && let Err(error) = fence::retarget(
+                server,
+                entry,
+                mutation.fence,
                 root,
-                &expected_head,
-                &head,
+                Head {
+                    expected,
+                    branch: branch.clone(),
+                    oid: oid.to_string(),
+                },
             )
             .await
         {
             // The ref transaction is committed. Acknowledge it even if HEAD needs repair.
-            tracing::error!(%head, %error, "first branch committed but HEAD retargeting failed");
+            tracing::error!(%branch, %error, "first branch committed but HEAD retargeting failed");
         }
     }
     Ok(outcome)

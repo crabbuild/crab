@@ -49,6 +49,10 @@ impl Admission {
         Self { repository, proof }
     }
 
+    pub(crate) fn epoch_for(&self, repository: Uuid) -> Option<u64> {
+        (self.repository == repository).then_some(self.proof.epoch)
+    }
+
     pub(crate) async fn verify(&self, server: &Server) -> crate::cells::Result<()> {
         let client = server.cells().ok_or(crate::cells::Error::Unavailable)?;
         if client.repository_owner(self.repository).await? != self.proof {
@@ -66,6 +70,10 @@ pub(crate) struct Routing {
 impl Routing {
     pub(crate) fn new(node: OwnerNode, client: reqwest::Client) -> Self {
         Self { node, client }
+    }
+
+    pub(crate) fn is_local(&self, proof: &OwnerProof) -> bool {
+        proof.node == self.node
     }
 }
 
@@ -110,7 +118,7 @@ pub(crate) async fn dispatch(
             return Dispatch::Response(unavailable());
         }
     };
-    let local = proof.node == routing.node;
+    let local = routing.is_local(&proof);
     if let Some(forwarded) = forwarded {
         // Every forwarded request re-enters the public boundary. Binding the
         // proof to this process and epoch prevents forwarding loops and stale
