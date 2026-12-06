@@ -21,6 +21,7 @@ config:
   key: server.toml
   storageUrl: ""
   auth:
+    provider: oidc
     issuer: ""
     clientId: ""
     publicUrl: ""

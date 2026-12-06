@@ -1,0 +1,156 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import { Resolver, resolve4, resolveCaa, resolveNs } from "node:dns/promises";
+import { resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { checkAmazonCaa } from "./dns";
+import { checkEksTools, deployEksWorkload } from "./eks-workload";
+import { checkDiscovery, runCli } from "./onboarding";
+import { loadDeployment, requireLocalArn, type Deployment } from "./settings";
+
+function aws<T>(region: string, ...args: string[]): T {
+  try {
+    return JSON.parse(execFileSync("aws", ["--region", region, ...args, "--output", "json", "--no-cli-pager"], {
+      encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000,
+    })) as T;
+  } catch {
+    throw new Error(`AWS ${args.slice(0, 2).join(" ")} failed. Check the selected AWS profile, region, resource, and permissions.`);
+  }
+}
+
+function covers(hostname: string, domain: string) {
+  return domain === hostname || (domain.startsWith("*.") && domain.slice(2) === hostname.split(".").slice(1).join("."));
+}
+
+async function preflight(settings: Deployment, account: string, region: string) {
+  const { dns, identity, hostname, alarmTopicArn, backup, eks } = settings;
+  if (eks) {
+    requireLocalArn(eks.adminPrincipalArn, account, "");
+    const { AvailabilityZones } = aws<{ AvailabilityZones: unknown[] }>(
+      region, "ec2", "describe-availability-zones", "--filters", "Name=state,Values=available", "Name=zone-type,Values=availability-zone",
+    );
+    if (AvailabilityZones.length < 3) throw new Error("EKS needs three available Availability Zones.");
+    const versions = aws<{ clusterVersions: { clusterVersion: string; versionStatus: string }[] }>(
+      region, "eks", "describe-cluster-versions", "--cluster-versions", eks.version,
+    );
+    if (!versions.clusterVersions.some(({ clusterVersion, versionStatus }) => clusterVersion === eks.version && versionStatus === "STANDARD_SUPPORT")) {
+      throw new Error("Choose an EKS Kubernetes version in standard support.");
+    }
+  }
+  if (dns.hostedZoneId) {
+    const { HostedZone, DelegationSet } = aws<{
+      HostedZone: { Name: string; Config?: { PrivateZone?: boolean } };
+      DelegationSet?: { NameServers: string[] };
+    }>(region, "route53", "get-hosted-zone", "--id", dns.hostedZoneId);
+    if (HostedZone.Name !== `${dns.hostedZoneName}.` || HostedZone.Config?.PrivateZone || !DelegationSet) {
+      throw new Error("The hosted zone ID must identify the configured public Route 53 zone.");
+    }
+    const normalize = (names: string[]) => names.map((name) => name.toLowerCase().replace(/\.$/, "")).sort().join(",");
+    const zone = dns.hostedZoneName;
+    if (normalize(DelegationSet.NameServers) !== normalize(await resolveNs(zone))) {
+      throw new Error("Public DNS must delegate the hosted zone to the Route 53 name servers before deployment.");
+    }
+    if (!dns.certificateArn) {
+      // Query the delegated zone directly so a recently corrected CAA record
+      // does not fail preflight due to a recursive resolver's negative cache.
+      const authority = new Resolver({ timeout: 2500, tries: 2 });
+      authority.setServers((await Promise.all(DelegationSet.NameServers.map((server) => resolve4(server)))).flat());
+      await checkAmazonCaa(hostname, (name) => name === zone || name.endsWith(`.${zone}`)
+        ? authority.resolveCaa(name) : resolveCaa(name));
+    }
+  }
+  if (dns.certificateArn) {
+    requireLocalArn(dns.certificateArn, account, region);
+    const { Certificate } = aws<{
+      Certificate: { Status: string; DomainName: string; SubjectAlternativeNames?: string[]; NotAfter: string | number };
+    }>(region, "acm", "describe-certificate", "--certificate-arn", dns.certificateArn);
+    const expires = typeof Certificate.NotAfter === "number" ? Certificate.NotAfter * 1000 : Date.parse(Certificate.NotAfter);
+    if (Certificate.Status !== "ISSUED" || !(expires > Date.now())
+      || ![Certificate.DomainName, ...(Certificate.SubjectAlternativeNames ?? [])].some((domain) => covers(hostname, domain))) {
+      throw new Error("The ACM certificate must be issued, unexpired, and cover the configured hostname.");
+    }
+  }
+  if (alarmTopicArn) {
+    requireLocalArn(alarmTopicArn, account, region);
+    aws(region, "sns", "get-topic-attributes", "--topic-arn", alarmTopicArn);
+  }
+  if (backup) {
+    requireLocalArn(backup.roleArn, account, "");
+    aws(region, "backup", "get-backup-plan", "--backup-plan-id", backup.planId);
+    if (aws<{ ResourceTypeOptInPreference: Record<string, boolean> }>(region, "backup", "describe-region-settings").ResourceTypeOptInPreference.S3 !== true) {
+      throw new Error("Enable S3 in the regional AWS Backup service opt-in settings.");
+    }
+  }
+  if (identity.provider !== "cognito" && identity.clientSecret) {
+    checkSecret(identity.clientSecret, account, region);
+  }
+  if (identity.provider === "oidc") {
+    await checkDiscovery(identity.issuer);
+    if (identity.scimToken) checkSecret(identity.scimToken, account, region);
+  }
+}
+
+function checkSecret(secretRef: { arn: string; kmsKeyArn?: string }, account: string, region: string) {
+  const { arn, kmsKeyArn } = secretRef;
+  requireLocalArn(arn, account, region);
+  const secret = aws<{ DeletedDate?: string; KmsKeyId?: string; VersionIdsToStages?: Record<string, string[]> }>(
+    region, "secretsmanager", "describe-secret", "--secret-id", arn,
+  );
+  if (secret.DeletedDate || !Object.values(secret.VersionIdsToStages ?? {}).some((stages) => stages.includes("AWSCURRENT"))) {
+    throw new Error("Provide an active Secrets Manager secret with an AWSCURRENT version.");
+  }
+  if (secret.KmsKeyId || kmsKeyArn) {
+    if (!secret.KmsKeyId || !kmsKeyArn) {
+      throw new Error("The secret reference must include its customer-managed KMS key ARN, when configured.");
+    }
+    requireLocalArn(kmsKeyArn, account, region);
+    const { KeyMetadata } = aws<{ KeyMetadata: { Arn: string; Enabled: boolean } }>(
+      region, "kms", "describe-key", "--key-id", secret.KmsKeyId,
+    );
+    if (KeyMetadata.Arn !== kmsKeyArn || !KeyMetadata.Enabled) {
+      throw new Error("The supplied KMS key must be active and match the key that encrypts the secret.");
+    }
+  }
+}
+
+void runCli(async () => {
+  const { values } = parseArgs({ options: {
+    config: { type: "string" },
+    region: { type: "string" },
+    "preflight-only": { type: "boolean" },
+    "kube-profile": { type: "string" },
+    "require-approval": { type: "string" },
+  } });
+  if (!values.config || !values.region) throw new Error("Provide --config and --region.");
+  const approval = values["require-approval"];
+  if (approval && !["never", "broadening", "destructive", "any-change"].includes(approval)) {
+    throw new Error("Choose never, broadening, destructive, or any-change for --require-approval.");
+  }
+  const config = resolve(values.config);
+  const settings = loadDeployment(config);
+  const kubeProfile = values["kube-profile"];
+  if (kubeProfile && !settings.eks) throw new Error("The Kubernetes profile is specific to EKS.");
+  const { Account, Arn } = aws<{ Account: string; Arn: string }>(values.region, "sts", "get-caller-identity");
+  if (settings.eks && !kubeProfile && Arn.endsWith(":root")) {
+    throw new Error("Supply --kube-profile for EKS. Account root credentials cannot authenticate to Kubernetes or assume the operator role.");
+  }
+  await preflight(settings, Account, values.region);
+  console.log("Crab deployment preflight passed.");
+  if (values["preflight-only"]) return;
+
+  if (settings.eks) checkEksTools();
+  const args = ["deploy", "-c", `config=${config}`];
+  if (approval) args.push("--require-approval", approval);
+  if (settings.identity.provider === "cognito" && process.env.CRAB_FIRST_USER_EMAIL) {
+    args.push("--parameters", `FirstUserEmail=${process.env.CRAB_FIRST_USER_EMAIL}`);
+  }
+  const result = spawnSync(process.execPath, [require.resolve("aws-cdk/bin/cdk"), ...args], {
+    stdio: "inherit",
+    env: { ...process.env, AWS_REGION: values.region, AWS_DEFAULT_REGION: values.region },
+  });
+  if (result.error) throw result.error;
+  process.exitCode = result.status ?? 1;
+  if (result.status === 0 && settings.eks) {
+    const region = values.region;
+    await deployEksWorkload(settings, region, (...args) => aws(region, ...args), kubeProfile);
+  }
+});
