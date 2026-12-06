@@ -14,6 +14,8 @@ use parquet::{
 use super::*;
 use crate::{api::dataset_timing::ReadTiming, tests::xet::stage_native_file};
 
+mod traffic;
+
 const PILOT_MANIFEST: &[u8] = br#"{"version":2,"configurations":[{"name":"default","splits":[{"name":"train","format":"parquet","schema":"schema.json","inventory":"inventory.json"}]}]}"#;
 const SCHEMA: &[u8] = br#"{"version":1,"equality":1,"fields":[{"id":1,"name":"key","type":"int64","nullable":false,"source":["key"]},{"id":2,"name":"label","type":"utf8","nullable":false,"source":["label"]},{"id":3,"name":"group","type":"int64","nullable":false,"source":["group"]},{"id":4,"name":"active","type":"boolean","nullable":false,"source":["active"]}]}"#;
 const GROUP_ROWS: u64 = 1024;
@@ -414,7 +416,8 @@ async fn measure_wave<'a>(
             .map(|case| request(h, cookie, commit, case)),
     )
     .await;
-    assert_eq!(samples.len(), READERS);
+    let readers = samples.len();
+    assert!(readers > 0);
     let wave_ns = start.elapsed().as_nanos();
     let wave_reads = measure_reads(counter);
     samples.sort_unstable_by_key(|sample| sample.duration_ns);
@@ -450,7 +453,7 @@ async fn measure_wave<'a>(
         eprintln!("dataset-pilot-failures {failures:?}");
     }
     json!({
-        "duration_ns": wave_ns, "readers": READERS, "correct": samples.iter().filter(|sample| sample.correct).count(),
+        "duration_ns": wave_ns, "readers": readers, "correct": samples.iter().filter(|sample| sample.correct).count(),
         "statuses": statuses, "durations_ns": samples.iter().map(|sample| sample.duration_ns).collect::<Vec<_>>(),
         "reads": wave_reads,
     })
@@ -619,6 +622,7 @@ async fn rustfs_dataset_pilot() {
     let new_case = Case::row_page("updated", &selectors(&updated), last, last + 1, None, 1);
     assert!(request(&h, &cookie, &head, &old_case).await.correct);
     assert!(request(&h, &cookie, &updated, &new_case).await.correct);
+    traffic::measure(&h, &counter, &cookie, &head, &cases[1], &spread).await;
     h.close().await;
     worker.await.unwrap().unwrap();
 
