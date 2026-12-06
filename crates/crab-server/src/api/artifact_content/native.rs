@@ -366,7 +366,7 @@ impl ProjectedRead {
         &self,
         pointer: ArtifactPointer,
     ) -> Result<ProjectedArtifact, ReadError> {
-        self.runtime.session.bind(pointer).await
+        self.runtime.session.bind(pointer, &self.cancel).await
     }
 
     pub(in crate::api) async fn read(

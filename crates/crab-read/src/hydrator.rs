@@ -28,7 +28,9 @@ use xet_runtime::utils::adjustable_semaphore::AdjustableSemaphore;
 use crab_metadata::file_index_lookup::SharedFileIndexLookup;
 use tokio_util::sync::CancellationToken;
 
-use crate::{ReadError, ReadMetrics, Result, StoreClient, XorbAvailability};
+use crate::{
+    ReadError, ReadMetrics, Result, StoreClient, XorbAvailability, store_client::ProjectionFile,
+};
 
 const HYDRATE_CONCURRENCY_TAG: &str = "crab-read";
 
@@ -123,6 +125,7 @@ impl ReadRuntimeBuilder {
             availability: self.availability,
             file_index_lookup: self.file_index_lookup,
             retention: None,
+            projection_file: None,
         })
     }
 }
@@ -139,6 +142,7 @@ pub struct ShardHydrator {
     availability: Option<Arc<dyn XorbAvailability>>,
     file_index_lookup: Option<SharedFileIndexLookup>,
     retention: Option<crab_coordination::read_retention_runtime::RetainedRead>,
+    projection_file: Option<Arc<ProjectionFile>>,
 }
 
 impl ShardHydrator {
@@ -487,13 +491,13 @@ impl ShardHydrator {
 
     /// Prepare a verified content stream and its worker for a retained catalog.
     ///
-    /// The worker owns and closes the selected lookup. The caller must run and
-    /// drain it with the transfer's admission. Dropping the stream cancels it.
+    /// The worker closes an operation-owned lookup when present. The caller must
+    /// drain the worker with the transfer's admission.
     fn prepare_captured_range_stream(
         &self,
         pointer: &Pointer,
         range: std::ops::Range<u64>,
-        lookup: SharedFileIndexLookup,
+        lookup: Option<SharedFileIndexLookup>,
         cancel: &CancellationToken,
         mode: XorbReadMode,
     ) -> Result<(ReconstructionStream, ReconstructionWork)> {
@@ -504,8 +508,7 @@ impl ShardHydrator {
         let full = range == (0..pointer.size);
         let size = range.end.saturating_sub(range.start);
         let hash = pointer.file_hash;
-        let (stream, work) =
-            stream::prepare(self, pointer, range, Some(lookup), cancel.clone(), mode)?;
+        let (stream, work) = stream::prepare(self, pointer, range, lookup, cancel.clone(), mode)?;
         Ok((verify_reconstruction_stream(stream, size, hash, full), work))
     }
 
@@ -627,6 +630,9 @@ impl ShardHydrator {
     ) -> StoreClient {
         let file_hash = MerkleHash::from(ptr.file_hash);
         let mut client = self.store_client();
+        if let Some(file) = &self.projection_file {
+            return client.with_projection_file(Arc::clone(file));
+        }
         if let Some(lookup) = file_index_lookup
             .cloned()
             .or_else(|| self.file_index_lookup.clone())

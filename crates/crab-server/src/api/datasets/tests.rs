@@ -793,6 +793,11 @@ async fn sharded_viewer_reuses_native_ranges_and_binds_continuations_to_revision
         .keys()
         .map(|hash| repo.layout.xorb_path(hash))
         .collect();
+    let native_shards: Vec<_> = old_catalog
+        .shards()
+        .keys()
+        .map(|hash| repo.layout.shard_path(hash))
+        .collect();
     let old = publish_sharded(&repo.layout, "refs/heads/main", &native, &last, old_catalog).await;
     let trace = tracing_subscriber::fmt()
         .with_env_filter("crab_server::api::datasets::index=debug")
@@ -839,9 +844,10 @@ async fn sharded_viewer_reuses_native_ranges_and_binds_continuations_to_revision
             request.kind == ObjectReadKind::Head
                 || !native_objects
                     .iter()
+                    .chain(&native_shards)
                     .any(|path| request.location == path.as_ref())
         }),
-        "paging within a native shard should reuse the same verified xorb ranges"
+        "paging within a native shard should reuse the verified recipe and xorb ranges"
     );
     let mut ordinary_transfers = Vec::new();
     for _ in 0..h.server.transfer_admission.available_permits() {
@@ -889,7 +895,21 @@ async fn sharded_viewer_reuses_native_ranges_and_binds_continuations_to_revision
     .unwrap()
     .unwrap();
     let claim_count = claims().await;
+    let wrong_size = std::str::from_utf8(&native).unwrap().replace(
+        &format!("size {}\n", first.len()),
+        &format!("size {}\n", first.len() + 1),
+    );
+    let wrong_size = crab_read::ArtifactPointer::parse(wrong_size.as_bytes()).unwrap();
+    assert!(matches!(
+        held.bind(wrong_size).await,
+        Err(crab_read::ReadError::CorruptObject { .. })
+    ));
     first_request.cancel();
+    let cancelled = crab_read::ArtifactPointer::parse(&native).unwrap();
+    assert!(matches!(
+        held.bind(cancelled).await,
+        Err(crab_read::ReadError::Cancelled)
+    ));
     let shared = h.json(&path, &cookie).await;
     assert_eq!(shared["rows"], page["rows"]);
     assert_eq!(claims().await, claim_count, "a live view shares its claim");

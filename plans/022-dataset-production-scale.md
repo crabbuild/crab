@@ -14,12 +14,12 @@ Crab should give teams reproducible dataset versions, fast selective exploration
 
 Deliver the 10 GiB pilot on one customer-owned deployment first. Complete durable preparation and tenant isolation before opening it to a team. Use the same snapshot and capability contracts for the 100 GiB team release and the 1 TiB enterprise release. Add providers and deployment profiles individually as their qualification reports pass.
 
-Start with D1.2 to resolve concurrent payload delivery and the remaining D2.2 work to enforce organization budgets. Both can build on the existing verified shard receipt, checkpoint, and explicit job API. The [implementation packets](#implementation-packets) name the owners, dependencies, and exit evidence. At kickoff, inspect `git diff --stat f23a41a9249...HEAD` and `git status --short`, then reconcile the affected packet with the current code.
+Run D1.3 against the exact projection build. Use its phase timings to select any further D1.2 work on concurrent reads. The remaining D2.2 organization budgets can proceed on the existing fenced preparation path. The [implementation packets](#implementation-packets) name the owners, dependencies, and exit evidence.
 
-1. **Critical path · Qualify concurrent pinned reads.** Reuse verified catalogs across pages, reduce deployment slot reacquisition and cold registration cost, and pass the cold and warm 32-reader waves. Include spread reads and concurrent Git traffic before moving the 10 GiB pilot to its first cloud.
-2. **Parallel pilot gate · Protect team workloads.** Complete durable submission and usage budgets, multi-replica fencing and recovery, and bounded authorized catalog projection. Run the combined tenant and read workload on the pilot deployment.
-3. **Team production · Qualify 100 GiB exploration.** Deliver streaming conversion, typed filters, text indexes, mergeable profiles, and expiring exports. Expose capability coverage, bounded results, and job progress in Data Studio.
-4. **Enterprise production · Qualify 1 TiB operation.** Ship retention, holds, audited recovery, and budgeted SQL in an isolated worker. Verify the packaged release with the supported storage and identity configuration.
+1. **P0 · Qualify concurrent pinned reads.** Requalify the retained file bindings with the 10 GiB fixture. Require 32 correct responses in each cold, warm, spread, and mixed wave, warm p95 ≤750 ms, and cold p95 ≤3 s. Measure page and lease admission separately before adjusting capacity. Keep the ordinary Git share.
+2. **P0 · Protect team workloads.** Meter and enforce durable submission and usage budgets. Then qualify worker takeover, stale-fence rejection, grant revocation, and reservation settlement across two replicas and two tenants. Complete bounded authorized catalog discovery and run the combined workload on the pilot deployment.
+3. **P1 · Qualify 100 GiB team exploration.** Deliver streaming conversion, typed filters, text indexes, mergeable profiles, and expiring exports. Expose capability coverage, bounded results, and job progress in Data Studio.
+4. **P2 · Qualify 1 TiB enterprise operation.** Ship retention, holds, audited recovery, and budgeted SQL in an isolated worker. Verify the packaged release with the supported storage and identity configuration.
 
 ## Delivery sequence
 
@@ -338,7 +338,13 @@ under the original claim. The cache can hold up to 64 MiB of idle staging
 reservations under the existing node disk budget.
 Each page keeps a separate transfer slot, cancellation token, and grant checks.
 Each pointer resolves from the pinned Git snapshot and binds to the retained
-catalog before its ranges are read. Each preparation attempt keeps at most
+catalog before its ranges are read. Each retained catalog keeps up to 64
+verified file bindings and rechecks the committed pointer's declared size at
+each bind. Range workers use the selected shard identity and encoded length.
+The cache holds up to 16 MiB of shard bodies per catalog, with a 256 KiB
+limit per binding. Active reads can drain after eviction. Larger shards are
+verified when read. Each range worker keeps its own retention pin and
+authorization checks. Each preparation attempt keeps at most
 one retained catalog and releases transfer permits between shards. Its
 catalog drops at expiry or when the attempt ends. [Dataset source reads](../crates/crab-server/src/api/datasets/sharded/source.rs) · [Native projection session](../crates/crab-server/src/api/artifact_content/native.rs)
 
@@ -463,12 +469,15 @@ above refer to their earlier captured builds. [Lifecycle test](../crates/crab-se
    conflicting replays, an expired worker, and a retry with the completed
    shard's data and cross-job lookup unavailable.
 2. **D2.2 · Enforce tenant admission (L).** Keep both builders on the existing
-   fenced path in `api/datasets/index/mod.rs`. Add a reservation ledger under
-   `cells/organization/`, using `dataset_jobs::Claim` and `Advance` to attach
-   and settle tickets. Test duplicate reserve, claim, and release, plus stale
-   ticket races. Switch `index/worker.rs::prepare_due` to use per-tenant due
-   work and a protected local worker pool. Persist audit outbox events with
-   committed state, then deliver through `server/security_audit/`. Extend
+   fenced path in `api/datasets/index/mod.rs`. Extend the Organization Cell's
+   reservation ledger with durable submission and cumulative usage limits.
+   Key submission charges by pinned target and request identity, and settle
+   each execution ticket once using its fenced generation. Persist metering
+   checkpoints and conservatively charge the unreported interval when an
+   attempt crashes. Test replay, lost settlement replies, and stale tickets
+   across replicas. Keep
+   interactive reads on their dedicated capacity. Persist audit outbox events
+   with committed state, then deliver through `server/security_audit/`. Extend
    `api/datasets/jobs.rs`, `api/contracts.rs`, and Data Studio with typed quota
    and retry information. Exercise writer, reader, automation, and revoked
    account behavior. Preserve readable legacy receipts where the tagged
