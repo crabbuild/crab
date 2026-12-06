@@ -59,9 +59,10 @@ a mutation touches multiple shards.
   It allows up to eight attempts and returns a conflict if it exhausts them.
   [Publication loop](../src/catalog/mod.rs)
 - **Description, topic, and attribute edits.** The handler authorizes the
-  request against a captured catalog revision. If the revision has changed or
-  the conditional write loses the race, the handler returns `409 Conflict`.
-  A fresh request reloads the catalog and checks access again.
+  request against a captured catalog revision. If another request advances the
+  manifest, the handler reloads the catalog and checks access again before
+  retrying with the original field version. An outdated field version or an
+  exhausted retry budget returns `409 Conflict`.
   [Metadata mutation](../src/catalog/description.rs), [HTTP handler](../src/api/repository_metadata/mod.rs),
   [HTTP error mapping](../src/app.rs)
 
@@ -79,7 +80,8 @@ whole batch in one Cell transaction before the manifest can reference it.
 Once a repository UUID is known, grant checks use the catalog header, the UUID's
 shard, and the upstream shard for a fork from the same committed manifest.
 Manifest publication serializes catalog commits across the storage root.
-[Catalog snapshots](../src/catalog/cellar.rs), [Catalog installation](../src/server/mod.rs)
+[Catalog snapshots](../src/catalog/cellar.rs), [Catalog installation](../src/server/mod.rs),
+[Performance and qualification](catalog-performance.md)
 
 **Snapshot retention.** After a manifest commit, a Cellar alarm sweeps each
 shard in bounded batches. It compares the shard's staged page revisions with

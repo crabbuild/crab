@@ -21,10 +21,11 @@ assertions pass and keeps diagnostic logs locally. Historical runtime receipts c
 ### Understand what has been qualified
 
 Local proof covers actual native nodes and an isolated RustFS instance, including
-successful Git push and state visible after restart. It does not prove live
-Azure/GCS failure behavior, production scale, backup restore, or mixed-version
-upgrades. Container CI runs native process smoke; release publication remains disabled
-until the broader native qualification contract is implemented and verified.
+successful Git push, state visible after restart, and a whole-root restore with
+65 repositories. The release gate still requires deployment-provider failure and
+restore tests, sustained production load, and mixed-version upgrade proof.
+Container CI runs native process smoke. Release publication remains disabled
+until the broader native qualification passes. [Catalog performance and qualification](catalog-performance.md)
 
 ### Keep qualification evidence honest
 

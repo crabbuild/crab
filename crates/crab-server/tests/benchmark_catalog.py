@@ -20,7 +20,7 @@ import secrets
 import socket
 import subprocess
 import tempfile
-from threading import Barrier
+from threading import Barrier, BrokenBarrierError
 import time
 import uuid
 
@@ -264,13 +264,21 @@ def measure(listeners, records, name, workers, operations):
             repository, catalog, issues, detail = records[slot % len(records)]
             listener = listeners[slot % len(listeners)]
             metadata = f"/api/repositories/{repository}/description"
-            version = client.json(listener, "GET", metadata)["version"] if name == "catalog-edit" else None
-            if name == "catalog-read":
-                exact(client, listener, catalog)
-            if name in {"issue-read", "issue-write"}:
-                client.json(listener, "GET", detail)
+            version = None
+            if name == "catalog-edit":
+                try:
+                    version = wait("metadata version", lambda: client.json(listener, "GET", metadata)["version"], timeout=30)
+                except RuntimeError:
+                    barrier.abort()
+                    raise
+            else:
+                try:
+                    # Connection warmup is best-effort. The timed run records every status.
+                    client.request(listener, "GET", catalog if name == "catalog-read" else detail)
+                except (OSError, http.client.HTTPException):
+                    pass
             samples = []
-            barrier.wait(timeout=60)
+            barrier.wait(timeout=90)
             for offset, _ in enumerate(range(slot, operations, workers)):
                 if name == "issue-write":
                     payload = {"request_id": request_id(), "title": "Benchmark issue", "body": "Synthetic"}
@@ -294,7 +302,15 @@ def measure(listeners, records, name, workers, operations):
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(worker, slot) for slot in range(workers)]
-        barrier.wait(timeout=60)
+        try:
+            barrier.wait(timeout=90)
+        except BrokenBarrierError:
+            for future in futures:
+                try:
+                    future.result()
+                except BrokenBarrierError:
+                    continue
+            raise
         samples = [sample for future in futures for sample in future.result()]
         elapsed = time.perf_counter() - started[0]
     expected = 201 if name == "issue-write" else 200
@@ -370,16 +386,17 @@ def main():
             report["binaries"][label]["repository_cells_per_owner"] = owner_counts
             deployed.append((label, (listeners, records)))
         for trial in range(args.trials):
-            order = deployed if trial % 2 == 0 else reversed(deployed)
-            for label, ((first, second), records) in order:
-                for name in ("catalog-read", "issue-read", "issue-write", "catalog-edit"):
-                    count = args.write_requests if name in {"issue-write", "catalog-edit"} else args.requests
-                    for route, ingresses, targets, workers in (
-                        ("first", (first,), records[:1], 1),
-                        ("second", (second,), records[:1], 1),
-                        ("first-many", (first,), records, args.concurrency),
-                        ("both", (first, second), records, args.concurrency),
-                    ):
+            order = deployed if trial % 2 == 0 else deployed[::-1]
+            for name in ("catalog-read", "issue-read", "issue-write", "catalog-edit"):
+                count = args.write_requests if name in {"issue-write", "catalog-edit"} else args.requests
+                for route in ("first", "second", "first-many", "both"):
+                    for label, ((first, second), records) in order:
+                        ingresses, targets, workers = {
+                            "first": ((first,), records[:1], 1),
+                            "second": ((second,), records[:1], 1),
+                            "first-many": ((first,), records, args.concurrency),
+                            "both": ((first, second), records, args.concurrency),
+                        }[route]
                         row = {"server": label, "trial": trial + 1, "workload": name,
                                "ingress": route, "workers": workers, "load_before": os.getloadavg()}
                         row.update(measure(ingresses, targets, name, workers, count))
