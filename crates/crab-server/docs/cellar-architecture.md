@@ -74,6 +74,8 @@ manifest before reusing its cached snapshot. A cold reader reconstructs and
 validates the snapshot from the referenced pages. A warm reader reuses shards
 whose committed page lists are unchanged. The server materializes
 and verifies ready repositories when it installs a new catalog revision.
+Each shard read or stage command carries up to 16 pages. Staging commits the
+whole batch in one Cell transaction before the manifest can reference it.
 Once a repository UUID is known, grant checks use the catalog header, the UUID's
 shard, and the upstream shard for a fork from the same committed manifest.
 Manifest publication serializes catalog commits across the storage root.

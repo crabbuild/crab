@@ -558,7 +558,8 @@ async fn topic_search_binds_the_cursor_to_current_authorized_matches() {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .expect("topic mutation uses the current catalog revision");
     assert!(h.server.repositories.version() < published.version);
     assert_eq!(get(&h, &bob, &path).await.status(), StatusCode::CONFLICT);
     let empty = h.json("/api/repos?q=topics%3A0", &bob).await;

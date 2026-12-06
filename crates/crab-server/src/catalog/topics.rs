@@ -57,7 +57,7 @@ impl CatalogStore {
         expected_revision: u64,
         repository: Uuid,
         input: Topics,
-    ) -> Result<CatalogDocument, CatalogError> {
+    ) -> Result<Option<CatalogDocument>, CatalogError> {
         self.edit_metadata(expected_revision, repository, |record| {
             if record.topics.names == input.names {
                 return Ok(false);

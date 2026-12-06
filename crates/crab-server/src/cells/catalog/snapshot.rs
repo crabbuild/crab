@@ -17,6 +17,9 @@ const SWEEP_REVISION: &str = "catalog/v1/snapshot-sweep-revision";
 const SWEEP_BATCH: usize = 32;
 const SWEEP_INTERVAL_MS: i64 = 1_000;
 pub(crate) const PAGE_BYTES: usize = 16 * 1024;
+// A fully escaped page can expand by six bytes per input byte. This batch
+// stays within the 2 MiB reply envelope even at that bound.
+pub(crate) const PAGE_BATCH: usize = 16;
 pub(crate) const SHARD_COUNT: u16 = 64;
 pub(crate) const MAX_PAGES: usize = 1024;
 
@@ -25,16 +28,22 @@ pub(crate) const MAX_PAGES: usize = 1024;
 pub(crate) struct Manifest(pub(crate) BTreeMap<u16, Vec<String>>);
 
 #[derive(Deserialize, Serialize)]
-pub(crate) struct PageKey {
+pub(crate) struct PageSelection {
     pub(crate) shard: u16,
-    pub(crate) digest: String,
+    pub(crate) digests: Vec<String>,
 }
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Page {
-    pub(crate) key: PageKey,
+    pub(crate) digest: String,
     pub(crate) text: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct StagedPages {
+    pub(crate) shard: u16,
     pub(crate) staged_from: Option<u64>,
+    pub(crate) pages: Vec<Page>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -78,11 +87,11 @@ fn audit_path(key: AuditKey) -> Result<String> {
     Ok(format!("catalog/v1/audit/{}-{}", key.revision, key.id))
 }
 
-fn page_path(key: &PageKey) -> Result<String> {
-    if key.shard > SHARD_COUNT || !valid_digest(&key.digest) {
+fn page_path(digest: &str) -> Result<String> {
+    if !valid_digest(digest) {
         return Err(Error::Invalid("invalid catalog snapshot page address"));
     }
-    Ok(format!("catalog/v1/pages/{}", key.digest))
+    Ok(format!("catalog/v1/pages/{digest}"))
 }
 
 fn valid_digest(digest: &str) -> bool {
@@ -104,57 +113,75 @@ impl Read for ReadManifest {
     }
 }
 
-pub(crate) struct ReadPage;
-impl Read for ReadPage {
+pub(crate) struct ReadPages;
+impl Read for ReadPages {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 3;
-    type Input = PageKey;
-    type Output = Option<String>;
+    type Input = PageSelection;
+    type Output = Option<Vec<String>>;
 
-    fn execute(context: &mut Transaction<'_>, input: PageKey) -> Result<Option<String>> {
-        context.document(&page_path(&input)?)
+    fn execute(context: &mut Transaction<'_>, input: PageSelection) -> Result<Self::Output> {
+        validate_batch(input.shard, input.digests.len())?;
+        let mut pages = Vec::with_capacity(input.digests.len());
+        for digest in input.digests {
+            let Some(page) = context.document(&page_path(&digest)?)? else {
+                return Ok(None);
+            };
+            pages.push(page);
+        }
+        Ok(Some(pages))
     }
 }
 
-pub(crate) struct PutPage;
-impl Mutation for PutPage {
+fn validate_batch(shard: u16, size: usize) -> Result<()> {
+    if shard > SHARD_COUNT || !(1..=PAGE_BATCH).contains(&size) {
+        return Err(Error::Invalid("invalid catalog snapshot page batch"));
+    }
+    Ok(())
+}
+
+pub(crate) struct PutPages;
+impl Mutation for PutPages {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 2;
-    type Input = Page;
+    type Input = StagedPages;
     type Output = ();
 
-    fn execute(context: &mut Transaction<'_>, page: Page) -> Result<MutationResult<()>> {
-        let path = page_path(&page.key)?;
-        if page.text.len() > PAGE_BYTES
-            || blake3::hash(page.text.as_bytes()).to_hex().as_str() != page.key.digest
-        {
-            return Err(Error::Invalid("invalid catalog snapshot page content"));
-        }
-        if let Some(base) = page.staged_from
+    fn execute(context: &mut Transaction<'_>, input: StagedPages) -> Result<MutationResult<()>> {
+        validate_batch(input.shard, input.pages.len())?;
+        if let Some(base) = input.staged_from
             && base < context.document::<u64>(SWEEP_REVISION)?.unwrap_or(0)
         {
             // The manifest CAS for this base already lost. A delayed writer
             // cannot recreate pages behind the collector's cursor.
             return Ok(MutationResult::Success(()));
         }
-        let pin = format!("{PAGE_PINS}{}", page.key.digest);
-        let already_present = context.document::<String>(&path)?.is_some();
-        match page.staged_from {
-            // An audit page is retained before its index is sealed. Once its
-            // pin is absent a snapshot writer cannot make it collectible again.
-            None => {
-                context.delete_document(&pin)?;
+        for page in input.pages {
+            let path = page_path(&page.digest)?;
+            if page.text.len() > PAGE_BYTES
+                || blake3::hash(page.text.as_bytes()).to_hex().as_str() != page.digest
+            {
+                return Err(Error::Invalid("invalid catalog snapshot page content"));
             }
-            Some(revision) => {
-                if let Some(previous) = context.document::<u64>(&pin)? {
-                    context.put_document(&pin, &revision.max(previous))?;
-                } else if !already_present {
-                    context.put_document(&pin, &revision)?;
+            let pin = format!("{PAGE_PINS}{}", page.digest);
+            let already_present = context.document::<String>(&path)?.is_some();
+            match input.staged_from {
+                // An audit page is retained before its index is sealed. Once its
+                // pin is absent a snapshot writer cannot make it collectible again.
+                None => {
+                    context.delete_document(&pin)?;
+                }
+                Some(revision) => {
+                    if let Some(previous) = context.document::<u64>(&pin)? {
+                        context.put_document(&pin, &revision.max(previous))?;
+                    } else if !already_present {
+                        context.put_document(&pin, &revision)?;
+                    }
                 }
             }
-        }
-        if !already_present {
-            context.put_document(&path, &page.text)?;
+            if !already_present {
+                context.put_document(&path, &page.text)?;
+            }
         }
         Ok(MutationResult::Success(()))
     }
@@ -171,7 +198,8 @@ impl Mutation for SweepPages {
         context: &mut Transaction<'_>,
         input: Sweep,
     ) -> Result<MutationResult<Option<String>>> {
-        if input.revision == 0
+        if input.shard > SHARD_COUNT
+            || input.revision == 0
             || input.retained.len() > MAX_PAGES
             || input.retained.iter().any(|digest| !valid_digest(digest))
             || input
@@ -198,10 +226,7 @@ impl Mutation for SweepPages {
         for (pin, staged_from) in &batch {
             let digest = &pin[PAGE_PINS.len()..];
             if *staged_from < input.revision && !retained.contains(digest) {
-                context.delete_document(&page_path(&PageKey {
-                    shard: input.shard,
-                    digest: digest.to_owned(),
-                })?)?;
+                context.delete_document(&page_path(digest)?)?;
                 context.delete_document(pin)?;
             }
         }
@@ -356,12 +381,14 @@ pub(super) fn dispatch_read(
         (Partition::Manifest, <ReadManifest as Read>::ID) => {
             crate::cells::application::invoke_read::<ReadManifest>(context, input)
         }
-        (Partition::Snapshot(shard), <ReadPage as Read>::ID) => {
-            let key: PageKey = serde_json::from_value(input)?;
-            if key.shard != shard {
+        (Partition::Snapshot(shard), <ReadPages as Read>::ID) => {
+            let selection: PageSelection = serde_json::from_value(input)?;
+            if selection.shard != shard {
                 return Err(Error::Invalid("catalog page belongs to another shard"));
             }
-            Ok(serde_json::to_value(ReadPage::execute(context, key)?)?)
+            Ok(serde_json::to_value(ReadPages::execute(
+                context, selection,
+            )?)?)
         }
         (Partition::Snapshot(shard), <ReadAudit as Read>::ID) => {
             let key: AuditKey = serde_json::from_value(input)?;
@@ -388,12 +415,12 @@ pub(super) fn dispatch_mutation(
         (Partition::Manifest, <CommitManifest as Mutation>::ID) => {
             crate::cells::application::invoke_mutation::<CommitManifest>(context, input)
         }
-        (Partition::Snapshot(shard), <PutPage as Mutation>::ID) => {
-            let page: Page = serde_json::from_value(input)?;
-            if page.key.shard != shard {
+        (Partition::Snapshot(shard), <PutPages as Mutation>::ID) => {
+            let batch: StagedPages = serde_json::from_value(input)?;
+            if batch.shard != shard {
                 return Err(Error::Invalid("catalog page belongs to another shard"));
             }
-            PutPage::execute(context, page)?;
+            PutPages::execute(context, batch)?;
             Ok(MutationResult::Success(Value::Null))
         }
         (Partition::Snapshot(shard), <SealAudit as Mutation>::ID) => {

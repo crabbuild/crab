@@ -10,8 +10,9 @@ use crate::cells::{
     catalog::{
         Partition,
         snapshot::{
-            AuditIndex, AuditKey, Commit, CommitManifest, Manifest, PAGE_BYTES, Page, PageKey,
-            PutPage, ReadAudit, ReadManifest, ReadPage, SHARD_COUNT, SealAudit,
+            AuditIndex, AuditKey, Commit, CommitManifest, Manifest, PAGE_BATCH, PAGE_BYTES, Page,
+            PageSelection, PutPages, ReadAudit, ReadManifest, ReadPages, SHARD_COUNT, SealAudit,
+            StagedPages,
         },
     },
 };
@@ -153,27 +154,35 @@ async fn load_pages(
     max_bytes: usize,
 ) -> Result<Option<String>, CatalogError> {
     let mut contents = String::new();
-    for digest in pages {
-        let key = PageKey {
-            shard,
-            digest: digest.clone(),
-        };
-        let Some(page) = client
-            .query::<ReadPage>(Address::Catalog(Partition::Snapshot(shard)), None, key)
+    for digests in pages.chunks(PAGE_BATCH) {
+        let Some(batch) = client
+            .query::<ReadPages>(
+                Address::Catalog(Partition::Snapshot(shard)),
+                None,
+                PageSelection {
+                    shard,
+                    digests: digests.to_vec(),
+                },
+            )
             .await?
             .output
         else {
             return Ok(None);
         };
-        if page.len() > PAGE_BYTES
-            || contents.len().saturating_add(page.len()) > max_bytes
-            || blake3::hash(page.as_bytes()).to_hex().as_str() != digest.as_str()
-        {
-            return Err(CatalogError::Invalid(
-                "committed catalog page failed verification",
-            ));
+        if batch.len() != digests.len() {
+            return Err(CatalogError::Invalid("catalog page batch length differs"));
         }
-        contents.push_str(&page);
+        for (digest, page) in digests.iter().zip(batch) {
+            if page.len() > PAGE_BYTES
+                || contents.len().saturating_add(page.len()) > max_bytes
+                || blake3::hash(page.as_bytes()).to_hex().as_str() != digest.as_str()
+            {
+                return Err(CatalogError::Invalid(
+                    "committed catalog page failed verification",
+                ));
+            }
+            contents.push_str(&page);
+        }
     }
     Ok(Some(contents))
 }
@@ -190,6 +199,7 @@ async fn stage_pages(
     if previous.is_none() {
         client.initialize(address).await?;
     }
+    let mut staged = Vec::with_capacity(PAGE_BATCH);
     while !contents.is_empty() {
         let end = contents.floor_char_boundary(PAGE_BYTES.min(contents.len()));
         let (text, remaining) = contents.split_at(end);
@@ -198,23 +208,26 @@ async fn stage_pages(
             .as_ref()
             .is_none_or(|pages| !pages.contains(&digest))
         {
+            staged.push(Page {
+                digest: digest.clone(),
+                text: text.to_owned(),
+            });
+        }
+        pages.push(digest);
+        contents = remaining;
+        if staged.len() == PAGE_BATCH || (contents.is_empty() && !staged.is_empty()) {
             client
-                .command::<PutPage>(
+                .command::<PutPages>(
                     address,
                     mutation()?,
-                    Page {
-                        key: PageKey {
-                            shard,
-                            digest: digest.clone(),
-                        },
-                        text: text.to_owned(),
+                    StagedPages {
+                        shard,
                         staged_from,
+                        pages: std::mem::take(&mut staged),
                     },
                 )
                 .await?;
         }
-        pages.push(digest);
-        contents = remaining;
     }
     Ok(pages)
 }
@@ -395,15 +408,21 @@ impl CatalogStore {
         document: &CatalogDocument,
         tag: Option<ETag>,
     ) -> Result<bool, CatalogError> {
-        let head = client
-            .query::<ReadManifest>(Address::Catalog(Partition::Manifest), None, ())
-            .await?;
-        if revision_token(head.receipt.revision) != tag {
-            return Ok(false);
-        }
+        let address = Address::Catalog(Partition::Manifest);
+        let cached = self.cellar_latest.read().await.clone();
+        let (revision, mut previous_shards) =
+            if let Some(head) = cached.filter(|head| revision_token(head.revision) == tag) {
+                // The caller just captured this revision. The manifest CAS
+                // validates it after staging, and stale pages cannot publish.
+                (head.revision, head.manifest.0.clone())
+            } else {
+                let head = client.query::<ReadManifest>(address, None, ()).await?;
+                if revision_token(head.receipt.revision) != tag {
+                    return Ok(false);
+                }
+                (head.receipt.revision, head.output.0)
+            };
         let encoded = encode(document)?;
-        let revision = head.receipt.revision;
-        let mut previous_shards = head.output.0;
         let manifest = stream::iter(encoded.clone().into_iter().map(|(shard, contents)| {
             let previous = previous_shards.remove(&shard);
             async move {
@@ -415,8 +434,7 @@ impl CatalogStore {
         .try_collect::<BTreeMap<_, _>>()
         .await?;
         let manifest = Arc::new(Manifest(manifest));
-        let address = Address::Catalog(Partition::Manifest);
-        if head.receipt.revision == 0 {
+        if revision == 0 {
             client.initialize(address).await?;
         }
         // The manifest is the only commit point. Every referenced page has
@@ -426,7 +444,7 @@ impl CatalogStore {
                 address,
                 mutation()?,
                 Commit {
-                    expected: head.receipt.revision,
+                    expected: revision,
                     manifest: manifest.as_ref().clone(),
                 },
             )

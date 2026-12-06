@@ -45,7 +45,7 @@ fn stable_identity(value: &ETag) -> bool {
 const SCHEMA_VERSION: u32 = 3;
 const MAX_CATALOG_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_REPOSITORIES: usize = 10_000;
-const MAX_CAS_ATTEMPTS: usize = 8;
+pub(crate) const MAX_CAS_ATTEMPTS: usize = 8;
 #[cfg(test)]
 const CATALOG_FIXTURE_PATH: &str = ".crab/http-server/v1/catalog.json";
 const MEMBERSHIP_AUDIT_RELATIVE_PREFIX: &str = ".crab/http-server/v1/audit/membership";

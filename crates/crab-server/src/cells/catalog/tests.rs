@@ -48,8 +48,8 @@ fn record(id: Uuid, name: &str) -> Box<CatalogRecord> {
 #[tokio::test(flavor = "multi_thread")]
 async fn snapshot_sweep_preserves_committed_staged_and_audit_pages() {
     use snapshot::{
-        AuditIndex, AuditKey, Commit, CommitManifest, Manifest, Page, PageKey, PutPage, ReadAudit,
-        ReadPage, SealAudit, Sweep, SweepPages,
+        AuditIndex, AuditKey, Commit, CommitManifest, Manifest, Page, PageSelection, PutPages,
+        ReadAudit, ReadPages, SealAudit, StagedPages, Sweep, SweepPages,
     };
 
     let local = tempfile::tempdir().unwrap();
@@ -66,16 +66,16 @@ async fn snapshot_sweep_preserves_committed_staged_and_audit_pages() {
     let stage = |shard, value: &'static str, staged_from| async move {
         let digest = blake3::hash(value.as_bytes()).to_hex().to_string();
         client
-            .command::<PutPage>(
+            .command::<PutPages>(
                 Address::Catalog(Partition::Snapshot(shard)),
                 identity(),
-                Page {
-                    key: PageKey {
-                        shard,
-                        digest: digest.clone(),
-                    },
-                    text: value.to_owned(),
+                StagedPages {
+                    shard,
                     staged_from,
+                    pages: vec![Page {
+                        digest: digest.clone(),
+                        text: value.to_owned(),
+                    }],
                 },
             )
             .await
@@ -151,10 +151,18 @@ async fn snapshot_sweep_preserves_committed_staged_and_audit_pages() {
         .unwrap();
     let read = |digest| async move {
         client
-            .query::<ReadPage>(shard, None, PageKey { shard: 1, digest })
+            .query::<ReadPages>(
+                shard,
+                None,
+                PageSelection {
+                    shard: 1,
+                    digests: vec![digest],
+                },
+            )
             .await
             .unwrap()
             .output
+            .and_then(|mut pages| pages.pop())
     };
     assert_eq!(read(old.clone()).await, None);
     assert_eq!(read(orphan).await, None);
@@ -195,12 +203,12 @@ async fn snapshot_sweep_preserves_committed_staged_and_audit_pages() {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let stale = client
-                .query::<ReadPage>(
+                .query::<ReadPages>(
                     Address::Catalog(Partition::Snapshot(0)),
                     None,
-                    PageKey {
+                    PageSelection {
                         shard: 0,
-                        digest: orphan_header.clone(),
+                        digests: vec![orphan_header.clone()],
                     },
                 )
                 .await
@@ -233,6 +241,66 @@ fn normalized_names_and_partition_addresses_have_one_encoding() {
     assert!(Address::parse("/catalog/routes-12").is_err());
     assert!(RouteName::new("API", "project").is_err());
     assert!(RouteName::new("team", "a/b").is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshot_page_batches_commit_together_and_read_in_manifest_order() {
+    use snapshot::{Page, PageSelection, PutPages, ReadPages, StagedPages};
+
+    let local = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = runtime::test_node(local.path(), listener.local_addr().unwrap()).await;
+    let client = &node.client;
+    let address = Address::Catalog(Partition::Snapshot(1));
+    client.initialize(address).await.unwrap();
+
+    let page = |text: &str| Page {
+        digest: blake3::hash(text.as_bytes()).to_hex().to_string(),
+        text: text.to_owned(),
+    };
+    let read = |digests| async move {
+        client
+            .query::<ReadPages>(address, None, PageSelection { shard: 1, digests })
+            .await
+            .unwrap()
+            .output
+    };
+    let first = page("first page");
+    let second = page("second page");
+    let first_key = first.digest.clone();
+    let second_key = second.digest.clone();
+    let malformed = Page {
+        digest: second_key.clone(),
+        text: "different bytes".into(),
+    };
+    let stage = |pages| async move {
+        client
+            .command::<PutPages>(
+                address,
+                identity(),
+                StagedPages {
+                    shard: 1,
+                    staged_from: Some(0),
+                    pages,
+                },
+            )
+            .await
+    };
+    assert!(stage(vec![first, malformed]).await.is_err());
+    assert_eq!(read(vec![first_key.clone()]).await, None);
+
+    stage(vec![page("first page"), second]).await.unwrap();
+    assert_eq!(
+        read(vec![second_key, first_key]).await,
+        Some(vec!["second page".to_owned(), "first page".to_owned()])
+    );
+    runtime::finish_shutdown(
+        node.node
+            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

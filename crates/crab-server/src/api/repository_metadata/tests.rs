@@ -6,6 +6,54 @@ use crate::{
 };
 
 #[tokio::test(flavor = "multi_thread")]
+async fn description_edits_reauthorize_unrelated_catalog_changes_and_preserve_field_conflicts() {
+    let h = Harness::new(false).await;
+    let primary = h.server.repositories.values()[0].id;
+    h.server
+        .catalog()
+        .unwrap()
+        .mark_cell_ready(primary)
+        .await
+        .unwrap();
+    h.add_repository("neighbor").await;
+    let neighbor = h
+        .server
+        .repositories
+        .get(&("team".into(), "neighbor".into()))
+        .unwrap()
+        .id;
+    let alice = h.login().await;
+    let primary = format!("/api/repositories/{primary}/description");
+    let neighbor = format!("/api/repositories/{neighbor}/description");
+    let edit = |path, value, version| {
+        h.write(
+            reqwest::Method::PUT,
+            path,
+            &alice,
+            json!({
+                "description": value, "version": version,
+            }),
+        )
+    };
+    let (first, second) = tokio::join!(edit(&primary, "First", 0), edit(&neighbor, "Second", 0));
+    assert_eq!(first.status(), reqwest::StatusCode::OK);
+    assert_eq!(second.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        edit(&primary, "Stale", 0).await.status(),
+        reqwest::StatusCode::CONFLICT
+    );
+    assert_eq!(
+        h.json(&primary, &alice).await,
+        json!({"description": "First", "version": 1})
+    );
+    assert_eq!(
+        h.json(&neighbor, &alice).await,
+        json!({"description": "Second", "version": 1})
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires agent-browser and the built embedded UI against the native catalog"]
 async fn native_browser_maintainer_edits_topics_description_and_merge_options() {
     let store =

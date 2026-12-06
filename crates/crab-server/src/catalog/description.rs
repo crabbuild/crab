@@ -36,7 +36,7 @@ impl CatalogStore {
         expected_revision: u64,
         repository: Uuid,
         input: Description,
-    ) -> Result<CatalogDocument, CatalogError> {
+    ) -> Result<Option<CatalogDocument>, CatalogError> {
         if !valid_repository_description(&input.description) {
             return Err(CatalogError::Invalid(
                 "Enter a single-line description of up to 350 characters",
@@ -64,12 +64,12 @@ impl CatalogStore {
         expected_revision: u64,
         repository: Uuid,
         edit: impl FnOnce(&mut CatalogRecord) -> Result<bool, CatalogError>,
-    ) -> Result<CatalogDocument, CatalogError> {
+    ) -> Result<Option<CatalogDocument>, CatalogError> {
         let (mut document, etag) = self.load_for_mutation().await?;
         // The HTTP caller authorized this exact catalog revision. A concurrent
         // access change must be reauthorized before editing the repository.
         if document.version != expected_revision {
-            return Err(CatalogError::Conflict);
+            return Ok(None);
         }
         let record = document
             .repositories
@@ -80,7 +80,7 @@ impl CatalogStore {
             })
             .ok_or(CatalogError::NotFound)?;
         if !edit(record)? {
-            return Ok(document);
+            return Ok(Some(document));
         }
         record.record_metadata_update(super::catalog_time_ms()?);
         document.version = document
@@ -89,9 +89,9 @@ impl CatalogStore {
             .ok_or(CatalogError::Conflict)?;
         document.validate(&self.root)?;
         if self.write_document(&document, etag).await? {
-            Ok(document)
+            Ok(Some(document))
         } else {
-            Err(CatalogError::Conflict)
+            Ok(None)
         }
     }
 }

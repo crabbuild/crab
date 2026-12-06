@@ -51,6 +51,7 @@ impl CatalogStore {
             };
             Ok(true)
         })
-        .await
+        .await?
+        .ok_or(CatalogError::Conflict)
     }
 }

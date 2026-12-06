@@ -92,7 +92,7 @@ impl CatalogStore {
         expected_revision: u64,
         repository: Uuid,
         mut input: Attributes,
-    ) -> Result<CatalogDocument, CatalogError> {
+    ) -> Result<Option<CatalogDocument>, CatalogError> {
         input.normalize()?;
         self.edit_metadata(expected_revision, repository, |record| {
             let current = &record.attributes;
