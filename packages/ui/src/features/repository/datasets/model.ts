@@ -7,6 +7,7 @@ export type DatasetSplit = {
   split: string;
   files: string[];
   viewer: boolean;
+  sharded?: boolean;
 };
 
 export type DatasetManifest = {

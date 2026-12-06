@@ -881,6 +881,77 @@ async fn unchanged_projection_probe_reuses_its_verified_descriptor() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn queued_revalidation_shares_only_probes_started_after_the_request() {
+    let counting = Arc::new(BrowseFaultStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let server = fixture_with_store(Store::new(counting.clone())).await;
+    let repo = repository(&server);
+    let history = git_history(2);
+    let root = crab_write::capsule_protocol::open_root(&repo.layout)
+        .await
+        .unwrap();
+    let (root, old) = publish_next(
+        &repo,
+        root,
+        None,
+        history.oids[0].clone(),
+        Some(history.pack),
+    )
+    .await;
+    let cancel = &server.cancellation;
+    repo.open(&server, cancel).await.unwrap();
+    counting.reset();
+
+    let guard = repo.pinned.lock().await;
+    let first = repo.revalidate(&server, cancel);
+    let queued = repo.revalidate(&server, cancel);
+    tokio::pin!(first, queued);
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut queued).is_pending());
+    drop(guard);
+    let (first, queued) = tokio::join!(first, queued);
+    assert_eq!(
+        first.unwrap().source.source_token,
+        queued.unwrap().source.source_token
+    );
+    assert_eq!(
+        counting.body_requests(),
+        3,
+        "both opens share one origin probe"
+    );
+
+    // This caller has read the old ref head already. A caller that starts
+    // while it is parked must observe the intervening ref write itself.
+    let parked = counting.park_body_reads_for(&repo.layout.capsule_browse_indexes_path());
+    let observed = repo.revalidate(&server, cancel);
+    tokio::pin!(observed);
+    tokio::select! {
+        _ = &mut observed => panic!("the browse index read should have parked"),
+        result = tokio::time::timeout(Duration::from_secs(5), parked.notified()) => result.unwrap(),
+    }
+    let (_, new) = publish_next(
+        &repo,
+        root,
+        Some(old.clone()),
+        history.oids[1].clone(),
+        None,
+    )
+    .await;
+    let late = repo.revalidate(&server, cancel);
+    tokio::pin!(late);
+    assert!(futures_util::poll!(&mut late).is_pending());
+    counting.resume_body_reads();
+    let (observed, late) = tokio::join!(observed, late);
+    let head = |opened: super::super::BrowseRepository| {
+        opened.git.refs().head.as_ref().unwrap().target.to_string()
+    };
+    assert_eq!(head(observed.unwrap()), old);
+    assert_eq!(head(late.unwrap()), new);
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn source_probe_cancels_a_pending_cold_control_read() {
     let server = fixture_without_cells().await;
     let counting = {
@@ -924,6 +995,7 @@ struct BrowseFaultStore {
     lists: AtomicUsize,
     blocked: std::sync::Mutex<std::collections::BTreeSet<String>>,
     parked: std::sync::Mutex<Option<(String, Arc<tokio::sync::Notify>)>>,
+    resume: tokio::sync::Notify,
 }
 
 impl BrowseFaultStore {
@@ -934,6 +1006,7 @@ impl BrowseFaultStore {
             lists: AtomicUsize::new(0),
             blocked: Default::default(),
             parked: Default::default(),
+            resume: tokio::sync::Notify::new(),
         }
     }
 
@@ -949,6 +1022,11 @@ impl BrowseFaultStore {
         let started = Arc::new(tokio::sync::Notify::new());
         *self.parked.lock().unwrap() = Some((path.to_string(), Arc::clone(&started)));
         started
+    }
+
+    fn resume_body_reads(&self) {
+        self.parked.lock().unwrap().take();
+        self.resume.notify_one();
     }
 
     fn reset(&self) {
@@ -1014,7 +1092,7 @@ impl object_store::ObjectStore for BrowseFaultStore {
                 .map(|(_, started)| Arc::clone(started));
             if let Some(started) = parked {
                 started.notify_one();
-                std::future::pending::<()>().await;
+                self.resume.notified().await;
             }
         }
         self.inner.get_opts(path, options).await

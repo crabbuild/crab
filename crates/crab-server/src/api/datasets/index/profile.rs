@@ -238,12 +238,13 @@ pub(in crate::api::datasets) async fn read(
     let _guard = cancel.clone().drop_guard();
     let read = async {
         let key = resolve(&server, &repo, &params, &cancel).await?;
-        let state = receipt(&repo, &key).await?;
+        let state = observe(&server, &repo, &key).await?;
         app::membership(&server, &principal, &repo).await?;
         let (artifact, rows) = match state {
-            Some(Receipt::Ready { profile, rows, .. }) => (profile, rows),
-            Some(Receipt::Failed { message }) => return Ok(failed(message)),
-            None => return Ok(pending(&server, &principal, key).await),
+            Some(Status::Complete(Receipt::Ready { profile, rows, .. })) => (profile, rows),
+            Some(Status::Complete(Receipt::Sharded { .. })) => return Err(Problem::Capability),
+            Some(Status::Complete(Receipt::Failed { message })) => return Ok(failed(message)),
+            waiting => return Ok(pending(waiting)),
         };
         if artifact.bytes == 0 || artifact.bytes > PROFILE_BYTES {
             return Err(Error::Invalid.into());

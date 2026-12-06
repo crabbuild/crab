@@ -968,6 +968,7 @@ export function RepositoryPage({
                     revision={selected?.name ?? revision}
                     rev={rev}
                     url={url}
+                    csrf={csrf}
                   />
                 </Suspense>
               ) : view === "code-search" ? (

@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::VecDeque,
     io::{self, Read},
     path::{Path as FsPath, PathBuf},
 };
@@ -8,32 +8,37 @@ use axum::{
     body::Body,
     http::{HeaderMap, Method},
 };
-use bytes::Bytes;
 use crab_storage::StorageError;
 use futures_util::TryStreamExt;
 use tokio::{
     io::AsyncWriteExt,
     sync::{Mutex, Notify},
-    time::Instant,
 };
-use uuid::Uuid;
 
 use super::*;
 use crate::{
-    api::artifact_content::{self, Kind},
+    api::{
+        artifact_content::{self, Kind},
+        dataset_timing::Phase,
+    },
+    cells::repository::dataset_jobs::{self, Receipt, Status},
     local_disk::StagingDirectory,
 };
 
 mod convert;
 mod db;
 mod profile;
+mod worker;
 pub(super) use profile::read as read_profile;
+pub(super) use worker::PreparationLease;
+#[cfg(test)]
+pub(super) use worker::prepare_due;
+pub(crate) use worker::run;
 
 const SOURCE_BYTES: u64 = 384 * 1024 * 1024;
 const INDEX_BYTES: u64 = 512 * 1024 * 1024;
 const PARQUET_BYTES: u64 = 384 * 1024 * 1024;
 const PROFILE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_QUEUE: usize = 128;
 const PART_BYTES: usize = 8 * 1024 * 1024;
 const RECEIPT_BYTES: u64 = 4096;
 const PREFIX: &str = "v2/derived/dataset-index-v2";
@@ -90,16 +95,16 @@ pub(crate) enum Error {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct Key {
-    repo: Uuid,
-    commit: gix_hash::ObjectId,
-    config: String,
-    split: String,
+    scope: dataset_jobs::Scope,
+    pub(super) commit: gix_hash::ObjectId,
+    pub(super) config: String,
+    pub(super) split: String,
 }
 
 impl Key {
     fn new(repo: &Repository, commit: gix_hash::ObjectId, split: &SplitView<'_>) -> Self {
         Self {
-            repo: repo.id,
+            scope: scope(repo),
             commit,
             config: split.config.to_owned(),
             split: split.split.to_owned(),
@@ -111,14 +116,24 @@ impl Key {
         hash.update(self.config.as_bytes());
         hash.update(b"\0");
         hash.update(self.split.as_bytes());
-        format!("{PREFIX}/{}/{}/{}", self.repo, self.commit, hash.finalize())
+        format!(
+            "{PREFIX}/{}/{}/{}",
+            self.scope.repository,
+            self.commit,
+            hash.finalize()
+        )
     }
-}
 
-#[derive(Clone, Deserialize, Serialize)]
-struct Artifact {
-    digest: [u8; 32],
-    bytes: u64,
+    pub(super) fn target(&self) -> dataset_jobs::Target {
+        dataset_jobs::Target {
+            scope: self.scope,
+            split: dataset_jobs::Split {
+                commit: self.commit.to_string(),
+                config: self.config.clone(),
+                split: self.split.clone(),
+            },
+        }
+    }
 }
 
 impl Artifact {
@@ -127,52 +142,18 @@ impl Artifact {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-enum Receipt {
-    Ready {
-        rows: u64,
-        index: Artifact,
-        profile: Artifact,
-        parquet: Option<Artifact>,
-    },
-    Failed {
-        message: String,
-    },
-}
-
-#[derive(Default)]
-struct Queue {
-    items: VecDeque<Key>,
-    pending: HashSet<Key>,
-    retry: VecDeque<(Key, Instant)>,
-}
-
 #[derive(Default)]
 pub(crate) struct IndexService {
-    queue: Mutex<Queue>,
     wake: Notify,
     cache: Mutex<VecDeque<(Key, Arc<StagingDirectory>)>>,
     downloads: Mutex<()>,
+    pub(super) sharded: sharded::MetadataCache,
+    pub(super) projections: artifact_content::ProjectionReuse,
 }
 
 impl IndexService {
-    async fn enqueue(&self, key: Key) -> bool {
-        let mut queue = self.queue.lock().await;
-        if queue.pending.contains(&key) {
-            return true;
-        }
-        queue
-            .retry
-            .retain(|(_, expiration)| *expiration > Instant::now());
-        if queue.pending.len() >= MAX_QUEUE || queue.retry.iter().any(|(failed, _)| failed == &key)
-        {
-            return false;
-        }
-        queue.items.push_back(key.clone());
-        queue.pending.insert(key);
+    pub(super) fn wake(&self) {
         self.wake.notify_one();
-        true
     }
 
     async fn cached(&self, key: &Key) -> Option<Arc<StagingDirectory>> {
@@ -226,29 +207,49 @@ impl IndexService {
     }
 }
 
-async fn receipt(repo: &Repository, key: &Key) -> Result<Option<Receipt>, Error> {
+async fn observe(server: &Server, repo: &Repository, key: &Key) -> Result<Option<Status>, Problem> {
+    let cell = app::repository_cell(server, repo)?;
+    let seen = cell
+        .client
+        .query::<dataset_jobs::Get>(cell.target, None, key.target())
+        .await
+        .map_err(app::Error::Cell)?;
+    if seen.output.is_some() {
+        return Ok(seen.output);
+    }
+    // Older verified receipts remain readable. Every new result is published
+    // in the Repository Cell transaction that verifies its current lease.
     let path = repo
         .layout
         .repo_path(&format!("{}/ready.json", key.prefix()));
     match repo.store.get_with_etag_bounded(&path, RECEIPT_BYTES).await {
-        Ok((body, _)) => Ok(Some(serde_json::from_slice(&body)?)),
+        Ok((body, _)) => Ok(Some(Status::Complete(
+            serde_json::from_slice(&body).map_err(Error::from)?,
+        ))),
         Err(StorageError::NotFound { .. }) => Ok(None),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(Error::from(error).into()),
     }
 }
 
-async fn publish(repo: &Repository, key: &Key, result: &Receipt) -> Result<(), Error> {
-    let path = repo
-        .layout
-        .repo_path(&format!("{}/ready.json", key.prefix()));
-    match repo
-        .store
-        .create_strict(&path, Bytes::from(serde_json::to_vec(result)?))
-        .await
-    {
-        Err(StorageError::StateConflict { .. }) | Ok(()) => Ok(()),
-        Err(error) => Err(error.into()),
+pub(super) fn scope(repo: &Repository) -> dataset_jobs::Scope {
+    dataset_jobs::Scope {
+        repository: repo.id,
+        ownership_epoch: repo.ownership_epoch,
+        placement_generation: repo.identity.placement_generation(),
     }
+}
+
+async fn admit(server: &Server, repo: &Repository, key: &Key) -> Result<bool, Problem> {
+    let cell = app::repository_cell(server, repo)?;
+    let queued = cell
+        .client
+        .command::<dataset_jobs::Admit>(cell.target, app::mutation_identity()?, key.target())
+        .await
+        .map_err(app::Error::Cell)?;
+    if queued.output {
+        server.dataset_indexes.wake();
+    }
+    Ok(queued.output)
 }
 
 async fn upload(
@@ -311,17 +312,34 @@ pub(super) async fn resolve(
     params: &Selector,
     cancel: &CancellationToken,
 ) -> Result<Key, Problem> {
+    let (key, data) = resolve_open(server, repo, params, cancel).await?;
+    data.operation.finish(Ok(())).await?;
+    Ok(key)
+}
+
+pub(super) async fn resolve_open(
+    server: &Server,
+    repo: &Repository,
+    params: &Selector,
+    cancel: &CancellationToken,
+) -> Result<(Key, Dataset), Problem> {
     let data = open(server, repo, Some(exact_revision(&params.rev)?), cancel).await?;
-    let selected = data
+    let key = match data
         .manifest
         .splits()
-        .find(|split| split.config == params.config && split.split == params.split);
-    data.operation.finish(Ok(())).await?;
-    let split = selected.ok_or(app::Error::NotFound)?;
-    if !split.viewer {
-        return Err(Problem::Unsupported);
+        .find(|split| split.config == params.config && split.split == params.split)
+    {
+        Some(split) if split.viewer => Ok(Key::new(repo, data.snapshot.commit_oid(), &split)),
+        Some(_) => Err(Problem::Unsupported),
+        None => Err(app::Error::NotFound.into()),
+    };
+    match key {
+        Ok(key) => Ok((key, data)),
+        Err(error) => {
+            data.operation.finish(Ok(())).await?;
+            Err(error)
+        }
     }
-    Ok(Key::new(repo, data.snapshot.commit_oid(), &split))
 }
 
 #[derive(Deserialize)]
@@ -341,17 +359,29 @@ fn failed(message: String) -> Response {
     ))
 }
 
-async fn pending(server: &Server, principal: &Principal, key: Key) -> Response {
-    // Public reads can observe work for the current head. Only an
-    // authenticated reader can schedule work for another reachable revision.
-    if !principal.is_anonymous() && !server.dataset_indexes.enqueue(key).await {
-        return read_admission::busy();
+fn pending(observed: Option<Status>) -> Response {
+    let job = match observed {
+        Some(Status::Job(job)) => Some(job),
+        _ => None,
+    };
+    let status = if job.as_ref().is_some_and(|job| {
+        matches!(
+            job.state,
+            dataset_jobs::DatasetJobState::Cancelled | dataset_jobs::DatasetJobState::Failed
+        )
+    }) {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    let mut response = no_store((status, Json(json!({"state":"pending", "job":job}))));
+    if status == StatusCode::ACCEPTED {
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static("5"),
+        );
     }
-    no_store((
-        StatusCode::ACCEPTED,
-        [(header::RETRY_AFTER, "5")],
-        Json(json!({"state":"pending"})),
-    ))
+    response
 }
 
 pub(super) async fn status(
@@ -367,15 +397,28 @@ pub(super) async fn status(
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
     let key = resolve(&server, &repo, &params, &cancel).await?;
-    let state = receipt(&repo, &key).await?;
+    let state = observe(&server, &repo, &key).await?;
     app::membership(&server, &principal, &repo).await?;
     let response = match state {
-        Some(Receipt::Ready { rows, parquet, .. }) => no_store(Json(json!({
+        Some(Status::Complete(Receipt::Ready { rows, parquet, .. })) => no_store(Json(json!({
             "state": "ready", "commit": key.commit.to_string(), "rows": rows,
             "converted_parquet": parquet.is_some(),
         }))),
-        Some(Receipt::Failed { message }) => failed(message),
-        None => pending(&server, &principal, key).await,
+        Some(Status::Complete(Receipt::Sharded {
+            rows,
+            root,
+            equality,
+        })) => {
+            let columns = sharded::columns(&server.dataset_indexes.sharded, &repo, &root).await?;
+            app::membership(&server, &principal, &repo).await?;
+            no_store(Json(json!({
+                "state": "ready", "commit": key.commit.to_string(), "rows": rows,
+                "converted_parquet": false, "sharded": true, "equality_field": equality,
+                "columns": columns,
+            })))
+        }
+        Some(Status::Complete(Receipt::Failed { message })) => failed(message),
+        waiting => pending(waiting),
     };
     Ok(read_admission::retain(response, admission))
 }
@@ -395,16 +438,18 @@ pub(super) async fn download(
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
     let key = resolve(&server, &repo, &params, &cancel).await?;
-    let state = receipt(&repo, &key).await?;
+    let state = observe(&server, &repo, &key).await?;
     app::membership(&server, &principal, &repo).await?;
     let file = match state {
-        Some(Receipt::Ready {
+        Some(Status::Complete(Receipt::Ready {
             parquet: Some(file),
             ..
-        }) => file,
-        Some(Receipt::Ready { .. }) => return Err(app::Error::NotFound.into()),
-        Some(Receipt::Failed { message }) => return Ok(failed(message)),
-        None => return Ok(pending(&server, &principal, key).await),
+        })) => file,
+        Some(Status::Complete(Receipt::Ready { .. } | Receipt::Sharded { .. })) => {
+            return Err(app::Error::NotFound.into());
+        }
+        Some(Status::Complete(Receipt::Failed { message })) => return Ok(failed(message)),
+        waiting => return Ok(pending(waiting)),
     };
     let etag = format!("\"blake3-{}\"", blake3::Hash::from_bytes(file.digest));
     let range = match crate::git::lfs::requested_range(&headers, file.bytes, &etag) {
@@ -457,42 +502,56 @@ pub(super) async fn download(
 }
 
 pub(super) async fn page(
-    server: &Server,
-    principal: &Principal,
-    repo: &Repository,
+    reader: &sharded::Reader<'_>,
     key: Key,
     selection: rows::Selection,
-    offset: u64,
-    length: usize,
-    cancel: &CancellationToken,
+    query: sharded::Query,
 ) -> Result<Response, Problem> {
+    let sharded::Reader {
+        server,
+        repo,
+        cancel,
+        ..
+    } = *reader;
+    let index_timing = Phase::Index.start(reader.timing);
     let staging = if let Some(staging) = server.dataset_indexes.cached(&key).await {
         staging
     } else {
-        match receipt(repo, &key).await? {
-            Some(Receipt::Ready { index, .. }) => {
+        match observe(server, repo, &key).await? {
+            Some(Status::Complete(Receipt::Ready { index, .. })) => {
                 server
                     .dataset_indexes
                     .load(server, repo, &key, &index, cancel)
                     .await?
             }
-            Some(Receipt::Failed { message }) => return Ok(failed(message)),
-            None => return Ok(pending(server, principal, key).await),
+            Some(Status::Complete(Receipt::Sharded { root, .. })) => {
+                drop(index_timing);
+                return sharded::read(reader, &key, &root, selection, query).await;
+            }
+            Some(Status::Complete(Receipt::Failed { message })) => return Ok(failed(message)),
+            waiting => return Ok(pending(waiting)),
         }
     };
+    drop(index_timing);
+    if query.columns.is_some() || query.cursor.is_some() {
+        return Err(Problem::Capability);
+    }
     let query_cancel = cancel.clone();
-    let (rows, next_offset) = tokio::task::spawn_blocking(move || {
-        db::page(
-            &staging.path().join("rows.sqlite"),
-            selection,
-            offset,
-            length,
-            query_cancel,
-        )
-    })
-    .await
-    .map_err(Error::from)??;
-    app::membership(server, principal, repo).await?;
+    let (rows, next_offset) = Phase::Decode
+        .measure(reader.timing, async {
+            tokio::task::spawn_blocking(move || {
+                db::page(
+                    &staging.path().join("rows.sqlite"),
+                    selection,
+                    query.offset.unwrap_or(0),
+                    query.length,
+                    query_cancel,
+                )
+            })
+            .await
+        })
+        .await
+        .map_err(Error::from)??;
     Ok(no_store(Json(json!({
         "commit": key.commit.to_string(), "config": key.config, "split": key.split,
         "rows": rows, "next_offset": next_offset,
@@ -534,8 +593,7 @@ async fn copy_source(
         kind,
         &Revision::Commit(key.commit),
         path,
-        Method::GET,
-        &HeaderMap::new(),
+        artifact_content::ContentRequest::immediate(Method::GET, &HeaderMap::new()),
     )
     .await?;
     if !response.status().is_success() {
@@ -562,17 +620,13 @@ async fn stage(
     repo: &Repository,
     key: &Key,
     data: &Dataset,
+    files: &[String],
     cancel: &CancellationToken,
 ) -> Result<(Arc<StagingDirectory>, Vec<PathBuf>, Format), Problem> {
-    let split = data
-        .manifest
-        .splits()
-        .find(|split| split.config == key.config && split.split == key.split)
-        .ok_or(app::Error::NotFound)?;
-    let format = format(split.files).ok_or(Problem::Unsupported)?;
+    let format = format(files).ok_or(Problem::Unsupported)?;
     let mut sources = Vec::new();
     let mut size = 0u64;
-    for file in split.files {
+    for file in files {
         let path = dataset_path(file)?;
         let metadata = data.snapshot.blob_metadata(&path, &data.operation).await?;
         let logical = metadata
@@ -608,20 +662,39 @@ async fn stage(
     Ok((staging, paths, format))
 }
 
-async fn build(
+enum Prepared {
+    Staged(Arc<StagingDirectory>, Vec<PathBuf>, Format),
+    Sharded(dataset_jobs::Update),
+}
+
+async fn prepare(
     server: &Server,
     repo: &Repository,
     key: &Key,
+    lease: &PreparationLease<'_>,
     cancel: &CancellationToken,
-) -> Result<(), Problem> {
-    if receipt(repo, key).await?.is_some() {
-        return Ok(());
-    }
+) -> Result<dataset_jobs::Update, Problem> {
     let data = open(server, repo, Some(Revision::Commit(key.commit)), cancel).await?;
-    let result = stage(server, repo, key, &data, cancel).await;
+    let result = async {
+        let split = data
+            .manifest
+            .splits()
+            .find(|split| split.config == key.config && split.split == key.split)
+            .ok_or(app::Error::NotFound)?;
+        if let Some(declaration) = split.inventory {
+            let update = sharded::build(server, repo, &data, declaration, lease, cancel).await?;
+            Ok::<_, Problem>(Prepared::Sharded(update))
+        } else {
+            let (staging, paths, format) =
+                stage(server, repo, key, &data, split.files, cancel).await?;
+            Ok(Prepared::Staged(staging, paths, format))
+        }
+    }
+    .await;
     data.operation.finish(Ok(())).await?;
     let result = match result {
-        Ok((staging, paths, format)) => {
+        Ok(Prepared::Sharded(update)) => Ok(update),
+        Ok(Prepared::Staged(staging, paths, format)) => {
             let directory = Arc::clone(&staging);
             let worker_cancel = cancel.clone();
             match tokio::task::spawn_blocking(move || {
@@ -650,119 +723,33 @@ async fn build(
                             .await?,
                         )
                     };
-                    Ok(Receipt::Ready {
+                    Ok(dataset_jobs::Update::Publish(Receipt::Ready {
                         rows,
                         index,
                         profile,
                         parquet,
-                    })
+                    }))
                 }
                 Err(error) => Err(error.into()),
             }
         }
         Err(error) => Err(error),
     };
-    let receipt = match result {
-        Ok(receipt) => receipt,
-        Err(Problem::Index(Error::Input(message))) => Receipt::Failed {
-            message: message.into(),
-        },
-        Err(Problem::Index(Error::Json(_) | Error::Csv(_) | Error::Parquet(_))) => {
-            Receipt::Failed {
-                message: "Dataset source could not be read or converted".into(),
-            }
-        }
-        Err(problem) if missing_manifest(&problem) => Receipt::Failed {
-            message: "A file in this dataset split is missing".into(),
-        },
-        Err(error) => return Err(error),
-    };
     if cancel.is_cancelled() {
         return Err(Error::Cancelled.into());
     }
-    // The descriptor is the visibility boundary. A reader can only open a
-    // digest-addressed artifacts after the entire split has finished uploading.
-    publish(repo, key, &receipt).await?;
-    Ok(())
-}
-
-async fn discover_heads(server: &Server) {
-    for repo in server.repositories.values() {
-        let cancel = server.cancellation.child_token();
-        let _guard = cancel.clone().drop_guard();
-        let window = async {
-            let data = open(server, &repo, None, &cancel).await?;
-            data.operation.finish(Ok(())).await?;
-            for split in data.manifest.splits().filter(|split| split.viewer) {
-                let key = Key::new(&repo, data.snapshot.commit_oid(), &split);
-                if receipt(&repo, &key).await?.is_none()
-                    && !server.dataset_indexes.enqueue(key).await
-                {
-                    break;
-                }
-            }
-            Ok::<_, Problem>(())
-        };
-        tokio::select! {
-            () = cancel.cancelled() => return,
-            _ = tokio::time::timeout(DEADLINE, window) => {},
+    let message = match result {
+        Ok(update) => return Ok(update),
+        Err(Problem::Index(Error::Input(message))) => message,
+        Err(Problem::Manifest(_)) => "Dataset schema or shard inventory is invalid",
+        Err(Problem::Budget) => "A Parquet shard exceeds the dataset preparation limits",
+        Err(Problem::Index(Error::Json(_) | Error::Csv(_) | Error::Parquet(_))) => {
+            "Dataset source could not be read or converted"
         }
-    }
-}
-
-pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
-    let mut refresh = tokio::time::interval(Duration::from_secs(15));
-    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            () = server.cancellation.cancelled() => return Ok(()),
-            _ = refresh.tick() => discover_heads(&server).await,
-            _ = server.dataset_indexes.wake.notified() => {},
-        }
-        for _ in 0..8 {
-            let Some(key) = server.dataset_indexes.queue.lock().await.items.pop_front() else {
-                break;
-            };
-            let cancel = server.cancellation.child_token();
-            let _guard = cancel.clone().drop_guard();
-            let work = async {
-                let _permit = server
-                    .maintenance_admission
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| Error::Cancelled)?;
-                if let Some(repo) = server
-                    .repositories
-                    .values()
-                    .into_iter()
-                    .find(|repo| repo.id == key.repo)
-                {
-                    build(&server, &repo, &key, &cancel).await?;
-                }
-                Ok::<_, Problem>(())
-            };
-            let result = tokio::select! {
-                () = cancel.cancelled() => return Ok(()),
-                result = tokio::time::timeout(Duration::from_secs(300), work) => result,
-            };
-            let mut state = server.dataset_indexes.queue.lock().await;
-            state.pending.remove(&key);
-            if !matches!(&result, Ok(Ok(()))) {
-                tracing::debug!(repository_id = %key.repo, commit = %key.commit, ?result, "Dataset indexing deferred");
-                state
-                    .retry
-                    .retain(|(_, expiration)| *expiration > Instant::now());
-                if state.retry.len() == MAX_QUEUE {
-                    state.retry.pop_front();
-                }
-                state
-                    .retry
-                    .push_back((key, Instant::now() + Duration::from_secs(30)));
-            }
-        }
-        if !server.dataset_indexes.queue.lock().await.items.is_empty() {
-            server.dataset_indexes.wake.notify_one();
-        }
-    }
+        Err(problem) if missing_manifest(&problem) => "A file in this dataset split is missing",
+        Err(error) => return Err(error),
+    };
+    Ok(dataset_jobs::Update::Publish(Receipt::Failed {
+        message: message.into(),
+    }))
 }

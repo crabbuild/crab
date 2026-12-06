@@ -1091,14 +1091,42 @@ Text values longer than 128 UTF-8 bytes are excluded from the category list.
 Profiles cover up to 256 column names of up to 256 UTF-8 bytes and set
 `truncated` if any are omitted. Counts cover every row in the split.
 
-The background worker prepares eligible default-branch splits. An authenticated
-reader can request another reachable commit and queue it through the same
-endpoints. While work is pending, the endpoints return HTTP 202, a
-`{"state":"pending"}` body, and a `Retry-After` header. Poll `/index` with the
-same selectors. HTTP 429 indicates queue backpressure. Invalid source data
-returns HTTP 422 with code `dataset_conversion_failed`. Published indexes and
-exports stay in repository object storage across server restarts. Pending
-historical requests can be made again after a restart.
+The background worker prepares eligible default-branch splits. Dataset reads
+and polling leave preparation state unchanged. To prepare another reachable
+commit, a caller with current Write access sends `POST /datasets/jobs` with
+`operation: "prepare"`, the full `rev`, `config`, `split`, and a UUID
+`request_id`. The response is HTTP 202 with the job and a `Location` header.
+Retry the same command with the same UUID to recover its job. Reusing the UUID
+with different content for the same caller and repository returns HTTP 409.
+
+Repository readers can poll `GET /datasets/jobs/{job}` for queued, running,
+retrying, ready, failed, or cancelled state and the verified shard count when
+available. `GET /index` and the data endpoints return HTTP 202 with
+`{"state":"pending","job":...}` and `Retry-After` while work is pending. The
+`job` field is null before admission. Failed and cancelled jobs are returned
+in that envelope with HTTP 200 and their terminal state. HTTP 429 indicates
+queue backpressure.
+
+A repository writer can send `POST /datasets/jobs/{job}/cancel` with a new
+`request_id`. The Cell retires the active lease and releases its queue slot.
+Use a fresh preparation request ID to retry a failed or cancelled job at the
+same commit. The retry keeps the verified checkpoints and issues a higher
+attempt fence. Browser mutations use the current CSRF token and repository ID.
+
+The Repository Cell persists preparation before the work begins. Workers use
+renewable leases. An expired claim can be picked up after a restart and only
+the current claim can publish. Verified Parquet, indexes and summaries stay
+in repository object storage. Previously published dataset receipts remain
+readable. Stop old dataset workers before upgrading to Cell-owned publication.
+
+Each managed organization admits one active dataset preparation across its
+repositories and server replicas. Each replica rotates its dispatch order
+across organizations and personal namespaces, then through repositories within
+each tenant. Discovery runs independently of execution. Queued jobs maintain
+their pinned revision and progress while capacity is occupied. A normal
+attempt can work for up to five minutes. After an interrupted attempt, the
+Organization Cell allows time for cleanup and returns capacity once the
+Repository Cell fences the previous reservation.
 
 The worker indexes committed Parquet shards and converts single CSV, TSV, JSON
 array, and JSON Lines files to Parquet. CSV and TSV headers name string columns.
@@ -1108,6 +1136,64 @@ for indexing and pagination. The worker admits up to 384 MiB of source files
 per split, 128 MiB of uncompressed Parquet data per row group, and a 512 MiB
 index. A converted Parquet file can be up to 384 MiB. A revision publishes its
 index, profile, and any conversion together after the artifacts are complete.
+
+### Browse sharded Parquet
+
+A version-2 `crab-datasets.json` declares an ordered inventory and a schema at
+the same commit. Each split has `name`, `format: "parquet"`, `schema`, and
+`inventory`. The schema and inventory paths select ordinary Git JSON files.
+The inventory document has `version: 1` and `pages`, an ordered list of
+repository-relative JSON paths. Each page has `version: 1` and `shards`, an
+ordered list of objects with `path` and optional `partition` values keyed by
+field ID. The viewer supports up to 16,384 shards. Store large source shards
+as native Crab files. Ordinary Git Parquet shards can be up to 1 MiB.
+
+The schema has `version: 1` and `fields`. A field has a unique positive `id`,
+logical `name`, `type`, `nullable`, and `source`, a one-component array naming
+its physical Parquet column. Types are `int64`, `utf8`, `boolean`, and
+`float64`. A nullable field absent from a shard is omitted from its row JSON.
+An explicit null is returned as JSON null. `int64` values are decimal strings,
+including integers outside JavaScript's exact numeric range. Set the schema's
+optional `equality` to the ID of an `int64` field to enable exact equality
+filtering. The worker verifies row-group bounds for that field by reading its
+values. Partition hints are validated against the schema during preparation.
+
+Sharded splits set `sharded: true` on `/splits` and return declared `columns`
+and `equality_field` from the ready `/index` response. `/rows` and `/filter`
+accept `columns`, a comma-separated sequence of field IDs. `/filter` accepts
+`op=eq`, the indexed field's logical name as `column`, and a JSON integer or
+decimal string as `value`. Pass `next_cursor` as `cursor` with the same
+revision, projection, and predicate. The token expires after 15 minutes.
+Use `offset` for a direct seek. Send only one of `offset` and `cursor`.
+
+Sharded browsing reads projected Parquet column ranges through verified native
+chunk reads. Each page uses one pinned Git snapshot and checks current grants
+before returning rows. A page that reads native payloads shares one retained
+catalog and transfer admission across its shards and ranges. Overlapping
+pages with the same freshly verified catalog state can share its active
+retention claim. Each page keeps its own transfer admission, pinned pointer
+binding, cancellation, and access checks. Preparation releases its
+projection session between shards. Dataset pages can take up to
+eight of the twelve bulk read slots. Native projections use eight deployment
+slots independent of Git and ordinary file transfers. Each replica can use
+fewer projection slots based on its memory limit and CPU capacity.
+Concurrent pages can wait briefly for capacity before receiving HTTP 429.
+The `Server-Timing` response header reports page admission (`dataset_queue`),
+revision resolution (`dataset_snapshot`), and page production (`dataset_query`)
+in milliseconds. Query timings include grant checks, index reads, projection
+admission, retained catalog setup, pointer binding, range delivery, decoding,
+and Git operation cleanup. A stage that did not run reports zero. The header
+excludes transmission of the response body. Concurrent
+snapshot opens can share an origin probe that started after they began waiting.
+Preparation seals pages of up to 32 verified shards and records them in the
+Repository Cell under the active job lease. A retry resumes from those pages
+without reopening completed source bodies. The revision becomes ready after
+every shard is checkpointed and the current worker publishes the verified root.
+A new revision can reuse shard definitions for identical verified sources and
+schema. If a query exceeds the interactive budget, the server returns HTTP 422 with
+`dataset_query_budget_exceeded`. The sharded viewer supports rows, page charts,
+and the declared equality filter. Whole-split profiles, substring search, and
+server SQL are later capabilities.
 
 ## Render repository content safely
 

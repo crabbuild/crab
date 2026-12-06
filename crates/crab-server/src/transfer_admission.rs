@@ -6,9 +6,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const RESOURCE_PREFIX: &str = "http-transfer-admission";
+const DATASET_PROJECTION_RESOURCE_PREFIX: &str = "http-dataset-projection-admission";
+pub(crate) const DATASET_PROJECTION_CAPACITY: usize = 8;
 const PROBE_RESOURCE_PREFIX: &str = "http-transfer-admission-probe";
 const PROBE_CAPACITY: usize = 16;
 const LEASE_TTL: Duration = Duration::from_secs(5 * 60);
+const INTERACTIVE_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -23,7 +26,9 @@ pub(crate) enum Error {
 pub(crate) struct TransferAdmission {
     store: Store,
     prefix: String,
+    resource_prefix: &'static str,
     capacity: usize,
+    local_capacity: usize,
     lease_ttl: Duration,
     pub(crate) local: Arc<Semaphore>,
     workers: TaskTracker,
@@ -38,9 +43,27 @@ impl TransferAdmission {
         Self {
             store,
             prefix,
+            resource_prefix: RESOURCE_PREFIX,
             capacity,
+            local_capacity: capacity,
             lease_ttl,
             local: Arc::new(Semaphore::new(capacity)),
+            workers: TaskTracker::new(),
+        }
+    }
+
+    pub(crate) fn dataset_projections(&self, local_capacity: usize) -> Self {
+        let local_capacity = local_capacity.clamp(1, DATASET_PROJECTION_CAPACITY);
+        // Replica budgets vary. Only the local semaphore can vary because all
+        // replicas must contend for the same fixed deployment slot inventory.
+        Self {
+            store: self.store.clone(),
+            prefix: self.prefix.clone(),
+            resource_prefix: DATASET_PROJECTION_RESOURCE_PREFIX,
+            capacity: DATASET_PROJECTION_CAPACITY,
+            local_capacity,
+            lease_ttl: self.lease_ttl,
+            local: Arc::new(Semaphore::new(local_capacity)),
             workers: TaskTracker::new(),
         }
     }
@@ -71,10 +94,50 @@ impl TransferAdmission {
         let local = Arc::clone(&self.local)
             .try_acquire_owned()
             .map_err(|_| Error::Busy)?;
+        self.claim(local, cancellation).await
+    }
+
+    pub(crate) async fn wait_for_capacity(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<TransferPermit, Error> {
+        let deadline = tokio::time::Instant::now() + INTERACTIVE_WAIT;
+        let mut backoff = Duration::from_millis(20);
+        loop {
+            let local = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return Err(Error::Cancelled),
+                slot = tokio::time::timeout_at(deadline, self.local.clone().acquire_owned()) => {
+                    slot.map_err(|_| Error::Busy)?.map_err(|_| Error::Cancelled)?
+                }
+            };
+            match self.claim(local, cancellation).await {
+                Err(Error::Busy) => {}
+                result => return result,
+            }
+            // The node permit can become free before its shared ticket is
+            // released. Wait outside the slot so cancellation keeps it free.
+            let wake = tokio::time::Instant::now() + backoff;
+            if wake >= deadline {
+                return Err(Error::Busy);
+            }
+            tokio::select! {
+                () = cancellation.cancelled() => return Err(Error::Cancelled),
+                () = tokio::time::sleep_until(wake) => {}
+            }
+            backoff = (backoff * 2).min(Duration::from_millis(160));
+        }
+    }
+
+    async fn claim(
+        &self,
+        local: OwnedSemaphorePermit,
+        cancellation: &CancellationToken,
+    ) -> Result<TransferPermit, Error> {
         let mut ticket = FixedSlotAdmissionTicket::new(
             self.store.inner(),
             &self.prefix,
-            RESOURCE_PREFIX,
+            self.resource_prefix,
             self.capacity,
             self.lease_ttl,
         )?;
@@ -98,6 +161,10 @@ impl TransferAdmission {
 
     pub(crate) fn available_permits(&self) -> usize {
         self.local.available_permits()
+    }
+
+    pub(crate) fn local_capacity(&self) -> usize {
+        self.local_capacity
     }
 
     pub(crate) fn close(&self) {
@@ -292,6 +359,43 @@ mod tests {
         second.close();
         first.wait().await;
         second.wait().await;
+    }
+
+    #[tokio::test]
+    async fn interactive_capacity_wait_shares_the_existing_transfer_slot() {
+        let admission = fixture(1);
+        let cancellation = CancellationToken::new();
+        let held = admission.try_acquire(&cancellation).await.unwrap();
+        let waiting = admission.wait_for_capacity(&cancellation);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        held.release().await;
+        let next = waiting.await.unwrap();
+        next.release().await;
+        assert_eq!(admission.available_permits(), 1);
+        admission.close();
+        admission.wait().await;
+    }
+
+    #[tokio::test]
+    async fn projections_share_fixed_deployment_capacity_across_replica_limits() {
+        let ordinary = fixture(1);
+        let small = ordinary.dataset_projections(1);
+        let large = ordinary.dataset_projections(DATASET_PROJECTION_CAPACITY);
+        let cancel = CancellationToken::new();
+        let first = small.try_acquire(&cancel).await.unwrap();
+        assert!(matches!(small.try_acquire(&cancel).await, Err(Error::Busy)));
+        let mut remaining = Vec::new();
+        for _ in 1..DATASET_PROJECTION_CAPACITY {
+            remaining.push(large.try_acquire(&cancel).await.unwrap());
+        }
+        assert!(matches!(large.try_acquire(&cancel).await, Err(Error::Busy)));
+        ordinary.try_acquire(&cancel).await.unwrap().release().await;
+        first.release().await;
+        large.try_acquire(&cancel).await.unwrap().release().await;
+        for permit in remaining {
+            permit.release().await;
+        }
     }
 
     #[tokio::test]

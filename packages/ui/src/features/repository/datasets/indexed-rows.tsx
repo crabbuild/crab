@@ -7,6 +7,11 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
@@ -14,12 +19,12 @@ import {
   CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  ColumnsIcon,
   DownloadIcon,
   EyeIcon,
   FilterIcon,
   GraphIcon,
   SearchIcon,
-  SyncIcon,
   TableIcon,
   XIcon,
 } from "@primer/octicons-react";
@@ -27,6 +32,11 @@ import { lazy, Suspense, useId, useMemo, useState } from "react";
 import { displayCell } from "../files/previews/model";
 import type { ChartSelection, DatasetRow } from "./chart-data";
 import type { FilterSeed } from "./model";
+import {
+  IndexPreparing,
+  preparationPoll,
+  type PendingPreparation,
+} from "./preparation";
 
 const DatasetCharts = lazy(() => import("./charts"));
 
@@ -37,21 +47,25 @@ type Address = {
   split: string;
 };
 type Index =
-  | { state: "pending" }
+  | PendingPreparation
   | {
       state: "ready";
       commit: string;
       rows: number;
       converted_parquet: boolean;
+      sharded?: boolean;
+      equality_field?: number | null;
+      columns?: { id: number; name: string }[];
     };
 type Page =
-  | { state: "pending" }
+  | PendingPreparation
   | {
       commit: string;
       config: string;
       split: string;
       rows: DatasetRow[];
       next_offset: number | null;
+      next_cursor?: string | null;
     };
 type Selection =
   | { action: "rows" }
@@ -60,12 +74,13 @@ type Selection =
 
 const PAGE_SIZE = "25";
 const MAX_COLUMNS = 40;
-const FIRST_PAGE = [0];
+type Position = { offset: string } | { cursor: string };
+const FIRST_PAGE: Position[] = [{ offset: "0" }];
 const SELECT =
   "h-8 w-full min-w-0 rounded-md border border-input bg-background px-2 text-sm focus-visible:outline-ring";
 const POLL = {
   interval: (data: Index | Page) =>
-    "state" in data && data.state === "pending" ? 5_000 : null,
+    "state" in data && data.state === "pending" ? preparationPoll(data) : null,
 };
 const OPERATORS = [
   ["eq", "Equals"],
@@ -212,6 +227,68 @@ function RowJson({ row }: { row: DatasetRow["row"] }) {
   );
 }
 
+function EqualityForm({
+  column,
+  onApply,
+}: {
+  column: string;
+  onApply: (selection: Selection) => void;
+}) {
+  const [error, setError] = useState("");
+  const errorId = useId();
+  return (
+    <form
+      aria-label="Filter dataset rows"
+      className="flex flex-wrap items-end gap-2 border-b bg-muted/30 px-3 py-3"
+      onSubmit={(event) => {
+        event.preventDefault();
+        const value = String(
+          new FormData(event.currentTarget).get("value") ?? "",
+        ).trim();
+        if (
+          !/^-?\d{1,19}$/.test(value) ||
+          BigInt.asIntN(64, BigInt(value)) !== BigInt(value)
+        ) {
+          setError("Enter a signed 64-bit integer.");
+          return;
+        }
+        setError("");
+        onApply({
+          action: "filter",
+          column,
+          op: "eq",
+          value: JSON.stringify(value),
+        });
+      }}
+    >
+      <label className="grid min-w-44 gap-1.5 text-xs font-medium">
+        {column} equals
+        <Input
+          name="value"
+          inputMode="text"
+          maxLength={20}
+          required
+          aria-invalid={!!error}
+          aria-describedby={error ? errorId : undefined}
+          onChange={() => setError("")}
+        />
+      </label>
+      <Button type="submit" size="sm" variant="secondary">
+        <CheckIcon /> Apply filter
+      </Button>
+      {error && (
+        <p
+          id={errorId}
+          role="alert"
+          className="w-full text-sm text-destructive"
+        >
+          {error}
+        </p>
+      )}
+    </form>
+  );
+}
+
 function RowsTable({
   rows,
   columns,
@@ -283,50 +360,24 @@ function RowsTable({
   );
 }
 
-export function IndexPreparing({
-  onRetry,
-  needsSignIn = false,
-  profile = false,
-}: {
-  onRetry: () => void;
-  needsSignIn?: boolean;
-  profile?: boolean;
-}) {
-  return (
-    <div className="space-y-3 rounded-lg border p-4">
-      <div role="status">
-        <p className="font-medium">
-          {needsSignIn
-            ? "This revision has no published index yet"
-            : profile
-              ? "Preparing this split profile"
-              : "Preparing rows for this split"}
-        </p>
-        <p className="mt-1 text-sm text-muted-foreground">
-          {needsSignIn
-            ? "Sign in to queue indexing for this revision, or open the SQL workbench."
-            : profile
-              ? "Column summaries will appear once indexing is complete."
-              : "Rows, search, and filters will appear when the index is ready. You can open the SQL workbench in the meantime."}
-        </p>
-      </div>
-      <Button size="sm" variant="outline" onClick={onRetry}>
-        <SyncIcon /> Check status
-      </Button>
-    </div>
-  );
-}
-
 function RowBrowser({
   repo,
   rev,
   config,
   split,
   index,
+  csrf,
   seed,
-}: Address & { index: Extract<Index, { state: "ready" }>; seed?: FilterSeed }) {
+}: Address & {
+  index: Extract<Index, { state: "ready" }>;
+  csrf: string;
+  seed?: FilterSeed;
+}) {
   const [selection, setSelection] = useState<Selection>({ action: "rows" });
   const [offsets, setOffsets] = useState(FIRST_PAGE);
+  const [projected, setProjected] = useState(
+    () => index.columns?.slice(0, 4).map(({ id }) => id) ?? [],
+  );
   const [query, setQuery] = useState("");
   const [searchError, setSearchError] = useState("");
   const [filterOpen, setFilterOpen] = useState(!!seed);
@@ -336,11 +387,13 @@ function RowBrowser({
   const filterControls = useId();
   const { action, ...predicate } = selection;
   const selectors = { rev, config, split };
+  const equality = index.columns?.find(({ id }) => id === index.equality_field);
   const state = useRequest<Page>(
     endpoint(repo, `datasets/${action}`, {
       ...selectors,
       ...predicate,
-      offset: String(offsets.at(-1)),
+      ...offsets.at(-1),
+      ...(projected.length ? { columns: projected.join(",") } : {}),
       length: PAGE_SIZE,
     }),
     repo.id,
@@ -357,14 +410,23 @@ function RowBrowser({
       ? data
       : undefined;
   const columns = useMemo(
-    () => [...new Set(page?.rows.flatMap(({ row }) => Object.keys(row)))],
-    [page],
+    () =>
+      index.columns
+        ? index.columns
+            .filter(({ id }) => projected.includes(id))
+            .map(({ name }) => name)
+        : [...new Set(page?.rows.flatMap(({ row }) => Object.keys(row)))],
+    [index.columns, projected, page],
   );
   const visibleColumns = useMemo(
     () => columns.slice(0, MAX_COLUMNS),
     [columns],
   );
-  const nextOffset = page?.next_offset ?? null;
+  const nextPage = page?.next_cursor
+    ? { cursor: page.next_cursor }
+    : page?.next_offset != null && !index.sharded
+      ? { offset: String(page.next_offset) }
+      : null;
   const apply = (next: Selection) => {
     if (
       JSON.stringify(next) === JSON.stringify(selection) &&
@@ -425,76 +487,127 @@ function RowBrowser({
         )}
       </header>
       <div className="flex flex-wrap items-start gap-2 border-b px-3 py-3">
-        <form
-          role="search"
-          aria-label="Search dataset rows"
-          className="flex min-w-56 max-w-md flex-1 flex-wrap gap-2"
-          onSubmit={(event) => {
-            event.preventDefault();
-            const term = query.trim();
-            if (
-              term &&
-              (Array.from(term).length < 3 ||
-                new TextEncoder().encode(term).length > 256)
-            ) {
-              setSearchError(
-                "Enter at least 3 characters and at most 256 bytes.",
-              );
-              return;
-            }
-            setSearchError("");
-            apply(
-              term ? { action: "search", query: term } : { action: "rows" },
-            );
-          }}
-        >
-          <Input
-            type="search"
-            placeholder="Search text"
-            aria-label="Search rows"
-            className="min-w-32 flex-1"
-            maxLength={256}
-            value={query}
-            aria-invalid={!!searchError}
-            aria-describedby={searchError ? searchHelp : undefined}
-            onChange={(event) => {
-              setQuery(event.target.value);
+        {!index.sharded && (
+          <form
+            role="search"
+            aria-label="Search dataset rows"
+            className="flex min-w-56 max-w-md flex-1 flex-wrap gap-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const term = query.trim();
+              if (
+                term &&
+                (Array.from(term).length < 3 ||
+                  new TextEncoder().encode(term).length > 256)
+              ) {
+                setSearchError(
+                  "Enter at least 3 characters and at most 256 bytes.",
+                );
+                return;
+              }
               setSearchError("");
+              apply(
+                term ? { action: "search", query: term } : { action: "rows" },
+              );
             }}
-          />
-          <Button type="submit" size="sm" variant="outline">
-            <SearchIcon /> Search
-          </Button>
-          {searchError && (
-            <p
-              className="w-full text-sm text-destructive"
-              id={searchHelp}
-              role="alert"
+          >
+            <Input
+              type="search"
+              placeholder="Search text"
+              aria-label="Search rows"
+              className="min-w-32 flex-1"
+              maxLength={256}
+              value={query}
+              aria-invalid={!!searchError}
+              aria-describedby={searchError ? searchHelp : undefined}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                setSearchError("");
+              }}
+            />
+            <Button type="submit" size="sm" variant="outline">
+              <SearchIcon /> Search
+            </Button>
+            {searchError && (
+              <p
+                className="w-full text-sm text-destructive"
+                id={searchHelp}
+                role="alert"
+              >
+                {searchError}
+              </p>
+            )}
+          </form>
+        )}
+        {index.columns && (
+          <Popover>
+            <PopoverTrigger asChild>
+              <Button size="sm" variant="outline">
+                <ColumnsIcon /> Columns ({projected.length})
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent
+              align="start"
+              className="max-h-72 overflow-auto p-3"
             >
-              {searchError}
-            </p>
-          )}
-        </form>
-        <Button
-          size="sm"
-          variant={filterOpen ? "secondary" : "outline"}
-          aria-expanded={filterOpen}
-          aria-controls={filterControls}
-          onClick={() => setFilterOpen(!filterOpen)}
-        >
-          <FilterIcon /> Filter
-        </Button>
+              <fieldset className="grid gap-2">
+                <legend className="mb-2 text-sm font-medium">
+                  Columns to read
+                </legend>
+                {index.columns.map(({ id, name }) => (
+                  <label
+                    key={id}
+                    className="flex items-start gap-2 break-all text-sm"
+                  >
+                    <input
+                      type="checkbox"
+                      className="mt-0.5 size-4 accent-primary"
+                      checked={projected.includes(id)}
+                      disabled={projected.length === 1 && projected[0] === id}
+                      onChange={() => {
+                        setProjected((current) =>
+                          current.includes(id)
+                            ? current.filter((column) => column !== id)
+                            : [...current, id],
+                        );
+                        setOffsets(FIRST_PAGE);
+                      }}
+                    />
+                    {name}
+                  </label>
+                ))}
+              </fieldset>
+            </PopoverContent>
+          </Popover>
+        )}
+        {(!index.sharded || equality) && (
+          <Button
+            size="sm"
+            variant={filterOpen ? "secondary" : "outline"}
+            aria-expanded={filterOpen}
+            aria-controls={filterControls}
+            onClick={() => setFilterOpen(!filterOpen)}
+          >
+            <FilterIcon /> Filter
+          </Button>
+        )}
       </div>
       <div id={filterControls} hidden={!filterOpen}>
-        <FilterForm
-          columns={visibleColumns}
-          seed={seed}
-          onApply={(next) => {
-            setQuery("");
-            setSearchError("");
-            apply(next);
-          }}
-        />
+        {equality ? (
+          <EqualityForm column={equality.name} onApply={apply} />
+        ) : (
+          !index.sharded && (
+            <FilterForm
+              columns={visibleColumns}
+              seed={seed}
+              onApply={(next) => {
+                setQuery("");
+                setSearchError("");
+                apply(next);
+              }}
+            />
+          )
+        )}
       </div>
       {selection.action !== "rows" && (
         <div className="flex flex-wrap items-center gap-2 border-b bg-muted/30 px-3 py-2 text-sm">
@@ -554,7 +667,15 @@ function RowBrowser({
               )}
             </>
           ) : data && "state" in data ? (
-            <IndexPreparing onRetry={state.retry} />
+            <IndexPreparing
+              repo={repo}
+              rev={rev}
+              config={config}
+              split={split}
+              csrf={csrf}
+              job={data.job}
+              onRetry={state.retry}
+            />
           ) : (
             <p className="notice error" role="alert">
               The row response changed revisions. Try the request again.
@@ -587,9 +708,9 @@ function RowBrowser({
               variant="outline"
               size="sm"
               className="aria-disabled:opacity-50"
-              aria-disabled={nextOffset === null}
+              aria-disabled={nextPage === null}
               onClick={() => {
-                if (nextOffset !== null) setOffsets([...offsets, nextOffset]);
+                if (nextPage !== null) setOffsets([...offsets, nextPage]);
               }}
             >
               Next page <ChevronRightIcon />
@@ -606,9 +727,9 @@ export function IndexedRows({
   rev,
   config,
   split,
-  needsSignIn,
+  csrf,
   seed,
-}: Address & { needsSignIn: boolean; seed?: FilterSeed }) {
+}: Address & { csrf: string; seed?: FilterSeed }) {
   const state = useRequest<Index>(
     endpoint(repo, "datasets/index", { rev, config, split }),
     repo.id,
@@ -627,7 +748,15 @@ export function IndexedRows({
     <Result state={state} timingLabel="Dataset index">
       {(index) =>
         index.state === "pending" ? (
-          <IndexPreparing onRetry={state.retry} needsSignIn={needsSignIn} />
+          <IndexPreparing
+            repo={repo}
+            rev={rev}
+            config={config}
+            split={split}
+            csrf={csrf}
+            job={index.job}
+            onRetry={state.retry}
+          />
         ) : index.commit === rev ? (
           <RowBrowser
             repo={repo}
@@ -635,6 +764,7 @@ export function IndexedRows({
             config={config}
             split={split}
             index={index}
+            csrf={csrf}
             seed={seed}
           />
         ) : (

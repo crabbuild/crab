@@ -30,7 +30,14 @@ pub(super) fn reconstruct_range(
     if range.start == range.end && range.end <= pointer.size {
         return Ok(Box::pin(futures_util::stream::empty()));
     }
-    let (stream, work) = prepare(hydrator, pointer, range, None, CancellationToken::new())?;
+    let (stream, work) = prepare(
+        hydrator,
+        pointer,
+        range,
+        None,
+        CancellationToken::new(),
+        super::XorbReadMode::SelectiveCdn,
+    )?;
     tokio::spawn(work);
     Ok(stream)
 }
@@ -41,6 +48,7 @@ pub(super) fn prepare(
     range: std::ops::Range<u64>,
     lookup: Option<SharedFileIndexLookup>,
     cancellation: CancellationToken,
+    mode: super::XorbReadMode,
 ) -> Result<(ReconstructionStream, ReconstructionWork)> {
     if range.start > range.end || range.end > pointer.size {
         return Err(io::Error::new(
@@ -62,6 +70,7 @@ pub(super) fn prepare(
         lookup,
         cancellation.clone(),
         runtime,
+        mode,
     );
     Ok((stream_output(hydrator, receive, cancellation), work))
 }
@@ -73,6 +82,7 @@ fn start_range(
     lookup: Option<SharedFileIndexLookup>,
     cancellation: CancellationToken,
     runtime: tokio::runtime::Handle,
+    mode: super::XorbReadMode,
 ) -> (mpsc::Receiver<Result<Bytes>>, ReconstructionWork) {
     let (send, receive) = mpsc::channel(OUTPUT_CHANNEL_DEPTH);
     let work = Box::pin(async move {
@@ -90,6 +100,7 @@ fn start_range(
                 },
                 lookup.as_ref(),
                 &cancellation,
+                mode,
             )
             .await;
         let closed = match lookup {
@@ -261,6 +272,7 @@ mod tests {
         time::Duration,
     };
 
+    use crab_cache_store::XorbReadMode;
     use crab_coordination::read_retention::{ReadRetentionLease, RetainedReadRoot};
     use crab_coordination::read_retention_runtime::ReadRetentionSession;
     use futures_util::StreamExt as _;
@@ -294,6 +306,7 @@ mod tests {
             None,
             cancellation.clone(),
             tokio::runtime::Handle::current(),
+            XorbReadMode::SelectiveCdn,
         );
         let worker = tokio::spawn(work);
         wait_for_queued_bytes(&receive).await;
@@ -347,6 +360,7 @@ mod tests {
                 None,
                 cancellation.clone(),
                 tokio::runtime::Handle::current(),
+                XorbReadMode::SelectiveCdn,
             );
             let worker = tokio::spawn(work);
             wait_for_queued_bytes(&receive).await;

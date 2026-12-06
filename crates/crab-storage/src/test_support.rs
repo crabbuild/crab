@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use futures_util::stream::BoxStream;
@@ -63,6 +63,9 @@ pub struct CountingObjectStore {
     heads: AtomicUsize,
     ranges: AtomicUsize,
     full: AtomicUsize,
+    response_bytes: AtomicU64,
+    metered_prefix: std::sync::Mutex<Option<Path>>,
+    metered_response_bytes: AtomicU64,
     puts: AtomicUsize,
     multipart_starts: AtomicUsize,
     body_reads_enabled: AtomicBool,
@@ -80,6 +83,9 @@ impl CountingObjectStore {
             heads: AtomicUsize::new(0),
             ranges: AtomicUsize::new(0),
             full: AtomicUsize::new(0),
+            response_bytes: AtomicU64::new(0),
+            metered_prefix: std::sync::Mutex::new(None),
+            metered_response_bytes: AtomicU64::new(0),
             puts: AtomicUsize::new(0),
             multipart_starts: AtomicUsize::new(0),
             body_reads_enabled: AtomicBool::new(true),
@@ -139,6 +145,26 @@ impl CountingObjectStore {
         }
     }
 
+    /// Sum of declared ranges in successful body responses, excluding HEAD.
+    #[must_use]
+    pub fn response_bytes(&self) -> u64 {
+        self.response_bytes.load(Ordering::Acquire)
+    }
+
+    /// Track successful body response ranges for a selected object family.
+    pub fn meter_prefix(&self, prefix: Path) {
+        *self
+            .metered_prefix
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(prefix);
+    }
+
+    /// Sum object response ranges for the metered prefix since reset.
+    #[must_use]
+    pub fn metered_response_bytes(&self) -> u64 {
+        self.metered_response_bytes.load(Ordering::Acquire)
+    }
+
     /// Return all observed requests in call order.
     #[must_use]
     pub fn requests(&self) -> Vec<ObjectReadRequest> {
@@ -164,6 +190,8 @@ impl CountingObjectStore {
         self.heads.store(0, Ordering::Release);
         self.ranges.store(0, Ordering::Release);
         self.full.store(0, Ordering::Release);
+        self.response_bytes.store(0, Ordering::Release);
+        self.metered_response_bytes.store(0, Ordering::Release);
         self.puts.store(0, Ordering::Release);
         self.multipart_starts.store(0, Ordering::Release);
         self.requests.lock().map_or_else(
@@ -257,7 +285,22 @@ impl ObjectStore for CountingObjectStore {
                 source: Box::new(std::io::Error::other("object body reads disabled by test")),
             });
         }
-        self.inner.get_opts(location, options).await
+        let result = self.inner.get_opts(location, options).await?;
+        if kind != ObjectReadKind::Head {
+            let bytes = result.range.end - result.range.start;
+            self.response_bytes.fetch_add(bytes, Ordering::AcqRel);
+            if self
+                .metered_prefix
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|prefix| location.prefix_matches(prefix))
+            {
+                self.metered_response_bytes
+                    .fetch_add(bytes, Ordering::AcqRel);
+            }
+        }
+        Ok(result)
     }
 
     fn delete_stream(
@@ -327,6 +370,7 @@ mod tests {
                 full: 1,
             }
         );
+        assert_eq!(store.response_bytes(), 8);
         assert_eq!(
             store
                 .requests()

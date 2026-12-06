@@ -11,7 +11,11 @@ import {
   SearchIcon,
 } from "@primer/octicons-react";
 import { lazy, Suspense, useState } from "react";
-import { IndexPreparing } from "./indexed-rows";
+import {
+  IndexPreparing,
+  preparationPoll,
+  type PendingPreparation,
+} from "./preparation";
 import type { FilterKind } from "./model";
 
 const Histogram = lazy(() =>
@@ -49,7 +53,7 @@ type Ready = {
   truncated: boolean;
   columns: Column[];
 };
-type Profile = { state: "pending" } | Ready;
+type Profile = PendingPreparation | Ready;
 
 function columnTypes(column: Column) {
   return (Object.keys(TYPES) as Kind[]).filter(
@@ -316,7 +320,7 @@ export function SplitProfile({
   config,
   split,
   selected,
-  needsSignIn,
+  csrf,
   columnHref,
   filterHref,
 }: {
@@ -325,7 +329,7 @@ export function SplitProfile({
   config: string;
   split: string;
   selected: string | null;
-  needsSignIn: boolean;
+  csrf: string;
   columnHref: (index: number) => string;
   filterHref: (name: string, kind: FilterKind) => string;
 }) {
@@ -333,7 +337,10 @@ export function SplitProfile({
     endpoint(repo, "datasets/profile", { rev, config, split }),
     repo.id,
     undefined,
-    { interval: (result) => (result.state === "pending" ? 5_000 : null) },
+    {
+      interval: (result) =>
+        result.state === "pending" ? preparationPoll(result) : null,
+    },
   );
   return (
     <Result state={state} timingLabel="Split profile">
@@ -341,7 +348,12 @@ export function SplitProfile({
         data.state === "pending" ? (
           <IndexPreparing
             onRetry={state.retry}
-            needsSignIn={needsSignIn}
+            repo={repo}
+            rev={rev}
+            config={config}
+            split={split}
+            csrf={csrf}
+            job={data.job}
             profile
           />
         ) : data.commit === rev &&

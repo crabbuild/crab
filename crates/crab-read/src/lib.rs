@@ -32,6 +32,8 @@ mod upload_pack;
 pub mod upload_pack_wire;
 
 #[cfg(feature = "hydration")]
+pub use crab_cache_store::VerifiedXorbCache;
+#[cfg(feature = "hydration")]
 pub use error::ReconstructionError;
 pub use error::{ReadError, Result};
 #[cfg(feature = "hydration")]
@@ -40,8 +42,9 @@ pub use fetch_admission::{
 };
 #[cfg(feature = "hydration")]
 pub use hydrator::{
-    ArtifactPointer, CapturedArtifact, FileChunkPage, ReadRuntimeBuilder, ReadStoreLayout,
-    ReconstructionStream, ReconstructionWork, ShardHydrator, verify_reconstruction_stream,
+    ArtifactPointer, CapturedArtifact, FileChunkPage, ProjectedArtifact, ProjectionSession,
+    ReadRuntimeBuilder, ReadStoreLayout, ReconstructionStream, ReconstructionWork, ShardHydrator,
+    verify_reconstruction_stream,
 };
 #[cfg(feature = "hydration")]
 pub use integrity::{verify_catalog_file_recipe, verify_origin_recipe};

@@ -136,3 +136,69 @@ pub(crate) async fn publish_history(
         .unwrap();
     head
 }
+
+/// Prepare and upload one native fixture using the repository's content catalog.
+pub(crate) async fn stage_native_file(
+    layout: &StoreLayout<Store>,
+    input: &std::path::Path,
+    scratch: &std::path::Path,
+) -> (Vec<u8>, PointerCatalog) {
+    use crab_remote::prepare::{HydratedSource, NativeSource, prepare_native_content};
+
+    let size = input.metadata().unwrap().len();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (content, mut pointers) = prepare_native_content(
+        &[NativeSource::Hydrated(HydratedSource {
+            path: input.to_owned(),
+            descriptor: None,
+            size,
+            expected_hash: None,
+        })],
+        scratch,
+        size + 16 * 1024 * 1024,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let catalog = content.pointer_catalog();
+    let mut directories = vec![scratch.to_owned()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                directories.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "xorb")
+            {
+                let hash = path.file_stem().unwrap().to_str().unwrap();
+                let bytes = tokio::fs::read(&path).await.unwrap();
+                assert_eq!(
+                    blake3::hash(&bytes).to_hex().as_str(),
+                    catalog.xorbs()[hash].body_digest()
+                );
+                layout
+                    .store()
+                    .put(&layout.xorb_path(hash), bytes.into())
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    assert_eq!(content.shards().len(), 1);
+    let hash = catalog.shards().keys().next().unwrap();
+    let body = tokio::fs::read(scratch.join("native-shard-0"))
+        .await
+        .unwrap();
+    assert_eq!(
+        blake3::hash(&body).as_bytes(),
+        content.shards()[0].body_hash()
+    );
+    layout
+        .store()
+        .put(&layout.shard_path(hash), body.into())
+        .await
+        .unwrap();
+    (pointers.remove(0), catalog.clone())
+}

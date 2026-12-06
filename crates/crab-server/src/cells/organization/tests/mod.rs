@@ -45,6 +45,184 @@ async fn bootstrap(client: &CellClient, id: Uuid, owner: Uuid) -> Organization {
     };
     record
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dataset_admission_isolates_organizations_and_recovers_expired_claims() {
+    use super::dataset_admission::{Expire, Release, Reserve};
+    use crate::cells::repository::dataset_jobs::{
+        Admit, Advance, Claim, ClaimRequest, FenceTicket, LeaseUpdate, Scope, Split, Target, Update,
+    };
+
+    let local = tempfile::tempdir().unwrap();
+    let address = "127.0.0.1:8788".parse().unwrap();
+    let node = runtime::test_node(local.path(), address).await;
+    let first = Uuid::now_v7();
+    let second = Uuid::now_v7();
+    bootstrap(&node.client, first, Uuid::now_v7()).await;
+    bootstrap(&node.client, second, Uuid::now_v7()).await;
+    let target = || Target {
+        scope: Scope {
+            repository: Uuid::now_v7(),
+            ownership_epoch: 1,
+            placement_generation: 1,
+        },
+        split: Split {
+            commit: "a".repeat(40),
+            config: "default".into(),
+            split: "train".into(),
+        },
+    };
+    let held = target();
+    let waiting = target();
+    let other = target();
+    for target in [&held, &waiting, &other] {
+        node.client
+            .initialize(target.scope.repository)
+            .await
+            .unwrap();
+        assert!(
+            node.client
+                .command::<Admit>(target.scope.repository, identity(), target.clone())
+                .await
+                .unwrap()
+                .output
+        );
+    }
+    let receipt = identity();
+    let reserve = || {
+        node.client
+            .command::<Reserve>(Address::Organization(first), receipt, held.clone())
+    };
+    let ticket = reserve().await.unwrap().output.unwrap();
+    assert_eq!(reserve().await.unwrap().output, Some(ticket.clone()));
+    assert!(
+        write::<Reserve>(&node.client, first, waiting.clone())
+            .await
+            .is_none()
+    );
+    let isolated = write::<Reserve>(&node.client, second, other.clone())
+        .await
+        .unwrap();
+    let first_claim = node
+        .client
+        .command::<Claim>(
+            held.scope.repository,
+            identity(),
+            ClaimRequest {
+                target: held.clone(),
+                ticket: Some(ticket.clone()),
+            },
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert!(
+        node.client
+            .command::<Claim>(
+                other.scope.repository,
+                identity(),
+                ClaimRequest {
+                    target: other.clone(),
+                    ticket: Some(isolated.clone()),
+                }
+            )
+            .await
+            .unwrap()
+            .output
+            .is_some()
+    );
+
+    stop(node.node).await;
+    let restarted = runtime::test_node(local.path(), address).await;
+    assert!(
+        write::<Reserve>(&restarted.client, first, waiting.clone())
+            .await
+            .is_none()
+    );
+    write::<Expire>(&restarted.client, first, ()).await;
+    let next = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            if let Some(next) = write::<Reserve>(&restarted.client, first, waiting.clone()).await {
+                break next;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("native alarm must fence the repository before returning capacity");
+    assert_eq!(next.generation, ticket.generation + 1);
+    assert!(
+        !restarted
+            .client
+            .command::<Advance>(
+                held.scope.repository,
+                identity(),
+                LeaseUpdate {
+                    target: held.clone(),
+                    attempt: first_claim.attempt,
+                    update: Update::Renew,
+                }
+            )
+            .await
+            .unwrap()
+            .output
+    );
+    assert!(
+        restarted
+            .client
+            .command::<Claim>(
+                held.scope.repository,
+                identity(),
+                ClaimRequest {
+                    target: held.clone(),
+                    ticket: Some(ticket.clone()),
+                }
+            )
+            .await
+            .unwrap()
+            .output
+            .is_none()
+    );
+    write::<Release>(&restarted.client, first, ticket).await;
+    assert!(
+        write::<Reserve>(&restarted.client, first, held.clone())
+            .await
+            .is_none()
+    );
+    assert!(
+        write::<Reserve>(&restarted.client, second, target())
+            .await
+            .is_none()
+    );
+
+    // An uncertain admission may reach the Repository Cell after its tenant
+    // ticket was returned. Fencing a ticket before attachment rejects it too.
+    restarted
+        .client
+        .command::<FenceTicket>(waiting.scope.repository, identity(), next.clone())
+        .await
+        .unwrap();
+    write::<Release>(&restarted.client, first, next.clone()).await;
+    assert!(
+        restarted
+            .client
+            .command::<Claim>(
+                waiting.scope.repository,
+                identity(),
+                ClaimRequest {
+                    target: waiting,
+                    ticket: Some(next),
+                }
+            )
+            .await
+            .unwrap()
+            .output
+            .is_none()
+    );
+    stop(restarted.node).await;
+}
+
 async fn join(
     client: &CellClient,
     id: Uuid,

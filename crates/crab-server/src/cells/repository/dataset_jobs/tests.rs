@@ -1,0 +1,198 @@
+use cellar::sdk::ShutdownMode;
+
+use super::*;
+use crate::{app, cells::runtime};
+
+pub(in crate::cells::repository) struct ExpireLease;
+
+impl Mutation for ExpireLease {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 59022;
+    type Input = Target;
+    type Output = ();
+
+    fn execute(context: &mut Transaction<'_>, target: Target) -> Result<MutationResult<()>> {
+        let key = target.key()?;
+        let mut job = context.document::<Job>(&key)?.unwrap();
+        assert!(matches!(job.state, State::Leased(_)));
+        job.save(context, &key, State::Leased(context.now_ms()))?;
+        Ok(MutationResult::Success(()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn preparation_claim_survives_restart_and_fences_the_expired_worker() {
+    let local = tempfile::tempdir().unwrap();
+    let address = "127.0.0.1:8788".parse().unwrap();
+    let node = runtime::test_node(local.path(), address).await;
+    let repository = Uuid::now_v7();
+    node.client.initialize(repository).await.unwrap();
+    let target = Target {
+        scope: Scope {
+            repository,
+            ownership_epoch: 1,
+            placement_generation: 1,
+        },
+        split: Split {
+            commit: "a".repeat(40),
+            config: "default".into(),
+            split: "train".into(),
+        },
+    };
+    assert!(
+        node.client
+            .command::<Admit>(
+                repository,
+                app::mutation_identity().unwrap(),
+                target.clone()
+            )
+            .await
+            .unwrap()
+            .output
+    );
+    let claim = || {
+        node.client.command::<Claim>(
+            repository,
+            app::mutation_identity().unwrap(),
+            ClaimRequest {
+                target: target.clone(),
+                ticket: None,
+            },
+        )
+    };
+    let (first, second) = tokio::join!(claim(), claim());
+    let held = [first.unwrap().output, second.unwrap().output];
+    assert_eq!(
+        held.into_iter()
+            .flatten()
+            .map(|claim| claim.attempt)
+            .collect::<Vec<_>>(),
+        [1]
+    );
+    let page = |tag, end| CheckpointPage {
+        artifact: Artifact {
+            digest: [tag; 32],
+            bytes: 100,
+        },
+        shards: 1,
+        end,
+    };
+    let record = |ordinal, page| Update::Checkpoint {
+        total_shards: 2,
+        ordinal,
+        page,
+    };
+    let advance = |update| {
+        node.client.command::<Advance>(
+            repository,
+            app::mutation_identity().unwrap(),
+            LeaseUpdate {
+                target: target.clone(),
+                attempt: 1,
+                update,
+            },
+        )
+    };
+    assert!(advance(record(1, page(2, 50))).await.is_err());
+    assert!(advance(record(0, page(1, 50))).await.unwrap().output);
+    assert!(advance(record(0, page(1, 50))).await.unwrap().output);
+    assert!(advance(record(0, page(2, 50))).await.is_err());
+    node.client
+        .command::<ExpireLease>(
+            repository,
+            app::mutation_identity().unwrap(),
+            target.clone(),
+        )
+        .await
+        .unwrap();
+    runtime::finish_shutdown(node.node.shutdown(ShutdownMode::Preserve).await.unwrap()).unwrap();
+
+    let restarted = runtime::test_node(local.path(), address).await;
+    let queued = restarted
+        .client
+        .query::<Due>(repository, None, target.scope)
+        .await
+        .unwrap();
+    let recovered = queued.output.unwrap();
+    assert_eq!(target.key().unwrap(), recovered.key().unwrap());
+    let next = restarted
+        .client
+        .command::<Claim>(
+            repository,
+            app::mutation_identity().unwrap(),
+            ClaimRequest {
+                target: recovered,
+                ticket: None,
+            },
+        )
+        .await
+        .unwrap();
+    let next = next.output.unwrap();
+    let mut progress = Progress::new(2).unwrap();
+    progress.append(&page(1, 50)).unwrap();
+    assert_eq!(next.attempt, 2);
+    assert_eq!(next.progress, Some(progress));
+    let checkpoints = |attempt, start| {
+        restarted.client.query::<Checkpoints>(
+            repository,
+            None,
+            CheckpointQuery {
+                target: target.clone(),
+                attempt,
+                start,
+            },
+        )
+    };
+    assert!(checkpoints(1, 0).await.unwrap().output.is_none());
+    assert_eq!(
+        checkpoints(2, 0).await.unwrap().output.unwrap(),
+        [page(1, 50)]
+    );
+    assert!(checkpoints(2, 1).await.unwrap().output.unwrap().is_empty());
+
+    let advance = |attempt, update| {
+        restarted.client.command::<Advance>(
+            repository,
+            app::mutation_identity().unwrap(),
+            LeaseUpdate {
+                target: target.clone(),
+                attempt,
+                update,
+            },
+        )
+    };
+    let publish = |progress| Update::PublishSharded {
+        progress,
+        root: Artifact {
+            digest: [3; 32],
+            bytes: 100,
+        },
+        equality: None,
+    };
+    assert!(!advance(1, record(1, page(9, 75))).await.unwrap().output);
+    assert!(advance(2, publish(progress)).await.is_err());
+    assert!(advance(2, record(1, page(2, 100))).await.unwrap().output);
+    let mut wrong = progress;
+    wrong.append(&page(9, 100)).unwrap();
+    assert!(advance(2, publish(wrong)).await.is_err());
+    progress.append(&page(2, 100)).unwrap();
+    assert!(!advance(1, publish(progress)).await.unwrap().output);
+    assert!(advance(2, publish(progress)).await.unwrap().output);
+    let ready = restarted
+        .client
+        .query::<Get>(repository, None, target)
+        .await
+        .unwrap();
+    assert!(matches!(
+        ready.output,
+        Some(Status::Complete(Receipt::Sharded { rows: 100, .. }))
+    ));
+    runtime::finish_shutdown(
+        restarted
+            .node
+            .shutdown(ShutdownMode::Preserve)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+}

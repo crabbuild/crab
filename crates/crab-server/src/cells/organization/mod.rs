@@ -18,6 +18,7 @@ pub(crate) const MAX_VERSION: u64 = 9_007_199_254_740_991;
 
 pub(crate) mod automation;
 mod commands;
+pub(crate) mod dataset_admission;
 pub(crate) mod development;
 pub(crate) mod discovery;
 mod invitations;
@@ -207,6 +208,17 @@ fn record(context: &Transaction<'_>) -> Result<Option<Organization>> {
             })
         })
         .transpose()
+}
+
+pub(in crate::cells) fn schedule_alarm(context: &Transaction<'_>) -> Result<()> {
+    let deadline = [
+        projects::next_recovery(context)?,
+        dataset_admission::next_wake(context)?,
+    ]
+    .into_iter()
+    .flatten()
+    .min();
+    context.set_alarm(deadline)
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -452,6 +464,19 @@ pub(in crate::cells) fn authorize(
     mutation: bool,
     input: &Value,
 ) -> Result<()> {
+    #[cfg(test)]
+    if mutation && operation == dataset_admission::Expire::ID {
+        return Ok(());
+    }
+    if mutation
+        && matches!(
+            operation,
+            dataset_admission::Reserve::ID | dataset_admission::Release::ID
+        )
+    {
+        // Only the internal dataset dispatcher and recovery issue these commands.
+        return Ok(());
+    }
     // Repository authorization and private binding use a typed, bounded read.
     // The private result contains only matching team IDs and the current owner bit.
     if !mutation && operation == teams::GetRepositoryTeamAccess::ID {
@@ -781,6 +806,16 @@ pub(in crate::cells) fn dispatch_mutation(
     input: Value,
 ) -> Result<MutationResult<Value>> {
     match operation {
+        #[cfg(test)]
+        dataset_admission::Expire::ID => {
+            invoke_mutation::<dataset_admission::Expire>(context, input)
+        }
+        dataset_admission::Reserve::ID => {
+            invoke_mutation::<dataset_admission::Reserve>(context, input)
+        }
+        dataset_admission::Release::ID => {
+            invoke_mutation::<dataset_admission::Release>(context, input)
+        }
         #[cfg(test)]
         projects::tests::WithoutProjects::ID => {
             invoke_mutation::<projects::tests::WithoutProjects>(context, input)

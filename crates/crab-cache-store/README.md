@@ -111,6 +111,11 @@ do not publish any local placement metadata. Hydration's
 `get_xorb_chunks_without_install` reads a bounded complete body and installs
 no duplicate full xorb; decoded-range caching belongs to `crab-read`'s runtime.
 
+`XorbReadMode::ReadOnlyRanges` verifies the xorb identity from its footer and
+chunk metadata, then reads and authenticates the selected payload spans. The
+mode keeps high-coverage reads on the same range path and leaves full-xorb
+installation to other read modes.
+
 ### Choose the metadata contract
 
 | API/request | Metadata authority |
@@ -163,6 +168,11 @@ read result.
 Hash-table/queue allocation slack is separate bounded bookkeeping;
 this is not a whole-process RSS or reconstruction-memory limit. Caller-owned
 results, transient decode buffers, and queued work need their own admission.
+
+Separate store instances can share a `VerifiedXorbCache` with one aggregate
+budget. The caller binds the namespace to the repository and storage authority.
+Cache hits still pass the requesting store's read admission, and a cancelled
+fill leaves later callers free to fetch the range.
 
 `CacheConfig` controls service URL, cache/dedup mode, push warming, and TLS or
 client-authentication material. The `remote-client` feature is required when a

@@ -1,0 +1,431 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+
+use super::{parquet::GroupQuery, *};
+use crate::api::{dataset_timing::Phase, decode_hex};
+
+const SOURCE_BUDGET: u64 = 32 * 1024 * 1024;
+const METADATA_BUDGET: u64 = 24 * 1024 * 1024;
+const RANGE_BUDGET: usize = 96;
+const METADATA_OBJECT_BUDGET: usize = 48;
+const GROUP_BUDGET: usize = 16;
+const RESPONSE_BYTES: usize = 4 * 1024 * 1024 - 1024;
+const CURSOR_TTL: u64 = 15 * 60;
+
+pub(in crate::api::datasets) struct Query {
+    pub(in crate::api::datasets) offset: Option<u64>,
+    pub(in crate::api::datasets) columns: Option<String>,
+    pub(in crate::api::datasets) cursor: Option<String>,
+    pub(in crate::api::datasets) length: usize,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Cursor {
+    query: [u8; 32],
+    offset: u64,
+    expires: u64,
+}
+
+struct ReadBudget {
+    bytes: u64,
+    ranges: usize,
+    groups: usize,
+    metadata: u64,
+    metadata_objects: usize,
+}
+
+impl Default for ReadBudget {
+    fn default() -> Self {
+        Self {
+            bytes: SOURCE_BUDGET,
+            ranges: RANGE_BUDGET,
+            groups: GROUP_BUDGET,
+            metadata: METADATA_BUDGET,
+            metadata_objects: METADATA_OBJECT_BUDGET,
+        }
+    }
+}
+
+impl ReadBudget {
+    fn metadata(&mut self, artifact: &Artifact) -> Result<(), Problem> {
+        self.metadata = self
+            .metadata
+            .checked_sub(artifact.bytes)
+            .ok_or(Problem::Budget)?;
+        self.metadata_objects = self
+            .metadata_objects
+            .checked_sub(1)
+            .ok_or(Problem::Budget)?;
+        Ok(())
+    }
+
+    fn group(&mut self, fields: usize) -> Result<(), Problem> {
+        self.groups = self.groups.checked_sub(1).ok_or(Problem::Budget)?;
+        self.ranges = self.ranges.checked_sub(fields).ok_or(Problem::Budget)?;
+        Ok(())
+    }
+}
+
+struct Projection {
+    selected: Vec<usize>,
+    read: Vec<usize>,
+    predicate: Option<(usize, i64)>,
+}
+
+impl Projection {
+    fn query(
+        root: &Root,
+        columns: Option<&str>,
+        selection: rows::Selection,
+    ) -> Result<Self, Problem> {
+        let schema = &root.schema;
+        let selected: Vec<usize> = match columns {
+            Some(columns) if !columns.is_empty() && columns.len() <= 1024 => columns
+                .split(',')
+                .map(|value| {
+                    let id = value
+                        .parse::<u32>()
+                        .map_err(|_| input("Pass comma-separated dataset field IDs"))?;
+                    schema
+                        .fields
+                        .iter()
+                        .position(|field| field.id == id)
+                        .ok_or_else(|| input("Projection contains an unknown dataset field ID"))
+                })
+                .collect::<Result<_, _>>()?,
+            Some(_) => return Err(input("Pass comma-separated dataset field IDs")),
+            None => (0..schema.fields.len()).collect(),
+        };
+        if selected.iter().collect::<HashSet<_>>().len() != selected.len() {
+            return Err(input("Projection contains duplicate dataset field IDs"));
+        }
+        let predicate = match selection {
+            rows::Selection::Rows => None,
+            rows::Selection::Filter {
+                column,
+                op: rows::Operator::Eq,
+                value,
+            } => {
+                let field = schema
+                    .fields
+                    .iter()
+                    .position(|field| Some(field.id) == schema.equality && field.name == column)
+                    .ok_or(Problem::Capability)?;
+                let value = match value {
+                    Value::String(value) => value.parse::<i64>().ok(),
+                    value => value.as_i64(),
+                }
+                .ok_or_else(|| input("The indexed field requires a signed 64-bit integer"))?;
+                Some((field, value))
+            }
+            _ => return Err(Problem::Capability),
+        };
+        let mut read = selected.clone();
+        if let Some((field, _)) = predicate
+            && !read.contains(&field)
+        {
+            read.push(field);
+        }
+        Ok(Self {
+            selected,
+            read,
+            predicate,
+        })
+    }
+
+    fn accepts(&self, bounds: Option<Bounds>) -> bool {
+        self.predicate
+            .is_none_or(|(_, value)| bounds.is_some_and(|bounds| bounds.includes(value)))
+    }
+
+    fn digest(
+        &self,
+        repo: &Repository,
+        key: &index::Key,
+        artifact: &Artifact,
+    ) -> Result<[u8; 32], Error> {
+        let parts = (&key.config, &key.split, &self.selected, self.predicate);
+        let mut hash = blake3::Hasher::new();
+        hash.update(repo.id.as_bytes());
+        hash.update(&repo.ownership_epoch.to_be_bytes());
+        hash.update(key.commit.as_bytes());
+        hash.update(&artifact.digest);
+        hash.update(&serde_json::to_vec(&parts)?);
+        Ok(*hash.finalize().as_bytes())
+    }
+}
+
+fn cursor_clock() -> Result<u64, Problem> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .map_err(|_| input("Dataset cursor clock is unavailable"))
+}
+
+fn cursor_signature(key: &[u8; 32], bytes: &[u8]) -> blake3::Hash {
+    let mut signature = blake3::Hasher::new_keyed(key);
+    signature.update(b"crab.dataset.parquet-cursor.v1\0");
+    signature.update(bytes);
+    signature.finalize()
+}
+
+fn cursor_offset(key: &[u8; 32], query: [u8; 32], token: &str) -> Result<u64, Problem> {
+    let invalid = || input("Invalid dataset continuation");
+    if token.len() > 768 {
+        return Err(invalid());
+    }
+    let (payload, signature) = token.split_once('.').ok_or_else(invalid)?;
+    let payload = decode_hex(payload)?;
+    let signature = blake3::Hash::from_hex(signature).map_err(|_| invalid())?;
+    if signature != cursor_signature(key, &payload) {
+        return Err(invalid());
+    }
+    let cursor: Cursor = serde_json::from_slice(&payload).map_err(|_| invalid())?;
+    if cursor.expires <= cursor_clock()? || cursor.query != query {
+        return Err(invalid());
+    }
+    Ok(cursor.offset)
+}
+
+fn cursor_token(key: &[u8; 32], query: [u8; 32], offset: u64) -> Result<String, Problem> {
+    let cursor = Cursor {
+        query,
+        offset,
+        expires: cursor_clock()?.saturating_add(CURSOR_TTL),
+    };
+    let bytes = serde_json::to_vec(&cursor).map_err(Error::from)?;
+    Ok(format!(
+        "{}.{}",
+        representation::encode_hex(&bytes),
+        cursor_signature(key, &bytes)
+    ))
+}
+
+pub(in crate::api::datasets) async fn read(
+    reader: &source::Reader<'_>,
+    key: &index::Key,
+    artifact: &Artifact,
+    selection: rows::Selection,
+    query: Query,
+) -> Result<Response, Problem> {
+    let source::Reader { server, repo, .. } = *reader;
+    let cache = &server.dataset_indexes.sharded;
+    let index_timing = Phase::Index.start(reader.timing);
+    let mut budget = ReadBudget::default();
+    budget.metadata(artifact)?;
+    let root: Root = cache.json(repo, artifact, ROOT_BYTES).await?;
+    root.schema.validate()?;
+    check_pages(&root)?;
+    let projection = Projection::query(&root, query.columns.as_deref(), selection)?;
+    let digest = projection.digest(repo, key, artifact)?;
+    let offset = match (query.cursor.as_deref(), query.offset) {
+        (Some(cursor), None) => cursor_offset(&server.cursor_key, digest, cursor)?,
+        (None, offset) => offset.unwrap_or(0),
+        _ => return Err(input("Pass a dataset offset or continuation")),
+    };
+    drop(index_timing);
+    let mut result = PageResult {
+        rows: Vec::new(),
+        next: None,
+        bytes: RESPONSE_BYTES,
+    };
+    read_pages(
+        reader,
+        &root,
+        &projection,
+        offset,
+        query.length,
+        &mut result,
+        &mut budget,
+    )
+    .await?;
+    let cursor = result
+        .next
+        .map(|offset| cursor_token(&server.cursor_key, digest, offset))
+        .transpose()?;
+    Ok(no_store(Json(json!({
+        "commit": key.commit.to_string(), "config": key.config, "split": key.split,
+        "rows": result.rows, "next_offset": result.next, "next_cursor": cursor,
+    }))))
+}
+
+fn check_pages(root: &Root) -> Result<(), Error> {
+    if root.pages.is_empty() || root.pages.len() > inventory::MAX_PAGES {
+        return Err(Error::Invalid);
+    }
+    let mut end = 0;
+    for page in &root.pages {
+        if page.start != end || page.end <= end {
+            return Err(Error::Invalid);
+        }
+        end = page.end;
+    }
+    if end != root.rows {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+struct PageResult {
+    rows: Vec<rows::Row>,
+    next: Option<u64>,
+    bytes: usize,
+}
+
+async fn read_pages(
+    reader: &source::Reader<'_>,
+    root: &Root,
+    projection: &Projection,
+    offset: u64,
+    length: usize,
+    result: &mut PageResult,
+    budget: &mut ReadBudget,
+) -> Result<(), Problem> {
+    let cache = &reader.server.dataset_indexes.sharded;
+    let first_page = root.pages.partition_point(|page| page.end <= offset);
+    for page in &root.pages[first_page..] {
+        if !projection.accepts(page.bounds) {
+            continue;
+        }
+        let index_timing = Phase::Index.start(reader.timing);
+        budget.metadata(&page.artifact)?;
+        let shards: Vec<Shard> = cache.json(reader.repo, &page.artifact, PAGE_BYTES).await?;
+        let mut end = page.start;
+        if shards.is_empty() || shards.len() > inventory::MAX_SHARDS_PER_PAGE {
+            return Err(Error::Invalid.into());
+        }
+        for shard in &shards {
+            if shard.start != end || shard.end <= end {
+                return Err(Error::Invalid.into());
+            }
+            end = shard.end;
+        }
+        if end != page.end {
+            return Err(Error::Invalid.into());
+        }
+        drop(index_timing);
+        let first_shard = shards.partition_point(|shard| shard.end <= offset);
+        for shard in &shards[first_shard..] {
+            if !projection.accepts(shard.bounds) {
+                continue;
+            }
+            load_shard(
+                reader,
+                &root.schema,
+                shard,
+                projection,
+                offset,
+                length,
+                result,
+                budget,
+            )
+            .await?;
+            if result.next.is_some() {
+                return Ok(());
+            }
+            if projection.predicate.is_none()
+                && result.rows.len() == length
+                && shard.end < root.rows
+            {
+                result.next = Some(shard.end);
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn load_shard(
+    reader: &source::Reader<'_>,
+    schema: &Schema,
+    shard: &Shard,
+    projection: &Projection,
+    offset: u64,
+    length: usize,
+    result: &mut PageResult,
+    budget: &mut ReadBudget,
+) -> Result<(), Problem> {
+    let cache = &reader.server.dataset_indexes.sharded;
+    let index_timing = Phase::Index.start(reader.timing);
+    budget.metadata(&shard.artifact)?;
+    let verified: VerifiedShard = cache
+        .json(reader.repo, &shard.artifact, SHARD_BYTES)
+        .await?;
+    budget.metadata(&verified.footer)?;
+    let bytes = cache
+        .read(reader.repo, &verified.footer, parquet::MAX_FOOTER)
+        .await?;
+    let mut source = source::Source::resolve(reader.data, &shard.path).await?;
+    let mut hash = shard_identity(schema)?;
+    hash.update(source.metadata.oid.as_bytes());
+    let count = verified.validate(hash.finalize(), source.size)?;
+    if count != shard.end - shard.start {
+        return Err(Error::Invalid.into());
+    }
+    let footer = parquet::Footer::parse(&bytes, source.size, schema)?;
+    if footer.groups().len() != verified.groups.len() {
+        return Err(Error::Invalid.into());
+    }
+    drop(index_timing);
+
+    let start = offset.saturating_sub(shard.start);
+    let first_group = verified.groups.partition_point(|group| group.end <= start);
+    let mut end = if first_group == 0 {
+        0
+    } else {
+        verified.groups[first_group - 1].end
+    };
+    for (index, group) in verified.groups.iter().enumerate().skip(first_group) {
+        let base = shard.start + end;
+        if group.end - end != footer.groups()[index].num_rows() as u64 {
+            return Err(Error::Invalid.into());
+        }
+        end = group.end;
+        if !projection.accepts(group.bounds) {
+            continue;
+        }
+        budget.group(projection.read.len())?;
+        let loaded = footer
+            .read(
+                reader,
+                &mut source,
+                index,
+                &projection.read,
+                &mut budget.bytes,
+            )
+            .await?;
+        let query = GroupQuery {
+            offset,
+            base,
+            predicate: projection.predicate,
+            project: projection.selected.clone(),
+            length: length - result.rows.len(),
+            bytes: result.bytes,
+            full_response: result.bytes == RESPONSE_BYTES,
+        };
+        let schema = schema.clone();
+        let cancel_decode = reader.cancel.clone();
+        let page = Phase::Decode
+            .measure(reader.timing, async {
+                tokio::task::spawn_blocking(move || loaded.page(query, &schema, &cancel_decode))
+                    .await
+            })
+            .await
+            .map_err(Error::from)??;
+        result.bytes -= page.bytes;
+        result.rows.extend(page.rows);
+        if let Some(next) = page.next {
+            result.next = Some(next);
+            return Ok(());
+        }
+        if projection.predicate.is_none()
+            && result.rows.len() == length
+            && shard.start + end < shard.end
+        {
+            result.next = Some(shard.start + end);
+            return Ok(());
+        }
+    }
+    Ok(())
+}

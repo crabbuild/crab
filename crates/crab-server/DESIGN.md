@@ -444,6 +444,20 @@ configuration. Before opening either listener, startup acquires and releases
 one of 16 separate probe slots, so a missing conditional-write permission
 fails before the pod can become ready without competing with live transfers.
 
+Native dataset projections use their own eight fixed slots in the same
+coordination namespace. Each process limits its share using the effective CPU
+and memory budgets. A projection takes its slot before binding the retained
+catalog and holds it until range workers finish. Dataset pages also have an
+eight-page limit within shared bulk admission, leaving four bulk slots available
+to ordinary requests during dataset bursts.
+
+Interactive dataset sessions share at most 64 MiB of verified xorb range
+results per server. The reuse key binds the repository UUID, ownership epoch,
+placement generation, xorb identity, and chunk ranges. Preparation uses its
+own operation cache. Every interactive request still binds its committed
+pointer, retains the selected catalog, and rechecks repository access before
+returning the page.
+
 The implementation spreads this sequence across four owners:
 
 | Stage | Owner | Entry point |

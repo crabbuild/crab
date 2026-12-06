@@ -1,0 +1,858 @@
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::{CLASS, Mutation, MutationResult, Read, SqlValue, Transaction};
+use crate::cells::organization::dataset_admission::{Ticket, WORK_MS};
+use crate::cells::{Error, Result};
+
+const PREFIX: &str = "dataset-preparation/v1";
+const MAX_ACTIVE: u16 = 128;
+const MAX_ATTEMPTS: u32 = 5;
+const LEASE_MS: i64 = 60_000;
+pub(crate) const MAX_SHARDS: u32 = 16_384;
+pub(crate) const CHECKPOINT_SHARDS: u32 = 32;
+pub(crate) const MAX_CHECKPOINTS: u32 = 1024;
+const CHECKPOINT_READ_LIMIT: usize = 32;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub(crate) struct Scope {
+    pub repository: Uuid,
+    pub ownership_epoch: u32,
+    pub placement_generation: u64,
+}
+
+impl Scope {
+    fn job_key(self, id: &str) -> Result<String> {
+        if blake3::Hash::from_hex(id).is_err() || id.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return Err(Error::Invalid("Invalid dataset job ID"));
+        }
+        Ok(format!("{}/jobs/{id}", self.namespace()))
+    }
+
+    fn validate(self, context: &Transaction<'_>) -> Result<()> {
+        let identity = context.query(
+            "SELECT repository_uuid FROM repository_identity WHERE singleton=1",
+            &[],
+        )?;
+        if self.placement_generation == 0
+            || identity.rows.as_slice()
+                != [vec![SqlValue::Blob(self.repository.as_bytes().to_vec())]]
+        {
+            return Err(Error::Invalid("Dataset job belongs to another repository"));
+        }
+        Ok(())
+    }
+
+    fn namespace(self) -> String {
+        format!(
+            "{PREFIX}/{}/{}",
+            self.ownership_epoch, self.placement_generation
+        )
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct Split {
+    pub commit: String,
+    pub config: String,
+    pub split: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct Target {
+    pub scope: Scope,
+    pub split: Split,
+}
+
+impl Target {
+    pub(crate) fn key(&self) -> Result<String> {
+        let split = &self.split;
+        if !gix_hash::ObjectId::from_hex(split.commit.as_bytes())
+            .is_ok_and(|id| !id.is_null() && id.to_string() == split.commit)
+            || [&split.config, &split.split].into_iter().any(|name| {
+                name.is_empty()
+                    || name.encode_utf16().count() > 100
+                    || name != name.trim()
+                    || name.chars().any(|c| c.is_ascii_control())
+            })
+        {
+            return Err(Error::Invalid("Invalid dataset split identity"));
+        }
+        let hash = blake3::derive_key("Crab dataset preparation v1", &serde_json::to_vec(self)?);
+        Ok(format!(
+            "{}/jobs/{}",
+            self.scope.namespace(),
+            blake3::Hash::from_bytes(hash)
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DatasetJobState {
+    Queued,
+    Running,
+    Retrying,
+    Ready,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct DatasetJobProgress {
+    pub completed_shards: u32,
+    pub total_shards: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct DatasetJob {
+    pub id: String,
+    pub commit: String,
+    pub config: String,
+    pub split: String,
+    pub state: DatasetJobState,
+    pub attempt: u32,
+    pub progress: Option<DatasetJobProgress>,
+    pub retry_after_ms: Option<u32>,
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct Artifact {
+    pub digest: [u8; 32],
+    pub bytes: u64,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum Receipt {
+    Ready {
+        rows: u64,
+        index: Artifact,
+        profile: Artifact,
+        parquet: Option<Artifact>,
+    },
+    Sharded {
+        rows: u64,
+        root: Artifact,
+        equality: Option<u32>,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) enum Status {
+    Job(DatasetJob),
+    Complete(Receipt),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct CheckpointPage {
+    pub artifact: Artifact,
+    pub shards: u32,
+    pub end: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct Progress {
+    pub total_shards: u32,
+    pub shards: u32,
+    pub pages: u32,
+    pub rows: u64,
+    digest: [u8; 32],
+}
+
+impl Progress {
+    pub(crate) fn new(total_shards: u32) -> Result<Self> {
+        if !(1..=MAX_SHARDS).contains(&total_shards) {
+            return Err(Error::Invalid("Dataset shard count is outside its bounds"));
+        }
+        Ok(Self {
+            total_shards,
+            shards: 0,
+            pages: 0,
+            rows: 0,
+            digest: [0; 32],
+        })
+    }
+
+    pub(crate) fn append(&mut self, page: &CheckpointPage) -> Result<()> {
+        if self.pages >= MAX_CHECKPOINTS
+            || !(1..=CHECKPOINT_SHARDS).contains(&page.shards)
+            || page.shards > self.total_shards.saturating_sub(self.shards)
+            || page.end <= self.rows
+            || page.artifact.bytes == 0
+        {
+            return Err(Error::Invalid("Invalid dataset page checkpoint"));
+        }
+        let mut digest = blake3::Hasher::new_derive_key("Crab dataset checkpoint page v1");
+        digest.update(&self.digest);
+        digest.update(&page.artifact.digest);
+        digest.update(&page.artifact.bytes.to_le_bytes());
+        digest.update(&page.shards.to_le_bytes());
+        digest.update(&page.end.to_le_bytes());
+        self.digest = *digest.finalize().as_bytes();
+        self.rows = page.end;
+        self.shards += page.shards;
+        self.pages += 1;
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Claimed {
+    pub attempt: u32,
+    pub progress: Option<Progress>,
+    pub work_ms: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+enum State {
+    Queued(i64),
+    Leased(i64),
+    Complete(Receipt),
+    Cancelled,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Job {
+    target: Target,
+    attempt: u32,
+    #[serde(default)]
+    retry_floor: u32,
+    state: State,
+    #[serde(default)]
+    progress: Option<Progress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ticket: Option<Ticket>,
+}
+
+impl Job {
+    fn run_attempt(&self) -> u32 {
+        self.attempt.saturating_sub(self.retry_floor)
+    }
+
+    fn view(&self, context: &Transaction<'_>, key: &str) -> Result<DatasetJob> {
+        let (state, retry_after_ms, message) = match &self.state {
+            State::Queued(_) if self.attempt == self.retry_floor => {
+                (DatasetJobState::Queued, None, None)
+            }
+            State::Queued(time) => (
+                DatasetJobState::Retrying,
+                Some(
+                    u32::try_from(time.saturating_sub(context.now_ms()).max(0)).unwrap_or(u32::MAX),
+                ),
+                None,
+            ),
+            State::Leased(expires) if context.now_ms() >= *expires => {
+                (DatasetJobState::Retrying, Some(0), None)
+            }
+            State::Leased(_) => (DatasetJobState::Running, None, None),
+            State::Complete(Receipt::Failed { message }) => {
+                (DatasetJobState::Failed, None, Some(message.clone()))
+            }
+            State::Complete(_) => (DatasetJobState::Ready, None, None),
+            State::Cancelled => (DatasetJobState::Cancelled, None, None),
+        };
+        Ok(DatasetJob {
+            id: job_id(key)?.to_owned(),
+            commit: self.target.split.commit.clone(),
+            config: self.target.split.config.clone(),
+            split: self.target.split.split.clone(),
+            state,
+            attempt: self.run_attempt(),
+            progress: self.progress.map(|p| DatasetJobProgress {
+                completed_shards: p.shards,
+                total_shards: p.total_shards,
+            }),
+            retry_after_ms,
+            message,
+        })
+    }
+
+    fn holds_lease(&self, context: &Transaction<'_>, attempt: u32) -> bool {
+        self.attempt == attempt
+            && matches!(self.state, State::Leased(expires) if context.now_ms() < expires)
+    }
+
+    fn due(&self) -> Option<i64> {
+        match self.state {
+            State::Queued(time) | State::Leased(time) => Some(time),
+            State::Complete(_) | State::Cancelled => None,
+        }
+    }
+
+    fn due_key(&self, time: i64) -> Result<String> {
+        let key = self.target.key()?;
+        let id = job_id(&key)?;
+        Ok(format!(
+            "{}/due/{time:019}/{id}",
+            self.target.scope.namespace()
+        ))
+    }
+
+    fn save(&mut self, context: &Transaction<'_>, key: &str, state: State) -> Result<()> {
+        if let Some(time) = self.due() {
+            context.delete_document(&self.due_key(time)?)?;
+        }
+        if !matches!(state, State::Leased(_)) {
+            self.ticket = None;
+        }
+        self.state = state;
+        if let Some(time) = self.due() {
+            context.put_document(&self.due_key(time)?, &key)?;
+        }
+        context.put_document(key, self)
+    }
+
+    fn complete(&mut self, context: &Transaction<'_>, key: &str, receipt: Receipt) -> Result<()> {
+        self.retire(context, key, State::Complete(receipt))
+    }
+
+    fn retire(&mut self, context: &Transaction<'_>, key: &str, state: State) -> Result<()> {
+        let count_key = format!("{}/active", self.target.scope.namespace());
+        let remaining = context
+            .document::<u16>(&count_key)?
+            .and_then(|count| count.checked_sub(1))
+            .ok_or(Error::Invalid("Invalid active dataset job count"))?;
+        self.save(context, key, state)?;
+        context.put_document(&count_key, &remaining)
+    }
+
+    fn schedule(&mut self, context: &Transaction<'_>, key: &str) -> Result<bool> {
+        let count_key = format!("{}/active", self.target.scope.namespace());
+        let count = context.document::<u16>(&count_key)?.unwrap_or_default();
+        if count >= MAX_ACTIVE {
+            return Ok(false);
+        }
+        self.retry_floor = self.attempt;
+        self.save(context, key, State::Queued(context.now_ms()))?;
+        context.put_document(&count_key, &(count + 1))?;
+        Ok(true)
+    }
+}
+
+fn job_id(key: &str) -> Result<&str> {
+    key.rsplit_once('/')
+        .map(|(_, id)| id)
+        .ok_or(Error::Invalid("Invalid dataset job key"))
+}
+
+fn new_job(target: Target) -> Job {
+    Job {
+        target,
+        attempt: 0,
+        retry_floor: 0,
+        state: State::Cancelled,
+        progress: None,
+        ticket: None,
+    }
+}
+
+pub(crate) struct Get;
+
+impl Read for Get {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 490;
+    type Input = Target;
+    type Output = Option<Status>;
+
+    fn execute(context: &mut Transaction<'_>, target: Target) -> Result<Self::Output> {
+        target.scope.validate(context)?;
+        let key = target.key()?;
+        context
+            .document::<Job>(&key)?
+            .map(|job| match job.state {
+                State::Complete(Receipt::Failed { .. }) => job.view(context, &key).map(Status::Job),
+                State::Complete(receipt) => Ok(Status::Complete(receipt)),
+                _ => job.view(context, &key).map(Status::Job),
+            })
+            .transpose()
+    }
+}
+
+pub(crate) struct Admit;
+
+impl Mutation for Admit {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 490;
+    type Input = Target;
+    type Output = bool;
+
+    fn execute(context: &mut Transaction<'_>, target: Target) -> Result<MutationResult<bool>> {
+        target.scope.validate(context)?;
+        let key = target.key()?;
+        if context.document::<Job>(&key)?.is_some() {
+            return Ok(MutationResult::Rejected(true));
+        }
+        if !new_job(target).schedule(context, &key)? {
+            return Ok(MutationResult::Rejected(false));
+        }
+        Ok(MutationResult::Success(true))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct JobAddress {
+    pub scope: Scope,
+    pub id: String,
+}
+
+pub(crate) struct GetJob;
+
+impl Read for GetJob {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 493;
+    type Input = JobAddress;
+    type Output = Option<DatasetJob>;
+
+    fn execute(context: &mut Transaction<'_>, address: JobAddress) -> Result<Self::Output> {
+        address.scope.validate(context)?;
+        let key = address.scope.job_key(&address.id)?;
+        context
+            .document::<Job>(&key)?
+            .map(|job| job.view(context, &key))
+            .transpose()
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) enum JobAction {
+    Prepare(Split),
+    Cancel(String),
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct JobCommand {
+    pub scope: Scope,
+    pub actor: [u8; 32],
+    pub request: Uuid,
+    pub action: JobAction,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) enum JobOutcome {
+    Applied(DatasetJob),
+    Busy,
+    Missing,
+    Finished,
+}
+
+#[derive(Deserialize, Serialize)]
+struct JobSubmission {
+    digest: [u8; 32],
+    job_id: String,
+}
+
+pub(crate) struct Control;
+
+impl Mutation for Control {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 493;
+    type Input = JobCommand;
+    type Output = JobOutcome;
+
+    fn execute(
+        context: &mut Transaction<'_>,
+        input: JobCommand,
+    ) -> Result<MutationResult<JobOutcome>> {
+        input.scope.validate(context)?;
+        let submission_key = format!(
+            "{}/submissions/{}/{}",
+            input.scope.namespace(),
+            blake3::Hash::from_bytes(input.actor),
+            input.request
+        );
+        let digest = blake3::derive_key(
+            "Crab dataset job command v1",
+            &serde_json::to_vec(&input.action)?,
+        );
+        if let Some(stored) = context.document::<JobSubmission>(&submission_key)? {
+            if stored.digest != digest {
+                return Err(Error::RequestConflict);
+            }
+            // A replay reads the existing job. It cannot restart or cancel a later attempt.
+            let key = input.scope.job_key(&stored.job_id)?;
+            let job = context
+                .document::<Job>(&key)?
+                .ok_or(Error::Invalid("Dataset submission lost its job"))?;
+            return Ok(MutationResult::Rejected(JobOutcome::Applied(
+                job.view(context, &key)?,
+            )));
+        }
+        let (key, job) = match input.action {
+            JobAction::Prepare(split) => {
+                let target = Target {
+                    scope: input.scope,
+                    split,
+                };
+                let key = target.key()?;
+                let mut job = context
+                    .document::<Job>(&key)?
+                    .unwrap_or_else(|| new_job(target));
+                if matches!(
+                    job.state,
+                    State::Cancelled | State::Complete(Receipt::Failed { .. })
+                ) && !job.schedule(context, &key)?
+                {
+                    return Ok(MutationResult::Rejected(JobOutcome::Busy));
+                }
+                (key, job)
+            }
+            JobAction::Cancel(id) => {
+                let key = input.scope.job_key(&id)?;
+                let Some(mut job) = context.document::<Job>(&key)? else {
+                    return Ok(MutationResult::Rejected(JobOutcome::Missing));
+                };
+                if matches!(job.state, State::Complete(_)) {
+                    return Ok(MutationResult::Rejected(JobOutcome::Finished));
+                }
+                if job.due().is_some() {
+                    job.retire(context, &key, State::Cancelled)?;
+                }
+                (key, job)
+            }
+        };
+        let view = job.view(context, &key)?;
+        context.put_document(
+            &submission_key,
+            &JobSubmission {
+                digest,
+                job_id: view.id.clone(),
+            },
+        )?;
+        Ok(MutationResult::Success(JobOutcome::Applied(view)))
+    }
+}
+
+pub(crate) struct Due;
+
+impl Read for Due {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 491;
+    type Input = Scope;
+    type Output = Option<Target>;
+
+    fn execute(context: &mut Transaction<'_>, scope: Scope) -> Result<Self::Output> {
+        scope.validate(context)?;
+        let prefix = format!("{}/due/", scope.namespace());
+        let Some((due_key, key)) = context.documents_after::<String>(&prefix, None, 1)?.pop()
+        else {
+            return Ok(None);
+        };
+        let job = context
+            .document::<Job>(&key)?
+            .ok_or(Error::Invalid("Dataset job is missing"))?;
+        let due = job
+            .due()
+            .ok_or(Error::Invalid("Dataset job is already complete"))?;
+        if due_key != job.due_key(due)? || key != job.target.key()? {
+            return Err(Error::Invalid("Invalid dataset due-work index"));
+        }
+        Ok((due <= context.now_ms()).then_some(job.target))
+    }
+}
+
+pub(crate) struct Claim;
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ClaimRequest {
+    pub target: Target,
+    pub ticket: Option<Ticket>,
+}
+
+impl Mutation for Claim {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 491;
+    type Input = ClaimRequest;
+    type Output = Option<Claimed>;
+
+    fn execute(
+        context: &mut Transaction<'_>,
+        request: ClaimRequest,
+    ) -> Result<MutationResult<Self::Output>> {
+        let ClaimRequest { target, ticket } = request;
+        target.scope.validate(context)?;
+        let key = target.key()?;
+        let mut work_ms = WORK_MS;
+        let mut expiry = deadline(context, LEASE_MS)?;
+        if let Some(ticket) = &ticket {
+            if ticket.target != target {
+                return Err(Error::Invalid("Dataset reservation belongs to another job"));
+            }
+            let fence = context.document::<u64>(&ticket_fence(&key, ticket.organization))?;
+            let remaining = ticket.work_until().saturating_sub(context.now_ms());
+            if remaining <= 0 || fence.is_some_and(|fence| fence >= ticket.generation) {
+                return Ok(MutationResult::Rejected(None));
+            }
+            work_ms = work_ms.min(remaining as u64);
+            expiry = expiry.min(ticket.work_until());
+        }
+        let Some(mut job) = context.document::<Job>(&key)? else {
+            return Ok(MutationResult::Rejected(None));
+        };
+        if !job.due().is_some_and(|time| time <= context.now_ms()) {
+            return Ok(MutationResult::Rejected(None));
+        }
+        if job.run_attempt() >= MAX_ATTEMPTS {
+            job.complete(context, &key, exhausted())?;
+            return Ok(MutationResult::Success(None));
+        }
+        job.attempt = job
+            .attempt
+            .checked_add(1)
+            .ok_or(Error::Invalid("Dataset attempt overflowed"))?;
+        if let Some(ticket) = &ticket {
+            context.put_document(&ticket_fence(&key, ticket.organization), &ticket.generation)?;
+        }
+        job.ticket = ticket;
+        job.save(context, &key, State::Leased(expiry))?;
+        Ok(MutationResult::Success(Some(Claimed {
+            attempt: job.attempt,
+            progress: job.progress,
+            work_ms,
+        })))
+    }
+}
+
+fn ticket_fence(key: &str, organization: Uuid) -> String {
+    format!("{key}/tenant-fence/{organization}")
+}
+
+pub(crate) struct FenceTicket;
+
+impl Mutation for FenceTicket {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 494;
+    type Input = Ticket;
+    type Output = ();
+
+    fn execute(context: &mut Transaction<'_>, ticket: Ticket) -> Result<MutationResult<()>> {
+        ticket.target.scope.validate(context)?;
+        let key = ticket.target.key()?;
+        let fence = ticket_fence(&key, ticket.organization);
+        let mut fenced = false;
+        if context
+            .document::<u64>(&fence)?
+            .is_none_or(|previous| previous < ticket.generation)
+        {
+            // Persist the fence even if the original claim never reached the Cell.
+            // The reservation can then be returned without admitting a late claim.
+            context.put_document(&fence, &ticket.generation)?;
+            fenced = true;
+        }
+        if let Some(mut job) = context.document::<Job>(&key)?
+            && job.ticket.as_ref() == Some(&ticket)
+        {
+            job.save(context, &key, State::Queued(context.now_ms()))?;
+            fenced = true;
+        }
+        if !fenced {
+            return Ok(MutationResult::Rejected(()));
+        }
+        Ok(MutationResult::Success(()))
+    }
+}
+
+fn checkpoint_key(key: &str, ordinal: u32) -> String {
+    format!("{key}/pages/{ordinal:04}")
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct CheckpointQuery {
+    pub target: Target,
+    pub attempt: u32,
+    pub start: u32,
+}
+
+pub(crate) struct Checkpoints;
+
+impl Read for Checkpoints {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 492;
+    type Input = CheckpointQuery;
+    type Output = Option<Vec<CheckpointPage>>;
+
+    fn execute(context: &mut Transaction<'_>, query: CheckpointQuery) -> Result<Self::Output> {
+        query.target.scope.validate(context)?;
+        let key = query.target.key()?;
+        let Some(job) = context.document::<Job>(&key)? else {
+            return Ok(None);
+        };
+        if !job.holds_lease(context, query.attempt) {
+            return Ok(None);
+        }
+        let pages = job.progress.map_or(0, |progress| progress.pages);
+        if query.start > pages {
+            return Err(Error::Invalid(
+                "Dataset checkpoint cursor is outside its bounds",
+            ));
+        }
+        let after = query
+            .start
+            .checked_sub(1)
+            .map(|ordinal| checkpoint_key(&key, ordinal));
+        let batch = context.documents_after::<CheckpointPage>(
+            &format!("{key}/pages/"),
+            after.as_deref(),
+            CHECKPOINT_READ_LIMIT,
+        )?;
+        if batch.len() != ((pages - query.start) as usize).min(CHECKPOINT_READ_LIMIT) {
+            return Err(Error::Invalid(
+                "Dataset checkpoint page sequence is incomplete",
+            ));
+        }
+        batch
+            .into_iter()
+            .enumerate()
+            .map(|(index, (stored, page))| {
+                if stored != checkpoint_key(&key, query.start + index as u32) {
+                    return Err(Error::Invalid(
+                        "Dataset checkpoint page sequence is invalid",
+                    ));
+                }
+                Ok(page)
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) enum Update {
+    Renew,
+    Retry,
+    Publish(Receipt),
+    Checkpoint {
+        total_shards: u32,
+        ordinal: u32,
+        page: CheckpointPage,
+    },
+    PublishSharded {
+        progress: Progress,
+        root: Artifact,
+        equality: Option<u32>,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct LeaseUpdate {
+    pub target: Target,
+    pub attempt: u32,
+    pub update: Update,
+}
+
+pub(crate) struct Advance;
+
+impl Mutation for Advance {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 492;
+    type Input = LeaseUpdate;
+    type Output = bool;
+
+    fn execute(context: &mut Transaction<'_>, input: LeaseUpdate) -> Result<MutationResult<bool>> {
+        input.target.scope.validate(context)?;
+        let key = input.target.key()?;
+        let Some(mut job) = context.document::<Job>(&key)? else {
+            return Ok(MutationResult::Rejected(false));
+        };
+        if !job.holds_lease(context, input.attempt) {
+            return Ok(MutationResult::Rejected(false));
+        }
+        match input.update {
+            Update::Renew => {
+                let expiry = deadline(context, LEASE_MS)?;
+                let expiry = job
+                    .ticket
+                    .as_ref()
+                    .map_or(expiry, |ticket| expiry.min(ticket.work_until()));
+                job.save(context, &key, State::Leased(expiry))?
+            }
+            Update::Publish(receipt) => {
+                if matches!(receipt, Receipt::Sharded { .. }) {
+                    return Err(Error::Invalid(
+                        "Dataset shard publication requires checkpoints",
+                    ));
+                }
+                job.complete(context, &key, receipt)?;
+            }
+            Update::Checkpoint {
+                total_shards,
+                ordinal,
+                page,
+            } => {
+                let mut progress = job.progress.unwrap_or(Progress::new(total_shards)?);
+                if progress.total_shards != total_shards || ordinal > progress.pages {
+                    return Err(Error::Invalid(
+                        "Dataset checkpoint does not match the preparation plan",
+                    ));
+                }
+                let document = checkpoint_key(&key, ordinal);
+                if ordinal < progress.pages {
+                    if context.document::<CheckpointPage>(&document)?.as_ref() != Some(&page) {
+                        return Err(Error::Invalid(
+                            "Dataset checkpoint conflicts with the recorded page",
+                        ));
+                    }
+                    return Ok(MutationResult::Rejected(true));
+                }
+                progress.append(&page)?;
+                job.progress = Some(progress);
+                context.put_document(&document, &page)?;
+                context.put_document(&key, &job)?;
+            }
+            Update::PublishSharded {
+                progress,
+                root,
+                equality,
+            } => {
+                if job.progress != Some(progress)
+                    || progress.shards != progress.total_shards
+                    || root.bytes == 0
+                {
+                    return Err(Error::Invalid(
+                        "Dataset shard publication has incomplete checkpoints",
+                    ));
+                }
+                job.complete(
+                    context,
+                    &key,
+                    Receipt::Sharded {
+                        rows: progress.rows,
+                        root,
+                        equality,
+                    },
+                )?;
+            }
+            Update::Retry if job.run_attempt() >= MAX_ATTEMPTS => {
+                job.complete(context, &key, exhausted())?
+            }
+            Update::Retry => {
+                let delay = (1_i64 << job.run_attempt()) * 5_000;
+                job.save(context, &key, State::Queued(deadline(context, delay)?))?;
+            }
+        }
+        Ok(MutationResult::Success(true))
+    }
+}
+
+fn deadline(context: &Transaction<'_>, delay: i64) -> Result<i64> {
+    context
+        .now_ms()
+        .checked_add(delay)
+        .ok_or(Error::Invalid("Dataset job deadline overflowed"))
+}
+
+fn exhausted() -> Receipt {
+    Receipt::Failed {
+        message: "Dataset preparation exhausted its retry limit".into(),
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests;

@@ -31,6 +31,7 @@ pub(in crate::cells) fn dispatch_mutation(
         // Audit delivery/preparation touches its own ledger, never projections.
         || id == deploy_tokens::PrepareAudit::ID
         || id == deploy_tokens::Acknowledge::ID
+        || matches!(id, dataset_jobs::Admit::ID | dataset_jobs::Claim::ID | dataset_jobs::Advance::ID | dataset_jobs::Control::ID | dataset_jobs::FenceTicket::ID)
         || id == file_commands::Prepare::ID
         || id == file_commands::Reserve::ID
         || id == file_commands::Freeze::ID
@@ -67,7 +68,8 @@ pub(in crate::cells) fn dispatch_mutation(
     let maintenance = maintenance
         || id == projection::tests::Historical::ID
         || id == search::index::tests::IndexFixture::ID
-        || id == file_commands::tests::Unprepare::ID;
+        || id == file_commands::tests::Unprepare::ID
+        || id == dataset_jobs::tests::ExpireLease::ID;
     if !maintenance {
         search::index::ensure_ready(context)?;
     }
@@ -311,6 +313,17 @@ pub(in crate::cells) fn dispatch_mutation(
         #[cfg(test)]
         file_commands::tests::Unprepare::ID => {
             invoke_mutation::<file_commands::tests::Unprepare>(context, input)
+        }
+        dataset_jobs::Admit::ID => invoke_mutation::<dataset_jobs::Admit>(context, input),
+        dataset_jobs::Claim::ID => invoke_mutation::<dataset_jobs::Claim>(context, input),
+        dataset_jobs::FenceTicket::ID => {
+            invoke_mutation::<dataset_jobs::FenceTicket>(context, input)
+        }
+        dataset_jobs::Advance::ID => invoke_mutation::<dataset_jobs::Advance>(context, input),
+        dataset_jobs::Control::ID => invoke_mutation::<dataset_jobs::Control>(context, input),
+        #[cfg(test)]
+        dataset_jobs::tests::ExpireLease::ID => {
+            invoke_mutation::<dataset_jobs::tests::ExpireLease>(context, input)
         }
         file_commands::Prepare::ID => invoke_mutation::<file_commands::Prepare>(context, input),
         file_commands::Reserve::ID => invoke_mutation::<file_commands::Reserve>(context, input),
@@ -647,6 +660,10 @@ pub(in crate::cells) fn dispatch_read(
         }
         viewed::GetViewedFiles::ID => invoke_read::<viewed::GetViewedFiles>(context, input),
         pending_reviews::Get::ID => invoke_read::<pending_reviews::Get>(context, input),
+        dataset_jobs::Get::ID => invoke_read::<dataset_jobs::Get>(context, input),
+        dataset_jobs::Due::ID => invoke_read::<dataset_jobs::Due>(context, input),
+        dataset_jobs::Checkpoints::ID => invoke_read::<dataset_jobs::Checkpoints>(context, input),
+        dataset_jobs::GetJob::ID => invoke_read::<dataset_jobs::GetJob>(context, input),
         file_commands::GetState::ID => invoke_read::<file_commands::GetState>(context, input),
         file_commands::Get::ID => invoke_read::<file_commands::Get>(context, input),
         deploy_tokens::GetAuditStatus::ID => {

@@ -491,8 +491,8 @@ impl Repository {
         cancellation: &CancellationToken,
     ) -> Result<BrowseRepository> {
         // A 304 reuses browser-held bytes as a current response. The browse
-        // freshness window cannot authorize that decision after a ref/epoch
-        // change; unchanged captures still reuse their verified reader.
+        // freshness window cannot authorize it after a ref or epoch change.
+        // Share only an origin probe that began after this call started.
         self.open_pinned(
             &self.layout,
             &self.identity,
@@ -542,16 +542,20 @@ impl Repository {
         cancellation: &CancellationToken,
         reuse_recent: bool,
     ) -> Result<BrowseRepository> {
+        let requested_at = Instant::now();
         let mut pinned = tokio::select! {
+            biased;
             _ = cancellation.cancelled() => return Err(crab_remote_git::Error::Cancelled.into()),
             pinned = pinned.lock() => pinned,
         };
+        let probe_started = Instant::now();
         if let Some(cached) = pinned.as_mut() {
-            if reuse_recent
-                && cached
-                    .checked
-                    .is_some_and(|checked| checked.elapsed() < BROWSE_PROBE_INTERVAL)
-            {
+            // A probe must start after a queued call to cover ref and index
+            // changes that could predate that call.
+            if cached.checked.is_some_and(|checked| {
+                checked > requested_at
+                    || (reuse_recent && checked.elapsed() < BROWSE_PROBE_INTERVAL)
+            }) {
                 return Ok(cached.opened.clone());
             }
             // Ref CAS can advance without a root ETag change; derived indexes
@@ -559,15 +563,16 @@ impl Repository {
             // immutable reader instead of rebuilding it on every cache expiry.
             let (activity, indexes) = self.browse_state(cancellation).await?;
             if activity.state_digest() == cached.state_digest && indexes == cached.browse_indexes {
-                cached.checked = Some(Instant::now());
+                cached.checked = Some(probe_started);
                 return Ok(cached.opened.clone());
             }
         }
-        let cached = tokio::select! {
+        let mut cached = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(crab_remote_git::Error::Cancelled.into()),
             cached = self.open_browse(layout, identity, server, server.options, cancellation) => cached?,
         };
+        cached.checked = Some(probe_started);
         let opened = cached.opened.clone();
         *pinned = Some(cached);
         Ok(opened)
@@ -610,7 +615,7 @@ impl Repository {
             )
             .await?;
         Ok(PinnedRepository {
-            checked: Some(Instant::now()),
+            checked: None,
             state_digest,
             browse_indexes,
             opened: BrowseRepository { git, source },

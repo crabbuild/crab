@@ -536,6 +536,9 @@ fn public_read_route(method: &axum::http::Method, uri: &axum::http::Uri) -> bool
             .and_then(|path| path.splitn(3, '/').nth(2))
             .is_some_and(|tail| {
                 public_discussion(tail)
+                    || tail.strip_prefix("datasets/jobs/").is_some_and(|id| {
+                        id.len() == 64 && id.bytes().all(|value| value.is_ascii_hexdigit())
+                    })
                     || matches!(
                         tail,
                         "refs"

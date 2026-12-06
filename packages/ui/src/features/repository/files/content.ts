@@ -4,5 +4,7 @@ export function storedContent(classification: string | undefined) {
       return { label: "Git LFS", route: "lfs-content" };
     case "CrabPointer":
       return { label: "Crab", route: "crab-content" };
+    default:
+      return null;
   }
 }

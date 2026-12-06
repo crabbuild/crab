@@ -149,8 +149,7 @@ pub(super) async fn redirect(
         kind,
         revision,
         path,
-        Method::HEAD,
-        &HeaderMap::new(),
+        super::ContentRequest::immediate(Method::HEAD, &HeaderMap::new()),
     )
     .boxed()
     .await?;
@@ -298,8 +297,7 @@ pub(crate) async fn serve(
             ticket.kind,
             &revision,
             &path,
-            method,
-            &headers,
+            super::ContentRequest::immediate(method, &headers),
         )
         .boxed()
         .await?

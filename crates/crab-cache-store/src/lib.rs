@@ -54,8 +54,7 @@ mod xorb_read;
 pub use capsule_control::cache_capsule_controls;
 use observation::NoopCacheObserver;
 pub use observation::{CacheObserver, CacheReadObservation, CacheReadOutcome, CacheSource};
-use xorb_read::XorbReadState;
-pub use xorb_read::{XorbReadHint, XorbReadMode};
+pub use xorb_read::{VerifiedXorbCache, XorbReadHint, XorbReadMode};
 
 /// Result alias for cache/storage adapter operations.
 pub type Result<T> = std::result::Result<T, CacheStoreError>;
@@ -145,7 +144,8 @@ pub struct CachingStore {
     #[cfg(feature = "remote-client")]
     mode: CacheServiceMode,
     push_warming: bool,
-    xorb_reads: Arc<XorbReadState>,
+    xorb_reads: Arc<VerifiedXorbCache>,
+    xorb_namespace: [u8; 32],
     observer: Arc<dyn CacheObserver>,
     #[cfg(feature = "remote-client")]
     max_push_warming_object_bytes: Option<u64>,
@@ -231,7 +231,8 @@ impl CachingStore {
             #[cfg(feature = "remote-client")]
             mode: cache_config.service_mode,
             push_warming: cache_config.push_warming,
-            xorb_reads: Arc::new(XorbReadState::new()),
+            xorb_reads: Arc::new(VerifiedXorbCache::default()),
+            xorb_namespace: [0; 32],
             observer: Arc::new(NoopCacheObserver),
             #[cfg(feature = "remote-client")]
             max_push_warming_object_bytes: None,
@@ -312,6 +313,19 @@ impl CachingStore {
     /// Borrow the local disk cache.
     pub fn local_cache(&self) -> &Arc<LocalCache> {
         &self.local_cache
+    }
+
+    /// Share verified xorb ranges within a caller-provided immutable storage namespace.
+    /// Shared callers must bind the namespace to the repository and storage authority.
+    #[must_use]
+    pub fn with_verified_xorb_cache(
+        mut self,
+        cache: Arc<VerifiedXorbCache>,
+        namespace: [u8; 32],
+    ) -> Self {
+        self.xorb_reads = cache;
+        self.xorb_namespace = namespace;
+        self
     }
 
     /// Observe bounded cache routing without exposing object identities.

@@ -1,6 +1,7 @@
 use serde_json::Value;
 
 use super::*;
+use crate::api::dataset_timing::{Phase, ReadTiming};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -9,6 +10,8 @@ pub(super) struct Parameters {
     config: String,
     split: String,
     offset: Option<u64>,
+    cursor: Option<String>,
+    columns: Option<String>,
     length: Option<usize>,
     query: Option<String>,
     column: Option<String>,
@@ -150,8 +153,13 @@ async fn page(
     if !(1..=100).contains(&length) {
         return Err(input("length must be between 1 and 100"));
     }
-    let Ok(admission) = read_admission::acquire_bulk(&server) else {
-        return Ok(read_admission::busy());
+    let timing = ReadTiming::default();
+    let measured = Some(&timing);
+    let admission = Phase::Queue
+        .measure(measured, read_admission::acquire_dataset(&server))
+        .await;
+    let Ok(admission) = admission else {
+        return Ok(([("server-timing", timing.header())], read_admission::busy()).into_response());
     };
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
@@ -161,21 +169,55 @@ async fn page(
             config: params.config,
             split: params.split,
         };
-        let key = index::resolve(&server, &repo, &selector, &cancel).await?;
-        app::membership(&server, &principal, &repo).await?;
-        index::page(
-            &server,
-            &principal,
-            &repo,
-            key,
-            selection,
-            params.offset.unwrap_or(0),
-            length,
-            &cancel,
-        )
-        .await
+        let (key, data) = Phase::Snapshot
+            .measure(
+                measured,
+                index::resolve_open(&server, &repo, &selector, &cancel),
+            )
+            .await?;
+        let _query = Phase::Query.start(measured);
+        let result = async {
+            Phase::Grant
+                .measure(measured, app::membership(&server, &principal, &repo))
+                .await?;
+            let reader = sharded::Reader::new(
+                &server,
+                &principal,
+                &repo,
+                &data,
+                &cancel,
+                Some(&server.dataset_indexes.projections),
+                measured,
+            );
+            index::page(
+                &reader,
+                key,
+                selection,
+                sharded::Query {
+                    offset: params.offset,
+                    cursor: params.cursor,
+                    columns: params.columns,
+                    length,
+                },
+            )
+            .await
+        }
+        .await;
+        Phase::Finish
+            .measure(measured, data.operation.finish(Ok(())))
+            .await?;
+        let response = result?;
+        Phase::Grant
+            .measure(measured, app::membership(&server, &principal, &repo))
+            .await?;
+        Ok::<_, Problem>(response)
     })
     .await
-    .map_err(|_| Problem::Timeout)??;
-    Ok(read_admission::retain(response, admission))
+    .map_err(|_| Problem::Timeout)?;
+    let response = match response {
+        Ok(response) => read_admission::retain(response, admission),
+        Err(error @ Problem::Content(StatusCode::TOO_MANY_REQUESTS)) => error.into_response(),
+        Err(error) => return Err(error),
+    };
+    Ok(([("server-timing", timing.header())], response).into_response())
 }

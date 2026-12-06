@@ -18,6 +18,7 @@ pub(crate) use access::{
 pub(crate) use commands::{AttachmentCheck, Change, Command, Outcome, Request};
 pub(crate) use history::{GetHistory, HistoryQuery};
 pub(in crate::cells) use issue_creation::due;
+pub(super) use issue_creation::next_recovery;
 pub(crate) use issue_creation::{ResolveInput, ResolveIssue};
 pub(crate) use policy::{GetDefaultAccess, Preview as DefaultAccessPreview};
 pub(crate) use reads::{

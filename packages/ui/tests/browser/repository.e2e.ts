@@ -2874,11 +2874,49 @@ test("Git LFS previews load on request and respect the stored file size", async 
 test("Data Studio browses, charts, and filters a pinned index on mobile", async ({
   page,
 }) => {
-  let indexReads = 0;
+  let jobState: "running" | "cancelled" | "ready" | null = null;
+  const jobId = "d".repeat(64);
+  const submissions: string[] = [];
+  const job = () => ({
+    id: jobId,
+    commit: oid,
+    config: "default",
+    split: "train",
+    state: jobState,
+    attempt: 1,
+    progress: { completed_shards: 16, total_shards: 32 },
+    retry_after_ms: null,
+    message: null,
+  });
   let pageReads = 0;
-  await page.route("**/api/repos/team/project/datasets/*?*", (route) => {
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
     const { pathname, searchParams } = new URL(route.request().url());
     const action = pathname.split("/").at(-1);
+    if (action === "jobs" || action === "cancel") {
+      expect(route.request().method()).toBe("POST");
+      expect(route.request().headers()["x-crab-repository-id"]).toBe(
+        "00000000-0000-4000-8000-000000000099",
+      );
+      const { request_id, ...payload } = route.request().postDataJSON();
+      expect(request_id).toMatch(/^[a-f\d-]{36}$/);
+      submissions.push(request_id);
+      if (action === "cancel") {
+        expect(pathname).toContain(`/jobs/${jobId}/cancel`);
+        jobState = "cancelled";
+      } else {
+        expect(payload).toEqual({
+          operation: "prepare",
+          rev: oid,
+          config: "default",
+          split: "train",
+        });
+        jobState = "running";
+      }
+      return route.fulfill({
+        status: action === "cancel" ? 200 : 202,
+        json: job(),
+      });
+    }
     expect(searchParams.get("rev")).toBe(oid);
     if (action === "splits")
       return route.fulfill({
@@ -2898,12 +2936,11 @@ test("Data Studio browses, charts, and filters a pinned index on mobile", async 
     expect(searchParams.get("config")).toBe("default");
     expect(searchParams.get("split")).toBe("train");
     if (action === "index") {
-      indexReads++;
-      return indexReads === 1
+      return jobState !== "ready"
         ? route.fulfill({
             status: 202,
             headers: { "Retry-After": "5" },
-            json: { state: "pending" },
+            json: { state: "pending", job: jobState ? job() : null },
           })
         : route.fulfill({
             json: {
@@ -2995,7 +3032,20 @@ test("Data Studio browses, charts, and filters a pinned index on mobile", async 
 
   await page.goto("/team/project/datasets/main");
   const studio = page.getByRole("region", { name: "Data Studio" });
+  await expect(
+    studio.getByRole("button", { name: "Prepare split" }),
+  ).toBeVisible();
+  expect(submissions).toHaveLength(0);
+  await studio.getByRole("button", { name: "Prepare split" }).click();
+  await expect(
+    studio.getByRole("progressbar", { name: "Verified dataset shards" }),
+  ).toHaveAttribute("aria-valuenow", "16");
+  await studio.getByRole("button", { name: "Cancel preparation" }).click();
+  await expect(studio.getByText("Preparation cancelled")).toBeVisible();
+  await studio.getByRole("button", { name: "Retry preparation" }).click();
   await expect(studio.getByText("Preparing rows for this split")).toBeVisible();
+  expect(new Set(submissions).size).toBe(3);
+  jobState = "ready";
   await studio.getByRole("button", { name: "Check status" }).click();
   const rows = studio.getByRole("region", { name: "Indexed rows" });
   await expect(rows.getByText("90 rows in this split")).toBeVisible();
@@ -3167,7 +3217,20 @@ test("Data Studio profiles an entire pinned split and opens a typed row filter",
         ? route.fulfill({
             status: 202,
             headers: { "Retry-After": "5" },
-            json: { state: "pending" },
+            json: {
+              state: "pending",
+              job: {
+                id: "d".repeat(64),
+                commit: oid,
+                config: "default",
+                split: "train",
+                state: "running",
+                attempt: 1,
+                progress: null,
+                retry_after_ms: null,
+                message: null,
+              },
+            },
           })
         : route.fulfill({
             json: {
@@ -7015,3 +7078,98 @@ for (const unsaved of [false, true])
         page.getByLabel("File content", { exact: true }),
       ).toContainText("Newer authored draft");
   });
+
+test("Data Studio projects sharded columns and keeps paging and filters revision-pinned", async ({
+  page,
+}) => {
+  await page.route("**/api/repos/team/project/datasets/*?*", (route) => {
+    const { pathname, searchParams } = new URL(route.request().url());
+    const action = pathname.split("/").at(-1);
+    expect(searchParams.get("rev")).toBe(oid);
+    if (action === "splits")
+      return route.fulfill({
+        json: {
+          commit: oid,
+          card: null,
+          splits: [
+            {
+              config: "default",
+              split: "train",
+              files: [],
+              viewer: true,
+              sharded: true,
+            },
+          ],
+        },
+      });
+    if (action === "index")
+      return route.fulfill({
+        json: {
+          state: "ready",
+          commit: oid,
+          rows: 2,
+          converted_parquet: false,
+          sharded: true,
+          equality_field: 1,
+          columns: [
+            { id: 1, name: "key" },
+            { id: 2, name: "label" },
+          ],
+        },
+      });
+    expect(searchParams.get("config")).toBe("default");
+    expect(searchParams.get("split")).toBe("train");
+    const continued = searchParams.has("cursor");
+    if (continued) {
+      expect(searchParams.get("cursor")).toBe("signed-cursor");
+      expect(searchParams.has("offset")).toBe(false);
+    }
+    const filtered = action === "filter";
+    if (filtered) {
+      expect(searchParams.get("column")).toBe("key");
+      expect(searchParams.get("op")).toBe("eq");
+      expect(searchParams.get("value")).toBe('"9007199254740993"');
+      expect(searchParams.get("columns")).toBe("1");
+      expect(searchParams.get("offset")).toBe("0");
+    }
+    const last = continued || filtered;
+    const row =
+      searchParams.get("columns") === "1"
+        ? { key: last ? "9007199254740993" : "1" }
+        : { key: last ? "9007199254740993" : "1", label: "fixture" };
+    return route.fulfill({
+      json: {
+        commit: oid,
+        config: "default",
+        split: "train",
+        rows: [{ row_idx: last ? 1 : 0, row }],
+        next_offset: last ? null : 1,
+        next_cursor: last ? null : "signed-cursor",
+      },
+    });
+  });
+
+  await page.goto(`/team/project/datasets/${oid}`);
+  const studio = page.getByRole("region", { name: "Data Studio" });
+  await expect(
+    studio.getByRole("columnheader", { name: "label" }),
+  ).toBeVisible();
+  await studio.getByRole("button", { name: "Next page" }).click();
+  await expect(
+    studio.getByRole("cell", { name: "9007199254740993" }),
+  ).toBeVisible();
+  await studio.getByRole("button", { name: "Columns (2)" }).click();
+  await page.getByRole("checkbox", { name: "label" }).uncheck();
+  await page.keyboard.press("Escape");
+  await expect(studio.getByRole("columnheader", { name: "label" })).toHaveCount(
+    0,
+  );
+  await studio.getByRole("button", { name: "Filter", exact: true }).click();
+  await studio
+    .getByRole("textbox", { name: "key equals" })
+    .fill("9007199254740993");
+  await studio.getByRole("button", { name: "Apply filter" }).click();
+  await expect(
+    studio.getByRole("cell", { name: "9007199254740993" }),
+  ).toBeVisible();
+});

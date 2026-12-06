@@ -19,8 +19,12 @@ use super::{ApiError, catalog, query, read_admission, representation, revalidati
 use crate::{app, auth::Principal, repository::Repository, server::Server};
 
 mod index;
+pub(super) mod jobs;
 mod rows;
+mod sharded;
 pub(crate) use index::{IndexService, run};
+#[cfg(test)]
+mod qualification;
 #[cfg(test)]
 mod tests;
 
@@ -44,13 +48,26 @@ struct Configuration {
 #[derive(Deserialize)]
 struct Split {
     name: String,
+    #[serde(flatten)]
+    source: Source,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Source {
+    Inline(Inline),
+    Inventory(sharded::Declaration),
+}
+
+#[derive(Deserialize)]
+struct Inline {
     files: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
 enum Problem {
     #[error(transparent)]
-    Api(#[from] ApiError),
+    Api(Box<ApiError>),
     #[error(transparent)]
     Access(#[from] app::Error),
     #[error("Dataset manifest is invalid")]
@@ -61,31 +78,49 @@ enum Problem {
     Content(StatusCode),
     #[error("The selected split uses a format that requires Data Studio")]
     Unsupported,
+    #[error("This dataset capability is unavailable for the selected split")]
+    Capability,
+    #[error("Dataset query exceeds the interactive read budget")]
+    Budget,
     #[error(transparent)]
     Index(#[from] index::Error),
 }
 
 impl From<crab_remote_git::Error> for Problem {
     fn from(error: crab_remote_git::Error) -> Self {
-        Self::Api(error.into())
+        ApiError::from(error).into()
     }
 }
 
 impl From<crate::Error> for Problem {
     fn from(error: crate::Error) -> Self {
-        Self::Api(error.into())
+        ApiError::from(error).into()
+    }
+}
+
+impl From<ApiError> for Problem {
+    fn from(error: ApiError) -> Self {
+        Self::Api(Box::new(error))
     }
 }
 
 impl IntoResponse for Problem {
     fn into_response(self) -> Response {
         let (status, code) = match self {
-            Self::Api(error) => return error.into_response(),
+            Self::Api(error) => return (*error).into_response(),
             Self::Access(error) => return error.into_response(),
             Self::Manifest(_) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_dataset_manifest"),
             Self::Unsupported => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "unsupported_dataset_format",
+            ),
+            Self::Capability => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "dataset_capability_unavailable",
+            ),
+            Self::Budget => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "dataset_query_budget_exceeded",
             ),
             Self::Timeout => (StatusCode::GATEWAY_TIMEOUT, "dataset_timeout"),
             Self::Index(index::Error::Input(_)) => (
@@ -141,7 +176,7 @@ impl Manifest {
     fn parse(text: &str) -> Result<Self, Problem> {
         let manifest: Self =
             serde_json::from_str(text).map_err(|error| Problem::Manifest(Some(error)))?;
-        if manifest.version != 1
+        if !matches!(manifest.version, 1 | 2)
             || !names(
                 manifest
                     .configurations
@@ -159,15 +194,24 @@ impl Manifest {
                 return Err(Problem::Manifest(None));
             }
             for split in &config.splits {
-                if split.files.is_empty()
-                    || split.files.len() > 128
-                    || split.files.iter().collect::<HashSet<_>>().len() != split.files.len()
-                    || split.files.len() > 1 && !split.files.iter().all(|file| parquet_path(file))
-                {
-                    return Err(Problem::Manifest(None));
-                }
-                for file in &split.files {
-                    dataset_path(file)?;
+                match &split.source {
+                    Source::Inline(inline) if manifest.version == 1 => {
+                        let files = &inline.files;
+                        if files.is_empty()
+                            || files.len() > 128
+                            || files.iter().collect::<HashSet<_>>().len() != files.len()
+                            || files.len() > 1 && !files.iter().all(|file| parquet_path(file))
+                        {
+                            return Err(Problem::Manifest(None));
+                        }
+                        for file in files {
+                            dataset_path(file)?;
+                        }
+                    }
+                    Source::Inventory(declaration) if manifest.version == 2 => {
+                        declaration.validate()?
+                    }
+                    _ => return Err(Problem::Manifest(None)),
                 }
             }
         }
@@ -176,11 +220,19 @@ impl Manifest {
 
     fn splits(&self) -> impl Iterator<Item = SplitView<'_>> {
         self.configurations.iter().flat_map(|config| {
-            config.splits.iter().map(|split| SplitView {
-                config: &config.name,
-                split: &split.name,
-                viewer: index::format(&split.files).is_some(),
-                files: &split.files,
+            config.splits.iter().map(|split| {
+                let (files, inventory) = match &split.source {
+                    Source::Inline(inline) => (inline.files.as_slice(), None),
+                    Source::Inventory(declaration) => (&[][..], Some(declaration)),
+                };
+                SplitView {
+                    config: &config.name,
+                    split: &split.name,
+                    viewer: inventory.is_some() || index::format(files).is_some(),
+                    files,
+                    sharded: inventory.map(|_| true),
+                    inventory,
+                }
             })
         })
     }
@@ -192,6 +244,10 @@ struct SplitView<'a> {
     split: &'a str,
     viewer: bool,
     files: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sharded: Option<bool>,
+    #[serde(skip_serializing)]
+    inventory: Option<&'a sharded::Declaration>,
 }
 
 struct Dataset {
@@ -199,6 +255,8 @@ struct Dataset {
     snapshot: crab_remote_git::RemoteGitSnapshot,
     operation: OperationContext,
 }
+
+use crate::cells::repository::dataset_jobs::Artifact;
 
 async fn open(
     server: &Server,
@@ -255,6 +313,7 @@ fn no_store(response: impl IntoResponse) -> Response {
 
 pub(super) fn routes() -> Router<Arc<Server>> {
     Router::new()
+        .merge(jobs::routes())
         .route("/api/datasets", get(discover))
         .route("/api/repos/{owner}/{name}/datasets/splits", get(splits))
         .route("/api/repos/{owner}/{name}/datasets/rows", get(rows::read))
@@ -333,8 +392,10 @@ struct CatalogItem {
 }
 
 fn missing_manifest(problem: &Problem) -> bool {
-    let Problem::Api(ApiError::Remote(error) | ApiError::Service(crate::Error::Remote(error))) =
-        problem
+    let Problem::Api(api) = problem else {
+        return false;
+    };
+    let (ApiError::Remote(error) | ApiError::Service(crate::Error::Remote(error))) = api.as_ref()
     else {
         return false;
     };

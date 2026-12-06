@@ -33,7 +33,9 @@ pub(crate) const MAX_RELEASE_ASSET_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 const READ_ADMISSION_CAPACITY: usize = 16;
 const BULK_READ_CAPACITY: usize = 12;
+const DATASET_READ_WAIT_CAPACITY: usize = 32;
 const GIT_ADMISSION_CAPACITY: usize = 4;
+const DATASET_READ_CAPACITY: usize = BULK_READ_CAPACITY - GIT_ADMISSION_CAPACITY;
 const APP_ADMISSION_CAPACITY: usize = 8;
 const MAINTENANCE_ADMISSION_CAPACITY: usize = 2;
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(110);
@@ -72,7 +74,10 @@ pub(crate) struct Server {
     pub(crate) dataset_indexes: crate::api::datasets::IndexService,
     pub(crate) admission: Arc<Semaphore>,
     pub(crate) bulk_reads: Arc<Semaphore>,
+    pub(crate) dataset_reads: Arc<Semaphore>,
+    pub(crate) dataset_read_wait: Semaphore,
     pub(crate) transfer_admission: TransferAdmission,
+    pub(crate) dataset_projections: TransferAdmission,
     pub(crate) local_staging: crate::local_disk::LocalStaging,
     #[cfg(feature = "provider-cdn")]
     pub(crate) lfs_read_cache: Option<crab_cache_store::lfs::LfsPayloadCache>,
@@ -123,6 +128,10 @@ impl Server {
             dataset_indexes: Default::default(),
             admission: Arc::new(Semaphore::new(READ_ADMISSION_CAPACITY)),
             bulk_reads: Arc::new(Semaphore::new(BULK_READ_CAPACITY)),
+            dataset_reads: Arc::new(Semaphore::new(DATASET_READ_CAPACITY)),
+            dataset_read_wait: Semaphore::new(DATASET_READ_WAIT_CAPACITY),
+            dataset_projections: transfer_admission
+                .dataset_projections(crate::transfer_admission::DATASET_PROJECTION_CAPACITY),
             transfer_admission,
             local_staging,
             #[cfg(feature = "provider-cdn")]
@@ -257,7 +266,33 @@ impl Server {
         crate::transfer_admission::Error,
     > {
         let result = self.transfer_admission.try_acquire(cancellation).await;
-        match &result {
+        self.observe_transfer_admission(&result);
+        result
+    }
+
+    pub(crate) async fn acquire_dataset_projection(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<
+        crate::transfer_admission::TransferPermit,
+        crate::transfer_admission::Error,
+    > {
+        let result = self
+            .dataset_projections
+            .wait_for_capacity(cancellation)
+            .await;
+        self.observe_transfer_admission(&result);
+        result
+    }
+
+    fn observe_transfer_admission(
+        &self,
+        result: &std::result::Result<
+            crate::transfer_admission::TransferPermit,
+            crate::transfer_admission::Error,
+        >,
+    ) {
+        match result {
             Err(crate::transfer_admission::Error::Busy) => {
                 self.metrics.record_transfer_admission_rejection(false);
             }
@@ -266,7 +301,6 @@ impl Server {
             }
             Ok(_) | Err(crate::transfer_admission::Error::Cancelled) => {}
         }
-        result
     }
 
     pub(crate) async fn finish_maintenance(&self) -> Result<()> {
@@ -279,6 +313,8 @@ impl Server {
 
     #[cfg(test)]
     pub(crate) async fn shutdown_runtimes(&self) -> Result<()> {
+        self.dataset_projections.close();
+        self.dataset_projections.wait().await;
         self.content_retention.shutdown().await?;
         #[cfg(test)]
         if let Some(cells) = &self.cell_test_runtime {
@@ -465,6 +501,9 @@ pub async fn serve(config: Config) -> Result<()> {
         config.cells.data_dir.join("lfs-read-cache"),
         budget.lfs_cache_bytes(),
     );
+    let transfer_admission = storage::transfer_admission(&catalog);
+    let dataset_projections =
+        transfer_admission.dataset_projections(capacity.dataset_projection_slots());
     let server = Arc::new(Server {
         download_url: config
             .downloads
@@ -491,7 +530,10 @@ pub async fn serve(config: Config) -> Result<()> {
             .unwrap_or_else(rand::random),
         admission: Arc::new(Semaphore::new(READ_ADMISSION_CAPACITY)),
         bulk_reads: Arc::new(Semaphore::new(BULK_READ_CAPACITY)),
-        transfer_admission: storage::transfer_admission(&catalog),
+        dataset_reads: Arc::new(Semaphore::new(DATASET_READ_CAPACITY)),
+        dataset_read_wait: Semaphore::new(DATASET_READ_WAIT_CAPACITY),
+        transfer_admission,
+        dataset_projections,
         local_staging,
         #[cfg(feature = "provider-cdn")]
         lfs_read_cache,
@@ -695,7 +737,11 @@ pub async fn serve(config: Config) -> Result<()> {
         server.receives.close();
         server.receives.wait().await;
         server.transfer_admission.close();
-        server.transfer_admission.wait().await;
+        server.dataset_projections.close();
+        tokio::join!(
+            server.transfer_admission.wait(),
+            server.dataset_projections.wait()
+        );
         let retention = server
             .content_retention
             .shutdown()

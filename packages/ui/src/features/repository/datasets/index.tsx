@@ -324,12 +324,12 @@ function DatasetSplits({
   manifest,
   params,
   href,
-  needsSignIn,
+  csrf,
 }: Address & {
   manifest: DatasetManifest;
   params: URLSearchParams;
   href: StudioLink;
-  needsSignIn: boolean;
+  csrf: string;
 }) {
   const configurations = [
     ...new Set(manifest.splits.map(({ config }) => config)),
@@ -341,7 +341,8 @@ function DatasetSplits({
   const files = useMemo(() => split?.files.map(pathHex) ?? [], [split]);
   const requestedPanel = params.get("panel");
   const panel =
-    requestedPanel === "sql" || requestedPanel === "profile"
+    !split?.sharded &&
+    (requestedPanel === "sql" || requestedPanel === "profile")
       ? requestedPanel
       : undefined;
   const showingSql = panel === "sql" || !split?.viewer;
@@ -407,8 +408,9 @@ function DatasetSplits({
         </label>
         {split && (
           <span className="self-end pb-1.5 font-mono text-xs text-muted-foreground">
-            {split.files.length.toLocaleString()}{" "}
-            {split.files.length === 1 ? "file" : "files"}
+            {split.sharded
+              ? "Sharded Parquet"
+              : `${split.files.length.toLocaleString()} ${split.files.length === 1 ? "file" : "files"}`}
           </span>
         )}
         <div className="ml-auto flex flex-wrap gap-2">
@@ -436,7 +438,7 @@ function DatasetSplits({
       </div>
       {split ? (
         <>
-          {split.viewer && (
+          {split.viewer && !split.sharded && (
             <nav aria-label="Split views" className="flex flex-wrap gap-2">
               <Button
                 asChild
@@ -495,7 +497,7 @@ function DatasetSplits({
               config={config}
               split={split.split}
               selected={params.get("column")}
-              needsSignIn={needsSignIn}
+              csrf={csrf}
               columnHref={(column) =>
                 href({
                   config,
@@ -520,7 +522,7 @@ function DatasetSplits({
               rev={rev}
               config={config}
               split={split.split}
-              needsSignIn={needsSignIn}
+              csrf={csrf}
               seed={seed}
             />
           )}
@@ -540,12 +542,14 @@ export default function RepositoryDatasets({
   revision,
   rev,
   url,
+  csrf,
 }: {
   repo: Repository;
   refs: Refs;
   revision?: string;
   rev?: string;
   url: URL;
+  csrf: string;
 }) {
   const commit =
     rev && /^[a-f\d]{40}$/i.test(rev) ? rev.toLowerCase() : undefined;
@@ -679,10 +683,7 @@ export default function RepositoryDatasets({
                     manifest={data}
                     params={params}
                     href={href}
-                    needsSignIn={
-                      repo.public_read_only === true &&
-                      refs.head?.oid !== commit
-                    }
+                    csrf={csrf}
                   />
                 )
               }
