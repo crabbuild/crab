@@ -99,9 +99,7 @@ export function IntegrationSettings({
       await navigator.clipboard.writeText(value);
       setCopied(`${label} copied`);
     } catch {
-      setCopyError(
-        `Select and copy the ${label.toLowerCase()} from its field.`,
-      );
+      setCopyError(`Select and copy the ${label} from its field.`);
     }
   }
 
@@ -161,7 +159,7 @@ export function IntegrationSettings({
                     variant="outline"
                     onClick={() => void copy(label, value)}
                   >
-                    Copy {label.toLowerCase()}
+                    Copy {label}
                   </Button>
                 </div>
               </div>

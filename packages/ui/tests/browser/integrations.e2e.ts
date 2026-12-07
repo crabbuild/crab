@@ -477,6 +477,11 @@ test("a Buildkite pipeline exposes separate CI and review credentials", async ({
   await expect(page.getByLabel("CodeRabbit reporting token")).toHaveValue(
     "fixture-coderabbit-report",
   );
+  for (const label of ["CI token", "CodeRabbit reporting token"]) {
+    await expect(
+      page.getByRole("button", { name: `Copy ${label}`, exact: true }),
+    ).toBeVisible();
+  }
   await expect(
     page.getByText("Buildkite · example/crab-ci · CodeRabbit review"),
   ).toBeVisible();
