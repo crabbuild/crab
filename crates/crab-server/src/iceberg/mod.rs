@@ -1,0 +1,665 @@
+//! A native Iceberg REST catalog for catalog repositories.
+//!
+//! A catalog binds to one repository and one ref through its prefix
+//! ([`names::prefix`]). Namespaces and table pointers live in the ref's Git
+//! tree below [`tree::ROOT`], and every catalog change publishes one Git
+//! commit through native publication, so branch protection, rulesets, and
+//! archive state apply as they do to a push. Table data and metadata files
+//! live in the repository's table storage, which engines reach through the S3
+//! listener as `s3://<repository id>--tables/` (`src/s3/tables.rs`). Requests
+//! sign with an account's S3 access key, so the catalog serves only with
+//! `[s3]`. `crab/docs/architecture/iceberg-tables.md` records the design.
+//!
+//! This is a preview. Commits carry no idempotency keys, one server process
+//! serializes a branch's catalog commits, nothing removes unreferenced table
+//! files, and table storage accepts single-request uploads only.
+
+mod commit;
+mod error;
+mod handlers;
+mod metadata;
+mod names;
+pub(crate) mod tree;
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, PoisonError},
+    time::{Duration, SystemTime},
+};
+
+use axum::{
+    Router,
+    extract::Request,
+    http::Uri,
+    routing::{get, post},
+};
+use bytes::Bytes;
+use crab_remote_git::{
+    EntryKind, Error as ReadError, GitPath, OperationContext, OperationKind, RemoteGitRepository,
+    RemoteGitSnapshot, Revision, TreeEntry,
+};
+use tokio::sync::Semaphore;
+use uuid::Uuid;
+
+use crate::{
+    auth::{
+        Principal,
+        s3_keys::{SignatureError, SignedRequest},
+    },
+    repository::Repository,
+    server::Server,
+};
+pub(crate) use error::CatalogError;
+use metadata::TableMetadata;
+use names::{Namespace, TableName};
+use tree::{Marker, Pointer};
+
+const PATH: &str = "/api/iceberg/";
+/// Requests the catalog serves at once; more answer 503 and retry.
+const REQUEST_CAPACITY: usize = 32;
+/// Table file transfers at once. Table traffic has its own pools because a
+/// scan issues many range reads and a table write publishes nothing.
+const TABLE_READ_CAPACITY: usize = 64;
+const TABLE_WRITE_CAPACITY: usize = 8;
+/// How long a commit waits for its branch's turn before it fails.
+const TURN_WAIT: Duration = Duration::from_secs(30);
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+/// The largest metadata file the catalog reads.
+const MAX_METADATA_BYTES: u64 = 50 * 1024 * 1024;
+/// The most namespaces or tables one listing reads.
+const MAX_LISTED: usize = 10_000;
+const LIST_PAGE: usize = 1_000;
+
+/// Catalog state shared by every request.
+pub(crate) struct State {
+    /// One catalog commit at a time per branch, so commits to one branch
+    /// queue here instead of racing publication.
+    turns: std::sync::Mutex<HashMap<(Uuid, String), Arc<tokio::sync::Mutex<()>>>>,
+    requests: Arc<Semaphore>,
+    pub(crate) table_reads: Arc<Semaphore>,
+    pub(crate) table_writes: Arc<Semaphore>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            turns: std::sync::Mutex::default(),
+            requests: Arc::new(Semaphore::new(REQUEST_CAPACITY)),
+            table_reads: Arc::new(Semaphore::new(TABLE_READ_CAPACITY)),
+            table_writes: Arc::new(Semaphore::new(TABLE_WRITE_CAPACITY)),
+        }
+    }
+}
+
+impl State {
+    fn admit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, CatalogError> {
+        Arc::clone(&self.requests)
+            .try_acquire_owned()
+            .map_err(|_| CatalogError::Unavailable("The catalog is busy; retry shortly".to_owned()))
+    }
+
+    /// Waits for the branch's turn to commit.
+    async fn turn(
+        &self,
+        repository: Uuid,
+        branch: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, CatalogError> {
+        let turn = {
+            let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+            // An entry only this map holds has no commit running or waiting.
+            turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+            Arc::clone(turns.entry((repository, branch.to_owned())).or_default())
+        };
+        tokio::time::timeout(TURN_WAIT, turn.lock_owned())
+            .await
+            .map_err(|_| {
+                CatalogError::CommitFailed(
+                    "Other commits kept this branch busy; reload the table and retry".to_owned(),
+                )
+            })
+    }
+}
+
+pub(crate) fn routes() -> Router<Arc<Server>> {
+    use handlers::*;
+    Router::new()
+        .route("/api/iceberg/v1/config", get(config))
+        .route(
+            "/api/iceberg/v1/{prefix}/namespaces",
+            get(list_namespaces).post(create_namespace),
+        )
+        .route(
+            "/api/iceberg/v1/{prefix}/namespaces/{namespace}",
+            get(load_namespace)
+                .head(namespace_exists)
+                .delete(drop_namespace),
+        )
+        .route(
+            "/api/iceberg/v1/{prefix}/namespaces/{namespace}/properties",
+            post(update_namespace),
+        )
+        .route(
+            "/api/iceberg/v1/{prefix}/namespaces/{namespace}/tables",
+            get(list_tables).post(create_table),
+        )
+        .route(
+            "/api/iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table}",
+            get(load_table)
+                .head(table_exists)
+                .post(commit_table)
+                .delete(drop_table),
+        )
+        .route("/api/iceberg/v1/{prefix}/tables/rename", post(rename_table))
+        .route(
+            "/api/iceberg/v1/{prefix}/transactions/commit",
+            post(commit_transaction),
+        )
+        // `authenticate` already bounded the signed body to this size.
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+}
+
+/// Whether a request belongs to the catalog, which authenticates its own
+/// requests with [`authenticate`].
+pub(crate) fn is_catalog_path(path: &str) -> bool {
+    path.starts_with(PATH)
+}
+
+/// Verifies a catalog request's SigV4 signature and returns its S3 key's
+/// principal. The signature covers the body, so the body is read, within
+/// [`MAX_BODY_BYTES`], and put back for the handler.
+pub(crate) async fn authenticate(
+    server: &Server,
+    request: &mut Request,
+) -> Result<Principal, CatalogError> {
+    if server.s3.is_none() {
+        return Err(CatalogError::NotFound(
+            "This server has no Iceberg catalog; it serves one with [s3]".to_owned(),
+        ));
+    }
+    let auth = server.auth.as_ref().ok_or_else(|| {
+        CatalogError::NotAuthorized("This server has no accounts to sign requests".to_owned())
+    })?;
+    let body = std::mem::take(request.body_mut());
+    let bytes = tokio::time::timeout(BODY_TIMEOUT, axum::body::to_bytes(body, MAX_BODY_BYTES))
+        .await
+        .map_err(|_| CatalogError::BadRequest("The request body arrived too slowly".to_owned()))?
+        .map_err(|_| {
+            CatalogError::BadRequest(format!(
+                "Catalog requests are limited to {MAX_BODY_BYTES} bytes"
+            ))
+        })?;
+    let signed = SignedRequest {
+        method: request.method(),
+        uri: request.uri(),
+        headers: request.headers(),
+        body: &bytes,
+    };
+    let principal = auth
+        .signed_principal(&signed, SystemTime::now())
+        .await
+        .map_err(|error| match error {
+            SignatureError::Unavailable(source) => {
+                tracing::warn!(error = %source, "Iceberg catalog key lookup failed");
+                CatalogError::Unavailable("Access keys are temporarily unavailable".to_owned())
+            }
+            error => CatalogError::NotAuthorized(error.to_string()),
+        })?;
+    *request.body_mut() = axum::body::Body::from(bytes);
+    Ok(principal)
+}
+
+/// The repository a catalog request's prefix names, so the request runs on
+/// the replica that owns it.
+pub(crate) fn routed_repository(server: &Server, uri: &Uri) -> Option<Uuid> {
+    let prefix = uri
+        .path()
+        .strip_prefix("/api/iceberg/v1/")?
+        .split('/')
+        .next()?;
+    let (repository, _) = names::parse_prefix(prefix)?;
+    server
+        .repositories
+        .by_id(repository)
+        .map(|repository| repository.id)
+}
+
+/// Write admission for table files and catalog commits: repository write
+/// access, and a repository that is neither archived nor a read-only mirror.
+/// Publication rechecks both for catalog commits; table file writes reach no
+/// publication, so this is their only check.
+pub(crate) async fn writable(
+    server: &Server,
+    principal: &Principal,
+    repository: &Repository,
+) -> Result<(), CatalogError> {
+    if !principal.can_write(repository.id) {
+        return Err(CatalogError::Forbidden(
+            "This key or account cannot write to this repository".to_owned(),
+        ));
+    }
+    if repository.mirror.is_some() {
+        return Err(CatalogError::Forbidden(
+            "This repository is a read-only mirror".to_owned(),
+        ));
+    }
+    let lifecycle = crate::repository::settings::load_lifecycle(server, repository)
+        .await
+        .map_err(app_failure)?;
+    if lifecycle.archived {
+        return Err(CatalogError::Forbidden(
+            "This repository is archived and read-only".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Admits `principal` to a repository with its current grant, as S3 object
+/// requests are admitted. A repository it cannot read is not found.
+pub(crate) async fn admit(
+    server: &Server,
+    principal: &Principal,
+    repository: &Repository,
+) -> Result<Principal, CatalogError> {
+    let mut reader = principal.clone();
+    reader.allow_public_reads();
+    let membership = crate::app::membership(server, &reader, repository)
+        .await
+        .map_err(app_failure)?;
+    if !membership.principal.can_read(repository.id) {
+        return Err(missing_repository());
+    }
+    if !membership.s3_access {
+        return Err(CatalogError::Forbidden(
+            "This organization has turned off S3 access, which its tables use".to_owned(),
+        ));
+    }
+    Ok(membership.principal)
+}
+
+fn missing_repository() -> CatalogError {
+    CatalogError::NotFound("No readable repository has this catalog".to_owned())
+}
+
+fn app_failure(error: crate::app::Error) -> CatalogError {
+    match error {
+        crate::app::Error::NotFound => missing_repository(),
+        error => {
+            tracing::warn!(error = %error, "Iceberg catalog admission failed");
+            CatalogError::Unavailable("Repository access is temporarily unavailable".to_owned())
+        }
+    }
+}
+
+/// A failed repository service call.
+fn service_failure(error: crate::Error) -> CatalogError {
+    api_failure(crate::api::ApiError::from(error))
+}
+
+/// A failed Git read.
+fn read_failure(error: ReadError) -> CatalogError {
+    api_failure(crate::api::ApiError::from(error))
+}
+
+/// A repository failure, classified as the browser API classifies it.
+fn api_failure(error: crate::api::ApiError) -> CatalogError {
+    use axum::{http::StatusCode, response::IntoResponse};
+    match error.into_response().status() {
+        StatusCode::NOT_FOUND => {
+            CatalogError::NotFound("The catalog's ref does not exist".to_owned())
+        }
+        StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS => {
+            CatalogError::Unavailable("The repository is busy; retry shortly".to_owned())
+        }
+        status if status.is_client_error() => {
+            CatalogError::BadRequest("The repository cannot serve this catalog request".to_owned())
+        }
+        _ => CatalogError::Internal("The repository could not be read".to_owned()),
+    }
+}
+
+fn storage_failure(error: crab_storage::StorageError) -> CatalogError {
+    use crab_storage::StorageError;
+    match error {
+        StorageError::Throttled { .. } | StorageError::NetworkTransient { .. } => {
+            CatalogError::Unavailable("Table storage is busy; retry shortly".to_owned())
+        }
+        error => {
+            tracing::error!(error = ?error, "Iceberg table storage failed");
+            CatalogError::Internal("Table storage failed".to_owned())
+        }
+    }
+}
+
+/// A catalog request's repository, its admitted principal, and the ref its
+/// prefix binds.
+pub(super) struct Catalog {
+    server: Arc<Server>,
+    repository: Arc<Repository>,
+    principal: Principal,
+    /// A full ref name or a commit ID.
+    reference: String,
+}
+
+impl Catalog {
+    async fn open(
+        server: Arc<Server>,
+        principal: &Principal,
+        prefix: &str,
+    ) -> Result<Self, CatalogError> {
+        let (id, reference) = names::parse_prefix(prefix).ok_or_else(|| {
+            CatalogError::NotFound(
+                "This catalog prefix is not valid; load the catalog configuration again".to_owned(),
+            )
+        })?;
+        let repository = server
+            .repositories
+            .by_id(id)
+            .ok_or_else(missing_repository)?;
+        let principal = admit(&server, principal, &repository).await?;
+        Ok(Self {
+            server,
+            repository,
+            principal,
+            reference,
+        })
+    }
+
+    /// The branch catalog changes commit to; tags and commits are read-only.
+    fn branch(&self) -> Result<&str, CatalogError> {
+        if self.reference.starts_with("refs/heads/") {
+            return Ok(&self.reference);
+        }
+        Err(CatalogError::Forbidden(
+            "Tags and commits are read-only; configure a branch as the warehouse".to_owned(),
+        ))
+    }
+
+    /// Pins the catalog's ref for reading.
+    async fn read(&self) -> Result<Reader, CatalogError> {
+        let revision = Revision::parse(&self.reference).map_err(read_failure)?;
+        let cancellation = self.server.cancellation.child_token();
+        // Revalidation observes the latest publication, so a read follows
+        // every commit that completed before it.
+        let git = self
+            .repository
+            .revalidate(&self.server, &cancellation)
+            .await
+            .map_err(service_failure)?
+            .git;
+        Reader::open(
+            git,
+            OperationKind::Content,
+            &revision,
+            self.repository.id,
+            cancellation,
+        )
+        .await
+    }
+
+    async fn metadata(&self, pointer: &Pointer) -> Result<TableMetadata, CatalogError> {
+        read_metadata(&self.repository, pointer).await
+    }
+}
+
+/// A failure while a Git read operation is open.
+enum Failure {
+    Read(ReadError),
+    Catalog(CatalogError),
+}
+
+impl From<ReadError> for Failure {
+    fn from(error: ReadError) -> Self {
+        Self::Read(error)
+    }
+}
+
+impl From<CatalogError> for Failure {
+    fn from(error: CatalogError) -> Self {
+        Self::Catalog(error)
+    }
+}
+
+impl From<crab_remote::objects::Error> for Failure {
+    fn from(error: crab_remote::objects::Error) -> Self {
+        match error {
+            crab_remote::objects::Error::Remote(error) => Self::Read(error),
+            error => {
+                tracing::error!(error = ?error, "Iceberg catalog commit could not be built");
+                Self::Catalog(CatalogError::Internal(
+                    "The catalog commit could not be built".to_owned(),
+                ))
+            }
+        }
+    }
+}
+
+/// One pinned commit, read within one bounded repository operation.
+struct Reader {
+    operation: OperationContext,
+    snapshot: RemoteGitSnapshot,
+    repository: Uuid,
+    _git: RemoteGitRepository,
+    _cancel: tokio_util::sync::DropGuard,
+}
+
+impl Reader {
+    async fn open(
+        git: RemoteGitRepository,
+        kind: OperationKind,
+        revision: &Revision,
+        repository: Uuid,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) -> Result<Self, CatalogError> {
+        let operation = git
+            .operation(kind, &cancellation)
+            .await
+            .map_err(read_failure)?;
+        let snapshot = match git.snapshot(revision, &operation).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let error = operation.finish::<()>(Err(error)).await.err();
+                return Err(error.map_or_else(
+                    || CatalogError::Internal("The catalog's ref could not be read".to_owned()),
+                    read_failure,
+                ));
+            }
+        };
+        Ok(Self {
+            operation,
+            snapshot,
+            repository,
+            _git: git,
+            _cancel: cancellation.drop_guard(),
+        })
+    }
+
+    /// Ends the operation with `result`.
+    async fn finish<T>(self, result: Result<T, Failure>) -> Result<T, CatalogError> {
+        match result {
+            Ok(value) => self.operation.finish(Ok(value)).await.map_err(read_failure),
+            Err(Failure::Read(error)) => Err(self
+                .operation
+                .finish::<()>(Err(error))
+                .await
+                .err()
+                .map_or_else(
+                    || CatalogError::Internal("The catalog could not be read".to_owned()),
+                    read_failure,
+                )),
+            Err(Failure::Catalog(error)) => {
+                self.operation.finish(Ok(())).await.map_err(read_failure)?;
+                Err(error)
+            }
+        }
+    }
+
+    /// The file at `path`, or `None` when no file is there.
+    async fn file(&self, path: &str) -> Result<Option<Bytes>, Failure> {
+        let path = git_path(path)?;
+        match self.snapshot.entry(&path, &self.operation).await {
+            Ok(Some(entry)) if entry.kind == EntryKind::Blob => {}
+            Ok(_) | Err(ReadError::PathComponentNotTree { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        Ok(Some(
+            self.snapshot.read_blob(&path, &self.operation).await?.bytes,
+        ))
+    }
+
+    async fn marker(&self, namespace: &Namespace) -> Result<Option<Marker>, Failure> {
+        let path = tree::marker_path(namespace);
+        let Some(bytes) = self.file(&path).await? else {
+            return Ok(None);
+        };
+        Ok(Some(Marker::parse(&path, &bytes)?))
+    }
+
+    async fn namespace(&self, namespace: &Namespace) -> Result<Marker, Failure> {
+        self.marker(namespace).await?.ok_or_else(|| {
+            CatalogError::NoSuchNamespace(format!("Namespace {namespace} does not exist")).into()
+        })
+    }
+
+    async fn pointer(&self, table: &TableName) -> Result<Option<Pointer>, Failure> {
+        let path = tree::pointer_path(table);
+        let Some(bytes) = self.file(&path).await? else {
+            return Ok(None);
+        };
+        Ok(Some(Pointer::parse(self.repository, &path, &bytes)?))
+    }
+
+    async fn table(&self, table: &TableName) -> Result<Pointer, Failure> {
+        self.pointer(table).await?.ok_or_else(|| {
+            CatalogError::NoSuchTable(format!("Table {table} does not exist")).into()
+        })
+    }
+
+    /// The entries of a folder, empty when it does not exist.
+    async fn entries(&self, folder: &str) -> Result<Vec<TreeEntry>, Failure> {
+        let path = git_path(folder)?;
+        let mut entries = Vec::new();
+        let mut after = None;
+        loop {
+            let page = crab_remote_git::PageRequest::new(LIST_PAGE, after)?;
+            let page = match self
+                .snapshot
+                .list_directory(&path, &page, &self.operation)
+                .await
+            {
+                Ok(page) => page,
+                Err(ReadError::PathNotFound | ReadError::PathComponentNotTree { .. }) => {
+                    return Ok(entries);
+                }
+                Err(error) => return Err(error.into()),
+            };
+            entries.extend(page.items);
+            if entries.len() > MAX_LISTED {
+                return Err(CatalogError::BadRequest(format!(
+                    "This folder holds more than {MAX_LISTED} entries"
+                ))
+                .into());
+            }
+            match page.next {
+                Some(next) => after = Some(next),
+                None => return Ok(entries),
+            }
+        }
+    }
+
+    /// The namespaces directly below `parent`, or the top-level ones.
+    async fn namespaces(&self, parent: Option<&Namespace>) -> Result<Vec<Namespace>, Failure> {
+        let folder = parent.map_or_else(|| tree::ROOT.to_owned(), tree::namespace_folder);
+        let mut namespaces = Vec::new();
+        for entry in self.entries(&folder).await? {
+            if entry.kind != EntryKind::Tree {
+                continue;
+            }
+            let name = file_name(&entry);
+            let namespace = match parent {
+                Some(parent) => parent.child(name),
+                None => Namespace::top(name),
+            };
+            // Git keeps no empty folders, so a namespace is a folder with a
+            // marker; other folders are not the catalog's.
+            if let Some(namespace) = namespace
+                && self.marker(&namespace).await?.is_some()
+            {
+                namespaces.push(namespace);
+            }
+        }
+        Ok(namespaces)
+    }
+
+    async fn tables(&self, namespace: &Namespace) -> Result<Vec<TableName>, Failure> {
+        let entries = self.entries(&tree::namespace_folder(namespace)).await?;
+        Ok(entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::Blob)
+            .filter_map(|entry| tree::table_file_name(file_name(entry)))
+            .filter_map(|name| TableName::new(namespace.clone(), name).ok())
+            .collect())
+    }
+}
+
+fn git_path(path: &str) -> Result<GitPath, Failure> {
+    Ok(GitPath::new(path.to_owned())?)
+}
+
+fn file_name(entry: &TreeEntry) -> &str {
+    let path = std::str::from_utf8(entry.path.as_bytes()).unwrap_or_default();
+    path.rsplit('/').next().unwrap_or_default()
+}
+
+/// Reads and checks the metadata file a pointer names.
+async fn read_metadata(
+    repository: &Repository,
+    pointer: &Pointer,
+) -> Result<TableMetadata, CatalogError> {
+    let unavailable = |reason: &str| {
+        CatalogError::NoSuchTable(format!(
+            "The table's metadata file {} is unavailable: {reason}",
+            pointer.metadata_location
+        ))
+    };
+    let key = pointer
+        .metadata_key(repository.id)
+        .ok_or_else(|| unavailable("it is outside this repository's table storage"))?;
+    let (bytes, _) = repository
+        .store
+        .get_with_etag_bounded(&repository.layout.table_path(&key), MAX_METADATA_BYTES)
+        .await
+        .map_err(|error| match error {
+            crab_storage::StorageError::NotFound { .. } => unavailable("it does not exist"),
+            error => storage_failure(error),
+        })?;
+    let metadata = TableMetadata::parse(&bytes)?;
+    if metadata.table_uuid != pointer.table_uuid {
+        return Err(unavailable("it belongs to another table"));
+    }
+    Ok(metadata)
+}
+
+/// Writes a new metadata file. Its name is new to every commit, so the write
+/// is create-only; a retry of the same bytes succeeds.
+async fn write_metadata(
+    repository: &Repository,
+    location: &str,
+    metadata: &TableMetadata,
+) -> Result<(), CatalogError> {
+    let key = tree::storage_key(repository.id, location).ok_or_else(|| {
+        CatalogError::Internal("A metadata location is outside table storage".to_owned())
+    })?;
+    repository
+        .store
+        .put_if_absent(
+            &repository.layout.table_path(&key),
+            Bytes::from(metadata.to_bytes()?),
+        )
+        .await
+        .map_err(storage_failure)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

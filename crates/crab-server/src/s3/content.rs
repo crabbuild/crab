@@ -282,6 +282,18 @@ impl Content {
         self.xet.as_ref().map(|xet| xet.content.clone())
     }
 
+    /// The received bytes, read back from local staging if they spilled.
+    pub(super) async fn into_bytes(self) -> S3Result<Bytes> {
+        match self.source {
+            Source::Memory(bytes) => Ok(bytes),
+            Source::File { path, _staging } => tokio::fs::read(&path)
+                .await
+                .map(Bytes::from)
+                .map_err(io_error),
+            Source::Parts { .. } => Err(s3_error!(InternalError, "Parts are not in memory")),
+        }
+    }
+
     /// The Git LFS pointer naming this content.
     pub(super) fn lfs_pointer(&self) -> Vec<u8> {
         crab_git::LfsPointer {

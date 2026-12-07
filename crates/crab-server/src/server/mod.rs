@@ -89,6 +89,8 @@ pub(crate) struct Server {
     pub(crate) auth: Option<Authentication>,
     /// The S3 listener's settings, when this server serves S3.
     pub(crate) s3: Option<crate::S3Config>,
+    /// The Iceberg catalog's commit turns and admission, served with `[s3]`.
+    pub(crate) iceberg: crate::iceberg::State,
     pub(crate) github_actions: Option<crate::api::GitHubActions>,
     pub(crate) webhook_sender: Option<webhooks::Sender>,
     pub(crate) email: Option<email::Sender>,
@@ -143,6 +145,7 @@ impl Server {
             receives: tokio_util::task::TaskTracker::new(),
             auth: None,
             s3: None,
+            iceberg: Default::default(),
             github_actions: None,
             webhook_sender: None,
             email: None,
@@ -544,6 +547,7 @@ pub async fn serve(config: Config) -> Result<()> {
         receives: tokio_util::task::TaskTracker::new(),
         auth,
         s3: config.s3.clone(),
+        iceberg: Default::default(),
         github_actions,
         webhook_sender,
         email,

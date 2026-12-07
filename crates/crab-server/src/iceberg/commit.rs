@@ -1,0 +1,654 @@
+//! Catalog changes, each published as one Git commit on the catalog's branch.
+//!
+//! A change reads the branch head, writes any new metadata files to table
+//! storage, and publishes its marker and pointer edits through native
+//! publication, so every policy that applies to a push applies to it. When
+//! another writer moves the branch first, the change is rebuilt on the new
+//! head, and a metadata file written for a table that did not move is
+//! reused. A turn per branch keeps this process's catalog commits from racing
+//! each other.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use crab_remote::objects::{TreeEdits, object_id};
+use crab_remote_git::{OperationKind, Revision};
+use gix_hash::ObjectId;
+use gix_object::Kind;
+use uuid::Uuid;
+
+use super::{
+    Catalog, Failure, Reader,
+    error::CatalogError,
+    file_name, git_path,
+    metadata::{self, Builder, CreateTable, Requirement, TableMetadata, Update},
+    names::{Namespace, TableName},
+    service_failure,
+    tree::{self, Marker, Pointer},
+    write_metadata,
+};
+use crate::{
+    auth::Identity,
+    git::{
+        objects::commit_bytes,
+        receive::{self, ReceiveError},
+    },
+};
+
+// A change rebuilds on the new head when another writer moved the branch.
+const PUBLISH_ATTEMPTS: usize = 4;
+
+/// One catalog change.
+pub(super) enum Change {
+    CreateNamespace {
+        namespace: Namespace,
+        properties: BTreeMap<String, String>,
+    },
+    UpdateNamespace {
+        namespace: Namespace,
+        removals: Vec<String>,
+        updates: BTreeMap<String, String>,
+    },
+    DropNamespace(Namespace),
+    CreateTable {
+        table: TableName,
+        request: Box<CreateTable>,
+    },
+    /// Table commits that land together: one, or a transaction's.
+    Commit(Vec<TableCommit>),
+    DropTable(TableName),
+    Rename {
+        source: TableName,
+        destination: TableName,
+    },
+}
+
+pub(super) struct TableCommit {
+    pub(super) table: TableName,
+    pub(super) requirements: Vec<Requirement>,
+    pub(super) updates: Vec<Update>,
+}
+
+/// A table at one metadata file.
+#[derive(Clone)]
+pub(super) struct Loaded {
+    pub(super) location: String,
+    pub(super) metadata: TableMetadata,
+}
+
+/// What a published change produced.
+pub(super) enum Outcome {
+    Namespace(BTreeMap<String, String>),
+    Properties {
+        updated: Vec<String>,
+        removed: Vec<String>,
+        missing: Vec<String>,
+    },
+    Tables(Vec<Loaded>),
+    Done,
+}
+
+/// What a commit did to one table, for the Git commit message.
+#[derive(Clone)]
+enum Action {
+    Created,
+    /// Added snapshots, by their operation.
+    Snapshots(Vec<String>),
+    Updated,
+    Unchanged,
+}
+
+/// Metadata files this change wrote, by table and the metadata location it
+/// replaced, so an attempt rebuilt on a new head reuses a file whose table
+/// did not move.
+#[derive(Default)]
+struct Written(HashMap<(TableName, Option<String>), (Loaded, Action)>);
+
+/// A change's edits to the head's tree.
+#[derive(Default)]
+struct Edit {
+    edits: TreeEdits,
+    objects: Vec<(Kind, Vec<u8>)>,
+    changed: bool,
+}
+
+impl Edit {
+    fn put(&mut self, path: &str, bytes: Vec<u8>) -> Result<(), Failure> {
+        let oid = object_id(Kind::Blob, &bytes).map_err(crab_remote::objects::Error::from)?;
+        self.edits.insert(
+            &git_path(path)?,
+            Some((gix_object::tree::EntryKind::Blob.into(), oid)),
+        )?;
+        self.objects.push((Kind::Blob, bytes));
+        self.changed = true;
+        Ok(())
+    }
+
+    fn remove(&mut self, path: &str) -> Result<(), Failure> {
+        self.edits.insert(&git_path(path)?, None)?;
+        self.changed = true;
+        Ok(())
+    }
+}
+
+/// A commit ready to publish, or `None` when the change edits nothing.
+struct Built {
+    commit: Option<(ObjectId, ObjectId, Vec<(Kind, Vec<u8>)>)>,
+    outcome: Outcome,
+}
+
+impl Catalog {
+    /// Publishes `change` as one commit on the catalog's branch.
+    pub(super) async fn publish(&self, change: Change) -> Result<Outcome, CatalogError> {
+        let branch = self.branch()?.to_owned();
+        super::writable(&self.server, &self.principal, &self.repository).await?;
+        let actor = crate::app::actor(&self.principal).map_err(|_| {
+            CatalogError::Forbidden("Sign catalog commits with an account's S3 key".to_owned())
+        })?;
+        let _turn = self
+            .server
+            .iceberg
+            .turn(self.repository.id, &branch)
+            .await?;
+        let key = (
+            self.repository.config.owner.clone(),
+            self.repository.config.name.clone(),
+        );
+        let mut written = Written::default();
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let built = self
+                .build(&branch, &change, &actor, &mut written)
+                .await
+                .map_err(unpublished)?;
+            let Some((head, commit, objects)) = built.commit else {
+                return Ok(built.outcome);
+            };
+            let update = crab_git::receive_plan::RefUpdate {
+                name: branch.clone(),
+                old: Some(head),
+                new: Some(commit),
+            };
+            match receive::publish_objects(
+                Arc::clone(&self.server),
+                self.principal.clone(),
+                key.clone(),
+                update,
+                objects,
+                None,
+                None,
+            )
+            .await
+            {
+                Ok(()) => return Ok(built.outcome),
+                Err(error) if error.branch_moved() && attempt < PUBLISH_ATTEMPTS => continue,
+                Err(error) => return Err(publication_failure(&error)),
+            }
+        }
+    }
+
+    /// Builds the change on the branch's current head.
+    async fn build(
+        &self,
+        branch: &str,
+        change: &Change,
+        actor: &Identity,
+        written: &mut Written,
+    ) -> Result<Built, CatalogError> {
+        let cancellation = self.server.cancellation.child_token();
+        let git = self
+            .repository
+            .open_current(&self.server, self.server.options, &cancellation)
+            .await
+            .map_err(service_failure)?;
+        let head = git
+            .refs()
+            .entries
+            .iter()
+            .find(|reference| reference.name == branch)
+            .map(|reference| reference.target)
+            .ok_or_else(|| {
+                CatalogError::NotFound(format!(
+                    "Branch {} does not exist; create it with Git first",
+                    branch.trim_start_matches("refs/heads/")
+                ))
+            })?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| CatalogError::Internal("The server clock is invalid".to_owned()))?;
+        let now_ms = i64::try_from(now.as_millis())
+            .map_err(|_| CatalogError::Internal("The server clock is invalid".to_owned()))?;
+        let reader = Reader::open(
+            git,
+            OperationKind::Repository,
+            &Revision::Commit(head),
+            self.repository.id,
+            cancellation,
+        )
+        .await?;
+        let built = async {
+            let (edit, outcome, message) = self.edit(&reader, change, written, now_ms).await?;
+            let commit = commit(&reader, head, edit, actor, &message, now.as_secs()).await?;
+            Ok(Built {
+                commit: commit.map(|(commit, objects)| (head, commit, objects)),
+                outcome,
+            })
+        }
+        .await;
+        reader.finish(built).await
+    }
+
+    /// The edits `change` makes to the head `reader` pins, what it
+    /// produced, and its commit message.
+    async fn edit(
+        &self,
+        reader: &Reader,
+        change: &Change,
+        written: &mut Written,
+        now_ms: i64,
+    ) -> Result<(Edit, Outcome, String), Failure> {
+        let mut edit = Edit::default();
+        match change {
+            Change::CreateNamespace {
+                namespace,
+                properties,
+            } => {
+                if let Some(parent) = namespace.parent() {
+                    reader.namespace(&parent).await?;
+                }
+                if reader.marker(namespace).await?.is_some() {
+                    return Err(CatalogError::AlreadyExists(format!(
+                        "Namespace {namespace} already exists"
+                    ))
+                    .into());
+                }
+                edit.put(
+                    &tree::marker_path(namespace),
+                    Marker::new(properties.clone()).to_bytes()?,
+                )?;
+                Ok((
+                    edit,
+                    Outcome::Namespace(properties.clone()),
+                    format!("Create Iceberg namespace {namespace}"),
+                ))
+            }
+            Change::UpdateNamespace {
+                namespace,
+                removals,
+                updates,
+            } => {
+                let marker = reader.namespace(namespace).await?;
+                if let Some(key) = removals.iter().find(|key| updates.contains_key(*key)) {
+                    return Err(CatalogError::BadRequest(format!(
+                        "Property {key} is both updated and removed"
+                    ))
+                    .into());
+                }
+                let (removed, missing): (Vec<_>, Vec<_>) = removals
+                    .iter()
+                    .cloned()
+                    .partition(|key| marker.properties.contains_key(key));
+                let mut properties = marker.properties.clone();
+                for key in &removed {
+                    properties.remove(key);
+                }
+                properties.extend(updates.clone());
+                if properties != marker.properties {
+                    edit.put(
+                        &tree::marker_path(namespace),
+                        Marker::new(properties).to_bytes()?,
+                    )?;
+                }
+                Ok((
+                    edit,
+                    Outcome::Properties {
+                        updated: updates.keys().cloned().collect(),
+                        removed,
+                        missing,
+                    },
+                    format!("Update Iceberg namespace {namespace} properties"),
+                ))
+            }
+            Change::DropNamespace(namespace) => {
+                reader.namespace(namespace).await?;
+                let entries = reader.entries(&tree::namespace_folder(namespace)).await?;
+                if entries.iter().any(|entry| file_name(entry) != tree::MARKER) {
+                    return Err(CatalogError::NamespaceNotEmpty(format!(
+                        "Namespace {namespace} still holds tables or namespaces"
+                    ))
+                    .into());
+                }
+                edit.remove(&tree::marker_path(namespace))?;
+                Ok((
+                    edit,
+                    Outcome::Done,
+                    format!("Drop Iceberg namespace {namespace}"),
+                ))
+            }
+            Change::CreateTable { table, request } => {
+                reader.namespace(&table.namespace).await?;
+                let path = tree::pointer_path(table);
+                if reader.file(&path).await?.is_some() {
+                    return Err(CatalogError::AlreadyExists(format!(
+                        "Table {table} already exists"
+                    ))
+                    .into());
+                }
+                let key = (table.clone(), None);
+                let loaded = match written.0.get(&key) {
+                    Some((loaded, _)) => loaded.clone(),
+                    None => {
+                        let id = Uuid::now_v7();
+                        let metadata =
+                            TableMetadata::create(self.repository.id, id, request, now_ms)?;
+                        let location = tree::next_metadata_location(self.repository.id, id, None);
+                        write_metadata(&self.repository, &location, &metadata).await?;
+                        let loaded = Loaded { location, metadata };
+                        written.0.insert(key, (loaded.clone(), Action::Created));
+                        loaded
+                    }
+                };
+                edit.put(
+                    &path,
+                    Pointer::new(loaded.metadata.table_uuid, loaded.location.clone()).to_bytes()?,
+                )?;
+                Ok((
+                    edit,
+                    Outcome::Tables(vec![loaded]),
+                    format!("Create Iceberg table {table}"),
+                ))
+            }
+            Change::Commit(commits) => {
+                let mut seen = BTreeSet::new();
+                let mut tables = Vec::with_capacity(commits.len());
+                let mut actions = Vec::with_capacity(commits.len());
+                for commit in commits {
+                    if !seen.insert(&commit.table) {
+                        return Err(CatalogError::BadRequest(format!(
+                            "A transaction names table {} twice",
+                            commit.table
+                        ))
+                        .into());
+                    }
+                    let (loaded, action) = self
+                        .commit_table(reader, commit, written, now_ms, &mut edit)
+                        .await?;
+                    tables.push(loaded);
+                    actions.push((&commit.table, action));
+                }
+                Ok((edit, Outcome::Tables(tables), commit_message(&actions)))
+            }
+            Change::DropTable(table) => {
+                let path = tree::pointer_path(table);
+                if reader.file(&path).await?.is_none() {
+                    return Err(
+                        CatalogError::NoSuchTable(format!("Table {table} does not exist")).into(),
+                    );
+                }
+                edit.remove(&path)?;
+                Ok((edit, Outcome::Done, format!("Drop Iceberg table {table}")))
+            }
+            Change::Rename {
+                source,
+                destination,
+            } => {
+                let source_path = tree::pointer_path(source);
+                let pointer = reader.file(&source_path).await?.ok_or_else(|| {
+                    CatalogError::NoSuchTable(format!("Table {source} does not exist"))
+                })?;
+                reader.namespace(&destination.namespace).await?;
+                let destination_path = tree::pointer_path(destination);
+                if reader.file(&destination_path).await?.is_some() {
+                    return Err(CatalogError::AlreadyExists(format!(
+                        "Table {destination} already exists"
+                    ))
+                    .into());
+                }
+                edit.remove(&source_path)?;
+                edit.put(&destination_path, pointer.to_vec())?;
+                Ok((
+                    edit,
+                    Outcome::Done,
+                    format!("Rename Iceberg table {source} to {destination}"),
+                ))
+            }
+        }
+    }
+
+    /// Applies one table's commit, adding its pointer edit to `edit`.
+    async fn commit_table(
+        &self,
+        reader: &Reader,
+        commit: &TableCommit,
+        written: &mut Written,
+        now_ms: i64,
+        edit: &mut Edit,
+    ) -> Result<(Loaded, Action), Failure> {
+        let repository = self.repository.id;
+        let table = &commit.table;
+        let path = tree::pointer_path(table);
+        let (builder, previous) = match reader.pointer(table).await? {
+            Some(pointer) => {
+                let base = self.metadata(&pointer).await?;
+                for requirement in &commit.requirements {
+                    metadata::check(Some(&base), requirement)?;
+                }
+                let current = Loaded {
+                    location: pointer.metadata_location,
+                    metadata: base,
+                };
+                (
+                    Builder::new(current.metadata.clone(), repository, now_ms),
+                    Some(current),
+                )
+            }
+            None => {
+                // Only a staged create's commit may name a table that does
+                // not exist yet.
+                if !commit
+                    .requirements
+                    .iter()
+                    .any(|requirement| matches!(requirement, Requirement::AssertCreate))
+                {
+                    return Err(
+                        CatalogError::NoSuchTable(format!("Table {table} does not exist")).into(),
+                    );
+                }
+                for requirement in &commit.requirements {
+                    metadata::check(None, requirement)?;
+                }
+                reader.namespace(&table.namespace).await?;
+                let id = commit
+                    .updates
+                    .iter()
+                    .find_map(|update| match update {
+                        Update::AssignUuid { uuid } => Some(*uuid),
+                        _ => None,
+                    })
+                    .unwrap_or_else(Uuid::now_v7);
+                (
+                    Builder::empty(repository, id, tree::table_location(repository, id), now_ms),
+                    None,
+                )
+            }
+        };
+        let key = (
+            table.clone(),
+            previous.as_ref().map(|current| current.location.clone()),
+        );
+        if let Some((loaded, action)) = written.0.get(&key) {
+            let (loaded, action) = (loaded.clone(), action.clone());
+            edit.put(
+                &path,
+                Pointer::new(loaded.metadata.table_uuid, loaded.location.clone()).to_bytes()?,
+            )?;
+            return Ok((loaded, action));
+        }
+        let mut builder = builder;
+        for update in &commit.updates {
+            builder.apply(update.clone())?;
+        }
+        let Some(built) = builder.finish()? else {
+            // Updates that restate the table leave it at its metadata file.
+            let current = previous.ok_or_else(|| {
+                CatalogError::BadRequest(format!("The commit does not create table {table}"))
+            })?;
+            return Ok((current, Action::Unchanged));
+        };
+        let mut metadata = built.metadata;
+        let location = match &previous {
+            Some(current) => {
+                metadata
+                    .record_previous(current.location.clone(), current.metadata.last_updated_ms);
+                tree::next_metadata_location(
+                    repository,
+                    metadata.table_uuid,
+                    Some(&current.location),
+                )
+            }
+            None => tree::next_metadata_location(repository, metadata.table_uuid, None),
+        };
+        // A snapshot's manifest list must be in table storage before
+        // metadata that names it publishes.
+        for snapshot in &built.added {
+            self.require_stored(&snapshot.manifest_list).await?;
+        }
+        write_metadata(&self.repository, &location, &metadata).await?;
+        let action = match (&previous, built.added.as_slice()) {
+            (None, _) => Action::Created,
+            (Some(_), []) => Action::Updated,
+            (Some(_), added) => Action::Snapshots(
+                added
+                    .iter()
+                    .map(|snapshot| snapshot.operation().to_owned())
+                    .collect(),
+            ),
+        };
+        let loaded = Loaded { location, metadata };
+        written.0.insert(key, (loaded.clone(), action.clone()));
+        edit.put(
+            &path,
+            Pointer::new(loaded.metadata.table_uuid, loaded.location.clone()).to_bytes()?,
+        )?;
+        Ok((loaded, action))
+    }
+
+    async fn require_stored(&self, location: &str) -> Result<(), CatalogError> {
+        let missing = || {
+            CatalogError::BadRequest(format!(
+                "{location} is not in this repository's table storage; upload it first"
+            ))
+        };
+        let key = tree::storage_key(self.repository.id, location).ok_or_else(missing)?;
+        match self
+            .repository
+            .store
+            .head(&self.repository.layout.table_path(&key))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(crab_storage::StorageError::NotFound { .. }) => Err(missing()),
+            Err(error) => Err(super::storage_failure(error)),
+        }
+    }
+}
+
+/// Builds the commit applying `edit` to `head`, or `None` when its tree is
+/// unchanged.
+async fn commit(
+    reader: &Reader,
+    head: ObjectId,
+    edit: Edit,
+    actor: &Identity,
+    message: &str,
+    seconds: u64,
+) -> Result<Option<(ObjectId, Vec<(Kind, Vec<u8>)>)>, Failure> {
+    if !edit.changed {
+        return Ok(None);
+    }
+    let base = reader.snapshot.root_tree_oid();
+    let mut objects = edit.objects;
+    let root = edit
+        .edits
+        .apply(&reader.operation, base, &mut objects)
+        .await?;
+    if root == base {
+        return Ok(None);
+    }
+    let commit = commit_bytes(root, &[head], actor, message, seconds)?;
+    let oid = object_id(Kind::Commit, &commit).map_err(crab_remote::objects::Error::from)?;
+    objects.push((Kind::Commit, commit));
+    Ok(Some((oid, objects)))
+}
+
+fn commit_message(actions: &[(&TableName, Action)]) -> String {
+    let [(table, action)] = actions else {
+        return format!("Commit {} Iceberg tables", actions.len());
+    };
+    match action {
+        Action::Created => format!("Create Iceberg table {table}"),
+        Action::Snapshots(operations) => {
+            let operation = match operations.as_slice() {
+                [operation] => operation.as_str(),
+                _ => "commit",
+            };
+            let verb = match operation {
+                "append" => "Append to",
+                "overwrite" => "Overwrite",
+                "delete" => "Delete from",
+                "replace" => "Rewrite files of",
+                _ => "Commit snapshots to",
+            };
+            format!("{verb} Iceberg table {table}")
+        }
+        Action::Updated | Action::Unchanged => format!("Update Iceberg table {table}"),
+    }
+}
+
+/// A failure before publication. The commit certainly did not land, so a
+/// client may reload and retry instead of treating its state as unknown.
+fn unpublished(error: CatalogError) -> CatalogError {
+    match error {
+        CatalogError::Unavailable(message)
+        | CatalogError::Internal(message)
+        | CatalogError::StateUnknown(message) => CatalogError::CommitFailed(message),
+        error => error,
+    }
+}
+
+/// The catalog's answer to a refused or failed publication. Refusals
+/// published nothing; any other failure leaves the commit's state unknown.
+fn publication_failure(error: &ReceiveError) -> CatalogError {
+    use crab_git::receive_plan::ReceivePlanError;
+    let refused = |message: &str| CatalogError::Forbidden(message.to_owned());
+    match error {
+        ReceiveError::Forbidden | ReceiveError::NotFound => refused("Write access is required"),
+        ReceiveError::Protected => {
+            refused("This branch is protected; change it through a pull request")
+        }
+        ReceiveError::Archived => refused("This repository is archived and read-only"),
+        ReceiveError::Locked => refused("A path in this commit is locked by another user"),
+        ReceiveError::RefRule(message) => refused(message),
+        ReceiveError::Graph(ReceivePlanError::Namespace(_))
+        | ReceiveError::Write(crab_write::WriteError::Namespace(_)) => {
+            CatalogError::BadRequest("The branch name conflicts with another branch".to_owned())
+        }
+        ReceiveError::TooLarge => CatalogError::BadRequest("The commit is too large".to_owned()),
+        ReceiveError::Busy | ReceiveError::Staging(crate::local_disk::Error::Busy(_)) => {
+            CatalogError::CommitFailed("Git writes are busy; retry shortly".to_owned())
+        }
+        error if error.branch_moved() => CatalogError::CommitFailed(
+            "Concurrent writes kept moving the branch; reload the table and retry".to_owned(),
+        ),
+        _ => {
+            tracing::error!(error = ?error, "Iceberg catalog publication failed");
+            CatalogError::StateUnknown(
+                "The commit may or may not have been published; reload the table".to_owned(),
+            )
+        }
+    }
+}

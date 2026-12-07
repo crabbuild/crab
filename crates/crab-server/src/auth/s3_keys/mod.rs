@@ -30,6 +30,10 @@ use super::{
 };
 use crate::{RepositoryAccess, server::Server};
 
+mod sigv4;
+
+pub(crate) use sigv4::{SignatureError, SignedRequest};
+
 const ACCESS_KEY_PREFIX: &str = "CRAB";
 const SECRET_BYTES: usize = 20;
 

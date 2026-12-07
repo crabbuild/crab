@@ -331,7 +331,15 @@ fn public_listeners_require_identity_and_https() {
 
 #[test]
 fn repository_owners_cannot_shadow_global_server_namespaces() {
-    for owner in ["api", "assets", "auth", "git", "-"] {
+    for owner in [
+        "api",
+        "assets",
+        "auth",
+        "git",
+        "-",
+        "0190f3c1a2b37000800000000000001a--tables",
+        "0190F3C1A2B37000800000000000001A--TABLES",
+    ] {
         let repository: RepositoryConfig = toml::from_str(&format!(
             "owner='{owner}'\nname='project'\nbucket='bucket'\nprefix='project'"
         ))

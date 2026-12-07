@@ -10,6 +10,7 @@ mod config;
 mod git;
 mod git_import;
 mod github;
+mod iceberg;
 mod integrity;
 mod local_disk;
 mod markdown;

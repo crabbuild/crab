@@ -30,6 +30,7 @@ pub(crate) fn router(server: Arc<Server>) -> Router {
     );
     native
         .merge(github::routes(dispatch))
+        .merge(crate::iceberg::routes())
         .route("/livez", get(|| async { Json(json!({"status": "ok"})) }))
         .fallback(assets::serve)
         // Wrap every domain router and fallback in the same identity/mutation

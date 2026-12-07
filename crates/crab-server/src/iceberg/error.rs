@@ -1,0 +1,86 @@
+//! Catalog errors and their Iceberg REST responses.
+//!
+//! Iceberg clients choose an exception from the status code, so each variant
+//! names the status its handling needs. A commit that the server knows it did
+//! not publish never answers 5xx: Iceberg Java treats 5xx on a commit as an
+//! unknown commit state and fails the job.
+
+use axum::{
+    Json,
+    http::{HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde_json::json;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CatalogError {
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("{0}")]
+    NotAuthorized(String),
+    #[error("{0}")]
+    Forbidden(String),
+    #[error("{0}")]
+    NoSuchNamespace(String),
+    #[error("{0}")]
+    NoSuchTable(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    AlreadyExists(String),
+    #[error("{0}")]
+    NamespaceNotEmpty(String),
+    /// A requirement failed or the branch stayed busy; clients reload and
+    /// retry.
+    #[error("{0}")]
+    CommitFailed(String),
+    /// Sent only before admission, so the client may retry on its own.
+    #[error("{0}")]
+    Unavailable(String),
+    /// Publication may have happened before the failure.
+    #[error("{0}")]
+    StateUnknown(String),
+    #[error("{0}")]
+    Internal(String),
+}
+
+impl CatalogError {
+    fn status(&self) -> (StatusCode, &'static str) {
+        match self {
+            Self::BadRequest(_) => (StatusCode::BAD_REQUEST, "BadRequestException"),
+            Self::NotAuthorized(_) => (StatusCode::UNAUTHORIZED, "NotAuthorizedException"),
+            Self::Forbidden(_) => (StatusCode::FORBIDDEN, "ForbiddenException"),
+            Self::NoSuchNamespace(_) => (StatusCode::NOT_FOUND, "NoSuchNamespaceException"),
+            Self::NoSuchTable(_) => (StatusCode::NOT_FOUND, "NoSuchTableException"),
+            Self::NotFound(_) => (StatusCode::NOT_FOUND, "NotFoundException"),
+            Self::AlreadyExists(_) => (StatusCode::CONFLICT, "AlreadyExistsException"),
+            Self::NamespaceNotEmpty(_) => (StatusCode::CONFLICT, "NamespaceNotEmptyException"),
+            Self::CommitFailed(_) => (StatusCode::CONFLICT, "CommitFailedException"),
+            Self::Unavailable(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ServiceUnavailableException",
+            ),
+            Self::StateUnknown(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "CommitStateUnknownException",
+            ),
+            Self::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "ServiceFailureException"),
+        }
+    }
+}
+
+impl IntoResponse for CatalogError {
+    fn into_response(self) -> Response {
+        let (status, kind) = self.status();
+        let body = json!({
+            "error": {"message": self.to_string(), "type": kind, "code": status.as_u16()}
+        });
+        let mut response = (status, Json(body)).into_response();
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        }
+        response
+    }
+}

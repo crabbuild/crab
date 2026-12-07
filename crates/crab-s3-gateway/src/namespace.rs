@@ -88,7 +88,10 @@ pub fn listable_path(path: &[u8]) -> bool {
     std::str::from_utf8(path).is_ok_and(|path| validate_path(path).is_ok())
 }
 
-fn resolve_reference(value: &str) -> Result<(String, Option<String>), NamespaceError> {
+/// Resolves a ref as keys name it: a branch name, `refs/heads/<branch>`,
+/// `refs/tags/<tag>`, or a 40-digit commit ID. Returns the full ref name or
+/// lowercase commit ID, and the full branch ref when it names a branch.
+pub fn resolve_reference(value: &str) -> Result<(String, Option<String>), NamespaceError> {
     if value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Ok((value.to_ascii_lowercase(), None));
     }
