@@ -110,6 +110,11 @@ const documents: Guide[] = [
           wide screen, or select <strong>Full screen</strong>. On a phone, open{" "}
           <strong>Workbench tools</strong> for Files, Examples, and Documents.
         </p>
+        <p>
+          Open <strong>Dataset controls</strong> to change the configuration,
+          split, or Git revision. Select <strong>Rows</strong> to return to the
+          active split in Data Studio.
+        </p>
       </>
     ),
   },
