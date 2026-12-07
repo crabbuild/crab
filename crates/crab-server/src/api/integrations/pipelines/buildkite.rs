@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use serde::Deserialize;
 
 use super::*;
@@ -14,31 +12,14 @@ pub(super) struct Buildkite {
 
 impl Buildkite {
     pub(super) async fn load(config: &crate::BuildkiteBinding) -> crate::Result<Self> {
-        let token = tokio::fs::read_to_string(&config.token_file)
-            .await
-            .map_err(|_| crate::Error::Config("Buildkite token file could not be read"))?;
-        let token = token.trim();
-        if token.is_empty()
-            || token.len() > 1024
-            || !token.bytes().all(|byte| byte.is_ascii_graphic())
-        {
-            return Err(crate::Error::Config(
-                "Buildkite token file contains an invalid token",
-            ));
-        }
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|_| crate::Error::Config("Buildkite HTTP client could not be configured"))?;
         Ok(Self {
             builds: format!(
                 "https://api.buildkite.com/v2/organizations/{}/pipelines/{}/builds",
                 config.organization, config.pipeline
             ),
             config: config.clone(),
-            client,
-            token: token.into(),
+            client: http::client()?,
+            token: http::token_file(&config.token_file).await?,
         })
     }
 
@@ -56,33 +37,7 @@ impl Buildkite {
         &self,
         request: reqwest::RequestBuilder,
     ) -> std::result::Result<T, ProviderError> {
-        let mut response = request
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .map_err(|_| ProviderError::Unconfirmed)?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(
-                if status.is_client_error() && !matches!(status.as_u16(), 408 | 429) {
-                    ProviderError::Rejected
-                } else {
-                    ProviderError::Unconfirmed
-                },
-            );
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| ProviderError::Unconfirmed)?
-        {
-            if bytes.len().saturating_add(chunk.len()) > 2 * 1024 * 1024 {
-                return Err(ProviderError::Unconfirmed);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&bytes).map_err(|_| ProviderError::Unconfirmed)
+        http::send(request.bearer_auth(&self.token)).await
     }
 
     /// Accepts only API builds of the pinned control commit for this dispatch.
@@ -100,6 +55,11 @@ impl Buildkite {
         let (status, conclusion) = state(&build.state);
         Ok(Observed {
             number: build.number,
+            url: format!(
+                "https://buildkite.com/{}/builds/{}",
+                self.label(),
+                build.number
+            ),
             status,
             conclusion,
         })
@@ -129,10 +89,6 @@ impl Adapter for Buildkite {
             fingerprint.update(b"\0");
         }
         *fingerprint.finalize().as_bytes()
-    }
-
-    fn url(&self, build: u64) -> String {
-        format!("https://buildkite.com/{}/builds/{build}", self.label())
     }
 
     async fn start(&self, request: &Request) -> std::result::Result<Observed, ProviderError> {

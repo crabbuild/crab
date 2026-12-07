@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 const SETTINGS: &str = "/api/repos/team/private/settings/integrations";
 const ROOT: &str = "/api/repos/team/private";
 const PULL: &str = "/api/repos/team/private/pulls/1";
-const CONTROL_SHA: &str = "013daa72080c3ab4c97781608257c9055ebf78f19";
+const CONTROL_SHA: &str = "013daa72080c3ab4c97781608257c9055ebf78f1";
 const BINDING: Uuid = Uuid::from_u128(0x100);
 const PIPELINE: Uuid = Uuid::from_u128(0x200);
 
@@ -759,11 +759,20 @@ async fn native_browser_shows_a_new_pipeline_run_after_refresh() {
 
 #[test]
 fn only_a_confirmed_exact_checkout_can_pass() {
+    const LINK: &str = "https://ci.example/builds/3";
     let run = |build: Option<u64>, attempts: u8, confirmed: bool| -> cell::Run {
+        // A run with a build has a check that links it.
+        let check = build.map(|_| {
+            json!({"number":1, "create_submission_id":([0_u8; 16]),
+                "author":{"issuer":"urn:test", "subject":"ci", "name":"CI"},
+                "oid":"a".repeat(40), "name":"CI", "status":0, "conclusion":null,
+                "details_url":LINK, "output_title":"CI", "version":1, "started_at_ms":null,
+                "completed_at_ms":null, "created_at_ms":0, "updated_at_ms":0})
+        });
         serde_json::from_value(json!({
             "id":Uuid::nil(), "credential":Uuid::nil(), "created_at":0, "action_at":0,
             "target":{"connection":Uuid::nil(), "pull":1, "oid":"a".repeat(40), "base":null},
-            "build":build, "attempts":attempts, "confirmed":confirmed, "check":null,
+            "build":build, "attempts":attempts, "confirmed":confirmed, "check":check,
             "review_digest":null,
         }))
         .unwrap()
@@ -771,51 +780,53 @@ fn only_a_confirmed_exact_checkout_can_pass() {
     let observed = |conclusion| -> std::result::Result<_, ProviderError> {
         Ok(Observed {
             number: 7,
+            url: "https://ci.example/builds/7".into(),
             status: CheckStatus::Completed,
             conclusion: Some(conclusion),
         })
     };
+    let started = Some("https://ci.example/builds/7");
     use CheckConclusion::*;
     for (run, observed, expected) in [
         (
             run(None, 1, true),
             observed(Success),
-            (Some(7), Some(Success)),
+            (Some(7), started, Some(Success)),
         ),
         (
             run(None, 1, false),
             observed(Success),
-            (Some(7), Some(ActionRequired)),
+            (Some(7), started, Some(ActionRequired)),
         ),
         (
             run(None, 1, false),
             observed(Failure),
-            (Some(7), Some(Failure)),
+            (Some(7), started, Some(Failure)),
         ),
         (
             run(Some(3), 1, true),
             Err(ProviderError::Rejected),
-            (Some(3), Some(ActionRequired)),
+            (Some(3), Some(LINK), Some(ActionRequired)),
         ),
         (
             run(None, MAX_UNCONFIRMED, false),
             Err(ProviderError::Unconfirmed),
-            (None, Some(ActionRequired)),
+            (None, None, Some(ActionRequired)),
         ),
         (
             run(Some(3), MAX_UNCONFIRMED, false),
             Err(ProviderError::Unconfirmed),
-            (Some(3), None),
+            (Some(3), Some(LINK), None),
         ),
         (
             run(None, 1, false),
             Err(ProviderError::Unconfirmed),
-            (None, None),
+            (None, None, None),
         ),
     ] {
         let outcome = outcome(Provider::Buildkite, &run, observed);
         assert_eq!(
-            (outcome.build, outcome.conclusion),
+            (outcome.build, outcome.url.as_deref(), outcome.conclusion),
             expected,
             "{}",
             outcome.summary

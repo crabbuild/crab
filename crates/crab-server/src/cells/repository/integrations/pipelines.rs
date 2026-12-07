@@ -137,6 +137,11 @@ impl Run {
     fn ready(&self, now: u64) -> bool {
         self.action_at <= now && self.check.as_ref().is_none_or(|check| check.status != 2)
     }
+
+    /// The provider build page that the run's check last linked.
+    pub(crate) fn details_url(&self) -> Option<&str> {
+        self.check.as_ref()?.details_url.as_deref()
+    }
 }
 
 #[derive(Deserialize, Serialize)]

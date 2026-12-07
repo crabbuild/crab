@@ -148,7 +148,14 @@ async fn github_actions_dispatches_the_run_contract_and_accepts_only_its_runs() 
         ]),
     };
     let started = adapter.start(&request).await.ok().unwrap();
-    assert_eq!((started.number, started.status), (RUN, CheckStatus::Queued));
+    assert_eq!(
+        (started.number, started.url.as_str(), started.status),
+        (
+            RUN,
+            "https://github.com/example/ci/actions/runs/9001",
+            CheckStatus::Queued
+        )
+    );
     let dispatched = github
         .requests
         .lock()

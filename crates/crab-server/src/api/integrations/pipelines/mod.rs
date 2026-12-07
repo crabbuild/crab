@@ -11,6 +11,7 @@ use crate::cells::repository::{
 
 mod buildkite;
 mod github;
+mod http;
 mod transport;
 pub(crate) use transport::machine_path;
 pub(super) use transport::{credentials, routes};
@@ -21,8 +22,9 @@ const MAX_UNCONFIRMED: u8 = 6;
 
 /// A CI service that runs operator-authorized pipelines for Crab.
 ///
-/// Adapters record `Request::dispatch` on every build they start and accept
-/// only builds of the pinned pipeline that carry the same dispatch.
+/// Adapters accept only builds of the pinned pipeline that they started for
+/// a dispatch. A build either records `Request::dispatch`, or its ID comes
+/// from the adapter's own start reply and `find` recovers nothing.
 #[allow(
     clippy::double_must_use,
     reason = "async_trait marks boxed futures must-use; Result is also must-use"
@@ -34,7 +36,6 @@ trait Adapter: Send + Sync {
     fn label(&self) -> String;
     /// Fingerprint of the settings that a connection was authorized for.
     fn revision(&self) -> [u8; 32];
-    fn url(&self, build: u64) -> String;
     async fn start(&self, request: &Request) -> std::result::Result<Observed, ProviderError>;
     /// Finds the build started for a dispatch whose reply was lost.
     async fn find(&self, dispatch: Uuid) -> std::result::Result<Option<Observed>, ProviderError>;
@@ -52,9 +53,26 @@ struct Request {
     env: BTreeMap<&'static str, String>,
 }
 
+impl Request {
+    /// The run contract as lower-case pipeline inputs, with the dispatch ID.
+    fn inputs(&self) -> serde_json::Map<String, Value> {
+        let mut inputs: serde_json::Map<_, _> = self
+            .env
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), json!(value)))
+            .collect();
+        inputs.insert("crab_dispatch".into(), json!(self.dispatch));
+        inputs
+    }
+}
+
 /// A provider build in Crab check terms.
 struct Observed {
+    /// The provider's ID for the build, which Crab passes back to `read`.
     number: u64,
+    /// The build page. Providers that queue builds before numbering them
+    /// link the queued build somewhere else than the started one.
+    url: String,
     status: CheckStatus,
     conclusion: Option<CheckConclusion>,
 }
@@ -195,6 +213,7 @@ async fn observe(
 #[derive(Debug, PartialEq)]
 struct Outcome {
     build: Option<u64>,
+    url: Option<String>,
     status: CheckStatus,
     conclusion: Option<CheckConclusion>,
     summary: String,
@@ -206,8 +225,11 @@ fn outcome(
     observed: std::result::Result<Observed, ProviderError>,
 ) -> Outcome {
     let name = provider.name();
-    let blocked = |build, summary| Outcome {
+    // Without a new reply, the check keeps linking the build it last saw.
+    let saved = || run.details_url().map(str::to_owned);
+    let blocked = |build, url, summary| Outcome {
         build,
+        url,
         status: CheckStatus::Completed,
         conclusion: Some(CheckConclusion::ActionRequired),
         summary,
@@ -217,23 +239,27 @@ fn outcome(
         Ok(build) if build.conclusion == Some(CheckConclusion::Success) && !run.confirmed => {
             blocked(
                 Some(build.number),
+                Some(build.url),
                 format!("{name} passed without confirming the exact Crab checkout."),
             )
         }
         Ok(build) => Outcome {
             build: Some(build.number),
+            url: Some(build.url),
             status: build.status,
             conclusion: build.conclusion,
             summary: format!("{name} result for the exact Crab checkout."),
         },
         Err(ProviderError::Rejected) => blocked(
             run.build,
+            saved(),
             format!("{name} rejected the request or returned a run outside this connection."),
         ),
         Err(ProviderError::Unconfirmed)
             if run.build.is_none() && run.attempts >= MAX_UNCONFIRMED =>
         {
             blocked(
+                None,
                 None,
                 format!(
                     "{name} dispatch could not be confirmed. Check the pipeline for this dispatch ID."
@@ -242,6 +268,7 @@ fn outcome(
         }
         Err(ProviderError::Unconfirmed) => Outcome {
             build: run.build,
+            url: saved(),
             status: CheckStatus::Queued,
             conclusion: None,
             summary: format!("Waiting for confirmation from {name}."),
@@ -301,6 +328,7 @@ async fn advance(
     let outcome = if now.saturating_sub(run.created_at) >= cell::RUN_MS {
         Outcome {
             build: run.build,
+            url: run.details_url().map(str::to_owned),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::TimedOut),
             summary: format!(
@@ -345,7 +373,7 @@ async fn advance(
                         conclusion: outcome
                             .conclusion
                             .map(super::super::checks::conclusion_code),
-                        details_url: outcome.build.map(|number| binding.adapter.url(number)),
+                        details_url: outcome.url,
                         output: CheckOutputRecord {
                             title: format!("{} · {}", provider.name(), row.name),
                             summary: format!("{}\n\nDispatch: `{}`", outcome.summary, run.id),

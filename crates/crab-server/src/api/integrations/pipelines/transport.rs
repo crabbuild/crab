@@ -316,11 +316,9 @@ async fn review(
     if connection.pipeline.reviewer.is_none() {
         return Err(Error::NotFound);
     }
-    let binding = server
-        .pipelines
-        .binding(repo.id, &connection.pipeline)
-        .ok_or(Error::NotFound)?;
-    let build = run.build.ok_or(Error::Conflict)?;
+    if run.build.is_none() {
+        return Err(Error::Conflict);
+    }
     let input: ReviewReport =
         serde_json::from_slice(&body).map_err(|_| Error::Invalid("Invalid review report"))?;
     let live = live_head(&server, &repo, run.target.pull)
@@ -353,7 +351,8 @@ async fn review(
                     report: CheckReportInput {
                         status: checks::status_code(CheckStatus::Completed),
                         conclusion: Some(checks::conclusion_code(conclusion)),
-                        details_url: Some(binding.adapter.url(build)),
+                        // The review links the build whose step posted it.
+                        details_url: run.details_url().map(str::to_owned),
                         output: checks::output_record(input.output),
                     },
                 },

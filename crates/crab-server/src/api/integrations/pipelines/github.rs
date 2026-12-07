@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{io::AsyncReadExt, sync::Mutex};
@@ -9,7 +7,6 @@ use super::*;
 
 const API_VERSION: &str = "2026-03-10";
 const MAX_KEY: usize = 16 * 1024;
-const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 // Installation tokens last an hour. Renew early so no request starts with a
 // token that is about to lapse.
 const TOKEN_RENEW_MS: u64 = 50 * 60 * 1000;
@@ -101,18 +98,10 @@ impl GitHubActions {
     }
 
     fn new(config: crate::GitHubActionsBinding, key: EncodingKey, api: Url) -> crate::Result<Self> {
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            // A repeated dispatch request would start a second run.
-            .retry(reqwest::retry::never())
-            .user_agent("crab-server")
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|_| crate::Error::Config("GitHub HTTP client could not be configured"))?;
         Ok(Self {
             config,
             key,
-            http,
+            http: http::client()?,
             api,
             actor: tokio::sync::OnceCell::new(),
             token: Mutex::new(None),
@@ -148,54 +137,12 @@ impl GitHubActions {
             .header("X-GitHub-Api-Version", API_VERSION))
     }
 
-    /// Reads a reply, separating refusals from outcomes worth asking again.
-    async fn decode<T: DeserializeOwned>(
-        mut response: reqwest::Response,
-    ) -> std::result::Result<T, ProviderError> {
-        let status = response.status();
-        // GitHub reports secondary rate limits as 403 with a retry hint.
-        let limited = status == reqwest::StatusCode::FORBIDDEN
-            && (response.headers().contains_key("retry-after")
-                || response
-                    .headers()
-                    .get("x-ratelimit-remaining")
-                    .is_some_and(|value| value == "0"));
-        if status.is_client_error() && !limited && !matches!(status.as_u16(), 408 | 429) {
-            return Err(ProviderError::Rejected);
-        }
-        if !status.is_success() {
-            return Err(ProviderError::Unconfirmed);
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| ProviderError::Unconfirmed)?
-        {
-            if body.len().saturating_add(chunk.len()) > MAX_RESPONSE {
-                return Err(ProviderError::Unconfirmed);
-            }
-            body.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&body).map_err(|_| ProviderError::Unconfirmed)
-    }
-
-    async fn send<T: DeserializeOwned>(
-        request: reqwest::RequestBuilder,
-    ) -> std::result::Result<T, ProviderError> {
-        let response = request
-            .send()
-            .await
-            .map_err(|_| ProviderError::Unconfirmed)?;
-        Self::decode(response).await
-    }
-
     /// The App's bot login, which dispatched every run Crab may adopt.
     async fn actor(&self) -> std::result::Result<&str, ProviderError> {
         self.actor
             .get_or_try_init(|| async {
                 let app: App =
-                    Self::send(self.request(reqwest::Method::GET, "app", &self.jwt()?)?).await?;
+                    http::send(self.request(reqwest::Method::GET, "app", &self.jwt()?)?).await?;
                 if app.id != self.config.app_id
                     || app.slug.is_empty()
                     || !app
@@ -224,7 +171,7 @@ impl GitHubActions {
             "app/installations/{}/access_tokens",
             self.config.installation
         );
-        let minted: Token = Self::send(
+        let minted: Token = http::send(
             self.request(reqwest::Method::POST, &path, &self.jwt()?)?
                 .json(&json!({
                     "repository_ids": [self.config.repository_id],
@@ -253,7 +200,14 @@ impl GitHubActions {
             *self.token.lock().await = None;
             return Err(ProviderError::Unconfirmed);
         }
-        Self::decode(response).await
+        http::json(response).await
+    }
+
+    fn url(&self, run: u64) -> String {
+        format!(
+            "https://github.com/{}/actions/runs/{run}",
+            self.config.repository
+        )
     }
 
     /// Accepts only App-dispatched runs of the pinned workflow commit that
@@ -278,6 +232,7 @@ impl GitHubActions {
         let (status, conclusion) = state(run.status.as_deref(), run.conclusion.as_deref());
         Ok(Observed {
             number: run.id,
+            url: self.url(run.id),
             status,
             conclusion,
         })
@@ -318,31 +273,19 @@ impl Adapter for GitHubActions {
         *fingerprint.finalize().as_bytes()
     }
 
-    fn url(&self, run: u64) -> String {
-        format!(
-            "https://github.com/{}/actions/runs/{run}",
-            self.config.repository
-        )
-    }
-
     async fn start(&self, request: &Request) -> std::result::Result<Observed, ProviderError> {
-        // Workflow inputs carry the run contract under lower-case names.
-        let mut inputs: serde_json::Map<_, _> = request
-            .env
-            .iter()
-            .map(|(name, value)| (name.to_ascii_lowercase(), json!(value)))
-            .collect();
-        inputs.insert("crab_dispatch".into(), json!(request.dispatch));
         let path = format!("actions/workflows/{}/dispatches", self.config.workflow);
         let dispatched: Dispatched = self
             .api(reqwest::Method::POST, &path, |builder| {
-                builder.json(&json!({"ref": self.config.branch, "inputs": inputs}))
+                builder.json(&json!({"ref": self.config.branch, "inputs": request.inputs()}))
             })
             .await?;
         // The reply names only the run. Every read verifies its dispatch.
+        let number =
+            app::number(dispatched.workflow_run_id).map_err(|_| ProviderError::Unconfirmed)?;
         Ok(Observed {
-            number: app::number(dispatched.workflow_run_id)
-                .map_err(|_| ProviderError::Unconfirmed)?,
+            number,
+            url: self.url(number),
             status: CheckStatus::Queued,
             conclusion: None,
         })
