@@ -370,38 +370,87 @@ delivery and workload limits.
 Open **Python workbench** for an indexed split to work with up to 100 rows
 from the selected commit. The workbench loads the sample through the current
 browser session and makes it available as a list of dictionaries named
-**rows**. Pick an example or edit the Python and select **Run Python**. Use
-**Ctrl+Enter** or **Command+Enter** to run from the editor.
+**rows**. Choose a sample analysis from **Examples** to open it in its own file.
+**Documents** walks through output APIs, packages, project layout, Git commits,
+shortcuts, and full-split loading. Selected guides can open their companion
+example directly. Select **Run Python**, **Ctrl+Enter**, or **Command+Enter** to
+run the active file. To try a reusable project, select **Run a multi-file
+report** in **Examples**. Crab opens the entry file and adds its helper modules
+under `src/`.
 
-Scroll the workbench to the top of the page to give it the full viewport, or
-select **Full screen** to keep Data Studio navigation out of view while you
-work. Press **Escape** or select **Exit full screen** to return to the page.
+The workbench fills the space below the Data Studio controls on most screens.
+Select **Full screen** to use the full viewport while you work. Press **Escape**
+or select **Exit full screen** to return to the page.
 Drag a pane divider or focus it and use the arrow keys to resize. On wide
 screens, dock **Output** below or to the right of the editor. Minimize
 **Output** to make room for editing and select **Show output** to see the
 latest results. The **Files** pane can also be hidden from the toolbar.
 
+On a narrow screen, the workbench starts with the editor and **Run Python**.
+Open **Workbench tools** for files, output, examples, documentation, and full
+screen. **Dataset controls** shows the split, revision, and other Data Studio
+views.
+
 Crab runs the code in a browser worker using a pinned Pyodide runtime. Crab
 serves the runtime with the application on named hosts and `127.0.0.1`. On
 other literal IP hosts, the browser loads the same version from Pyodide’s CDN
 because browser content security policies cannot scope those hosts by path.
-Use **Files** to create, rename, or delete Python files. For example, create
-`metrics/summary.py` and import it with `from metrics.summary import total`
-from another file. **Run Python** runs the file open in the editor. The project
-files and package requirements are saved in the current browser tab, scoped to
-the account, repository, commit, configuration, and split.
+Use **Files** to browse or search the project tree, or to create, rename, and
+delete Python files. Selecting a file opens it in an editor tab. Use the arrow
+keys to switch between focused tabs and **Delete** to close the selected tab.
+Closing a tab keeps the project file. **Run Python** runs the active `.py` file.
 
-Use **Dependencies** to install a package such as `pandas` or a version
-requirement such as `pandas==3.0.2`. Micropip resolves compatible PyPI and
-Pyodide packages and their dependencies. Changing the requirements starts a
-fresh Python session. **Stop** and **Reset session** also clear Python variables
-and keep the project. Results and printed output appear beside the editor.
+Crab opens Python files and the root `pyproject.toml` under `workbench/python/`
+at the selected revision. For example, create `src/metrics/__init__.py` and
+`src/metrics/summary.py`, then use `from metrics.summary import total` in
+`analysis.py`. Both the project root and `src/` are importable. The browser
+supports up to 1,000 project entries and 16 MiB of source.
 
-The editor runs a Python language server in the browser. Use the **Python code
-actions** menu for completion, definitions, references, renaming, and signature
-help. Hover over symbols for their types and documentation, and over underlined
-code for diagnostics. The language server reads sources and type stubs from
-packages loaded in Pyodide, within the browser's analysis limits.
+Select **Commit project…** on a writable branch to review added, changed, and
+deleted files. Crab saves them in one Git commit. To propose the project on a
+protected branch, commit to a new branch and continue to the pull request form.
+The saved project is shared across dataset splits at that revision. Drafts and
+open tabs are scoped to the account, repository, commit, configuration, and
+split in the current browser tab.
+If the current revision needs a split index, you can edit the project, install
+packages, and commit while it is being prepared. Open **Prepare the dataset
+sample to run Python** to start preparation or check its status.
+
+The workbench loads bundled Pyodide packages such as pandas, NumPy, and
+Matplotlib when the active file imports them. In **Dependencies**, use
+**Browse Pyodide packages** or search by package or import name. Choose a
+suggestion or enter a requirement directly. Type `pandas==` to complete the
+bundled version, then select **Install package** to save the requirement.
+For an exact name outside the catalog, **Check on PyPI** shows its latest
+release and whether it has a pure Python wheel. Type `==` after the name
+to complete that version. Installing, editing, or removing a requirement
+updates `[project].dependencies` in `pyproject.toml`. You can edit that file
+directly and run a Python file to resolve its requirements. The Dependencies
+panel rewrites the TOML when requirements change, so use the editor to preserve
+the file's comments and formatting. The workbench takes
+package names, extras, version constraints, and environment markers from this
+array.
+Micropip checks the package and its dependencies at install time. A native
+extension needs a build for Pyodide. See the
+[Pyodide package catalog](https://pyodide.org/en/stable/usage/packages-in-pyodide.html).
+To use Hugging Face Datasets, install `datasets` in **Dependencies** and run
+**Create a Hugging Face dataset** from **Examples**. The browser resolves a version
+compatible with its bundled PyArrow and creates a dataset from `rows`.
+
+Use **Update packages** to resolve your saved requirements again, or edit a
+requirement to change a pinned version. Crab keeps the current session and its
+output while it installs updates. A failed or canceled update keeps that
+session available. A changed environment starts a fresh session.
+Crab saves resolved versions for the next
+run after **Reset session** or a reload. **Stop** and **Reset session** clear
+Python variables and keep the project.
+
+The **Python code actions** menu includes find and replace, line navigation,
+comments, indentation, and folding. The browser language server adds
+completion, definitions, references, renaming, signature help, and diagnostics.
+Hover over symbols for types and documentation, or over underlined code for
+diagnostics. The language server reads sources and type stubs from packages
+loaded in Pyodide, within the browser's analysis limits.
 
 Use `print()` for console output and `display()` for results. The workbench can
 show several outputs from one run, including data frames, JSON, images,
@@ -416,6 +465,11 @@ Hugging Face Datasets, pandas, Polars, PyArrow, NumPy, PyTorch, TensorFlow, JAX,
 or Spark, then select **Copy Python**. Paste the entire block into a notebook
 cell or run it in a Python virtual environment. It installs the dependencies
 and loads the selected split.
+
+Hugging Face Datasets, pandas, Polars, PyArrow, and NumPy also offer
+**Open in Python workbench**. This opens an example that uses the current
+browser sample. Install `datasets` in **Dependencies** before running the
+Hugging Face example.
 
 Data Studio includes the ordered, commit-pinned Parquet URLs for small file
 lists. When the inventory spans multiple pages or its URLs are long, the same

@@ -9,10 +9,12 @@ import {
   MaximizeIcon,
   MinimizeIcon,
   MinusIcon,
+  EllipsisIcon,
   PanelBottomIcon,
   PanelLeftIcon,
   PanelRightIcon,
 } from "lucide-react";
+import { TerminalIcon } from "@primer/octicons-react";
 import {
   useId,
   useLayoutEffect,
@@ -28,17 +30,21 @@ const handleStyle = "shrink-0 hover:bg-ring data-[resize-active]:bg-ring";
 
 export function PythonWorkspace({
   summary,
-  actions,
+  action,
+  tools,
   files,
   editor,
   output,
+  hasOutput,
   outputHasError,
 }: {
   summary: ReactNode;
-  actions: ReactNode;
+  action: ReactNode;
+  tools: ReactNode;
   files: ReactNode;
   editor: ReactNode;
   output: ReactNode;
+  hasOutput: boolean;
   outputHasError: boolean;
 }) {
   const titleId = useId();
@@ -47,25 +53,48 @@ export function PythonWorkspace({
   const [surface, setSurface] = useState<HTMLDialogElement | null>(null);
   const [focused, setFocused] = useState(false);
   const [width, setWidth] = useState(() => window.innerWidth);
+  const [toolsOpen, setToolsOpen] = useState(false);
   const [dock, setDock] = useState<"bottom" | "right">("bottom");
   const [filesCollapsed, setFilesCollapsed] = useState(() => width < 640);
-  const [outputCollapsed, setOutputCollapsed] = useState(false);
+  const [outputCollapsed, setOutputCollapsed] = useState(() => width < 640);
   const filesPanel = useRef<PanelImperativeHandle>(null);
   const outputPanel = useRef<PanelImperativeHandle>(null);
   const outputToggle = useRef<HTMLButtonElement>(null);
   const focusToggle = useRef<HTMLButtonElement>(null);
+  const toolsToggle = useRef<HTMLButtonElement>(null);
   const stacked = width < 640;
   const canDockRight = width >= 960;
   const dockedRight = canDockRight && dock === "right";
 
   useLayoutEffect(() => {
-    if (!surface) return;
-    const measure = () => setWidth(surface.clientWidth);
+    const frame = surface?.parentElement;
+    if (!surface || !frame) return;
+    const measure = () => {
+      setWidth(surface.clientWidth);
+      // Use the inline frame's page position so scrolling and full screen do
+      // not resize the workbench's slot in the document.
+      const offset = frame.getBoundingClientRect().top + window.scrollY;
+      const inset = `${Math.max(0, offset)}px`;
+      if (frame.style.getPropertyValue("--python-workbench-inset") !== inset)
+        frame.style.setProperty("--python-workbench-inset", inset);
+    };
     const observer = new ResizeObserver(measure);
     observer.observe(surface);
+    observer.observe(document.body);
+    window.addEventListener("resize", measure);
     measure();
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+    };
   }, [surface]);
+
+  useLayoutEffect(() => {
+    if (stacked) {
+      filesPanel.current?.collapse();
+      outputPanel.current?.collapse();
+    }
+  }, [stacked]);
 
   function focusWorkspace(next: boolean) {
     if (!surface) return;
@@ -74,7 +103,10 @@ export function PythonWorkspace({
     if (next) surface.showModal();
     else surface.show();
     setFocused(next);
-    focusToggle.current?.focus({ preventScroll: true });
+    if (stacked) setToolsOpen(false);
+    (stacked ? toolsToggle.current : focusToggle.current)?.focus({
+      preventScroll: true,
+    });
   }
 
   function minimizeOutput() {
@@ -83,8 +115,44 @@ export function PythonWorkspace({
   }
 
   const OutputIcon = dockedRight ? PanelRightIcon : PanelBottomIcon;
+  const showOutputControl = !stacked || hasOutput || !outputCollapsed;
+  const outputControl = (
+    <Button
+      ref={outputToggle}
+      variant="ghost"
+      size="icon-sm"
+      className={`${controlSize} relative max-sm:min-h-11 max-sm:min-w-11`}
+      aria-label={outputCollapsed ? "Show output" : "Hide output"}
+      title={outputCollapsed ? "Show output" : "Hide output"}
+      aria-describedby={
+        outputCollapsed && outputHasError ? `${outputId}-error` : undefined
+      }
+      aria-expanded={!outputCollapsed}
+      aria-controls={outputId}
+      onClick={() => {
+        if (!outputCollapsed) outputPanel.current?.collapse();
+        else if (stacked) {
+          filesPanel.current?.collapse();
+          outputPanel.current?.resize("48%");
+        } else outputPanel.current?.expand();
+      }}
+    >
+      <OutputIcon />
+      {outputCollapsed && hasOutput && (
+        <span
+          aria-hidden
+          className={`absolute top-1 right-1 size-1.5 rounded-full ${outputHasError ? "bg-destructive" : "bg-info"}`}
+        />
+      )}
+      {outputCollapsed && outputHasError && (
+        <span id={`${outputId}-error`} className="sr-only">
+          Python run failed
+        </span>
+      )}
+    </Button>
+  );
   return (
-    <div className="h-[max(34rem,100dvh)] min-w-0">
+    <div className="h-[max(20rem,calc(100dvh-var(--python-workbench-inset,0px)))] min-w-0">
       <dialog
         open
         ref={setSurface}
@@ -103,17 +171,37 @@ export function PythonWorkspace({
           <section
             aria-label="Python workbench"
             data-focused={focused || undefined}
-            className="flex h-full min-w-0 flex-col overflow-hidden rounded-lg border bg-background data-[focused]:rounded-none data-[focused]:border-0"
+            className="flex h-full min-w-0 flex-col overflow-hidden rounded-lg border bg-background [--python-tab-height:2rem] max-sm:[--python-code-font-size:1rem] pointer-coarse:[--python-tab-height:2.25rem] data-[focused]:rounded-none data-[focused]:border-0"
           >
-            <header className="flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-1 border-b bg-muted/40 px-3 py-2">
+            <header className="flex shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b bg-muted/40 px-3 py-1.5 sm:gap-x-4 sm:py-2">
               <div className="min-w-0">
                 <h2 id={titleId} className="text-sm font-semibold">
                   Python workbench
                 </h2>
-                {summary}
+                <div className={stacked ? "sr-only" : undefined}>{summary}</div>
               </div>
-              <div className="flex min-w-0 flex-wrap items-center gap-1">
-                {actions}
+              {stacked && (
+                <div className="flex items-center gap-0.5">
+                  {action}
+                  {showOutputControl && outputControl}
+                  <Button
+                    ref={toolsToggle}
+                    size="icon-sm"
+                    variant="ghost"
+                    className="min-h-11 min-w-11"
+                    aria-label="Workbench tools"
+                    aria-expanded={toolsOpen}
+                    onClick={() => setToolsOpen(!toolsOpen)}
+                  >
+                    <EllipsisIcon />
+                  </Button>
+                </div>
+              )}
+              <div
+                className={`${stacked ? (toolsOpen ? "flex basis-full border-t pt-1.5" : "hidden") : "flex"} min-w-0 flex-wrap items-center gap-1`}
+              >
+                {tools}
+                {!stacked && action}
                 <div className="ml-1 flex items-center gap-0.5 border-l pl-1.5">
                   <Button
                     variant="ghost"
@@ -124,41 +212,17 @@ export function PythonWorkspace({
                     aria-expanded={!filesCollapsed}
                     aria-controls={projectId}
                     onClick={() => {
-                      if (filesCollapsed) filesPanel.current?.expand();
-                      else filesPanel.current?.collapse();
+                      if (!filesCollapsed) filesPanel.current?.collapse();
+                      else if (stacked) {
+                        outputPanel.current?.collapse();
+                        filesPanel.current?.resize("60%");
+                        setToolsOpen(false);
+                      } else filesPanel.current?.expand();
                     }}
                   >
                     <PanelLeftIcon />
                   </Button>
-                  <Button
-                    ref={outputToggle}
-                    variant="ghost"
-                    size="icon-sm"
-                    className={`${controlSize} relative`}
-                    aria-label={outputCollapsed ? "Show output" : "Hide output"}
-                    title={outputCollapsed ? "Show output" : "Hide output"}
-                    aria-describedby={
-                      outputCollapsed && outputHasError
-                        ? `${outputId}-error`
-                        : undefined
-                    }
-                    aria-expanded={!outputCollapsed}
-                    aria-controls={outputId}
-                    onClick={() => {
-                      if (outputCollapsed) outputPanel.current?.expand();
-                      else outputPanel.current?.collapse();
-                    }}
-                  >
-                    <OutputIcon />
-                    {outputCollapsed && outputHasError && (
-                      <>
-                        <span className="absolute top-1 right-1 size-1.5 rounded-full bg-destructive" />
-                        <span id={`${outputId}-error`} className="sr-only">
-                          Python run failed
-                        </span>
-                      </>
-                    )}
-                  </Button>
+                  {(!stacked || !showOutputControl) && outputControl}
                   <Button
                     ref={focusToggle}
                     variant="ghost"
@@ -209,7 +273,9 @@ export function PythonWorkspace({
                   <ResizableHandle
                     withHandle
                     aria-label="Resize files pane"
-                    className={handleStyle}
+                    className={
+                      stacked && filesCollapsed ? "hidden" : handleStyle
+                    }
                   />
                   <ResizablePanel minSize="35%">{editor}</ResizablePanel>
                 </ResizablePanelGroup>
@@ -217,11 +283,11 @@ export function PythonWorkspace({
               <ResizableHandle
                 withHandle
                 aria-label="Resize output pane"
-                className={handleStyle}
+                className={stacked && outputCollapsed ? "hidden" : handleStyle}
               />
               <ResizablePanel
                 panelRef={outputPanel}
-                defaultSize="32%"
+                defaultSize={outputCollapsed ? "0%" : "32%"}
                 minSize="18%"
                 maxSize="64%"
                 collapsible
@@ -236,7 +302,13 @@ export function PythonWorkspace({
                   className="flex h-full min-w-0 flex-col"
                 >
                   <div className="flex min-h-8 shrink-0 items-center gap-0.5 border-b bg-muted/25 pr-1.5 pl-3">
-                    <h3 className="m-0 mr-auto text-xs font-medium">Output</h3>
+                    <h3 className="m-0 mr-auto flex items-center gap-1.5 text-xs font-medium">
+                      <TerminalIcon
+                        aria-hidden="true"
+                        className="size-3.5 text-muted-foreground"
+                      />
+                      Output
+                    </h3>
                     {canDockRight && (
                       <Button
                         variant="ghost"

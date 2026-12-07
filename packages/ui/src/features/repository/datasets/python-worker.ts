@@ -2,6 +2,8 @@ import { loadPyodide, version, type PyodideAPI } from "pyodide";
 import displaySource from "./python-display.py?raw";
 import typeEnvironmentSource from "./python-type-environment.py?raw";
 import {
+  browserDatasetsVersion,
+  isProjectPath,
   isPythonPath,
   pythonProjectRoot,
   type Dependency,
@@ -9,12 +11,22 @@ import {
 } from "./python-project";
 
 export type PythonSetup = {
-  rows: Record<string, unknown>[];
   dependencies: Dependency[];
+  resolved?: Record<string, string>;
 };
 export type PythonRequest =
-  | { action: "run"; entry: string; files: ProjectFile[]; setup?: PythonSetup }
+  | {
+      action: "run";
+      entry: string;
+      files: ProjectFile[];
+      rows: Record<string, unknown>[];
+      setup?: PythonSetup;
+    }
   | { action: "configure"; setup: PythonSetup };
+export type PyPILookup = { action: "lookup-pypi"; name: string };
+export type PyPILookupResult =
+  | { state: "found"; version: string; pureWheel: boolean }
+  | { state: "missing" | "unavailable" };
 export type PythonOutput =
   | { kind: "stdout" | "stderr"; text: string }
   | {
@@ -27,9 +39,17 @@ export type PythonOutput =
 export type PythonMessage =
   | { state: "running" }
   | { state: "installing" }
-  | { state: "types"; files: Record<string, string> }
-  | { state: "configured"; versions: Record<string, string> }
-  | { state: "done"; output: PythonOutput[]; versions: Record<string, string> }
+  | {
+      state: "environment";
+      versions: Record<string, string>;
+      types: Record<string, string>;
+    }
+  | {
+      state: "configured";
+      versions: Record<string, string>;
+      types: Record<string, string>;
+    }
+  | { state: "done"; output: PythonOutput[] }
   | {
       state: "error";
       message: string;
@@ -38,7 +58,10 @@ export type PythonMessage =
     };
 
 let python: PyodideAPI | undefined;
+let sampleLoaded = false;
 let versions: Record<string, string> = {};
+let packageTypes: Record<string, string> = {};
+const analyzerPackages = new Set<string>();
 let syncedFiles = new Map<string, string>();
 const outputLimit = 16000;
 const projectRoot = pythonProjectRoot;
@@ -61,7 +84,55 @@ function packageFetch(input: string | Request, init?: RequestInit) {
   return fetch(input, { ...init, credentials: "omit", redirect: "error" });
 }
 
-async function start({ rows, dependencies }: PythonSetup) {
+async function lookupPyPI(name: string): Promise<PyPILookupResult> {
+  if (!/^[a-z0-9](?:[a-z0-9-]{0,158}[a-z0-9])?$/.test(name))
+    return { state: "missing" };
+  try {
+    const response = await packageFetch(`https://pypi.org/pypi/${name}/json`, {
+      signal: AbortSignal.timeout(8000),
+    });
+    if (response.status === 404) return { state: "missing" };
+    if (!response.ok) return { state: "unavailable" };
+    const project: {
+      info: { version: string };
+      urls: { filename: string; yanked: boolean }[];
+    } = await response.json();
+    const pureWheel = project.urls.some(
+      ({ filename, yanked }) =>
+        !yanked && /-py(?:2\.)?3-none-any\.whl$/.test(filename),
+    );
+    return { state: "found", version: project.info.version, pureWheel };
+  } catch {
+    return { state: "unavailable" };
+  }
+}
+
+function updatePackageTypes(runtime: PyodideAPI, names: string[]) {
+  const previous = analyzerPackages.size;
+  for (const name of names) analyzerPackages.add(name);
+  if (analyzerPackages.size === previous) return false;
+
+  runtime.globals.set(
+    "_crab_direct_packages",
+    JSON.stringify([...analyzerPackages]),
+  );
+  try {
+    runtime.runPython(typeEnvironmentSource);
+    packageTypes = JSON.parse(
+      runtime.runPython(
+        "_crab_json.dumps(_crab_package_types(_crab_json.loads(_crab_direct_packages)))",
+      ) as string,
+    ) as Record<string, string>;
+    return true;
+  } catch {
+    // Runtime installation succeeds even if a distribution cannot supply editor types.
+    return false;
+  } finally {
+    runtime.globals.delete("_crab_direct_packages");
+  }
+}
+
+async function start({ dependencies, resolved }: PythonSetup) {
   // CSP path sources are unavailable for IP literals other than 127.0.0.1.
   // Keep those deployments on the same runtime version via the package host.
   const { hostname, origin } = self.location;
@@ -89,45 +160,42 @@ async function start({ rows, dependencies }: PythonSetup) {
   if (dependencies.length) {
     send({ state: "installing" });
     await runtime.loadPackage("micropip");
+    const requirements = dependencies.map(({ requirement }) => requirement);
+    const constraints = Object.entries(resolved ?? {}).map(
+      ([name, version]) => `${name}==${version}`,
+    );
+    // Datasets 5.1 needs Arrow 24, while this Pyodide ships Arrow 22.
+    // The Pyodide Hub client also imports httpcore eagerly.
+    if (!resolved?.datasets)
+      constraints.push(`datasets<=${browserDatasetsVersion}`);
+    if (
+      dependencies.some(({ name }) => name === "datasets") &&
+      !dependencies.some(({ name }) => name === "httpcore")
+    ) {
+      requirements.push("httpcore");
+    }
     runtime.globals.set(
       "_crab_requirements",
-      JSON.stringify(dependencies.map(({ requirement }) => requirement)),
+      JSON.stringify({ requirements, constraints }),
     );
     versions = JSON.parse(
       (await runtime.runPythonAsync(
         [
           "import json as _crab_json",
           "import micropip as _crab_pip",
-          'await _crab_pip.install(_crab_json.loads(_crab_requirements), credentials="omit")',
+          'await _crab_pip.install(**_crab_json.loads(_crab_requirements), credentials="omit")',
           "del _crab_requirements",
           "_crab_json.dumps({name: package.version for name, package in _crab_pip.list().items()})",
         ].join("\n"),
       )) as string,
     ) as Record<string, string>;
-    let files: Record<string, string> = {};
-    runtime.globals.set(
-      "_crab_direct_packages",
-      JSON.stringify(dependencies.map(({ name }) => name)),
+    updatePackageTypes(
+      runtime,
+      dependencies.map(({ name }) => name),
     );
-    try {
-      runtime.runPython(typeEnvironmentSource);
-      files = JSON.parse(
-        runtime.runPython(
-          "_crab_json.dumps(_crab_package_types(_crab_json.loads(_crab_direct_packages)))",
-        ) as string,
-      ) as Record<string, string>;
-    } catch {
-      // Runtime installation succeeds even if a distribution cannot supply editor types.
-    } finally {
-      runtime.globals.delete("_crab_direct_packages");
-    }
-    send({ state: "types", files });
-  } else {
-    send({ state: "types", files: {} });
   }
   runtime.FS.mkdirTree(projectRoot);
   runtime.FS.chdir(projectRoot);
-  runtime.globals.set("_crab_sample", JSON.stringify(rows));
   runtime.globals.set("_crab_project", projectRoot);
   runtime.runPython(
     displaySource +
@@ -138,8 +206,6 @@ async function start({ rows, dependencies }: PythonSetup) {
         "import os as _crab_os",
         "_crab_sys.dont_write_bytecode = True",
         "_crab_base_path = list(_crab_sys.path)",
-        "rows = _crab_json.loads(_crab_sample)",
-        "del _crab_sample",
         "def _crab_invalidate():",
         "    for name, module in list(_crab_sys.modules.items()):",
         '        if str(getattr(module, "__file__", "")).startswith(_crab_project + "/") or any(str(path).startswith(_crab_project + "/") for path in (getattr(module, "__path__", None) or ())):',
@@ -153,7 +219,11 @@ async function start({ rows, dependencies }: PythonSetup) {
 function syncProject(runtime: PyodideAPI, files: ProjectFile[], entry: string) {
   const next = new Map(files.map(({ path, source }) => [path, source]));
   const source = next.get(entry);
-  if (source === undefined || files.some(({ path }) => !isPythonPath(path)))
+  if (
+    source === undefined ||
+    !isPythonPath(entry) ||
+    files.some(({ path }) => !isProjectPath(path))
+  )
     throw new Error("Choose a valid Python file to run.");
   let changed = false;
   for (const path of syncedFiles.keys()) {
@@ -176,16 +246,23 @@ function syncProject(runtime: PyodideAPI, files: ProjectFile[], entry: string) {
   syncedFiles = next;
   if (changed) runtime.runPython("_crab_invalidate()");
   const filename = projectRoot + "/" + entry;
+  const modulePath = entry.startsWith("src/") ? entry.slice(4) : entry;
+  const parents = modulePath.split("/").slice(0, -1);
   runtime.globals.set("__file__", filename);
+  runtime.globals.set("__package__", parents.join("."));
   runtime.runPython(
-    "_crab_sys.path[:] = [_crab_os.path.dirname(__file__), _crab_project, *_crab_base_path]",
+    "_crab_sys.path[:] = [_crab_project + '/src', _crab_os.path.dirname(__file__), _crab_project, *_crab_base_path]",
   );
   return { source, filename };
 }
 
 self.addEventListener(
   "message",
-  async ({ data }: MessageEvent<PythonRequest>) => {
+  async ({ data }: MessageEvent<PythonRequest | PyPILookup>) => {
+    if (data.action === "lookup-pypi") {
+      self.postMessage(await lookupPyPI(data.name));
+      return;
+    }
     const output: PythonOutput[] = [];
     let textSize = 0;
     let richSize = 0;
@@ -213,19 +290,40 @@ self.addEventListener(
     };
 
     try {
+      const starting = !python;
       if (!python) {
         if (!data.setup)
           throw new Error("Start Python again to load this project.");
         python = await start(data.setup);
       }
       if (data.action === "configure") {
-        send({ state: "configured", versions });
+        send({ state: "configured", versions, types: packageTypes });
         return;
       }
+      if (!sampleLoaded) {
+        python.globals.set("_crab_sample", JSON.stringify(data.rows));
+        python.runPython(
+          "rows = _crab_json.loads(_crab_sample)\ndel _crab_sample",
+        );
+        sampleLoaded = true;
+      }
+      if (starting)
+        send({ state: "environment", versions, types: packageTypes });
       python.setStdout({ batched: (line) => append("stdout", line) });
       python.setStderr({ batched: (line) => append("stderr", line) });
-      send({ state: "running" });
       const { source, filename } = syncProject(python, data.files, data.entry);
+      // Bundled packages load on demand. PyPI dependencies use the project resolver.
+      const loaded = await python.loadPackagesFromImports(source, {
+        messageCallback: () => send({ state: "installing" }),
+      });
+      if (
+        updatePackageTypes(
+          python,
+          loaded.map(({ name }) => name),
+        )
+      )
+        send({ state: "environment", versions, types: packageTypes });
+      send({ state: "running" });
       python.globals.set("_crab_emit", emit);
       try {
         const value: unknown = await python.runPythonAsync(source, {
@@ -257,7 +355,7 @@ self.addEventListener(
           kind: "stderr",
           text: "Some output exceeded the display limit.",
         });
-      send({ state: "done", output, versions });
+      send({ state: "done", output });
     } catch (error) {
       send({
         state: "error",

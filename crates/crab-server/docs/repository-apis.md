@@ -1378,11 +1378,19 @@ original files and verifying their names, sizes, SHA256 and reconstructed wire
 identity before HTTP. Reload never retries automatically. Storage failure blocks
 HTTP and keeps an exportable volatile copy; access failures retain the original.
 
-## Upload multiple files atomically
+## Change multiple files atomically
 
-Use `POST /api/repos/{owner}/{name}/uploads` with 1 to 100 `path_hex` and base64-content pairs. Each file can contain up to 900 KiB, and decoded batch content can total up to 4 MiB.
+Use `POST /api/repos/{owner}/{name}/uploads` with 1 to 100 entries in `files`.
+Each entry takes `path_hex` and may take UTF-8 `content` or `content_base64`.
+Each file can contain up to 900 KiB, and decoded batch content can total up to
+4 MiB.
 
-The server rejects duplicate paths, overlapping paths, and existing entries before publication. One invalid file leaves the entire batch unpublished. Binary bytes survive unchanged.
+Supply content to create a file at an absent path. Add `expected_blob` with
+the parent version's full Git blob ID to replace an existing file. Supply
+`expected_blob` without content to delete the file. The server checks all paths
+and blob IDs against `expected_head` before publishing a single commit. It
+rejects duplicate or overlapping paths and leaves the branch unchanged if an
+entry fails. Base64 transfers preserve binary bytes.
 
 ## Create and delete branches
 

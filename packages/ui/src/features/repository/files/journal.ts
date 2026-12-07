@@ -16,6 +16,14 @@ export interface FileRequest extends FileMetadata {
   content?: string;
   expected_blob?: string;
 }
+export interface ProjectEdit {
+  path_hex: string;
+  content?: string;
+  expected_blob?: string;
+}
+export interface ProjectRequest extends FileMetadata {
+  files: ProjectEdit[];
+}
 export interface UploadManifest {
   name: string;
   path_hex: string;
@@ -39,7 +47,11 @@ export interface UploadIntent extends OwnedIntent {
   files: UploadManifest[];
   wire_sha256: string;
 }
-export type FileIntent = TextIntent | UploadIntent;
+export interface ProjectIntent extends OwnedIntent {
+  kind: "project";
+  body: ProjectRequest;
+}
+export type FileIntent = TextIntent | UploadIntent | ProjectIntent;
 export interface FileResult {
   request_id: string;
   repository_id: string;
@@ -72,6 +84,32 @@ function metadata(v: Record<string, unknown>) {
       (typeof v.new_branch === "string" && !!v.new_branch)) &&
     typeof v.message === "string"
   );
+}
+export function validProjectEdits(files: unknown): files is ProjectEdit[] {
+  if (!Array.isArray(files) || !files.length || files.length > 100)
+    return false;
+  const paths = new Set<string>();
+  let total = 0;
+  for (const file of files) {
+    if (
+      !object(file) ||
+      !keys(file, ["path_hex", "content", "expected_blob"]) ||
+      !path(file.path_hex) ||
+      paths.has(file.path_hex.toLowerCase()) ||
+      (file.expected_blob !== undefined && !oid(file.expected_blob)) ||
+      (file.content === undefined
+        ? file.expected_blob === undefined
+        : typeof file.content !== "string")
+    )
+      return false;
+    const size = new TextEncoder().encode(
+      file.content as string | undefined,
+    ).length;
+    if (size > 900 * 1024) return false;
+    total += size;
+    paths.add(file.path_hex.toLowerCase());
+  }
+  return total <= 4 * 1024 * 1024;
 }
 export const fileJournal = submissionJournal<FileIntent>(
   "file",
@@ -199,6 +237,13 @@ export const fileJournal = submissionJournal<FileIntent>(
         total += f.size;
       }
       if (total > 4 * 1024 * 1024) throw invalid();
+    } else if (value.kind === "project") {
+      if (
+        !keys(value, ["account", "repo", "kind", "body"]) ||
+        !keys(body, [...common, "files"]) ||
+        !validProjectEdits(body.files)
+      )
+        throw invalid();
     } else throw invalid();
     return value as unknown as FileIntent;
   },
@@ -216,6 +261,10 @@ export function matchesFileResult(result: FileResult, intent: FileIntent) {
       ? result.path_hex === intent.body.path_hex.toLowerCase()
       : Array.isArray(result.paths_hex) &&
         JSON.stringify(result.paths_hex) ===
-          JSON.stringify(intent.files.map((f) => f.path_hex.toLowerCase())))
+          JSON.stringify(
+            (intent.kind === "project" ? intent.body.files : intent.files).map(
+              (f) => f.path_hex.toLowerCase(),
+            ),
+          ))
   );
 }

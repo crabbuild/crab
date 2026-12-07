@@ -37,12 +37,64 @@ fn multibyte_content_paths_return_bad_request() {
 fn multibyte_upload_paths_return_bad_request() {
     let files = [UploadFileInput {
         path_hex: "€0".to_owned(),
-        content_base64: "YQ==".to_owned(),
+        content_base64: Some("YQ==".to_owned()),
+        content: None,
+        expected_blob: None,
     }];
     let Err(error) = validate_upload(&files) else {
         panic!("non-ASCII upload path was accepted");
     };
     assert_eq!(error.into_response().status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mixed_file_edits_publish_together_and_replay_the_same_commit() {
+    use crate::tests::http::Harness;
+    use reqwest::Method;
+    use serde_json::{Value, json};
+    let h = Harness::new(false).await;
+    let (cookie, head, _directory) = seed_files(&h).await;
+    let path = "/api/repos/team/private/uploads";
+    let existing = "6578697374696e672e747874";
+    let module = "776f726b62656e63682f707974686f6e2f616e616c797369732e7079";
+    let blob = object_id(Kind::Blob, b"old\n").unwrap().to_string();
+    let mut request = json!({
+        "request_id": uuid::Uuid::new_v4(),
+        "branch": EDIT_REF,
+        "expected_head": head,
+        "message": "Commit Python project",
+        "files": [
+            {"path_hex": module, "content": "print(1)\n"},
+            {"path_hex": existing, "expected_blob": "1".repeat(40)}
+        ]
+    });
+    assert_eq!(
+        h.write(Method::POST, path, &cookie, request.clone())
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    request["request_id"] = json!(uuid::Uuid::new_v4());
+    request["files"][1]["expected_blob"] = json!(blob);
+    let saved: Value = h
+        .write(Method::POST, path, &cookie, request.clone())
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved["paths_hex"], json!([module, existing]));
+    let replay: Value = h
+        .write(Method::POST, path, &cookie, request)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay, saved);
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

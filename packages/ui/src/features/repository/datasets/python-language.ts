@@ -229,7 +229,7 @@ export function startPythonLanguage(
           pythonVersion: "3.14",
           typeCheckingMode: "basic",
           reportTypedDictNotRequiredAccess: "none",
-          extraPaths: ["/crab-env"],
+          extraPaths: [root + "src", "/crab-env"],
         }),
       },
     },
