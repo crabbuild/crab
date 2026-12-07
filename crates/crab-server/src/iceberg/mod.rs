@@ -71,11 +71,14 @@ const MAX_METADATA_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_LISTED: usize = 10_000;
 const LIST_PAGE: usize = 1_000;
 
+/// Each branch's commit turn, by repository and branch.
+type Turns = HashMap<(Uuid, String), Arc<tokio::sync::Mutex<()>>>;
+
 /// Catalog state shared by every request.
 pub(crate) struct State {
     /// One catalog commit at a time per branch, so commits to one branch
     /// queue here instead of racing publication.
-    turns: std::sync::Mutex<HashMap<(Uuid, String), Arc<tokio::sync::Mutex<()>>>>,
+    turns: std::sync::Mutex<Turns>,
     requests: Arc<Semaphore>,
     pub(crate) table_reads: Arc<Semaphore>,
     pub(crate) table_writes: Arc<Semaphore>,

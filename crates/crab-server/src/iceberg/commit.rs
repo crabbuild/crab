@@ -134,9 +134,16 @@ impl Edit {
     }
 }
 
-/// A commit ready to publish, or `None` when the change edits nothing.
+/// A commit on `head` and the objects it adds.
+struct NewCommit {
+    head: ObjectId,
+    id: ObjectId,
+    objects: Vec<(Kind, Vec<u8>)>,
+}
+
+/// A change's outcome, and its commit unless the change edits nothing.
 struct Built {
-    commit: Option<(ObjectId, ObjectId, Vec<(Kind, Vec<u8>)>)>,
+    commit: Option<NewCommit>,
     outcome: Outcome,
 }
 
@@ -165,13 +172,13 @@ impl Catalog {
                 .build(&branch, &change, &actor, &mut written)
                 .await
                 .map_err(unpublished)?;
-            let Some((head, commit, objects)) = built.commit else {
+            let Some(NewCommit { head, id, objects }) = built.commit else {
                 return Ok(built.outcome);
             };
             let update = crab_git::receive_plan::RefUpdate {
                 name: branch.clone(),
                 old: Some(head),
-                new: Some(commit),
+                new: Some(id),
             };
             match receive::publish_objects(
                 Arc::clone(&self.server),
@@ -233,10 +240,7 @@ impl Catalog {
         let built = async {
             let (edit, outcome, message) = self.edit(&reader, change, written, now_ms).await?;
             let commit = commit(&reader, head, edit, actor, &message, now.as_secs()).await?;
-            Ok(Built {
-                commit: commit.map(|(commit, objects)| (head, commit, objects)),
-                outcome,
-            })
+            Ok(Built { commit, outcome })
         }
         .await;
         reader.finish(built).await
@@ -566,7 +570,7 @@ async fn commit(
     actor: &Identity,
     message: &str,
     seconds: u64,
-) -> Result<Option<(ObjectId, Vec<(Kind, Vec<u8>)>)>, Failure> {
+) -> Result<Option<NewCommit>, Failure> {
     if !edit.changed {
         return Ok(None);
     }
@@ -580,9 +584,9 @@ async fn commit(
         return Ok(None);
     }
     let commit = commit_bytes(root, &[head], actor, message, seconds)?;
-    let oid = object_id(Kind::Commit, &commit).map_err(crab_remote::objects::Error::from)?;
+    let id = object_id(Kind::Commit, &commit).map_err(crab_remote::objects::Error::from)?;
     objects.push((Kind::Commit, commit));
-    Ok(Some((oid, objects)))
+    Ok(Some(NewCommit { head, id, objects }))
 }
 
 fn commit_message(actions: &[(&TableName, Action)]) -> String {
