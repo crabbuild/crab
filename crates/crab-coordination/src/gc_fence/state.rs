@@ -205,25 +205,43 @@ pub(super) async fn initialize_slots(
     path: &str,
     control: &Control,
 ) -> Result<()> {
-    for index in 0..GC_FENCE_MAX_WRITERS {
-        let key = slot_path(path, &control.incarnation, index);
-        let empty = Slot::empty(control);
-        match create_strict(store, &Path::from(key.as_str()), encode(&key, &empty)?).await {
-            Ok(_) => {}
-            Err(
-                object_store::Error::AlreadyExists { .. }
-                | object_store::Error::Precondition { .. },
-            ) => {
-                let (slot, _) = load_slot(store, &key, control).await?;
-                if slot.epoch != 0 || slot.writer.is_some() {
-                    return Err(malformed(
-                        &key,
-                        "uninitialized fence contains writer history",
-                    ));
-                }
-            }
-            Err(source) => return Err(store_error(&key, source)),
+    const CONCURRENCY: usize = 8;
+    for first in (0..GC_FENCE_MAX_WRITERS).step_by(CONCURRENCY) {
+        let end = (first + CONCURRENCY).min(GC_FENCE_MAX_WRITERS);
+        let batch = (first..end)
+            .map(|index| initialize_slot(store, path, control, index))
+            .collect::<Vec<_>>();
+        // Slots are independent. Drain this batch before the caller publishes
+        // readiness, handles a competing initializer, or returns an error.
+        for result in futures_util::future::join_all(batch).await {
+            result?;
         }
+    }
+    Ok(())
+}
+
+async fn initialize_slot(
+    store: &Arc<dyn ObjectStore>,
+    path: &str,
+    control: &Control,
+    index: usize,
+) -> Result<()> {
+    let key = slot_path(path, &control.incarnation, index);
+    let empty = Slot::empty(control);
+    match create_strict(store, &Path::from(key.as_str()), encode(&key, &empty)?).await {
+        Ok(_) => {}
+        Err(
+            object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. },
+        ) => {
+            let (slot, _) = load_slot(store, &key, control).await?;
+            if slot.epoch != 0 || slot.writer.is_some() {
+                return Err(malformed(
+                    &key,
+                    "uninitialized fence contains writer history",
+                ));
+            }
+        }
+        Err(source) => return Err(store_error(&key, source)),
     }
     Ok(())
 }

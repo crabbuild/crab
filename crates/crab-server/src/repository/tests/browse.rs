@@ -734,9 +734,9 @@ async fn attribution_restart_reuses_the_verified_thirty_two_commit_checkpoint() 
     .unwrap();
     runtime.shutdown().await;
     close(&server).await;
-    // One graph attachment, then comparisons for the remaining 32 commits.
+    // One prefetch and two comparison groups cover the remaining 32 commits.
     // Byte-identical completion and the operation count prove prefix reuse.
-    assert_eq!((resumed, metrics.0.load(Ordering::Relaxed)), (complete, 33));
+    assert_eq!((resumed, metrics.0.load(Ordering::Relaxed)), (complete, 3));
 }
 
 #[tokio::test]

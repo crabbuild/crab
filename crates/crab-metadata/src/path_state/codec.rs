@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(any(feature = "storage", test))]
 use std::sync::Arc;
 
@@ -19,16 +19,21 @@ pub(super) struct EncodedLayer {
 }
 
 pub(super) fn encode_layer(layer: &PathStateLayer) -> Result<EncodedLayer> {
-    let mut names = BTreeMap::<&[u8], u32>::new();
-    for node in &layer.nodes {
-        for name in node.children.keys() {
-            names.entry(name.as_ref()).or_default();
-        }
-    }
+    let mut ordered_names = layer
+        .nodes
+        .iter()
+        .flat_map(|node| node.children.keys().map(AsRef::as_ref))
+        .collect::<HashSet<&[u8]>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    ordered_names.sort_unstable();
+    let mut names = HashMap::with_capacity(ordered_names.len());
     let mut name_rows = BTreeMap::new();
-    for (index, (name, ordinal)) in names.iter_mut().enumerate() {
+    for (index, name) in ordered_names.into_iter().enumerate() {
         validate_name(name)?;
-        *ordinal = u32::try_from(index).map_err(|_| corruption("component ordinal overflows"))?;
+        let ordinal =
+            u32::try_from(index).map_err(|_| corruption("component ordinal overflows"))?;
+        names.insert(name, ordinal);
         let mut value = ordinal.to_le_bytes().to_vec();
         value.extend_from_slice(name);
         if name_rows

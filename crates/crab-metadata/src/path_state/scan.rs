@@ -1,6 +1,8 @@
 use super::*;
 use futures_util::StreamExt;
 
+const BUFFERED_LAYER_BYTES: u64 = 8 * 1024 * 1024;
+
 /// One verified record, node or edge emitted in dependency order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathStateItem {
@@ -20,7 +22,7 @@ pub enum PathStateItem {
     },
 }
 
-/// Exhaustive maintenance traversal retaining only the current layer's dictionary and page audit.
+/// Exhaustive maintenance traversal bound to one verified layer at a time.
 pub struct PathStateScan<'a> {
     reader: &'a PathStateReader,
     store: &'a Store,
@@ -33,6 +35,7 @@ pub struct PathStateScan<'a> {
     nodes: Cursor,
     records: Cursor,
     children: Option<(PathStateNodeRef, Cursor)>,
+    layer_body: Option<bytes::Bytes>,
 }
 
 enum Phase {
@@ -86,6 +89,7 @@ impl PathStateReader {
             nodes: Cursor::default(),
             records: Cursor::default(),
             children: None,
+            layer_body: None,
         })
     }
 }
@@ -113,6 +117,7 @@ impl PathStateScan<'_> {
                         self.reader,
                         self.store,
                         self.layer,
+                        self.layer_body.as_deref(),
                         Kind::Children,
                         &mut self.audit,
                     )
@@ -136,19 +141,33 @@ impl PathStateScan<'_> {
             }
             match self.phase {
                 Phase::Begin => {
-                    // Verify the whole object without retaining it. Page reads
-                    // then validate their own identities even if origin changes.
-                    let (meta, _, mut stream) = self.store.get_stream(path, None).await?;
-                    if meta.size != reference.bytes {
-                        return corrupt("layer length mismatch");
-                    }
-                    let mut hasher = blake3::Hasher::new();
-                    while let Some(bytes) = stream.next().await {
-                        hasher.update(&bytes?);
-                    }
-                    if hasher.finalize().to_hex().as_str() != reference.hash {
-                        return corrupt("layer content identity mismatch");
-                    }
+                    // Reuse the verified body for ordinary layers. Larger
+                    // compacted layers keep the streaming memory bound.
+                    self.layer_body = if reference.bytes <= BUFFERED_LAYER_BYTES {
+                        let (body, _) = self
+                            .store
+                            .get_with_etag_bounded(path, reference.bytes)
+                            .await?;
+                        if body.len() as u64 != reference.bytes
+                            || blake3::hash(&body).to_hex().as_str() != reference.hash
+                        {
+                            return corrupt("layer content identity mismatch");
+                        }
+                        Some(body)
+                    } else {
+                        let (meta, _, mut stream) = self.store.get_stream(path, None).await?;
+                        if meta.size != reference.bytes {
+                            return corrupt("layer length mismatch");
+                        }
+                        let mut hasher = blake3::Hasher::new();
+                        while let Some(bytes) = stream.next().await {
+                            hasher.update(&bytes?);
+                        }
+                        if hasher.finalize().to_hex().as_str() != reference.hash {
+                            return corrupt("layer content identity mismatch");
+                        }
+                        None
+                    };
                     let mut ordered = BTreeMap::new();
                     if let Some(root) = &reference.pages.names {
                         let mut names = Cursor::new(root.clone());
@@ -157,6 +176,7 @@ impl PathStateScan<'_> {
                                 self.reader,
                                 self.store,
                                 self.layer,
+                                self.layer_body.as_deref(),
                                 Kind::Names,
                                 &mut self.audit,
                             )
@@ -191,6 +211,7 @@ impl PathStateScan<'_> {
                             self.reader,
                             self.store,
                             self.layer,
+                            self.layer_body.as_deref(),
                             Kind::Nodes,
                             &mut self.audit,
                         )
@@ -226,6 +247,7 @@ impl PathStateScan<'_> {
                             self.reader,
                             self.store,
                             self.layer,
+                            self.layer_body.as_deref(),
                             Kind::Records,
                             &mut self.audit,
                         )
@@ -259,6 +281,7 @@ impl PathStateScan<'_> {
                     }
                     self.audit.finish_layer(reference.bytes, path.as_ref())?;
                     self.layer += 1;
+                    self.layer_body = None;
                     self.names.clear();
                     self.used.clear();
                     self.phase = Phase::Begin;
@@ -283,6 +306,7 @@ impl Cursor {
         reader: &PathStateReader,
         store: &Store,
         layer: usize,
+        layer_body: Option<&[u8]>,
         kind: Kind,
         audit: &mut paged::PageAudit,
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
@@ -302,7 +326,17 @@ impl Cursor {
             };
             reference.validate(kind, reader.descriptor.layers[layer].bytes)?;
             audit.record(kind, &reference, reader.paths[layer].as_ref())?;
-            let page = reader.page(store, layer, &reference, kind).await?;
+            let page = if let Some(body) = layer_body {
+                reader.cache.fetch_inline(
+                    reader.paths[layer].as_ref(),
+                    layer,
+                    &reference,
+                    kind,
+                    body,
+                )?
+            } else {
+                reader.page(store, layer, &reference, kind).await?
+            };
             // Keep the cursor unchanged across I/O. A dropped next() future
             // must not skip a page and later claim complete scan coverage.
             self.pending.pop();
@@ -329,6 +363,21 @@ mod tests {
     use super::super::tests::fixture;
     use super::*;
     use crate::path_state::{DEFAULT_MAX_PATH_STATE_BYTES, PathStateLayer, PathStateNode};
+    use crab_storage::{StorageObservation, StorageObserver, StorageOperation};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Default)]
+    struct ScanReads(AtomicU64);
+
+    impl StorageObserver for ScanReads {
+        fn started(&self, operation: StorageOperation) {
+            if matches!(operation, StorageOperation::Get | StorageOperation::Range) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        fn finished(&self, _: StorageObservation) {}
+    }
 
     #[tokio::test]
     async fn cancelled_page_read_can_resume_without_skipping_records() {
@@ -353,13 +402,13 @@ mod tests {
         let mut cursor = Cursor::new(reader.descriptor.layers[0].pages.records.clone());
         let mut audit = paged::PageAudit::new(DEFAULT_MAX_PATH_STATE_BYTES);
         {
-            let pending = cursor.row(&reader, &slow, 0, Kind::Records, &mut audit);
+            let pending = cursor.row(&reader, &slow, 0, None, Kind::Records, &mut audit);
             tokio::pin!(pending);
             assert!(futures_util::poll!(pending.as_mut()).is_pending());
         }
         throttled.config_mut(|config| config.wait_get_per_call = std::time::Duration::ZERO);
         let row = cursor
-            .row(&reader, &slow, 0, Kind::Records, &mut audit)
+            .row(&reader, &slow, 0, None, Kind::Records, &mut audit)
             .await
             .unwrap();
         assert_eq!(
@@ -383,6 +432,8 @@ mod tests {
         )
         .await
         .unwrap();
+        let reads = Arc::new(ScanReads::default());
+        let store = store.with_storage_observer(reads.clone());
         let mut scan = reader.scan(&store, &graph).unwrap();
         let mut layers = reader
             .descriptor
@@ -433,6 +484,7 @@ mod tests {
             }
         }
         assert_eq!(layers, write.index.layers());
+        assert_eq!(reads.0.load(Ordering::Relaxed), layers.len() as u64);
     }
 
     #[tokio::test]

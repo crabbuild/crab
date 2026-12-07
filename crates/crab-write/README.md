@@ -103,20 +103,25 @@ It does not rewrite source packs or publish an embedded checkpoint.
 
 `generation::browse::build_graph` consumes a pinned, origin-backed capsule Git
 reader and exact snapshot. It persists a reusable attribution prefix before the
-orchestrator publishes graph readiness. `build_path_state` then attaches that
-verified graph, resumes attribution from its checkpoint and persists progress
-every 32 commits. Completion replaces the partial record through the returned
-CAS token; cached readers observe both phases without a ref change.
+orchestrator publishes graph readiness. The owner reuses the verified graph
+for path attribution and resumes from its durable checkpoint. An initial
+checkpoint covers 32 commits. Later checkpoints cover up to 1,024 commits and
+close earlier when buffered inputs reach the byte threshold. Completion replaces
+the partial record through its CAS token. Cached readers can observe both phases
+without a ref change.
 
 Graph construction writes paged descriptor version 3, reuses unchanged paged layers
 and performs bounded-directory carries. The Capsule owner rebuilds an eager browse graph
 even when its state digest is otherwise current, preserving reusable attribution
 through the existing checkpoint boundary.
 
-Full readback validates graph/page
-closure, including recomputed ancestor-set recurrence, before the returned
-descriptor can become readiness. Graph discovery
-drains a separate bounded operation per batch.
+Full readback validates graph and page closure, including recomputed ancestor-set
+recurrence, before publishing readiness. The physical lookup build supplies
+pack-ordered commit candidates, and graph discovery verifies objects in bounded
+batches before selecting the closure of the captured refs. Attribution prefetches
+commits and changed directory pairs, compares small groups concurrently, and applies the
+results in graph order. Path-state compaction merges similarly sized suffixes
+while retaining older layer identities.
 
 `generation::with_generation_owner` shares renewed owner election and
 global/repository GC fences for the Capsule browse orchestrator;

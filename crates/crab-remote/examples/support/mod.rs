@@ -18,6 +18,14 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::prelude::*;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const BUILD_PHASES: [&str; 6] = [
+    "capture",
+    "physical",
+    "graph",
+    "path_inputs",
+    "path_encoding",
+    "path_storage",
+];
 
 #[derive(Default)]
 pub struct Measurements {
@@ -31,6 +39,7 @@ pub struct Measurements {
     blame_producers: AtomicU64,
     decoded_blocks: [AtomicU64; 8],
     decoded_bytes: [AtomicU64; 8],
+    index_build_us: [AtomicU64; BUILD_PHASES.len()],
 }
 
 #[derive(Clone, Copy)]
@@ -44,6 +53,7 @@ struct Snapshot {
     blame_producers: u64,
     decoded_blocks: [u64; 8],
     decoded_bytes: [u64; 8],
+    index_build_us: [u64; BUILD_PHASES.len()],
 }
 
 impl StorageObserver for Measurements {
@@ -69,11 +79,16 @@ struct DecodeEvent {
     format: Option<usize>,
     cache_hit: Option<bool>,
     bytes: u64,
+    build_phase: Option<usize>,
+    elapsed_us: u64,
 }
 
 impl tracing::field::Visit for DecodeEvent {
     fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "phase" {
+            self.build_phase = BUILD_PHASES.iter().position(|phase| *phase == value);
+        }
         if field.name() == "index_format" {
             self.format = match value {
                 "commit_graph" => Some(0),
@@ -97,18 +112,27 @@ impl tracing::field::Visit for DecodeEvent {
         if field.name() == "decoded_bytes" {
             self.bytes = value;
         }
+        if field.name() == "elapsed_us" {
+            self.elapsed_us = value;
+        }
     }
 }
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DecodeLayer {
     fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
         let target = event.metadata().target();
-        if target != "crab_metadata::index_decode" && target != "crab_remote_git::blame_comparison"
+        if target != "crab_metadata::index_decode"
+            && target != "crab_remote_git::blame_comparison"
+            && target != "crab_remote::index_build"
         {
             return;
         }
         let mut decoded = DecodeEvent::default();
         event.record(&mut decoded);
+        if let Some(phase) = decoded.build_phase {
+            self.0.index_build_us[phase].fetch_add(decoded.elapsed_us, Ordering::Relaxed);
+            return;
+        }
         if target == "crab_remote_git::blame_comparison" {
             if let Some(hit) = decoded.cache_hit {
                 self.0.comparison_work[usize::from(hit)].fetch_add(1, Ordering::Relaxed);
@@ -178,6 +202,10 @@ impl Measurements {
                 .decoded_bytes
                 .each_ref()
                 .map(|counter| counter.load(Ordering::Relaxed)),
+            index_build_us: self
+                .index_build_us
+                .each_ref()
+                .map(|counter| counter.load(Ordering::Relaxed)),
         }
     }
 
@@ -233,6 +261,15 @@ impl Measurements {
             (name.to_owned(), json!({"blocks":blocks, "bytes":bytes}))
         })
         .collect::<serde_json::Map<_, _>>();
+        let build_phases = BUILD_PHASES
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, phase)| {
+                let elapsed =
+                    after.index_build_us[index].saturating_sub(before.index_build_us[index]);
+                (elapsed != 0).then(|| (phase.to_owned(), json!(elapsed)))
+            })
+            .collect::<serde_json::Map<_, _>>();
         println!(
             "{}",
             json!({
@@ -249,6 +286,7 @@ impl Measurements {
                 },
                 "blame_producers_started": after.blame_producers.saturating_sub(before.blame_producers),
                 "decoded_index_blocks": decoded,
+                "index_build_phase_us": build_phases,
                 "blame_comparisons": {
                     "misses": after.comparison_work[0].saturating_sub(before.comparison_work[0]),
                     "hits": after.comparison_work[1].saturating_sub(before.comparison_work[1]),

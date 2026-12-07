@@ -525,12 +525,14 @@ existing conditional publication path. Record, node, component and child pages
 have bounded authenticated directories. Raw components are stored once per layer,
 with checked component ordinals on edges. `PathStateReader` fetches only the pages
 required by a point/batch query. Its maintenance scan emits nodes before dependent
-edges and records, verifies complete layer hashes and physical page coverage, and
-retains only the current layer's dictionary/audit plus the bounded page cache.
+edges and records and verifies complete layer hashes and physical page coverage.
+It retains the current layer's dictionary, audit, and bounded page cache.
 
 Only successful EOF proves a complete scan; callers must not publish readiness
-after partial output or an error. Full-layer hashing followed by page traversal
-adds maintenance I/O while avoiding complete layer/index buffering.
+after partial output or an error. A scan keeps up to 8 MiB of one authenticated
+layer for reuse during page decoding. Larger layers use a streaming hash pass
+and bounded page reads. Checkpoint construction carries similarly sized layers
+and keeps older layer references stable during smaller compactions.
 
 No release tag contains a path-state format; maintenance rebuilds
 unshipped derived indexes rather than

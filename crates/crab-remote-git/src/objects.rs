@@ -299,6 +299,18 @@ pub(crate) struct RawTreeEntry {
     pub(crate) kind: EntryKind,
 }
 
+impl RawTreeEntry {
+    pub(crate) fn materialize(&self, parent: &GitPath) -> Result<TreeEntry> {
+        Ok(TreeEntry {
+            path: parent.join(&self.name)?,
+            oid: self.oid,
+            mode: self.mode,
+            kind: self.kind,
+            size: None,
+        })
+    }
+}
+
 pub(crate) fn parse_tree_raw(object: &GitObject) -> Result<Vec<RawTreeEntry>> {
     require_kind(object, gix_object::Kind::Tree)?;
     let parsed =
@@ -328,6 +340,7 @@ pub(crate) fn parse_tree_raw(object: &GitObject) -> Result<Vec<RawTreeEntry>> {
             source,
         })?;
     for entry in parsed.entries {
+        GitPath::validate_component(entry.filename.as_ref())?;
         let mode = EntryMode::try_from(u32::from(entry.mode.value()))?;
         entries.push(RawTreeEntry {
             name: Bytes::copy_from_slice(entry.filename.as_ref()),
@@ -353,13 +366,7 @@ pub(crate) fn materialize_tree(
             source,
         })?;
     for entry in entries {
-        materialized.push(TreeEntry {
-            path: parent.join(&entry.name)?,
-            oid: entry.oid,
-            mode: entry.mode,
-            kind: entry.kind,
-            size: None,
-        });
+        materialized.push(entry.materialize(parent)?);
     }
     Ok(materialized)
 }
@@ -371,16 +378,7 @@ pub(crate) fn find_tree_entry(
 ) -> Result<(Option<TreeEntry>, u64)> {
     let (index, comparisons) = find_tree_entry_index(entries, name);
     let entry = index
-        .map(|index| -> Result<TreeEntry> {
-            let entry = &entries[index];
-            Ok(TreeEntry {
-                path: parent.join(&entry.name)?,
-                oid: entry.oid,
-                mode: entry.mode,
-                kind: entry.kind,
-                size: None,
-            })
-        })
+        .map(|index| entries[index].materialize(parent))
         .transpose()?;
     Ok((entry, comparisons))
 }

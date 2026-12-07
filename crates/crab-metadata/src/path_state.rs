@@ -50,6 +50,7 @@ const MAX_PATH_COMPONENTS: usize = 1024;
 const MAX_MUTATIONS_PER_COMMIT: usize = 10_000_000;
 const MAX_CHILDREN_PER_NODE: usize = 10_000_000;
 const MAX_LAYERS_BEFORE_COMPACTION: usize = 32;
+const COMPACTION_FAN_IN: usize = 4;
 
 /// Default aggregate descriptor and layer budget for one repository path-state index.
 pub const DEFAULT_MAX_PATH_STATE_BYTES: u64 = 256 * 1024 * 1024;
@@ -334,21 +335,58 @@ impl PathStateIndex {
     }
 }
 
+/// Pin one commit graph and its positional digest for a sequence of path-state checkpoints.
+pub struct PathStateBuild<'a> {
+    graph: &'a SplitCommitGraph,
+    ordinal_digest: String,
+    #[cfg(feature = "storage")]
+    checkpoint: Option<storage::CheckpointVersion>,
+}
+
+impl<'a> PathStateBuild<'a> {
+    #[must_use]
+    pub fn new(graph: &'a SplitCommitGraph) -> Self {
+        Self {
+            graph,
+            ordinal_digest: graph.ordinal_digest(),
+            #[cfg(feature = "storage")]
+            checkpoint: None,
+        }
+    }
+
+    /// Append persistent trie roots for the commit-graph suffix missing from the base.
+    pub fn append(
+        &self,
+        base: Option<PathStateIndex>,
+        inputs: Vec<PathStateInput>,
+    ) -> Result<PathStateWrite> {
+        append_bound_path_state(base, self, inputs)
+    }
+}
+
 /// Append persistent trie roots for the commit-graph suffix missing from the base.
 pub fn append_path_state(
     base: Option<PathStateIndex>,
     graph: &SplitCommitGraph,
     inputs: Vec<PathStateInput>,
 ) -> Result<PathStateWrite> {
+    PathStateBuild::new(graph).append(base, inputs)
+}
+
+fn append_bound_path_state(
+    base: Option<PathStateIndex>,
+    build: &PathStateBuild<'_>,
+    inputs: Vec<PathStateInput>,
+) -> Result<PathStateWrite> {
+    let graph = build.graph;
     let base_count = base
         .as_ref()
         .map_or(0, |index| index.descriptor.commit_count);
     if base_count > graph.descriptor.commit_count {
         return corrupt("path-state base exceeds the commit graph");
     }
-    let ordinal_digest = graph.ordinal_digest();
     if let Some(base) = &base
-        && base.descriptor.commit_ordinal_digest != ordinal_digest
+        && base.descriptor.commit_ordinal_digest != build.ordinal_digest
     {
         for ordinal in 0..base_count {
             let record = base
@@ -440,11 +478,35 @@ pub fn append_path_state(
     let mut layers = base.map_or_else(Vec::new, |index| index.layers);
     let mut objects = Vec::new();
     if !records.is_empty() {
-        let layer = PathStateLayer {
+        let mut layer = PathStateLayer {
             base_ordinal: base_count,
             records,
             nodes,
         };
+        let mut first = layers.len();
+        let mut commits = layer.records.len();
+        // Carry a suffix of similar sizes. References into earlier layers stay
+        // stable, so small appends never rewrite a much larger historical layer.
+        while let Some(start) = first.checked_sub(COMPACTION_FAN_IN - 1) {
+            if layers[start..first]
+                .iter()
+                .any(|previous| previous.records.len().ilog2() > commits.ilog2())
+            {
+                break;
+            }
+            commits += layers[start..first]
+                .iter()
+                .map(|previous| previous.records.len())
+                .sum::<usize>();
+            first = start;
+        }
+        first = first.min(MAX_LAYERS_BEFORE_COMPACTION - 1);
+        if first < layers.len() {
+            layers.push(layer);
+            layer = compact_layers(&layers, first)?;
+            layers.truncate(first);
+            references.truncate(first);
+        }
         let encoded = encode_layer(&layer)?;
         let bytes = encoded.bytes;
         let hash = blake3::hash(&bytes).to_hex().to_string();
@@ -463,32 +525,12 @@ pub fn append_path_state(
         objects.push(PathStateLayerObject { reference, bytes });
         layers.push(layer);
     }
-    if layers.len() > MAX_LAYERS_BEFORE_COMPACTION {
-        let layer = compact_layers(&layers)?;
-        let encoded = encode_layer(&layer)?;
-        let bytes = encoded.bytes;
-        let hash = blake3::hash(&bytes).to_hex().to_string();
-        let reference = PathStateLayerRef {
-            path: path_state_layer_path(&hash),
-            hash,
-            base_ordinal: 0,
-            commit_count: layer.records.len() as u32,
-            node_count: layer.nodes.len() as u32,
-            bytes: bytes.len() as u64,
-            decoded_bytes: (encoded.decoded_bytes > bytes.len() as u64)
-                .then_some(encoded.decoded_bytes),
-            pages: encoded.pages,
-        };
-        references = vec![reference.clone()];
-        objects = vec![PathStateLayerObject { reference, bytes }];
-        layers = vec![layer];
-    }
     let descriptor = PathStateDescriptor {
         version: DESCRIPTOR_VERSION,
         generation: graph.descriptor.generation,
         pack_index_hash: graph.descriptor.pack_index_hash.clone(),
         git_validation_digest: graph.descriptor.git_validation_digest.clone(),
-        commit_ordinal_digest: ordinal_digest,
+        commit_ordinal_digest: build.ordinal_digest.clone(),
         commit_count: target_count,
         layers: references,
     };
@@ -514,19 +556,23 @@ pub fn append_path_state(
     })
 }
 
-fn compact_layers(layers: &[PathStateLayer]) -> Result<PathStateLayer> {
-    let mut remapped = BTreeMap::new();
+fn compact_layers(layers: &[PathStateLayer], first: usize) -> Result<PathStateLayer> {
+    let mut remapped = layers[first..]
+        .iter()
+        .map(|layer| vec![None; layer.nodes.len()])
+        .collect::<Vec<_>>();
     let mut nodes = Vec::new();
     let mut records = Vec::new();
-    for layer in layers {
+    for layer in &layers[first..] {
         for record in &layer.records {
             let mut record = record.clone();
-            record.root = copy_compacted_node(record.root, layers, &mut remapped, &mut nodes)?;
+            record.root =
+                copy_compacted_node(record.root, layers, first as u32, &mut remapped, &mut nodes)?;
             records.push(record);
         }
     }
     Ok(PathStateLayer {
-        base_ordinal: 0,
+        base_ordinal: layers[first].base_ordinal,
         records,
         nodes,
     })
@@ -535,25 +581,31 @@ fn compact_layers(layers: &[PathStateLayer]) -> Result<PathStateLayer> {
 fn copy_compacted_node(
     source: PathStateNodeRef,
     layers: &[PathStateLayer],
-    remapped: &mut BTreeMap<PathStateNodeRef, PathStateNodeRef>,
+    first: u32,
+    remapped: &mut [Vec<Option<u32>>],
     nodes: &mut Vec<PathStateNode>,
 ) -> Result<PathStateNodeRef> {
-    if let Some(reference) = remapped.get(&source) {
-        return Ok(*reference);
+    if source.layer < first {
+        return Ok(source);
     }
+    let slot = (source.layer - first) as usize;
+    let index = source.index as usize;
     let node = layers
         .get(source.layer as usize)
-        .and_then(|layer| layer.nodes.get(source.index as usize))
+        .and_then(|layer| layer.nodes.get(index))
         .ok_or_else(|| corruption("path-state compaction source node is missing"))?;
-    let mut children = BTreeMap::new();
-    for (name, child) in &node.children {
-        children.insert(
-            name.clone(),
-            copy_compacted_node(*child, layers, remapped, nodes)?,
-        );
+    if let Some(index) = remapped[slot][index] {
+        return Ok(PathStateNodeRef {
+            layer: first,
+            index,
+        });
+    }
+    let mut children = node.children.clone();
+    for child in children.values_mut() {
+        *child = copy_compacted_node(*child, layers, first, remapped, nodes)?;
     }
     let reference = PathStateNodeRef {
-        layer: 0,
+        layer: first,
         index: u32::try_from(nodes.len())
             .map_err(|_| corruption("compacted path-state has too many nodes"))?,
     };
@@ -562,7 +614,7 @@ fn copy_compacted_node(
         reset: node.reset,
         children,
     });
-    remapped.insert(source, reference);
+    remapped[slot][index] = Some(reference.index);
     Ok(reference)
 }
 
@@ -1303,12 +1355,19 @@ mod tests {
             .unwrap()
             .into_index();
         let mut base = None;
+        let mut prefix_hash = None;
         for n in 1..=40 {
-            base = Some(
-                append_path_state(base, &graph, vec![input(n)])
-                    .unwrap()
-                    .into_index(),
-            );
+            let index = append_path_state(base, &graph, vec![input(n)])
+                .unwrap()
+                .into_index();
+            let hash = &index.descriptor.layers[0].hash;
+            if n == 16 {
+                prefix_hash = Some(hash.clone());
+            }
+            if n > 16 {
+                assert_eq!(Some(hash), prefix_hash.as_ref());
+            }
+            base = Some(index);
         }
         let resumed = base.unwrap();
         assert!(resumed.layers().len() < 40);
@@ -1468,5 +1527,53 @@ mod tests {
         .expect("replacement record")
         .expect("checkpoint exists");
         assert_eq!(checkpoint.descriptor_hash, replacement_hash);
+    }
+
+    #[cfg(feature = "storage")]
+    #[tokio::test]
+    async fn cached_checkpoint_version_cannot_overwrite_newer_progress() {
+        let graph = graph_with_commits(3);
+        let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+        let layout = crab_storage::StoreLayout::new(store.clone(), "checkpoint-race".to_owned());
+        let mut builder = PathStateBuild::new(&graph);
+        let mut base = None;
+        let mut hashes = Vec::new();
+        for n in 1..=3 {
+            let write = builder
+                .append(
+                    base,
+                    vec![PathStateInput {
+                        oid: [n; 20],
+                        first_parent: (n > 1).then(|| [n - 1; 20]),
+                        author: Vec::new(),
+                        author_seconds: i64::from(n),
+                        message: Vec::new(),
+                        mutations: Vec::new(),
+                    }],
+                )
+                .unwrap();
+            upload_path_state(&store, &layout, &write, DEFAULT_MAX_PATH_STATE_BYTES)
+                .await
+                .unwrap();
+            hashes.push(write.descriptor_hash.clone());
+            base = Some(write.into_index());
+        }
+        builder
+            .publish_checkpoint(&store, &layout, &hashes[0], 1, None)
+            .await
+            .unwrap();
+        publish_path_state_checkpoint(&store, &layout, &graph, &hashes[2], 3, None)
+            .await
+            .unwrap();
+        builder
+            .publish_checkpoint(&store, &layout, &hashes[1], 2, None)
+            .await
+            .unwrap();
+        let resumed =
+            load_path_state_checkpoint(&store, &layout, &graph, DEFAULT_MAX_PATH_STATE_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(resumed.descriptor().commit_count, 3);
     }
 }
