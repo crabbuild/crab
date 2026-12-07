@@ -354,7 +354,11 @@ function FileList({
               <KebabHorizontalIcon />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
+          <DropdownMenuContent
+            align="end"
+            collisionPadding={8}
+            className="w-max max-w-[calc(100vw-1rem)] whitespace-nowrap"
+          >
             <DropdownMenuItem
               disabled={!project.active}
               onSelect={() => {
@@ -449,7 +453,7 @@ function FileList({
       )}
       <FileTree
         model={model}
-        className="repository-tree [--trees-git-added-color-override:color-mix(in_oklch,var(--success),var(--foreground)_20%)] [--trees-git-modified-color-override:color-mix(in_oklch,var(--info),var(--foreground)_20%)]"
+        className="repository-tree mt-1.5 [--trees-git-added-color-override:color-mix(in_oklch,var(--success),var(--foreground)_20%)] [--trees-git-modified-color-override:color-mix(in_oklch,var(--info),var(--foreground)_20%)]"
         style={{ flex: 1, height: 0, minHeight: 0 }}
         role="region"
         aria-label="Python project files"
