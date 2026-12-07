@@ -338,29 +338,27 @@ fn classify(
         }
         let mut history = control.writer_epoch;
         let mut holders = BTreeSet::new();
-        for index in 0..GC_FENCE_MAX_WRITERS {
-            let key = slot_path(path, &control.incarnation, index);
+        for key in control.ledgers(path) {
             let Some(relative_slot) = key.strip_prefix(&format!("{domain}/")) else {
                 return Ok(None);
             };
             let Some(body) = capture.bodies.get(relative_slot) else {
                 return Ok(None);
             };
-            let Ok(slot) = decode::<Slot>(&key, body) else {
+            let Ok(ledger) = WriterLedger::decode(&key, body, &control) else {
                 return Ok(None);
             };
-            if slot.validate(&key, &control).is_err() {
-                return Ok(None);
-            }
-            let Some(next) = history.checked_add(slot.epoch) else {
-                return Ok(None);
-            };
-            history = next;
-            if let Some(holder) = &slot.writer {
-                if !holders.insert(holder.holder.clone()) {
+            for slot in ledger.slots {
+                let Some(next) = history.checked_add(slot.epoch) else {
                     return Ok(None);
+                };
+                history = next;
+                if let Some(holder) = &slot.writer {
+                    if !holders.insert(holder.holder.clone()) {
+                        return Ok(None);
+                    }
+                    owned = Some((CoordinationHolderKind::Writer, appears_expired(holder)));
                 }
-                owned = Some((CoordinationHolderKind::Writer, appears_expired(holder)));
             }
             recognized.insert(relative_slot.to_owned());
         }

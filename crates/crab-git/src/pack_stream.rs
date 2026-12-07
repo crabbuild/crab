@@ -146,7 +146,6 @@ enum ScanState {
 
 struct Inflating {
     entry: PackEntry,
-    inflate: Decompress,
     crc: crc32fast::Hasher,
 }
 
@@ -164,6 +163,7 @@ pub struct PackScanner {
     entries: Vec<PackEntry>,
     inflated: u64,
     current: Option<Inflating>,
+    decoder: Decompress,
     scratch: Vec<u8>,
 }
 
@@ -181,6 +181,7 @@ impl PackScanner {
             entries: Vec::new(),
             inflated: 0,
             current: None,
+            decoder: Decompress::new(true),
             scratch: vec![0; INFLATE_CHUNK],
         }
     }
@@ -279,6 +280,7 @@ impl PackScanner {
                 let mut crc = crc32fast::Hasher::new();
                 crc.update(&self.available()[..length]);
                 self.consume(length);
+                self.decoder.reset(true);
                 self.current = Some(Inflating {
                     entry: PackEntry {
                         offset,
@@ -288,7 +290,6 @@ impl PackScanner {
                         size,
                         crc32: 0,
                     },
-                    inflate: Decompress::new(true),
                     crc,
                 });
                 self.state = ScanState::Data;
@@ -331,15 +332,15 @@ impl PackScanner {
             .as_mut()
             .ok_or(PackStreamError::Invalid("pack entry state is missing"))?;
         let input = &self.pending[self.start..];
-        let before_in = current.inflate.total_in();
-        let before_out = current.inflate.total_out();
-        let status = current
-            .inflate
+        let before_in = self.decoder.total_in();
+        let before_out = self.decoder.total_out();
+        let status = self
+            .decoder
             .decompress(input, &mut self.scratch, FlushDecompress::None)?;
-        let consumed = usize::try_from(current.inflate.total_in() - before_in)
+        let consumed = usize::try_from(self.decoder.total_in() - before_in)
             .map_err(|_| PackStreamError::Invalid("pack entry offset overflows"))?;
-        let produced = current.inflate.total_out() - before_out;
-        if current.inflate.total_out() > current.entry.size {
+        let produced = self.decoder.total_out() - before_out;
+        if self.decoder.total_out() > current.entry.size {
             return Err(PackStreamError::Invalid(
                 "pack entry inflates past its size",
             ));
@@ -350,7 +351,7 @@ impl PackScanner {
             return Ok(false);
         }
         if finished {
-            if current.inflate.total_out() != current.entry.size {
+            if self.decoder.total_out() != current.entry.size {
                 return Err(PackStreamError::Invalid("pack entry size does not match"));
             }
             let Inflating { mut entry, crc, .. } = self
@@ -461,14 +462,14 @@ fn parse_entry_header(bytes: &[u8], offset: u64) -> Result<Option<(EntryKind, u6
 }
 
 /// Inflate one complete entry's zlib data, which must end exactly at its frame.
-fn inflate_entry(compressed: &[u8], size: u64) -> Result<Vec<u8>> {
+fn inflate_entry(inflate: &mut Decompress, compressed: &[u8], size: u64) -> Result<Vec<u8>> {
     let size = usize::try_from(size).map_err(|_| PackStreamError::Limit("object bytes"))?;
     let mut output = Vec::new();
     // Empty objects still need room for zlib to report its stream end.
     output
         .try_reserve_exact(size.max(1))
         .map_err(|_| PackStreamError::Limit("object bytes"))?;
-    let mut inflate = Decompress::new(true);
+    inflate.reset(true);
     loop {
         let (before_in, before_out) = (inflate.total_in(), inflate.total_out());
         let start = usize::try_from(before_in)

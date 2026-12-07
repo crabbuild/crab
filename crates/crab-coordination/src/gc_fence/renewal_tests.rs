@@ -210,10 +210,11 @@ async fn delayed_renewal_cannot_restore_lost_authority() {
             let path = gc_fence_path("repo").unwrap();
             let (mut control, _) = load_control(&store, &path).await.unwrap();
             if mode == GcFenceMode::Writer && loss != "recreated" {
-                let Claim::Writer { path, .. } = &lease.inner.claim else {
+                let Claim::Writer { path, offset, .. } = &lease.inner.claim else {
                     unreachable!();
                 };
-                let (mut slot, _) = load_slot(&store, path, &control).await.unwrap();
+                let (mut ledger, _) = load_ledger(&store, path, &control).await.unwrap();
+                let slot = &mut ledger.slots[*offset];
                 if loss == "removed" {
                     slot.writer = None;
                     slot.epoch += 1;
@@ -223,7 +224,7 @@ async fn delayed_renewal_cannot_restore_lost_authority() {
                 store
                     .put(
                         &Path::from(path.as_str()),
-                        encode(path, &slot).unwrap().into(),
+                        ledger.encode(path, &control).unwrap().into(),
                     )
                     .await
                     .unwrap();
@@ -338,7 +339,7 @@ async fn cancelled_sweep_scan_releases_its_closed_gate() {
     let store: Arc<dyn ObjectStore> = backend.clone();
     let path = gc_fence_path("repo").unwrap();
     let (control, _) = ready_control(&store, &path).await.unwrap();
-    *backend.pause_get_path.lock().await = Some(slot_path(&path, &control.incarnation, 0));
+    *backend.pause_get_path.lock().await = Some(control.ledger_path(&path, 0));
     let sweeping_store = store.clone();
     let task =
         tokio::spawn(
@@ -534,7 +535,7 @@ async fn expired_slot_retirement_cannot_erase_a_racing_live_claim() {
         .await
         .unwrap();
     super::tests::expire(&store, &writer, 1).await;
-    let Claim::Writer { path, .. } = &writer.inner.claim else {
+    let Claim::Writer { path, offset, .. } = &writer.inner.claim else {
         unreachable!();
     };
     *backend.pause_get_path.lock().await = Some(path.clone());
@@ -552,7 +553,8 @@ async fn expired_slot_retirement_cannot_erase_a_racing_live_claim() {
         .await
         .unwrap();
     let (control, _) = load_control(&store, &writer.inner.path).await.unwrap();
-    let (mut slot, version) = load_slot(&store, path, &control).await.unwrap();
+    let (mut ledger, version) = load_ledger(&store, path, &control).await.unwrap();
+    let slot = &mut ledger.slots[*offset];
     let now = backend_unix_time(&store, &Path::from(path.as_str()))
         .await
         .unwrap();
@@ -560,7 +562,7 @@ async fn expired_slot_retirement_cannot_erase_a_racing_live_claim() {
     // Its outstanding slot CAS must still be respected until it drains.
     slot.epoch += 2;
     slot.writer = Some(Holder::new("late-contender", now, TTL).unwrap());
-    let expected = encode(path, &slot).unwrap();
+    let expected = ledger.encode(path, &control).unwrap();
     update(
         &store,
         &Path::from(path.as_str()),

@@ -29,7 +29,7 @@ crab migrate <SUBCOMMAND> [OPTIONS]
 | `crab migrate import` | Rewrite selected history, replacing matching regular Git blobs with verified Crab pointers |
 | `crab migrate export` | Rewrite selected history, reconstructing matching Crab pointers as verified regular Git blobs |
 | `crab migrate from-dvc` | Convert a `dvc.yaml` pipeline to `crab.yaml` |
-| `crab migrate gc-fence` | Inspect or explicitly upgrade one quiesced coordination domain to schema 3 |
+| `crab migrate gc-fence` | Inspect a coordination domain or explicitly upgrade a quiesced schema-1/2 domain |
 
 ## Examples
 
@@ -68,11 +68,11 @@ file.
 
 ## GC coordination upgrade
 
-Schema 3 replaces the shared writer list with 64 independent writer slots and
-one sweep gate. Released slots retain monotonic history for GC resume checks;
-they must never be deleted or reset. New domains initialize schema 3. Existing
-schema-1/2 domains require explicit migration. Domain incarnation (when present)
-and accumulated writer history are preserved.
+New domains initialize schema 4 with one sweep gate and eight durable ledgers
+holding 64 writer slots. Released slots retain monotonic history for GC resume
+checks. Keep those ledgers intact. Existing schema-3 domains retain their
+individual slot objects. Schema-1/2 domains require explicit migration, which
+preserves the domain incarnation when present and accumulated writer history.
 Older binaries, including v1.0.1, refuse the new fence. This is not a rolling
 upgrade: stop **all** writers and sweepers sharing the physical domain first,
 including protected services, maintenance jobs and other repositories using

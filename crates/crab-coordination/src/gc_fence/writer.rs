@@ -12,15 +12,18 @@ pub(super) async fn acquire(
     // probe the remaining slots, preserving all 64 concurrent admissions.
     let start = usize::from(blake3::hash(holder.as_bytes()).as_bytes()[0]) % GC_FENCE_MAX_WRITERS;
     let mut conflicts = 0;
-    for offset in 0..GC_FENCE_MAX_WRITERS {
-        let key = slot_path(
-            &path,
-            &control.incarnation,
-            (start + offset) % GC_FENCE_MAX_WRITERS,
-        );
+    let width = control.ledger_width();
+    let group_count = GC_FENCE_MAX_WRITERS / width;
+    for step in 0..GC_FENCE_MAX_WRITERS {
+        // Probe distinct ledgers before revisiting an object that may be contended.
+        let index =
+            (start + step % group_count * width + step / group_count) % GC_FENCE_MAX_WRITERS;
+        let key = control.ledger_path(&path, index);
+        let offset = index % width;
         loop {
             let now = backend_unix_time(store, &Path::from(key.as_str())).await?;
-            let (mut slot, version) = load_slot(store, &key, &control).await?;
+            let (mut ledger, version) = load_ledger(store, &key, &control).await?;
+            let slot = &mut ledger.slots[offset];
             let retrying = slot
                 .writer
                 .as_ref()
@@ -52,10 +55,11 @@ pub(super) async fn acquire(
             let writer = Holder::new(&holder, now, ttl)?;
             let expires_at_backend = writer.expires_at_backend;
             slot.writer = Some(writer);
+            let admitted = slot.clone();
             match update(
                 store,
                 &Path::from(key.as_str()),
-                encode(&key, &slot)?,
+                ledger.encode(&key, &control)?,
                 version,
             )
             .await
@@ -70,7 +74,8 @@ pub(super) async fn acquire(
                         control.incarnation.clone(),
                         Claim::Writer {
                             path: key,
-                            admitted: slot,
+                            offset,
+                            admitted,
                             version,
                         },
                     );
@@ -116,6 +121,7 @@ pub(super) enum Mutation {
 pub(super) async fn mutate(inner: &LeaseInner, mutation: Mutation) -> Result<()> {
     let Claim::Writer {
         path,
+        offset,
         admitted,
         version,
     } = &inner.claim
@@ -123,7 +129,10 @@ pub(super) async fn mutate(inner: &LeaseInner, mutation: Mutation) -> Result<()>
         return Err(inner.lost());
     };
     let (control, _) = inner.control().await?;
-    if mutation == Mutation::ReleaseCommitted {
+    if control.schema_version != admitted.schema_version {
+        return Err(inner.lost());
+    }
+    if mutation == Mutation::ReleaseCommitted && control.ledger_width() == 1 {
         let mut released = admitted.clone();
         released.epoch = next_epoch(path, released.epoch)?;
         released.writer = None;
@@ -149,7 +158,8 @@ pub(super) async fn mutate(inner: &LeaseInner, mutation: Mutation) -> Result<()>
         } else {
             Some(backend_unix_time(&inner.store, &Path::from(path.as_str())).await?)
         };
-        let (mut slot, version) = load_slot(&inner.store, path, &control).await?;
+        let (mut ledger, version) = load_ledger(&inner.store, path, &control).await?;
+        let slot = &mut ledger.slots[*offset];
         let owned = slot
             .writer
             .as_ref()
@@ -187,7 +197,7 @@ pub(super) async fn mutate(inner: &LeaseInner, mutation: Mutation) -> Result<()>
         match update(
             &inner.store,
             &Path::from(path.as_str()),
-            encode(path, &slot)?,
+            ledger.encode(path, &control)?,
             version,
         )
         .await

@@ -631,9 +631,11 @@ closure. Native forks copy and verify the captured Crab dependencies instead.
 An import never clones to local disk. Crab fetches one pack over Git protocol v2
 smart HTTP and streams it into a staging object under
 `.crab/http-server/v1/git-imports/staging/` while it verifies every pack frame.
-It then reads the staged pack once more to reconstruct and identify every
-object, checks the same object rules as a push, and publishes the pack with its
-deltas intact. A resumed new-format job loads its original saved snapshot before contacting
+A pack smaller than the 16 MiB multipart part size is staged in one write.
+The worker reuses those resident bytes for object verification and publication,
+and can verify objects while acquiring publication leases. Larger packs stream
+from staging. Both paths apply the same object rules as a push and publish the
+pack with its deltas intact. A resumed new-format job loads its original saved snapshot before contacting
 the source, reuses a complete staged pack without rediscovering refs, and a
 published import deletes that staging pack. The immutable snapshot contains the
 complete selected branch/tag map, default branch and peeled tag targets; its

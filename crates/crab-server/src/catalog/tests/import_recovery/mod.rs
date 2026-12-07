@@ -347,6 +347,45 @@ async fn bytes(catalog: &CatalogStore, path: &Path) -> bytes::Bytes {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn native_import_retirement_check_observes_a_new_shard_head() {
+    let (fixture, _, target) = pending(2).await;
+    let ImportRecoveryInspection::Eligible { observation } = inspection(&fixture, &target).await
+    else {
+        panic!("pristine import must be eligible for retirement");
+    };
+    fixture
+        .abandon_unpublished_import(abandon(&target, observation), &CancellationToken::new())
+        .await
+        .unwrap();
+    let (mut retired, _) = fixture.load().await.unwrap();
+    retired.version = 1;
+
+    let local = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = crate::cells::runtime::test_node(local.path(), listener.local_addr().unwrap()).await;
+    let reader = CatalogStore::with_cells(fixture.root.clone(), node.client.clone());
+    let writer = CatalogStore::with_cells(fixture.root.clone(), node.client.clone());
+    let (_, version) = reader.load().await.unwrap();
+    let prefix = format!("git-imports/{}", target.repository);
+    reader
+        .require_unretired(target.repository, &prefix)
+        .await
+        .unwrap();
+    assert!(writer.write_document(&retired, version).await.unwrap());
+    assert!(matches!(
+        reader.require_unretired(target.repository, &prefix).await,
+        Err(CatalogError::Conflict)
+    ));
+    crate::cells::runtime::finish_shutdown(
+        node.node
+            .shutdown(::cellar::sdk::ShutdownMode::Preserve)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn pristine_pending_retirement_preserves_bytes_and_permanently_retires_physical_identity() {
     for format in [1, 2] {
         let (catalog, recorded, target) = pending(format).await;

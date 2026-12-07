@@ -31,7 +31,7 @@ impl CapsuleVisibilityDelta {
 
     /// Encode this delta for an authenticated capsule section.
     pub fn encode(&self) -> Result<Bytes> {
-        self.validate()?;
+        // Construction and decoding both validate the private, immutable map.
         paged::encode(self)
     }
 

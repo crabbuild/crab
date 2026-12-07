@@ -379,16 +379,9 @@ pub fn from_graph(
             reason: "object graph has mismatched adjacency",
         });
     }
-    let count = objects.len();
     let mut parsed_links = 0usize;
-    let mut nodes = Vec::with_capacity(count);
+    let mut nodes = Vec::with_capacity(objects.len());
     for (oid, links) in objects.into_iter().zip(links) {
-        if links.iter().any(|&link| link as usize >= count) {
-            return Err(Error::Invalid {
-                oid,
-                reason: "object graph links outside its nodes",
-            });
-        }
         parsed_links = parsed_links.saturating_add(links.len());
         nodes.push(Node {
             oid,
@@ -549,7 +542,11 @@ fn propagate(
             cancelled(check)?;
         }
         for &child in &node.links {
-            incoming[child as usize] += 1;
+            let count = incoming.get_mut(child as usize).ok_or(Error::Invalid {
+                oid: node.oid,
+                reason: "object graph links outside its nodes",
+            })?;
+            *count += 1;
         }
     }
     let mut ready = incoming
@@ -567,8 +564,12 @@ fn propagate(
                 cancelled(check)?;
             }
             let child = child as usize;
-            for word in 0..words {
-                membership[child * words + word] |= membership[node * words + word];
+            if words == 1 {
+                membership[child] |= membership[node];
+            } else {
+                for word in 0..words {
+                    membership[child * words + word] |= membership[node * words + word];
+                }
             }
             incoming[child] -= 1;
             if incoming[child] == 0 {
