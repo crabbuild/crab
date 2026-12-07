@@ -274,7 +274,9 @@ async fn open(
     rev: Option<Revision>,
     cancel: &CancellationToken,
 ) -> Result<Dataset, Problem> {
-    let opened = repo.revalidate(server, cancel).await?;
+    // Dataset responses are no-store, so every page and discovery candidate
+    // shares the browse probe window instead of probing origin per request.
+    let opened = repo.open(server, cancel).await?;
     let git = &opened.git;
     let revision = match rev {
         Some(revision) => revision,

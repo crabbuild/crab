@@ -280,7 +280,7 @@ impl From<transfer_admission::Error> for ProjectionOpenError {
 }
 
 impl ProjectedRead {
-    // Reuse needs the state digest from this request's origin-revalidated view.
+    // Reuse needs the state digest of the origin view this request pinned.
     // Each reader still holds its own permit and authorizes its own pointer.
     pub(in crate::api) async fn open(
         server: &Server,
