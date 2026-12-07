@@ -3337,6 +3337,27 @@ test("Data Studio opens the Use with browser example and runs it on the split sa
   await expect(
     workbench.getByRole("tab", { name: "use_pandas.py" }),
   ).toHaveAttribute("aria-selected", "true");
+  const studio = page.getByRole("region", { name: "Data Studio" });
+  const controls = studio.getByRole("button", { name: "Dataset controls" });
+  await expect(controls).toHaveAttribute("aria-expanded", "false");
+  await expect(
+    studio.getByText("default / train", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    studio.getByRole("combobox", { name: "Configuration" }),
+  ).toBeHidden();
+  await expect(studio.getByRole("button", { name: "Use with…" })).toBeHidden();
+  await controls.click();
+  await expect(
+    studio.getByRole("combobox", { name: "Configuration" }),
+  ).toBeVisible();
+  await expect(
+    studio.getByRole("combobox", { name: "Split", exact: true }),
+  ).toBeVisible();
+  await expect(
+    studio.getByRole("button", { name: /Switch branches or tags/ }),
+  ).toBeVisible();
+  await controls.click();
   await workbench.getByRole("button", { name: "Run Python" }).click();
   await expect(
     workbench
@@ -3347,12 +3368,14 @@ test("Data Studio opens the Use with browser example and runs it on the split sa
     .getByRole("tab", { name: "analysis.py", exact: true })
     .click();
   await page.getByRole("link", { name: "Rows", exact: true }).click();
+  await expect(studio.getByRole("button", { name: "Use with…" })).toBeVisible();
   await page
     .getByRole("link", { name: "Python workbench", exact: true })
     .click();
   await expect(
     workbench.getByRole("tab", { name: "analysis.py", exact: true }),
   ).toHaveAttribute("aria-selected", "true");
+  await expect(controls).toHaveAttribute("aria-expanded", "false");
 });
 
 test("Data Studio resizes and docks its Python panes without leaving the workbench", async ({
@@ -3421,7 +3444,7 @@ test("Data Studio resizes and docks its Python panes without leaving the workben
   ).toBeVisible();
   expect(
     await page
-      .getByRole("link", { name: "Python workbench" })
+      .getByRole("link", { name: "Rows", exact: true })
       .evaluate((link) => {
         (link as HTMLElement).focus();
         return link === document.activeElement;
@@ -3676,8 +3699,8 @@ test("Data Studio runs Python on the pinned split in a stoppable browser worker"
   });
   await page.goto("/team/project/datasets/main?panel=python");
   await expect(
-    page.getByRole("link", { name: "Python workbench" }),
-  ).toHaveAttribute("aria-current", "page");
+    page.getByRole("button", { name: "Dataset controls" }),
+  ).toHaveAttribute("aria-expanded", "false");
   const workbench = page.getByRole("region", { name: "Python workbench" });
   await expect(workbench.getByText("First 2 rows in rows")).toBeVisible();
   expect(workerRequests).toHaveLength(0);

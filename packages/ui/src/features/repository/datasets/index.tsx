@@ -23,6 +23,7 @@ import {
   revisionAddress,
 } from "@/lib/repository-route";
 import {
+  ArrowLeftIcon,
   BookIcon,
   ChevronDownIcon,
   CodeIcon,
@@ -33,7 +34,16 @@ import {
   TableIcon,
   TerminalIcon,
 } from "@primer/octicons-react";
-import { lazy, Suspense, useCallback, useId, useMemo, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   Select,
   SelectContent,
@@ -342,21 +352,19 @@ function DatasetSplits({
   params,
   href,
   csrf,
-  mobileControls,
-  closeMobileControls,
-  controlsId,
+  revisionControls,
   branch,
 }: Address & {
   manifest: DatasetManifest;
   params: URLSearchParams;
   href: StudioLink;
   csrf: string;
-  mobileControls: boolean;
-  closeMobileControls: () => void;
-  controlsId: string;
+  revisionControls: ReactNode;
   branch?: string;
 }) {
   const controlId = useId();
+  const controlsTrigger = useRef<HTMLButtonElement>(null);
+  const [controlsOpen, setControlsOpen] = useState(false);
   type PendingExample = {
     selection: string;
     file: ProjectFile;
@@ -392,197 +400,257 @@ function DatasetSplits({
       ? { column: filterColumn, kind: filterType }
       : undefined;
   const key = JSON.stringify([repo.id, rev, config, split?.split]);
+  function closeControls() {
+    if (controlsOpen) controlsTrigger.current?.focus();
+    setControlsOpen(false);
+  }
+  const selectionControls = (
+    <>
+      <div className="flex items-center gap-1.5">
+        <label
+          htmlFor={`${controlId}-config`}
+          className="text-xs font-medium text-muted-foreground"
+        >
+          Configuration
+        </label>
+        <Select
+          value={splits.length ? config : ""}
+          onValueChange={(value) => {
+            if (!value) return;
+            closeControls();
+            navigate(href({ config: value, panel }));
+          }}
+        >
+          <SelectTrigger
+            id={`${controlId}-config`}
+            size="sm"
+            className="min-w-24 max-w-48"
+          >
+            <SelectValue placeholder="Select configuration" />
+          </SelectTrigger>
+          <SelectContent
+            position="popper"
+            align="start"
+            className="border border-border"
+          >
+            <SelectGroup>
+              {configurations.map((name) => (
+                <SelectItem key={name} value={name}>
+                  {name}
+                </SelectItem>
+              ))}
+            </SelectGroup>
+          </SelectContent>
+        </Select>
+      </div>
+      <div className="flex items-center gap-1.5">
+        <label
+          htmlFor={`${controlId}-split`}
+          className="text-xs font-medium text-muted-foreground"
+        >
+          Split
+        </label>
+        <Select
+          disabled={!splits.length}
+          value={split?.split ?? ""}
+          onValueChange={(value) => {
+            if (!value) return;
+            closeControls();
+            navigate(href({ config, split: value, panel }));
+          }}
+        >
+          <SelectTrigger
+            id={`${controlId}-split`}
+            size="sm"
+            className="min-w-20 max-w-48"
+          >
+            <SelectValue placeholder="Select split" />
+          </SelectTrigger>
+          <SelectContent
+            position="popper"
+            align="start"
+            className="border border-border"
+          >
+            <SelectGroup>
+              {splits.map(({ split: name }) => (
+                <SelectItem key={name} value={name}>
+                  {name}
+                </SelectItem>
+              ))}
+            </SelectGroup>
+          </SelectContent>
+        </Select>
+      </div>
+    </>
+  );
   return (
     <>
-      <div
-        id={controlsId}
-        className={`${panel === "python" && !mobileControls ? "hidden sm:flex" : "flex"} flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border bg-muted/30 px-3 py-2`}
-      >
-        <div className="flex items-center gap-1.5">
-          <label
-            htmlFor={`${controlId}-config`}
-            className="text-xs font-medium text-muted-foreground"
-          >
-            Configuration
-          </label>
-          <Select
-            value={splits.length ? config : ""}
-            onValueChange={(value) => {
-              if (value) navigate(href({ config: value, panel }));
-            }}
-          >
-            <SelectTrigger
-              id={`${controlId}-config`}
-              size="sm"
-              className="min-w-24 max-w-48"
-            >
-              <SelectValue placeholder="Select configuration" />
-            </SelectTrigger>
-            <SelectContent
-              position="popper"
-              align="start"
-              className="border border-border"
-            >
-              <SelectGroup>
-                {configurations.map((name) => (
-                  <SelectItem key={name} value={name}>
-                    {name}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
-        </div>
-        <div className="flex items-center gap-1.5">
-          <label
-            htmlFor={`${controlId}-split`}
-            className="text-xs font-medium text-muted-foreground"
-          >
-            Split
-          </label>
-          <Select
-            disabled={!splits.length}
-            value={split?.split ?? ""}
-            onValueChange={(value) => {
-              if (value) navigate(href({ config, split: value, panel }));
-            }}
-          >
-            <SelectTrigger
-              id={`${controlId}-split`}
-              size="sm"
-              className="min-w-20 max-w-48"
-            >
-              <SelectValue placeholder="Select split" />
-            </SelectTrigger>
-            <SelectContent
-              position="popper"
-              align="start"
-              className="border border-border"
-            >
-              <SelectGroup>
-                {splits.map(({ split: name }) => (
-                  <SelectItem key={name} value={name}>
-                    {name}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
-        </div>
-        {split && (
-          <span className="font-mono text-xs text-muted-foreground">
-            {split.sharded
-              ? "Sharded Parquet"
-              : `${split.files.length.toLocaleString()} ${split.files.length === 1 ? "file" : "files"}`}
-          </span>
-        )}
-        {split?.viewer && (
-          <nav
-            aria-label="Split views"
-            className="flex flex-wrap items-center gap-1.5 sm:border-l sm:pl-3"
-          >
-            <Button asChild size="sm" variant={panel ? "outline" : "secondary"}>
-              <Link
-                href={href({ config, split: split.split })}
-                aria-current={panel ? undefined : "page"}
-              >
-                <TableIcon /> Rows
-              </Link>
-            </Button>
-            {!split.sharded && (
-              <>
-                <Button
-                  asChild
-                  size="sm"
-                  variant={showingProfile ? "secondary" : "outline"}
-                >
-                  <Link
-                    href={href({
-                      config,
-                      split: split.split,
-                      panel: "profile",
-                    })}
-                    aria-current={showingProfile ? "page" : undefined}
-                  >
-                    <GraphIcon /> Profile
-                  </Link>
-                </Button>
-                <Button
-                  asChild
-                  size="sm"
-                  variant={showingSql ? "secondary" : "outline"}
-                >
-                  <Link
-                    href={href({ config, split: split.split, panel: "sql" })}
-                    aria-current={showingSql ? "page" : undefined}
-                  >
-                    <CodeIcon /> SQL workbench
-                  </Link>
-                </Button>
-              </>
-            )}
+      {panel === "python" && split ? (
+        <header className="min-w-0 border-b">
+          <h1 className="sr-only">Data Studio</h1>
+          <div className="flex min-h-9 min-w-0 items-center gap-2 max-sm:min-h-11">
             <Button
               asChild
               size="sm"
-              variant={panel === "python" ? "secondary" : "outline"}
+              variant="ghost"
+              className="px-1.5 max-sm:min-h-11"
             >
               <Link
-                href={href({ config, split: split.split, panel: "python" })}
-                aria-current={panel === "python" ? "page" : undefined}
+                href={href({ config, split: split.split })}
+                onClick={() => setControlsOpen(false)}
               >
-                <TerminalIcon /> Python workbench
+                <ArrowLeftIcon /> Rows
               </Link>
             </Button>
-          </nav>
-        )}
-        <div className="ml-auto flex flex-wrap items-center gap-1.5">
-          {manifest.card && (
+            <span
+              className="min-w-0 truncate border-l pl-2 text-xs text-muted-foreground"
+              title={`${config} / ${split.split}`}
+            >
+              {config} / {split.split}
+            </span>
+            <Button
+              ref={controlsTrigger}
+              variant="ghost"
+              size="sm"
+              className="ml-auto px-1.5 max-sm:min-h-11"
+              aria-expanded={controlsOpen}
+              aria-controls={`${controlId}-dataset-controls`}
+              onClick={() => setControlsOpen((open) => !open)}
+            >
+              Dataset controls{" "}
+              <ChevronDownIcon
+                className={controlsOpen ? "rotate-180" : undefined}
+              />
+            </Button>
+          </div>
+          <div
+            id={`${controlId}-dataset-controls`}
+            hidden={!controlsOpen}
+            className="border-t bg-muted/20 px-2 py-2"
+          >
+            {controlsOpen && (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+                {selectionControls}
+                {revisionControls}
+              </div>
+            )}
+          </div>
+        </header>
+      ) : (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border bg-muted/30 px-3 py-2">
+          {selectionControls}
+          {split && (
+            <span className="font-mono text-xs text-muted-foreground">
+              {split.sharded
+                ? "Sharded Parquet"
+                : `${split.files.length.toLocaleString()} ${split.files.length === 1 ? "file" : "files"}`}
+            </span>
+          )}
+          {split?.viewer && (
+            <nav
+              aria-label="Split views"
+              className="flex flex-wrap items-center gap-1.5 sm:border-l sm:pl-3"
+            >
+              <Button
+                asChild
+                size="sm"
+                variant={panel ? "outline" : "secondary"}
+              >
+                <Link
+                  href={href({ config, split: split.split })}
+                  aria-current={panel ? undefined : "page"}
+                >
+                  <TableIcon /> Rows
+                </Link>
+              </Button>
+              {!split.sharded && (
+                <>
+                  <Button
+                    asChild
+                    size="sm"
+                    variant={showingProfile ? "secondary" : "outline"}
+                  >
+                    <Link
+                      href={href({
+                        config,
+                        split: split.split,
+                        panel: "profile",
+                      })}
+                      aria-current={showingProfile ? "page" : undefined}
+                    >
+                      <GraphIcon /> Profile
+                    </Link>
+                  </Button>
+                  <Button
+                    asChild
+                    size="sm"
+                    variant={showingSql ? "secondary" : "outline"}
+                  >
+                    <Link
+                      href={href({ config, split: split.split, panel: "sql" })}
+                      aria-current={showingSql ? "page" : undefined}
+                    >
+                      <CodeIcon /> SQL workbench
+                    </Link>
+                  </Button>
+                </>
+              )}
+              <Button asChild size="sm" variant="outline">
+                <Link
+                  href={href({ config, split: split.split, panel: "python" })}
+                >
+                  <TerminalIcon /> Python workbench
+                </Link>
+              </Button>
+            </nav>
+          )}
+          <div className="ml-auto flex flex-wrap items-center gap-1.5">
+            {manifest.card && (
+              <Button asChild variant="ghost" size="sm">
+                <Link
+                  href={repoHref(repo, {
+                    rev,
+                    path: pathHex(manifest.card),
+                    kind: "Blob",
+                  })}
+                >
+                  <BookIcon /> Dataset card
+                </Link>
+              </Button>
+            )}
             <Button asChild variant="ghost" size="sm">
               <Link
-                href={repoHref(repo, {
-                  rev,
-                  path: pathHex(manifest.card),
-                  kind: "Blob",
-                })}
+                href={repoHref(repo, { rev, path: MANIFEST_HEX, kind: "Blob" })}
               >
-                <BookIcon /> Dataset card
+                Manifest
               </Link>
             </Button>
-          )}
-          <Button asChild variant="ghost" size="sm">
-            <Link
-              href={repoHref(repo, { rev, path: MANIFEST_HEX, kind: "Blob" })}
-            >
-              Manifest
-            </Link>
-          </Button>
-          {split?.viewer && (
-            <UseDatasetWith
-              key={key}
-              repo={repo}
-              rev={rev}
-              config={config}
-              split={split.split}
-              onOpenExample={(file) => {
-                const request: PendingExample = {
-                  selection: key,
-                  file,
-                  consume: () =>
-                    setExample((current) =>
-                      current === request ? undefined : current,
-                    ),
-                };
-                setExample(request);
-                closeMobileControls();
-                if (panel !== "python")
+            {split?.viewer && (
+              <UseDatasetWith
+                key={key}
+                repo={repo}
+                rev={rev}
+                config={config}
+                split={split.split}
+                onOpenExample={(file) => {
+                  const request: PendingExample = {
+                    selection: key,
+                    file,
+                    consume: () =>
+                      setExample((current) =>
+                        current === request ? undefined : current,
+                      ),
+                  };
+                  setExample(request);
                   navigate(
                     href({ config, split: split.split, panel: "python" }),
                   );
-              }}
-            />
-          )}
+                }}
+              />
+            )}
+          </div>
         </div>
-      </div>
+      )}
       {split ? (
         <>
           {panel === "python" ? (
@@ -675,8 +743,6 @@ export default function RepositoryDatasets({
   url: URL;
   csrf: string;
 }) {
-  const [mobileControls, setMobileControls] = useState(false);
-  const controlsId = useId();
   const commit =
     rev && /^[a-f\d]{40}$/i.test(rev) ? rev.toLowerCase() : undefined;
   const selectedRef = repositoryRef(refs, revision ?? refs.head?.name);
@@ -710,7 +776,6 @@ export default function RepositoryDatasets({
       ({ config, split, viewer }) =>
         viewer && config === selectedConfig && split === selectedSplit,
     );
-  const hideMobileControls = compactPython && !mobileControls;
   const href: StudioLink = (selection = {}) =>
     repoHref(repo, {
       view: "datasets",
@@ -740,86 +805,84 @@ export default function RepositoryDatasets({
       repository_id: repo.id,
     });
 
-  return (
-    <section className="min-w-0 space-y-2.5" aria-label="Data Studio">
-      <header className="flex flex-wrap items-center justify-between gap-2 border-b py-2">
-        <div className="flex flex-wrap items-center gap-3">
-          <h1 className="text-lg font-semibold tracking-tight">Data Studio</h1>
-          {(manifest.data || manifest.error) && (
-            <nav
-              aria-label="Dataset views"
-              className={`${hideMobileControls ? "hidden sm:flex" : "flex"} items-center gap-1.5`}
-            >
-              <Button
-                asChild
-                size="sm"
-                variant={browsing ? "outline" : "secondary"}
-              >
-                <Link
-                  href={href()}
-                  aria-current={browsing ? undefined : "page"}
-                >
-                  Splits
-                </Link>
-              </Button>
-              <Button
-                asChild
-                size="sm"
-                variant={browsing ? "secondary" : "outline"}
-              >
-                <Link
-                  href={href({ mode: "files" })}
-                  aria-current={browsing ? "page" : undefined}
-                >
-                  Browse files
-                </Link>
-              </Button>
-            </nav>
-          )}
-        </div>
-        {compactPython && (
-          <Button
-            variant="ghost"
-            size="sm"
-            aria-expanded={mobileControls}
-            aria-controls={controlsId}
-            className="min-h-11 sm:hidden"
-            onClick={() => setMobileControls(!mobileControls)}
+  const revisionControls = (
+    <div className="flex min-w-0 flex-wrap items-center gap-2">
+      {revision && (
+        <RevisionPicker
+          refs={refs}
+          revision={revision}
+          onSelect={(name) =>
+            navigate(
+              repoHref(repo, {
+                view: "datasets",
+                rev: revisionAddress(refs, name),
+                panel: compactPython ? "python" : undefined,
+                repository_id: params.get("repository_id") ?? undefined,
+              }),
+            )
+          }
+        />
+      )}
+      {commitLink && (
+        <Button asChild variant="outline" size="sm">
+          <Link
+            href={commitLink}
+            aria-label="Open commit-pinned Data Studio"
+            title="Open this view at the exact Git commit"
           >
-            Dataset controls <ChevronDownIcon />
-          </Button>
-        )}
-        <div
-          className={`${hideMobileControls ? "hidden sm:flex" : "flex"} flex-wrap items-center gap-2`}
-        >
-          {revision && (
-            <RevisionPicker
-              refs={refs}
-              revision={revision}
-              onSelect={(name) =>
-                navigate(
-                  repoHref(repo, {
-                    view: "datasets",
-                    rev: revisionAddress(refs, name),
-                    repository_id: params.get("repository_id") ?? undefined,
-                  }),
-                )
-              }
-            />
-          )}
-          {commitLink && (
-            <Button asChild variant="outline" size="sm">
-              <Link
-                href={commitLink}
-                aria-label="Open commit-pinned Data Studio"
-                title="Open this view at the exact Git commit"
+            <GitCommitIcon /> <code>{short(commit)}</code>
+          </Link>
+        </Button>
+      )}
+    </div>
+  );
+
+  return (
+    <section
+      className={compactPython ? "min-w-0 space-y-1.5" : "min-w-0 space-y-2.5"}
+      aria-label="Data Studio"
+    >
+      {!compactPython && (
+        <header className="flex flex-wrap items-center justify-between gap-2 border-b py-2">
+          <div className="flex flex-wrap items-center gap-3">
+            <h1 className="text-lg font-semibold tracking-tight">
+              Data Studio
+            </h1>
+            {(manifest.data || manifest.error) && (
+              <nav
+                aria-label="Dataset views"
+                className="flex items-center gap-1.5"
               >
-                <GitCommitIcon /> <code>{short(commit)}</code>
-              </Link>
-            </Button>
-          )}
-        </div>
-      </header>
+                <Button
+                  asChild
+                  size="sm"
+                  variant={browsing ? "outline" : "secondary"}
+                >
+                  <Link
+                    href={href()}
+                    aria-current={browsing ? undefined : "page"}
+                  >
+                    Splits
+                  </Link>
+                </Button>
+                <Button
+                  asChild
+                  size="sm"
+                  variant={browsing ? "secondary" : "outline"}
+                >
+                  <Link
+                    href={href({ mode: "files" })}
+                    aria-current={browsing ? "page" : undefined}
+                  >
+                    Browse files
+                  </Link>
+                </Button>
+              </nav>
+            )}
+          </div>
+          {revisionControls}
+        </header>
+      )}
       {!commit ? (
         <p className="notice" role="status">
           {rev
@@ -849,9 +912,7 @@ export default function RepositoryDatasets({
                     href={href}
                     csrf={csrf}
                     branch={branch}
-                    mobileControls={mobileControls}
-                    closeMobileControls={() => setMobileControls(false)}
-                    controlsId={controlsId}
+                    revisionControls={revisionControls}
                   />
                 )
               }
