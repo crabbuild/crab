@@ -2527,15 +2527,13 @@ both source ref leases. Authorized Git clients can fetch that ref. Crab owns
 its namespace and applies the normal repository and artifact access checks.
 The protected branch advances only through its regular merge workflow.
 
-Use **Candidate checks** to inspect CI for the prepared SHA. To run a connected
-GitHub Actions workflow, fetch the candidate and push the displayed mirror
-refspec to the configured GitHub repository. Configure the workflow's `push`
-branch filter to include `crab/merge-queue/**`. Each mirror branch includes the
-Crab repository UUID, PR number, and candidate SHA. Signed workflow deliveries
-must match that branch and the current candidate. A change to either source tip
-or the PR comparison makes the candidate stale. Writers can prepare a new one
-or remove the stale ref. Candidate checks appear separately from head checks.
-Crab retains the current candidate ref until it is replaced or removed.
+Use **Candidate checks** to inspect CI for the prepared SHA. Crab starts each
+[CI connection](checks.md#connect-a-ci-pipeline) that the target branch
+requires on the candidate. Other CI can fetch the candidate ref and report on
+its SHA. A change to either source tip or the PR comparison makes the candidate
+stale. Writers can prepare a new one or remove the stale ref. Candidate checks
+appear separately from head checks. Crab retains the current candidate ref
+until it is replaced or removed.
 
 Select **Merge tested candidate** under **Candidate checks** to publish that
 exact SHA. The base branch must require at least one check, the candidate's
@@ -2596,7 +2594,7 @@ when the ref transaction committed and its attribution was saved.
 
 Enable **Require merge queue** on an exact branch in **Settings → Branches**
 to make the queue the branch's merge path. The branch rule must name a
-required status check or GitHub Actions workflow. A required branch uses the queue even when optional
+required status check or CI connection. A required branch uses the queue even when optional
 queues are disabled. Native pushes, direct PR merges, ordinary auto-merge,
 and manual candidate promotion cannot publish to that branch. Crab still
 recovers any merge whose Git publication committed before the rule changed.
@@ -2649,11 +2647,11 @@ snapshot. If the base advances unexpectedly or an earlier
 entry is removed, Crab rebuilds the affected candidates and requires checks on
 their new SHAs. When an earlier candidate becomes the base exactly as tested,
 its successor keeps its existing check results.
-Writers can inspect that commit under **Candidate checks**. Connections
-configured for [automatic GitHub Actions dispatch](checks.md#start-github-actions-for-a-merge-queue-candidate)
-show the launched run and its status. Other required checks can report on the
-candidate Git ref or use the configured GitHub Actions mirror. Crab publishes
-each tested SHA automatically, in queue order, after the required checks pass.
+Writers can inspect that commit under **Candidate checks**. Required
+[CI connections](checks.md#connect-a-ci-pipeline) start a build for each
+candidate and link it there. Other required checks can report on the candidate
+Git ref. Crab publishes each tested SHA automatically, in queue order, after
+the required checks pass.
 Later results cannot advance the branch while earlier entries are waiting.
 Strict head freshness is satisfied through the tested candidate. The PR head
 must still pass its own checks and meet current review and conversation policy.

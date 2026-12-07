@@ -329,11 +329,10 @@ submissions before HTTP effects.
 
 | Owner path | Owns |
 | --- | --- |
-| `cells/repository/integrations.rs` | CI connections and their `Provider` identity, GitHub Actions delivery receipts, bounded accepted-delivery history, and workflow attempt ordering. |
-| `cells/repository/integrations/dispatches.rs` | GitHub Actions dispatch reservations and run binding. |
-| `cells/repository/integrations/pipelines.rs` | Crab-dispatched pipeline runs: target leases, claim attempts, provider build binding, and check and advisory review reports. |
-| `api/integrations/` | Signed GitHub deliveries, operator-bound workflow dispatch, and scoped Git checkout. Binds signed workflow reports to the current merge candidate. |
-| `api/integrations/pipelines/` | Provider-neutral pipeline engine: operator bindings, dispatch IDs, lost-reply recovery, the `CRAB_*` build environment, exact-SHA verification, and `/ci/runs/` checkout and review endpoints. Each provider is one `Adapter`. |
+| `cells/repository/integrations.rs` | CI connections, their `Provider` and `Reviewer` identity, credential versions, bounded run history, and required connections. |
+| `cells/repository/integrations/pipelines.rs` | Crab-dispatched pipeline runs: target leases, claim attempts, provider build binding, exact-SHA confirmation, and check and advisory review reports. |
+| `api/integrations/` | CI connection settings, credentials, run history, and retry. `outbound.rs` owns outbound webhook settings. |
+| `api/integrations/pipelines/` | Provider-neutral pipeline engine: operator bindings, dispatch IDs, lost-reply recovery, the `CRAB_*` run contract, and `/ci/runs/` checkout, confirm, and review endpoints. Each provider is one `Adapter` (`buildkite.rs`, `github.rs`). |
 | `cells/repository/webhooks.rs` | Destination-bound subscriptions, leased deliveries, and bounded completed history. |
 | `webhooks/events.rs` | Typed event operations. |
 | `webhooks/catalog.rs` | The UI and validation event catalog. |
@@ -482,7 +481,7 @@ These are the cross-path rules. Read them before changing any owner above.
 - Settings revisions bind queue entries to their effective merge method, including after removal of an exact branch override.
 - Linear candidates carry source comparison metadata on their tip. Git receive owns the reserved ref and leases the target, prospective parent, and PR head.
 - Merge admission reads active providers and their exact-commit results from one snapshot.
-- A pipeline result passes only when the trusted step's tested SHA matches the run target. The pipeline engine, not an adapter, decides outcomes and never starts a second build after a lost create reply.
+- A pipeline result passes only after the trusted step confirms the run target's exact SHA through `/ci/runs/`. The pipeline engine, not an adapter, decides outcomes and never starts a second build after a lost create reply.
 - Required checks evaluate a SARIF upload's conclusion through the existing provider policy.
 - Code-scanning evidence and its pointer commit with the immutable check. Scan comparisons are read-only and bind two exact SHAs.
 - A hidden review stays part of the merge decision. A hidden thread stays part of conversation resolution.
@@ -528,8 +527,6 @@ These are the cross-path rules. Read them before changing any owner above.
 - `api/issues/transferred.rs` rechecks every traversed repository grant before disclosure.
 - `server/webhooks.rs` rechecks each approved destination before signing and sending.
 - Webhook operation filters are enforced at the final queue boundary, including sync expansion.
-- The operator App webhook authenticates before resolving an exact installation/repository/workflow binding.
-- The Repository Cell keeps standalone and App results separate, so a signing authority change requires a new result.
 - `api/pulls/rollups/` checks source versions before composition.
 - `api/organizations/collaborators.rs` rechecks both snapshots before returning a page. Repository access edits still use the revision-guarded repository membership route.
 - `api/organizations/properties.rs` rechecks the repository grant.
@@ -673,7 +670,7 @@ These are the cross-path rules. Read them before changing any owner above.
 | Fork pull request merges | `crates/crab-server/src/api/pulls/merge/mod.rs` | `src/git/receive/fork_merge.rs` (exact fork dependencies), `src/git/receive/publish.rs` (upstream policy and both ref leases) |
 | Commit review suggestions | `crates/crab-server/src/api/pulls/review_threads/suggestions.rs` | `src/git/receive/publish.rs` (target lease and fresh review checks), `packages/ui/src/features/pull-requests/reviews/suggestion.tsx` (destination and commit dialog) |
 | Browse APIs | `crates/crab-server/src/api/mod.rs` | `src/api/query.rs` (Git queries), `src/api/representation.rs` (encoding/ranges) |
-| Add a CI pipeline provider | `crates/crab-server/src/api/integrations/pipelines/mod.rs` (`Adapter`, `Pipelines::load`) | `src/config/mod.rs` (`PipelineBinding` variant), `src/cells/repository/integrations.rs` (`Provider` variant, plus `Reviewer` for an advisory reviewer), `src/api/integrations/pipelines/buildkite.rs` (reference adapter), `packages/ui/src/lib/integrations.ts` (display name) |
+| Add a CI pipeline provider | `crates/crab-server/src/api/integrations/pipelines/mod.rs` (`Adapter`, `Pipelines::load`) | `src/config/mod.rs` (`PipelineBinding` variant), `src/cells/repository/integrations.rs` (`Provider` variant, plus `Reviewer` and an `examples/ci/crab_ci.py` review backend for an advisory reviewer), `src/api/integrations/pipelines/buildkite.rs` and `github.rs` (reference adapters), `packages/ui/src/lib/integrations.ts` (display name), `docs/checks.md` (provider setup) |
 | GitHub API and gh compatibility | `crates/crab-server/src/github/mod.rs` | `src/github/schema.graphql` (served schema), `src/github/objects/` (resolvers), `src/github/rest.rs` (REST shapes), `src/auth/personal_tokens/mod.rs` (credentials), `src/github/tests/` (gh documents and the real-CLI test) |
 
 ## Features and platform
