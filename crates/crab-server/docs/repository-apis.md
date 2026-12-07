@@ -995,10 +995,11 @@ before receipt recovery; a later denial does not prove an earlier request had
 no effect.
 
 The browser checkpoints the original destination/source UUIDs and exact command
-in account-scoped session storage before HTTP. **Saved fork submission** supports
-manual recovery and export after reload or access loss. Retries never rebuild the
-command from current tips; no automatic replay occurs. Storage failure blocks a
-new request, and failed acknowledgement cleanup retains the original checkpoint.
+in account-scoped session storage before HTTP. The header's **Saved fork
+submission** panel supports manual recovery and export after reload or access
+loss. Retries never rebuild the command from current tips; no automatic replay
+occurs. Storage failure blocks a new request, and failed acknowledgement cleanup
+retains the original checkpoint.
 Unreadable records remain exportable until deliberate exact-byte discard; that
 action does not undo or disprove an earlier server-side effect.
 

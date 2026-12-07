@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
+
+export function proposalHref(record: unknown) {
+  return `data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(record))}`;
+}
 
 // A mounted editor may only write or clear the exact record it last observed.
-export const settingsCheckpointEvent = "crab-settings-checkpoint-changed";
-
-export function writeSettingsCheckpoint(
+function writeSettingsCheckpoint(
   key: string,
   previous: string | null,
   value: string | null,
@@ -14,9 +16,6 @@ export function writeSettingsCheckpoint(
     );
   if (value === null) sessionStorage.removeItem(key);
   else sessionStorage.setItem(key, value);
-  window.dispatchEvent(
-    new CustomEvent(settingsCheckpointEvent, { detail: key }),
-  );
 }
 
 export function useSettingsCheckpoint<T>(
@@ -43,27 +42,6 @@ export function useSettingsCheckpoint<T>(
   const checkpoint = useRef(initial.raw);
   const [record, setRecord] = useState(initial.record);
   const [storageError, setStorageError] = useState(initial.error);
-
-  useEffect(() => {
-    if (!key) return;
-    const onCheckpoint = (event: Event) => {
-      if (
-        (event as CustomEvent<string>).detail !== key ||
-        sessionStorage.getItem(key) !== null
-      )
-        return;
-      const previous = checkpoint.current;
-      checkpoint.current = null;
-      // An editor can have newer, unsaved input than the copy removed here.
-      setRecord((current) =>
-        JSON.stringify(current) === previous ? undefined : current,
-      );
-      setStorageError(undefined);
-    };
-    window.addEventListener(settingsCheckpointEvent, onCheckpoint);
-    return () =>
-      window.removeEventListener(settingsCheckpointEvent, onCheckpoint);
-  }, [key]);
 
   function persist(next: T | undefined) {
     if (next !== undefined) setRecord(next);

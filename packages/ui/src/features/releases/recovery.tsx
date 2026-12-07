@@ -600,11 +600,13 @@ export function ReleaseRecovery({
   return (
     <RecoveryPanel
       title="Saved release work"
-      icon={<TagIcon aria-hidden="true" />}
+      label="Release work"
+      icon={<TagIcon size={14} aria-hidden="true" />}
+      alert={!!failure || visibleDrafts.some((draft) => draft.volatile)}
       description="Saved in this tab. Opening or retrying a release requires current repository access."
     >
       {failure && (
-        <div className="grid gap-2 border-b px-4 py-3">
+        <div className="grid gap-2 px-4 py-3">
           <Alert variant="destructive">
             <AlertDescription className="wrap-anywhere">
               {failure}
@@ -802,7 +804,7 @@ export function ReleaseRecovery({
         return (
           <div
             key={`${draft.key}:${draft.volatile ? "unsaved" : "saved"}:${index}`}
-            className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-3"
+            className="flex flex-wrap items-center justify-between gap-2 px-4 py-3"
           >
             <div className="min-w-0">
               <p className="font-medium wrap-anywhere">

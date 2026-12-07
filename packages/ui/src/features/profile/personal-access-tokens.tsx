@@ -297,6 +297,16 @@ export function PersonalAccessTokensSettingsPanel({
             </p>
           )}
 
+          {/* Recovery tools live behind the header chip, so this page reports
+              the saved request's failure and lock itself. */}
+          {recovery.error && <p role="alert">{recovery.error}</p>}
+          {recovery.locked && !recovery.pending && !created && (
+            <p className="m-0 text-sm text-muted-foreground">
+              Resolve the original request in Saved token request before
+              generating another token.
+            </p>
+          )}
+
           {created && (
             <div className="grid gap-3 rounded-lg border border-border bg-muted/40 p-4">
               <p className="m-0 text-sm font-medium">

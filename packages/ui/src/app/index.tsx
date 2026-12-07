@@ -1,10 +1,5 @@
-import { SettingsRecovery } from "@/features/settings/settings-recovery";
 import { FileCommandsProvider } from "@/features/repository/files/commands";
-import { FileRecovery } from "@/features/repository/files/recovery";
-import {
-  CredentialRecoveryProvider,
-  CredentialRecovery,
-} from "@/features/profile/credential-recovery";
+import { CredentialRecoveryProvider } from "@/features/profile/credential-recovery";
 import {
   RequestIdentity,
   RequestSession,
@@ -13,15 +8,8 @@ import {
   isStaleRequest,
 } from "@/lib/request-lifetime";
 import { GlobeIcon, PersonIcon, RepoIcon } from "@primer/octicons-react";
-import {
-  ForkCommandsProvider,
-  ForkRecovery,
-} from "@/features/repository/fork-commands";
-import {
-  ReleaseRecoveryProvider,
-  ReleaseRecovery,
-} from "@/features/releases/recovery";
-import { TeamDraftRecovery } from "@/features/organizations/teams/draft-recovery";
+import { ForkCommandsProvider } from "@/features/repository/fork-commands";
+import { ReleaseRecoveryProvider } from "@/features/releases/recovery";
 import { ProjectCommandsProvider } from "@/features/projects/commands";
 import { OrganizationProjects } from "@/features/projects/workspace";
 import { AppearanceControl, type Theme } from "@/app/theme/control";
@@ -612,27 +600,6 @@ export function App() {
                         }
                       />
                       <main id="main" tabIndex={-1}>
-                        <SettingsRecovery key={teamAccount} />
-                        <CredentialRecovery />
-                        <ForkRecovery />
-                        <FileRecovery
-                          repositories={
-                            repositoryCatalog.data?.repositories ??
-                            catalog.data?.repositories ??
-                            []
-                          }
-                        />
-                        <ReleaseRecovery
-                          repositories={
-                            repositoryCatalog.data?.repositories ??
-                            catalog.data?.repositories ??
-                            []
-                          }
-                        />
-                        <TeamDraftRecovery
-                          key={`team-drafts:${teamAccount}`}
-                          account={teamAccount}
-                        />
                         {(teamCommands.intent ||
                           teamCommands.failure ||
                           teamCommands.resolved ||

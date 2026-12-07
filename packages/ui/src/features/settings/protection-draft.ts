@@ -20,10 +20,8 @@ export interface ProtectionDraft {
   submitted?: { expected_version: number; rules: ProtectionRule[] };
 }
 
-export const protectionDraftPrefix = (account: string) =>
-  `crab.protection.draft.v1:${encodeURIComponent(account)}:`;
 export const protectionDraftKey = (account: string, repository: string) =>
-  protectionDraftPrefix(account) + repository;
+  `crab.protection.draft.v1:${encodeURIComponent(account)}:${repository}`;
 
 function object(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

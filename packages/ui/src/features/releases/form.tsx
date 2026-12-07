@@ -609,6 +609,15 @@ function EditReleaseForm({
         </p>
       )}
       <Failure message={storageError || error} />
+      {/* Recovery tools live behind the header chip, so this page reports the
+          saved command's failure and lock itself. */}
+      <Failure message={commands.error} />
+      {commands.locked && !commands.pending && (
+        <p role="status">
+          An original release submission needs recovery in Saved release work
+          before another request can be sent.
+        </p>
+      )}
       <div className="release-form-actions">
         <Button
           variant="outline"

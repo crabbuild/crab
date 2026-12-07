@@ -45,7 +45,7 @@ import { ChevronDownIcon } from "lucide-react";
 import { useContext, useEffect, useRef, useState, type FormEvent } from "react";
 
 import { GroupAccess } from "./groups";
-import { useSettingsCheckpoint } from "./checkpoint";
+import { proposalHref, useSettingsCheckpoint } from "./checkpoint";
 import { memberDraftKey, parseMemberDraft } from "./member-draft";
 import {
   isRepositoryRole,
@@ -419,16 +419,18 @@ export function MemberSettings({
             <SyncIcon data-icon="inline-start" />
             Reload members
           </Button>
+          <Button variant="outline" asChild>
+            <a download="crab-membership.json" href={proposalHref(record)}>
+              Export proposal
+            </a>
+          </Button>
         </div>
       )}
       {storageError && (
         <div className="notice error" role="alert">
           <p>{storageError}</p>
           {record && (
-            <a
-              download="crab-membership.json"
-              href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(record))}`}
-            >
+            <a download="crab-membership.json" href={proposalHref(record)}>
               Export current proposal
             </a>
           )}

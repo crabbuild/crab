@@ -143,21 +143,31 @@ try {
     },
   });
   assert.equal(advanced.status(), 200);
+  // Recovery waits behind a header chip named by its panel title.
   await page
+    .getByRole("button", { name: "Saved release work", exact: true })
+    .click();
+  const recovery = page.getByRole("region", {
+    name: "Saved release work",
+    exact: true,
+  });
+  await recovery
     .getByLabel("Reselect original release assets")
     .setInputFiles({ ...file, buffer: Buffer.alloc(payload.length, 7) });
-  await page
+  await recovery
     .getByRole("button", { name: "Retry original asset uploads", exact: true })
     .click();
   await expect(
-    page.getByRole("alert").filter({ hasText: "SHA256" }),
+    recovery.getByRole("alert").filter({ hasText: "SHA256" }),
   ).toBeVisible();
   assert.equal(requests.length, 1);
-  await page.getByLabel("Reselect original release assets").setInputFiles(file);
+  await recovery
+    .getByLabel("Reselect original release assets")
+    .setInputFiles(file);
   const retry = page.waitForResponse((response) =>
     isUpload(response.request()),
   );
-  await page
+  await recovery
     .getByRole("button", { name: "Retry original asset uploads", exact: true })
     .click();
   const response = await retry;

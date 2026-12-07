@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import type { Release } from "@/features/releases/api";
+import { openRecovery, recoveryChip } from "./recovery";
 const repoId = "00000000-0000-4000-8000-000000000099";
 const original = "a".repeat(40);
 const next = "b".repeat(40);
@@ -149,7 +150,9 @@ for (const action of ["Save draft", "Publish release"]) {
     await fill(page);
     await page.getByRole("button", { name: action, exact: true }).click();
     await expect(
-      page.getByRole("button", { name: "Retry saved release submission" }),
+      (await openRecovery(page, "Saved release work")).getByRole("button", {
+        name: "Retry saved release submission",
+      }),
     ).toBeEnabled();
     expect(state.effects.size).toBe(1);
     const saved = state.requests[0];
@@ -166,14 +169,11 @@ for (const action of ["Save draft", "Publish release"]) {
       page.getByRole("button", { name: action, exact: true }),
     ).toBeDisabled();
     expect(state.requests).toHaveLength(1);
-    await page
+    const recovery = await openRecovery(page, "Saved release work");
+    await recovery
       .getByRole("button", { name: "Retry saved release submission" })
       .click();
-    await expect(
-      page
-        .getByRole("region", { name: "Saved release work" })
-        .getByRole("status"),
-    ).toContainText("Confirmed");
+    await expect(recovery.getByRole("status")).toContainText("Confirmed");
     expect(state.requests).toEqual([saved, saved]);
     expect(state.effects.size).toBe(1);
     expect(state.tags).toBe(action === "Publish release" ? 1 : 0);
@@ -206,7 +206,9 @@ test("unsubmitted release draft keeps its target across reload and account isola
     "",
   );
   await expect(
-    page.getByRole("link", { name: "Open saved release draft" }),
+    (await openRecovery(page, "Saved release work")).getByRole("link", {
+      name: "Open saved release draft",
+    }),
   ).toHaveCount(0);
   state.repoId = repoId;
   state.subject = "bob";
@@ -214,9 +216,7 @@ test("unsubmitted release draft keeps its target across reload and account isola
   await expect(page.getByLabel("Release title", { exact: true })).toHaveValue(
     "",
   );
-  await expect(
-    page.getByRole("region", { name: "Saved release work" }),
-  ).toHaveCount(0);
+  await expect(recoveryChip(page, "Saved release work")).toHaveCount(0);
   state.subject = "alice";
   await page.reload();
   await expect(page.getByLabel("Release title", { exact: true })).toHaveValue(
@@ -238,12 +238,14 @@ test("denied route and manual retry retain the original release submission for e
     .getByRole("button", { name: "Publish release", exact: true })
     .click();
   await expect(
-    page.getByRole("button", { name: "Retry saved release submission" }),
+    (await openRecovery(page, "Saved release work")).getByRole("button", {
+      name: "Retry saved release submission",
+    }),
   ).toBeEnabled();
   const saved = state.requests[0];
   state.denied = true;
   await page.reload();
-  const recovery = page.getByRole("region", { name: "Saved release work" });
+  const recovery = await openRecovery(page, "Saved release work");
   await expect(
     recovery.getByRole("link", { name: "Export release draft", exact: true }),
   ).toBeVisible();
@@ -285,7 +287,10 @@ test("release journal storage failure prevents HTTP and preserves copyable input
     .getByRole("button", { name: "Publish release", exact: true })
     .click();
   await expect(
-    page.getByRole("link", { name: "Export release submission", exact: true }),
+    (await openRecovery(page, "Saved release work")).getByRole("link", {
+      name: "Export release submission",
+      exact: true,
+    }),
   ).toBeVisible();
   expect(state.requests).toHaveLength(0);
   await expect(page.getByLabel("Release title", { exact: true })).toHaveValue(
@@ -310,9 +315,9 @@ test("late release acknowledgement preserves a newer local draft", async ({
   }, draftKey);
   state.releaseReply();
   await expect(page).toHaveURL(/releases\/tag\/v1\.0\.0$/);
-  await expect(
-    page.getByRole("region", { name: "Saved release work" }),
-  ).toContainText("Newer authored draft");
+  await expect(await openRecovery(page, "Saved release work")).toContainText(
+    "Newer authored draft",
+  );
   expect(
     await page.evaluate(
       (key) => JSON.parse(sessionStorage.getItem(key)!).data.title,

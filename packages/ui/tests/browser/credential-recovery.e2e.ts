@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { openRecovery } from "./recovery";
 const account = JSON.stringify(["test", "alice"]);
 const key = `crab.personal-tokens.submission.v1:${account}`;
 const originalSignIn = "01900000-0000-7000-8000-000000000090";
@@ -127,9 +128,7 @@ for (const family of families) {
     await page
       .getByRole("button", { name: family.generate, exact: true })
       .click();
-    const recovery = page.getByRole("region", {
-      name: family.recovery,
-    });
+    const recovery = await openRecovery(page, family.recovery);
     await expect(recovery).toBeVisible();
     await expect(
       recovery.getByRole("button", {
@@ -155,6 +154,7 @@ for (const family of families) {
     await expect(
       page.getByRole("button", { name: "Revoke", exact: true }),
     ).toHaveCount(1);
+    await openRecovery(page, family.recovery);
     await recovery
       .getByRole("button", { name: "Inspect original credential request" })
       .click();
@@ -218,6 +218,7 @@ for (const family of families) {
     await page
       .getByRole("button", { name: family.generate, exact: true })
       .click();
+    await openRecovery(page, family.recovery);
     await expect(
       page.getByText(
         "The checkpoint could not be saved; no issuance request was sent.",
@@ -249,6 +250,7 @@ test("unreadable credential requests stay exportable and account bound outside p
     history.pushState(null, "", "/-/settings/appearance");
     dispatchEvent(new PopStateEvent("popstate"));
   });
+  await openRecovery(page, "Saved token request");
   const exported = page.getByRole("link", {
     name: "Export credential request",
   });
@@ -269,9 +271,7 @@ test("absent status requires a durable cancellation before a replacement is offe
   await page
     .getByRole("button", { name: "Generate token", exact: true })
     .click();
-  const recovery = page.getByRole("region", {
-    name: "Saved token request",
-  });
+  const recovery = await openRecovery(page, "Saved token request");
   await recovery
     .getByRole("button", { name: "Inspect original credential request" })
     .click();
@@ -393,7 +393,7 @@ test("a stale secret body cannot display or clear a newer credential attempt", a
     .toBe(true);
   signIn = "01900000-0000-7000-8000-000000000091";
   await page.evaluate(() => dispatchEvent(new Event("crab-session-expired")));
-  const recovery = page.getByRole("region", { name: "Saved token request" });
+  const recovery = await openRecovery(page, "Saved token request");
   await expect(
     recovery.getByRole("button", {
       name: "Discard credential request",
@@ -433,6 +433,7 @@ test("a stale secret body cannot display or clear a newer credential attempt", a
     JSON.parse(bodies[1]).request_id,
   );
   expect(newer).not.toContain("secret-");
+  await openRecovery(page, "Saved token request");
   expect(
     await recovery
       .getByRole("link", { name: "Export credential request" })

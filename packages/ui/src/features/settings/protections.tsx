@@ -1,4 +1,4 @@
-import { useSettingsCheckpoint } from "./checkpoint";
+import { proposalHref, useSettingsCheckpoint } from "./checkpoint";
 import {
   RequestIdentity,
   useRequestLifetime,
@@ -294,7 +294,7 @@ export function BranchProtectionSettings({
             {draft && (
               <a
                 download="crab-branch-protection.json"
-                href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(draft))}`}
+                href={proposalHref(draft)}
               >
                 Export current proposal
               </a>
@@ -326,6 +326,22 @@ export function BranchProtectionSettings({
               onClick={onRepositoryChanged}
             >
               Refresh current rules
+            </Button>
+            <Button variant="outline" size="sm" asChild>
+              <a
+                download="crab-branch-protection.json"
+                href={proposalHref(draft)}
+              >
+                Export proposal
+              </a>
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={saving}
+              onClick={cancel}
+            >
+              Discard proposal
             </Button>
           </div>
         )}

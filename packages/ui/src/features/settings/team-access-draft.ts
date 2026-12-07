@@ -13,10 +13,8 @@ export interface TeamAccessDraft {
   submitted: boolean;
 }
 
-export const teamAccessDraftPrefix = (account: string) =>
-  `crab.team-access.draft.v1:${encodeURIComponent(account)}:`;
 export const teamAccessDraftKey = (account: string, repository: string) =>
-  teamAccessDraftPrefix(account) + repository;
+  `crab.team-access.draft.v1:${encodeURIComponent(account)}:${repository}`;
 
 const object = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);

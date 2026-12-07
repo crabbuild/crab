@@ -107,10 +107,11 @@ try {
     if (captureError) throw captureError;
     await devtools.detach();
     const input = JSON.parse(raw);
-    const saved = page.getByRole("region", {
-      name: token ? "Saved token request" : "Saved S3 key request",
-      exact: true,
-    });
+    // Recovery waits behind a header chip named by its panel title.
+    const title = token ? "Saved token request" : "Saved S3 key request";
+    const chip = page.getByRole("button", { name: title, exact: true });
+    const saved = page.getByRole("region", { name: title, exact: true });
+    await chip.click();
     await expect(
       saved.getByRole("button", {
         name: "Inspect original credential request",
@@ -198,6 +199,7 @@ try {
     ).json();
     assert.notEqual(current.sign_in_id, input.expected_sign_in_id);
     await page.reload();
+    await chip.click();
     await expect(
       saved.getByRole("button", {
         name: "Inspect original credential request",

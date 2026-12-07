@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { openRecovery, recoveryChip } from "./recovery";
 
 const source = {
   id: "00000000-0000-4000-8000-000000000010",
@@ -159,9 +160,7 @@ for (const kind of ["copy", "update"] as const) {
     const { state, start } = await fixture(page, kind);
     await start();
     await page.keyboard.press("Escape");
-    const recovery = page.getByRole("region", {
-      name: "Saved fork submission",
-    });
+    const recovery = await openRecovery(page, "Saved fork submission");
     await expect(recovery.getByRole("alert")).toBeVisible();
     await expect(
       recovery.getByRole("button", {
@@ -180,6 +179,7 @@ for (const kind of ["copy", "update"] as const) {
     state.changed = true;
     await page.reload();
     expect(state.posts).toHaveLength(1);
+    await openRecovery(page, "Saved fork submission");
     state.denied = true;
     await recovery
       .getByRole("button", { name: "Retry saved fork submission" })
@@ -192,7 +192,7 @@ for (const kind of ["copy", "update"] as const) {
     await recovery
       .getByRole("button", { name: "Retry saved fork submission" })
       .click();
-    await expect(recovery).toHaveCount(0);
+    await expect(recoveryChip(page, "Saved fork submission")).toHaveCount(0);
     expect(state.posts).toEqual([original, original, original]);
     expect(state.effects).toBe(1);
   });
@@ -244,9 +244,7 @@ for (const kind of ["copy", "update"] as const) {
         return remove.call(this, key);
       };
     });
-    const recovery = page.getByRole("region", {
-      name: "Saved fork submission",
-    });
+    const recovery = await openRecovery(page, "Saved fork submission");
     await recovery
       .getByRole("button", { name: "Retry saved fork submission" })
       .click();
@@ -269,9 +267,7 @@ for (const kind of ["copy", "update"] as const) {
     });
     state.release();
     await expect.poll(() => state.replied).toBe(true);
-    await expect(
-      page.getByRole("region", { name: "Saved fork submission" }),
-    ).toBeVisible();
+    await expect(recoveryChip(page, "Saved fork submission")).toBeVisible();
     await expect
       .poll(() =>
         page.evaluate(
@@ -289,16 +285,14 @@ for (const kind of ["copy", "update"] as const) {
     state.hold = true;
     await start();
     await expect.poll(() => state.posts.length).toBe(1);
-    await expect(
-      page.locator('section[aria-label="Saved fork submission"]'),
-    ).toHaveCount(1);
+    // The modal copy dialog hides the header from the accessibility tree.
+    const chip = page.locator('button[aria-label="Saved fork submission"]');
+    await expect(chip).toHaveCount(1);
     state.account = "bob";
     await page.evaluate(() =>
       window.dispatchEvent(new Event("crab-session-expired")),
     );
-    await expect(
-      page.locator('section[aria-label="Saved fork submission"]'),
-    ).toHaveCount(0);
+    await expect(chip).toHaveCount(0);
     state.release();
     await expect.poll(() => state.replied).toBe(true);
     expect(
@@ -326,9 +320,7 @@ for (const [name, raw] of [
       raw,
     });
     await page.reload();
-    const recovery = page.getByRole("region", {
-      name: "Saved fork submission",
-    });
+    const recovery = await openRecovery(page, "Saved fork submission");
     await expect(
       recovery.getByRole("link", { name: "Export fork submission" }),
     ).toHaveAttribute(
@@ -380,7 +372,7 @@ for (const [name, raw] of [
         exact: true,
       })
       .click();
-    await expect(recovery).toHaveCount(0);
+    await expect(recoveryChip(page, "Saved fork submission")).toHaveCount(0);
     expect(state.posts).toHaveLength(0);
   });
 
@@ -390,11 +382,11 @@ test("a deliberate update after a branch reset gets a fresh persisted nonce", as
   const { state, start } = await fixture(page, "update");
   await start();
   await page.keyboard.press("Escape");
-  const recovery = page.getByRole("region", { name: "Saved fork submission" });
+  const recovery = await openRecovery(page, "Saved fork submission");
   await recovery
     .getByRole("button", { name: "Retry saved fork submission" })
     .click();
-  await expect(recovery).toHaveCount(0);
+  await expect(recoveryChip(page, "Saved fork submission")).toHaveCount(0);
   state.reset = true;
   await page.reload();
   await page.getByRole("button", { name: "Sync fork", exact: true }).click();

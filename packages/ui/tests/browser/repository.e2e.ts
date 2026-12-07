@@ -13,6 +13,7 @@ import {
   selectDarkTheme,
   selectTheme,
 } from "./accessibility";
+import { openRecovery, recoveryChip } from "./recovery";
 
 const oid = "a".repeat(40);
 const pathOid = "b".repeat(40);
@@ -6092,16 +6093,9 @@ test("branch protection retains an edited proposal and never rebases an uncertai
   ).toBeDisabled();
   expect(writes).toBe(1);
 
-  await page.route(
-    (url) => url.pathname === "/api/repos",
-    (route) => route.fulfill({ json: { repositories: [] } }),
-  );
-  await page.reload();
-  const recovery = page.getByRole("region", {
-    name: "Saved branch protection proposals",
-  });
-  const exportLink = recovery.getByRole("link", { name: "Export proposal" });
-  const exported = await exportLink.getAttribute("href");
+  const exported = await page
+    .getByRole("link", { name: "Export proposal" })
+    .getAttribute("href");
   expect(
     JSON.parse(decodeURIComponent(exported!.split(",", 2)[1])).submitted,
   ).toEqual({
@@ -6110,6 +6104,11 @@ test("branch protection retains an edited proposal and never rebases an uncertai
       { branch: "main", required_approvals: 0, required_checks: ["build"] },
     ],
   });
+  await page.getByRole("button", { name: "Discard proposal" }).click();
+  await expect(page.getByLabel("Branch name")).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Add branch protection rule" }),
+  ).toBeEnabled();
   expect(writes).toBe(1);
 });
 
@@ -6363,7 +6362,6 @@ test("repository settings manage members with a revisioned CSRF-protected replac
     page.getByRole("button", { name: "Save access" }),
   ).toBeDisabled();
   const href = await page
-    .getByRole("region", { name: "Saved membership proposals" })
     .getByRole("link", { name: "Export proposal" })
     .getAttribute("href");
   const proposal = JSON.parse(decodeURIComponent(href!.split(",")[1]));
@@ -7206,20 +7204,23 @@ test("file command retains original bytes after lost reply and reload without au
   await page
     .getByRole("button", { name: "Commit changes…", exact: true })
     .click();
-  await page
-    .getByRole("dialog")
+  const review = page.getByRole("dialog");
+  await review
     .getByRole("button", { name: "Commit changes", exact: true })
     .click();
-  const recovery = page.getByRole("region", {
-    name: "Saved file command",
-    exact: true,
-  });
+  await expect(review).toContainText(
+    "Recover the original command in Saved file command",
+  );
+  await review
+    .getByRole("button", { name: "Cancel changes", exact: true })
+    .click();
+  const recovery = await openRecovery(page, "Saved file command");
   await expect(
     recovery.getByRole("button", { name: "Retry original file command" }),
   ).toBeEnabled();
   expect(requests).toHaveLength(1);
   await page.reload();
-  await expect(recovery).toBeVisible();
+  await openRecovery(page, "Saved file command");
   expect(requests).toHaveLength(1);
   await recovery
     .getByRole("button", { name: "Retry original file command" })
@@ -7268,14 +7269,17 @@ test("file checkpoint failure prevents HTTP and preserves exportable input", asy
   await page
     .getByRole("button", { name: "Commit changes…", exact: true })
     .click();
-  await page
-    .getByRole("dialog")
+  const review = page.getByRole("dialog");
+  await review
     .getByRole("button", { name: "Commit changes", exact: true })
     .click();
-  const recovery = page.getByRole("region", {
-    name: "Saved file command",
-    exact: true,
-  });
+  await expect(review).toContainText(
+    "Recover the original command in Saved file command",
+  );
+  await review
+    .getByRole("button", { name: "Cancel changes", exact: true })
+    .click();
+  const recovery = await openRecovery(page, "Saved file command");
   await expect(recovery).toContainText("No file request was sent");
   const href = await recovery
     .getByRole("link", { name: "Export file command" })
@@ -7317,10 +7321,7 @@ test("file upload recovery verifies original bytes before exact resend", async (
   await page
     .getByRole("button", { name: "Commit changes", exact: true })
     .click();
-  const recovery = page.getByRole("region", {
-    name: "Saved file command",
-    exact: true,
-  });
+  const recovery = await openRecovery(page, "Saved file command");
   await expect(
     recovery.getByRole("button", { name: "Retry original file command" }),
   ).toBeEnabled();
@@ -7333,7 +7334,7 @@ test("file upload recovery verifies original bytes before exact resend", async (
   expect(stored).not.toContain("content_base64");
   expect(stored).not.toContain("original\\n");
   await page.reload();
-  await expect(recovery).toBeVisible();
+  await openRecovery(page, "Saved file command");
   expect(requests).toHaveLength(1);
   await recovery
     .getByLabel("Reselect original upload files")
@@ -7409,9 +7410,7 @@ test("pre-Commit create draft restores text, name, message and proposed branch",
   subject = "bob";
   await page.reload();
   await expect(page.getByLabel("File name", { exact: true })).toHaveValue("");
-  await expect(
-    page.getByRole("region", { name: "Saved file drafts" }),
-  ).toHaveCount(0);
+  await expect(recoveryChip(page, "Saved file drafts")).toHaveCount(0);
   subject = "alice";
   await page.reload();
   await expect(page.getByLabel("File name", { exact: true })).toHaveValue(
@@ -7454,7 +7453,7 @@ test("pre-Commit edit draft restores exact source but never retargets to a newer
   await expect(
     page.getByLabel("File content", { exact: true }),
   ).not.toContainText("Retained old-head edit");
-  const saved = page.getByRole("region", { name: "Saved file drafts" });
+  const saved = await openRecovery(page, "Saved file drafts");
   await expect(saved).toContainText(oid);
   const href = await saved
     .getByRole("link", { name: "Export file draft" })
@@ -7466,7 +7465,7 @@ test("pre-Commit edit draft restores exact source but never retargets to a newer
   await saved
     .getByRole("button", { name: "Confirm discard file draft", exact: true })
     .click();
-  await expect(saved).toHaveCount(0);
+  await expect(recoveryChip(page, "Saved file drafts")).toHaveCount(0);
 });
 
 test("failed draft write blocks Commit and root export survives leaving the form", async ({
@@ -7510,7 +7509,7 @@ test("failed draft write blocks Commit and root export survives leaving the form
     .getByRole("button", { name: "Cancel changes", exact: true })
     .click();
   await expect(page.getByLabel("File content", { exact: true })).toHaveCount(0);
-  const saved = page.getByRole("region", { name: "Saved file drafts" });
+  const saved = await openRecovery(page, "Saved file drafts");
   await expect(saved).toContainText("Unsaved");
   const links = saved.getByRole("link", { name: "Export file draft" });
   const hrefs = await links.evaluateAll((nodes) =>
@@ -7556,21 +7555,22 @@ for (const unsaved of [false, true])
     await page
       .getByRole("button", { name: "Commit changes…", exact: true })
       .click();
-    await page
-      .getByRole("dialog")
+    const review = page.getByRole("dialog");
+    await review
       .getByRole("button", { name: "Commit changes", exact: true })
       .click();
-    const command = page.getByRole("region", {
-      name: "Saved file command",
-      exact: true,
-    });
+    await expect(review).toContainText(
+      "Recover the original command in Saved file command",
+    );
+    await review
+      .getByRole("button", { name: "Cancel changes", exact: true })
+      .click();
+    const command = await openRecovery(page, "Saved file command");
     await expect(
       command.getByRole("button", { name: "Retry original file command" }),
     ).toBeEnabled();
-    await page
-      .getByRole("dialog")
-      .getByRole("button", { name: "Cancel changes", exact: true })
-      .click();
+    // Close the panel before editing the form under it.
+    await page.keyboard.press("Escape");
     if (unsaved)
       await page.evaluate(() => {
         const original = Storage.prototype.setItem;
@@ -7588,11 +7588,12 @@ for (const unsaved of [false, true])
         .locator(".inline-file-header")
         .getByRole("button", { name: "Cancel changes", exact: true })
         .click();
+    await openRecovery(page, "Saved file command");
     await command
       .getByRole("button", { name: "Retry original file command" })
       .click();
     await expect(command.getByRole("status")).toContainText("7".repeat(40));
-    const saved = page.getByRole("region", { name: "Saved file drafts" });
+    const saved = await openRecovery(page, "Saved file drafts");
     const href = await saved
       .getByRole("link", { name: "Export file draft" })
       .getAttribute("href");

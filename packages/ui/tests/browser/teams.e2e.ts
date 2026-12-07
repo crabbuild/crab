@@ -16,6 +16,7 @@ import type {
   TeamProvisioningDiagnostics,
   TeamProvisioningTarget,
 } from "@/lib/contracts";
+import { openRecovery, recoveryChip } from "./recovery";
 const id = "01900000-0000-7000-8000-000000000010";
 const alice = "01900000-0000-7000-8000-000000000011";
 const bob = "01900000-0000-7000-8000-000000000012";
@@ -1140,7 +1141,7 @@ test("unsent identity enrollment draft survives reload and remains exportable af
   expect(state.groupWrites).toHaveLength(0);
   state.revoked = true;
   await page.reload();
-  const recovery = page.getByRole("region", { name: "Saved team drafts" });
+  const recovery = await openRecovery(page, "Saved team drafts");
   await expect(recovery).toContainText("Identity group draft");
   const href = await recovery
     .getByRole("link", { name: "Export saved draft" })
@@ -1637,7 +1638,7 @@ for (const kind of ["create", "edit"] as const)
     expect(records).toHaveLength(1);
     state.revoked = true;
     await page.reload();
-    const recovery = page.getByRole("region", { name: "Saved team drafts" });
+    const recovery = await openRecovery(page, "Saved team drafts");
     await expect(
       recovery.getByRole("link", { name: "Export saved draft" }),
     ).toHaveAttribute(
@@ -1647,9 +1648,10 @@ for (const kind of ["create", "edit"] as const)
     expect(state.writes).toHaveLength(kind === "edit" ? 1 : 0);
     state.account = "bob";
     await page.reload();
-    await expect(recovery).toHaveCount(0);
+    await expect(recoveryChip(page, "Saved team drafts")).toHaveCount(0);
     state.account = "alice";
     await page.reload();
+    await openRecovery(page, "Saved team drafts");
     await recovery.getByRole("button", { name: "Discard saved draft" }).click();
     expect(
       await page.evaluate((key) => sessionStorage.getItem(key), records[0][0]),
@@ -1680,7 +1682,7 @@ test("root preserves malformed team drafts without hiding readable siblings", as
   });
   state.revoked = true;
   await page.reload();
-  const recovery = page.getByRole("region", { name: "Saved team drafts" });
+  const recovery = await openRecovery(page, "Saved team drafts");
   await expect(
     recovery.getByRole("link", { name: "Export saved draft" }),
   ).toHaveCount(2);
@@ -1688,8 +1690,8 @@ test("root preserves malformed team drafts without hiding readable siblings", as
     recovery.getByRole("link", { name: "Open saved draft" }),
   ).toHaveCount(1);
   await recovery
-    .locator("div")
-    .filter({ hasText: "Unreadable team draft" })
+    .getByText("Unreadable team draft", { exact: true })
+    .locator("..")
     .getByRole("button", { name: "Discard saved draft" })
     .click();
   expect(

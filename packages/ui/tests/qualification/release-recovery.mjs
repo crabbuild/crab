@@ -120,10 +120,16 @@ try {
     assert.equal(committed.target_oid, head);
     assert.equal(committed.draft, draft);
     await devtools.detach();
+    // Recovery waits behind a header chip named by its panel title.
+    const chip = page.getByRole("button", {
+      name: "Saved release work",
+      exact: true,
+    });
     const recovery = page.getByRole("region", {
       name: "Saved release work",
       exact: true,
     });
+    await chip.click();
     await expect(
       recovery.getByRole("button", {
         name: "Retry saved release submission",
@@ -155,6 +161,7 @@ try {
     );
     assert.equal(resumed.value, `continue-${kind}`);
     await page.reload();
+    await chip.click();
     await expect(
       recovery.getByRole("button", {
         name: "Retry saved release submission",
@@ -269,10 +276,15 @@ try {
   assert.equal(edited.version, 2);
   assert.equal(patches.length, 1);
   await devtools.detach();
+  const chip = page.getByRole("button", {
+    name: "Saved release work",
+    exact: true,
+  });
   const recovery = page.getByRole("region", {
     name: "Saved release work",
     exact: true,
   });
+  await chip.click();
   await expect(
     recovery.getByRole("button", {
       name: "Compare current release",
@@ -303,6 +315,7 @@ try {
   assert.equal(resumed.done, false);
   assert.equal(resumed.value, "continue-edit");
   await page.reload();
+  await chip.click();
   await recovery
     .getByRole("button", { name: "Compare current release", exact: true })
     .click();
