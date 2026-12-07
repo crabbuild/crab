@@ -19,15 +19,17 @@ function PopoverTrigger({
 function PopoverContent({
   className,
   align = "center",
+  container,
   sideOffset = 4,
   ...props
-}: React.ComponentProps<typeof PopoverPrimitive.Content>) {
+}: React.ComponentProps<typeof PopoverPrimitive.Content> &
+  Pick<React.ComponentProps<typeof PopoverPrimitive.Portal>, "container">) {
   const visible = React.useContext(OverlayVisibility);
   // Hidden panels must remove the portal itself, including an unfinished exit
   // animation. Keeping a closed portal can leave it over the next tab.
   if (!visible) return null;
   return (
-    <PopoverPrimitive.Portal>
+    <PopoverPrimitive.Portal container={container}>
       <PopoverPrimitive.Content
         data-slot="popover-content"
         align={align}

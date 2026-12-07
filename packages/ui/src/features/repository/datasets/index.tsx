@@ -17,9 +17,14 @@ import {
 } from "@/lib/api";
 import type { FilePreview } from "@/lib/contracts";
 import { formatBytes, short } from "@/lib/format";
-import { repoHref, revisionAddress } from "@/lib/repository-route";
+import {
+  repoHref,
+  repositoryRef,
+  revisionAddress,
+} from "@/lib/repository-route";
 import {
   BookIcon,
+  ChevronDownIcon,
   CodeIcon,
   FileIcon,
   FileDirectoryIcon,
@@ -43,6 +48,7 @@ import { queryFormat } from "../files/previews/data/query";
 import { RevisionPicker } from "../refs/picker";
 import { IndexedRows } from "./indexed-rows";
 import { SplitProfile } from "./profile";
+import type { ProjectFile } from "./python-project";
 import { UseDatasetWith } from "./use-with";
 import {
   type DatasetManifest,
@@ -336,13 +342,27 @@ function DatasetSplits({
   params,
   href,
   csrf,
+  mobileControls,
+  closeMobileControls,
+  controlsId,
+  branch,
 }: Address & {
   manifest: DatasetManifest;
   params: URLSearchParams;
   href: StudioLink;
   csrf: string;
+  mobileControls: boolean;
+  closeMobileControls: () => void;
+  controlsId: string;
+  branch?: string;
 }) {
   const controlId = useId();
+  type PendingExample = {
+    selection: string;
+    file: ProjectFile;
+    consume: () => void;
+  };
+  const [example, setExample] = useState<PendingExample>();
   const configurations = [
     ...new Set(manifest.splits.map(({ config }) => config)),
   ];
@@ -374,7 +394,10 @@ function DatasetSplits({
   const key = JSON.stringify([repo.id, rev, config, split?.split]);
   return (
     <>
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border bg-muted/30 px-3 py-2">
+      <div
+        id={controlsId}
+        className={`${panel === "python" && !mobileControls ? "hidden sm:flex" : "flex"} flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border bg-muted/30 px-3 py-2`}
+      >
         <div className="flex items-center gap-1.5">
           <label
             htmlFor={`${controlId}-config`}
@@ -540,6 +563,22 @@ function DatasetSplits({
               rev={rev}
               config={config}
               split={split.split}
+              onOpenExample={(file) => {
+                const request: PendingExample = {
+                  selection: key,
+                  file,
+                  consume: () =>
+                    setExample((current) =>
+                      current === request ? undefined : current,
+                    ),
+                };
+                setExample(request);
+                closeMobileControls();
+                if (panel !== "python")
+                  navigate(
+                    href({ config, split: split.split, panel: "python" }),
+                  );
+              }}
             />
           )}
         </div>
@@ -561,6 +600,8 @@ function DatasetSplits({
                 config={config}
                 split={split.split}
                 csrf={csrf}
+                branch={branch}
+                example={example?.selection === key ? example : undefined}
               />
             </Suspense>
           ) : showingSql ? (
@@ -634,8 +675,15 @@ export default function RepositoryDatasets({
   url: URL;
   csrf: string;
 }) {
+  const [mobileControls, setMobileControls] = useState(false);
+  const controlsId = useId();
   const commit =
     rev && /^[a-f\d]{40}$/i.test(rev) ? rev.toLowerCase() : undefined;
+  const selectedRef = repositoryRef(refs, revision ?? refs.head?.name);
+  const branch =
+    selectedRef?.name.startsWith("refs/heads/") && selectedRef.oid === commit
+      ? selectedRef.name
+      : undefined;
   const manifest = useRequest<DatasetManifest | null>(
     commit ? endpoint(repo, "datasets/splits", { rev: commit }) : null,
     repo.id,
@@ -649,6 +697,20 @@ export default function RepositoryDatasets({
       ? requestedFile
       : undefined;
   const browsing = params.get("mode") === "files" || manifest.data === null;
+  const selectedConfig =
+    params.get("config") ?? manifest.data?.splits[0]?.config;
+  const selectedSplit =
+    params.get("split") ??
+    manifest.data?.splits.find(({ config }) => config === selectedConfig)
+      ?.split;
+  const compactPython =
+    !browsing &&
+    params.get("panel") === "python" &&
+    manifest.data?.splits.some(
+      ({ config, split, viewer }) =>
+        viewer && config === selectedConfig && split === selectedSplit,
+    );
+  const hideMobileControls = compactPython && !mobileControls;
   const href: StudioLink = (selection = {}) =>
     repoHref(repo, {
       view: "datasets",
@@ -686,7 +748,7 @@ export default function RepositoryDatasets({
           {(manifest.data || manifest.error) && (
             <nav
               aria-label="Dataset views"
-              className="flex items-center gap-1.5"
+              className={`${hideMobileControls ? "hidden sm:flex" : "flex"} items-center gap-1.5`}
             >
               <Button
                 asChild
@@ -715,7 +777,21 @@ export default function RepositoryDatasets({
             </nav>
           )}
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        {compactPython && (
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-expanded={mobileControls}
+            aria-controls={controlsId}
+            className="min-h-11 sm:hidden"
+            onClick={() => setMobileControls(!mobileControls)}
+          >
+            Dataset controls <ChevronDownIcon />
+          </Button>
+        )}
+        <div
+          className={`${hideMobileControls ? "hidden sm:flex" : "flex"} flex-wrap items-center gap-2`}
+        >
           {revision && (
             <RevisionPicker
               refs={refs}
@@ -772,6 +848,10 @@ export default function RepositoryDatasets({
                     params={params}
                     href={href}
                     csrf={csrf}
+                    branch={branch}
+                    mobileControls={mobileControls}
+                    closeMobileControls={() => setMobileControls(false)}
+                    controlsId={controlsId}
                   />
                 )
               }

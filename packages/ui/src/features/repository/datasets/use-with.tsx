@@ -15,30 +15,41 @@ import {
 import { endpoint, useRequest, type Repository } from "@/lib/api";
 import { ChevronDownIcon, CodeIcon, CopyIcon } from "@primer/octicons-react";
 import { useRef, useState } from "react";
+import { browserExamples } from "./python-browser-examples";
 import pythonExample from "./python-example.py?raw";
+import type { ProjectFile } from "./python-project";
 import { PythonCode } from "./python-syntax";
 
 const libraries = [
-  { name: "Hugging Face Datasets", package: "", example: "" },
+  {
+    name: "Hugging Face Datasets",
+    package: "",
+    example: "",
+    browser: "datasets",
+  },
   {
     name: "pandas",
     package: "pandas",
     example: 'frame = data.with_format("pandas")[:1000]',
+    browser: "pandas",
   },
   {
     name: "Polars",
     package: "polars",
     example: 'frame = data.with_format("polars")[:1000]',
+    browser: "polars",
   },
   {
     name: "PyArrow",
     package: "pyarrow",
     example: 'table = data.with_format("arrow")[:1000]',
+    browser: "pyarrow",
   },
   {
     name: "NumPy",
     package: "numpy",
     example: 'arrays = data.with_format("numpy")[:1000]',
+    browser: "numpy",
   },
   {
     name: "PyTorch",
@@ -154,10 +165,16 @@ function snippet(
   ].join("\n");
 }
 
-export function UseDatasetWith(selection: Selection) {
+export function UseDatasetWith({
+  onOpenExample,
+  ...selection
+}: Selection & { onOpenExample: (file: ProjectFile) => void }) {
   const [library, setLibrary] = useState<Library | null>(null);
   const [copyStatus, setCopyStatus] = useState("");
   const trigger = useRef<HTMLButtonElement>(null);
+  const browserExample =
+    library && "browser" in library ? browserExamples[library.browser] : null;
+  const openingExample = useRef(false);
   const { repo, rev, config, split } = selection;
   const source = new URL(endpoint(repo, "datasets"), window.location.origin);
   source.search = "";
@@ -214,18 +231,40 @@ export function UseDatasetWith(selection: Selection) {
           className="flex max-h-[calc(100dvh-2rem)] flex-col overflow-hidden sm:max-w-2xl"
           onCloseAutoFocus={(event) => {
             event.preventDefault();
-            trigger.current?.focus();
+            if (!openingExample.current) trigger.current?.focus();
+            openingExample.current = false;
           }}
         >
           <DialogHeader>
             <DialogTitle>Use with {library?.name}</DialogTitle>
             <DialogDescription>
-              Paste and run this block in a notebook or Python environment. It
-              installs the dependencies and loads this split.
+              Paste and run this block in a local Python virtual environment or
+              an external notebook. It installs dependencies and loads this
+              split.
               {privateRepo &&
                 " Enter a read token from Git access when prompted."}
             </DialogDescription>
           </DialogHeader>
+          {browserExample && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border p-3">
+              <p className="text-xs text-muted-foreground">
+                Analyze the split’s sample using browser Python.
+                {library?.name === "Hugging Face Datasets" &&
+                  " Install datasets in Dependencies before running."}
+              </p>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  openingExample.current = true;
+                  setLibrary(null);
+                  onOpenExample(browserExample);
+                }}
+              >
+                Open in Python workbench
+              </Button>
+            </div>
+          )}
           {insecure && (
             <p role="alert">
               Open this private dataset over HTTPS to copy Python.
