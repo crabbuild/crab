@@ -425,6 +425,23 @@ impl PageCache {
         Ok(())
     }
 
+    pub(crate) fn fetch_inline(
+        &self,
+        path: &str,
+        layer: usize,
+        reference: &PageRef,
+        kind: Kind,
+        source: &[u8],
+    ) -> Result<Arc<Page>> {
+        let key = (layer, reference.offset);
+        if let Some(page) = self.cached_page(key, reference, kind)? {
+            return Ok(page);
+        }
+        let bytes = page_bytes(source, reference, path)?;
+        let page = Arc::new(decode(bytes, reference, kind, source.len() as u64, path)?);
+        self.remember_page(key, reference, kind, page)
+    }
+
     fn remember_page(
         &self,
         key: (usize, u64),

@@ -1,9 +1,12 @@
 use bytes::Bytes;
-use crab_storage::{StorageError, Store, StoreLayout};
+use crab_storage::{ETag, StorageError, Store, StoreLayout};
+use object_store::{ObjectStore, path::Path};
+use std::sync::Arc;
 
 use super::{
-    PathStateCheckpoint, PathStateDescriptor, PathStateIndex, PathStateWrite, Result, corrupt_at,
-    corruption, decode_layer, path_state_checkpoint_path, validate_descriptor_shape,
+    PathStateBuild, PathStateCheckpoint, PathStateDescriptor, PathStateIndex, PathStateWrite,
+    Result, corrupt_at, corruption, decode_layer, path_state_checkpoint_path,
+    validate_descriptor_shape,
 };
 use crate::{
     error::MetadataError, split_commit_graph::SplitCommitGraph, validation::validate_content_hash,
@@ -129,7 +132,7 @@ pub async fn load_path_state_checkpoint(
     else {
         return Ok(None);
     };
-    if !checkpoint_matches(&checkpoint, graph) {
+    if !checkpoint_matches(&checkpoint, graph, &graph.ordinal_digest()) {
         return Ok(None);
     }
     let index =
@@ -192,6 +195,55 @@ pub async fn publish_path_state_checkpoint(
     commit_count: u32,
     replace_descriptor_hash: Option<&str>,
 ) -> Result<()> {
+    PathStateBuild::new(graph)
+        .publish_checkpoint(
+            store,
+            layout,
+            descriptor_hash,
+            commit_count,
+            replace_descriptor_hash,
+        )
+        .await
+}
+
+impl PathStateBuild<'_> {
+    /// Publish a checkpoint after its immutable descriptor is durable.
+    pub async fn publish_checkpoint(
+        &mut self,
+        store: &Store,
+        layout: &StoreLayout<Store>,
+        descriptor_hash: &str,
+        commit_count: u32,
+        replace_descriptor_hash: Option<&str>,
+    ) -> Result<()> {
+        publish_bound_checkpoint(
+            store,
+            layout,
+            self,
+            descriptor_hash,
+            commit_count,
+            replace_descriptor_hash,
+        )
+        .await
+    }
+}
+
+pub(super) struct CheckpointVersion {
+    store: Arc<dyn ObjectStore>,
+    path: Path,
+    commit_count: u32,
+    etag: ETag,
+}
+
+async fn publish_bound_checkpoint(
+    store: &Store,
+    layout: &StoreLayout<Store>,
+    build: &mut PathStateBuild<'_>,
+    descriptor_hash: &str,
+    commit_count: u32,
+    replace_descriptor_hash: Option<&str>,
+) -> Result<()> {
+    let graph = build.graph;
     validate_content_hash(
         descriptor_hash,
         "path-state checkpoint descriptor hash",
@@ -202,7 +254,7 @@ pub async fn publish_path_state_checkpoint(
         generation: graph.descriptor.generation,
         pack_index_hash: graph.descriptor.pack_index_hash.clone(),
         git_validation_digest: graph.descriptor.git_validation_digest.clone(),
-        commit_ordinal_digest: graph.ordinal_digest(),
+        commit_ordinal_digest: build.ordinal_digest.clone(),
         commit_count,
         descriptor_hash: descriptor_hash.to_owned(),
     };
@@ -212,32 +264,52 @@ pub async fn publish_path_state_checkpoint(
     let path = layout.repo_path(&path_state_checkpoint_path(
         &graph.descriptor.git_validation_digest,
     ));
-    for attempt in 0..3 {
-        match store.get_with_etag_bounded(&path, 64 * 1024).await {
-            Ok((current, etag)) => {
-                if serde_json::from_slice::<PathStateCheckpoint>(&current)
-                    .ok()
-                    .filter(|current| checkpoint_matches(current, graph))
-                    .is_some_and(|current| {
-                        current.commit_count >= commit_count
-                            && replace_descriptor_hash != Some(current.descriptor_hash.as_str())
-                    })
-                {
-                    return Ok(());
+    let previous = build.checkpoint.take().filter(|previous| {
+        previous.commit_count < commit_count
+            && previous.path == path
+            && Arc::ptr_eq(&previous.store, store.inner())
+    });
+    // Reuse only the exact version written to this origin. After a conflict
+    // reload the durable checkpoint and check that the next write advances it.
+    let mut known = previous.map(|previous| previous.etag);
+    let attempts = 3 + usize::from(known.is_some());
+    for attempt in 1..=attempts {
+        let etag = if let Some(etag) = known.take() {
+            Some(etag)
+        } else {
+            match store.get_with_etag_bounded(&path, 64 * 1024).await {
+                Ok((current, etag)) => {
+                    if serde_json::from_slice::<PathStateCheckpoint>(&current)
+                        .ok()
+                        .filter(|current| checkpoint_matches(current, graph, &build.ordinal_digest))
+                        .is_some_and(|current| {
+                            current.commit_count >= commit_count
+                                && replace_descriptor_hash != Some(current.descriptor_hash.as_str())
+                        })
+                    {
+                        return Ok(());
+                    }
+                    Some(etag)
                 }
-                match store.update(&path, bytes.clone(), etag).await {
-                    Ok(_) => return Ok(()),
-                    Err(StorageError::StateConflict { .. }) if attempt < 2 => continue,
-                    Err(error) => return Err(error.into()),
-                }
+                Err(StorageError::NotFound { .. }) => None,
+                Err(error) => return Err(error.into()),
             }
-            Err(StorageError::NotFound { .. }) => {
-                match store.create_strict(&path, bytes.clone()).await {
-                    Ok(()) => return Ok(()),
-                    Err(StorageError::StateConflict { .. }) if attempt < 2 => continue,
-                    Err(error) => return Err(error.into()),
-                }
+        };
+        let updated = match etag {
+            Some(etag) => store.update(&path, bytes.clone(), etag).await,
+            None => store.create_strict_with_etag(&path, bytes.clone()).await,
+        };
+        match updated {
+            Ok(etag) => {
+                build.checkpoint = Some(CheckpointVersion {
+                    store: Arc::clone(store.inner()),
+                    path,
+                    commit_count,
+                    etag,
+                });
+                return Ok(());
             }
+            Err(StorageError::StateConflict { .. }) if attempt < attempts => continue,
             Err(error) => return Err(error.into()),
         }
     }
@@ -246,16 +318,20 @@ pub async fn publish_path_state_checkpoint(
     ))
 }
 
-fn checkpoint_matches(checkpoint: &PathStateCheckpoint, graph: &SplitCommitGraph) -> bool {
+fn checkpoint_matches(
+    checkpoint: &PathStateCheckpoint,
+    graph: &SplitCommitGraph,
+    ordinal_digest: &str,
+) -> bool {
     checkpoint.version == 1
         && checkpoint.generation == graph.descriptor.generation
         && checkpoint.pack_index_hash == graph.descriptor.pack_index_hash
         && checkpoint.git_validation_digest == graph.descriptor.git_validation_digest
-        && checkpoint.commit_ordinal_digest == graph.ordinal_digest()
+        && checkpoint.commit_ordinal_digest == ordinal_digest
         && checkpoint.commit_count <= graph.descriptor.commit_count
 }
 
-/// Upload changed layers before the immutable descriptor, within the reader byte limit.
+/// Verify the changed layers and descriptor are durable within the reader byte limit.
 pub async fn upload_path_state(
     store: &Store,
     layout: &StoreLayout<Store>,
@@ -278,22 +354,29 @@ pub async fn upload_path_state(
             maximum: max_bytes,
         });
     }
-    for layer in &write.layers {
-        crate::derived_index::upload(
-            store,
-            &layout.repo_path(&layer.reference.path),
-            &layer.reference.hash,
-            &layer.bytes,
-        )
-        .await?;
-    }
-    crate::derived_index::upload(
+    let layers = async {
+        for layer in &write.layers {
+            crate::derived_index::upload(
+                store,
+                &layout.repo_path(&layer.reference.path),
+                &layer.reference.hash,
+                &layer.bytes,
+            )
+            .await?;
+        }
+        Ok(())
+    };
+    let path = layout.bulk_manifest_path("path-state", &write.descriptor_hash);
+    let descriptor = crate::derived_index::upload(
         store,
-        &layout.bulk_manifest_path("path-state", &write.descriptor_hash),
+        &path,
         &write.descriptor_hash,
         &write.descriptor_bytes,
-    )
-    .await
+    );
+    // Neither object advertises readiness. Drain both writes before the caller
+    // publishes their checkpoint or releases its GC writer fence.
+    let (layers, descriptor) = futures_util::future::join(layers, descriptor).await;
+    layers.and(descriptor)
 }
 
 fn decode_hash(value: &str, path: &str) -> Result<[u8; 32]> {

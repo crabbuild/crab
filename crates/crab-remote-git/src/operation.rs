@@ -1,3 +1,5 @@
+mod tree_prefetch;
+
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -942,7 +944,8 @@ impl OperationContext {
         Ok(self.read_commit_shared(oid).await?.value.clone())
     }
 
-    pub(crate) async fn read_commits(&self, oids: &[gix_hash::ObjectId]) -> Result<Vec<Commit>> {
+    /// Read verified commit objects in request order. The caller authorizes the selected OIDs.
+    pub async fn read_commits(&self, oids: &[gix_hash::ObjectId]) -> Result<Vec<Commit>> {
         let shared = self.read_commits_shared(oids).await?;
         let mut commits = Vec::new();
         commits

@@ -70,10 +70,11 @@ sweep admission. Rust callers must handle that result; writer acquisition no
 longer observes a complete domain counter. The CLI sweep owner validates and
 caches the complete token before exposing it to GC journals.
 
-Initialization publishes control as unready, creates all zero ledgers, then
-conditionally marks it ready. Interrupted initialization resumes; an initialized
-missing/malformed ledger fails closed. Existing schema-1/2 stores require explicit
-externally quiesced `crab migrate gc-fence`; ordinary admission rejects them.
+Initialization publishes control as unready, creates all zero ledgers in bounded
+parallel batches, then conditionally marks it ready. Interrupted initialization
+resumes. An initialized fence fails closed if any ledger is missing or malformed.
+Ordinary admission rejects schema-1/2 stores. They require an explicit,
+externally quiesced `crab migrate gc-fence`.
 Migration preserves the domain incarnation when present and writer-history base,
 refuses every recorded holder/quarantine even if expired, prepares zero ledgers,
 then publishes schema 3 with the original control's CAS token. Old binaries must

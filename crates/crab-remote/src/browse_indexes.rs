@@ -1,6 +1,9 @@
 //! Background publication of derived indexes, separate from per-ref authority.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use crab_metadata::capsule_protocol::{
     BrowseIndexes, MAX_BROWSE_INDEXES_BYTES, load_root, retain_browse_indexes,
@@ -47,43 +50,29 @@ pub async fn ensure(
         Duration::from_secs(60),
         cancel,
         async {
+            let captures_started = Instant::now();
             let (previous, etag) = previous_record(layout).await?;
             let root = load_root(layout).await?;
             let limits = CapsuleReadLimits {
                 max_capsule_bytes: max_bytes,
                 max_frontier_bytes: max_bytes,
             };
-            let mut view = open_view_from_root_with_metadata(layout, root, limits).await?;
+            let view = open_view_from_root_with_metadata(layout, root, limits).await?;
             let snapshot = view.git_snapshot()?;
             if snapshot.manifest.refs.is_empty() {
                 return Ok(());
             }
-            let repository = view
-                .git_repository_from_store(
-                    layout.clone(),
-                    identity.clone(),
-                    runtime.clone(),
-                    options,
-                    max_bytes,
-                    cancel,
-None,
-)
-                .await?;
-            let mut indexes = crab_write::generation::browse::build_graph(
-                layout,
-                &repository,
-                &snapshot,
-                previous.as_ref(),
-                options,
-                cancel,
-            )
-            .await?;
-            let physical_ready = match indexes.object_index_hash() {
-                Some(hash) => verify_object_index(layout, &snapshot, hash, max_bytes, options, cancel).await?,
-                None => false,
-            };
-            if !physical_ready {
-                let write = view.build_object_index(layout, max_bytes, cancel).await?;
+            tracing::debug!(target: "crab_remote::index_build", phase = "capture", elapsed_us = captures_started.elapsed().as_micros() as u64);
+            let physical_started = Instant::now();
+            let previous_physical = previous.as_ref()
+                .filter(|previous| previous.state_digest() == snapshot.manifest_etag)
+                .and_then(BrowseIndexes::object_index_hash);
+            let (physical_hash, commits) = if let Some(hash) = previous_physical
+                && verify_object_index(layout, &snapshot, hash, max_bytes, options, cancel).await?
+            {
+                (hash.to_owned(), Default::default())
+            } else {
+                let (write, commits) = view.build_object_index_with_commits(layout, max_bytes, cancel).await?;
                 let hash = tokio::select! {
                     biased;
                     () = cancel.cancelled() => return Err(crab_read::ReadError::Cancelled.into()),
@@ -98,38 +87,52 @@ None,
                     () = cancel.cancelled() => return Err(crab_read::ReadError::Cancelled.into()),
                     result = reader.verify_complete(layout.store(), &snapshot.manifest, max_bytes) => result?,
                 }
-                indexes = indexes.with_object_index(hash)?;
-            }
+                (hash, commits)
+            };
+            tracing::debug!(target: "crab_remote::index_build", phase = "physical", elapsed_us = physical_started.elapsed().as_micros() as u64);
+            let graph_started = Instant::now();
+            let repository = view
+                .git_repository_from_store(
+                    layout.clone(), identity.clone(), runtime, options, max_bytes, cancel, None,
+                )
+                .await?;
+            let built = crab_write::generation::browse::build_graph_with_candidates(
+                layout,
+                &repository,
+                &snapshot,
+                previous.as_ref(),
+                &commits,
+                options,
+                cancel,
+            )
+            .await?
+            .with_object_index(physical_hash)?;
+            tracing::debug!(target: "crab_remote::index_build", phase = "graph", elapsed_us = graph_started.elapsed().as_micros() as u64);
+            let indexes = built.indexes();
             // Lifetime publication precedes query readiness. If the later CAS
             // loses, extra retained data is safe; the opposite order can strand readers.
             retain_browse_indexes(
-                layout, &indexes, snapshot.manifest.generation, view.layered_checkpoint(),
+                layout, indexes, snapshot.manifest.generation, view.layered_checkpoint(),
                 view.capsule_run_pointers(),
             ).await?;
-            if previous.as_ref() == Some(&indexes) && indexes.path_state_hash().is_some() {
-                ready = Some(indexes);
+            if previous.as_ref() == Some(indexes) && indexes.path_state_hash().is_some() {
+                ready = Some(indexes.clone());
                 return Ok(());
             }
-            let etag = if previous.as_ref() == Some(&indexes) {
+            let etag = if previous.as_ref() == Some(indexes) {
                 etag
             } else {
-                match publish_current(layout, &indexes, etag, cancel).await? {
+                match publish_current(layout, indexes, etag, cancel).await? {
                     Some(etag) => Some(etag),
                     None => return Ok(()),
                 }
             };
-            // Bind the just-verified physical pages to this same view before path
-            // construction. Reopening a fresh root could mix index and ref identities.
-            view = view.with_browse_indexes(Some(indexes.clone()));
-            let repository = view.git_repository_from_store(layout.clone(), identity.clone(), runtime, options, max_bytes, cancel,
-None,
-)
-                .await?;
-            let complete = crab_write::generation::browse::build_path_state(
+            // Attribution consumes the same capture, graph and verified Git
+            // reader. Physical readiness serves foreground readers independently.
+            let complete = built.build_path_state(
                 layout,
                 &repository,
                 &snapshot,
-                &indexes,
                 options,
                 cancel,
             )

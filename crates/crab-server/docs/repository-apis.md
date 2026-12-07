@@ -70,9 +70,10 @@ When path state itself has not been published, the endpoint returns HTTP 202
 with `state: "indexing"`, `retry_after_ms`, and `Retry-After`; the browser keeps
 the rendered tree and retries. Corrupt published metadata returns HTTP 503 and
 starts a CAS-fenced rebuild. No case falls back to an interactive history scan.
-Large initial builds checkpoint verified prefixes every 32 commits; exhausting
-one bounded maintenance pass remains a 202 indexing state and the next pass
-resumes that exact Git generation.
+Initial builds checkpoint the first 32 verified commits, then checkpoint batches
+of up to 1,024 commits subject to the buffered input threshold. An interrupted
+pass leaves a 202 indexing state and resumes the exact Git generation from its
+durable checkpoint.
 
 Browse-reader and background source caches share a two-second change probe of
 the capsule root, a stable visible-ref capture and the bounded browse-index
@@ -94,8 +95,9 @@ summaries in dependency order, without assembling the complete path-state index
 or reading raw Git commits. Each layer's complete hash and physical page closure
 must validate before the scan finishes. Partial ingestion remains a provisional
 epoch; only successful EOF and a matching source permit promotion. Maintenance
-retains the current layer's component dictionary/page audit and a bounded page
-cache, and performs a full streaming hash pass before its page traversal.
+retains the current layer's component dictionary, page audit and bounded page
+cache. It reads and verifies small layers once and decodes their pages from the
+same bytes. Larger layers use a streaming hash pass and bounded page reads.
 The commit graph still loads eagerly; bounded opening is a separate milestone.
 
 Projection summaries include retained graph ordinals, including commits removed
