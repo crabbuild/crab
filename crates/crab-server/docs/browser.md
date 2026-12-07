@@ -387,10 +387,13 @@ screens, dock **Output** below or to the right of the editor. Minimize
 latest results. The project sidebar spans the workbench on wide screens and
 can be resized or hidden from the toolbar.
 
+The Python view shows the active configuration and split above the editor.
+Open **Dataset controls** to change the selection or Git revision. Select
+**Rows** to return to the split and reach other Data Studio views.
+
 On a narrow screen, the workbench starts with the editor and **Run Python**.
 Open **Workbench tools** for files, output, examples, documentation, and full
-screen. **Dataset controls** shows the split, revision, and other Data Studio
-views.
+screen.
 
 Crab runs the code in a browser worker using a pinned Pyodide runtime. Crab
 serves the runtime with the application on named hosts and `127.0.0.1`. On
