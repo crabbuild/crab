@@ -128,7 +128,6 @@ pub(super) async fn load(
     pull: u64,
     head: &str,
     candidate: Option<&str>,
-    queued_candidate: bool,
 ) -> Result<(Vec<RequiredCheck>, Option<Vec<RequiredCheck>>)> {
     if rule.required_checks.is_empty() && rule.required_integrations.is_empty() {
         return Ok((vec![], candidate.map(|_| vec![])));
@@ -149,7 +148,6 @@ pub(super) async fn load(
                     } else {
                         Vec::new()
                     },
-                    queued_candidate,
                     pipelines: server.pipelines.installed(repo.id),
                 },
             )

@@ -1,101 +1,124 @@
+use std::collections::VecDeque;
+
 use super::*;
-use crate::tests::{git, http::Harness};
+use crate::tests::{
+    git,
+    http::{Harness, browser::Browser},
+};
 use axum::{extract::State, routing::post};
+use reqwest::Method;
 use tokio::sync::Mutex;
 
 const SETTINGS: &str = "/api/repos/team/private/settings/integrations";
 const ROOT: &str = "/api/repos/team/private";
+const PULL: &str = "/api/repos/team/private/pulls/1";
 const CONTROL_SHA: &str = "013daa72080c3ab4c97781608257c9055ebf78f19";
 const BINDING: Uuid = Uuid::from_u128(0x100);
 const PIPELINE: Uuid = Uuid::from_u128(0x200);
 
-#[tokio::test]
-async fn buildkite_runs_the_crab_head_and_reports_an_advisory_review() {
-    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let token = Arc::new(Mutex::new(None::<String>));
-    type Fixture = (Arc<Mutex<Vec<Value>>>, Arc<Mutex<Option<String>>>);
-    let provider = Router::new()
-        .route(
-            "/builds",
-            post(
-                |State((requests, token)): State<Fixture>, Json(request): Json<Value>| async move {
-                    // The trusted step confirms its checkout before the build passes,
-                    // after Crab claimed the run.
-                    if let Some(token) = token.lock().await.clone() {
-                        let run = request["env"]["CRAB_RUN_URL"].as_str().unwrap();
-                        let confirmed = reqwest::Client::new()
-                            .post(format!("{run}/confirm"))
-                            .bearer_auth(token)
-                            .json(&json!({"sha":request["env"]["CRAB_HEAD_SHA"]}))
-                            .send()
-                            .await
-                            .unwrap();
-                        assert_eq!(confirmed.status(), StatusCode::NO_CONTENT);
-                    }
-                    let dispatch = request["meta_data"]["crab-dispatch"].clone();
-                    let mut requests = requests.lock().await;
-                    let number = requests.len() + 1;
-                    requests.push(request);
-                    Json(json!({
-                        "number":number,"source":"api","state":"passed","pipeline":{"id":PIPELINE},
-                        "commit":CONTROL_SHA,"branch":"main","meta_data":{"crab-dispatch":dispatch},
-                    }))
-                },
-            ),
-        )
-        .with_state((Arc::clone(&requests), Arc::clone(&token)));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let builds = format!("http://{}/builds", listener.local_addr().unwrap());
-    let provider_task = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
-    let h = Harness::with_pipelines(Box::new(move |repo| {
-        let config = crate::BuildkiteBinding {
-            id: BINDING,
-            crab_repository: repo,
-            organization: "org".into(),
-            pipeline: "ci".into(),
-            pipeline_id: PIPELINE,
-            branch: "main".into(),
-            commit: CONTROL_SHA.into(),
-            token_file: Default::default(),
-        };
-        Pipelines {
-            bindings: vec![Binding {
-                id: BINDING,
-                repository: repo,
-                revision: [42; 32],
-                adapter: Box::new(buildkite::Buildkite::fixture(config, builds)),
-            }],
-        }
-    }))
-    .await;
-    let alice = h.login().await;
-    let id = Uuid::now_v7();
-    // The provider must match the operator binding, and only a reviewer can review.
-    for (provider, reviewer) in [("github_actions", "coderabbit"), ("buildkite", "buildkite")] {
-        let refused = json!({"kind":"connect_pipeline","id":id,"name":"CI",
-            "pipeline":{"provider":provider,"binding":BINDING,"reviewer":reviewer}});
-        let refused = h
-            .write(reqwest::Method::POST, SETTINGS, &alice, refused)
-            .await;
-        assert!(refused.status().is_client_error(), "{provider} {reviewer}");
+/// A Buildkite API double. Builds take queued states, `passed` by default.
+/// With the CI token, the trusted step confirms a passing checkout before the
+/// build reports success, after Crab claimed the run.
+#[derive(Clone, Default)]
+struct Fake {
+    requests: Arc<Mutex<Vec<Value>>>,
+    token: Arc<Mutex<Option<String>>>,
+    states: Arc<Mutex<VecDeque<&'static str>>>,
+}
+
+async fn create(State(fake): State<Fake>, Json(request): Json<Value>) -> Json<Value> {
+    let state = fake.states.lock().await.pop_front().unwrap_or("passed");
+    let token = fake.token.lock().await.clone();
+    if let Some(token) = token.filter(|_| state == "passed") {
+        let run = request["env"]["CRAB_RUN_URL"].as_str().unwrap();
+        let confirmed = reqwest::Client::new()
+            .post(format!("{run}/confirm"))
+            .bearer_auth(token)
+            .json(&json!({"sha":request["env"]["CRAB_HEAD_SHA"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(confirmed.status(), StatusCode::NO_CONTENT);
     }
-    let data = json!({"kind":"connect_pipeline","id":id,"name":"CI",
-        "pipeline":{"provider":"buildkite","binding":BINDING,"reviewer":"coderabbit"}});
-    let connected: Value = h
-        .write(reqwest::Method::POST, SETTINGS, &alice, data)
-        .await
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let ci_token = connected["fetch_token"].as_str().unwrap();
-    *token.lock().await = Some(ci_token.into());
+    let dispatch = request["meta_data"]["crab-dispatch"].clone();
+    let mut requests = fake.requests.lock().await;
+    let number = requests.len() + 1;
+    requests.push(request);
+    Json(json!({
+        "number":number,"source":"api","state":state,"pipeline":{"id":PIPELINE},
+        "commit":CONTROL_SHA,"branch":"main","meta_data":{"crab-dispatch":dispatch},
+    }))
+}
+
+impl Fake {
+    /// A server whose `team/private` administrators may connect this pipeline.
+    async fn serve(&self) -> (Harness, tokio::task::JoinHandle<()>) {
+        self.serve_for(None).await
+    }
+
+    /// Binds the pipeline to `repository` instead of `team/private`.
+    async fn serve_for(&self, repository: Option<Uuid>) -> (Harness, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let builds = format!("http://{}/builds", listener.local_addr().unwrap());
+        let router = Router::new()
+            .route("/builds", post(create))
+            .with_state(self.clone());
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let h = Harness::with_pipelines(Box::new(move |fixture| {
+            let repo = repository.unwrap_or(fixture);
+            let config = crate::BuildkiteBinding {
+                id: BINDING,
+                crab_repository: repo,
+                organization: "org".into(),
+                pipeline: "ci".into(),
+                pipeline_id: PIPELINE,
+                branch: "main".into(),
+                commit: CONTROL_SHA.into(),
+                token_file: Default::default(),
+            };
+            Pipelines {
+                bindings: vec![Binding {
+                    id: BINDING,
+                    repository: repo,
+                    revision: [42; 32],
+                    adapter: Box::new(buildkite::Buildkite::fixture(config, builds)),
+                }],
+            }
+        }))
+        .await;
+        (h, task)
+    }
+
+    async fn request(&self, index: usize) -> Value {
+        self.requests.lock().await[index].clone()
+    }
+}
+
+/// Connects the fake pipeline as `CI` and returns the reply with its tokens.
+async fn connect(h: &Harness, session: &str, id: Uuid, reviewer: Option<&str>) -> Value {
+    h.write(
+        Method::POST,
+        SETTINGS,
+        session,
+        json!({"kind":"connect","id":id,"name":"CI",
+            "pipeline":{"provider":"buildkite","binding":BINDING,"reviewer":reviewer}}),
+    )
+    .await
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap()
+}
+
+/// Pushes `main` and `feature` and opens pull 1. Returns the source checkout,
+/// a write token, and the head and base commits.
+async fn open_pull(h: &Harness, session: &str) -> (tempfile::TempDir, String, String, String) {
     let write: Value = h
         .write(
-            reqwest::Method::POST,
+            Method::POST,
             "/api/git-token",
-            &alice,
+            session,
             json!({"owner":"team","repository":"private","access":"write"}),
         )
         .await
@@ -104,51 +127,92 @@ async fn buildkite_runs_the_crab_head_and_reports_an_advisory_review() {
         .json()
         .await
         .unwrap();
+    let token = write["token"].as_str().unwrap().to_owned();
     let mut remote = url::Url::parse(&format!("{}/git/team/private.git", h.origin)).unwrap();
     remote.set_username("crab").unwrap();
-    remote.set_password(write["token"].as_str()).unwrap();
+    remote.set_password(Some(&token)).unwrap();
     let source = tempfile::tempdir().unwrap();
     let head = git::push_review_branches(source.path(), remote.as_str()).await;
     let base = git::success(source.path(), &["rev-parse", "main"]).await;
-    h.write(reqwest::Method::POST, &format!("{ROOT}/pulls"), &alice,
-        json!({"request_id":Uuid::now_v7(),"title":"Buildkite","body":"","base_ref":"refs/heads/main","head_ref":"refs/heads/feature"}))
+    h.write(Method::POST, &format!("{ROOT}/pulls"), session,
+        json!({"request_id":Uuid::now_v7(),"title":"Pipeline","body":"","base_ref":"refs/heads/main","head_ref":"refs/heads/feature"}))
         .await.error_for_status().unwrap();
-    h.write(reqwest::Method::PUT, &format!("{ROOT}/settings/branch-protections"), &alice,
-        json!({"expected_version":0,"rules":[{"branch":"main","required_approvals":0,"require_merge_queue":true,"required_integrations":[id]}]}))
-        .await.error_for_status().unwrap();
+    (source, token, head, base)
+}
+
+/// Requires the connection for merges into `main`.
+async fn require(h: &Harness, session: &str, id: Uuid, queue: bool) {
+    h.write(
+        Method::PUT,
+        &format!("{ROOT}/settings/branch-protections"),
+        session,
+        json!({"expected_version":0,"rules":[{"branch":"main","required_approvals":0,
+            "require_merge_queue":queue,"required_integrations":[id]}]}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+}
+
+/// Fetches `commit` through a run's checkout with the CI token.
+async fn fetch(run_url: &str, token: &str, commit: &str) -> String {
+    let checkout = tempfile::tempdir().unwrap();
+    git::success(checkout.path(), &["init"]).await;
+    let mut url = url::Url::parse(&format!("{run_url}/head.git")).unwrap();
+    url.set_username("crab-ci").unwrap();
+    url.set_password(Some(token)).unwrap();
+    git::success(
+        checkout.path(),
+        &["-c", "protocol.version=2", "fetch", url.as_str(), commit],
+    )
+    .await;
+    git::success(checkout.path(), &["rev-parse", "FETCH_HEAD"]).await
+}
+
+async fn required_check(h: &Harness, session: &str) -> Value {
+    h.json(PULL, session).await["merge_requirements"]["checks"][0].clone()
+}
+
+async fn status(h: &Harness, path: &str, session: &str) -> StatusCode {
+    h.http
+        .get(format!("{}{path}", h.origin))
+        .header(reqwest::header::COOKIE, session)
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn buildkite_runs_the_crab_head_and_reports_an_advisory_review() {
+    let fake = Fake::default();
+    let (h, provider) = fake.serve().await;
+    let alice = h.login().await;
+    let id = Uuid::now_v7();
+    // The provider must match the operator binding, and only a reviewer can review.
+    for (provider, reviewer) in [("github_actions", "coderabbit"), ("buildkite", "buildkite")] {
+        let refused = json!({"kind":"connect","id":id,"name":"CI",
+            "pipeline":{"provider":provider,"binding":BINDING,"reviewer":reviewer}});
+        let refused = h.write(Method::POST, SETTINGS, &alice, refused).await;
+        assert!(refused.status().is_client_error(), "{provider} {reviewer}");
+    }
+    let connected = connect(&h, &alice, id, Some("coderabbit")).await;
+    let ci_token = connected["ci_token"].as_str().unwrap();
+    *fake.token.lock().await = Some(ci_token.into());
+    let (source, write, head, base) = open_pull(&h, &alice).await;
+    require(&h, &alice, id, true).await;
     let repo = &h.server.repositories.values()[0];
     sweep(&h.server, repo, None).await.unwrap();
-    let request = requests.lock().await.first().unwrap().clone();
+    let request = fake.request(0).await;
     assert_eq!(request["commit"], CONTROL_SHA);
     assert_eq!(request["env"]["CRAB_HEAD_SHA"], head);
     assert_eq!(request["env"]["CRAB_BASE_SHA"], base);
     assert_eq!(request["env"]["CRAB_REVIEW"], "1");
     let run_url = request["env"]["CRAB_RUN_URL"].as_str().unwrap();
-
-    let checkout = tempfile::tempdir().unwrap();
-    git::success(checkout.path(), &["init"]).await;
-    let mut url = url::Url::parse(&format!("{run_url}/head.git")).unwrap();
-    url.set_username("crab-ci").unwrap();
-    url.set_password(Some(ci_token)).unwrap();
-    git::success(
-        checkout.path(),
-        &["-c", "protocol.version=2", "fetch", url.as_str(), &head],
-    )
-    .await;
-    assert_eq!(
-        git::success(checkout.path(), &["rev-parse", "FETCH_HEAD"]).await,
-        head
-    );
-    let pull = format!("{ROOT}/pulls/1");
-    let result = h.json(&pull, &alice).await;
-    assert_eq!(
-        result["merge_requirements"]["checks"][0]["provider"],
-        "buildkite"
-    );
-    assert_eq!(
-        result["merge_requirements"]["checks"][0]["state"],
-        "success"
-    );
+    assert_eq!(fetch(run_url, ci_token, &head).await, head);
+    let check = required_check(&h, &alice).await;
+    assert_eq!(check["provider"], "buildkite");
+    assert_eq!(check["state"], "success");
 
     let review_url = &format!("{run_url}/review");
     let client = reqwest::Client::new();
@@ -202,9 +266,9 @@ async fn buildkite_runs_the_crab_head_and_reports_an_advisory_review() {
             .count(),
         1
     );
-    assert_eq!(requests.lock().await.len(), 1);
+    assert_eq!(fake.requests.lock().await.len(), 1);
     h.write(
-        reqwest::Method::PUT,
+        Method::PUT,
         &format!("{ROOT}/rulesets"),
         &alice,
         json!({
@@ -226,7 +290,7 @@ async fn buildkite_runs_the_crab_head_and_reports_an_advisory_review() {
     assert!(
         git::with_http_token(
             source.path(),
-            write["token"].as_str().unwrap(),
+            &write,
             &[
                 "push",
                 &lease,
@@ -236,7 +300,7 @@ async fn buildkite_runs_the_crab_head_and_reports_an_advisory_review() {
         )
         .await
     );
-    let waiting = h.json(&pull, &alice).await;
+    let waiting = h.json(PULL, &alice).await;
     assert_eq!(waiting["head_oid"], new_head);
     assert!(waiting["merge_requirements"]["checks"][0]["state"].is_null());
     let stale = client
@@ -248,14 +312,14 @@ async fn buildkite_runs_the_crab_head_and_reports_an_advisory_review() {
         .unwrap();
     assert_eq!(stale.status(), StatusCode::CONFLICT);
     sweep(&h.server, repo, None).await.unwrap();
-    let result = h.json(&pull, &alice).await;
+    let result = h.json(PULL, &alice).await;
     assert_eq!(
         result["merge_requirements"]["checks"][0]["state"],
         "success"
     );
     h.write(
-        reqwest::Method::PUT,
-        &format!("{pull}/auto-merge"),
+        Method::PUT,
+        &format!("{PULL}/auto-merge"),
         &alice,
         json!({"request_id":Uuid::now_v7(),"version":result["version"],"base_oid":base,
             "head_oid":new_head,"method":"merge_commit","queue":true}),
@@ -266,7 +330,7 @@ async fn buildkite_runs_the_crab_head_and_reports_an_advisory_review() {
     let worker = tokio::spawn(crate::api::auto_merge::run(Arc::clone(&h.server)));
     let actual = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
-            let result = h.json(&pull, &alice).await;
+            let result = h.json(PULL, &alice).await;
             if result["state"] == "merged" {
                 break result;
             }
@@ -275,7 +339,7 @@ async fn buildkite_runs_the_crab_head_and_reports_an_advisory_review() {
     })
     .await
     .unwrap();
-    let candidate = requests.lock().await.get(2).unwrap().clone();
+    let candidate = fake.request(2).await;
     let tested = candidate["env"]["CRAB_HEAD_SHA"].as_str().unwrap();
     assert_ne!(tested, new_head);
     assert_eq!(candidate["env"]["CRAB_REVIEW"], "");
@@ -286,7 +350,411 @@ async fn buildkite_runs_the_crab_head_and_reports_an_advisory_review() {
     );
     h.close().await;
     worker.await.unwrap().unwrap();
-    provider_task.abort();
+    provider.abort();
+}
+
+#[tokio::test]
+async fn connections_retry_rotate_and_disconnect_without_trusting_names() {
+    let fake = Fake::default();
+    fake.states.lock().await.push_back("failed");
+    let (h, provider) = fake.serve().await;
+    let alice = h.login().await;
+    let id = Uuid::now_v7();
+    let connected = connect(&h, &alice, id, None).await;
+    // A lost setup reply recovers the same credential.
+    assert_eq!(connect(&h, &alice, id, None).await, connected);
+    assert!(connected["review_token"].is_null());
+    let token = connected["ci_token"].as_str().unwrap().to_owned();
+    *fake.token.lock().await = Some(token.clone());
+    let history = format!("{SETTINGS}/{id}/runs");
+    assert_eq!(h.json(&history, &alice).await, json!([]));
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    assert_eq!(status(&h, &history, &bob).await, StatusCode::NOT_FOUND);
+    *h.provider.mode.lock().await = "admin".into();
+
+    let (_source, _write, head, _base) = open_pull(&h, &alice).await;
+    require(&h, &alice, id, false).await;
+    // A manual report under the connection's name cannot satisfy it.
+    h.write(
+        Method::POST,
+        &format!("{ROOT}/check-runs"),
+        &alice,
+        json!({"request_id":Uuid::now_v7(),"head_sha":head,"name":"CI","status":"completed",
+            "conclusion":"success","details_url":null,
+            "output":{"title":"Manual report","summary":"Same name.","text":null}}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    let waiting = required_check(&h, &alice).await;
+    assert!(waiting["state"].is_null());
+    assert_eq!(waiting["integration_id"], json!(id));
+
+    let repo = &h.server.repositories.values()[0];
+    sweep(&h.server, repo, None).await.unwrap();
+    let failed = h.json(&history, &alice).await;
+    assert_eq!(failed[0]["oid"], head);
+    assert_eq!(failed[0]["conclusion"], "failure");
+    assert_eq!(failed[0]["can_retry"], true);
+    assert_eq!(required_check(&h, &alice).await["state"], "failure");
+    let retry = format!("{history}/{}/retry", failed[0]["id"].as_str().unwrap());
+    let request = json!({"request_id":Uuid::now_v7()});
+    for _ in 0..2 {
+        h.write(Method::POST, &retry, &alice, request.clone())
+            .await
+            .error_for_status()
+            .unwrap();
+    }
+    sweep(&h.server, repo, None).await.unwrap();
+    let passed = h.json(&history, &alice).await;
+    assert_eq!(passed[0]["id"], request["request_id"]);
+    assert_eq!(passed[0]["conclusion"], "success");
+    assert!(passed[1].get("can_retry").is_none());
+    assert_eq!(required_check(&h, &alice).await["state"], "success");
+
+    let rotated: Value = h
+        .write(
+            Method::POST,
+            SETTINGS,
+            &alice,
+            json!({"kind":"rotate","id":id,"expected":id,"credential":Uuid::now_v7()}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rotated_token = rotated["ci_token"].as_str().unwrap();
+    assert_ne!(rotated_token, token);
+    // Runs and results under the old credential no longer count.
+    assert!(required_check(&h, &alice).await["state"].is_null());
+    let run_url = fake.request(1).await["env"]["CRAB_RUN_URL"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let revoked = reqwest::Client::new()
+        .post(format!("{run_url}/confirm"))
+        .bearer_auth(&token)
+        .json(&json!({"sha":head}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::NOT_FOUND);
+    *fake.token.lock().await = Some(rotated_token.into());
+    sweep(&h.server, repo, None).await.unwrap();
+    assert_eq!(required_check(&h, &alice).await["state"], "success");
+
+    h.write(
+        Method::POST,
+        SETTINGS,
+        &alice,
+        json!({"kind":"disconnect","id":id,"expected":rotated["connection"]["credential_version"]}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    assert_eq!(status(&h, &history, &alice).await, StatusCode::NOT_FOUND);
+    let reconnect = json!({"kind":"connect","id":id,"name":"CI",
+        "pipeline":{"provider":"buildkite","binding":BINDING,"reviewer":null}});
+    assert_eq!(
+        h.write(Method::POST, SETTINGS, &alice, reconnect)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(required_check(&h, &alice).await["provider"], "integration");
+    h.close().await;
+    provider.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelines_test_a_candidate_prepared_outside_the_queue() {
+    let fake = Fake::default();
+    let (h, provider) = fake.serve().await;
+    let alice = h.login().await;
+    let id = Uuid::now_v7();
+    let token = connect(&h, &alice, id, None).await["ci_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    *fake.token.lock().await = Some(token.clone());
+    let (_source, _write, head, base) = open_pull(&h, &alice).await;
+    require(&h, &alice, id, false).await;
+    let repo = &h.server.repositories.values()[0];
+    sweep(&h.server, repo, None).await.unwrap();
+    assert_eq!(fake.requests.lock().await.len(), 1);
+
+    let route = format!("{PULL}/merge-candidate");
+    let preview = h.json(&route, &alice).await["preview"].clone();
+    let prepared: Value = h
+        .write(Method::POST, &route, &alice, preview)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let commit = prepared["commit"].as_str().unwrap();
+    assert_eq!(
+        h.json(&route, &alice).await["candidate"]["promotion"],
+        "checks_pending"
+    );
+    for _ in 0..2 {
+        sweep(&h.server, repo, None).await.unwrap();
+    }
+    assert_eq!(fake.requests.lock().await.len(), 2);
+    let request = fake.request(1).await;
+    assert_eq!(request["env"]["CRAB_HEAD_SHA"], commit);
+    assert_eq!(request["env"]["CRAB_BASE_SHA"], "");
+    let run_url = request["env"]["CRAB_RUN_URL"].as_str().unwrap();
+    assert_eq!(fetch(run_url, &token, commit).await, commit);
+    let candidate = h.json(&route, &alice).await["candidate"].clone();
+    assert_eq!(candidate["required_checks"][0]["state"], "success");
+    assert_eq!(candidate["promotion"], "ready");
+
+    let version = h.json(PULL, &alice).await["version"].clone();
+    h.write(
+        Method::POST,
+        &format!("{PULL}/merge"),
+        &alice,
+        json!({"request_id":Uuid::now_v7(),"method":"merge_commit","version":version,
+            "base_oid":base,"head_oid":head,"tested_candidate_oid":commit}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    assert_eq!(
+        repo.ref_oid("refs/heads/main").await.unwrap().as_deref(),
+        Some(commit)
+    );
+    h.close().await;
+    provider.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelines_fetch_a_private_fork_head_through_the_upstream_run() {
+    use crate::catalog::{
+        BrowserNamespace, GitImportReservation, MembershipActor, RepositoryApplicationState,
+        visibility::Visibility,
+    };
+    use crate::tests::http::organizations;
+
+    let fake = Fake::default();
+    let id = Uuid::now_v7();
+    let (h, provider) = fake.serve_for(Some(id)).await;
+    let catalog = h.server.catalog().unwrap();
+    catalog
+        .mark_cell_ready(h.server.repositories.values()[0].id)
+        .await
+        .unwrap();
+    let (organization, _, _) = organizations::bootstrap(&h).await;
+    let alice = h.login().await;
+    organizations::set_private_forks(&h, organization, &alice, true).await;
+    let owner = h
+        .json(&format!("/api/organizations/{organization}"), &alice)
+        .await["organization"]["handle"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let record = catalog
+        .reserve_git_import(
+            BrowserNamespace::Organization {
+                id: organization,
+                owner: owner.clone(),
+            },
+            GitImportReservation {
+                id,
+                name: "upstream".into(),
+                description: String::new(),
+                visibility: Visibility::Private,
+                forked_from: None,
+                mirror: None,
+            },
+            MembershipActor {
+                issuer: h.provider.issuer.clone(),
+                subject: "alice-id".into(),
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+    catalog.initialize_git(&record, "main", true).await.unwrap();
+    h.server
+        .initialize_catalog_repository(id, RepositoryApplicationState::GitImportPending)
+        .await
+        .unwrap();
+    h.server
+        .install_catalog(catalog.load().await.unwrap().0)
+        .await
+        .unwrap();
+
+    let root = format!("/api/repos/{owner}/upstream");
+    // Organization repositories bind browser writes to their own ID.
+    let write = async |method: Method, path: String, body: Value| -> Value {
+        let session = h.json("/api/session", &alice).await;
+        h.http
+            .request(method, format!("{}{path}", h.origin))
+            .header(reqwest::header::COOKIE, &alice)
+            .header(reqwest::header::ORIGIN, &h.origin)
+            .header("x-csrf-token", session["csrf"].as_str().unwrap())
+            .header("x-crab-repository-id", id.to_string())
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap_or(Value::Null)
+    };
+    let remote = async |name: &str| {
+        let token: Value = h
+            .write(
+                Method::POST,
+                "/api/git-token",
+                &alice,
+                json!({"owner":owner,"repository":name,"access":"write"}),
+            )
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mut url = url::Url::parse(&format!("{}/git/{owner}/{name}.git", h.origin)).unwrap();
+        url.set_username("crab").unwrap();
+        url.set_password(token["token"].as_str()).unwrap();
+        url
+    };
+    let source = tempfile::tempdir().unwrap();
+    git::push_review_branches(source.path(), remote("upstream").await.as_str()).await;
+    let base = git::success(source.path(), &["rev-parse", "main"]).await;
+    let request = Uuid::now_v7();
+    write(
+        Method::POST,
+        format!("{root}/forks"),
+        json!({"request_id":request,"name":"fork"}),
+    )
+    .await;
+    let job = format!("/api/organizations/{organization}/repositories/imports/git/{request}");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match h.json(&job, &alice).await["state"].as_str() {
+                Some("succeeded") => break,
+                Some("queued" | "running") => tokio::time::sleep(Duration::from_millis(100)).await,
+                state => panic!("Fork import ended as {state:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    // The head exists only in the fork, so the run must serve it from there.
+    git::success(
+        source.path(),
+        &["commit", "--allow-empty", "-m", "Change in the fork"],
+    )
+    .await;
+    let head = git::success(source.path(), &["rev-parse", "HEAD"]).await;
+    git::success(
+        source.path(),
+        &[
+            "push",
+            remote("fork").await.as_str(),
+            "HEAD:refs/heads/feature",
+        ],
+    )
+    .await;
+    let fork = h
+        .server
+        .repositories
+        .get(&(owner.clone(), "fork".into()))
+        .unwrap();
+    write(
+        Method::POST,
+        format!("{root}/pulls"),
+        json!({"request_id":Uuid::now_v7(),"title":"Fork change","body":"",
+        "base_ref":"refs/heads/main","head_ref":"refs/heads/feature","head_repository":fork.id,
+        "expected":{"base_oid":base,"head_oid":head}}),
+    )
+    .await;
+    let connection = Uuid::now_v7();
+    let connected = write(Method::POST, format!("{root}/settings/integrations"), json!({"kind":"connect",
+        "id":connection,"name":"CI","pipeline":{"provider":"buildkite","binding":BINDING,"reviewer":null}}))
+        .await;
+    let token = connected["ci_token"].as_str().unwrap().to_owned();
+    *fake.token.lock().await = Some(token.clone());
+    write(
+        Method::PUT,
+        format!("{root}/settings/branch-protections"),
+        json!({"expected_version":0,"rules":[{"branch":"main","required_approvals":0,
+            "required_integrations":[connection]}]}),
+    )
+    .await;
+
+    let upstream = h.server.repositories.by_id(id).unwrap();
+    assert_ne!(
+        upstream
+            .ref_oid("refs/heads/feature")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(head.as_str())
+    );
+    sweep(&h.server, &upstream, None).await.unwrap();
+    let started = fake.request(0).await;
+    assert_eq!(started["env"]["CRAB_HEAD_SHA"], head);
+    assert_eq!(started["env"]["CRAB_BASE_SHA"], base);
+    let run_url = started["env"]["CRAB_RUN_URL"].as_str().unwrap();
+    assert_eq!(fetch(run_url, &token, &head).await, head);
+    let pull = h.json(&format!("{root}/pulls/1"), &alice).await;
+    assert_eq!(pull["merge_requirements"]["checks"][0]["state"], "success");
+    h.close().await;
+    provider.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires agent-browser and the built embedded UI against the native repository Cell"]
+async fn native_browser_shows_a_new_pipeline_run_after_refresh() {
+    let fake = Fake::default();
+    let (h, provider) = fake.serve().await;
+    let alice = h.login().await;
+    connect(&h, &alice, Uuid::now_v7(), None).await;
+    let (_source, _write, head, _base) = open_pull(&h, &alice).await;
+
+    let browser = Browser::new("ci-runs");
+    browser
+        .run(&[
+            "open",
+            &format!("{}/team/private/settings/integrations", h.origin),
+        ])
+        .await;
+    browser.sign_in().await;
+    browser.run(&["wait", "--text", "Recent runs"]).await;
+    browser
+        .run(&[
+            "find",
+            "role",
+            "button",
+            "click",
+            "--name",
+            "Recent runs for CI",
+        ])
+        .await;
+    browser.run(&["wait", "--text", "No runs yet."]).await;
+
+    let repo = &h.server.repositories.values()[0];
+    sweep(&h.server, repo, None).await.unwrap();
+    browser
+        .run(&["find", "role", "button", "click", "--name", "Refresh runs"])
+        .await;
+    browser.run(&["wait", "--text", "Open Buildkite run"]).await;
+    assert!(browser.run(&["snapshot"]).await.contains(&head));
+    browser.run(&["close"]).await;
+    h.close().await;
+    provider.abort();
 }
 
 #[test]

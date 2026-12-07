@@ -204,7 +204,6 @@ fn healthcheck_uses_the_stable_tls_name_against_the_local_listener() {
         import: crab_server::ImportConfig::default(),
         auth: None,
         downloads: None,
-        github_actions: None,
         pipelines: Default::default(),
         notification_email: None,
         outbound_webhooks: vec![],

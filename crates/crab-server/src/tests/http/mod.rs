@@ -10,9 +10,7 @@ use crate::{
 use axum::http::{StatusCode, header};
 use crab_remote_git::RepositoryIdentity;
 use crab_storage::{Store, StoreLayout};
-use hmac::{Hmac, Mac};
 use serde_json::Value;
-use sha2::Sha256;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -64,12 +62,6 @@ struct TestAuthFiles {
 }
 
 type TestPipelines = Box<dyn FnOnce(Uuid) -> crate::api::Pipelines + Send>;
-type TestGitHubActions = Box<dyn FnOnce(Uuid) -> crate::api::GitHubActions + Send>;
-
-enum TestIntegration {
-    GitHub(TestGitHubActions),
-    Pipelines(TestPipelines),
-}
 
 pub(crate) struct Harness {
     pub(crate) origin: String,
@@ -85,40 +77,6 @@ pub(crate) struct Harness {
     // HEAD and GET arrivals at the logical-file origin, before cache delivery.
     pub(crate) download_requests: Arc<[AtomicU64; 2]>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
-}
-
-pub(crate) async fn github_workflow_delivery(
-    h: &Harness,
-    url: &str,
-    secret: &str,
-    delivery: Uuid,
-    signed: &Value,
-    body: &Value,
-) -> StatusCode {
-    github_workflow_request(&h.http, url, secret, delivery, signed, body)
-        .send()
-        .await
-        .unwrap()
-        .status()
-}
-
-pub(crate) fn github_workflow_request(
-    client: &reqwest::Client,
-    url: &str,
-    secret: &str,
-    delivery: Uuid,
-    signed: &Value,
-    body: &Value,
-) -> reqwest::RequestBuilder {
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
-    mac.update(&serde_json::to_vec(signed).unwrap());
-    let signature = blake3::Hash::from_bytes(mac.finalize().into_bytes().into());
-    client
-        .post(url)
-        .header("x-github-event", "workflow_run")
-        .header("x-github-delivery", delivery.to_string())
-        .header("x-hub-signature-256", format!("sha256={signature}"))
-        .json(body)
 }
 
 impl Harness {
@@ -399,7 +357,7 @@ impl Harness {
                 state_key: Some(file.path().to_owned()),
                 ..Default::default()
             }),
-            Some(TestIntegration::Pipelines(configure)),
+            Some(configure),
             None,
             None,
         )
@@ -409,26 +367,14 @@ impl Harness {
     }
 
     pub(crate) async fn with_ci_key(catalog_prefix: &str) -> Self {
-        Self::with_ci_dispatch(catalog_prefix, None).await
-    }
-
-    pub(crate) async fn with_ci_dispatch(
-        catalog_prefix: &str,
-        github_actions: Option<TestGitHubActions>,
-    ) -> Self {
         Self::with_ci_key_store(
             catalog_prefix,
-            github_actions,
             Store::new(Arc::new(object_store::memory::InMemory::new())),
         )
         .await
     }
 
-    pub(crate) async fn with_ci_key_store(
-        catalog_prefix: &str,
-        github_actions: Option<TestGitHubActions>,
-        store: Store,
-    ) -> Self {
+    pub(crate) async fn with_ci_key_store(catalog_prefix: &str, store: Store) -> Self {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), [42_u8; 32]).unwrap();
         let harness = Self::configured(
@@ -440,7 +386,7 @@ impl Harness {
                 state_key: Some(file.path().to_owned()),
                 ..Default::default()
             }),
-            github_actions.map(TestIntegration::GitHub),
+            None,
             None,
             None,
         )
@@ -547,7 +493,7 @@ impl Harness {
         store: Store,
         catalog_prefix: &str,
         auth_files: Option<TestAuthFiles>,
-        integration: Option<TestIntegration>,
+        pipelines: Option<TestPipelines>,
         email_endpoint: Option<Url>,
         webhook_endpoints: Option<(Vec<Url>, Option<Uuid>)>,
     ) -> Self {
@@ -729,14 +675,8 @@ impl Harness {
             let webhook_key = auth.as_ref().and_then(|auth| auth.webhook_key().copied());
             server.auth = auth;
             server.s3 = s3;
-            match integration {
-                Some(TestIntegration::GitHub(configure)) => {
-                    server.github_actions = Some(configure(record.id))
-                }
-                Some(TestIntegration::Pipelines(configure)) => {
-                    server.pipelines = configure(record.id)
-                }
-                None => {}
+            if let Some(configure) = pipelines {
+                server.pipelines = configure(record.id);
             }
             server.webhook_sender = Some({
                 let destinations: Vec<_> = webhook_endpoints

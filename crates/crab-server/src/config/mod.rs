@@ -22,7 +22,6 @@ pub struct Config {
     pub import: ImportConfig,
     pub auth: Option<OidcConfig>,
     pub downloads: Option<DownloadConfig>,
-    pub github_actions: Option<GitHubActionsConfig>,
     #[serde(default)]
     pub pipelines: Vec<PipelineBinding>,
     pub notification_email: Option<NotificationEmailConfig>,
@@ -73,6 +72,7 @@ pub struct NotificationEmailConfig {
 #[serde(tag = "provider", rename_all = "snake_case")]
 pub enum PipelineBinding {
     Buildkite(BuildkiteBinding),
+    GithubActions(GitHubActionsBinding),
 }
 
 impl PipelineBinding {
@@ -80,13 +80,24 @@ impl PipelineBinding {
     pub(crate) fn scope(&self) -> (uuid::Uuid, uuid::Uuid) {
         match self {
             Self::Buildkite(binding) => (binding.id, binding.crab_repository),
+            Self::GithubActions(binding) => (binding.id, binding.crab_repository),
         }
     }
 
     fn valid(&self) -> bool {
-        match self {
-            Self::Buildkite(binding) => binding.valid(),
-        }
+        let (branch, commit, provider) = match self {
+            Self::Buildkite(binding) => (&binding.branch, &binding.commit, binding.valid()),
+            Self::GithubActions(binding) => (&binding.branch, &binding.commit, binding.valid()),
+        };
+        // Each run uses the control branch at this exact reviewed commit.
+        provider
+            && branch.len() <= 255
+            && valid_repository_branch(branch)
+            && commit.len() == 40
+            && commit
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            && commit.bytes().any(|byte| byte != b'0')
     }
 }
 
@@ -116,37 +127,46 @@ impl BuildkiteBinding {
                             .bytes()
                             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
                 })
-            && self.branch.len() <= 255
-            && crab_git::validate_push_refname(&format!("refs/heads/{}", self.branch)).is_ok()
-            && self.commit.len() == 40
-            && self
-                .commit
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            && self.commit.bytes().any(|byte| byte != b'0')
             && !self.token_file.as_os_str().is_empty()
     }
 }
 
-/// Credentials and route bindings for the operator-managed GitHub App.
+/// A GitHub Actions workflow that Crab dispatches with the operator's GitHub
+/// App on a pinned control commit.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct GitHubActionsConfig {
+pub struct GitHubActionsBinding {
+    pub id: uuid::Uuid,
+    pub crab_repository: uuid::Uuid,
     pub app_id: u64,
     pub private_key_file: PathBuf,
-    pub webhook_secret_file: PathBuf,
-    pub bindings: Vec<GitHubActionsBinding>,
-}
-
-/// One provider workflow a Crab repository may start using the server's App.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct GitHubActionsBinding {
-    pub crab_repository: uuid::Uuid,
     pub installation: u64,
-    pub github_repository: u64,
+    /// `owner/name` of the GitHub repository that holds the workflow.
+    pub repository: String,
+    pub repository_id: u64,
     pub workflow: u64,
     pub branch: String,
+    pub commit: String,
+}
+
+impl GitHubActionsBinding {
+    fn valid(&self) -> bool {
+        [
+            self.app_id,
+            self.installation,
+            self.repository_id,
+            self.workflow,
+        ]
+        .into_iter()
+        .all(|value| crate::app::number(value).is_ok())
+            && self
+                .repository
+                .split_once('/')
+                .is_some_and(|(owner, name)| {
+                    [owner, name].into_iter().all(valid_repository_component)
+                })
+            && !self.private_key_file.as_os_str().is_empty()
+    }
 }
 
 /// Outbound Git source policy for the browser import service.
@@ -408,54 +428,6 @@ impl Config {
             {
                 return Err(Error::Config(
                     "CI pipelines require a shared auth state key and unique, exact bindings",
-                ));
-            }
-        }
-        if let Some(actions) = &self.github_actions {
-            if actions.app_id == 0
-                || actions.private_key_file.as_os_str().is_empty()
-                || actions.webhook_secret_file.as_os_str().is_empty()
-            {
-                return Err(Error::Config(
-                    "GitHub Actions requires an app ID, private key file, and webhook secret file",
-                ));
-            }
-            let mut bindings = HashSet::new();
-            if actions.bindings.is_empty()
-                || !actions.bindings.iter().all(|binding| {
-                    !binding.crab_repository.is_nil()
-                        && [
-                            binding.installation,
-                            binding.github_repository,
-                            binding.workflow,
-                        ]
-                        .into_iter()
-                        .all(|value| crate::app::number(value).is_ok())
-                        && !binding.branch.starts_with("refs/")
-                        && binding.branch.len() <= 255
-                        && crab_git::validate_push_refname(&format!(
-                            "refs/heads/{}",
-                            binding.branch
-                        ))
-                        .is_ok()
-                        && bindings.insert((
-                            binding.installation,
-                            binding.github_repository,
-                            binding.workflow,
-                        ))
-                })
-            {
-                return Err(Error::Config(
-                    "GitHub Actions requires unique, exact repository workflow bindings",
-                ));
-            }
-            if self
-                .auth
-                .as_ref()
-                .is_none_or(|auth| auth.state_key_file.is_none())
-            {
-                return Err(Error::Config(
-                    "GitHub Actions dispatch requires a shared authentication state key",
                 ));
             }
         }

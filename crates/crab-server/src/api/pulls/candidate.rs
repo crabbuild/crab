@@ -512,18 +512,6 @@ async fn detail(
                 tips.as_ref().map(|(_, head)| head.as_str()),
             )
     });
-    let mirror_ref = if let Some(candidate) = candidate.as_ref().filter(|_| current) {
-        crate::api::integrations::candidate_mirror_ref(
-            &server,
-            &repo,
-            number,
-            candidate.oid,
-            queue.is_some(),
-        )
-        .await?
-    } else {
-        None
-    };
     let (promotion, required_checks) = if let Some(candidate) = candidate
         .as_ref()
         .filter(|_| current && pull.merge_pending.is_none())
@@ -534,22 +522,14 @@ async fn detail(
     } else {
         (None, vec![])
     };
-    let dispatches = if let Some(candidate) = candidate
-        .as_ref()
-        .filter(|candidate| candidate.source.queue.is_some())
-    {
-        crate::api::integrations::dispatch::view(&server, &repo, &candidate.oid.to_string()).await?
-    } else {
-        vec![]
-    };
     Ok(Json(json!({
         "preview":preview,
         "candidate":candidate.map(|candidate| json!({
             "commit":candidate.oid.to_string(), "base_oid":candidate.base.to_string(), "head_oid":candidate.head.to_string(),
             "method":candidate.method, "grouped":current && queued.as_ref().is_some_and(|state| !state.first),
             "ref_name":merge_candidate_ref(number), "current":current,
-            "mirror_ref":mirror_ref, "can_remove":writable && pull.merge_pending.is_none() && queue.is_none(),
-            "promotion":promotion, "required_checks":required_checks, "dispatches":dispatches,
+            "can_remove":writable && pull.merge_pending.is_none() && queue.is_none(),
+            "promotion":promotion, "required_checks":required_checks,
         })),
     })))
 }
@@ -940,30 +920,30 @@ pub(crate) async fn authorize_merge_candidate(
     Ok(())
 }
 
-pub(in crate::api) async fn require_check_target(
+/// The pull's merge candidate while it is current, with the pull.
+async fn current_candidate(
     server: &Server,
     repo: &Repository,
     number: u64,
-    oid: ObjectId,
-) -> Result<bool> {
-    let pull = storage::pull(server, repo, number)
-        .await?
-        .ok_or(Error::CommitNotFound)?;
+) -> Result<Option<(Candidate, PullRequest)>> {
+    let Some(pull) = storage::pull(server, repo, number).await? else {
+        return Ok(None);
+    };
     let git = repo
         .open_current(server, server.options, &server.cancellation)
         .await?;
-    let candidate = read_candidate(server, &git, number)
-        .await?
-        .ok_or(Error::CommitNotFound)?;
+    let Some(candidate) = read_candidate(server, &git, number).await? else {
+        return Ok(None);
+    };
     let Some((base, head)) = live_tips(server, repo, &git, &pull).await? else {
-        return Err(Error::CommitNotFound);
+        return Ok(None);
     };
     let active = auto_merge::active_queue(server, repo, number).await?;
     let queue_required = settings::requires_merge_queue(server, repo, &pull.base_ref).await?;
     let effective = if let Some(state) = &active {
         let configured = super::merge_methods::load_for_ref(server, repo, &pull.base_ref).await?;
         if candidate.method != state.job.method || !state.job.enabled(&configured, queue_required) {
-            return Err(Error::CommitNotFound);
+            return Ok(None);
         }
         prospective_base(server, repo, &git, state, &base)
             .await?
@@ -971,15 +951,44 @@ pub(in crate::api) async fn require_check_target(
     } else {
         Some(base)
     };
-    if candidate.oid != oid
-        || (active.is_none() && queue_required)
-        || candidate.source.queue
-            != active
+    let current = (active.is_some() || !queue_required)
+        && candidate.source.queue
+            == active
                 .as_ref()
                 .map(|state| state.job.candidate_id(state.order_revision))
-        || !is_current(&candidate, repo, &pull, effective.as_deref(), Some(&head))
-    {
-        return Err(Error::CommitNotFound);
+        && is_current(&candidate, repo, &pull, effective.as_deref(), Some(&head));
+    Ok(current.then_some((candidate, pull)))
+}
+
+/// Accepts only the pull's current merge candidate as a CI target.
+pub(in crate::api) async fn require_check_target(
+    server: &Server,
+    repo: &Repository,
+    number: u64,
+    oid: ObjectId,
+) -> Result<()> {
+    match current_candidate(server, repo, number).await? {
+        Some((candidate, _)) if candidate.oid == oid => Ok(()),
+        _ => Err(Error::CommitNotFound),
     }
-    Ok(candidate.source.queue.is_some())
+}
+
+/// A current candidate prepared outside the queue and the CI connections its
+/// base branch requires. The queue starts CI for its own candidates.
+pub(in crate::api) async fn prepared_checks(
+    server: &Server,
+    repo: &Repository,
+    number: u64,
+) -> Result<Option<(String, Vec<Uuid>)>> {
+    if repo.ref_oid(&merge_candidate_ref(number)).await?.is_none() {
+        return Ok(None);
+    }
+    let Some((candidate, pull)) = current_candidate(server, repo, number)
+        .await?
+        .filter(|(candidate, _)| candidate.source.queue.is_none())
+    else {
+        return Ok(None);
+    };
+    let required = super::required_integrations(server, repo, &pull.base_ref).await?;
+    Ok(Some((candidate.oid.to_string(), required)))
 }

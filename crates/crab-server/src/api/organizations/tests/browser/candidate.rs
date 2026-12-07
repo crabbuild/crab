@@ -1,20 +1,17 @@
 use std::path::Path;
 
 use super::{Browser, Harness, StatusCode, Uuid, Value, json};
-use crate::tests::{
-    git::{git as run_git, success as git},
-    http::github_workflow_delivery,
-};
+use crate::tests::git::{git as run_git, success as git};
 
+/// Prepares a merge candidate for a passing pull request and proves that its
+/// required checks wait for the candidate commit.
 pub(super) async fn verify(
     h: &Harness,
     browser: &Browser,
     (writer, pull): (&str, &str),
-    (checkout, crab, mirror): (&Path, &str, &Path),
+    (checkout, crab): (&Path, &str),
     (base, head): (&str, &str),
-    (webhook, secret): (&str, &str),
-    mut report: Value,
-) -> Value {
+) {
     browser
         .run(&["wait", "--text", "Prepare merge candidate"])
         .await;
@@ -62,80 +59,13 @@ pub(super) async fn verify(
             "--exact",
         ])
         .await;
-    browser.run(&["wait", "#github-actions-refspec"]).await;
-    let refspec = browser
-        .run(&[
-            "eval",
-            "document.getElementById('github-actions-refspec').value",
-        ])
-        .await;
-    let mirror_ref = candidate["mirror_ref"].as_str().unwrap();
-    assert_eq!(
-        refspec.trim().trim_matches('"'),
-        format!("{commit}:{mirror_ref}")
-    );
-    git(
-        checkout,
-        &[
-            "push",
-            mirror.to_str().unwrap(),
-            refspec.trim().trim_matches('"'),
-        ],
-    )
-    .await;
-    assert_eq!(git(mirror, &["rev-parse", mirror_ref]).await, commit);
-
-    report["workflow_run"]["head_sha"] = json!(commit);
-    let mut wrong = report.clone();
-    wrong["workflow_run"]["head_branch"] = json!("another-branch");
-    assert_eq!(
-        github_workflow_delivery(h, webhook, secret, Uuid::now_v7(), &wrong, &wrong).await,
-        StatusCode::NOT_FOUND
-    );
-    let mirror_branch = mirror_ref.strip_prefix("refs/heads/").unwrap();
-    report["workflow_run"]["head_branch"] = json!(mirror_branch);
-    let mut wrong_revision = report.clone();
-    wrong_revision["workflow_run"]["head_branch"] = json!(format!(
-        "{}/{}",
-        mirror_branch.rsplit_once('/').unwrap().0,
-        "f".repeat(40)
-    ));
-    assert_eq!(
-        github_workflow_delivery(
-            h,
-            webhook,
-            secret,
-            Uuid::now_v7(),
-            &wrong_revision,
-            &wrong_revision
-        )
-        .await,
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        github_workflow_delivery(h, webhook, secret, Uuid::now_v7(), &report, &report).await,
-        StatusCode::NO_CONTENT
-    );
     browser
         .run(&[
-            "find",
-            "role",
-            "button",
-            "click",
-            "--name",
-            "Refresh checks",
-            "--exact",
+            "wait",
+            "--text",
+            "Required checks must pass on the candidate.",
         ])
         .await;
-    browser
-        .run(&["wait", "--text", "Provider · GitHub Actions"])
-        .await;
-    assert!(
-        browser
-            .run(&["get", "text", ".check-run-detail"])
-            .await
-            .contains(&commit[..7])
-    );
     browser
         .run(&[
             "find",
@@ -147,7 +77,6 @@ pub(super) async fn verify(
             "--exact",
         ])
         .await;
-    report
 }
 
 #[tokio::test(flavor = "multi_thread")]

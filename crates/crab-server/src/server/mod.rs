@@ -89,7 +89,6 @@ pub(crate) struct Server {
     pub(crate) auth: Option<Authentication>,
     /// The S3 listener's settings, when this server serves S3.
     pub(crate) s3: Option<crate::S3Config>,
-    pub(crate) github_actions: Option<crate::api::GitHubActions>,
     pub(crate) pipelines: crate::api::Pipelines,
     pub(crate) webhook_sender: Option<webhooks::Sender>,
     pub(crate) email: Option<email::Sender>,
@@ -144,7 +143,6 @@ impl Server {
             receives: tokio_util::task::TaskTracker::new(),
             auth: None,
             s3: None,
-            github_actions: None,
             pipelines: Default::default(),
             webhook_sender: None,
             email: None,
@@ -376,11 +374,6 @@ pub async fn serve(config: Config) -> Result<()> {
         allow_private_webhook_http,
     )?);
     let pipelines = crate::api::Pipelines::load(&config.pipelines).await?;
-    let github_actions = config
-        .github_actions
-        .as_ref()
-        .map(crate::api::GitHubActions::load)
-        .transpose()?;
     std::fs::create_dir_all(&config.cells.data_dir)?;
     let capacity =
         CellCapacityReport::measure(&config.cells.data_dir, config.cells.local_disk_limit_bytes)?;
@@ -547,7 +540,6 @@ pub async fn serve(config: Config) -> Result<()> {
         receives: tokio_util::task::TaskTracker::new(),
         auth,
         s3: config.s3.clone(),
-        github_actions,
         pipelines,
         webhook_sender,
         email,

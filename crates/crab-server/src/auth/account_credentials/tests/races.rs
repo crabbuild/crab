@@ -28,12 +28,9 @@ async fn activation_and_cancellation_use_the_original_cas_in_both_winner_orders(
         [(false, false), (true, false), (false, true), (true, true)]
     {
         let store = Arc::new(DelayedAuth::default());
-        let h = Harness::with_ci_key_store(
-            "credential-cas",
-            None,
-            crab_storage::Store::new(store.clone()),
-        )
-        .await;
+        let h =
+            Harness::with_ci_key_store("credential-cas", crab_storage::Store::new(store.clone()))
+                .await;
         let cookie = h.login().await;
         let session = actor(&h, &cookie).await;
         let auth = h.server.auth.as_ref().unwrap();
@@ -160,7 +157,6 @@ async fn late_unknown_index_and_material_puts_cannot_cross_a_cancelled_primary()
         let store = Arc::new(DelayedAuth::default());
         let h = Harness::with_ci_key_store(
             "credential-late-put",
-            None,
             crab_storage::Store::new(store.clone()),
         )
         .await;
@@ -354,7 +350,6 @@ async fn s3_recovery_and_revocation_remain_available_without_the_listener() {
     let store = Arc::new(DelayedAuth::default());
     let h = Harness::with_ci_key_store(
         "s3-listener-recovery",
-        None,
         crab_storage::Store::new(store.clone()),
     )
     .await;

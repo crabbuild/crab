@@ -6,6 +6,8 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gix_hash::ObjectId;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 
 use super::*;
 use crate::{
@@ -17,7 +19,9 @@ use crate::{
 pub(super) const PREFIX: &str = "/ci/runs/";
 type Address = (Uuid, Uuid, String);
 
-pub(in crate::api::integrations) fn machine_path(method: &Method, path: &str) -> bool {
+/// Whether a request is a CI run's checkout, confirmation or review, which
+/// authenticate with run-scoped connection tokens instead of a session.
+pub(crate) fn machine_path(method: &Method, path: &str) -> bool {
     let Some(tail) = path.strip_prefix(PREFIX) else {
         return false;
     };
@@ -82,10 +86,7 @@ pub(in crate::api::integrations) fn credentials(
     row: &stored::Connection,
 ) -> Result<(String, Option<String>)> {
     let ci = crate::api::encode_hex(&key(root, repo, row, b"ci")?.finalize().into_bytes());
-    let review = if row
-        .pipeline()
-        .is_some_and(|pipeline| pipeline.reviewer.is_some())
-    {
+    let review = if row.pipeline.reviewer.is_some() {
         Some(crate::api::encode_hex(
             &key(root, repo, row, b"review")?.finalize().into_bytes(),
         ))
@@ -161,14 +162,13 @@ async fn authorized(
             .await,
     )?
     .ok_or(Error::NotFound)?;
-    let pipeline = row.pipeline().ok_or(Error::NotFound)?;
     key(root, repo.id, &row, scope)?
         .verify_slice(signature.as_bytes())
         .map_err(|_| Error::NotFound)?;
     let now = u64::try_from(crate::cells::unix_now_ms().map_err(Error::Cell)?)
         .map_err(|_| Error::CellContract("Cell clock is negative"))?;
     if now.saturating_sub(run.created_at) >= cell::RUN_MS
-        || server.pipelines.binding(repo.id, pipeline).is_none()
+        || server.pipelines.binding(repo.id, &row.pipeline).is_none()
     {
         return Err(Error::NotFound);
     }
@@ -204,12 +204,17 @@ async fn checkout(
             _ => Err(Error::NotFound),
         };
     }
-    if side != "head.git"
-        || !pulls::candidate::require_check_target(server, &repo, target.pull, oid).await?
-    {
+    if side != "head.git" {
         return Err(Error::NotFound);
     }
+    pulls::candidate::require_check_target(server, &repo, target.pull, oid).await?;
     Ok((repo, (git::receive::merge_candidate_ref(target.pull), oid)))
+}
+
+fn one_header<'a>(headers: &'a HeaderMap, name: &'static str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
 }
 
 fn git_error(error: Error) -> Response {
@@ -308,13 +313,12 @@ async fn review(
     let token =
         one_header(&headers, "authorization").and_then(|value| value.strip_prefix("Bearer "));
     let (repo, run, connection) = authorized(&server, repository, id, token, b"review").await?;
-    let pipeline = connection
-        .pipeline()
-        .filter(|pipeline| pipeline.reviewer.is_some())
-        .ok_or(Error::NotFound)?;
+    if connection.pipeline.reviewer.is_none() {
+        return Err(Error::NotFound);
+    }
     let binding = server
         .pipelines
-        .binding(repo.id, pipeline)
+        .binding(repo.id, &connection.pipeline)
         .ok_or(Error::NotFound)?;
     let build = run.build.ok_or(Error::Conflict)?;
     let input: ReviewReport =

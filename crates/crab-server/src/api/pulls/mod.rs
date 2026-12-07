@@ -92,18 +92,6 @@ pub(super) async fn require_check_head(
     verified_fork_check_head(server, repo, &pull, oid).await
 }
 
-pub(super) async fn require_fork_check_head(
-    server: &Server,
-    repo: &Repository,
-    number: u64,
-    oid: gix_hash::ObjectId,
-) -> Result<String> {
-    let pull = storage::pull(server, repo, number)
-        .await?
-        .ok_or(Error::CommitNotFound)?;
-    verified_fork_check_head(server, repo, &pull, oid).await
-}
-
 async fn verified_fork_check_head(
     server: &Server,
     repo: &Repository,
@@ -214,10 +202,10 @@ async fn pull_view<'a>(
     } else {
         labels::catalog(server, repo).await?
     };
-    let (requirements, merge_methods, github_actions_ref) = if public_reader {
-        (MergeRequirements::default(), None, None)
+    let (requirements, merge_methods) = if public_reader {
+        (MergeRequirements::default(), None)
     } else {
-        let (requirements, merge_methods, mirror) = tokio::try_join!(
+        let (requirements, merge_methods) = tokio::try_join!(
             requirements(
                 server,
                 repo,
@@ -229,15 +217,8 @@ async fn pull_view<'a>(
                 MergeCheckTarget::default(),
             ),
             merge_methods::load(server, repo),
-            async {
-                if head_repository.is_some() && pull.state == PullState::Open && current.is_some() {
-                    super::integrations::fork_mirror_ref(server, repo, pull.number).await
-                } else {
-                    Ok(None)
-                }
-            },
         )?;
-        (requirements, Some(merge_methods), mirror)
+        (requirements, Some(merge_methods))
     };
     let auto_merge_configured = merge_methods.as_ref().is_some_and(|methods| {
         methods.auto_merge_generation > 0 || methods.merge_queue_generation > 0
@@ -355,7 +336,6 @@ async fn pull_view<'a>(
         "head_ref": if private_head { "" } else { pull.head_ref.as_str() },
         "head_repository": head_repository.as_ref().map(|fork| json!({"id":fork.id,"owner":fork.config.owner,"name":fork.config.name})),
         "head_oid": if private_head { "" } else { head_oid },
-        "github_actions_ref": github_actions_ref,
         "original_base_oid": pull.base_oid,
         "original_head_oid": if private_head { "" } else { pull.head_oid.as_str() },
         "version": pull.version,
@@ -515,6 +495,28 @@ async fn requires_linear_history(
             .any(|(_, rule)| rule.require_linear_history))
 }
 
+/// CI connections that every merge into `reference` must pass.
+async fn required_integrations(
+    server: &Server,
+    repo: &Repository,
+    reference: &str,
+) -> Result<Vec<Uuid>> {
+    let policy = crate::repository::settings::load_ref_policy(server, repo).await?;
+    let default_ref = policy.default_ref(repo).await?;
+    // With no accepted bypass, the actor changes only the offered bypasses.
+    let nobody = crate::cells::repository::rulesets::BypassContext {
+        role: None,
+        organization_owner: false,
+        teams: &[],
+        organization_teams: &[],
+    };
+    Ok(policy
+        .merge_protection(reference, &default_ref, nobody, &[])?
+        .protection
+        .map(|rule| rule.required_integrations)
+        .unwrap_or_default())
+}
+
 #[derive(Clone, Copy)]
 enum MergeCheckTarget<'a> {
     Head(&'a [crate::cells::repository::rulesets::RulesetId]),
@@ -567,15 +569,7 @@ async fn requirements(
     let protection = policy.protection.as_ref();
     let outcomes = match protection {
         Some(rule) => tokio::try_join!(
-            required_checks::load(
-                server,
-                repo,
-                rule,
-                pull.number,
-                head_oid,
-                tested_oid,
-                matches!(target, MergeCheckTarget::Queue(_))
-            ),
+            required_checks::load(server, repo, rule, pull.number, head_oid, tested_oid),
             async {
                 if rule.require_conversation_resolution {
                     review_threads::storage::unresolved_conversations(server, repo, pull.number)

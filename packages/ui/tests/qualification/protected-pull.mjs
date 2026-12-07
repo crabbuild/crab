@@ -70,10 +70,14 @@ try {
     case "revoked":
     case "publish": {
       const checks = merge.locator(".required-checks");
+      await expect(checks.getByText("ci/test", { exact: true })).toBeVisible();
       await expect(
-        checks.getByText("Required provider · GitHub Actions", {
-          exact: false,
-        }),
+        checks.getByText(
+          action === "waiting"
+            ? "Expected source · Crab commit status or check run"
+            : "Crab check run",
+          { exact: false },
+        ),
       ).toBeVisible();
       await expect(checks.locator("code")).toHaveAttribute("title", head);
       await expect(checks).toContainText(

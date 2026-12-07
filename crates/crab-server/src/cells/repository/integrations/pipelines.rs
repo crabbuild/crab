@@ -84,7 +84,7 @@ fn active(
     }
     Ok(connections(context)?
         .into_iter()
-        .find(|row| row.id == id && row.credential == credential && row.pipeline().is_some()))
+        .find(|row| row.id == id && row.credential == credential))
 }
 
 pub(crate) struct Get;
@@ -254,7 +254,7 @@ impl Mutation for Save {
         {
             let check = save_check(
                 context,
-                connection.provider().author(connection.id),
+                connection.pipeline.provider.author(connection.id),
                 run.target.oid.clone(),
                 connection.name.clone(),
                 run.check.as_ref(),
@@ -274,21 +274,20 @@ impl Mutation for Save {
                 )?;
             }
             let history = history_key(connection.id);
-            let mut recent: Vec<DeliverySummary> = context.document(&history)?.unwrap_or_default();
+            let mut recent: Vec<RunSummary> = context.document(&history)?.unwrap_or_default();
             recent.retain(|row| row.id != run.id);
-            recent.truncate(DELIVERY_HISTORY_LIMIT - 1);
+            recent.truncate(RUN_HISTORY_LIMIT - 1);
             recent.insert(
                 0,
-                DeliverySummary {
+                RunSummary {
                     id: run.id,
-                    received_at_ms: check.updated_at_ms,
+                    updated_at_ms: check.updated_at_ms,
                     oid: check.oid.clone(),
-                    run_number: run.build.unwrap_or(0),
+                    build: run.build,
                     attempt: u64::from(run.attempts),
                     status: check.status,
                     conclusion: check.conclusion,
                     details_url: check.details_url.clone(),
-                    updated_check: true,
                     can_retry: run.target.base.is_some() && check.status == 2,
                 },
             );
@@ -345,7 +344,7 @@ impl Mutation for Retry {
             return Ok(Rejected(false));
         }
         let history = history_key(input.connection);
-        let mut recent: Vec<DeliverySummary> = context.document(&history)?.unwrap_or_default();
+        let mut recent: Vec<RunSummary> = context.document(&history)?.unwrap_or_default();
         if let Some(row) = recent.iter_mut().find(|row| row.id == input.previous) {
             row.can_retry = false;
             context.put_document(&history, &recent)?;
@@ -435,7 +434,7 @@ impl Mutation for Review {
         let Some((mut run, connection)) = Get::execute(context, input.id)? else {
             return Ok(Rejected(false));
         };
-        let Some(reviewer) = connection.pipeline().and_then(|pipeline| pipeline.reviewer) else {
+        let Some(reviewer) = connection.pipeline.reviewer else {
             return Ok(Rejected(false));
         };
         let reviewer = Provider::from(reviewer);

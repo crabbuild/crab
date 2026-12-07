@@ -404,35 +404,6 @@ fn outbound_receivers_require_distinct_https_bindings_and_shared_auth() {
 }
 
 #[test]
-fn github_app_webhook_requires_an_unambiguous_workflow_owner() {
-    let mut config = local_config("s3://bucket/repositories");
-    config.auth = Some(toml::from_str(
-        "issuer='https://idp.example/'\nclient_id='crab'\npublic_url='https://crab.example/'\nstate_key_file='/run/secrets/state'",
-    ).unwrap());
-    let mut actions = GitHubActionsConfig {
-        app_id: 7,
-        private_key_file: "/run/secrets/app.pem".into(),
-        webhook_secret_file: "/run/secrets/app-webhook".into(),
-        bindings: vec![GitHubActionsBinding {
-            crab_repository: uuid::Uuid::now_v7(),
-            installation: 42,
-            github_repository: 123,
-            workflow: 456,
-            branch: "main".into(),
-        }],
-    };
-    let mut second = actions.bindings[0].clone();
-    second.crab_repository = uuid::Uuid::now_v7();
-    actions.bindings.push(second);
-    config.github_actions = Some(actions.clone());
-    assert!(config.validate().is_err());
-
-    actions.bindings[1].workflow = 789;
-    config.github_actions = Some(actions);
-    assert!(config.validate().is_ok());
-}
-
-#[test]
 fn hosted_s3_gateway_config_loads_and_keeps_its_own_listeners() {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -507,12 +478,16 @@ fn s3_listener_needs_a_state_key_its_own_port_and_a_root_url() {
 
 #[test]
 fn pipeline_bindings_are_tagged_by_provider_and_unique() {
-    let binding = |provider: &str, extra: &str| {
+    let buildkite = format!(
+        "organization='acme'\npipeline='crab-ci'\npipeline_id='{}'\ntoken_file='/run/secrets/ci-token'\n",
+        uuid::Uuid::from_u128(3),
+    );
+    let github = "app_id=7\nprivate_key_file='/run/secrets/app.pem'\ninstallation=42\nrepository='acme/ci'\nrepository_id=123\nworkflow=456\n";
+    let binding = |provider: &str, fields: &str| {
         format!(
-            "\n[[pipelines]]\nprovider='{provider}'\nid='{}'\ncrab_repository='{}'\norganization='acme'\npipeline='crab-ci'\npipeline_id='{}'\nbranch='main'\ncommit='{}'\ntoken_file='/run/secrets/ci-token'\n{extra}",
+            "\n[[pipelines]]\nprovider='{provider}'\nid='{}'\ncrab_repository='{}'\nbranch='main'\ncommit='{}'\n{fields}",
             uuid::Uuid::from_u128(1),
             uuid::Uuid::from_u128(2),
-            uuid::Uuid::from_u128(3),
             "a".repeat(40),
         )
     };
@@ -521,13 +496,38 @@ fn pipeline_bindings_are_tagged_by_provider_and_unique() {
             "listen='127.0.0.1:8788'\nmanagement_listen='127.0.0.1:8789'\n[storage]\nurl='s3://bucket/repositories'{CELLS}{pipelines}"
         ))
     };
-    assert!(parse(binding("jenkins", "")).is_err());
-    assert!(parse(binding("buildkite", "workflow=1")).is_err());
-    let mut config = parse(binding("buildkite", "")).unwrap();
-    config.auth = Some(toml::from_str(
-        "issuer='https://idp.example/'\nclient_id='crab'\npublic_url='https://crab.example/'\nstate_key_file='/run/secrets/state'",
-    ).unwrap());
-    assert!(config.validate().is_ok());
-    config.pipelines.push(config.pipelines[0].clone());
-    assert!(config.validate().is_err());
+    let valid = |pipelines: String| {
+        let mut config = parse(pipelines).unwrap();
+        config.auth = Some(toml::from_str(
+            "issuer='https://idp.example/'\nclient_id='crab'\npublic_url='https://crab.example/'\nstate_key_file='/run/secrets/state'",
+        ).unwrap());
+        config.validate().is_ok()
+    };
+    // Each provider takes only its own fields.
+    for (provider, fields) in [
+        ("jenkins", buildkite.as_str()),
+        ("buildkite", github),
+        ("github_actions", &buildkite),
+    ] {
+        assert!(parse(binding(provider, fields)).is_err(), "{provider}");
+    }
+    for (provider, fields) in [
+        ("buildkite", buildkite.as_str()),
+        ("github_actions", github),
+    ] {
+        assert!(valid(binding(provider, fields)), "{provider}");
+        assert!(!valid(binding(provider, fields).repeat(2)), "{provider}");
+    }
+    for (field, invalid) in [
+        ("app_id=7", "app_id=0"),
+        ("repository='acme/ci'", "repository='acme'"),
+        ("repository='acme/ci'", "repository='acme/ci/tools'"),
+        (
+            "private_key_file='/run/secrets/app.pem'",
+            "private_key_file=''",
+        ),
+    ] {
+        let fields = github.replace(field, invalid);
+        assert!(!valid(binding("github_actions", &fields)), "{invalid}");
+    }
 }

@@ -1,4 +1,4 @@
-use std::{fs::OpenOptions, io::Write as _, time::Duration};
+use std::time::Duration;
 
 use axum::http::{StatusCode, header};
 use reqwest::{Client, Method, Response};
@@ -10,12 +10,11 @@ use super::process::{
     ProcessFixture, get_session, git, git_authenticated, issue_git_token, login, provision, run,
     stop,
 };
-use crate::tests::{git::success as local_git, http::github_workflow_request};
+use crate::tests::git::success as local_git;
 
 const ROOT: &str = "/api/repos/team/private";
 const PULL: &str = "/api/repos/team/private/pulls/1";
 const MERGE: &str = "/api/repos/team/private/pulls/1/merge";
-const APP_SECRET: &str = "fixture-only-github-app-push-webhook-secret";
 
 async fn json_response(response: Response, status: StatusCode) -> Value {
     let received = response.status();
@@ -29,37 +28,6 @@ fn merge_input(pull: &Value) -> Value {
         "request_id":Uuid::now_v7(), "method":"fast_forward",
         "version":pull["version"],"base_oid":pull["base_oid"],"head_oid":pull["head_oid"],
     })
-}
-
-async fn configure_app(fixture: &ProcessFixture, repository: Uuid) {
-    let key = fixture.local.path().join("app-key.pem");
-    let secret = fixture.local.path().join("app-secret");
-    run(Command::new("openssl")
-        .args(["genpkey", "-algorithm", "RSA", "-out"])
-        .arg(&key))
-    .await;
-    std::fs::write(&secret, APP_SECRET).unwrap();
-    for replica in [&fixture.first, &fixture.second] {
-        write!(
-            OpenOptions::new()
-                .append(true)
-                .open(&replica.config)
-                .unwrap(),
-            r#"
-[github_actions]
-app_id = 7
-private_key_file = {key:?}
-webhook_secret_file = {secret:?}
-[[github_actions.bindings]]
-crab_repository = "{repository}"
-installation = 42
-github_repository = 123
-workflow = 456
-branch = "main"
-"#,
-        )
-        .unwrap();
-    }
 }
 
 struct BrowserSession<'a> {
@@ -127,7 +95,7 @@ async fn browser(origin: &str, action: &str, head: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a built crab-server, Chromium and an isolated RustFS bucket"]
-async fn rustfs_protected_pull_enforces_exact_review_and_app_check_then_recovers_on_peer() {
+async fn rustfs_protected_pull_enforces_exact_review_and_check_then_recovers_on_peer() {
     let fixture = ProcessFixture::new("protected-pull").await;
     let client = &fixture.client;
     let first = &fixture.first;
@@ -141,7 +109,6 @@ async fn rustfs_protected_pull_enforces_exact_review_and_app_check_then_recovers
         panic!("expected the fixture repository");
     };
     let repository = repo["id"].as_str().unwrap().parse().unwrap();
-    configure_app(&fixture, repository).await;
     let first_process = fixture.start(first).await;
     run(fixture
         .command(first)
@@ -182,13 +149,8 @@ async fn rustfs_protected_pull_enforces_exact_review_and_app_check_then_recovers
         "HEAD:refs/heads/feature",
     ]))
     .await;
-    let connection = Uuid::now_v7();
-    let integration = json_response(alice.write(a, Method::POST, &format!("{ROOT}/settings/integrations"),
-        json!({"kind":"connect","id":connection,"name":"ci/test","github_repository":123,"workflow":456})).await,
-        StatusCode::OK).await;
-    assert_eq!(integration["connection"]["app_managed"], true);
     alice.write(a, Method::PUT, &format!("{ROOT}/settings/branch-protections"),
-        json!({"expected_version":0,"rules":[{"branch":"main","required_approvals":1,"required_integrations":[connection]}]}))
+        json!({"expected_version":0,"rules":[{"branch":"main","required_approvals":1,"required_checks":["ci/test"]}]}))
         .await.error_for_status().unwrap();
     browser(a, "create", &old_head).await;
     let created = alice.get(a, PULL).await;
@@ -220,25 +182,21 @@ async fn rustfs_protected_pull_enforces_exact_review_and_app_check_then_recovers
         browser(b, "review", oid).await;
         *fixture.provider.mode.lock().await = author_mode.clone();
     };
-    let app_report = async |oid: &str, run: u64, installation: u64| {
-        let payload = json!({
-            "action":"completed","installation":{"id":installation},
-            "repository":{"id":123,"full_name":"example/mirror"},
-            "workflow_run":{"id":run,"workflow_id":456,"run_number":run,"run_attempt":1,
-                "head_sha":oid,"event":"push","status":"completed","conclusion":"success"},
-        });
-        let response = github_workflow_request(
-            client,
-            &format!("{b}/webhooks/github-actions/app"),
-            APP_SECRET,
-            Uuid::now_v7(),
-            &payload,
-            &payload,
-        )
-        .send()
-        .await
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let report = async |oid: &str| {
+        alice
+            .write(
+                b,
+                Method::POST,
+                &format!("{ROOT}/check-runs"),
+                json!({
+                    "request_id":Uuid::now_v7(),"head_sha":oid,"name":"ci/test",
+                    "status":"completed","conclusion":"success","details_url":null,
+                    "output":{"title":"Tests passed","summary":"Exact commit.","text":null},
+                }),
+            )
+            .await
+            .error_for_status()
+            .unwrap();
     };
     let merge_error = async |input: Value, code: &str| {
         let response = alice.write(b, Method::POST, MERGE, input).await;
@@ -248,35 +206,20 @@ async fn rustfs_protected_pull_enforces_exact_review_and_app_check_then_recovers
 
     set_reviewer("write").await;
     approve(&old_head).await;
-    alice
-        .write(
-            a,
-            Method::POST,
-            &format!("{ROOT}/check-runs"),
-            json!({
-                "request_id":Uuid::now_v7(),"head_sha":old_head,"name":"ci/test",
-                "status":"completed","conclusion":"success","details_url":null,
-                "output":{"title":"Manual report","summary":"Same name.","text":null},
-            }),
-        )
-        .await
-        .error_for_status()
-        .unwrap();
-    app_report(&old_head, 10, 43).await;
-    app_report(&base, 11, 42).await;
-    let untrusted = alice.get(b, PULL).await;
-    assert_eq!(untrusted["merge_requirements"]["approvals"], 1);
-    assert_eq!(untrusted["merge_requirements"]["checks_satisfied"], false);
-    merge_error(merge_input(&untrusted), "merge_blocked").await;
+    // A passing check on another commit never satisfies the pull request head.
+    report(&base).await;
+    let untested = alice.get(b, PULL).await;
+    assert_eq!(untested["merge_requirements"]["approvals"], 1);
+    assert_eq!(untested["merge_requirements"]["checks_satisfied"], false);
+    merge_error(merge_input(&untested), "merge_blocked").await;
     browser(b, "waiting", &old_head).await;
 
-    app_report(&old_head, 12, 42).await;
+    report(&old_head).await;
     let ready = alice.get(b, PULL).await;
     assert_eq!(ready["can_merge"], true);
     let check = &ready["merge_requirements"]["checks"][0];
-    assert_eq!(check["provider"], "github_actions");
+    assert_eq!(check["provider"], "crab_check_run");
     assert_eq!(check["head_sha"], old_head);
-    assert_eq!(check["integration_id"], json!(connection));
     set_reviewer("read").await;
     let revoked = alice.get(b, PULL).await;
     assert_eq!(revoked["merge_requirements"]["approvals"], 0);
@@ -301,7 +244,7 @@ async fn rustfs_protected_pull_enforces_exact_review_and_app_check_then_recovers
     assert_eq!(observed, format!("{base}\trefs/heads/main"));
 
     approve(&head).await;
-    app_report(&head, 13, 42).await;
+    report(&head).await;
     let approved = alice.get(a, PULL).await;
     assert_eq!(approved["can_merge"], true);
     let direct = git_authenticated(token)

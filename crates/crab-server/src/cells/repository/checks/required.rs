@@ -19,7 +19,6 @@ pub(crate) struct Input {
     pub candidate: Option<String>,
     pub contexts: Vec<String>,
     pub connections: Vec<Uuid>,
-    pub queued_candidate: bool,
     /// Operator pipeline bindings and revisions installed for the repository.
     pub pipelines: Vec<(Uuid, [u8; 32])>,
 }

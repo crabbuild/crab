@@ -182,7 +182,6 @@ async fn interrupted_migration_retains_selected_work_and_background_does_not_col
     let store = Arc::new(DelayedAuth::default());
     let h = Harness::with_ci_key_store(
         "credential-preparation-race",
-        None,
         crab_storage::Store::new(store.clone()),
     )
     .await;

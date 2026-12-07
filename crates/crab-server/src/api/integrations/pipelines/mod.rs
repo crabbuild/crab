@@ -10,8 +10,10 @@ use crate::cells::repository::{
 };
 
 mod buildkite;
+mod github;
 mod transport;
-pub(super) use transport::{credentials, machine_path, routes};
+pub(crate) use transport::machine_path;
+pub(super) use transport::{credentials, routes};
 
 const INTERVAL: Duration = Duration::from_secs(5);
 // Claims without a confirmed build before the run needs an administrator.
@@ -85,6 +87,9 @@ impl Pipelines {
             let adapter: Box<dyn Adapter> = match binding {
                 crate::PipelineBinding::Buildkite(config) => {
                     Box::new(buildkite::Buildkite::load(config).await?)
+                }
+                crate::PipelineBinding::GithubActions(config) => {
+                    Box::new(github::GitHubActions::load(config).await?)
                 }
             };
             let (id, repository) = binding.scope();
@@ -250,9 +255,7 @@ async fn advance(
     row: &stored::Connection,
     target: cell::Target,
 ) -> Result<()> {
-    let Some(pipeline) = row.pipeline() else {
-        return Ok(());
-    };
+    let pipeline = &row.pipeline;
     let Some(binding) = server.pipelines.binding(repo.id, pipeline) else {
         return Ok(());
     };
@@ -424,8 +427,7 @@ pub(super) async fn retry(
         return Ok(Json(json!({"queued":true})));
     }
     let (run, row) = get(previous).await?.ok_or(Error::NotFound)?;
-    let pipeline = row.pipeline().ok_or(Error::NotFound)?;
-    if row.id != connection || server.pipelines.binding(repo.id, pipeline).is_none() {
+    if row.id != connection || server.pipelines.binding(repo.id, &row.pipeline).is_none() {
         return Err(Error::NotFound);
     }
     let Some(live) = transport::live_head(&server, &repo, run.target.pull).await? else {
@@ -462,10 +464,7 @@ async fn sweep(
     let rows = connections(server, repo).await?;
     let rows: Vec<_> = rows
         .iter()
-        .filter(|row| {
-            row.pipeline()
-                .is_some_and(|pipeline| server.pipelines.binding(repo.id, pipeline).is_some())
-        })
+        .filter(|row| server.pipelines.binding(repo.id, &row.pipeline).is_some())
         .collect();
     if rows.is_empty() {
         return Ok(None);
@@ -496,6 +495,16 @@ async fn sweep(
                 for row in rows {
                     advance(server, repo, row, cell::Target {
                         connection: row.id, pull: item.number, oid: live.head.clone(), base: Some(live.base.clone()),
+                    }).await?;
+                }
+                // The queue starts CI for its own candidates. Nothing else
+                // tests a candidate prepared outside the queue.
+                let Some((oid, required)) = pulls::candidate::prepared_checks(server, repo, item.number).await? else {
+                    return Ok(());
+                };
+                for row in rows.iter().filter(|row| required.contains(&row.id)) {
+                    advance(server, repo, row, cell::Target {
+                        connection: row.id, pull: item.number, oid: oid.clone(), base: None,
                     }).await?;
                 }
                 Ok(())

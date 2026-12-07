@@ -195,7 +195,7 @@ async fn native_browser_auto_merge_follows_a_writer_and_waits_for_new_checks() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires agent-browser and the built embedded UI; uses isolated real OIDC/native Cells"]
 async fn native_browser_squashes_a_protected_private_fork_pull_request() {
-    use crate::tests::{git::success as git, http::github_workflow_delivery};
+    use crate::tests::git::success as git;
     let h = Harness::with_ci_key("browser-fork").await;
     h.server
         .catalog()
@@ -420,25 +420,6 @@ async fn native_browser_squashes_a_protected_private_fork_pull_request() {
     let stable_tip = retarget::push_base(local.path(), remote.as_str(), &base_tip).await;
     let upstream = format!("/api/repos/{owner}/library");
     let id = Uuid::parse_str(upstream_id).unwrap();
-    let connection = Uuid::now_v7();
-    let credentials: Value = super::repositories::repository_write(
-        &h, Method::POST, &format!("{upstream}/settings/integrations"), &alice, id,
-        json!({"kind":"connect","id":connection,"name":"Build fork changes","github_repository":123,"workflow":456}),
-    ).await.error_for_status().unwrap().json().await.unwrap();
-    let webhook = credentials["connection"]["url"].as_str().unwrap();
-    let secret = credentials["secret"].as_str().unwrap();
-    let mirror_branch = format!("crab/pulls/{id}/1");
-    let workflow = |oid: &str, number: u64| {
-        json!({
-            "action":"completed","repository":{"id":123,"full_name":"example/mirror"},
-            "workflow_run":{"id":789+number,"workflow_id":456,"run_number":number,"run_attempt":1,
-                "head_sha":oid,"head_branch":mirror_branch,"head_repository":{"id":123},
-                "event":"push","status":"completed","conclusion":"success"},
-        })
-    };
-    let deliver = async |delivery: Uuid, body: &Value| {
-        github_workflow_delivery(&h, webhook, secret, delivery, body, body).await
-    };
     let fork_id = h
         .json(
             &format!("/api/repos?owner={owner}&name=library-fork"),
@@ -451,7 +432,7 @@ async fn native_browser_squashes_a_protected_private_fork_pull_request() {
         .unwrap();
     let settings = format!("{upstream}/settings/branch-protections");
     super::repositories::repository_write(&h, Method::PUT, &settings, &alice, id,
-        json!({"expected_version":0,"rules":[{"branch":"main","required_approvals":1,"required_checks":["ci"],"required_integrations":[connection]}]})).await.error_for_status().unwrap();
+        json!({"expected_version":0,"rules":[{"branch":"main","required_approvals":1,"required_checks":["ci"]}]})).await.error_for_status().unwrap();
     branch_update::enable_up_to_date_rule(&browser, &h.origin, owner).await;
     let saved = h
         .json(&format!("/api/repos?owner={owner}&name=library"), &alice)
@@ -634,23 +615,6 @@ async fn native_browser_squashes_a_protected_private_fork_pull_request() {
     reviewer_access("write").await;
     refresh_checks().await;
     browser.run(&["wait", "--text", "Eligible approval"]).await;
-    let completed = workflow(&head, 1);
-    for (field, value) in [
-        ("head_repository", json!({"id":999})),
-        ("head_sha", json!(base_tip)),
-        (
-            "head_branch",
-            json!(format!("crab/pulls/{}/1", Uuid::now_v7())),
-        ),
-        ("head_branch", json!(format!("crab/pulls/{id}/2"))),
-        ("head_branch", json!("another-branch")),
-    ] {
-        let mut wrong = completed.clone();
-        wrong["workflow_run"][field] = value;
-        assert_eq!(deliver(Uuid::now_v7(), &wrong).await, StatusCode::NOT_FOUND);
-    }
-    assert_eq!(h.json(&pull, &alice).await["can_merge"], false);
-
     browser.run(&["reload"]).await;
     browser
         .run(&["wait", ".pull-tabs a[href$='/checks']"])
@@ -660,54 +624,18 @@ async fn native_browser_squashes_a_protected_private_fork_pull_request() {
             "find", "role", "link", "click", "--name", "Checks", "--exact",
         ])
         .await;
-    browser.run(&["wait", "#github-actions-refspec"]).await;
-    let refspec = browser
-        .run(&[
-            "eval",
-            "document.getElementById('github-actions-refspec').value",
-        ])
-        .await;
-    let refspec = refspec.trim().trim_matches('"');
-    assert_eq!(refspec, format!("{head}:refs/heads/{mirror_branch}"));
-    let mirror = tempfile::tempdir().unwrap();
-    git(mirror.path(), &["init", "--bare"]).await;
-    git(
-        local.path(),
-        &["push", mirror.path().to_str().unwrap(), refspec],
-    )
-    .await;
-    assert_eq!(
-        git(
-            mirror.path(),
-            &["rev-parse", &format!("refs/heads/{mirror_branch}")]
-        )
-        .await,
-        head
-    );
-    let candidate_report = candidate::verify(
+    candidate::verify(
         &h,
         &browser,
         (&alice, &pull),
-        (local.path(), remote.as_str(), mirror.path()),
+        (local.path(), remote.as_str()),
         (&base_tip, &head),
-        (webhook, secret),
-        workflow(&head, 20),
     )
     .await;
-    assert_eq!(h.json(&pull, &alice).await["can_merge"], false);
-    let delivery = Uuid::now_v7();
-    assert_eq!(deliver(delivery, &completed).await, StatusCode::NO_CONTENT);
-    browser.run(&["reload"]).await;
     browser
-        .run(&["wait", "--text", "Provider · GitHub Actions"])
+        .run(&["wait", "--text", "All required checks have passed"])
         .await;
-    assert_eq!(
-        browser
-            .run(&["get", "attr", "a[href*='/actions/runs/']", "href"])
-            .await
-            .trim(),
-        "https://github.com/example/mirror/actions/runs/790"
-    );
+    assert_eq!(h.json(&pull, &alice).await["can_merge"], true);
 
     browser
         .run(&[
@@ -764,10 +692,6 @@ async fn native_browser_squashes_a_protected_private_fork_pull_request() {
     .await;
     git(local.path(), &["push", fork_remote.as_str(), "main"]).await;
     let new_head = git(local.path(), &["rev-parse", "HEAD"]).await;
-    assert_eq!(
-        deliver(Uuid::now_v7(), &candidate_report).await,
-        StatusCode::NOT_FOUND
-    );
     click_merge("Confirm merge").await;
     browser
         .run(&["wait", "--text", "The branch tips changed"])
@@ -782,17 +706,12 @@ async fn native_browser_squashes_a_protected_private_fork_pull_request() {
         base_tip
     );
 
+    // A passing check on the reviewed head does not carry over to the new head.
+    assert_eq!(
+        h.json(&pull, &alice).await["merge_requirements"]["checks_satisfied"],
+        false
+    );
     approve(&new_head).await;
-    assert_eq!(deliver(delivery, &completed).await, StatusCode::NO_CONTENT);
-    assert_eq!(
-        deliver(Uuid::now_v7(), &completed).await,
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(h.json(&pull, &alice).await["can_merge"], false);
-    assert_eq!(
-        deliver(Uuid::now_v7(), &workflow(&new_head, 2)).await,
-        StatusCode::NO_CONTENT
-    );
     browser.run(&["reload"]).await;
     choose_squash().await;
     h.drop_next_merge_reply

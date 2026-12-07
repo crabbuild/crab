@@ -402,7 +402,6 @@ pub(crate) async fn test_node_with_application(
         import: Default::default(),
         auth: None,
         downloads: None,
-        github_actions: None,
         pipelines: Default::default(),
         notification_email: None,
         outbound_webhooks: vec![],

@@ -45,7 +45,6 @@ pub(in crate::cells) fn dispatch_mutation(
             CreateCommitStatus::ID
                 | CreateCheckRun::ID
                 | UpdateCheckRun::ID
-                | integrations::Record::ID
                 | integrations::pipelines::Claim::ID
                 | integrations::pipelines::Save::ID
                 | integrations::pipelines::Review::ID
@@ -370,13 +369,6 @@ pub(in crate::cells) fn dispatch_mutation(
             invoke_mutation::<integrations::pipelines::Confirm>(context, input)
         }
         integrations::Edit::ID => invoke_mutation::<integrations::Edit>(context, input),
-        integrations::Record::ID => invoke_mutation::<integrations::Record>(context, input),
-        integrations::dispatches::Reserve::ID => {
-            invoke_mutation::<integrations::dispatches::Reserve>(context, input)
-        }
-        integrations::dispatches::Confirm::ID => {
-            invoke_mutation::<integrations::dispatches::Confirm>(context, input)
-        }
         <UpdatePull as Mutation>::ID => invoke_mutation::<UpdatePull>(context, input),
         pull_base::Retarget::ID => invoke_mutation::<pull_base::Retarget>(context, input),
         pull_base::stacked::Apply::ID => {
@@ -712,13 +704,7 @@ pub(in crate::cells) fn dispatch_read(
             invoke_read::<integrations::pipelines::Get>(context, input)
         }
         integrations::List::ID => invoke_read::<integrations::List>(context, input),
-        integrations::dispatches::Get::ID => {
-            invoke_read::<integrations::dispatches::Get>(context, input)
-        }
-        integrations::Receipt::ID => invoke_read::<integrations::Receipt>(context, input),
-        integrations::DeliveryHistory::ID => {
-            invoke_read::<integrations::DeliveryHistory>(context, input)
-        }
+        integrations::RunHistory::ID => invoke_read::<integrations::RunHistory>(context, input),
         required_checks::Get::ID => invoke_read::<required_checks::Get>(context, input),
         <GetPullSubmission as Read>::ID => invoke_read::<GetPullSubmission>(context, input),
         <review_requests::GetReviewRequest as Read>::ID => {

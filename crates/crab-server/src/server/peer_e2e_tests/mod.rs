@@ -83,7 +83,6 @@ impl Host {
             import: Default::default(),
             auth: None,
             downloads: None,
-            github_actions: None,
             pipelines: Default::default(),
             notification_email: None,
             outbound_webhooks: vec![],

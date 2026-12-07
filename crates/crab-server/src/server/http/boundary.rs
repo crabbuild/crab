@@ -151,9 +151,9 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         .remove::<crate::github::Delegated>();
     let github_request = delegated.is_none() && crate::github::is_api_path(request.uri().path());
     let git_request = crate::git::transport_tail(request.uri().path()).is_some();
-    let machine_request = crate::api::webhook_path(request.method(), request.uri().path())
-        || crate::api::ci_git_path(request.method(), request.uri().path())
-        || crate::auth::scim::machine_path(request.uri().path());
+    let machine_request =
+        crate::api::pipelines::machine_path(request.method(), request.uri().path())
+            || crate::auth::scim::machine_path(request.uri().path());
     let dataset_request = matches!(
         *request.method(),
         axum::http::Method::GET | axum::http::Method::HEAD

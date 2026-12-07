@@ -327,7 +327,7 @@ async fn browser_bound_known_failures_are_audited_but_unbound_and_uncertain_call
     // The immutable parent PUT actually commits but its reply is lost. Flow
     // admission has already begun; this is not proof of rejected credentials.
     let store = Arc::new(DelayedAuth::default());
-    let h = Harness::with_ci_key_store("flow-uncertain", None, Store::new(store.clone())).await;
+    let h = Harness::with_ci_key_store("flow-uncertain", Store::new(store.clone())).await;
     let (callback, cookie) = h.start_login().await;
     let auth = h.server.auth.as_ref().unwrap();
     let key = flow_state(&callback);

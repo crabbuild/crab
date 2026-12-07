@@ -7,10 +7,8 @@ use axum::{
     middleware,
     routing::get,
 };
-use hmac::{Hmac, Mac};
 use serde::Serialize;
 use serde_json::{Value, json};
-use sha2::Sha256;
 use uuid::Uuid;
 
 use super::{
@@ -25,24 +23,11 @@ use crate::{
     server::Server,
 };
 
-pub(super) mod dispatch;
-mod github;
 mod outbound;
 #[cfg(test)]
 mod outbound_tests;
 pub(crate) mod pipelines;
-mod webhook;
-pub(crate) use dispatch::ci_git_path;
-pub(crate) use github::GitHubActions;
 pub(crate) use pipelines::Pipelines;
-
-pub(crate) fn webhook_path(method: &axum::http::Method, path: &str) -> bool {
-    webhook::webhook_path(method, path) || pipelines::machine_path(method, path)
-}
-use webhook::{APP_WEBHOOK, WorkflowRun, one_header};
-
-const FORK_MIRROR_PREFIX: &str = "crab/pulls/";
-const CANDIDATE_MIRROR_PREFIX: &str = "crab/merge-queue/";
 
 pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
     Router::new()
@@ -51,15 +36,13 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
             get(settings).post(edit).layer(DefaultBodyLimit::max(2048)),
         )
         .route(
-            "/api/repos/{owner}/{name}/settings/integrations/{connection}/deliveries",
-            get(delivery_history),
+            "/api/repos/{owner}/{name}/settings/integrations/{connection}/runs",
+            get(run_history),
         )
         .route(
             "/api/repos/{owner}/{name}/settings/integrations/{connection}/runs/{run}/retry",
             axum::routing::post(pipelines::retry).layer(DefaultBodyLimit::max(2048)),
         )
-        .merge(webhook::routes())
-        .merge(dispatch::routes())
         .merge(pipelines::routes())
         .merge(outbound::routes())
         .route_layer(middleware::from_fn_with_state(server, app::admit))
@@ -72,53 +55,6 @@ async fn connections(server: &Server, repo: &Repository) -> Result<Vec<stored::C
             .query::<stored::List>(cell.target, None, ())
             .await,
     )
-}
-
-pub(super) async fn fork_mirror_ref(
-    server: &Server,
-    repo: &Repository,
-    number: u64,
-) -> Result<Option<String>> {
-    mirror_ref(server, repo, number, FORK_MIRROR_PREFIX).await
-}
-
-pub(super) async fn candidate_mirror_ref(
-    server: &Server,
-    repo: &Repository,
-    number: u64,
-    commit: gix_hash::ObjectId,
-    queued: bool,
-) -> Result<Option<String>> {
-    // Queue dispatch and pipelines check out the candidate themselves. Only
-    // push-triggered workflows need its mirror branch.
-    if queued
-        && !connections(server, repo).await?.iter().any(|row| {
-            row.workflow()
-                .is_some_and(|workflow| workflow.dispatch.is_none())
-        })
-    {
-        return Ok(None);
-    }
-    Ok(mirror_ref(server, repo, number, CANDIDATE_MIRROR_PREFIX)
-        .await?
-        .map(|reference| format!("{reference}/{commit}")))
-}
-
-async fn mirror_ref(
-    server: &Server,
-    repo: &Repository,
-    number: u64,
-    prefix: &str,
-) -> Result<Option<String>> {
-    if shared_key(server).is_none()
-        || !connections(server, repo)
-            .await?
-            .iter()
-            .any(|row| row.workflow().is_some())
-    {
-        return Ok(None);
-    }
-    Ok(Some(format!("refs/heads/{prefix}{}/{number}", repo.id)))
 }
 
 fn admin(
@@ -134,45 +70,16 @@ fn admin(
     Ok(repo)
 }
 
-fn app_bound(server: &Server, repository: Uuid, github_repository: u64, workflow: u64) -> bool {
-    server
-        .github_actions
-        .as_ref()
-        .is_some_and(|github| github.binds(repository, github_repository, workflow))
-}
-
 fn view(server: &Server, repo: &Repository, connection: &stored::Connection) -> Value {
-    let mut view = match &connection.source {
-        stored::Source::Pipeline(pipeline) => json!({"pipeline":{
-            "binding":pipeline.binding, "label":server.pipelines.label(repo.id, pipeline),
-            "reviewer":pipeline.reviewer,
-        }}),
-        stored::Source::Workflow(workflow) => {
-            let origin = server
-                .auth
-                .as_ref()
-                .map(|auth| auth.origin())
-                .unwrap_or_default();
-            let managed = workflow.app_managed();
-            let path = if managed {
-                APP_WEBHOOK.into()
-            } else {
-                format!("/webhooks/github-actions/{}/{}", repo.id, connection.id)
-            };
-            json!({
-                "github_repository":workflow.github_repository, "workflow":workflow.id,
-                "dispatch":workflow.dispatch,
-                "app_managed": managed,
-                "app_bound": app_bound(server, repo.id, workflow.github_repository, workflow.id),
-                "url": format!("{origin}{path}"),
-            })
-        }
-    };
-    view["id"] = json!(connection.id);
-    view["name"] = json!(connection.name);
-    view["provider"] = json!(connection.provider());
-    view["credential_version"] = json!(connection.credential);
-    view
+    let pipeline = &connection.pipeline;
+    json!({
+        "id": connection.id, "name": connection.name, "provider": pipeline.provider,
+        "credential_version": connection.credential,
+        "pipeline": {
+            "binding": pipeline.binding, "label": server.pipelines.label(repo.id, pipeline),
+            "reviewer": pipeline.reviewer,
+        },
+    })
 }
 
 async fn settings(
@@ -200,30 +107,29 @@ async fn settings(
 }
 
 #[derive(Serialize)]
-struct DeliveryView {
+struct RunView {
     id: Uuid,
-    received_at_ms: u64,
+    updated_at_ms: u64,
     oid: String,
-    run_number: u64,
+    build: Option<u64>,
     attempt: u64,
     status: CheckStatus,
     conclusion: Option<CheckConclusion>,
     details_url: Option<String>,
-    updated_check: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     can_retry: bool,
 }
 
-async fn delivery_history(
+async fn run_history(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path((owner, name, connection)): Path<(String, String, Uuid)>,
-) -> Result<Json<Vec<DeliveryView>>> {
+) -> Result<Json<Vec<RunView>>> {
     let repo = admin(&server, &principal, &(owner, name))?;
     let cell = app::repository_cell(&server, &repo)?;
     let recent = app::query_output(
         cell.client
-            .query::<stored::DeliveryHistory>(cell.target, None, connection)
+            .query::<stored::RunHistory>(cell.target, None, connection)
             .await,
     )?
     .ok_or(Error::NotFound)?;
@@ -237,16 +143,15 @@ async fn delivery_history(
     let items = recent
         .into_iter()
         .map(|row| {
-            Ok(DeliveryView {
+            Ok(RunView {
                 id: row.id,
-                received_at_ms: row.received_at_ms,
+                updated_at_ms: row.updated_at_ms,
                 oid: row.oid,
-                run_number: row.run_number,
+                build: row.build,
                 attempt: row.attempt,
                 status: check_status(row.status)?,
                 conclusion: row.conclusion.map(check_conclusion).transpose()?,
                 details_url: row.details_url,
-                updated_check: row.updated_check,
                 can_retry: row.can_retry,
             })
         })
@@ -256,14 +161,6 @@ async fn delivery_history(
 
 pub(super) fn shared_key(server: &Server) -> Option<&[u8; 32]> {
     server.auth.as_ref()?.webhook_key()
-}
-
-fn secret(key: &[u8; 32], repository: Uuid, connection: &stored::Connection) -> String {
-    let mut hash = blake3::Hasher::new_keyed(key);
-    hash.update(repository.as_bytes());
-    hash.update(connection.id.as_bytes());
-    hash.update(connection.credential.as_bytes());
-    hash.finalize().to_hex().to_string()
 }
 
 async fn edit(
@@ -286,48 +183,12 @@ async fn edit(
     {
         return Err(Error::NotFound);
     }
-    if let stored::Change::Connect {
-        github_repository,
-        workflow,
-        app_managed,
-        ..
-    } = &mut change
-    {
-        *app_managed = app_bound(&server, repo.id, *github_repository, *workflow);
-    }
-    if let stored::Change::ConnectPipeline { pipeline, .. } = &mut change
+    if let stored::Change::Connect { pipeline, .. } = &mut change
         && !server.pipelines.authorize(repo.id, pipeline)
     {
         return Err(Error::Invalid(
             "The server operator must authorize this pipeline",
         ));
-    }
-    let dispatch_edit = matches!(&change, stored::Change::Dispatch { .. });
-    if let stored::Change::Dispatch {
-        id,
-        dispatch: Some(config),
-        ..
-    } = &change
-    {
-        if !config.valid() {
-            return Err(Error::Invalid(
-                "Enter a GitHub owner/repository, installation ID and an exact workflow branch",
-            ));
-        }
-        let github = server.github_actions.as_ref().ok_or(Error::Invalid(
-            "Configure the GitHub App on this server to start queue workflows",
-        ))?;
-        let connection = connections(&server, &repo)
-            .await?
-            .into_iter()
-            .find(|connection| connection.id == *id)
-            .ok_or(Error::NotFound)?;
-        let workflow = connection.workflow().ok_or(Error::NotFound)?;
-        if !github.permits(repo.id, workflow, config) {
-            return Err(Error::Invalid(
-                "The server operator must authorize this GitHub workflow and branch for this repository",
-            ));
-        }
     }
     let cell = app::repository_cell(&server, &repo)?;
     let outcome = app::command_output(
@@ -338,22 +199,10 @@ async fn edit(
     match outcome {
         stored::Changed::Saved(row) => {
             let key = key.ok_or(Error::CellContract("CI credential root is missing"))?;
-            let Some(workflow) = row.workflow() else {
-                let (checkout, review) = pipelines::credentials(key, repo.id, &row)?;
-                return Ok(Json(json!({
-                    "connection":view(&server, &repo, &row),
-                    "fetch_token":checkout, "review_token":review,
-                })));
-            };
-            let fetch_token = dispatch::fetch_secret(key, repo.id, &row)?;
-            let mut result = json!({"connection":view(&server, &repo, &row)});
-            if let Some(token) = fetch_token {
-                result["fetch_token"] = json!(token);
-            }
-            if !dispatch_edit && !workflow.app_managed() {
-                result["secret"] = json!(secret(key, repo.id, &row));
-            }
-            Ok(Json(result))
+            let (ci, review) = pipelines::credentials(key, repo.id, &row)?;
+            Ok(Json(json!({
+                "connection":view(&server, &repo, &row), "ci_token":ci, "review_token":review,
+            })))
         }
         stored::Changed::Disconnected => Ok(Json(json!({"disconnected":true}))),
         stored::Changed::Conflict => Err(Error::Conflict),
@@ -364,6 +213,3 @@ async fn edit(
         stored::Changed::Archived => Err(Error::Archived),
     }
 }
-
-#[cfg(test)]
-mod tests;
