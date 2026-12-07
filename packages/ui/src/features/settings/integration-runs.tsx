@@ -18,25 +18,24 @@ import { providerName } from "@/lib/integrations";
 import { repoHref } from "@/lib/repository-route";
 import type { Connection } from "./integrations";
 
-type Delivery = {
+type Run = {
   id: string;
-  received_at_ms: number;
+  updated_at_ms: number;
   oid: string;
-  run_number: number;
+  build: number | null;
   attempt: number;
   status: string;
   conclusion: string | null;
   details_url: string | null;
-  updated_check: boolean;
   can_retry?: boolean;
 };
 
-const receivedAt = new Intl.DateTimeFormat(undefined, {
+const updatedAt = new Intl.DateTimeFormat(undefined, {
   dateStyle: "medium",
   timeStyle: "medium",
 });
 
-export function IntegrationDeliveries({
+export function IntegrationRuns({
   repo,
   connection,
   csrf,
@@ -46,19 +45,17 @@ export function IntegrationDeliveries({
   csrf: string;
 }) {
   const [open, setOpen] = useState(false);
-  // Pipelines record Crab-started runs; workflows record accepted webhooks.
-  const pipeline = !!connection.pipeline;
   const provider = providerName(connection.provider);
-  const label = pipeline ? "Recent runs" : "Recent deliveries";
+  const label = "Recent runs";
   const path = endpoint(
     repo,
-    `settings/integrations/${encodeURIComponent(connection.id)}/deliveries`,
+    `settings/integrations/${encodeURIComponent(connection.id)}/runs`,
   );
-  const request = useRequest<Delivery[]>(open ? path : null, repo.id);
+  const request = useRequest<Run[]>(open ? path : null, repo.id);
   const mutation = useMutation(csrf, repo);
   const receipt = useSubmission();
 
-  async function rerun(item: Delivery) {
+  async function rerun(item: Run) {
     const path = endpoint(
       repo,
       `settings/integrations/${connection.id}/runs/${item.id}/retry`,
@@ -84,10 +81,7 @@ export function IntegrationDeliveries({
         <DialogHeader className="pr-6">
           <DialogTitle>{label}</DialogTitle>
           <DialogDescription>
-            {pipeline
-              ? `The latest ${provider} dispatches and results`
-              : `The latest accepted ${provider} reports`}{" "}
-            for {connection.name}.
+            The latest {provider} runs for {connection.name}.
           </DialogDescription>
         </DialogHeader>
         {!request.error && (
@@ -98,7 +92,7 @@ export function IntegrationDeliveries({
             disabled={request.loading}
             onClick={request.retry}
           >
-            {pipeline ? "Refresh runs" : "Refresh deliveries"}
+            Refresh runs
           </Button>
         )}
         <Failure message={mutation.error} />
@@ -110,27 +104,18 @@ export function IntegrationDeliveries({
                   <li key={item.id} className="grid gap-2 p-3">
                     <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
                       <strong>
-                        {item.run_number
-                          ? `Run #${item.run_number}`
-                          : "Dispatch pending"}{" "}
+                        {item.build ? `Run #${item.build}` : "Dispatch pending"}{" "}
                         · Attempt {item.attempt}
                       </strong>
                       <time
                         className="text-xs text-muted-foreground"
-                        dateTime={new Date(item.received_at_ms).toISOString()}
+                        dateTime={new Date(item.updated_at_ms).toISOString()}
                       >
-                        {receivedAt.format(item.received_at_ms)}
+                        {updatedAt.format(item.updated_at_ms)}
                       </time>
                     </div>
-                    <p className="flex flex-wrap gap-x-2 text-xs text-muted-foreground">
-                      <span className="capitalize">
-                        {(item.conclusion ?? item.status).replaceAll("_", " ")}
-                      </span>
-                      <span>
-                        {item.updated_check
-                          ? "Check updated"
-                          : "Check unchanged"}
-                      </span>
+                    <p className="text-xs capitalize text-muted-foreground">
+                      {(item.conclusion ?? item.status).replaceAll("_", " ")}
                     </p>
                     <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-1 text-xs">
                       <dt>Commit</dt>
@@ -146,7 +131,7 @@ export function IntegrationDeliveries({
                           {item.oid}
                         </Link>
                       </dd>
-                      <dt>{pipeline ? "Dispatch ID" : "Delivery ID"}</dt>
+                      <dt>Dispatch ID</dt>
                       <dd className="break-all font-mono">{item.id}</dd>
                     </dl>
                     {item.can_retry && !repo.archived && (
@@ -169,9 +154,7 @@ export function IntegrationDeliveries({
                 ))}
               </ul>
             ) : (
-              <p className="text-muted-foreground">
-                {pipeline ? "No runs yet." : "No accepted deliveries yet."}
-              </p>
+              <p className="text-muted-foreground">No runs yet.</p>
             )
           }
         </Result>

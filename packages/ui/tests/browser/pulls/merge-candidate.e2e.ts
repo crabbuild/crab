@@ -15,7 +15,6 @@ test("candidate checks use the prepared merge SHA and recover the original prepa
     head_oid: pull.head_oid,
     previous_oid: null,
   };
-  const mirror = `refs/heads/crab/merge-queue/00000000-0000-4000-8000-000000000120/1/${commit}`;
   const submissions: unknown[] = [];
   let ready = false;
   let current = true;
@@ -45,7 +44,6 @@ test("candidate checks use the prepared merge SHA and recover the original prepa
                 head_oid: pull.head_oid,
                 ref_name: "refs/crab/merge-queue/1",
                 current,
-                mirror_ref: mirror,
                 can_remove: true,
               }
             : null,
@@ -78,10 +76,6 @@ test("candidate checks use the prepared merge SHA and recover the original prepa
   );
   await candidate.getByRole("link", { name: "Candidate checks" }).click();
   await candidateChecks;
-  const refspec = page.getByRole("textbox", {
-    name: "GitHub Actions mirror refspec",
-  });
-  await expect(refspec).toHaveValue(`${commit}:${mirror}`);
   await expect(
     page.getByRole("heading", { name: "No checks have been reported" }),
   ).toBeVisible();
@@ -90,7 +84,6 @@ test("candidate checks use the prepared merge SHA and recover the original prepa
   await expect(candidate.getByRole("status")).toContainText(
     "Prepare a new candidate",
   );
-  await expect(refspec).toBeHidden();
 });
 
 for (const method of ["merge_commit", "squash"] as const) {
@@ -164,7 +157,6 @@ for (const method of ["merge_commit", "squash"] as const) {
               method,
               ref_name: "refs/crab/merge-queue/1",
               current: true,
-              mirror_ref: null,
               can_remove: true,
               promotion: "ready",
               required_checks: [
@@ -242,51 +234,3 @@ for (const method of ["merge_commit", "squash"] as const) {
     await expect(history).toContainText("ci/tested-merge");
   });
 }
-
-test("candidate checks link to the automatically dispatched run", async ({
-  page,
-}) => {
-  const fixture = await mockPullRequest(page);
-  const pull = fixture.pull();
-  const root = "/api/repos/team/project/pulls/1";
-  const commit = "d".repeat(40);
-  const url = "https://github.com/example/mirror/actions/runs/456789";
-  let started = false;
-  await page.route(
-    (address) => address.pathname === `${root}/merge-candidate`,
-    (route) =>
-      route.fulfill({
-        json: {
-          preview: null,
-          candidate: {
-            commit,
-            base_oid: pull.base_oid,
-            head_oid: pull.head_oid,
-            ref_name: "refs/crab/merge-queue/1",
-            current: true,
-            mirror_ref: null,
-            can_remove: false,
-            dispatches: [
-              {
-                id: "ci",
-                name: "ci/test",
-                state: started ? "started" : "starting",
-                url: started ? url : null,
-              },
-            ],
-          },
-        },
-      }),
-  );
-  await page.goto("/team/project/pull/1/checks");
-  const candidate = page.getByRole("region", { name: "Merge candidate" });
-  await candidate.getByRole("link", { name: "Candidate checks" }).click();
-  await expect(candidate).toContainText(
-    "Waiting for GitHub to confirm the run.",
-  );
-  started = true;
-  await page.reload();
-  await expect(
-    candidate.getByRole("link", { name: "Open GitHub Actions run" }),
-  ).toHaveAttribute("href", url);
-});

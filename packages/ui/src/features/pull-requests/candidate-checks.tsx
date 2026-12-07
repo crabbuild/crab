@@ -30,14 +30,7 @@ interface Candidate {
   grouped?: boolean;
   ref_name: string;
   current: boolean;
-  mirror_ref: string | null;
   can_remove: boolean;
-  dispatches?: Array<{
-    id: string;
-    name: string;
-    state: "started" | "failed" | "starting";
-    url: string | null;
-  }>;
   required_checks?: PullRequest["merge_requirements"]["checks"];
   promotion:
     | "ready"
@@ -105,10 +98,7 @@ function ActiveChecks({
             (candidate?.current &&
               (candidate.promotion === "checks_pending" ||
                 candidate.promotion === "pull_blocked" ||
-                waitingForChecks(candidate.required_checks ?? []) ||
-                candidate.dispatches?.some(
-                  (run) => run.state !== "failed" && !run.url,
-                )))
+                waitingForChecks(candidate.required_checks ?? [])))
               ? 5_000
               : showCandidate
                 ? 15_000
@@ -357,31 +347,6 @@ function ActiveChecks({
               </div>
             </div>
           )}
-          {showCandidate && !!candidate?.dispatches?.length && (
-            <ul className="grid gap-2" aria-label="Automatic workflow runs">
-              {candidate.dispatches.map((dispatch) => (
-                <li key={dispatch.id} className="flex flex-wrap gap-x-2">
-                  <span className="font-medium">{dispatch.name}</span>
-                  {dispatch.url ? (
-                    <a
-                      className="underline"
-                      href={dispatch.url}
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      Open GitHub Actions run
-                    </a>
-                  ) : dispatch.state === "failed" ? (
-                    <span>
-                      Workflow could not start. Check the dispatch settings.
-                    </span>
-                  ) : (
-                    <span>Waiting for GitHub to confirm the run.</span>
-                  )}
-                </li>
-              ))}
-            </ul>
-          )}
           {candidate && (
             <>
               <p className="break-all">
@@ -463,13 +428,6 @@ function ActiveChecks({
           scopeToPull={!showCandidate && Boolean(pull.head_repository)}
           candidate={showCandidate}
           live={live && (!showCandidate || !!focused?.current)}
-          githubActionsRef={
-            focused
-              ? focused.current
-                ? focused.mirror_ref
-                : null
-              : pull.github_actions_ref
-          }
         />
       )}
     </>

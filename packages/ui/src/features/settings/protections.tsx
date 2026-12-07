@@ -667,10 +667,7 @@ export function BranchProtectionSettings({
                               })
                             }
                           />
-                          {item.name} ·{" "}
-                          {item.pipeline
-                            ? providerName(item.provider)
-                            : `workflow ${item.workflow}`}
+                          {item.name} · {providerName(item.provider)}
                         </label>
                       ))}
                       {integrations

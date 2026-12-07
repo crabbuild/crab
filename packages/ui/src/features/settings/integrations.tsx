@@ -8,26 +8,15 @@ import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
 import { providerName, type IntegrationProvider } from "@/lib/integrations";
-import { IntegrationDeliveries } from "./integration-deliveries";
+import { IntegrationRuns } from "./integration-runs";
 
 export interface Connection {
   id: string;
   name: string;
   provider: IntegrationProvider;
   credential_version: string;
-  github_repository?: number;
-  workflow?: number;
-  app_managed?: boolean;
-  app_bound?: boolean;
-  url?: string;
-  dispatch?: {
-    id: string;
-    repository: string;
-    installation: number;
-    branch: string;
-  } | null;
-  // Present when Crab starts and polls an operator-authorized pipeline.
-  pipeline?: {
+  // Crab starts and polls this operator-authorized pipeline.
+  pipeline: {
     binding: string;
     label: string | null;
     reviewer: IntegrationProvider | null;
@@ -49,19 +38,11 @@ export interface Connections {
 
 interface Credentials {
   connection: Connection;
-  secret?: string;
-  fetch_token?: string;
-  review_token?: string;
+  ci_token: string;
+  review_token: string | null;
 }
 
-export function connectionSource({
-  provider,
-  pipeline,
-  github_repository,
-  workflow,
-}: Connection) {
-  if (!pipeline)
-    return `GitHub repository ${github_repository} · workflow ${workflow}`;
+export function connectionSource({ provider, pipeline }: Connection) {
   const source = `${providerName(provider)} · ${pipeline.label ?? "pipeline unavailable"}`;
   return pipeline.reviewer
     ? `${source} · ${providerName(pipeline.reviewer)} review`
@@ -83,7 +64,6 @@ export function IntegrationSettings({
   const receipt = useSubmission();
   const [credentials, setCredentials] = useState<Credentials>();
   const [confirmation, setConfirmation] = useState<Confirmation>();
-  const [dispatchConnection, setDispatchConnection] = useState<string>();
   const [copied, setCopied] = useState("");
   const [copyError, setCopyError] = useState("");
 
@@ -96,13 +76,7 @@ export function IntegrationSettings({
       change,
     );
     if (!result) return false;
-    setCredentials(
-      "connection" in result &&
-        (result.secret || result.fetch_token || result.connection.app_managed)
-        ? result
-        : undefined,
-    );
-    setDispatchConnection(undefined);
+    setCredentials("connection" in result ? result : undefined);
     setConfirmation(undefined);
     connections.retry();
     return true;
@@ -131,7 +105,7 @@ export function IntegrationSettings({
     }
   }
 
-  const reviewer = credentials?.connection.pipeline?.reviewer;
+  const reviewer = credentials?.connection.pipeline.reviewer;
   return (
     <section className="settings-content" aria-labelledby="integrations-title">
       <div className="settings-title">
@@ -143,66 +117,24 @@ export function IntegrationSettings({
       {credentials && (
         <section
           className="settings-section grid gap-4 p-4"
-          aria-labelledby="webhook-credentials"
+          aria-labelledby="ci-credentials"
         >
-          <h3 id="webhook-credentials" className="font-semibold">
+          <h3 id="ci-credentials" className="font-semibold">
             Configure {credentials.connection.name}
           </h3>
-          {credentials.secret && (
-            <p className="text-sm text-muted-foreground">
-              Use this URL and secret in a private GitHub App with read-only
-              Actions permissions. Subscribe to Workflow run and install the app
-              on the source repository. Fork pull requests show the Git refspec
-              for mirroring their current commit in the Checks tab.
-            </p>
-          )}
-          {credentials.connection.app_managed && (
-            <p className="text-sm text-muted-foreground">
-              This workflow receives reports through the server’s GitHub App.
-              The server operator manages its webhook secret.
-            </p>
-          )}
-          {credentials.connection.pipeline && (
-            <p className="text-sm text-muted-foreground">
-              Save the checkout token as <code>CRAB_CI_READ_TOKEN</code>
-              {credentials.review_token && (
-                <>
-                  {" "}
-                  and the review token as <code>CRAB_REVIEW_TOKEN</code>
-                </>
-              )}
-              . Use these secrets in trusted{" "}
-              {providerName(credentials.connection.provider)} steps.
-            </p>
-          )}
-          {credentials.fetch_token && !credentials.connection.pipeline && (
-            <p className="text-sm text-muted-foreground">
-              Save the queue checkout token as{" "}
-              <code>CRAB_QUEUE_READ_TOKEN</code> in the connected GitHub
-              repository.
-            </p>
-          )}
+          <p className="text-sm text-muted-foreground">
+            Save the CI token as <code>CRAB_CI_TOKEN</code>
+            {credentials.review_token && (
+              <>
+                {" "}
+                and the review token as <code>CRAB_REVIEW_TOKEN</code>
+              </>
+            )}
+            . Use these secrets in trusted{" "}
+            {providerName(credentials.connection.provider)} steps.
+          </p>
           {[
-            {
-              id: "ci-url",
-              label: "Webhook URL",
-              value:
-                credentials.secret || credentials.connection.app_managed
-                  ? credentials.connection.url
-                  : undefined,
-            },
-            {
-              id: "ci-secret",
-              label: "Webhook secret",
-              value: credentials.secret,
-            },
-            {
-              id: "ci-fetch-token",
-              label: credentials.connection.pipeline
-                ? "Checkout token"
-                : "Queue checkout token",
-              value: credentials.fetch_token,
-            },
+            { id: "ci-token", label: "CI token", value: credentials.ci_token },
             {
               id: "ci-review-token",
               label: `${reviewer ? providerName(reviewer) : "Review"} reporting token`,
@@ -261,10 +193,7 @@ export function IntegrationSettings({
             <header>
               <div>
                 <h3 id="ci-connections-title">CI connections</h3>
-                <p>
-                  Connect a GitHub Actions workflow or a pipeline authorized by
-                  the server operator.
-                </p>
+                <p>Connect a pipeline the server operator authorized.</p>
               </div>
             </header>
             {!available ? (
@@ -273,18 +202,15 @@ export function IntegrationSettings({
                 server.
               </p>
             ) : !repo.archived ? (
-              <>
-                <ConnectForm pending={mutation.pending} onConnect={edit} />
-                <PipelineForm
-                  options={pipelines.filter(
-                    ({ id }) =>
-                      !items.some((item) => item.pipeline?.binding === id),
-                  )}
-                  reviewers={reviewers}
-                  pending={mutation.pending}
-                  onConnect={edit}
-                />
-              </>
+              <PipelineForm
+                options={pipelines.filter(
+                  ({ id }) =>
+                    !items.some((item) => item.pipeline.binding === id),
+                )}
+                reviewers={reviewers}
+                pending={mutation.pending}
+                onConnect={edit}
+              />
             ) : null}
             {items.length ? (
               <ul className="divide-y border-t">
@@ -298,66 +224,27 @@ export function IntegrationSettings({
                         <p className="text-sm text-muted-foreground">
                           {connectionSource(connection)}
                         </p>
-                        {connection.app_managed && (
-                          <p className="text-sm text-muted-foreground">
-                            {connection.app_bound
-                              ? "Managed by the server GitHub App"
-                              : "Server GitHub App binding unavailable"}
-                          </p>
-                        )}
-                        {connection.dispatch && (
-                          <p className="text-sm text-muted-foreground">
-                            Queue dispatch on {connection.dispatch.repository} ·{" "}
-                            {connection.dispatch.branch}
-                          </p>
-                        )}
                       </div>
                       <div className="flex flex-wrap gap-2">
-                        <IntegrationDeliveries
+                        <IntegrationRuns
                           repo={repo}
                           connection={connection}
                           csrf={csrf}
                         />
-                        {(connection.app_bound || connection.dispatch) &&
-                          !repo.archived && (
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              disabled={mutation.pending}
-                              onClick={() => {
-                                setConfirmation(undefined);
-                                setDispatchConnection(connection.id);
-                              }}
-                            >
-                              {connection.dispatch
-                                ? "Edit queue dispatch"
-                                : "Set up queue dispatch"}
-                            </Button>
-                          )}
-                        {(!connection.app_managed || connection.dispatch) && (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={mutation.pending || !available}
-                            aria-label={
-                              connection.app_managed
-                                ? `Rotate queue checkout token for ${connection.name}`
-                                : `Rotate secret for ${connection.name}`
-                            }
-                            onClick={() =>
-                              setConfirmation({
-                                connection,
-                                kind: "rotate",
-                              })
-                            }
-                          >
-                            {connection.app_managed
-                              ? "Rotate queue checkout token"
-                              : connection.pipeline
-                                ? "Rotate credentials"
-                                : "Rotate secret"}
-                          </Button>
-                        )}
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={mutation.pending || !available}
+                          aria-label={`Rotate credentials for ${connection.name}`}
+                          onClick={() =>
+                            setConfirmation({
+                              connection,
+                              kind: "rotate",
+                            })
+                          }
+                        >
+                          Rotate credentials
+                        </Button>
                         <Button
                           size="sm"
                           variant="outline"
@@ -374,16 +261,6 @@ export function IntegrationSettings({
                         </Button>
                       </div>
                     </div>
-                    {dispatchConnection === connection.id && (
-                      <DispatchForm
-                        key={connection.id}
-                        connection={connection}
-                        available={!!connection.app_bound}
-                        pending={mutation.pending}
-                        onSave={edit}
-                        onCancel={() => setDispatchConnection(undefined)}
-                      />
-                    )}
                     {confirmation?.connection.id === connection.id && (
                       <div
                         className="grid gap-2 rounded-md border bg-muted/50 p-3"
@@ -392,11 +269,7 @@ export function IntegrationSettings({
                       >
                         <p className="text-sm">
                           {confirmation.kind === "rotate"
-                            ? confirmation.connection.pipeline
-                              ? `Update the ${providerName(confirmation.connection.provider)} secrets after rotating.`
-                              : confirmation.connection.app_managed
-                                ? "Update the workflow’s checkout secret after rotating."
-                                : "Update the GitHub App with the new secret after rotating."
+                            ? `Update the ${providerName(confirmation.connection.provider)} secrets after rotating.`
                             : "Branch rules that require this connection will block merges until the rule is updated."}
                         </p>
                         <div className="flex flex-wrap gap-2">
@@ -440,134 +313,6 @@ export function IntegrationSettings({
   );
 }
 
-function DispatchForm({
-  connection,
-  available,
-  pending,
-  onSave,
-  onCancel,
-}: {
-  connection: Connection;
-  available: boolean;
-  pending: boolean;
-  onSave: (change: object) => Promise<boolean>;
-  onCancel: () => void;
-}) {
-  const [repository, setRepository] = useState(
-    connection.dispatch?.repository ?? "",
-  );
-  const [branch, setBranch] = useState(connection.dispatch?.branch ?? "");
-  const [installation, setInstallation] = useState(
-    String(connection.dispatch?.installation ?? ""),
-  );
-  const submission = useSubmission();
-
-  function edit(dispatch: NonNullable<Connection["dispatch"]> | null) {
-    void onSave({
-      kind: "dispatch",
-      id: connection.id,
-      expected: connection.credential_version,
-      previous: connection.dispatch?.id ?? null,
-      dispatch,
-    });
-  }
-
-  return (
-    <form
-      className="grid gap-3 rounded-md border p-3"
-      aria-label="Automatic queue dispatch"
-      onSubmit={(event) => {
-        event.preventDefault();
-        const config = {
-          repository: repository.trim(),
-          branch: branch.trim(),
-          installation: Number(installation),
-        };
-        edit({ ...config, id: submission(config) });
-      }}
-    >
-      <p className="text-sm text-muted-foreground">
-        Start this required workflow when a merge candidate reaches the front of
-        the queue. Use a trusted workflow branch on the installed GitHub App
-        repository.
-      </p>
-      <Field>
-        <FieldLabel htmlFor="queue-dispatch-repository">
-          GitHub owner and repository
-        </FieldLabel>
-        <Input
-          id="queue-dispatch-repository"
-          required
-          value={repository}
-          onChange={(event) => setRepository(event.target.value)}
-          placeholder="owner/repository"
-          disabled={pending || !available}
-        />
-      </Field>
-      <Field>
-        <FieldLabel htmlFor="queue-dispatch-installation">
-          GitHub App installation ID
-        </FieldLabel>
-        <Input
-          id="queue-dispatch-installation"
-          required
-          inputMode="numeric"
-          pattern="[0-9]+"
-          value={installation}
-          onChange={(event) => setInstallation(event.target.value)}
-          disabled={pending || !available}
-        />
-      </Field>
-      <Field>
-        <FieldLabel htmlFor="queue-dispatch-branch">
-          GitHub workflow branch
-        </FieldLabel>
-        <Input
-          id="queue-dispatch-branch"
-          required
-          value={branch}
-          onChange={(event) => setBranch(event.target.value)}
-          disabled={pending || !available}
-        />
-      </Field>
-      <div className="flex flex-wrap gap-2">
-        <Button
-          type="submit"
-          size="sm"
-          disabled={
-            !available ||
-            pending ||
-            !Number.isSafeInteger(Number(installation)) ||
-            Number(installation) <= 0
-          }
-        >
-          Save queue dispatch
-        </Button>
-        {connection.dispatch && (
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={pending}
-            onClick={() => edit(null)}
-          >
-            Disable queue dispatch
-          </Button>
-        )}
-        <Button
-          type="button"
-          size="sm"
-          variant="ghost"
-          disabled={pending}
-          onClick={onCancel}
-        >
-          Cancel
-        </Button>
-      </div>
-    </form>
-  );
-}
-
 function PipelineForm({
   options,
   reviewers,
@@ -591,7 +336,7 @@ function PipelineForm({
     event.preventDefault();
     if (!option) return;
     const change = {
-      kind: "connect_pipeline",
+      kind: "connect",
       name: name.trim(),
       pipeline: {
         provider: option.provider,
@@ -668,87 +413,6 @@ function PipelineForm({
         disabled={pending || !option || !name.trim()}
       >
         Connect pipeline
-      </Button>
-    </form>
-  );
-}
-
-function ConnectForm({
-  pending,
-  onConnect,
-}: {
-  pending: boolean;
-  onConnect: (change: object) => Promise<boolean>;
-}) {
-  const submission = useSubmission();
-  const [name, setName] = useState("");
-  const [repository, setRepository] = useState("");
-  const [workflow, setWorkflow] = useState("");
-  const validId = (value: string) =>
-    /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
-  const valid = name.trim() !== "" && validId(repository) && validId(workflow);
-  function submit(event: FormEvent) {
-    event.preventDefault();
-    if (!valid || pending) return;
-    const input = {
-      kind: "connect",
-      name: name.trim(),
-      github_repository: Number(repository),
-      workflow: Number(workflow),
-    };
-    void onConnect({ ...input, id: submission(input) });
-  }
-
-  return (
-    <form
-      aria-label="Connect GitHub workflow"
-      className="grid gap-3 p-4 sm:grid-cols-2"
-      onSubmit={submit}
-    >
-      <Field className="sm:col-span-2">
-        <FieldLabel htmlFor="ci-check">Check name</FieldLabel>
-        <Input
-          id="ci-check"
-          value={name}
-          onChange={(event) => setName(event.target.value)}
-          required
-          maxLength={100}
-          disabled={pending}
-        />
-      </Field>
-      <Field>
-        <FieldLabel htmlFor="ci-repository">GitHub repository ID</FieldLabel>
-        <Input
-          id="ci-repository"
-          inputMode="numeric"
-          value={repository}
-          onChange={(event) => setRepository(event.target.value)}
-          required
-          pattern="[1-9][0-9]*"
-          maxLength={16}
-          disabled={pending}
-        />
-      </Field>
-      <Field>
-        <FieldLabel htmlFor="ci-workflow">GitHub workflow ID</FieldLabel>
-        <Input
-          id="ci-workflow"
-          inputMode="numeric"
-          value={workflow}
-          onChange={(event) => setWorkflow(event.target.value)}
-          required
-          pattern="[1-9][0-9]*"
-          maxLength={16}
-          disabled={pending}
-        />
-      </Field>
-      <Button
-        type="submit"
-        size="sm"
-        className="w-fit"
-        disabled={!valid || pending}
-      >
-        Connect workflow
       </Button>
     </form>
   );

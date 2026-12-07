@@ -67,7 +67,6 @@ export interface PullRequest extends PullSummary {
   can_change_base?: boolean;
   head_oid: string;
   head_repository?: { id: string; owner: string; name: string } | null;
-  github_actions_ref?: string | null;
   original_base_oid: string | null;
   original_head_oid: string | null;
   can_manage: boolean;

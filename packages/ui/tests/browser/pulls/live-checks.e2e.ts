@@ -175,7 +175,6 @@ test("a queued Checks tab follows the current candidate as it is rebuilt", async
                 head_oid: pull.head_oid,
                 ref_name: "refs/crab/merge-queue/1",
                 current: true,
-                mirror_ref: null,
                 can_remove: false,
                 required_checks: [
                   {
