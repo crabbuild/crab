@@ -47,6 +47,10 @@ pub(crate) struct Repository {
     pub(crate) identity: RepositoryIdentity,
     pinned: Mutex<Option<PinnedRepository>>,
     pub(crate) projection_source: Mutex<Option<crate::repository::projection::CachedSource>>,
+    /// Source tokens the code-search and dataset followers finished. A catalog
+    /// change installs a new repository object, so its followers start over.
+    pub(crate) code_index_source: Mutex<Option<String>>,
+    pub(crate) dataset_source: Mutex<Option<String>>,
     maintenance: Mutex<MaintenanceState>,
     pub(crate) integrity: crate::integrity::Status,
 }
@@ -157,6 +161,8 @@ impl Repository {
             identity,
             pinned: Mutex::new(None),
             projection_source: Mutex::new(None),
+            code_index_source: Mutex::new(None),
+            dataset_source: Mutex::new(None),
             maintenance: Mutex::new(MaintenanceState::default()),
             integrity: crate::integrity::Status::default(),
         }
@@ -458,12 +464,22 @@ impl Repository {
             biased;
             () = cancellation.cancelled() => Err(crab_remote_git::Error::Cancelled.into()),
             result = async {
-                let root = crab_metadata::capsule_protocol::load_root(&self.layout)
-                    .await
-                    .map_err(|source| crate::Error::Settings { source: Box::new(source) })?;
-                let activity = crab_read::capsule_protocol::read_activity_from_root(&self.layout, &root).await?;
-                let indexes = crate::repository::projection::load_browse_indexes(&self.layout).await?
-                    .filter(|value| value.state_digest() == activity.state_digest());
+                let activity = async {
+                    let root = crab_metadata::capsule_protocol::load_root(&self.layout)
+                        .await
+                        .map_err(|source| crate::Error::Settings { source: Box::new(source) })?;
+                    Ok::<_, crate::Error>(
+                        crab_read::capsule_protocol::read_activity_from_root(&self.layout, &root).await?,
+                    )
+                };
+                // The index record names its own state digest, so it needs no
+                // root ordering; overlap its GET with ref capture to save a
+                // round trip on every probe.
+                let (activity, indexes) = tokio::try_join!(
+                    activity,
+                    crate::repository::projection::load_browse_indexes(&self.layout),
+                )?;
+                let indexes = indexes.filter(|value| value.state_digest() == activity.state_digest());
                 Ok((activity, indexes))
             } => result,
         }
@@ -474,15 +490,49 @@ impl Repository {
         server: &Server,
         cancellation: &CancellationToken,
     ) -> Result<BrowseRepository> {
+        self.open_within(server, BROWSE_PROBE_INTERVAL, cancellation)
+            .await
+    }
+
+    /// Reuse a snapshot that a probe verified within `window`, else probe origin.
+    pub(crate) async fn open_within(
+        &self,
+        server: &Server,
+        window: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<BrowseRepository> {
         self.open_pinned(
             &self.layout,
             &self.identity,
             &self.pinned,
             server,
             cancellation,
-            true,
+            window,
         )
         .await
+    }
+
+    /// Return the snapshot the latest probe verified, probing only when none is current.
+    ///
+    /// Background index followers use this instead of probing every repository
+    /// on their own cadence; each probe costs ref-head LISTs. The projection
+    /// sweep and foreground reads keep the snapshot fresh, and pushes or
+    /// maintenance clear `checked` so a follower probes before trusting it.
+    pub(crate) async fn observed(
+        &self,
+        server: &Server,
+        cancellation: &CancellationToken,
+    ) -> Result<BrowseRepository> {
+        let pinned = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(crab_remote_git::Error::Cancelled.into()),
+            pinned = self.pinned.lock() => pinned,
+        };
+        if let Some(cached) = pinned.as_ref().filter(|cached| cached.checked.is_some()) {
+            return Ok(cached.opened.clone());
+        }
+        drop(pinned);
+        self.open(server, cancellation).await
     }
 
     pub(crate) async fn revalidate(
@@ -499,7 +549,7 @@ impl Repository {
             &self.pinned,
             server,
             cancellation,
-            false,
+            Duration::ZERO,
         )
         .await
     }
@@ -522,7 +572,7 @@ impl Repository {
             &reader.pinned,
             server,
             cancellation,
-            true,
+            BROWSE_PROBE_INTERVAL,
         )
         .await
     }
@@ -540,7 +590,7 @@ impl Repository {
         pinned: &Mutex<Option<PinnedRepository>>,
         server: &Server,
         cancellation: &CancellationToken,
-        reuse_recent: bool,
+        reuse: Duration,
     ) -> Result<BrowseRepository> {
         let requested_at = Instant::now();
         let mut pinned = tokio::select! {
@@ -552,10 +602,10 @@ impl Repository {
         if let Some(cached) = pinned.as_mut() {
             // A probe must start after a queued call to cover ref and index
             // changes that could predate that call.
-            if cached.checked.is_some_and(|checked| {
-                checked > requested_at
-                    || (reuse_recent && checked.elapsed() < BROWSE_PROBE_INTERVAL)
-            }) {
+            if cached
+                .checked
+                .is_some_and(|checked| checked > requested_at || checked.elapsed() < reuse)
+            {
                 return Ok(cached.opened.clone());
             }
             // Ref CAS can advance without a root ETag change; derived indexes

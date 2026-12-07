@@ -157,7 +157,23 @@ pub(crate) async fn current_source(
     server: &crate::server::Server,
     cancellation: &CancellationToken,
 ) -> crate::Result<projection::SourceIdentity> {
-    let opened = repository.open(server, cancellation).await?;
+    current_source_within(
+        repository,
+        server,
+        crate::repository::BROWSE_PROBE_INTERVAL,
+        cancellation,
+    )
+    .await
+}
+
+/// Validate the source of a snapshot verified within `window`, probing when it is older.
+pub(crate) async fn current_source_within(
+    repository: &crate::repository::Repository,
+    server: &crate::server::Server,
+    window: std::time::Duration,
+    cancellation: &CancellationToken,
+) -> crate::Result<projection::SourceIdentity> {
+    let opened = repository.open_within(server, window, cancellation).await?;
     validate_source(repository, &opened.source, cancellation).await?;
     Ok(opened.source)
 }
@@ -789,21 +805,27 @@ async fn read_snapshot(
 pub(crate) async fn open_view(
     layout: &StoreLayout<Store>,
 ) -> crate::Result<crab_read::capsule_protocol::CapsuleRepositoryView> {
-    let root = crab_metadata::capsule_protocol::load_root(layout)
-        .await
-        .map_err(metadata_error)?;
-    // Origin-backed readers need complete visibility controls, while Git pack
-    // bodies remain in their authenticated sources for bounded range reads.
-    let view = crab_read::capsule_protocol::open_git_view_from_root(
-        layout,
-        root,
-        crab_read::capsule_protocol::CapsuleReadLimits {
-            max_capsule_bytes: 2 * 1024 * 1024 * 1024,
-            max_frontier_bytes: 2 * 1024 * 1024 * 1024,
-        },
-    )
-    .await?;
-    let indexes = load_browse_indexes(layout).await?;
+    let view = async {
+        let root = crab_metadata::capsule_protocol::load_root(layout)
+            .await
+            .map_err(metadata_error)?;
+        // Origin-backed readers need complete visibility controls, while Git pack
+        // bodies remain in their authenticated sources for bounded range reads.
+        Ok::<_, crate::Error>(
+            crab_read::capsule_protocol::open_git_view_from_root(
+                layout,
+                root,
+                crab_read::capsule_protocol::CapsuleReadLimits {
+                    max_capsule_bytes: 2 * 1024 * 1024 * 1024,
+                    max_frontier_bytes: 2 * 1024 * 1024 * 1024,
+                },
+            )
+            .await?,
+        )
+    };
+    // `with_browse_indexes` keeps only a record naming the view's state
+    // digest, so its GET can overlap the root and visibility reads.
+    let (view, indexes) = tokio::try_join!(view, load_browse_indexes(layout))?;
     Ok(view.with_browse_indexes(indexes))
 }
 
