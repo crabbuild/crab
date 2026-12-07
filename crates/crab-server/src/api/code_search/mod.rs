@@ -292,7 +292,9 @@ async fn scan_repository(
     window: Window<'_>,
     cancellation: &CancellationToken,
 ) -> Result<Scan, ApiError> {
-    let opened = repo.revalidate(server, cancellation).await?;
+    // Search responses carry no validator a browser could revalidate, so they
+    // share the browse probe window instead of probing origin per repository.
+    let opened = repo.open(server, cancellation).await?;
     let repository = &opened.git;
     // The repository runtime can outlive a symbolic HEAD change. Use the
     // freshly pinned refs to decide whether an explicit branch uses the index.
