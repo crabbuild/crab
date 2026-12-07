@@ -23,11 +23,11 @@ What runs:
 - **Table storage** (`crates/crab-server/src/s3/tables.rs`). The bucket
   `<repository id>--tables` on the S3 listener holds keys
   `<table uuid>/<path>`, stored at `StoreLayout::table_path`. Writes are
-  create-only single requests of up to 64 MiB: an identical retry succeeds and
-  other bytes answer 412. Reads support ranges and conditions, and
-  `ListObjectsV2` lists keys. Deletes, copies, and multipart uploads are
-  refused. Writes need a write-scoped key with write access to a repository
-  that is neither archived nor a mirror.
+  create-only, in one request or a multipart upload, and a file is at most
+  64 MiB: an identical retry succeeds and other bytes answer 412. Reads
+  support ranges and conditions, and `ListObjectsV2` lists keys. Deletes and
+  copies are refused. Writes need a write-scoped key with write access to a
+  repository that is neither archived nor a mirror.
 - **Catalog** (`crates/crab-server/src/iceberg/`). The REST routes under
   `/api/iceberg/v1` on the public listener, signed with SigV4 and an S3 access
   key (`crates/crab-server/src/auth/s3_keys/sigv4/`): configuration,
@@ -49,8 +49,9 @@ Not yet:
   and it fails with 409 when the first one landed.
 - Branch turns hold within the owning server process only.
 - Cleanup. Unreferenced table files and superseded metadata stay in storage.
-- Multipart uploads, so a file over 64 MiB fails. PyArrow sends smaller files
-  in one request.
+- Files over 64 MiB. Completing a multipart upload reads its parts into
+  memory; the multipart path Milestone 1 compares is not chosen. Writers keep
+  `write.target-file-size-bytes` at or below 67108864.
 - Pull request table diffs, the merge check for pointers into another
   repository's table storage, metrics, and audit events. A pointer into
   another repository's storage, such as a fork's, makes its table unavailable

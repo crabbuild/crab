@@ -3,12 +3,24 @@
 
 Needs a crab-server that serves `[s3]`, a repository with the branch already
 pushed, and an S3 access key from the account's settings. Install the client
-with `pip install "pyiceberg[pyarrow]>=0.9"`, then run:
+with `pip install "pyiceberg[pyarrow,rest-sigv4]>=0.12"`, then run:
 
     export AWS_ACCESS_KEY_ID=CRAB... AWS_SECRET_ACCESS_KEY=...
     python3 crates/crab-server/tests/demo_iceberg.py \
         --server http://127.0.0.1:8080 --s3 http://127.0.0.1:9000 \
         --warehouse acme/datasets/iceberg-demo
+
+To try it without a deployment, build `packages/ui`, then serve a catalog
+from memory in another terminal:
+
+    export CRAB_ICEBERG_DEMO_DIR="$(mktemp -d)"
+    RUST_MIN_STACK=8388608 cargo test -p crab-server --lib -- \
+        --ignored --exact iceberg::tests::demo_server --nocapture
+
+Once it prints its settings file, export it here with
+`set -a; . "$CRAB_ICEBERG_DEMO_DIR/server.env"; set +a` and run this script
+with `--server "$SERVER" --s3 "$S3" --warehouse team/private/iceberg-demo`.
+Interrupt the server to list the branch's commits.
 
 Every catalog change below is one Git commit on the branch. Table pointers
 are files under `.iceberg/`, and table files live in the repository's table
@@ -16,6 +28,7 @@ storage bucket, `s3://<repository id>--tables/`.
 """
 
 import argparse
+import logging
 import os
 
 import pyarrow as pa
@@ -69,12 +82,17 @@ def main():
     print(f"Rows now: {table.scan().to_arrow().num_rows}")
     print(f"Rows at snapshot {first}: {table.scan(snapshot_id=first).to_arrow().num_rows}")
 
-    # A writer holding an older version must reload before it commits.
+    # A writer holding an older version cannot replace the newer one: Crab
+    # answers 409, and PyIceberg reloads the table and retries. PyIceberg
+    # then deletes the files of the refused attempt, which table storage
+    # refuses, so they stay until cleanup exists.
+    logging.getLogger("pyiceberg.table.update.snapshot").setLevel(logging.ERROR)
     stale = tables.load_table("demo.events")
     table.append(rows((4, "refund")))
     try:
         stale.append(rows((5, "late")))
-        print("The stale append landed after the client retried it")
+        rows_now = stale.scan().to_arrow().num_rows
+        print(f"The stale append was refused, then retried on the new version: {rows_now} rows")
     except CommitFailedException as error:
         print(f"The stale append was refused: {error}")
 

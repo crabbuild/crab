@@ -399,7 +399,7 @@ submissions before HTTP effects.
 | `s3_gateway` | When configured, `serve` hosts `crab_s3_gateway::serve_until` in its lifecycle. The gateway keeps its own listeners, catalog, credentials, limits, and drain. Its repositories are not catalog repositories. |
 | `src/s3/` | With `[s3]`, `serve` runs this S3 protocol adapter for catalog repositories. Bucket = owner, key = `<repository>/<ref>/<path>`, in the gateway's grammar (`crab_s3_gateway::{namespace, protocol}`). |
 | `.crab/http-server/v1/s3-uploads` | Multipart upload state, in the storage root. |
-| `src/s3/tables.rs` | Iceberg table storage: bucket `<repository id>--tables`, keys `<table uuid>/<path>` at `StoreLayout::table_path`. Create-only writes, reads, and listing; refuses deletes, copies, and multipart uploads. |
+| `src/s3/tables.rs` | Iceberg table storage: bucket `<repository id>--tables`, keys `<table uuid>/<path>` at `StoreLayout::table_path`. Create-only writes of at most 64 MiB, in one request or a multipart upload; reads and listing; refuses deletes and copies. |
 | `src/iceberg/` | Iceberg REST catalog at `/api/iceberg/v1`, served with `[s3]`. Namespaces and table pointers live under `.iceberg/` in the warehouse ref. Design and preview gaps: `crab/docs/architecture/iceberg-tables.md`. |
 | `auth/s3_keys/sigv4/` | SigV4 verification of catalog requests with S3 access keys, under any signing name. |
 | `app::Membership::s3_access` | How admission reads an organization's `s3_access` repository policy. An organization turns S3 off with it. |

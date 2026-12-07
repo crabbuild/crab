@@ -3,10 +3,11 @@
 //!
 //! Table files live outside Git, below `tables/` in the repository's
 //! storage, and catalog commits point at them (`src/iceberg/`). Requests are
-//! admitted as catalog requests are. A key is written once by one request
-//! and never replaced or deleted here, so no ref's history loses a file it
-//! names. Nothing removes unreferenced files yet, and multipart uploads are
-//! refused, which bounds a file to [`MAX_FILE_BYTES`].
+//! admitted as catalog requests are. A key is written once, by one request
+//! or one multipart upload, and never replaced or deleted here, so no ref's
+//! history loses a file it names. Nothing removes unreferenced files yet.
+//! Each file is written whole from memory, which bounds it to
+//! [`MAX_FILE_BYTES`].
 
 use std::sync::Arc;
 
@@ -39,9 +40,9 @@ use crate::{
     repository::Repository,
 };
 
-/// The largest file one request writes. Engines upload larger files in
-/// parts, which table storage does not accept yet.
-const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// The largest table file, whether one request or a multipart upload
+/// writes it.
+pub(super) const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_KEY_BYTES: usize = 1024;
 /// The most files one listing reads before it asks for a narrower prefix.
 const MAX_LISTED: usize = 10_000;
@@ -127,12 +128,25 @@ pub(super) fn immutable() -> S3Error {
     )
 }
 
-/// The answer to a copy or multipart upload into table storage.
-pub(super) fn single_request() -> S3Error {
+/// The answer to a copy into table storage.
+pub(super) fn no_copies() -> S3Error {
     S3Error::with_message(
         S3ErrorCode::NotImplemented,
-        "Table storage accepts single-request uploads of up to 64 MiB",
+        "Table storage does not copy objects; upload each file",
     )
+}
+
+/// Writes `content` as table file `key` unless the key holds other content,
+/// and returns the stored file's ETag, which reads report too.
+async fn store_once(repository: &Repository, key: &str, content: Content) -> S3Result<String> {
+    let path = repository.layout.table_path(key);
+    repository
+        .store
+        .put_if_absent(&path, content.into_bytes().await?)
+        .await
+        .map_err(storage_error)?;
+    let meta = repository.store.head(&path).await.map_err(storage_error)?;
+    Ok(attributes(&meta)?.0)
 }
 
 impl Tenants {
@@ -280,6 +294,27 @@ impl Tenants {
         }))
     }
 
+    /// Admits a write of table file `key`, by a single request or a
+    /// multipart upload.
+    pub(super) async fn table_writer(
+        &self,
+        principal: &Principal,
+        id: Uuid,
+        key: &str,
+    ) -> S3Result<(Arc<Repository>, Principal)> {
+        let (repository, writer) = self.table_repository(principal, id).await?;
+        iceberg::writable(&self.server, &writer, &repository)
+            .await
+            .map_err(table_error)?;
+        if !table_file(key) {
+            return Err(s3_error!(
+                InvalidArgument,
+                "Table storage keys are <table uuid>/<path>"
+            ));
+        }
+        Ok((repository, writer))
+    }
+
     /// Writes a file once. Retrying the same bytes succeeds; other bytes at
     /// a written key fail.
     pub(super) async fn table_put(
@@ -288,18 +323,11 @@ impl Tenants {
         id: Uuid,
     ) -> S3Result<S3Response<PutObjectOutput>> {
         protocol::reject_put_extensions(&req.input)?;
-        let (repository, writer) = self.table_repository(&principal(&req)?, id).await?;
-        iceberg::writable(&self.server, &writer, &repository)
-            .await
-            .map_err(table_error)?;
+        let (repository, _) = self
+            .table_writer(&principal(&req)?, id, &req.input.key)
+            .await?;
         let trailers = req.trailing_headers;
         let input = req.input;
-        if !table_file(&input.key) {
-            return Err(s3_error!(
-                InvalidArgument,
-                "Table storage keys are <table uuid>/<path>"
-            ));
-        }
         if input.if_match.is_some() {
             return Err(s3_error!(NotImplemented, "Table files cannot be replaced"));
         }
@@ -316,19 +344,30 @@ impl Tenants {
         .await?;
         checksums.merge_trailers(trailers.as_ref())?;
         verify_digests(&digests, input.content_md5.as_deref(), &checksums)?;
-        let path = repository.layout.table_path(&input.key);
-        repository
-            .store
-            .put_if_absent(&path, content.into_bytes().await?)
-            .await
-            .map_err(storage_error)?;
-        // Reads report the stored object's ETag, so the write reports it too.
-        let meta = repository.store.head(&path).await.map_err(storage_error)?;
-        let (etag, _) = attributes(&meta)?;
+        let etag = store_once(&repository, &input.key, content).await?;
         Ok(S3Response::new(PutObjectOutput {
             e_tag: Some(ETag::Strong(etag)),
             ..Default::default()
         }))
+    }
+
+    /// Writes a completed multipart upload as table file `key`. The caller
+    /// has checked the parts against the upload and bounded their size.
+    pub(super) async fn table_complete(
+        &self,
+        repository: &Repository,
+        key: &str,
+        store: crab_storage::Store,
+        parts: Vec<ObjectPath>,
+        size: u64,
+        checksums: &RequestChecksums,
+    ) -> S3Result<String> {
+        let _write = Arc::clone(&self.server.iceberg.table_writes)
+            .try_acquire_owned()
+            .map_err(|_| busy())?;
+        let (content, digests) = Content::parts(store, parts, size).await?;
+        checksums.verify(&digests)?;
+        store_once(repository, key, content).await
     }
 
     /// One page of table storage keys in key order. Object storage lists

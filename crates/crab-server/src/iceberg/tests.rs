@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::tests::{
     http::Harness,
-    s3::{Key, Listener, create_key, serve, signed, signed_for, text},
+    s3::{Key, Listener, create_key, serve, signed, signed_for, text, xml_value},
 };
 
 /// A signed catalog request and its JSON answer, `Null` when empty.
@@ -323,6 +323,9 @@ async fn catalog_requests_need_a_signature_and_write_access() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 
+    // The fixture protects main: only the repository's first branch may
+    // create it, and catalog changes afterwards need a pull request.
+    let main = catalog(&h, &s3, &writer, "main").await;
     let prefix = catalog(&h, &s3, &writer, "dev").await;
     let namespaces = format!("{prefix}/namespaces");
     let namespace = json!({"namespace": ["analytics"]});
@@ -339,9 +342,6 @@ async fn catalog_requests_need_a_signature_and_write_access() {
     let (status, body) = call(&h, &reader, Method::GET, &namespaces, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    // The fixture protects main: its first write creates it, and catalog
-    // changes afterwards need a pull request like any other change.
-    let main = catalog(&h, &s3, &writer, "main").await;
     let namespaces = format!("{main}/namespaces");
     let (status, body) = call(&h, &writer, Method::POST, &namespaces, Some(namespace)).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
@@ -397,9 +397,34 @@ async fn table_storage_files_are_immutable() {
     let loose = format!("{bucket}/data/part-0.parquet");
     let (status, body) = text(signed(&h, Method::PUT, &loose, b"loose", &writer)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    let uploads = format!("{file}?uploads");
-    let (status, body) = text(signed(&h, Method::POST, &uploads, b"", &writer)).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    // PyArrow uploads every file in parts; completing an upload writes the
+    // file once, as a single request does.
+    let parted = format!("{bucket}/{table}/metadata/snap-1.avro");
+    for (content, expected) in [
+        (&b"manifest list"[..], StatusCode::OK),
+        (&b"other content"[..], StatusCode::PRECONDITION_FAILED),
+    ] {
+        let url = format!("{parted}?uploads");
+        let (status, body) = text(signed(&h, Method::POST, &url, b"", &writer)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let upload = xml_value(&body, "UploadId");
+        let url = format!("{parted}?partNumber=1&uploadId={upload}");
+        let response = signed(&h, Method::PUT, &url, content, &writer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let etag = response.headers()["etag"].to_str().unwrap().to_owned();
+        let complete = format!(
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+        );
+        let url = format!("{parted}?uploadId={upload}");
+        let (status, body) =
+            text(signed(&h, Method::POST, &url, complete.as_bytes(), &writer)).await;
+        assert_eq!(status, expected, "{body}");
+    }
+    let (status, body) = text(signed(&h, Method::GET, &parted, b"", &reader)).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "manifest list"));
 
     for (query, expected) in [
         (
@@ -419,6 +444,39 @@ async fn table_storage_files_are_immutable() {
         let (status, body) = text(signed(&h, Method::GET, &url, b"", &reader)).await;
         assert_eq!(status, StatusCode::OK, "{query}: {body}");
         assert!(body.contains(&expected), "{query}: {body}");
+    }
+    h.close().await;
+}
+
+/// Serves `tests/demo_iceberg.py` from memory until interrupted, then lists
+/// the commits it made. Creates `main` before the `iceberg-demo` warehouse
+/// branch, since only a repository's first branch may create its protected
+/// `main`, and writes both endpoints and a write key to
+/// `$CRAB_ICEBERG_DEMO_DIR/server.env`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "manual Iceberg demo server; never part of the production binary"]
+async fn demo_server() {
+    let dir = std::path::PathBuf::from(std::env::var("CRAB_ICEBERG_DEMO_DIR").unwrap());
+    let h = Harness::with_ci_key("iceberg").await;
+    let alice = h.login().await;
+    let key = create_key(&h, &alice, "write").await;
+    let s3 = serve(&h).await;
+    for branch in ["main", "iceberg-demo"] {
+        catalog(&h, &s3, &key, branch).await;
+    }
+    let settings = dir.join("server.env");
+    let env = format!(
+        "SERVER={}\nS3={}\nAWS_ACCESS_KEY_ID={}\nAWS_SECRET_ACCESS_KEY={}\n",
+        h.origin, s3.endpoint, key.id, key.secret
+    );
+    std::fs::write(&settings, env).unwrap();
+    println!("Demo settings: {}", settings.display());
+    tokio::signal::ctrl_c().await.unwrap();
+    for branch in ["iceberg-demo", "main"] {
+        println!("Commits on {branch}, newest first:");
+        for message in history(&h, &alice, branch).await {
+            println!("  {message}");
+        }
     }
     h.close().await;
 }

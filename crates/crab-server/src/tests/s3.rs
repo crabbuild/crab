@@ -206,6 +206,17 @@ fn sign(
         .body(body.to_vec())
 }
 
+/// The text of the first `<tag>` element in an S3 XML response.
+pub(crate) fn xml_value(body: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let start = body
+        .find(&open)
+        .unwrap_or_else(|| panic!("{tag} in {body}"))
+        + open.len();
+    let end = body[start..].find(&format!("</{tag}>")).unwrap() + start;
+    body[start..end].replace("&quot;", "\"")
+}
+
 pub(crate) async fn text(request: reqwest::RequestBuilder) -> (StatusCode, String) {
     let response = request.send().await.unwrap();
     let status = response.status();

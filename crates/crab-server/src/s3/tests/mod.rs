@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::tests::{
     http::Harness,
-    s3::{Key, create_key, serve, signed, signed_with, text},
+    s3::{Key, create_key, serve, signed, signed_with, text, xml_value},
 };
 
 #[cfg(unix)]
@@ -165,17 +165,6 @@ async fn members_without_write_access_cannot_publish() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert!(body.contains("AccessDenied"), "{body}");
     h.close().await;
-}
-
-/// The text of the first `<tag>` element in an S3 XML response.
-fn xml_value(body: &str, tag: &str) -> String {
-    let open = format!("<{tag}>");
-    let start = body
-        .find(&open)
-        .unwrap_or_else(|| panic!("{tag} in {body}"))
-        + open.len();
-    let end = body[start..].find(&format!("</{tag}>")).unwrap() + start;
-    body[start..end].replace("&quot;", "\"")
 }
 
 #[tokio::test(flavor = "multi_thread")]

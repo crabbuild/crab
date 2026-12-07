@@ -282,7 +282,8 @@ impl Content {
         self.xet.as_ref().map(|xet| xet.content.clone())
     }
 
-    /// The received bytes, read back from local staging if they spilled.
+    /// The received bytes, read back from local staging or stored parts.
+    /// Callers bound the size, since this holds all of it in memory.
     pub(super) async fn into_bytes(self) -> S3Result<Bytes> {
         match self.source {
             Source::Memory(bytes) => Ok(bytes),
@@ -290,7 +291,16 @@ impl Content {
                 .await
                 .map(Bytes::from)
                 .map_err(io_error),
-            Source::Parts { .. } => Err(s3_error!(InternalError, "Parts are not in memory")),
+            Source::Parts { store, paths } => {
+                let mut bytes = Vec::with_capacity(usize::try_from(self.size).unwrap_or(0));
+                let mut stream = std::pin::pin!(part_stream(*store, paths));
+                while let Some(chunk) = stream.next().await {
+                    let chunk =
+                        chunk.map_err(|_| s3_error!(InternalError, "A part could not be read"))?;
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(Bytes::from(bytes))
+            }
         }
     }
 

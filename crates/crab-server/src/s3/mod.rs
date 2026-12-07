@@ -485,7 +485,7 @@ impl S3 for Tenants {
         req: S3Request<CopyObjectInput>,
     ) -> S3Result<S3Response<CopyObjectOutput>> {
         if tables::repository(&req.input.bucket).is_some() {
-            return Err(tables::single_request());
+            return Err(tables::no_copies());
         }
         self.copy(req).await
     }
@@ -494,9 +494,6 @@ impl S3 for Tenants {
         &self,
         req: S3Request<CreateMultipartUploadInput>,
     ) -> S3Result<S3Response<CreateMultipartUploadOutput>> {
-        if tables::repository(&req.input.bucket).is_some() {
-            return Err(tables::single_request());
-        }
         self.create_multipart(req).await
     }
 
