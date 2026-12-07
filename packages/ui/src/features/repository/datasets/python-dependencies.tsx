@@ -9,7 +9,9 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 import {
+  FileCodeIcon,
   ListUnorderedIcon,
+  PackageIcon,
   PencilIcon,
   SearchIcon,
   SyncIcon,
@@ -51,6 +53,8 @@ export function PythonDependencies({
   busy,
   update,
   change,
+  error,
+  openManifest,
 }: {
   entries: Dependency[];
   versions: Record<string, string>;
@@ -58,9 +62,12 @@ export function PythonDependencies({
   busy: boolean;
   update?: DependencyUpdate;
   change: (entries: Dependency[]) => void;
+  error?: string;
+  openManifest: () => void;
 }) {
   const [value, setValue] = useState("");
   const [editing, setEditing] = useState<Dependency>();
+  const [filter, setFilter] = useState("");
   const input = useRef<HTMLInputElement>(null);
   const submitted = useRef(false);
   const id = useId();
@@ -75,6 +82,12 @@ export function PythonDependencies({
         );
   const canApply =
     candidate && candidate.requirement !== existing?.requirement && !busy;
+  const shown =
+    entries.length >= 5 && filter.trim()
+      ? entries.filter(({ requirement }) =>
+          requirement.toLowerCase().includes(filter.trim().toLowerCase()),
+        )
+      : entries;
 
   useEffect(() => {
     if (update?.state === "updated" || update?.state === "current") {
@@ -87,144 +100,235 @@ export function PythonDependencies({
   }, [update]);
 
   return (
-    <div className="space-y-3 px-2 py-3">
-      <form
-        className="space-y-1.5"
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (!candidate || !canApply) return;
-          submitted.current = true;
-          change(
-            existing
-              ? entries.map((entry) => (entry === existing ? candidate : entry))
-              : [...entries, candidate],
-          );
-        }}
-      >
-        <label htmlFor={id} className="text-xs font-medium">
-          Package requirement
-        </label>
-        <PythonPackageInput
-          input={input}
-          id={id}
-          value={value}
-          setValue={setValue}
-          disabled={busy}
-          entries={entries}
-          resolved={resolved}
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="flex min-h-9 shrink-0 items-center justify-between gap-2 border-b px-3">
+        <h3 className="text-xs font-semibold">Packages</h3>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          className="pointer-coarse:size-11"
+          aria-label="Edit pyproject.toml"
+          title="Edit pyproject.toml"
+          onClick={openManifest}
         >
-          {candidate?.name === "datasets" && (
-            <p className="text-xs text-muted-foreground">
-              Enter <code>datasets</code> to install the version compatible with
-              Pyodide’s PyArrow.
-            </p>
-          )}
-          <Button size="sm" type="submit" disabled={!canApply}>
-            {existing ? "Update package" : "Install package"}
-          </Button>
-        </PythonPackageInput>
-      </form>
-      {update?.state === "installing" && (
-        <p
-          role="status"
-          className="flex items-center gap-1.5 text-xs text-muted-foreground"
-        >
-          <Spinner /> Resolving and installing…
-        </p>
-      )}
-      {update?.state === "failed" && (
-        <div className="space-y-1.5">
+          <FileCodeIcon />
+        </Button>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+        {error && (
           <p
             role="alert"
-            className="max-h-40 overflow-auto text-xs text-destructive [overflow-wrap:anywhere]"
+            className="border-b px-3 py-2 text-xs text-destructive"
           >
-            {update.message}
+            {error}
           </p>
-          <Button
-            size="sm"
-            variant="outline"
+        )}
+        <form
+          className="space-y-1.5 border-b px-3 py-2.5"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!candidate || !canApply) return;
+            submitted.current = true;
+            change(
+              existing
+                ? entries.map((entry) =>
+                    entry === existing ? candidate : entry,
+                  )
+                : [...entries, candidate],
+            );
+          }}
+        >
+          <label htmlFor={id} className="text-xs font-medium">
+            Package requirement
+          </label>
+          <PythonPackageInput
+            input={input}
+            id={id}
+            value={value}
+            setValue={setValue}
             disabled={busy}
-            onClick={() => change(update.dependencies)}
+            entries={entries}
+            resolved={resolved}
           >
-            Retry update
-          </Button>
-        </div>
-      )}
-      {(update?.state === "updated" || update?.state === "current") && (
-        <p role="status" className="text-xs text-muted-foreground">
-          {update.state === "current"
-            ? "Packages are up to date."
-            : "Dependencies updated. A fresh Python session is ready."}
-        </p>
-      )}
-      {entries.length > 0 && (
-        <div className="space-y-1.5 border-t pt-2">
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={busy}
-            onClick={() => {
-              submitted.current = false;
-              change(entries);
-            }}
-          >
-            <SyncIcon /> Update packages
-          </Button>
-          <p className="text-xs text-muted-foreground">
-            Updates follow your saved requirements. Edit a requirement to change
-            a pinned version.
-          </p>
-          <ul aria-label="Project dependencies" className="divide-y">
-            {entries.map((entry, index) => (
-              <li
-                key={`${entry.requirement}:${index}`}
-                className="flex items-start justify-between gap-1 py-1.5"
+            {candidate?.name === "datasets" && (
+              <p className="text-xs text-muted-foreground">
+                Enter <code>datasets</code> to install the version compatible
+                with Pyodide’s PyArrow.
+              </p>
+            )}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                size="sm"
+                type="submit"
+                className="pointer-coarse:min-h-11"
+                disabled={!canApply}
               >
-                <div className="min-w-0 self-center text-xs [overflow-wrap:anywhere]">
-                  <code>{entry.requirement}</code>
-                  <p className="text-muted-foreground">
-                    {versions[entry.name]
-                      ? "Installed " + versions[entry.name]
-                      : resolved[entry.name]
-                        ? "Saved " + resolved[entry.name]
-                        : "Saved requirement"}
-                  </p>
-                </div>
-                <div className="flex shrink-0">
-                  <Button
-                    variant="ghost"
-                    size="icon-xs"
-                    disabled={busy}
-                    aria-label={`Edit ${entry.requirement}`}
-                    title={`Edit ${entry.requirement}`}
-                    onClick={() => {
-                      setEditing(entry);
-                      setValue(entry.requirement);
-                      input.current?.focus();
-                    }}
-                  >
-                    <PencilIcon />
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon-xs"
-                    disabled={busy}
-                    aria-label={`Remove ${entry.requirement}`}
-                    title={`Remove ${entry.requirement}`}
-                    onClick={() => {
-                      submitted.current = false;
-                      change(entries.filter((item) => item !== entry));
-                    }}
-                  >
-                    <XIcon />
-                  </Button>
-                </div>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-      <p className="text-xs text-muted-foreground">Pyodide {pyodide.version}</p>
+                {existing ? "Update package" : "Install package"}
+              </Button>
+              {editing && (
+                <Button
+                  size="sm"
+                  type="button"
+                  variant="ghost"
+                  className="pointer-coarse:min-h-11"
+                  disabled={busy}
+                  onClick={() => {
+                    setEditing(undefined);
+                    setValue("");
+                    input.current?.focus();
+                  }}
+                >
+                  Cancel edit
+                </Button>
+              )}
+            </div>
+          </PythonPackageInput>
+        </form>
+        {update?.state === "installing" && (
+          <p
+            role="status"
+            className="flex items-center gap-1.5 border-b px-3 py-2 text-xs text-muted-foreground"
+          >
+            <Spinner /> Resolving and installing…
+          </p>
+        )}
+        {update?.state === "failed" && (
+          <div className="space-y-1.5 border-b px-3 py-2">
+            <p
+              role="alert"
+              className="max-h-40 overflow-auto text-xs text-destructive [overflow-wrap:anywhere]"
+            >
+              {update.message}
+            </p>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => change(update.dependencies)}
+            >
+              Retry update
+            </Button>
+          </div>
+        )}
+        {(update?.state === "updated" || update?.state === "current") && (
+          <p
+            role="status"
+            className="border-b px-3 py-2 text-xs text-muted-foreground"
+          >
+            {update.state === "current"
+              ? "Packages are up to date."
+              : "Dependencies updated. A fresh Python session is ready."}
+          </p>
+        )}
+        <section aria-label="Project requirements">
+          <div className="flex min-h-9 items-center justify-between px-3">
+            <h4 className="flex items-center gap-1.5 text-xs font-semibold">
+              Project packages{" "}
+              <span className="font-normal tabular-nums text-muted-foreground">
+                {entries.length}
+              </span>
+            </h4>
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              className="pointer-coarse:size-11"
+              aria-label="Update packages"
+              title="Update packages"
+              disabled={busy || !entries.length}
+              onClick={() => {
+                submitted.current = false;
+                change(entries);
+              }}
+            >
+              <SyncIcon />
+            </Button>
+          </div>
+          {entries.length >= 5 && (
+            <div className="px-3 pb-2">
+              <Input
+                aria-label="Filter project packages"
+                placeholder="Filter project packages…"
+                value={filter}
+                onChange={(event) => setFilter(event.target.value)}
+              />
+            </div>
+          )}
+          {!entries.length && (
+            <p className="px-3 pb-3 text-xs text-muted-foreground">
+              Install a package to add it to pyproject.toml.
+            </p>
+          )}
+          {entries.length > 0 && !shown.length && (
+            <p
+              role="status"
+              className="px-3 pb-3 text-xs text-muted-foreground"
+            >
+              No matching project packages.
+            </p>
+          )}
+          {shown.length > 0 && (
+            <ul aria-label="Project dependencies" className="divide-y">
+              {shown.map((entry, index) => (
+                <li
+                  key={`${entry.requirement}:${index}`}
+                  className="flex min-w-0 items-start gap-2 px-3 py-1.5 hover:bg-muted/50"
+                >
+                  <PackageIcon
+                    aria-hidden
+                    className="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
+                  />
+                  <div className="mr-auto min-w-0 self-center text-xs [overflow-wrap:anywhere]">
+                    <code title={entry.requirement} className="font-semibold">
+                      {entry.requirement}
+                    </code>
+                    <p className="text-muted-foreground">
+                      {versions[entry.name]
+                        ? "Installed " + versions[entry.name]
+                        : resolved[entry.name]
+                          ? "Saved " + resolved[entry.name]
+                          : "Saved requirement"}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0">
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      className="pointer-coarse:size-11"
+                      disabled={busy}
+                      aria-label={`Edit ${entry.requirement}`}
+                      title={`Edit ${entry.requirement}`}
+                      onClick={() => {
+                        setEditing(entry);
+                        setValue(entry.requirement);
+                        input.current?.focus();
+                      }}
+                    >
+                      <PencilIcon />
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      className="pointer-coarse:size-11"
+                      disabled={busy}
+                      aria-label={`Remove ${entry.requirement}`}
+                      title={`Remove ${entry.requirement}`}
+                      onClick={() => {
+                        submitted.current = false;
+                        change(entries.filter((item) => item !== entry));
+                      }}
+                    >
+                      <XIcon />
+                    </Button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      </div>
+      <p className="min-h-7 shrink-0 border-t px-3 py-1 text-xs text-muted-foreground max-sm:hidden">
+        Pyodide {pyodide.version}
+      </p>
     </div>
   );
 }

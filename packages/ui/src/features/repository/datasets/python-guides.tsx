@@ -217,7 +217,9 @@ display({"text/markdown": "## Analysis complete"}, raw=True)`}
         <p>
           Use <strong>Update packages</strong> to resolve saved requirements
           again. A failed update keeps the current session. An update that
-          changes the installed environment starts a fresh session.
+          changes the installed environment starts a fresh session. Use{" "}
+          <strong>Edit pyproject.toml</strong> to open the manifest beside the
+          package list.
         </p>
       </>
     ),
@@ -248,7 +250,10 @@ display({"text/markdown": "## Analysis complete"}, raw=True)`}
         <p>
           Open the example below to create the entry file and its supporting
           modules. Run <code>examples/project_report.py</code> and inspect{" "}
-          <code>src/workbench_recipes/profile.py</code> in Files.
+          <code>src/workbench_recipes/profile.py</code> in Files. The Explorer
+          marks added and modified files. Use <strong>File actions</strong> to
+          reveal the active file after collapsing its folder or to copy its
+          repository path.
         </p>
         <h3>Commit a project</h3>
         <ol>

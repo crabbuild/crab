@@ -3273,6 +3273,57 @@ test("Data Studio opens, restores, and closes Python tabs from the project tree"
   ).toBeDisabled();
 });
 
+test("Data Studio navigates draft files and project requirements from the sidebar", async ({
+  page,
+}) => {
+  await routePythonSplit(page);
+  await page.goto("/team/project/datasets/main?panel=python");
+  const workbench = page.getByRole("region", { name: "Python workbench" });
+  const files = workbench.getByRole("tabpanel", { name: "Files" });
+  await workbench.getByRole("button", { name: "Examples" }).click();
+  await page.getByRole("menuitem", { name: "Run a multi-file report" }).click();
+  const item = files.getByRole("treeitem", {
+    name: "project_report.py",
+    exact: true,
+  });
+  await expect(item).toHaveAttribute("data-item-git-status", "added");
+  await files.getByRole("button", { name: "Collapse folders" }).click();
+  await expect(
+    files.getByRole("treeitem", { name: "examples", exact: true }),
+  ).toHaveAttribute("aria-expanded", "false");
+  await files.getByRole("button", { name: "File actions" }).click();
+  await page.getByRole("menuitem", { name: "Reveal active file" }).click();
+  await expect(item).toBeVisible();
+  await files.getByRole("button", { name: "Find Python files" }).click();
+  const filter = files.getByRole("textbox", { name: "Find Python files" });
+  await filter.fill("profile.py");
+  await filter.press("Enter");
+  await expect(
+    workbench.getByRole("tab", { name: "profile.py", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+
+  await workbench.getByRole("tab", { name: "Dependencies" }).click();
+  const packages = workbench.getByRole("tabpanel", { name: "Dependencies" });
+  await packages.getByRole("button", { name: "Edit pyproject.toml" }).click();
+  await workbench
+    .getByRole("textbox", { name: "Project configuration", exact: true })
+    .fill(
+      '[project]\nname = "sidebar-test"\nversion = "0.1.0"\ndependencies = ["numpy", "pandas", "pyarrow", "polars", "requests"]',
+    );
+  const requirements = packages.getByRole("list", {
+    name: "Project dependencies",
+  });
+  await expect(requirements.getByRole("listitem")).toHaveCount(5);
+  await packages
+    .getByRole("textbox", { name: "Filter project packages" })
+    .fill("arrow");
+  await expect(requirements.getByRole("listitem")).toHaveCount(1);
+  await expect(requirements).toContainText("pyarrow");
+  await workbench.getByRole("tab", { name: "Files", exact: true }).click();
+  await workbench.getByRole("tab", { name: "Dependencies" }).click();
+  await expect(requirements.getByRole("listitem")).toHaveCount(1);
+});
+
 test("Data Studio opens the Use with browser example and runs it on the split sample", async ({
   page,
 }) => {
