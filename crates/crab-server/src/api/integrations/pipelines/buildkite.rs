@@ -102,11 +102,6 @@ impl Buildkite {
             number: build.number,
             status,
             conclusion,
-            tested: build
-                .meta_data
-                .get(TESTED_SHA_KEY)
-                .and_then(Value::as_str)
-                .map(str::to_owned),
         })
     }
 }
@@ -194,7 +189,6 @@ impl Adapter for Buildkite {
 }
 
 const DISPATCH_KEY: &str = "crab-dispatch";
-const TESTED_SHA_KEY: &str = "crab-tested-sha";
 
 #[derive(Deserialize)]
 struct Build {

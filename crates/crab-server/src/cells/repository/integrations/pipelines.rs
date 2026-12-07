@@ -64,6 +64,8 @@ pub(crate) struct Run {
     pub action_at: u64,
     pub build: Option<u64>,
     pub attempts: u8,
+    /// The trusted CI step reported testing exactly `target.oid`.
+    pub confirmed: bool,
     check: Option<CheckRunRecord>,
     review_digest: Option<[u8; 32]>,
 }
@@ -185,6 +187,7 @@ impl Mutation for Claim {
                 action_at: 0,
                 build: None,
                 attempts: 0,
+                confirmed: false,
                 check: None,
                 review_digest: None,
             }
@@ -362,11 +365,50 @@ impl Mutation for Retry {
             action_at: 0,
             build: None,
             attempts: 0,
+            confirmed: false,
             check: None,
             review_digest: None,
         };
         context.put_document(&run_key(run.id), &run)?;
         context.put_document(&key, &run.id)?;
+        Ok(Success(true))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ConfirmInput {
+    pub id: Uuid,
+    pub oid: String,
+}
+
+/// Records that the trusted CI step tested the run's exact commit.
+pub(crate) struct Confirm;
+impl Mutation for Confirm {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 6004;
+    type Input = ConfirmInput;
+    type Output = bool;
+
+    fn execute(
+        context: &mut Transaction<'_>,
+        input: ConfirmInput,
+    ) -> crate::cells::Result<MutationResult<bool>> {
+        use MutationResult::{Rejected, Success};
+        let Some((mut run, _)) = Get::execute(context, input.id)? else {
+            return Ok(Rejected(false));
+        };
+        if run.target.oid != input.oid {
+            return Ok(Rejected(false));
+        }
+        if run.confirmed {
+            return Ok(Success(true));
+        }
+        // A result decided without the confirmation stays decided.
+        if run.check.as_ref().is_some_and(|check| check.status == 2) {
+            return Ok(Rejected(false));
+        }
+        run.confirmed = true;
+        context.put_document(&run_key(run.id), &run)?;
         Ok(Success(true))
     }
 }

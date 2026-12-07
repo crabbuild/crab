@@ -49,6 +49,7 @@ pub(in crate::cells) fn dispatch_mutation(
                 | integrations::pipelines::Claim::ID
                 | integrations::pipelines::Save::ID
                 | integrations::pipelines::Review::ID
+                | integrations::pipelines::Confirm::ID
                 | push_attribution::Record::ID
         );
     #[cfg(test)]
@@ -364,6 +365,9 @@ pub(in crate::cells) fn dispatch_mutation(
         }
         integrations::pipelines::Review::ID => {
             invoke_mutation::<integrations::pipelines::Review>(context, input)
+        }
+        integrations::pipelines::Confirm::ID => {
+            invoke_mutation::<integrations::pipelines::Confirm>(context, input)
         }
         integrations::Edit::ID => invoke_mutation::<integrations::Edit>(context, input),
         integrations::Record::ID => invoke_mutation::<integrations::Record>(context, input),

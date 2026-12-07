@@ -12,20 +12,38 @@ const PIPELINE: Uuid = Uuid::from_u128(0x200);
 #[tokio::test]
 async fn buildkite_runs_the_crab_head_and_reports_an_advisory_review() {
     let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let provider = Router::new().route("/builds", post(
-        |State(requests): State<Arc<Mutex<Vec<Value>>>>, Json(request): Json<Value>| async move {
-            let revision = request["env"]["CRAB_HEAD_SHA"].clone();
-            let dispatch = request["meta_data"]["crab-dispatch"].clone();
-            let mut requests = requests.lock().await;
-            let number = requests.len() + 1;
-            requests.push(request);
-            Json(json!({
-                "number":number,"source":"api","state":"passed","pipeline":{"id":PIPELINE},
-                "commit":CONTROL_SHA,"branch":"main",
-                "meta_data":{"crab-dispatch":dispatch,"crab-tested-sha":revision},
-            }))
-        },
-    )).with_state(Arc::clone(&requests));
+    let token = Arc::new(Mutex::new(None::<String>));
+    type Fixture = (Arc<Mutex<Vec<Value>>>, Arc<Mutex<Option<String>>>);
+    let provider = Router::new()
+        .route(
+            "/builds",
+            post(
+                |State((requests, token)): State<Fixture>, Json(request): Json<Value>| async move {
+                    // The trusted step confirms its checkout before the build passes,
+                    // after Crab claimed the run.
+                    if let Some(token) = token.lock().await.clone() {
+                        let run = request["env"]["CRAB_RUN_URL"].as_str().unwrap();
+                        let confirmed = reqwest::Client::new()
+                            .post(format!("{run}/confirm"))
+                            .bearer_auth(token)
+                            .json(&json!({"sha":request["env"]["CRAB_HEAD_SHA"]}))
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(confirmed.status(), StatusCode::NO_CONTENT);
+                    }
+                    let dispatch = request["meta_data"]["crab-dispatch"].clone();
+                    let mut requests = requests.lock().await;
+                    let number = requests.len() + 1;
+                    requests.push(request);
+                    Json(json!({
+                        "number":number,"source":"api","state":"passed","pipeline":{"id":PIPELINE},
+                        "commit":CONTROL_SHA,"branch":"main","meta_data":{"crab-dispatch":dispatch},
+                    }))
+                },
+            ),
+        )
+        .with_state((Arc::clone(&requests), Arc::clone(&token)));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let builds = format!("http://{}/builds", listener.local_addr().unwrap());
     let provider_task = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
@@ -71,6 +89,8 @@ async fn buildkite_runs_the_crab_head_and_reports_an_advisory_review() {
         .json()
         .await
         .unwrap();
+    let ci_token = connected["fetch_token"].as_str().unwrap();
+    *token.lock().await = Some(ci_token.into());
     let write: Value = h
         .write(
             reqwest::Method::POST,
@@ -102,12 +122,14 @@ async fn buildkite_runs_the_crab_head_and_reports_an_advisory_review() {
     assert_eq!(request["commit"], CONTROL_SHA);
     assert_eq!(request["env"]["CRAB_HEAD_SHA"], head);
     assert_eq!(request["env"]["CRAB_BASE_SHA"], base);
+    assert_eq!(request["env"]["CRAB_REVIEW"], "1");
+    let run_url = request["env"]["CRAB_RUN_URL"].as_str().unwrap();
 
     let checkout = tempfile::tempdir().unwrap();
     git::success(checkout.path(), &["init"]).await;
-    let mut url = url::Url::parse(request["env"]["CRAB_HEAD_URL"].as_str().unwrap()).unwrap();
+    let mut url = url::Url::parse(&format!("{run_url}/head.git")).unwrap();
     url.set_username("crab-ci").unwrap();
-    url.set_password(connected["fetch_token"].as_str()).unwrap();
+    url.set_password(Some(ci_token)).unwrap();
     git::success(
         checkout.path(),
         &["-c", "protocol.version=2", "fetch", url.as_str(), &head],
@@ -128,7 +150,7 @@ async fn buildkite_runs_the_crab_head_and_reports_an_advisory_review() {
         "success"
     );
 
-    let review_url = request["env"]["CRAB_REVIEW_URL"].as_str().unwrap();
+    let review_url = &format!("{run_url}/review");
     let client = reqwest::Client::new();
     let report = json!({"head_sha":head,"base_sha":base,"complete":true,
     "output":{"title":"CodeRabbit review","summary":"One finding.","annotations":[
@@ -136,16 +158,32 @@ async fn buildkite_runs_the_crab_head_and_reports_an_advisory_review() {
     ]}});
     let rejected = client
         .post(review_url)
-        .bearer_auth(connected["fetch_token"].as_str().unwrap())
+        .bearer_auth(ci_token)
         .json(&report)
         .send()
         .await
         .unwrap();
     assert_eq!(rejected.status(), StatusCode::NOT_FOUND);
+    // Only the CI token confirms, only for the run's commit, and replays agree.
+    let review_token = connected["review_token"].as_str().unwrap();
+    for (token, sha, status) in [
+        (review_token, &head, StatusCode::NOT_FOUND),
+        (ci_token, &base, StatusCode::CONFLICT),
+        (ci_token, &head, StatusCode::NO_CONTENT),
+    ] {
+        let confirmed = client
+            .post(format!("{run_url}/confirm"))
+            .bearer_auth(token)
+            .json(&json!({"sha":sha}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(confirmed.status(), status);
+    }
     for _ in 0..2 {
         let posted = client
             .post(review_url)
-            .bearer_auth(connected["review_token"].as_str().unwrap())
+            .bearer_auth(review_token)
             .json(&report)
             .send()
             .await
@@ -203,7 +241,7 @@ async fn buildkite_runs_the_crab_head_and_reports_an_advisory_review() {
     assert!(waiting["merge_requirements"]["checks"][0]["state"].is_null());
     let stale = client
         .post(review_url)
-        .bearer_auth(connected["review_token"].as_str().unwrap())
+        .bearer_auth(review_token)
         .json(&report)
         .send()
         .await
@@ -240,7 +278,7 @@ async fn buildkite_runs_the_crab_head_and_reports_an_advisory_review() {
     let candidate = requests.lock().await.get(2).unwrap().clone();
     let tested = candidate["env"]["CRAB_HEAD_SHA"].as_str().unwrap();
     assert_ne!(tested, new_head);
-    assert_eq!(candidate["env"]["CRAB_REVIEW_URL"], "");
+    assert_eq!(candidate["env"]["CRAB_REVIEW"], "");
     assert_eq!(actual["merge"]["commit_oid"], tested);
     assert_eq!(
         repo.ref_oid("refs/heads/main").await.unwrap().as_deref(),
@@ -253,62 +291,59 @@ async fn buildkite_runs_the_crab_head_and_reports_an_advisory_review() {
 
 #[test]
 fn only_a_confirmed_exact_checkout_can_pass() {
-    let head = "a".repeat(40);
-    let run = |build: Option<u64>, attempts: u8| -> cell::Run {
+    let run = |build: Option<u64>, attempts: u8, confirmed: bool| -> cell::Run {
         serde_json::from_value(json!({
             "id":Uuid::nil(), "credential":Uuid::nil(), "created_at":0, "action_at":0,
-            "target":{"connection":Uuid::nil(), "pull":1, "oid":head, "base":null},
-            "build":build, "attempts":attempts, "check":null, "review_digest":null,
+            "target":{"connection":Uuid::nil(), "pull":1, "oid":"a".repeat(40), "base":null},
+            "build":build, "attempts":attempts, "confirmed":confirmed, "check":null,
+            "review_digest":null,
         }))
         .unwrap()
     };
-    let other = "b".repeat(40);
-    let observed = |conclusion, tested: Option<&str>| -> std::result::Result<_, ProviderError> {
+    let observed = |conclusion| -> std::result::Result<_, ProviderError> {
         Ok(Observed {
             number: 7,
             status: CheckStatus::Completed,
             conclusion: Some(conclusion),
-            tested: tested.map(str::to_owned),
         })
     };
     use CheckConclusion::*;
     for (run, observed, expected) in [
         (
-            run(None, 1),
-            observed(Success, Some(head.as_str())),
+            run(None, 1, true),
+            observed(Success),
             (Some(7), Some(Success)),
         ),
         (
-            run(None, 1),
-            observed(Success, Some(other.as_str())),
+            run(None, 1, false),
+            observed(Success),
             (Some(7), Some(ActionRequired)),
         ),
         (
-            run(None, 1),
-            observed(Success, None),
-            (Some(7), Some(ActionRequired)),
-        ),
-        (
-            run(None, 1),
-            observed(Failure, None),
+            run(None, 1, false),
+            observed(Failure),
             (Some(7), Some(Failure)),
         ),
         (
-            run(Some(3), 1),
+            run(Some(3), 1, true),
             Err(ProviderError::Rejected),
             (Some(3), Some(ActionRequired)),
         ),
         (
-            run(None, MAX_UNCONFIRMED),
+            run(None, MAX_UNCONFIRMED, false),
             Err(ProviderError::Unconfirmed),
             (None, Some(ActionRequired)),
         ),
         (
-            run(Some(3), MAX_UNCONFIRMED),
+            run(Some(3), MAX_UNCONFIRMED, false),
             Err(ProviderError::Unconfirmed),
             (Some(3), None),
         ),
-        (run(None, 1), Err(ProviderError::Unconfirmed), (None, None)),
+        (
+            run(None, 1, false),
+            Err(ProviderError::Unconfirmed),
+            (None, None),
+        ),
     ] {
         let outcome = outcome(Provider::Buildkite, &run, observed);
         assert_eq!(

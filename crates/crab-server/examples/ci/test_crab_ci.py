@@ -3,10 +3,45 @@ import os
 import unittest
 from unittest.mock import patch
 
-from crab_ci import findings
+from crab_ci import confirm, findings, run_url
 
 HEAD = "a" * 40
 BASE = "b" * 40
+RUN = "https://crab.example/ci/runs/01900000-0000-7000-8000-000000000001/01900000-0000-7000-8000-000000000002"
+
+
+class RunContractTests(unittest.TestCase):
+    def test_run_endpoints_stay_under_the_trusted_origin(self):
+        for origin, run, expected in [
+            ("https://crab.example", RUN, f"{RUN}/confirm"),
+            ("https://crab.example/", RUN, f"{RUN}/confirm"),
+            ("https://other.example", RUN, None),
+            ("http://crab.example", RUN.replace("https:", "http:"), None),
+            ("https://crab.example", f"{RUN}/review", None),
+            ("https://crab.example", f"{RUN}?next=1", None),
+        ]:
+            environment = {"CRAB_ORIGIN": origin, "CRAB_RUN_URL": run}
+            with self.subTest(origin=origin, run=run), patch.dict(os.environ, environment):
+                if expected is None:
+                    with self.assertRaises(SystemExit):
+                        run_url("confirm")
+                else:
+                    self.assertEqual(run_url("confirm"), expected)
+
+    def test_confirms_only_a_full_head_sha(self):
+        for head, confirmed in [(HEAD, True), ("0" * 40, False), (HEAD[:39], False)]:
+            with (
+                self.subTest(head=head),
+                patch.dict(os.environ, {"CRAB_HEAD_SHA": head}),
+                patch("crab_ci.post") as post,
+            ):
+                if confirmed:
+                    confirm()
+                    post.assert_called_once_with("confirm", "CRAB_CI_TOKEN", {"sha": HEAD}, "confirmation")
+                else:
+                    with self.assertRaises(SystemExit):
+                        confirm()
+                    post.assert_not_called()
 
 
 class ReviewReportTests(unittest.TestCase):

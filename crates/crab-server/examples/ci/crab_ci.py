@@ -16,15 +16,15 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 SHA = re.compile(r"[0-9a-f]{40}")
-REPO_PATH = re.compile(r"/ci/runs/([0-9a-f-]{36})/([0-9a-f-]{36})/(head\.git|base\.git|review)")
+TOKEN = re.compile(r"[0-9a-f]{64}")
+RUN_PATH = re.compile(r"/ci/runs/[0-9a-f-]{36}/[0-9a-f-]{36}")
+SECRETS = ("CRAB_CI_TOKEN", "CRAB_REVIEW_TOKEN", "CODERABBIT_API_KEY")
 
 
-def settings(side):
+def run_url(endpoint):
+    """Returns an endpoint of this build's Crab run under the trusted origin."""
     origin = urlsplit(os.environ["CRAB_ORIGIN"])
-    url = os.environ[f"CRAB_{side}_URL"]
-    target = urlsplit(url)
-    match = REPO_PATH.fullmatch(target.path)
-    suffix = {"HEAD": "head.git", "BASE": "base.git", "REVIEW": "review"}[side]
+    target = urlsplit(os.environ["CRAB_RUN_URL"])
     if (
         origin.scheme != "https"
         or origin.path not in ("", "/")
@@ -34,11 +34,17 @@ def settings(side):
         or (target.scheme, target.netloc) != (origin.scheme, origin.netloc)
         or target.query
         or target.fragment
-        or not match
-        or match[3] != suffix
+        or not RUN_PATH.fullmatch(target.path)
     ):
-        raise SystemExit("Crab CI URL is outside the configured HTTPS origin.")
-    return url, match.groups()[:2]
+        raise SystemExit("Crab run URL is outside the configured HTTPS origin.")
+    return f"{origin.scheme}://{origin.netloc}{target.path}/{endpoint}"
+
+
+def token(name):
+    value = os.environ[name]
+    if not TOKEN.fullmatch(value):
+        raise SystemExit(f"Invalid {name}.")
+    return value
 
 
 def sha(side):
@@ -52,7 +58,7 @@ def git(workdir, *arguments, env=None):
     if env is None:
         env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_CONFIG")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
-    for secret in ("CRAB_CI_READ_TOKEN", "CRAB_REVIEW_TOKEN", "CODERABBIT_API_KEY"):
+    for secret in SECRETS:
         env.pop(secret, None)
     return subprocess.run(
         ("git", "-C", workdir, *arguments), check=True, stdout=subprocess.PIPE, env=env
@@ -62,10 +68,7 @@ def git(workdir, *arguments, env=None):
 def checkout(workdir, *, comparison):
     workdir.mkdir()
     git(workdir, "init", "--quiet")
-    token = os.environ["CRAB_CI_READ_TOKEN"]
-    if not re.fullmatch(r"[0-9a-f]{64}", token):
-        raise SystemExit("Invalid Crab checkout token.")
-    credential = base64.b64encode(f"crab-ci:{token}".encode()).decode()
+    credential = base64.b64encode(f"crab-ci:{token('CRAB_CI_TOKEN')}".encode()).decode()
     env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_CONFIG")}
     env.update(
         GIT_TERMINAL_PROMPT="0",
@@ -75,18 +78,14 @@ def checkout(workdir, *, comparison):
         GIT_CONFIG_KEY_1="http.followRedirects",
         GIT_CONFIG_VALUE_1="false",
     )
-    head_url, address = settings("HEAD")
     head = sha("HEAD")
-    git(workdir, "-c", "protocol.version=2", "fetch", "--no-tags", head_url, head, env=env)
+    git(workdir, "-c", "protocol.version=2", "fetch", "--no-tags", run_url("head.git"), head, env=env)
     git(workdir, "checkout", "--quiet", "--detach", "FETCH_HEAD")
     if git(workdir, "rev-parse", "HEAD").decode().strip() != head:
         raise SystemExit("The fetched commit differs from the Crab head.")
     if comparison:
-        base_url, base_address = settings("BASE")
-        if base_address != address:
-            raise SystemExit("Crab checkout URLs belong to different runs.")
         base = sha("BASE")
-        git(workdir, "-c", "protocol.version=2", "fetch", "--no-tags", base_url, base, env=env)
+        git(workdir, "-c", "protocol.version=2", "fetch", "--no-tags", run_url("base.git"), base, env=env)
         if git(workdir, "rev-parse", "FETCH_HEAD").decode().strip() != base:
             raise SystemExit("The fetched commit differs from the Crab base.")
 
@@ -171,14 +170,11 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def report(url, document):
+def post(endpoint, secret, document, subject, retry=(429, 502, 503, 504)):
     request = Request(
-        url,
+        run_url(endpoint),
         data=json.dumps(document, ensure_ascii=False).encode(),
-        headers={
-            "Authorization": f"Bearer {os.environ['CRAB_REVIEW_TOKEN']}",
-            "Content-Type": "application/json",
-        },
+        headers={"Authorization": f"Bearer {token(secret)}", "Content-Type": "application/json"},
         method="POST",
     )
     opener = build_opener(NoRedirect)
@@ -188,21 +184,23 @@ def report(url, document):
                 if response.status == 204:
                     return
         except HTTPError as error:
-            if error.code not in (409, 429, 502, 503, 504) or attempt == 3:
-                raise SystemExit(f"Crab rejected the review report (HTTP {error.code}).") from None
+            if error.code not in retry or attempt == 3:
+                raise SystemExit(f"Crab rejected the {subject} (HTTP {error.code}).") from None
         except (OSError, TimeoutError):
             if attempt == 3:
-                raise SystemExit("Crab did not confirm the review report.") from None
+                raise SystemExit(f"Crab did not accept the {subject}.") from None
         time.sleep(2 ** attempt)
-    raise SystemExit("Crab did not confirm the review report.")
+    raise SystemExit(f"Crab did not accept the {subject}.")
+
+
+def confirm():
+    """Reports that the tests of the Crab head passed."""
+    post("confirm", "CRAB_CI_TOKEN", {"sha": sha("HEAD")}, "confirmation")
 
 
 def review():
-    if not os.environ.get("CRAB_REVIEW_URL"):
+    if os.environ.get("CRAB_REVIEW") != "1":
         return
-    url, address = settings("REVIEW")
-    if address != settings("HEAD")[1]:
-        raise SystemExit("Crab review and checkout URLs belong to different runs.")
     with tempfile.TemporaryDirectory() as temp:
         workdir = Path(temp) / "source"
         checkout(workdir, comparison=True)
@@ -214,7 +212,7 @@ def review():
         )
         env = os.environ.copy()
         env.pop("CRAB_REVIEW_TOKEN", None)
-        env.pop("CRAB_CI_READ_TOKEN", None)
+        env.pop("CRAB_CI_TOKEN", None)
         region = env.get("CODERABBIT_REGION", "us")
         if region not in ("us", "eu"):
             raise SystemExit("CodeRabbit region must be us or eu.")
@@ -229,17 +227,22 @@ def review():
             except (OSError, subprocess.TimeoutExpired):
                 exit_code = 1
             output.seek(0)
-            report(url, findings(output, changed, exit_code))
+            # Crab answers 409 until it records the build that runs this step.
+            post("review", "CRAB_REVIEW_TOKEN", findings(output, changed, exit_code),
+                 "review report", retry=(409, 429, 502, 503, 504))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("checkout").add_argument("directory", type=Path)
+    commands.add_parser("confirm")
     commands.add_parser("review")
     options = parser.parse_args()
     if options.action == "checkout":
         checkout(options.directory, comparison=False)
+    elif options.action == "confirm":
+        confirm()
     else:
         review()
 

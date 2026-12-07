@@ -55,8 +55,6 @@ struct Observed {
     number: u64,
     status: CheckStatus,
     conclusion: Option<CheckConclusion>,
-    /// Commit the trusted pipeline step reported testing.
-    tested: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -151,26 +149,21 @@ impl Pipelines {
     }
 }
 
-/// The build a run asks for, with the Crab checkout contract in its environment.
+/// The build a run asks for. Every provider passes the same run contract to
+/// the trusted step, which checks out, confirms and reviews under the run URL.
 fn request(origin: &str, repo: Uuid, run: &cell::Run, review: bool) -> Request {
-    let source = format!("{origin}{}{repo}/{}", transport::PREFIX, run.id);
     let review = review && run.target.base.is_some();
     Request {
         dispatch: run.id,
         message: format!("Crab PR #{} at {}", run.target.pull, run.target.oid),
         env: BTreeMap::from([
+            (
+                "CRAB_RUN_URL",
+                format!("{origin}{}{repo}/{}", transport::PREFIX, run.id),
+            ),
             ("CRAB_HEAD_SHA", run.target.oid.clone()),
             ("CRAB_BASE_SHA", run.target.base.clone().unwrap_or_default()),
-            ("CRAB_HEAD_URL", format!("{source}/head.git")),
-            ("CRAB_BASE_URL", format!("{source}/base.git")),
-            (
-                "CRAB_REVIEW_URL",
-                if review {
-                    format!("{source}/review")
-                } else {
-                    String::new()
-                },
-            ),
+            ("CRAB_REVIEW", if review { "1" } else { "" }.into()),
         ]),
     }
 }
@@ -216,10 +209,7 @@ fn outcome(
     };
     match observed {
         // Only the trusted pipeline step can confirm which commit it tested.
-        Ok(build)
-            if build.conclusion == Some(CheckConclusion::Success)
-                && build.tested.as_deref() != Some(run.target.oid.as_str()) =>
-        {
+        Ok(build) if build.conclusion == Some(CheckConclusion::Success) && !run.confirmed => {
             blocked(
                 Some(build.number),
                 format!("{name} passed without confirming the exact Crab checkout."),
@@ -285,7 +275,7 @@ async fn advance(
     )? {
         return Ok(());
     }
-    let Some(run) = app::command_output(
+    let Some(mut run) = app::command_output(
         routed
             .client
             .command::<cell::Claim>(
@@ -320,6 +310,21 @@ async fn advance(
             request(&auth.origin(), repo.id, &run, pipeline.reviewer.is_some())
         })
         .await;
+        // The trusted step confirms before its build can pass, possibly after
+        // this claim. Read the run again before blocking an unconfirmed pass.
+        if !run.confirmed
+            && observed
+                .as_ref()
+                .is_ok_and(|build| build.conclusion == Some(CheckConclusion::Success))
+            && let Some((latest, _)) = app::query_output(
+                routed
+                    .client
+                    .query::<cell::Get>(routed.target, None, run.id)
+                    .await,
+            )?
+        {
+            run.confirmed = latest.confirmed;
+        }
         outcome(provider, &run, observed)
     };
     app::command_output(

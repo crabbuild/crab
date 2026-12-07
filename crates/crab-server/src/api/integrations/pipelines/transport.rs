@@ -32,7 +32,7 @@ pub(in crate::api::integrations) fn machine_path(method: &Method, path: &str) ->
             Method::GET => matches!(endpoint, "head.git/info/refs" | "base.git/info/refs"),
             Method::POST => matches!(
                 endpoint,
-                "head.git/git-upload-pack" | "base.git/git-upload-pack" | "review"
+                "head.git/git-upload-pack" | "base.git/git-upload-pack" | "confirm" | "review"
             ),
             _ => false,
         }
@@ -47,6 +47,10 @@ pub(in crate::api::integrations) fn routes() -> Router<Arc<Server>> {
         .route(
             "/ci/runs/{repository}/{run}/{checkout}/git-upload-pack",
             post(fetch).layer(DefaultBodyLimit::max(git::MAX_BODY_BYTES)),
+        )
+        .route(
+            "/ci/runs/{repository}/{run}/confirm",
+            post(confirm).layer(DefaultBodyLimit::max(1024)),
         )
         .route(
             "/ci/runs/{repository}/{run}/review",
@@ -70,13 +74,14 @@ fn key(
     Ok(mac)
 }
 
+/// The connection's CI token, which checks out and confirms runs, and its
+/// review token when the connection has a reviewer.
 pub(in crate::api::integrations) fn credentials(
     root: &[u8; 32],
     repo: Uuid,
     row: &stored::Connection,
 ) -> Result<(String, Option<String>)> {
-    let checkout =
-        crate::api::encode_hex(&key(root, repo, row, b"checkout")?.finalize().into_bytes());
+    let ci = crate::api::encode_hex(&key(root, repo, row, b"ci")?.finalize().into_bytes());
     let review = if row
         .pipeline()
         .is_some_and(|pipeline| pipeline.reviewer.is_some())
@@ -87,7 +92,7 @@ pub(in crate::api::integrations) fn credentials(
     } else {
         None
     };
-    Ok((checkout, review))
+    Ok((ci, review))
 }
 
 pub(super) struct LiveHead {
@@ -183,7 +188,7 @@ async fn checkout(
     let token = credential
         .as_deref()
         .and_then(|value| value.strip_prefix("crab-ci:"));
-    let (repo, run, _) = authorized(server, repository, id, token, b"checkout").await?;
+    let (repo, run, _) = authorized(server, repository, id, token, b"ci").await?;
     let target = &run.target;
     let oid = statuses::parse_oid(&target.oid)?;
     if let Some(expected_base) = &target.base {
@@ -244,6 +249,45 @@ async fn fetch(
             .into_response(),
         Err(error) => git_error(error),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Confirmation {
+    sha: String,
+}
+
+/// Records the trusted step's report that it tested the run's exact commit.
+/// The provider's passed build counts only for a confirmed run.
+async fn confirm(
+    State(server): State<Arc<Server>>,
+    Path((repository, id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<StatusCode> {
+    let token =
+        one_header(&headers, "authorization").and_then(|value| value.strip_prefix("Bearer "));
+    let (repo, run, _) = authorized(&server, repository, id, token, b"ci").await?;
+    let input: Confirmation =
+        serde_json::from_slice(&body).map_err(|_| Error::Invalid("Invalid confirmation"))?;
+    if input.sha != run.target.oid {
+        return Err(Error::Conflict);
+    }
+    let routed = app::repository_cell(&server, &repo)?;
+    let confirmed = app::command_output(
+        routed
+            .client
+            .command::<cell::Confirm>(
+                routed.target,
+                app::mutation_identity()?,
+                cell::ConfirmInput { id, oid: input.sha },
+            )
+            .await,
+    )?;
+    if !confirmed {
+        return Err(Error::Conflict);
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
