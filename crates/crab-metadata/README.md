@@ -180,6 +180,14 @@ members. Ordered reconciliation still validates prior closures, removed objects
 and resulting tip membership. Unselected members and payloads remain cold.
 This changes neither catalog precedence nor GC authority.
 
+Service stores with a `VerifiedReadCache` let later captures reuse run controls,
+trailers, catalog and visibility sections, checkpoint ref-head caches and pages
+that an earlier capture verified. Exact, grouped and read-ahead transfers retain
+each page separately, so a later wave with different groups still reuses them.
+Every reuse repeats the page or section hash check. Prefetched control bodies
+stay private to their capture; the control suffix they came from is retained
+whole.
+
 Shared and multi-ref capsule visibility uses 8 KiB leaves and 32 KiB
 directories. Non-shared singleton visibility uses 4 KiB leaves/directories and
 at most 4 KiB of authenticated inline routing roots per direction. These are

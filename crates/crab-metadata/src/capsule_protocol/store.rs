@@ -538,11 +538,12 @@ pub(super) async fn load_run_git_control(
             .size()
             .checked_sub(CapsuleRunControl::trailer_bytes())
             .ok_or_else(|| corrupt(&path, "capsule run is shorter than its trailer"))?;
-        let trailer = router
+        let range = router
             .store()
-            .range_get(&path, start..pointer.size())
+            .read_retained(&path, start..pointer.size(), |trailer| async move {
+                CapsuleRunControl::footer_range(&trailer, pointer)
+            })
             .await?;
-        let range = CapsuleRunControl::footer_range(&trailer, pointer)?;
         let control = router
             .store()
             .read_verified(&path, pointer.size(), Some(range), |footer| async {
@@ -871,14 +872,15 @@ async fn load_checkpoint_ref_heads(
                 .ok_or_else(|| contract_error("ref-head cache has no checkpoint"))?;
             cache.validate(checkpoint.control_offset())?;
             let range = &cache.range;
-            let bytes = router
+            router
                 .store()
-                .range_get(
+                .read_retained(
                     &router.capsule_checkpoint_path(checkpoint.hash()),
                     range.offset()..range.offset() + range.length(),
+                    |bytes| async move { cache.verify(bytes) },
                 )
-                .await?;
-            cache.verify(bytes)?.heads(router, root)?
+                .await?
+                .heads(router, root)?
         }
         _ => BTreeMap::new(),
     };

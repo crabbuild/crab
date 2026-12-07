@@ -264,3 +264,47 @@ async fn lookup_transfer_groups_are_bounded() {
         (vec![Some(vec![]); f.keys.len()], f.body.len() as u64, true)
     );
 }
+
+#[tokio::test]
+async fn later_captures_reuse_pages_verified_through_the_store() {
+    let f = fixture(256, 97).await;
+    let subset = [0, 2, 4].map(|i| f.children[i].first.clone());
+    let (scan, all, some) = (None, Some(&f.keys[..]), Some(&subset[..]));
+    let read = async |store: &Store, keys: Option<&[Vec<u8>]>, read_ahead: bool| {
+        let cache = if read_ahead {
+            PageCache::for_region(f.source.clone())
+        } else {
+            PageCache::default()
+        };
+        let mut work = PageWork::new(f.body.len() as u64, 0);
+        let (source, kind) = (f.source.clone(), Kind::VisibilityChanges);
+        match keys {
+            Some(keys) => cache
+                .lookup(store, &f.path, 0, source, &f.root, kind, keys, &mut work)
+                .await
+                .map(drop),
+            None => cache
+                .scan(store, &f.path, 0, source, &f.root, kind, &mut work)
+                .await
+                .map(drop),
+        }
+        .unwrap();
+    };
+    let mut repeated = Vec::new();
+    for read_ahead in [false, true] {
+        // Exact, grouped and read-ahead transfers all retain individual pages,
+        // so a later capture with different groups still reuses them.
+        for (first, second) in [(scan, some), (all, scan), (all, some)] {
+            let store = f
+                .store
+                .clone()
+                .with_target_identity([5; 32])
+                .with_verified_read_cache(crab_storage::VerifiedReadCache::new(1 << 20));
+            read(&store, first, read_ahead).await;
+            let before = f.reads.load(Ordering::SeqCst);
+            read(&store, second, read_ahead).await;
+            repeated.push(f.reads.load(Ordering::SeqCst) - before);
+        }
+    }
+    assert_eq!(repeated, [0; 6]);
+}
