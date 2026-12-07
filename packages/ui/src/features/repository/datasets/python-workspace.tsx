@@ -171,7 +171,7 @@ export function PythonWorkspace({
           <section
             aria-label="Python workbench"
             data-focused={focused || undefined}
-            className="flex h-full min-w-0 flex-col overflow-hidden rounded-lg border bg-background [--python-tab-height:2rem] max-sm:[--python-code-font-size:1rem] pointer-coarse:[--python-tab-height:2.25rem] data-[focused]:rounded-none data-[focused]:border-0"
+            className="flex h-full min-w-0 flex-col overflow-hidden rounded-lg border bg-background [--python-tab-height:2rem] max-sm:[--python-code-font-size:1rem] pointer-coarse:[--python-tab-height:2.75rem] data-[focused]:rounded-none data-[focused]:border-0"
           >
             <header className="flex shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b bg-muted/40 px-3 py-1.5 sm:gap-x-4 sm:py-2">
               <div className="min-w-0">
@@ -215,7 +215,7 @@ export function PythonWorkspace({
                       if (!filesCollapsed) filesPanel.current?.collapse();
                       else if (stacked) {
                         outputPanel.current?.collapse();
-                        filesPanel.current?.resize("60%");
+                        filesPanel.current?.resize("65%");
                         setToolsOpen(false);
                       } else filesPanel.current?.expand();
                     }}
@@ -238,112 +238,114 @@ export function PythonWorkspace({
               </div>
             </header>
             <ResizablePanelGroup
-              orientation={dockedRight ? "horizontal" : "vertical"}
+              orientation={stacked ? "vertical" : "horizontal"}
               className="min-h-0 flex-1"
               resizeTargetMinimumSize={resizeTarget}
             >
-              <ResizablePanel minSize="36%">
-                <ResizablePanelGroup
-                  orientation={stacked ? "vertical" : "horizontal"}
-                  resizeTargetMinimumSize={resizeTarget}
+              <ResizablePanel
+                panelRef={filesPanel}
+                collapsible
+                defaultSize={filesCollapsed ? "0%" : stacked ? "33%" : "16rem"}
+                minSize={stacked ? "20%" : "13rem"}
+                maxSize={stacked ? "65%" : "48%"}
+                groupResizeBehavior={
+                  stacked ? "preserve-relative-size" : "preserve-pixel-size"
+                }
+                onResize={({ asPercentage }) =>
+                  setFilesCollapsed(asPercentage === 0)
+                }
+              >
+                <div
+                  id={projectId}
+                  hidden={filesCollapsed}
+                  className="h-full min-w-0 overflow-hidden bg-muted/20"
                 >
-                  <ResizablePanel
-                    panelRef={filesPanel}
-                    collapsible
-                    defaultSize={
-                      filesCollapsed ? "0%" : stacked ? "33%" : "13rem"
-                    }
-                    minSize={stacked ? "20%" : "10rem"}
-                    maxSize={stacked ? "65%" : "48%"}
-                    groupResizeBehavior={
-                      stacked ? "preserve-relative-size" : "preserve-pixel-size"
-                    }
-                    onResize={({ asPercentage }) =>
-                      setFilesCollapsed(asPercentage === 0)
-                    }
-                  >
-                    <div
-                      id={projectId}
-                      hidden={filesCollapsed}
-                      className="h-full min-w-0 overflow-auto overscroll-contain bg-muted/20"
-                    >
-                      {files}
-                    </div>
-                  </ResizablePanel>
-                  <ResizableHandle
-                    withHandle
-                    aria-label="Resize files pane"
-                    className={
-                      stacked && filesCollapsed ? "hidden" : handleStyle
-                    }
-                  />
-                  <ResizablePanel minSize="35%">{editor}</ResizablePanel>
-                </ResizablePanelGroup>
+                  {files}
+                </div>
               </ResizablePanel>
               <ResizableHandle
                 withHandle
-                aria-label="Resize output pane"
-                className={stacked && outputCollapsed ? "hidden" : handleStyle}
+                aria-label="Resize files pane"
+                className={stacked && filesCollapsed ? "hidden" : handleStyle}
               />
-              <ResizablePanel
-                panelRef={outputPanel}
-                defaultSize={outputCollapsed ? "0%" : "32%"}
-                minSize="18%"
-                maxSize="64%"
-                collapsible
-                onResize={({ asPercentage }) =>
-                  setOutputCollapsed(asPercentage === 0)
-                }
-              >
-                <section
-                  id={outputId}
-                  hidden={outputCollapsed}
-                  aria-label="Python output"
-                  className="flex h-full min-w-0 flex-col"
+              <ResizablePanel minSize="35%">
+                <ResizablePanelGroup
+                  orientation={dockedRight ? "horizontal" : "vertical"}
+                  resizeTargetMinimumSize={resizeTarget}
                 >
-                  <div className="flex min-h-8 shrink-0 items-center gap-0.5 border-b bg-muted/25 pr-1.5 pl-3">
-                    <h3 className="m-0 mr-auto flex items-center gap-1.5 text-xs font-medium">
-                      <TerminalIcon
-                        aria-hidden="true"
-                        className="size-3.5 text-muted-foreground"
-                      />
-                      Output
-                    </h3>
-                    {canDockRight && (
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        className={controlSize}
-                        aria-label={
-                          dockedRight
-                            ? "Dock output to bottom"
-                            : "Dock output to right"
-                        }
-                        title={
-                          dockedRight
-                            ? "Dock output to bottom"
-                            : "Dock output to right"
-                        }
-                        onClick={() =>
-                          setDock(dockedRight ? "bottom" : "right")
-                        }
-                      >
-                        {dockedRight ? <PanelBottomIcon /> : <PanelRightIcon />}
-                      </Button>
-                    )}
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      className={controlSize}
-                      aria-label="Minimize output"
-                      title="Minimize output"
-                      onClick={minimizeOutput}
+                  <ResizablePanel minSize="36%">{editor}</ResizablePanel>
+                  <ResizableHandle
+                    withHandle
+                    aria-label="Resize output pane"
+                    className={
+                      stacked && outputCollapsed ? "hidden" : handleStyle
+                    }
+                  />
+                  <ResizablePanel
+                    panelRef={outputPanel}
+                    defaultSize={outputCollapsed ? "0%" : "32%"}
+                    minSize="18%"
+                    maxSize="64%"
+                    collapsible
+                    onResize={({ asPercentage }) =>
+                      setOutputCollapsed(asPercentage === 0)
+                    }
+                  >
+                    <section
+                      id={outputId}
+                      hidden={outputCollapsed}
+                      aria-label="Python output"
+                      className="flex h-full min-w-0 flex-col"
                     >
-                      <MinusIcon />
-                    </Button>
-                  </div>
-                  {output}
-                </section>
+                      <div className="flex min-h-8 shrink-0 items-center gap-0.5 border-b bg-muted/25 pr-1.5 pl-3">
+                        <h3 className="m-0 mr-auto flex items-center gap-1.5 text-xs font-medium">
+                          <TerminalIcon
+                            aria-hidden="true"
+                            className="size-3.5 text-muted-foreground"
+                          />
+                          Output
+                        </h3>
+                        {canDockRight && (
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            className={controlSize}
+                            aria-label={
+                              dockedRight
+                                ? "Dock output to bottom"
+                                : "Dock output to right"
+                            }
+                            title={
+                              dockedRight
+                                ? "Dock output to bottom"
+                                : "Dock output to right"
+                            }
+                            onClick={() =>
+                              setDock(dockedRight ? "bottom" : "right")
+                            }
+                          >
+                            {dockedRight ? (
+                              <PanelBottomIcon />
+                            ) : (
+                              <PanelRightIcon />
+                            )}
+                          </Button>
+                        )}
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          className={controlSize}
+                          aria-label="Minimize output"
+                          title="Minimize output"
+                          onClick={minimizeOutput}
+                        >
+                          <MinusIcon />
+                        </Button>
+                      </div>
+                      {output}
+                    </section>
+                  </ResizablePanel>
+                </ResizablePanelGroup>
               </ResizablePanel>
             </ResizablePanelGroup>
           </section>

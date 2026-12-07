@@ -589,9 +589,13 @@ function Worksheet({
       files={
         <PythonProjectPanel
           project={project}
+          edits={edits}
           changeProject={setProject}
           changeDependencies={changeDependencies}
-          versions={versions}
+          versions={workerEnvironment.current === requirements ? versions : {}}
+          resolved={
+            project.environment === requirements ? project.resolved : {}
+          }
           dependencies={environment.dependencies}
           dependencyError={environment.error}
           busy={busy}

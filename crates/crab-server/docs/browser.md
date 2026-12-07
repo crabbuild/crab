@@ -384,7 +384,8 @@ or select **Exit full screen** to return to the page.
 Drag a pane divider or focus it and use the arrow keys to resize. On wide
 screens, dock **Output** below or to the right of the editor. Minimize
 **Output** to make room for editing and select **Show output** to see the
-latest results. The **Files** pane can also be hidden from the toolbar.
+latest results. The project sidebar spans the workbench on wide screens and
+can be resized or hidden from the toolbar.
 
 On a narrow screen, the workbench starts with the editor and **Run Python**.
 Open **Workbench tools** for files, output, examples, documentation, and full
@@ -395,8 +396,11 @@ Crab runs the code in a browser worker using a pinned Pyodide runtime. Crab
 serves the runtime with the application on named hosts and `127.0.0.1`. On
 other literal IP hosts, the browser loads the same version from Pyodide’s CDN
 because browser content security policies cannot scope those hosts by path.
-Use **Files** to browse or search the project tree, or to create, rename, and
-delete Python files. Selecting a file opens it in an editor tab. Use the arrow
+Use **Files** to browse the project tree and see which files were added or
+changed in your draft. Filter by name, then press **Enter** to open a single
+match. Collapse folders from the Explorer toolbar or use **File actions** to
+reveal the active file, copy its repository path, rename it, or delete it.
+Selecting a file opens it in an editor tab. Use the arrow
 keys to switch between focused tabs and **Delete** to close the selected tab.
 Closing a tab keeps the project file. **Run Python** runs the active `.py` file.
 
@@ -424,7 +428,9 @@ bundled version, then select **Install package** to save the requirement.
 For an exact name outside the catalog, **Check on PyPI** shows its latest
 release and whether it has a pure Python wheel. Type `==` after the name
 to complete that version. Installing, editing, or removing a requirement
-updates `[project].dependencies` in `pyproject.toml`. You can edit that file
+updates `[project].dependencies` in `pyproject.toml`. The **Project packages**
+list shows saved requirements and resolved versions. Use **Edit pyproject.toml**
+to open the manifest beside the dependency list. You can edit that file
 directly and run a Python file to resolve its requirements. The Dependencies
 panel rewrites the TOML when requirements change, so use the editor to preserve
 the file's comments and formatting. The workbench takes
