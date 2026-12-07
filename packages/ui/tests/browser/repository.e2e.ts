@@ -3153,6 +3153,53 @@ test("Data Studio loads and runs a tracked Python package at the selected revisi
   ).toBeVisible({ timeout: 45_000 });
 });
 
+test("Data Studio opens a runnable multi-file project from its guides", async ({
+  page,
+}) => {
+  await routePythonSplit(page);
+  await page.goto("/team/project/datasets/main?panel=python");
+  const workbench = page.getByRole("region", { name: "Python workbench" });
+  const editor = workbench.getByRole("textbox", {
+    name: "Python code",
+    exact: true,
+  });
+  await editor.fill("original_draft = 42");
+  await workbench.getByRole("button", { name: "Documents" }).click();
+  await page.getByRole("menuitem", { name: "Workbench basics" }).click();
+  const topics = page.getByRole("navigation", { name: "Python guide topics" });
+  await topics
+    .getByRole("button", { name: "Projects and Git commits" })
+    .click();
+  const guide = page.getByRole("dialog", { name: "Projects and Git commits" });
+  await expect(
+    guide.getByRole("heading", { name: "Organize modules" }),
+  ).toBeVisible();
+  await guide.getByRole("button", { name: "Open example" }).click();
+  await expect(
+    workbench.getByRole("tab", { name: "project_report.py" }),
+  ).toHaveAttribute("aria-selected", "true");
+  await workbench.getByRole("button", { name: "Run Python" }).click();
+  await expect(workbench.getByLabel("Python console")).toContainText(
+    "Checked 2 sample rows",
+    { timeout: 45_000 },
+  );
+  await workbench.getByRole("tab", { name: "analysis.py" }).click();
+  await expect(editor).toHaveText("original_draft = 42");
+
+  await page.setViewportSize({ width: 390, height: 740 });
+  await workbench.getByRole("button", { name: "Workbench tools" }).click();
+  await workbench.getByRole("button", { name: "Documents" }).click();
+  await page.getByRole("menuitem", { name: "Workbench basics" }).click();
+  await page
+    .getByRole("combobox", { name: "Topic" })
+    .selectOption("troubleshoot");
+  await expect(
+    page
+      .getByRole("dialog", { name: "Troubleshooting" })
+      .getByRole("heading", { name: "Import fails" }),
+  ).toBeVisible();
+});
+
 test("Data Studio opens, restores, and closes Python tabs from the project tree", async ({
   page,
 }) => {

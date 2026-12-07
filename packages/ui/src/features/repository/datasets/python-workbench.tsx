@@ -90,13 +90,17 @@ function samePackages(
   );
 }
 
-function openExample(project: PythonProject, file: ProjectFile) {
-  return openProjectFile(
-    project.files.some(({ path }) => path === file.path)
-      ? project
-      : { ...project, files: [...project.files, file] },
-    file.path,
-  );
+function openExample(
+  project: PythonProject,
+  file: ProjectFile,
+  modules: ProjectFile[] = [],
+) {
+  const existing = new Set(project.files.map(({ path }) => path));
+  const added = [file, ...modules].filter(({ path }) => !existing.has(path));
+  const draft = added.length
+    ? { ...project, files: [...project.files, ...added] }
+    : project;
+  return openProjectFile(draft, file.path);
 }
 
 async function loadSample(
@@ -503,6 +507,10 @@ function Worksheet({
     setProject((project) => openProjectFile(project, path));
   }
 
+  function selectExample(file: ProjectFile, modules?: ProjectFile[]) {
+    setProject((project) => openExample(project, file, modules));
+  }
+
   function edit(path: string, source: string) {
     setProject((existing) => ({
       ...existing,
@@ -531,12 +539,8 @@ function Worksheet({
       }
       tools={
         <>
-          <PythonExamples
-            onSelect={(example) =>
-              setProject((project) => openExample(project, example))
-            }
-          />
-          <PythonDocuments />
+          <PythonExamples onSelect={selectExample} />
+          <PythonDocuments onSelect={selectExample} />
           {branch && repo.access === "write" && !repo.archived && (
             <PythonProjectCommit
               key={branch}

@@ -371,9 +371,12 @@ Open **Python workbench** for an indexed split to work with up to 100 rows
 from the selected commit. The workbench loads the sample through the current
 browser session and makes it available as a list of dictionaries named
 **rows**. Choose a sample analysis from **Examples** to open it in its own file.
-**Documents** explains the workbench, its Python APIs, and how to load the full
-split. Select **Run Python**, **Ctrl+Enter**, or **Command+Enter** to run the
-active file.
+**Documents** walks through output APIs, packages, project layout, Git commits,
+shortcuts, and full-split loading. Selected guides can open their companion
+example directly. Select **Run Python**, **Ctrl+Enter**, or **Command+Enter** to
+run the active file. To try a reusable project, select **Run a multi-file
+report** in **Examples**. Crab opens the entry file and adds its helper modules
+under `src/`.
 
 The workbench fills the space below the Data Studio controls on most screens.
 Select **Full screen** to use the full viewport while you work. Press **Escape**
