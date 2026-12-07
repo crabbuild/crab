@@ -99,7 +99,8 @@ pub const DEFAULT_GC_FENCE_TTL: Duration = Duration::from_secs(300);
 pub const GC_FENCE_MAX_WRITERS: usize = 64;
 /// Minimum uncertainty retained after an ungraceful holder expiry.
 pub const DEFAULT_GC_FENCE_QUARANTINE: Duration = Duration::from_secs(24 * 60 * 60);
-pub const GC_FENCE_SCHEMA_VERSION: u32 = 3;
+pub const GC_FENCE_SCHEMA_VERSION: u32 = 4;
+const INDIVIDUAL_SLOT_SCHEMA: u32 = 3;
 const GC_FENCE_MAX_CAS_ATTEMPTS: usize = 32;
 
 /// One side of the GC fence protocol.
@@ -115,6 +116,7 @@ pub enum GcFenceMode {
 enum Claim {
     Writer {
         path: String,
+        offset: usize,
         admitted: Slot,
         version: UpdateVersion,
     },

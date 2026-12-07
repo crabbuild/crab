@@ -90,14 +90,18 @@ async fn failed_stream_drains_admission_and_never_enters_origin_completion() {
         ));
         let cancel = CancellationToken::new();
         let owned_cancel = cancel.clone();
-        let table = table.clone();
+        let staged = Staged {
+            table: table.clone(),
+            blake3: blake3::hash(&pack).to_hex().to_string(),
+            resident: None,
+        };
         let mut task = tokio::spawn(async move {
             let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
             index_stream(
                 &store,
                 &Path::from("staged.pack"),
                 stream,
-                table,
+                &staged,
                 Bytes::new(),
                 gate,
                 &owned_cancel,

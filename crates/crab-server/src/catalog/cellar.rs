@@ -424,6 +424,32 @@ async fn read_image(
 }
 
 impl CatalogStore {
+    pub(super) async fn cellar_require_import_unretired(
+        &self,
+        client: &CellClient,
+        repository: Uuid,
+    ) -> Result<(), CatalogError> {
+        let partition = Partition::rows(repository);
+        for _ in 0..super::MAX_CAS_ATTEMPTS {
+            let head = read_head(client, partition).await?;
+            if head.pages.is_empty() {
+                return Ok(());
+            }
+            let cached = self.cellar_latest.read().await.clone();
+            if let Some(cached) =
+                cached.filter(|cached| cached.heads.get(&partition) == Some(&head))
+            {
+                return require_unretired_id(&cached.document.retired_imports, repository);
+            }
+            let Some(image) = read_image(client, partition, &head).await? else {
+                continue;
+            };
+            let rows: Shard = serde_json::from_str(&image)?;
+            return require_unretired_id(&rows.retired, repository);
+        }
+        Err(CatalogError::Conflict)
+    }
+
     pub(super) async fn cellar_name(
         &self,
         client: &CellClient,
@@ -713,6 +739,19 @@ impl CatalogStore {
         .await?;
         publish(client, writes).await
     }
+}
+
+fn require_unretired_id(
+    retired: &[import_recovery::RetiredImport],
+    repository: Uuid,
+) -> Result<(), CatalogError> {
+    if retired
+        .iter()
+        .any(|entry| entry.repository.id == repository)
+    {
+        return Err(CatalogError::Conflict);
+    }
+    Ok(())
 }
 
 fn page_digests(mut contents: &str) -> Vec<String> {

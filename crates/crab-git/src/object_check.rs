@@ -1,7 +1,5 @@
 //! Structural Git object rules shared by receive validation and streamed imports.
 
-use std::collections::HashSet;
-
 use bstr::ByteSlice;
 use gix_hash::ObjectId;
 use gix_object::Kind;
@@ -77,13 +75,27 @@ pub(crate) fn inspect(
         }
         Kind::Tree => {
             let mut previous = None;
-            let mut names = HashSet::new();
+            let mut file_prefixes: Vec<&[u8]> = Vec::new();
+            structure.links.reserve((data.len() / 32).min(256));
             for entry in gix_object::TreeRefIter::from_bytes(data, gix_hash::Kind::Sha1) {
                 let entry = entry.map_err(Violation::Parse)?;
+                let name = entry.filename.as_bytes();
+                // Git inserts a '/' after tree names for sorting. A file and
+                // a directory with the same name can have intervening entries,
+                // but all those entries still start with that raw name.
+                while file_prefixes
+                    .last()
+                    .is_some_and(|prefix| !name.starts_with(prefix))
+                {
+                    file_prefixes.pop();
+                }
                 if previous.as_ref().is_some_and(|previous| previous >= &entry)
-                    || !names.insert(entry.filename)
+                    || file_prefixes.last() == Some(&name)
                 {
                     return Err(Violation::Invalid("unsorted or duplicate tree entries"));
+                }
+                if !entry.mode.is_tree() {
+                    file_prefixes.push(name);
                 }
                 let linked = entry_kind(entry.mode.value())?;
                 let mode = entry
@@ -127,10 +139,35 @@ pub(crate) fn inspect(
         }
         Kind::Blob => structure.pointer = crate::classify(data),
     }
-    if structure.links.iter().any(|(oid, _)| oid.is_null()) {
+    if kind != Kind::Tree && structure.links.iter().any(|(oid, _)| oid.is_null()) {
         return Err(Violation::Invalid("null object link"));
     }
     Ok(structure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_sorting_does_not_hide_a_duplicate_file_name() {
+        let mut tree = Vec::new();
+        for name in [
+            b"100644 dir\0".as_slice(),
+            b"100644 dir-extra\0",
+            b"100644 dir.nested\0",
+        ] {
+            tree.extend_from_slice(name);
+            tree.extend_from_slice(&[1; 20]);
+        }
+        assert!(inspect(Kind::Tree, &tree, true).is_ok());
+        tree.extend_from_slice(b"40000 dir\0");
+        tree.extend_from_slice(&[2; 20]);
+        assert!(matches!(
+            inspect(Kind::Tree, &tree, true),
+            Err(Violation::Invalid("unsorted or duplicate tree entries"))
+        ));
+    }
 }
 
 /// Return the kind a tree entry links to, or `None` for a gitlink.

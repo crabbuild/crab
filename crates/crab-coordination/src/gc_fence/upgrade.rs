@@ -31,17 +31,14 @@ pub async fn upgrade_gc_fence(
         .await
         .map_err(|source| store_error(&path, source))?;
     let value: serde_json::Value = decode(&path, &body)?;
-    if value["schema_version"] == GC_FENCE_SCHEMA_VERSION {
+    if value["schema_version"] == GC_FENCE_SCHEMA_VERSION
+        || value["schema_version"] == INDIVIDUAL_SLOT_SCHEMA
+    {
         let control: Control = decode(&path, &body)?;
         control.validate(&path)?;
         if control.ready {
-            for index in 0..GC_FENCE_MAX_WRITERS {
-                load_slot(
-                    store,
-                    &slot_path(&path, &control.incarnation, index),
-                    &control,
-                )
-                .await?;
+            for key in control.ledgers(&path) {
+                load_ledger(store, &key, &control).await?;
             }
             return Ok(false);
         }
@@ -95,7 +92,7 @@ pub async fn upgrade_gc_fence(
     // Prepare persistent zero ledgers before publishing the new control. An
     // old writer crossing operator quiescence changes the CAS and aborts this
     // migration; it can never be hidden behind a ready new control record.
-    initialize_slots(store, &path, &control).await?;
+    initialize_ledgers(store, &path, &control).await?;
     update(
         store,
         &Path::from(path.as_str()),

@@ -13,16 +13,70 @@ fn writer_key(lease: &GcFenceLease) -> &str {
     path
 }
 
+#[tokio::test]
+async fn compact_ledger_release_preserves_a_sibling_claim() {
+    let store = memory_store();
+    let first = writer::acquire(&store, "repo", TTL, "first".into())
+        .await
+        .unwrap();
+    let slot = |holder: &str| usize::from(blake3::hash(holder.as_bytes()).as_bytes()[0]) % 64;
+    let sibling = (0..1024)
+        .map(|index| format!("sibling-{index}"))
+        .find(|holder| slot(holder) != slot("first") && slot(holder) / 8 == slot("first") / 8)
+        .unwrap();
+    let second = writer::acquire(&store, "repo", TTL, sibling).await.unwrap();
+    assert_eq!(writer_key(&first), writer_key(&second));
+    first.release_committed_writer().await.unwrap();
+    second.renew().await.unwrap();
+    second.release_committed_writer().await.unwrap();
+    let sweep = GcFenceLease::acquire_sweep(&store, "repo", TTL)
+        .await
+        .unwrap();
+    assert_eq!(sweep.writer_epoch().unwrap().epoch, 4);
+    sweep.release().await.unwrap();
+}
+
+#[tokio::test]
+async fn existing_individual_slots_keep_their_history() {
+    let store = memory_store();
+    let path = gc_fence_path("repo").unwrap();
+    let mut old = Control::empty();
+    old.schema_version = INDIVIDUAL_SLOT_SCHEMA;
+    old.writer_epoch = 20;
+    old.ready = true;
+    initialize_ledgers(&store, &path, &old).await.unwrap();
+    create_strict(
+        &store,
+        &Path::from(path.as_str()),
+        encode(&path, &old).unwrap(),
+    )
+    .await
+    .unwrap();
+    let writer = GcFenceLease::acquire_writer(&store, "repo", TTL)
+        .await
+        .unwrap();
+    writer.release_committed_writer().await.unwrap();
+    let sweep = GcFenceLease::acquire_sweep(&store, "repo", TTL)
+        .await
+        .unwrap();
+    assert_eq!(sweep.writer_epoch().unwrap().epoch, 22);
+    sweep.release().await.unwrap();
+}
+
 pub(super) async fn expire(store: &Arc<dyn ObjectStore>, lease: &GcFenceLease, expiry: i64) {
     let (mut control, _) = load_control(store, &lease.inner.path).await.unwrap();
     match &lease.inner.claim {
-        Claim::Writer { path, .. } => {
-            let (mut slot, _) = load_slot(store, path, &control).await.unwrap();
-            slot.writer.as_mut().unwrap().expires_at_backend = expiry;
+        Claim::Writer { path, offset, .. } => {
+            let (mut ledger, _) = load_ledger(store, path, &control).await.unwrap();
+            ledger.slots[*offset]
+                .writer
+                .as_mut()
+                .unwrap()
+                .expires_at_backend = expiry;
             store
                 .put(
                     &Path::from(path.as_str()),
-                    encode(path, &slot).unwrap().into(),
+                    ledger.encode(path, &control).unwrap().into(),
                 )
                 .await
                 .unwrap();
@@ -82,7 +136,15 @@ async fn all_writer_slots_are_usable_and_released() {
         GcFenceLease::acquire_writer(&store, "repo", TTL).await,
         Err(CoordinationError::GcFenceHeld { sweep: false, .. })
     ));
-    let keys: std::collections::HashSet<_> = leases.iter().map(writer_key).collect();
+    let keys: std::collections::HashSet<_> = leases
+        .iter()
+        .map(|lease| {
+            let Claim::Writer { path, offset, .. } = &lease.inner.claim else {
+                unreachable!();
+            };
+            (path, offset)
+        })
+        .collect();
     assert_eq!(keys.len(), GC_FENCE_MAX_WRITERS);
     for lease in leases {
         lease.release().await.unwrap();
@@ -384,16 +446,15 @@ async fn initialization_resumes_only_zero_ledgers() {
             )
             .await
             .unwrap();
-        for index in 0..4 {
-            let key = slot_path(&path, &control.incarnation, index);
-            let mut slot = Slot::empty(&control);
+        for key in control.ledgers(&path).take(4) {
+            let mut ledger = WriterLedger::empty(&control);
             if dirty {
-                slot.epoch = 2;
+                ledger.slots[0].epoch = 2;
             }
             store
                 .put(
                     &Path::from(key.as_str()),
-                    encode(&key, &slot).unwrap().into(),
+                    ledger.encode(&key, &control).unwrap().into(),
                 )
                 .await
                 .unwrap();
@@ -485,11 +546,11 @@ async fn sweep_preserves_duplicate_expired_claims_as_corruption() {
         .unwrap();
     expire(&store, &writer, 1).await;
     let path = writer_key(&writer).to_owned();
-    let other = if path.ends_with("/00") {
-        format!("{}/01", path.rsplit_once('/').unwrap().0)
-    } else {
-        format!("{}/00", path.rsplit_once('/').unwrap().0)
-    };
+    let (control, _) = load_control(&store, &writer.inner.path).await.unwrap();
+    let other = control
+        .ledgers(&writer.inner.path)
+        .find(|key| *key != path)
+        .unwrap();
     let body = store
         .get(&Path::from(path.as_str()))
         .await

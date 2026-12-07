@@ -5,7 +5,8 @@
 //! compact ordinals on first sight so the graph never stores repeated object
 //! IDs. Completion proves every linked object is present with the linked kind.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
+use std::num::NonZeroU32;
 
 use gix_hash::ObjectId;
 use gix_object::Kind;
@@ -67,6 +68,7 @@ struct Node {
     kind: Option<Kind>,
     // The first kind a link required; a later object must match it.
     expected: Option<Kind>,
+    last_parent: Option<NonZeroU32>,
     links: Box<[u32]>,
 }
 
@@ -76,6 +78,7 @@ pub struct ImportGraph {
     positions: HashMap<ObjectId, u32>,
     nodes: Vec<Node>,
     links: usize,
+    recent_tree_links: Vec<u32>,
     pointers: Vec<(ObjectId, PointerKind, u64)>,
 }
 
@@ -87,6 +90,7 @@ impl ImportGraph {
             positions: HashMap::new(),
             nodes: Vec::new(),
             links: 0,
+            recent_tree_links: Vec::new(),
             pointers: Vec::new(),
         }
     }
@@ -111,9 +115,30 @@ impl ImportGraph {
         }
         node.kind = Some(kind);
         let mut links = Vec::with_capacity(structure.links.len());
-        for (target, expected) in structure.links {
-            let position = self.admit(target)?;
-            let target = &mut self.nodes[position as usize];
+        // Each source is admitted once. Mark its targets while filling the
+        // adjacency list so duplicate blob links need no per-tree sort.
+        let parent = NonZeroU32::new(position + 1);
+        for (offset, (target, expected)) in structure.links.into_iter().enumerate() {
+            // Successive versions of a tree often retain most of their links.
+            // A hint is valid only when the stored object identity matches.
+            let index = if kind == Kind::Tree && offset < 1024 {
+                let cached = self.recent_tree_links.get(offset).copied();
+                if let Some(index) =
+                    cached.filter(|&index| self.nodes[index as usize].oid == target)
+                {
+                    index
+                } else {
+                    let index = self.admit(target)?;
+                    match self.recent_tree_links.get_mut(offset) {
+                        Some(hint) => *hint = index,
+                        None => self.recent_tree_links.push(index),
+                    }
+                    index
+                }
+            } else {
+                self.admit(target)?
+            };
+            let target = &mut self.nodes[index as usize];
             match (target.kind, target.expected) {
                 (Some(actual), _) | (None, Some(actual)) if actual != expected => {
                     return Err(ImportGraphError::Kind {
@@ -125,10 +150,11 @@ impl ImportGraph {
                 (None, None) => target.expected = Some(expected),
                 _ => {}
             }
-            links.push(position);
+            if target.last_parent != parent {
+                target.last_parent = parent;
+                links.push(index);
+            }
         }
-        links.sort_unstable();
-        links.dedup();
         self.links = self
             .links
             .checked_add(links.len())
@@ -165,21 +191,23 @@ impl ImportGraph {
     }
 
     fn admit(&mut self, oid: ObjectId) -> Result<u32> {
-        if let Some(position) = self.positions.get(&oid) {
-            return Ok(*position);
-        }
+        let position = match self.positions.entry(oid) {
+            Entry::Occupied(entry) => return Ok(*entry.get()),
+            Entry::Vacant(entry) => entry,
+        };
         if self.nodes.len() >= self.limits.max_objects.min(u32::MAX as usize) {
             return Err(ImportGraphError::Limit("objects"));
         }
-        let position = self.nodes.len() as u32;
-        self.positions.insert(oid, position);
+        let index = self.nodes.len() as u32;
+        position.insert(index);
         self.nodes.push(Node {
             oid,
             kind: None,
             expected: None,
+            last_parent: None,
             links: Box::new([]),
         });
-        Ok(position)
+        Ok(index)
     }
 }
 

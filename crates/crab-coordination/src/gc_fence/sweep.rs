@@ -139,25 +139,26 @@ async fn finish(
 async fn scan(inner: &LeaseInner, control: &Control) -> Result<u64> {
     let now = backend_unix_time(&inner.store, &Path::from(inner.path.as_str())).await?;
     let mut holders = std::collections::HashSet::new();
-    let mut slots = Vec::with_capacity(GC_FENCE_MAX_WRITERS);
-    for index in 0..GC_FENCE_MAX_WRITERS {
-        let key = slot_path(&inner.path, &control.incarnation, index);
-        let (slot, version) = load_slot(&inner.store, &key, control).await?;
-        if let Some(writer) = &slot.writer {
-            if !holders.insert(writer.holder.clone()) {
-                return Err(malformed(&key, "duplicate writer holder across slots"));
-            }
-            if writer.blocks(now) {
-                return Err(held(&inner.domain, writer, false, control.epoch));
+    let mut ledgers = Vec::with_capacity(GC_FENCE_MAX_WRITERS / control.ledger_width());
+    for key in control.ledgers(&inner.path) {
+        let (ledger, version) = load_ledger(&inner.store, &key, control).await?;
+        for slot in &ledger.slots {
+            if let Some(writer) = &slot.writer {
+                if !holders.insert(writer.holder.clone()) {
+                    return Err(malformed(&key, "duplicate writer holder across slots"));
+                }
+                if writer.blocks(now) {
+                    return Err(held(&inner.domain, writer, false, control.epoch));
+                }
             }
         }
-        slots.push((key, slot, version));
+        ledgers.push((key, ledger, version));
     }
     // Validate the complete snapshot before cleanup can erase an expired
     // duplicate holder. Malformed ledgers must remain errors, not repairs.
     let mut history = control.writer_epoch;
-    for (key, slot, version) in slots {
-        let epoch = retire_expired(inner, &key, control, (slot, version), now).await?;
+    for (key, ledger, version) in ledgers {
+        let epoch = retire_expired(inner, &key, control, (ledger, version), now).await?;
         history = history
             .checked_add(epoch)
             .ok_or_else(|| malformed(&key, "writer history sum exhausted"))?;
@@ -170,26 +171,43 @@ async fn retire_expired(
     inner: &LeaseInner,
     key: &str,
     control: &Control,
-    loaded: (Slot, UpdateVersion),
+    loaded: (WriterLedger, UpdateVersion),
     mut now: i64,
 ) -> Result<u64> {
-    let (mut slot, mut version) = loaded;
+    let (mut ledger, mut version) = loaded;
     for _ in 0..GC_FENCE_MAX_CAS_ATTEMPTS {
-        let Some(writer) = &slot.writer else {
-            return Ok(slot.epoch);
-        };
-        if writer.blocks(now) {
-            return Err(held(&inner.domain, writer, false, control.epoch));
+        let mut changed = false;
+        let mut history = 0_u64;
+        for slot in &mut ledger.slots {
+            if let Some(writer) = &slot.writer {
+                if writer.blocks(now) {
+                    return Err(held(&inner.domain, writer, false, control.epoch));
+                }
+                slot.writer = None;
+                slot.epoch = next_epoch(key, slot.epoch)?;
+                changed = true;
+            }
+            history = history
+                .checked_add(slot.epoch)
+                .ok_or_else(|| malformed(key, "writer history sum exhausted"))?;
+        }
+        if !changed {
+            return Ok(history);
         }
         // Revoke the expired version before granting destructive admission.
         // A suspended old renewal must not succeed after this sweep's scan.
-        slot.writer = None;
-        slot.epoch = next_epoch(key, slot.epoch)?;
-        match update(&inner.store, &Path::from(key), encode(key, &slot)?, version).await {
-            Ok(_) => return Ok(slot.epoch),
+        match update(
+            &inner.store,
+            &Path::from(key),
+            ledger.encode(key, control)?,
+            version,
+        )
+        .await
+        {
+            Ok(_) => return Ok(history),
             Err(error) if conditional_conflict(&error) => {
                 now = backend_unix_time(&inner.store, &Path::from(inner.path.as_str())).await?;
-                (slot, version) = load_slot(&inner.store, key, control).await?;
+                (ledger, version) = load_ledger(&inner.store, key, control).await?;
             }
             Err(source) => return Err(store_error(key, source)),
         }
