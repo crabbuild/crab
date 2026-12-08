@@ -192,6 +192,13 @@ Invariants:
 | Compaction | Same as above | Re-imports the compacted layer only, then collects the retired suffix. |
 | Unchanged source | One state read | One state read |
 
+Measured on ripgrep with one debug node, local RustFS and an S3 metering
+proxy, until maintenance settled: a one-commit push to the default branch made
+18 Repository Cell writes and 0.2 MB of LTX, against 263 writes and 83 MB with
+the earlier layout. A new branch made 24 writes and 0.2 MB, against 308 and
+95 MB. Over the whole run, which also imports the history in 17 pushes,
+Repository Cell LTX fell from 2,565 writes and 488 MB to 448 writes and 25 MB.
+
 Refs are still copied per epoch. Repositories with many refs pay that cost on
 every push. That is the next candidate if measurements show it matters.
 
