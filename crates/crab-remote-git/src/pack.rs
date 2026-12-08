@@ -28,6 +28,11 @@ use crate::{BudgetDimension, Error, OperationKind, RemoteGitObject, RemoteGitRep
 // default read batch boundary. Operation object and byte budgets still bound
 // the total selection and each coalesced range bounds transient range memory.
 const OBJECT_BATCH_SIZE: usize = 50_000;
+// A generation part's packed entries and range buffers stay resident until the
+// part is written, and a write slice's materialized objects until the slice is.
+// One eighth of the resident envelope for each leaves room for coalesced gaps,
+// deeper delta bases and concurrent operations; object counts cannot bound bytes.
+const GENERATION_PART_SHARE: usize = 8;
 const SIDEBAND_PAYLOAD: usize = 65_515;
 pub const GENERATED_PACK_CACHE_VERSION: u32 = 4;
 const GENERATED_PACK_DESCRIPTOR_MAX_BYTES: u64 = 4 * 1024;
@@ -2942,82 +2947,109 @@ async fn generate_pack_with_operation(
                 .collect::<HashMap<_, _>>()
         })
         .unwrap_or_default();
+    let part_bytes = (operation.runtime().resident.maximum() / GENERATION_PART_SHARE) as u64;
     for (batch_index, batch) in object_ids.chunks(OBJECT_BATCH_SIZE).enumerate() {
         if cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let entries = match locator_plan.as_ref() {
+        let conservative;
+        let planned = match locator_plan.as_ref() {
             Some(plan) => {
                 let start = batch_index.saturating_mul(OBJECT_BATCH_SIZE);
                 let end = start.saturating_add(batch.len());
-                let entries = plan.get(start..end).ok_or(Error::InternalInvariant {
+                plan.get(start..end).ok_or(Error::InternalInvariant {
                     invariant: "dense pack locator plan does not match object batches",
-                })?;
-                let (oids, locators): (Vec<_>, Vec<_>) = entries.iter().copied().unzip();
-                operation
-                    .read_packed_entries_with_locators(&oids, &locators)
-                    .await?
+                })?
             }
-            None => operation.read_packed_entries(batch).await?,
-        };
-        if locator_plan.is_none() {
-            // Earlier conservative batches already emitted their bases;
-            // only the current batch can introduce a new dependency cycle.
-            selected_packs.clear();
-        }
-        for entry in &entries {
-            selected_packs.insert(entry.oid, entry.pack_id);
-        }
-        // Combining representations from different packs can turn two valid
-        // physical chains into an OID cycle. Materialize the displaced edges
-        // before rewriting local deltas into the response's OID namespace.
-        let displaced = entries
-            .iter()
-            .filter(|entry| delta_base_is_displaced(entry, &selected_packs))
-            .map(|entry| entry.oid)
-            .collect::<HashSet<_>>();
-        // Selected dense responses preserve REF_DELTA dependencies by object
-        // ID. Conservative responses order entries for their historical
-        // OFS_DELTA handling. External thin packs rewrite OFS_DELTA entries
-        // to REF_DELTA and have a client-proven base closure, so sorting the
-        // full batch only adds CPU and memory without changing correctness.
-        let entries = if selected_objects.is_none() && !allow_external_bases {
-            order_packed_entries(entries, &displaced)?
-        } else {
-            entries
-        };
-        let materialize = entries
-            .iter()
-            .filter_map(|entry| {
-                let materialize = displaced.contains(&entry.oid)
-                    || should_materialize_entry(
-                        entry,
-                        selected_objects,
-                        &emitted,
-                        &thin_bases,
-                        allow_external_bases,
-                    );
-                if selected_objects.is_none() {
-                    emitted.insert(entry.oid);
+            None => {
+                let locators = operation.lookup_packed_entry_locators(batch).await?;
+                if locators.len() != batch.len() {
+                    return Err(Error::InternalInvariant {
+                        invariant: "pack locator batch does not match object selection",
+                    });
                 }
-                materialize.then_some(entry.oid)
-            })
-            .collect::<Vec<_>>();
-        let objects = operation
-            .materialize_packed_entries(entries.clone(), &materialize)
-            .await?;
-        let materialized = objects
-            .into_iter()
-            .map(|object| (object.oid, object))
-            .collect::<HashMap<_, _>>();
-        let batch_cancellation = cancellation.clone();
-        let (next_writer, batch_stats) = tokio::task::spawn_blocking(move || {
-            writer.write_entries(entries, materialized, &batch_cancellation)
-        })
-        .await
-        .map_err(|source| Error::DecodeTask { source })??;
-        writer = next_writer;
-        stats.add(batch_stats);
+                let mut entries = batch.iter().copied().zip(locators).collect::<Vec<_>>();
+                // Pack order places same-pack bases in this or an earlier part,
+                // where the conservative writer has already emitted them.
+                entries.sort_unstable_by_key(|(_, locator)| {
+                    (locator.pack_id, locator.location.pack_offset)
+                });
+                conservative = entries;
+                &conservative
+            }
+        };
+        for part in generation_parts(planned, part_bytes) {
+            let (oids, locators): (Vec<_>, Vec<_>) = part.iter().copied().unzip();
+            let entries = operation
+                .read_packed_entries_with_locators(&oids, &locators)
+                .await?;
+            if locator_plan.is_none() {
+                // Earlier conservative parts already emitted their bases;
+                // only the current part can introduce a new dependency cycle.
+                selected_packs.clear();
+            }
+            for entry in &entries {
+                selected_packs.insert(entry.oid, entry.pack_id);
+            }
+            // Combining representations from different packs can turn two valid
+            // physical chains into an OID cycle. Materialize the displaced edges
+            // before rewriting local deltas into the response's OID namespace.
+            let displaced = entries
+                .iter()
+                .filter(|entry| delta_base_is_displaced(entry, &selected_packs))
+                .map(|entry| entry.oid)
+                .collect::<HashSet<_>>();
+            // Selected dense responses preserve REF_DELTA dependencies by object
+            // ID. Conservative responses order entries for their historical
+            // OFS_DELTA handling. External thin packs rewrite OFS_DELTA entries
+            // to REF_DELTA and have a client-proven base closure, so sorting the
+            // full part only adds CPU and memory without changing correctness.
+            let entries = if selected_objects.is_none() && !allow_external_bases {
+                order_packed_entries(entries, &displaced)?
+            } else {
+                entries
+            };
+            let materialize = entries
+                .iter()
+                .map(|entry| {
+                    let materialize = displaced.contains(&entry.oid)
+                        || should_materialize_entry(
+                            entry,
+                            selected_objects,
+                            &emitted,
+                            &thin_bases,
+                            allow_external_bases,
+                        );
+                    if selected_objects.is_none() {
+                        emitted.insert(entry.oid);
+                    }
+                    materialize
+                })
+                .collect::<Vec<_>>();
+            // A small delta can expand to a large object, so packed part bytes
+            // cannot bound materialization. Write each slice before expanding the
+            // next; every call sees the whole part for in-part delta bases.
+            let mut start = 0;
+            for (end, oids) in materialization_slices(&entries, &materialize, part_bytes)? {
+                let objects = operation
+                    .materialize_packed_entries(entries.clone(), &oids)
+                    .await?;
+                let materialized = objects
+                    .into_iter()
+                    .map(|object| (object.oid, object))
+                    .collect::<HashMap<_, _>>();
+                let slice = entries[start..end].to_vec();
+                start = end;
+                let part_cancellation = cancellation.clone();
+                let (next_writer, part_stats) = tokio::task::spawn_blocking(move || {
+                    writer.write_entries(slice, materialized, &part_cancellation)
+                })
+                .await
+                .map_err(|source| Error::DecodeTask { source })??;
+                writer = next_writer;
+                stats.add(part_stats);
+            }
+        }
     }
 
     if cancellation.is_cancelled() {
@@ -3046,6 +3078,64 @@ async fn generate_pack_with_operation(
         "remote Git response pack generated"
     );
     Ok(pack)
+}
+
+/// Split pack-ordered entries into parts of at most `part_bytes` packed bytes.
+///
+/// An entry larger than `part_bytes` forms its own part; per-entry reader
+/// limits, not the part size, decide whether it is admissible.
+fn generation_parts(
+    entries: &[(ObjectId, GitObjectLocator)],
+    part_bytes: u64,
+) -> impl Iterator<Item = &[(ObjectId, GitObjectLocator)]> {
+    let mut rest = entries;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let mut bytes = 0_u64;
+        let end = rest
+            .iter()
+            .position(|(_, locator)| {
+                bytes = bytes.saturating_add(locator.location.entry_len);
+                bytes > part_bytes
+            })
+            .map_or(rest.len(), |end| end.max(1));
+        let (part, tail) = rest.split_at(end);
+        rest = tail;
+        Some(part)
+    })
+}
+
+/// Split one ordered part into write slices whose materialized objects and
+/// their immediate delta bases fit `slice_bytes`.
+///
+/// Returns each slice's exclusive end and the objects it materializes. One
+/// object larger than `slice_bytes` forms its own slice; per-object reader
+/// limits decide whether it is admissible.
+fn materialization_slices(
+    entries: &[crate::reader::RemoteGitPackedEntry],
+    materialize: &[bool],
+    slice_bytes: u64,
+) -> Result<Vec<(usize, Vec<ObjectId>)>> {
+    let mut inflate = gix_features::zlib::Inflate::default();
+    let mut slices = Vec::new();
+    let mut oids = Vec::new();
+    let mut bytes = 0_u64;
+    for (index, (entry, materialize)) in entries.iter().zip(materialize).enumerate() {
+        if !*materialize {
+            continue;
+        }
+        let cost = crate::reader::materialized_bytes(entry, &mut inflate)?;
+        if !oids.is_empty() && bytes.saturating_add(cost) > slice_bytes {
+            slices.push((index, std::mem::take(&mut oids)));
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(cost);
+        oids.push(entry.oid);
+    }
+    slices.push((entries.len(), oids));
+    Ok(slices)
 }
 
 fn should_materialize_selected_entry(
@@ -4857,6 +4947,82 @@ mod tests {
         let result =
             write_object(&mut sink, &object).map_err(|error| map_pack_write_error(error, maximum));
         assert!(matches!(result, Err(Error::LimitExceeded { .. })));
+    }
+
+    #[test]
+    fn generation_parts_bound_packed_bytes_and_admit_one_oversized_entry() {
+        let locator = |entry_len| GitObjectLocator {
+            ordinal: 0,
+            pack_id: MerkleHash::default(),
+            location: crab_metadata::git_object_locator::GitObjectLocation {
+                pack_offset: 0,
+                entry_len,
+                crc32: 0,
+            },
+            metadata: Default::default(),
+        };
+        for (lengths, expected) in [
+            (vec![], vec![]),
+            (vec![10, 10, 10], vec![vec![10, 10], vec![10]]),
+            (vec![30, 5, 15], vec![vec![30], vec![5, 15]]),
+            (vec![5, 30], vec![vec![5], vec![30]]),
+        ] {
+            let entries = lengths
+                .iter()
+                .map(|length| (ObjectId::null(gix_hash::Kind::Sha1), locator(*length)))
+                .collect::<Vec<_>>();
+            let parts = generation_parts(&entries, 20)
+                .map(|part| {
+                    part.iter()
+                        .map(|(_, locator)| locator.location.entry_len)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(parts, expected, "entry lengths {lengths:?}");
+        }
+    }
+
+    #[test]
+    fn materialization_slices_bound_expanded_bytes_and_admit_one_oversized_object() {
+        let base = ObjectId::from([9; 20]);
+        // Delta programs declaring (base size, result size); slices charge both.
+        let entries = [None, Some((10, 10)), Some((5, 15)), None, Some((10, 20))]
+            .into_iter()
+            .enumerate()
+            .map(|(index, sizes)| {
+                let oid = ObjectId::from([index as u8; 20]);
+                match sizes {
+                    None => valid_packed_entry(oid, Header::Blob, b"blob", None),
+                    Some((base_size, result_size)) => valid_packed_entry(
+                        oid,
+                        Header::RefDelta { base_id: base },
+                        &[base_size, result_size],
+                        Some(base),
+                    ),
+                }
+            })
+            .collect::<Vec<_>>();
+        let materialize = entries
+            .iter()
+            .map(|entry| entry.base_oid.is_some())
+            .collect::<Vec<_>>();
+        let oid = |index: u8| ObjectId::from([index; 20]);
+        for (slice_bytes, expected) in [
+            (100, vec![(5, vec![oid(1), oid(2), oid(4)])]),
+            (40, vec![(4, vec![oid(1), oid(2)]), (5, vec![oid(4)])]),
+            (
+                25,
+                vec![(2, vec![oid(1)]), (4, vec![oid(2)]), (5, vec![oid(4)])],
+            ),
+        ] {
+            let slices = materialization_slices(&entries, &materialize, slice_bytes)
+                .expect("delta size headers parse");
+            assert_eq!(slices, expected, "slice bytes {slice_bytes}");
+        }
+        assert_eq!(
+            materialization_slices(&entries, &[false; 5], 1).expect("nothing to size"),
+            vec![(5, Vec::new())]
+        );
     }
 
     #[test]

@@ -282,6 +282,36 @@ pub(crate) struct CachedBlame {
     pub(crate) usage: BudgetUsage,
 }
 
+/// Cache maps that resident admission clears under pressure.
+///
+/// Locks cover synchronous map work only, so admission can clear them from
+/// async tasks and CPU workers alike without awaiting another owner.
+struct DisposableCaches {
+    object_cache: std::sync::Mutex<BoundedLru<ObjectCacheKey, Arc<GitObject>>>,
+    pack_windows: std::sync::Mutex<BoundedLru<(PackIndexCacheKey, u64), bytes::Bytes>>,
+    pack_index_cache: std::sync::Mutex<BoundedLru<PackIndexCacheKey, Arc<PackIndex>>>,
+    parsed_cache: std::sync::Mutex<BoundedLru<ObjectCacheKey, ParsedObject>>,
+    blame_cache: std::sync::Mutex<BoundedLru<BlameCacheKey, BlameCacheValue>>,
+}
+
+impl crate::resident::Reclaim for DisposableCaches {
+    fn reclaim(&self) -> usize {
+        // Active caller/worker owners survive eviction and remain charged.
+        lock(&self.object_cache).clear()
+            + lock(&self.pack_windows).clear()
+            + lock(&self.pack_index_cache).clear()
+            + lock(&self.parsed_cache).clear()
+            + lock(&self.blame_cache).clear()
+    }
+}
+
+fn lock<T>(cache: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    // Map updates complete before a guard drops; a poisoned map is still sound.
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Shared bounded runtime state for filesystem-free repository readers.
 ///
 /// A service constructs one runtime and reuses it across repository handles.
@@ -295,13 +325,9 @@ pub struct RemoteGitRuntime {
     object_flight_admission: Arc<Semaphore>,
     pack_index_flight_admission: Arc<Semaphore>,
     generated_pack_flight_admission: Arc<Semaphore>,
-    object_cache: Mutex<BoundedLru<ObjectCacheKey, Arc<GitObject>>>,
-    pack_windows: Mutex<BoundedLru<(PackIndexCacheKey, u64), bytes::Bytes>>,
+    caches: Arc<DisposableCaches>,
     pack_window_bytes: usize,
     pack_windows_enabled: AtomicBool,
-    pack_index_cache: Mutex<BoundedLru<PackIndexCacheKey, Arc<PackIndex>>>,
-    parsed_cache: Mutex<BoundedLru<ObjectCacheKey, ParsedObject>>,
-    blame_cache: Mutex<BoundedLru<BlameCacheKey, BlameCacheValue>>,
     packed_flights: Arc<ReadFlights<PackedFlightKey, Arc<PackedEntry>>>,
     pack_index_size_cache: Mutex<BoundedLru<PackIndexCacheKey, u64>>,
     pack_index_size_flights: Arc<ReadFlights<PackIndexCacheKey, u64>>,
@@ -322,28 +348,6 @@ impl RemoteGitRuntime {
     /// Evicts disposable cached owners on pressure, then rejects immediately if
     /// active owners still exhaust the runtime envelope; no output wait queue is created.
     pub async fn reserve_bytes(&self, bytes: usize) -> Result<crate::resident::ReadReservation> {
-        match self.resident.reserve(bytes) {
-            Ok(reservation) => return Ok(reservation),
-            Err(error) if !self.resident.fits(bytes) => return Err(error),
-            Err(_) => {}
-        }
-        // Disposable cached owners must not strand capacity needed for a new
-        // allocation. Active caller/worker owners survive eviction and remain
-        // charged; reject immediately if they still exhaust the envelope.
-        let mut evicted = self.object_cache.lock().await.clear();
-        evicted += self.pack_windows.lock().await.clear();
-        evicted += self.pack_index_cache.lock().await.clear();
-        evicted += self.parsed_cache.lock().await.clear();
-        evicted += self.blame_cache.lock().await.clear();
-        if evicted > 0 {
-            self.metrics.record(MetricObservation {
-                kind: MetricKind::Cache,
-                value: evicted as u64,
-                duration: None,
-                outcome: None,
-                cache: Some(CacheOutcome::Eviction),
-            });
-        }
         self.resident.reserve(bytes)
     }
 
@@ -414,6 +418,26 @@ impl RemoteGitRuntime {
             options.max_object_cache_bytes / PACK_WINDOW_SHARE / PACK_WINDOW_BYTES as usize
         };
         let pack_window_bytes = windows * PACK_WINDOW_BYTES as usize;
+        let caches = Arc::new(DisposableCaches {
+            object_cache: std::sync::Mutex::new(BoundedLru::new(
+                options.max_object_cache_entries,
+                options.max_object_cache_bytes - pack_window_bytes,
+            )),
+            pack_windows: std::sync::Mutex::new(BoundedLru::new(windows, pack_window_bytes)),
+            pack_index_cache: std::sync::Mutex::new(BoundedLru::new(
+                options.max_pack_index_cache_entries,
+                options.max_pack_index_cache_bytes,
+            )),
+            parsed_cache: std::sync::Mutex::new(BoundedLru::new(
+                options.max_parsed_cache_entries,
+                options.max_parsed_cache_bytes,
+            )),
+            blame_cache: std::sync::Mutex::new(BoundedLru::new(
+                options.max_blame_cache_entries,
+                options.max_blame_cache_bytes,
+            )),
+        });
+        resident.reclaim_from(&caches);
         Self {
             options,
             metrics,
@@ -424,25 +448,9 @@ impl RemoteGitRuntime {
             generated_pack_flight_admission: Arc::new(Semaphore::new(
                 options.max_decode_concurrency,
             )),
-            object_cache: Mutex::new(BoundedLru::new(
-                options.max_object_cache_entries,
-                options.max_object_cache_bytes - pack_window_bytes,
-            )),
+            caches,
             pack_windows_enabled: AtomicBool::new(true),
-            pack_windows: Mutex::new(BoundedLru::new(windows, pack_window_bytes)),
             pack_window_bytes,
-            pack_index_cache: Mutex::new(BoundedLru::new(
-                options.max_pack_index_cache_entries,
-                options.max_pack_index_cache_bytes,
-            )),
-            parsed_cache: Mutex::new(BoundedLru::new(
-                options.max_parsed_cache_entries,
-                options.max_parsed_cache_bytes,
-            )),
-            blame_cache: Mutex::new(BoundedLru::new(
-                options.max_blame_cache_entries,
-                options.max_blame_cache_bytes,
-            )),
             packed_flights: ReadFlights::new(),
             pack_index_size_cache: Mutex::new(BoundedLru::new(
                 options.max_pack_index_cache_entries,
@@ -472,19 +480,22 @@ impl RemoteGitRuntime {
 
     /// Snapshot bounded cache occupancy and active immutable work.
     pub async fn snapshot(&self) -> RuntimeSnapshot {
-        let object = self.object_cache.lock().await;
-        let (object_entries, object_bytes) = (object.len(), object.resident_bytes());
-        drop(object);
-        let pack_index = self.pack_index_cache.lock().await;
-        let (pack_index_entries, pack_index_bytes) =
-            (pack_index.len(), pack_index.resident_bytes());
-        drop(pack_index);
-        let parsed = self.parsed_cache.lock().await;
-        let (parsed_entries, parsed_bytes) = (parsed.len(), parsed.resident_bytes());
-        drop(parsed);
-        let blame = self.blame_cache.lock().await;
-        let (blame_entries, blame_bytes) = (blame.len(), blame.resident_bytes());
-        drop(blame);
+        let (object_entries, object_bytes) = {
+            let object = lock(&self.caches.object_cache);
+            (object.len(), object.resident_bytes())
+        };
+        let (pack_index_entries, pack_index_bytes) = {
+            let pack_index = lock(&self.caches.pack_index_cache);
+            (pack_index.len(), pack_index.resident_bytes())
+        };
+        let (parsed_entries, parsed_bytes) = {
+            let parsed = lock(&self.caches.parsed_cache);
+            (parsed.len(), parsed.resident_bytes())
+        };
+        let (blame_entries, blame_bytes) = {
+            let blame = lock(&self.caches.blame_cache);
+            (blame.len(), blame.resident_bytes())
+        };
         let negative = self.negative_cache.lock().await;
         let (negative_entries, negative_bytes) = (negative.len(), negative.resident_bytes());
         drop(negative);
@@ -619,7 +630,7 @@ impl RemoteGitRuntime {
     }
 
     pub(crate) async fn cached_object(&self, key: &ObjectCacheKey) -> Option<Arc<GitObject>> {
-        let value = self.object_cache.lock().await.get(key);
+        let value = lock(&self.caches.object_cache).get(key);
         let cache_event = if value.is_some() { "hit" } else { "miss" };
         tracing::debug!(
             cache_kind = "object",
@@ -641,7 +652,7 @@ impl RemoteGitRuntime {
     }
 
     pub(crate) async fn remove_object(&self, key: &ObjectCacheKey) {
-        self.object_cache.lock().await.remove(key);
+        lock(&self.caches.object_cache).remove(key);
     }
 
     /// Integration tests count or gate origin reads per object, which windows
@@ -674,7 +685,7 @@ impl RemoteGitRuntime {
         let key = PackIndexCacheKey::new(identity, pack_id);
         let first = start / PACK_WINDOW_BYTES * PACK_WINDOW_BYTES;
         let windows = {
-            let mut cache = self.pack_windows.lock().await;
+            let mut cache = lock(&self.caches.pack_windows);
             (first..end)
                 .step_by(PACK_WINDOW_BYTES as usize)
                 .map(|offset| cache.get(&(key.clone(), offset)))
@@ -693,7 +704,7 @@ impl RemoteGitRuntime {
                     return None;
                 }
                 let length = windows.iter().map(bytes::Bytes::len).sum();
-                let reservation = self.resident.reserve(length).ok()?;
+                let reservation = self.resident.try_reserve(length).ok()?;
                 reservation.bind(windows.concat().into()).ok()?
             }
             [] => return None,
@@ -728,9 +739,13 @@ impl RemoteGitRuntime {
             let window = if range.len() == bytes.len() {
                 bytes.clone()
             } else {
-                let Ok(window) = self.resident.reserve(range.len()).and_then(|reservation| {
-                    reservation.bind(bytes::Bytes::copy_from_slice(&bytes[range]))
-                }) else {
+                let Ok(window) = self
+                    .resident
+                    .try_reserve(range.len())
+                    .and_then(|reservation| {
+                        reservation.bind(bytes::Bytes::copy_from_slice(&bytes[range]))
+                    })
+                else {
                     break;
                 };
                 window
@@ -739,7 +754,7 @@ impl RemoteGitRuntime {
             offset = window_end;
         }
         let key = PackIndexCacheKey::new(identity, pack_id);
-        let mut cache = self.pack_windows.lock().await;
+        let mut cache = lock(&self.caches.pack_windows);
         for (offset, window) in windows {
             let length = window.len();
             cache.insert((key.clone(), offset), window, length);
@@ -749,7 +764,7 @@ impl RemoteGitRuntime {
     pub(crate) async fn discard_pack_windows(&self) {
         // All windows are disposable. Clear them together so no cached bytes
         // from a corrupt pack survive a later independent retry.
-        self.pack_windows.lock().await.clear();
+        lock(&self.caches.pack_windows).clear();
     }
 
     pub(crate) async fn exact_miss_is_cached(&self, key: &ObjectCacheKey) -> bool {
@@ -770,7 +785,7 @@ impl RemoteGitRuntime {
         key: &ObjectCacheKey,
         max_source_bytes: u64,
     ) -> Option<crate::objects::SharedCommit> {
-        match self.parsed_cache.lock().await.get(key) {
+        match lock(&self.caches.parsed_cache).get(key) {
             Some(ParsedObject::Commit {
                 value,
                 source_bytes,
@@ -780,7 +795,7 @@ impl RemoteGitRuntime {
     }
 
     pub(crate) async fn cached_blame(&self, key: &BlameCacheKey) -> Option<CachedBlame> {
-        let value = match self.blame_cache.lock().await.get(key) {
+        let value = match lock(&self.caches.blame_cache).get(key) {
             Some(BlameCacheValue::Attribution(value)) => Some(value),
             _ => None,
         };
@@ -805,7 +820,7 @@ impl RemoteGitRuntime {
         usage: BudgetUsage,
     ) {
         let bytes = blame_bytes(&value);
-        let evicted = self.blame_cache.lock().await.insert(
+        let evicted = lock(&self.caches.blame_cache).insert(
             key,
             BlameCacheValue::Attribution(CachedBlame { value, usage }),
             bytes,
@@ -833,7 +848,7 @@ impl RemoteGitRuntime {
             current,
             semantics: BLAME_SEMANTICS,
         };
-        let value = match self.blame_cache.lock().await.get(&key) {
+        let value = match lock(&self.caches.blame_cache).get(&key) {
             Some(BlameCacheValue::Comparison(value)) => Some(value),
             _ => None,
         };
@@ -853,7 +868,7 @@ impl RemoteGitRuntime {
                 .capacity()
                 .saturating_mul(std::mem::size_of::<(usize, usize)>()),
         );
-        self.blame_cache.lock().await.insert(
+        lock(&self.caches.blame_cache).insert(
             BlameCacheKey::Comparison {
                 identity,
                 parent,
@@ -872,7 +887,7 @@ impl RemoteGitRuntime {
         source_bytes: u64,
     ) {
         let bytes = commit_bytes(&commit);
-        self.parsed_cache.lock().await.insert(
+        lock(&self.caches.parsed_cache).insert(
             key,
             ParsedObject::Commit {
                 value: commit,
@@ -887,7 +902,7 @@ impl RemoteGitRuntime {
         key: &ObjectCacheKey,
         max_source_bytes: u64,
     ) -> Option<Arc<AnnotatedTag>> {
-        match self.parsed_cache.lock().await.get(key) {
+        match lock(&self.caches.parsed_cache).get(key) {
             Some(ParsedObject::Tag {
                 value,
                 source_bytes,
@@ -903,7 +918,7 @@ impl RemoteGitRuntime {
         source_bytes: u64,
     ) {
         let bytes = tag_bytes(&tag);
-        self.parsed_cache.lock().await.insert(
+        lock(&self.caches.parsed_cache).insert(
             key,
             ParsedObject::Tag {
                 value: tag,
@@ -918,7 +933,7 @@ impl RemoteGitRuntime {
         key: &ObjectCacheKey,
         max_source_bytes: u64,
     ) -> Option<crate::objects::SharedTree> {
-        match self.parsed_cache.lock().await.get(key) {
+        match lock(&self.caches.parsed_cache).get(key) {
             Some(ParsedObject::Tree {
                 value,
                 source_bytes,
@@ -934,7 +949,7 @@ impl RemoteGitRuntime {
         source_bytes: u64,
     ) {
         let bytes = tree_bytes(&tree);
-        self.parsed_cache.lock().await.insert(
+        lock(&self.caches.parsed_cache).insert(
             key,
             ParsedObject::Tree {
                 value: tree,
@@ -949,10 +964,7 @@ impl RemoteGitRuntime {
         key: &PackIndexCacheKey,
         max_source_bytes: u64,
     ) -> Option<Arc<PackIndex>> {
-        let value = self
-            .pack_index_cache
-            .lock()
-            .await
+        let value = lock(&self.caches.pack_index_cache)
             .get(key)
             .filter(|index| index.source_bytes <= max_source_bytes);
         let cache_event = if value.is_some() { "hit" } else { "miss" };
@@ -968,7 +980,7 @@ impl RemoteGitRuntime {
         self.insert_pack_index_source_size(key.clone(), index.source_bytes)
             .await;
         let bytes = index.resident_bytes();
-        let evicted = self.pack_index_cache.lock().await.insert(key, index, bytes);
+        let evicted = lock(&self.caches.pack_index_cache).insert(key, index, bytes);
         if evicted > 0 {
             self.metrics.record(MetricObservation {
                 kind: MetricKind::Cache,
@@ -1242,7 +1254,7 @@ impl RemoteGitRuntime {
             .data
             .len()
             .saturating_add(std::mem::size_of::<GitObject>());
-        let evicted = self.object_cache.lock().await.insert(key, object, bytes);
+        let evicted = lock(&self.caches.object_cache).insert(key, object, bytes);
         if evicted > 0 {
             self.metrics.record(MetricObservation {
                 kind: MetricKind::Cache,
@@ -1343,7 +1355,6 @@ impl Default for RemoteGitRuntime {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use bytes::Bytes;
@@ -1423,6 +1434,7 @@ mod tests {
             resident: crate::resident::ResidentBudget::new(4096, Arc::new(NoopMetrics)),
             ..RemoteGitRuntime::default()
         };
+        runtime.resident.reclaim_from(&runtime.caches);
         let identity = RepositoryIdentity::new("memory", "repo", 1).unwrap();
         let parent = ObjectId::empty_blob(gix_hash::Kind::Sha1);
         let current = ObjectId::empty_tree(gix_hash::Kind::Sha1);
@@ -1459,6 +1471,43 @@ mod tests {
         assert_eq!(runtime.resident.used(), 3128);
         drop(clone);
         assert_eq!(runtime.resident.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn worker_admission_evicts_cached_objects_under_pressure() {
+        let runtime = RemoteGitRuntime::default();
+        let identity = RepositoryIdentity::new("memory", "repo", 1).unwrap();
+        let oid = ObjectId::empty_blob(gix_hash::Kind::Sha1);
+        let key = ObjectCacheKey::new(&identity, 1, oid);
+        let data = runtime
+            .resident
+            .reserve(1024)
+            .unwrap()
+            .bind(Bytes::from(vec![0; 1024]))
+            .unwrap();
+        runtime
+            .insert_object(
+                key.clone(),
+                Arc::new(GitObject {
+                    oid,
+                    kind: gix_object::Kind::Blob,
+                    data,
+                }),
+            )
+            .await;
+        // Delta resolution admits its results on blocking CPU workers.
+        let resident = runtime.resident.clone();
+        let admitted = tokio::task::spawn_blocking(move || {
+            resident
+                .reserve(resident.maximum() - crate::resident::OWNER_BYTES)
+                .is_ok()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            (admitted, runtime.cached_object(&key).await.is_none()),
+            (true, true)
+        );
     }
 
     #[tokio::test]
@@ -1650,7 +1699,7 @@ mod tests {
                         offset_order: Vec::new(),
                         pack_data_end: 0,
                         pack_checksum: [0; 20],
-                        external_delta_bases: HashMap::new(),
+                        external_delta_bases: Vec::new(),
                         source_bytes: 32,
                     }),
                 )
@@ -1669,7 +1718,7 @@ mod tests {
                     offset_order: Vec::new(),
                     pack_data_end: 0,
                     pack_checksum: [0; 20],
-                    external_delta_bases: HashMap::new(),
+                    external_delta_bases: Vec::new(),
                     source_bytes: 32,
                 }),
             )
@@ -1788,7 +1837,7 @@ mod tests {
             offset_order: Vec::new(),
             pack_data_end: 0,
             pack_checksum: [0; 20],
-            external_delta_bases: HashMap::new(),
+            external_delta_bases: Vec::new(),
             source_bytes: 128,
         });
         runtime
