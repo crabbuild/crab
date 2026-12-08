@@ -1,6 +1,6 @@
 CREATE TABLE git_projection_epochs (
     epoch_id INTEGER PRIMARY KEY,
-    state TEXT NOT NULL CHECK (state IN ('building', 'verifying', 'ready', 'superseded', 'failed', 'collecting')),
+    state TEXT NOT NULL CHECK (state IN ('building', 'ready', 'superseded', 'collecting')),
     source_token TEXT NOT NULL,
     manifest_generation INTEGER NOT NULL,
     manifest_etag TEXT NOT NULL,
@@ -10,8 +10,6 @@ CREATE TABLE git_projection_epochs (
     commit_graph_hash TEXT,
     path_state_hash TEXT,
     head_ref BLOB NOT NULL,
-    next_commit_ordinal INTEGER NOT NULL DEFAULT 0,
-    next_attribution_layer INTEGER NOT NULL DEFAULT 0,
     started_at_ms INTEGER NOT NULL,
     verified_at_ms INTEGER
 ) STRICT;
@@ -36,36 +34,51 @@ CREATE TABLE git_projection_refs (
     peeled_oid BLOB,
     PRIMARY KEY (epoch_id, name)
 ) STRICT, WITHOUT ROWID;
-CREATE TABLE git_epoch_commits (
+-- One imported path-state layer. Its parent chain pins every positional node
+-- reference and commit ordinal inside it; parent 0 marks the first position.
+CREATE TABLE git_projection_layers (
+    layer_id INTEGER PRIMARY KEY,
+    parent_layer_id INTEGER NOT NULL,
+    layer_hash TEXT NOT NULL,
+    base_ordinal INTEGER NOT NULL,
+    commit_count INTEGER NOT NULL,
+    node_count INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('importing', 'ready', 'collecting'))
+) STRICT;
+CREATE UNIQUE INDEX git_projection_layer_chain ON git_projection_layers(parent_layer_id, layer_hash) WHERE state <> 'collecting';
+CREATE INDEX git_projection_layer_children ON git_projection_layers(parent_layer_id);
+CREATE TABLE git_projection_epoch_layers (
     epoch_id INTEGER NOT NULL REFERENCES git_projection_epochs(epoch_id),
+    position INTEGER NOT NULL,
+    layer_id INTEGER NOT NULL REFERENCES git_projection_layers(layer_id),
+    PRIMARY KEY (epoch_id, position)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX git_projection_layer_epochs ON git_projection_epoch_layers(layer_id, epoch_id);
+-- Cross-layer references (root, child) carry no foreign key: SQLite would
+-- scan every edge to check each deleted node. Sealing proves them instead.
+CREATE TABLE git_projection_commits (
+    layer_id INTEGER NOT NULL REFERENCES git_projection_layers(layer_id),
     ordinal INTEGER NOT NULL,
     commit_oid BLOB NOT NULL,
     author_name BLOB NOT NULL,
     author_time INTEGER NOT NULL,
     message_preview BLOB NOT NULL,
-    PRIMARY KEY (epoch_id, ordinal),
-    UNIQUE (epoch_id, commit_oid)
+    root_layer INTEGER NOT NULL,
+    root_node INTEGER NOT NULL,
+    PRIMARY KEY (layer_id, ordinal)
 ) STRICT, WITHOUT ROWID;
-CREATE TABLE git_attribution_nodes (
-    epoch_id INTEGER NOT NULL REFERENCES git_projection_epochs(epoch_id),
-    node_hash BLOB NOT NULL,
+CREATE INDEX git_projection_commit_oids ON git_projection_commits(commit_oid);
+CREATE TABLE git_projection_nodes (
+    layer_id INTEGER NOT NULL REFERENCES git_projection_layers(layer_id),
+    node INTEGER NOT NULL,
     last_change_ordinal INTEGER,
-    encoded_bytes INTEGER NOT NULL,
-    PRIMARY KEY (epoch_id, node_hash)
+    PRIMARY KEY (layer_id, node)
 ) STRICT, WITHOUT ROWID;
-CREATE TABLE git_attribution_edges (
-    epoch_id INTEGER NOT NULL,
-    parent_hash BLOB NOT NULL,
+CREATE TABLE git_projection_edges (
+    layer_id INTEGER NOT NULL REFERENCES git_projection_layers(layer_id),
+    node INTEGER NOT NULL,
     component BLOB NOT NULL,
-    child_hash BLOB NOT NULL,
-    PRIMARY KEY (epoch_id, parent_hash, component),
-    FOREIGN KEY (epoch_id, parent_hash) REFERENCES git_attribution_nodes(epoch_id, node_hash),
-    FOREIGN KEY (epoch_id, child_hash) REFERENCES git_attribution_nodes(epoch_id, node_hash)
-) STRICT, WITHOUT ROWID;
-CREATE TABLE git_attribution_roots (
-    epoch_id INTEGER NOT NULL REFERENCES git_projection_epochs(epoch_id),
-    commit_ordinal INTEGER NOT NULL,
-    root_hash BLOB NOT NULL,
-    PRIMARY KEY (epoch_id, commit_ordinal),
-    FOREIGN KEY (epoch_id, root_hash) REFERENCES git_attribution_nodes(epoch_id, node_hash)
+    child_layer INTEGER NOT NULL,
+    child_node INTEGER NOT NULL,
+    PRIMARY KEY (layer_id, node, component)
 ) STRICT, WITHOUT ROWID;

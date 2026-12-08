@@ -61,6 +61,12 @@ impl PathStateReader {
         })
     }
 
+    /// Return the authenticated descriptor this reader is bound to.
+    #[must_use]
+    pub fn descriptor(&self) -> &PathStateDescriptor {
+        &self.descriptor
+    }
+
     /// Resolve raw paths using the captured graph and an operation-admitted store for the same origin.
     pub async fn latest(
         &self,

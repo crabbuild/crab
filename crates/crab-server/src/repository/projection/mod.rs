@@ -6,7 +6,9 @@ use std::time::Instant;
 use crate::cells::MutationIdentity;
 use crate::cells::{CellClient, Committed};
 use crab_metadata::manifest_store::RepositorySnapshot;
-use crab_metadata::path_state::{PathStateItem, PathStateReader, PathStateRecord};
+use crab_metadata::path_state::{
+    PathStateItem, PathStateNodeRef, PathStateReader, PathStateRecord,
+};
 use crab_metadata::split_commit_graph::{SplitCommitGraph, load_split_commit_graph};
 use crab_remote_git::{RemoteGitRepository, RepositoryOptions};
 use crab_storage::{Store, StoreLayout};
@@ -17,14 +19,13 @@ use crate::cells::repository::projection;
 
 pub(crate) use projection::AttributionItem;
 
-const COMMIT_BATCH: u32 = 64;
 const MAX_BATCH_PAYLOAD_BYTES: usize = 640 * 1024;
-const ATTRIBUTION_BATCH_NODES: usize = 64;
 const MAX_MESSAGE_PREVIEW_BYTES: usize = 8 * 1024;
 const MAX_ATTRIBUTION_QUERY_BYTES: usize = 48 * 1024;
 const REF_BATCH: usize = 128;
 
-/// Rebuild one immutable projection epoch after Git generation maintenance.
+/// Project the current source as the ready epoch after Git generation
+/// maintenance, importing only the path-state layers the Cell lacks.
 pub(crate) async fn reconcile(
     layout: &StoreLayout<Store>,
     context: crate::repository::maintenance::ProjectionContext,
@@ -63,7 +64,7 @@ pub(crate) async fn reconcile(
     // The verified source is immutable. Reusing it is read-only; collection
     // still resumes from retired epoch rows after a process interruption.
     let result = if current.source_token.as_deref() == Some(source.source_token.as_str()) {
-        Ok(true)
+        Ok(Some(current.collection_pending))
     } else {
         build_epoch(
             store,
@@ -80,10 +81,10 @@ pub(crate) async fn reconcile(
         .await
     };
     let result = match result {
-        Ok(true) => collect_epochs(&client, &target, &source, cancellation)
+        Ok(Some(pending)) => collect(&client, &target, &source, pending, cancellation)
             .await
             .map(|()| Some(source)),
-        Ok(false) => Ok(None),
+        Ok(None) => Ok(None),
         Err(error) => Err(error),
     };
     let build_result = match &result {
@@ -102,17 +103,21 @@ pub(crate) async fn reconcile(
     result
 }
 
-async fn collect_epochs(
+/// Reclaim retired epochs and layers in bounded Cell transactions.
+///
+/// `pending` comes from the Cell's last acknowledgement or state read, so an
+/// unchanged source with nothing to reclaim writes nothing.
+async fn collect(
     client: &CellClient,
     target: &Uuid,
     source: &projection::SourceIdentity,
+    mut pending: bool,
     cancellation: &CancellationToken,
 ) -> crate::Result<()> {
-    let mut pending = state(client, *target).await?.collection_epoch;
     let source = serde_json::to_vec(source)?;
-    while pending.is_some() {
+    while pending {
         check_cancelled(cancellation)?;
-        pending = apply_batch(
+        let projection::ProjectionAck::Collected { pending: remaining } = apply_batch(
             client,
             target,
             projection::OP_COLLECT,
@@ -121,7 +126,12 @@ async fn collect_epochs(
             Vec::new(),
         )
         .await?
-        .epoch_id;
+        else {
+            return Err(crate::Error::Config(
+                "projection collection returned an invalid acknowledgement",
+            ));
+        };
+        pending = remaining;
     }
     Ok(())
 }
@@ -327,6 +337,57 @@ fn attribution_batches(
     Ok(batches)
 }
 
+/// The building Cell epoch every batch of one projection build is bound to.
+struct Epoch<'a> {
+    client: &'a CellClient,
+    target: &'a Uuid,
+    source: &'a [u8],
+    id: u64,
+    metrics: &'a crate::metrics::Metrics,
+}
+
+impl Epoch<'_> {
+    async fn apply(&self, operation: u8) -> crate::Result<projection::ProjectionAck> {
+        apply_batch(
+            self.client,
+            self.target,
+            operation,
+            self.id,
+            self.source,
+            Vec::new(),
+        )
+        .await
+    }
+
+    async fn send<T: serde::Serialize>(
+        &self,
+        operation: u8,
+        rows: usize,
+        value: &T,
+    ) -> crate::Result<()> {
+        let kind = match operation {
+            projection::OP_REFS => crate::metrics::ProjectionBatchKind::Refs,
+            projection::OP_LAYER => crate::metrics::ProjectionBatchKind::Layers,
+            _ => return Err(crate::Error::Config("invalid projection batch operation")),
+        };
+        let payload = serde_json::to_vec(value)?;
+        self.metrics
+            .record_projection_batch(kind, rows as u64, payload.len() as u64);
+        apply_batch(
+            self.client,
+            self.target,
+            operation,
+            self.id,
+            self.source,
+            payload,
+        )
+        .await
+        .map(|_| ())
+    }
+}
+
+/// Make `source` the ready epoch; `None` means the origin moved during the
+/// import, otherwise whether retired rows remain to collect.
 #[expect(
     clippy::too_many_arguments,
     reason = "the builder keeps origin, Cell, source, metrics, and cancellation boundaries explicit"
@@ -342,46 +403,60 @@ async fn build_epoch(
     snapshot: &RepositorySnapshot,
     metrics: &crate::metrics::Metrics,
     cancellation: &CancellationToken,
-) -> crate::Result<bool> {
+) -> crate::Result<Option<bool>> {
     let source_bytes = serde_json::to_vec(source)?;
-    let Some(epoch) = apply_batch(
+    let index = load_index(store, layout, options, repository, source, metrics).await?;
+    let keys = index.as_ref().map_or_else(Vec::new, |(_, reader)| {
+        reader
+            .descriptor()
+            .layers
+            .iter()
+            .map(|layer| projection::LayerKey {
+                hash: layer.hash.clone(),
+                base_ordinal: layer.base_ordinal,
+                commit_count: layer.commit_count,
+                node_count: layer.node_count,
+            })
+            .collect()
+    });
+    let (id, layers) = match apply_batch(
         client,
         target,
         projection::OP_BEGIN,
         0,
-        source_bytes.as_slice(),
-        Vec::new(),
+        &source_bytes,
+        serde_json::to_vec(&keys)?,
     )
     .await?
-    .epoch_id
-    else {
-        return Ok(true);
+    {
+        projection::ProjectionAck::Ready { pending } => return Ok(Some(pending)),
+        projection::ProjectionAck::Building { epoch_id, layers } if layers.len() == keys.len() => {
+            (epoch_id, layers)
+        }
+        _ => {
+            return Err(crate::Error::Config(
+                "projection begin returned an invalid acknowledgement",
+            ));
+        }
     };
-
-    let result = build_epoch_contents(
-        store,
-        layout,
-        options,
-        repository,
+    let epoch = Epoch {
         client,
         target,
-        source,
-        snapshot,
-        epoch,
+        source: &source_bytes,
+        id,
         metrics,
+    };
+    let result = build_epoch_contents(
+        store,
+        &epoch,
+        snapshot,
+        &layers,
+        index.as_ref(),
         cancellation,
     )
     .await;
     if let Err(error) = result {
-        let _ = apply_batch(
-            client,
-            target,
-            projection::OP_SUPERSEDE,
-            epoch,
-            source_bytes.as_slice(),
-            Vec::new(),
-        )
-        .await;
+        let _ = epoch.apply(projection::OP_SUPERSEDE).await;
         return Err(error);
     }
 
@@ -392,62 +467,28 @@ async fn build_epoch(
         // The staged epoch is never made visible when direct Git publication
         // advanced the object-store identity during the import.
         metrics.record_projection_superseded();
-        apply_batch(
-            client,
-            target,
-            projection::OP_SUPERSEDE,
-            epoch,
-            source_bytes.as_slice(),
-            Vec::new(),
-        )
-        .await?;
-        return Ok(false);
+        epoch.apply(projection::OP_SUPERSEDE).await?;
+        return Ok(None);
     }
-    apply_batch(
-        client,
-        target,
-        projection::OP_PROMOTE,
-        epoch,
-        source_bytes.as_slice(),
-        Vec::new(),
-    )
-    .await?;
-    Ok(true)
+    match epoch.apply(projection::OP_PROMOTE).await? {
+        projection::ProjectionAck::Ready { pending } => Ok(Some(pending)),
+        _ => Err(crate::Error::Config(
+            "projection promotion returned an invalid acknowledgement",
+        )),
+    }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the builder keeps origin, Cell, source, and cancellation boundaries explicit"
-)]
-async fn build_epoch_contents(
+/// Load the commit graph and path-state reader of a non-empty repository.
+async fn load_index(
     store: &Store,
     layout: &StoreLayout<Store>,
     options: RepositoryOptions,
     repository: &RemoteGitRepository,
-    client: &CellClient,
-    target: &Uuid,
     source: &projection::SourceIdentity,
-    snapshot: &RepositorySnapshot,
-    epoch: u64,
     metrics: &crate::metrics::Metrics,
-    cancellation: &CancellationToken,
-) -> crate::Result<()> {
-    let refs = reference_rows(snapshot)?;
-    for batch in refs.chunks(REF_BATCH) {
-        send_json_batch(
-            client,
-            target,
-            projection::OP_REFS,
-            epoch,
-            source,
-            &batch,
-            metrics,
-        )
-        .await?;
-    }
-
+) -> crate::Result<Option<(SplitCommitGraph, PathStateReader)>> {
     if repository.refs().is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let graph_hash = source
         .commit_graph_hash
@@ -470,7 +511,7 @@ async fn build_epoch_contents(
     )
     .await
     .map_err(metadata_error)?;
-    let path_state = PathStateReader::load(
+    let reader = PathStateReader::load(
         store,
         layout,
         path_hash,
@@ -479,46 +520,80 @@ async fn build_epoch_contents(
     )
     .await
     .map_err(metadata_error)?;
-
-    project_attribution(
-        store,
-        &graph,
-        &path_state,
-        client,
-        target,
-        source,
-        epoch,
-        metrics,
-        cancellation,
-    )
-    .await
+    Ok(Some((graph, reader)))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the importer binds origin, graph, Cell, epoch, metrics and cancellation"
-)]
-async fn project_attribution(
+async fn build_epoch_contents(
     store: &Store,
-    graph: &SplitCommitGraph,
-    path_state: &PathStateReader,
-    client: &CellClient,
-    target: &Uuid,
-    source: &projection::SourceIdentity,
-    epoch: u64,
-    metrics: &crate::metrics::Metrics,
+    epoch: &Epoch<'_>,
+    snapshot: &RepositorySnapshot,
+    layers: &[projection::LayerSlot],
+    index: Option<&(SplitCommitGraph, PathStateReader)>,
     cancellation: &CancellationToken,
 ) -> crate::Result<()> {
-    let mut scan = path_state.scan(store, graph).map_err(metadata_error)?;
-    let mut commits = Vec::new();
-    let mut commit_bytes = 2;
-    let mut attribution = projection::AttributionBatch {
+    let refs = reference_rows(snapshot)?;
+    for batch in refs.chunks(REF_BATCH) {
+        epoch.send(projection::OP_REFS, batch.len(), &batch).await?;
+    }
+    let Some((graph, reader)) = index else {
+        return Ok(());
+    };
+    // Ready layers are shared with earlier epochs; only the rest are read.
+    for position in (0..layers.len()).filter(|position| !layers[*position].ready) {
+        import_layer(store, graph, reader, epoch, layers, position, cancellation).await?;
+    }
+    Ok(())
+}
+
+/// One projected row, sized before it joins a batch.
+enum Row {
+    Node(projection::NodeRow),
+    Edge(projection::EdgeRow),
+    Commit(projection::CommitRow),
+}
+
+/// Stream one verified path-state layer into its Cell layer, then seal it.
+async fn import_layer(
+    store: &Store,
+    graph: &SplitCommitGraph,
+    reader: &PathStateReader,
+    epoch: &Epoch<'_>,
+    layers: &[projection::LayerSlot],
+    position: usize,
+    cancellation: &CancellationToken,
+) -> crate::Result<()> {
+    // Path-state references name descriptor positions at or below this layer;
+    // the Cell keys them by the layer projected at that position.
+    let chain = &layers[..=position];
+    let resolve = |reference: PathStateNodeRef| {
+        chain
+            .get(reference.layer as usize)
+            .map(|slot| (slot.layer_id, reference.index))
+            .ok_or(crate::Error::Config(
+                "path-state reference leaves its layer chain",
+            ))
+    };
+    let mut batch = projection::LayerBatch {
+        layer_id: chain[position].layer_id,
         nodes: Vec::new(),
         edges: Vec::new(),
-        roots: Vec::new(),
+        commits: Vec::new(),
+        seal: None,
     };
-    let empty_bytes = serde_json::to_vec(&attribution)?.len();
-    let mut attribution_bytes = empty_bytes;
+    let mut seal = projection::LayerSeal {
+        commits: 0,
+        nodes: 0,
+        edges: 0,
+    };
+    let empty = serde_json::to_vec(&projection::LayerBatch {
+        seal: Some(seal),
+        ..batch.clone()
+    })?
+    .len();
+    let mut bytes = empty;
+    let mut scan = reader
+        .scan(store, graph, position..position + 1)
+        .map_err(metadata_error)?;
     loop {
         let item = tokio::select! {
             biased;
@@ -528,137 +603,81 @@ async fn project_attribution(
         let Some(item) = item else {
             break;
         };
-        check_cancelled(cancellation)?;
-        let (nodes, edges, roots) = match item {
-            // Projection attributes actual visible entries. Retained deletion
-            // history is used by canonical history reads, not visible listing rows.
+        // Projection attributes visible entries. Retained deletion history
+        // (reset values) stays with canonical history reads.
+        let row = match item {
             PathStateItem::Node {
                 reference, value, ..
-            } => (
-                Some(projection::AttributionNodeRow {
-                    node_hash: node_hash(source, reference.layer, reference.index),
+            } => {
+                seal.nodes += 1;
+                Row::Node(projection::NodeRow {
+                    node: reference.index,
                     last_change_ordinal: value,
-                    encoded_bytes: 0,
-                }),
-                None,
-                None,
-            ),
+                })
+            }
             PathStateItem::Edge {
                 parent,
                 name,
                 child,
-            } => (
-                None,
-                Some(projection::AttributionEdgeRow {
-                    parent_hash: node_hash(source, parent.layer, parent.index),
+            } => {
+                seal.edges += 1;
+                let (child_layer, child_node) = resolve(child)?;
+                Row::Edge(projection::EdgeRow {
+                    node: parent.index,
                     component: name.to_vec(),
-                    child_hash: node_hash(source, child.layer, child.index),
-                }),
-                None,
-            ),
+                    child_layer,
+                    child_node,
+                })
+            }
             PathStateItem::Record { ordinal, record } => {
-                // Cache retained ordinals from verified metadata, without
-                // resolving them as visible revisions or rereading Git bodies.
-                let row = commit_row(ordinal, &record);
-                let bytes = serde_json::to_vec(&row)?.len() + 1;
-                if bytes + 2 > MAX_BATCH_PAYLOAD_BYTES {
-                    return Err(crate::Error::Config(
-                        "one commit summary exceeds the projection wire limit",
-                    ));
-                }
-                if !commits.is_empty()
-                    && (commits.len() == COMMIT_BATCH as usize
-                        || commit_bytes + bytes > MAX_BATCH_PAYLOAD_BYTES)
-                {
-                    send_json_batch(
-                        client,
-                        target,
-                        projection::OP_COMMITS,
-                        epoch,
-                        source,
-                        &commits,
-                        metrics,
-                    )
-                    .await?;
-                    commits.clear();
-                    commit_bytes = 2;
-                }
-                commit_bytes += bytes;
-                commits.push(row);
-                (
-                    None,
-                    None,
-                    Some(projection::AttributionRootRow {
-                        commit_ordinal: ordinal,
-                        root_hash: node_hash(source, record.root.layer, record.root.index),
-                    }),
-                )
+                seal.commits += 1;
+                let (root_layer, root_node) = resolve(record.root)?;
+                Row::Commit(commit_row(ordinal, &record, root_layer, root_node))
             }
         };
-        let bytes = match (&nodes, &edges, &roots) {
-            (Some(row), _, _) => serde_json::to_vec(row)?.len(),
-            (_, Some(row), _) => serde_json::to_vec(row)?.len(),
-            (_, _, Some(row)) => serde_json::to_vec(row)?.len(),
-            _ => return Err(crate::Error::Config("empty attribution scan item")),
-        } + 1;
-        if bytes + empty_bytes > MAX_BATCH_PAYLOAD_BYTES {
+        let (size, full) = match &row {
+            Row::Node(row) => (
+                serde_json::to_vec(row)?.len(),
+                batch.nodes.len() == projection::MAX_BATCH_ROWS,
+            ),
+            Row::Edge(row) => (
+                serde_json::to_vec(row)?.len(),
+                batch.edges.len() == projection::MAX_BATCH_EDGES,
+            ),
+            Row::Commit(row) => (
+                serde_json::to_vec(row)?.len(),
+                batch.commits.len() == projection::MAX_BATCH_ROWS,
+            ),
+        };
+        if empty + size + 1 > MAX_BATCH_PAYLOAD_BYTES {
             return Err(crate::Error::Config(
-                "one attribution row exceeds the projection wire limit",
+                "one projection row exceeds the projection wire limit",
             ));
         }
-        if attribution.nodes.len() == ATTRIBUTION_BATCH_NODES
-            || attribution.edges.len() == ATTRIBUTION_BATCH_NODES * 8
-            || attribution.roots.len() == ATTRIBUTION_BATCH_NODES
-            || attribution_bytes + bytes > MAX_BATCH_PAYLOAD_BYTES
-        {
-            send_json_batch(
-                client,
-                target,
-                projection::OP_ATTRIBUTION,
-                epoch,
-                source,
-                &attribution,
-                metrics,
-            )
-            .await?;
-            attribution.nodes.clear();
-            attribution.edges.clear();
-            attribution.roots.clear();
-            attribution_bytes = empty_bytes;
+        if full || bytes + size + 1 > MAX_BATCH_PAYLOAD_BYTES {
+            epoch
+                .send(projection::OP_LAYER, layer_rows(&batch), &batch)
+                .await?;
+            batch.nodes.clear();
+            batch.edges.clear();
+            batch.commits.clear();
+            bytes = empty;
         }
-        attribution.nodes.extend(nodes);
-        attribution.edges.extend(edges);
-        attribution.roots.extend(roots);
-        attribution_bytes += bytes;
+        bytes += size + 1;
+        match row {
+            Row::Node(row) => batch.nodes.push(row),
+            Row::Edge(row) => batch.edges.push(row),
+            Row::Commit(row) => batch.commits.push(row),
+        }
     }
-    if !commits.is_empty() {
-        send_json_batch(
-            client,
-            target,
-            projection::OP_COMMITS,
-            epoch,
-            source,
-            &commits,
-            metrics,
-        )
-        .await?;
-    }
-    if !attribution.nodes.is_empty()
-        || !attribution.edges.is_empty()
-        || !attribution.roots.is_empty()
-    {
-        send_json_batch(
-            client,
-            target,
-            projection::OP_ATTRIBUTION,
-            epoch,
-            source,
-            &attribution,
-            metrics,
-        )
-        .await?;
-    }
-    Ok(())
+    batch.seal = Some(seal);
+    epoch
+        .send(projection::OP_LAYER, layer_rows(&batch), &batch)
+        .await
+}
+
+fn layer_rows(batch: &projection::LayerBatch) -> usize {
+    batch.nodes.len() + batch.edges.len() + batch.commits.len()
 }
 
 fn check_cancelled(cancellation: &CancellationToken) -> crate::Result<()> {
@@ -688,7 +707,12 @@ fn reference_rows(snapshot: &RepositorySnapshot) -> crate::Result<Vec<projection
         .collect()
 }
 
-fn commit_row(ordinal: u32, record: &PathStateRecord) -> projection::CommitRow {
+fn commit_row(
+    ordinal: u32,
+    record: &PathStateRecord,
+    root_layer: u64,
+    root_node: u32,
+) -> projection::CommitRow {
     let message = &record.message;
     projection::CommitRow {
         ordinal,
@@ -696,48 +720,9 @@ fn commit_row(ordinal: u32, record: &PathStateRecord) -> projection::CommitRow {
         author_name: record.author.clone(),
         author_time: record.author_seconds,
         message_preview: message[..message.len().min(MAX_MESSAGE_PREVIEW_BYTES)].to_vec(),
+        root_layer,
+        root_node,
     }
-}
-
-async fn send_json_batch<T: serde::Serialize>(
-    client: &CellClient,
-    target: &Uuid,
-    operation: u8,
-    epoch: u64,
-    source: &projection::SourceIdentity,
-    value: &T,
-    metrics: &crate::metrics::Metrics,
-) -> crate::Result<()> {
-    let payload = serde_json::to_vec(value)?;
-    let rows = serde_json::from_slice::<serde_json::Value>(&payload)
-        .ok()
-        .map_or(1, |value| match &value {
-            serde_json::Value::Array(rows) => rows.len(),
-            serde_json::Value::Object(fields) => fields
-                .values()
-                .filter_map(serde_json::Value::as_array)
-                .map(Vec::len)
-                .sum::<usize>()
-                .max(1),
-            _ => 1,
-        }) as u64;
-    let kind = match operation {
-        projection::OP_REFS => crate::metrics::ProjectionBatchKind::Refs,
-        projection::OP_COMMITS => crate::metrics::ProjectionBatchKind::Commits,
-        projection::OP_ATTRIBUTION => crate::metrics::ProjectionBatchKind::Attribution,
-        _ => return Err(crate::Error::Config("invalid projection batch operation")),
-    };
-    metrics.record_projection_batch(kind, rows, payload.len() as u64);
-    apply_batch(
-        client,
-        target,
-        operation,
-        epoch,
-        &serde_json::to_vec(source)?,
-        payload,
-    )
-    .await
-    .map(|_| ())
 }
 
 async fn apply_batch(
@@ -784,15 +769,6 @@ fn decode_sha1(value: &str) -> crate::Result<Vec<u8>> {
                 .map_err(|_| crate::Error::Config("manifest ref is not a SHA-1"))
         })
         .collect()
-}
-
-fn node_hash(source: &projection::SourceIdentity, layer: u32, index: u32) -> Vec<u8> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"crab git attribution node v1\0");
-    hasher.update(source.source_token.as_bytes());
-    hasher.update(&layer.to_be_bytes());
-    hasher.update(&index.to_be_bytes());
-    hasher.finalize().as_bytes().to_vec()
 }
 
 async fn read_snapshot(

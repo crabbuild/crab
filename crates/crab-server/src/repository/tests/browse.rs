@@ -231,6 +231,123 @@ async fn projected_attribution_survives_force_push_rewind_with_retained_graph_re
     );
 }
 
+/// Rows the projection builder has submitted for path-state layers.
+fn projected_layer_rows(server: &Server) -> u64 {
+    server
+        .metrics
+        .render(crate::metrics::RuntimeSnapshot::default())
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix(r#"crab_git_projection_batch_rows_total{kind="layers"} "#)
+        })
+        .map_or(0, |rows| rows.parse().unwrap())
+}
+
+#[tokio::test]
+async fn push_projects_only_the_path_state_layer_it_appended() {
+    let server = fixture().await;
+    let repo = repository(&server);
+    let (history, _) = crate::tests::git::merge_history_with_nested_tag();
+    let mut root = crab_write::capsule_protocol::open_root(&repo.layout)
+        .await
+        .unwrap();
+    let mut old = None;
+    let mut sent = Vec::new();
+    // The second commit keeps the first tree, so its only edge points into the
+    // first push's layer, which the second epoch must share rather than resend.
+    for index in [0, 1] {
+        let published = publish_next(
+            &repo,
+            root,
+            old,
+            history.oids[index].clone(),
+            (index == 0).then(|| history.pack.clone()),
+        )
+        .await;
+        root = published.0;
+        old = Some(published.1);
+        let before = projected_layer_rows(&server);
+        let result = crate::repository::maintenance::run(
+            repo.layout.clone(),
+            Arc::clone(&server.maintenance_admission),
+            None,
+            server.cancellation.clone(),
+            crate::repository::maintenance::Pass::BackgroundMaintenance,
+            Some(crate::repository::maintenance::ProjectionContext {
+                repository_id: repo.id,
+                client: server.cells.as_ref().map(|router| (**router).clone()),
+                metrics: server.metrics.clone(),
+                identity: repo.identity.clone(),
+                runtime: Arc::clone(&server.runtime),
+                options: server.options,
+            }),
+        )
+        .await;
+        if !matches!(result, Ok(Some(_))) {
+            close(&server).await;
+            panic!("projection did not promote after publishing commit {index}: {result:?}");
+        }
+        sent.push(projected_layer_rows(&server) - before);
+    }
+    let indexes = load_browse_indexes(&repo.layout).await.unwrap().unwrap();
+    let graph = crab_metadata::split_commit_graph::load_split_commit_graph(
+        &repo.store,
+        &repo.layout,
+        indexes.commit_graph_hash(),
+        server.options.object_limits().max_commit_graph_bytes,
+    )
+    .await
+    .unwrap();
+    let reader = crab_metadata::path_state::PathStateReader::load(
+        &repo.store,
+        &repo.layout,
+        indexes.path_state_hash().unwrap(),
+        crab_metadata::split_commit_graph::CommitGraphView::Materialized(&graph),
+        server.options.object_limits().max_path_state_bytes,
+    )
+    .await
+    .unwrap();
+    let mut layers = Vec::new();
+    for layer in 0..reader.descriptor().layers.len() {
+        let mut scan = reader.scan(&repo.store, &graph, layer..layer + 1).unwrap();
+        let mut rows = 0;
+        while scan.next().await.unwrap().is_some() {
+            rows += 1;
+        }
+        layers.push(rows);
+    }
+    repo.invalidate().await;
+    let response = router(Arc::clone(&server))
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/repos/team/repo/tree-attribution?rev={}&limit=100",
+                    history.oids[1]
+                ))
+                .header("host", "localhost:8788")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    close(&server).await;
+    let owners = value["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["last_commit"]["oid"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        (sent, owners),
+        (layers, vec![history.oids[0].clone()]),
+        "{value}"
+    );
+}
+
 #[tokio::test]
 async fn capsule_merge_and_nested_tag_preserve_graph_and_first_parent_attribution() {
     let mut server = fixture_without_cells().await;

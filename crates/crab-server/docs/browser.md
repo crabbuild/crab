@@ -41,8 +41,11 @@ One worker per repository retains completion only for the exact verified source,
 polling does not reimport the same Cell epoch. Tree APIs use the verified remote
 reader; reconciliation imports only consumed ref, summary and attribution rows.
 It streams authenticated path-state pages into provisional Cell epochs without
-rereading raw Git commits. Retained summaries cannot authorize a revision: the
-foreground reader still checks current ref visibility before querying the Cell.
+rereading raw Git commits. Epochs share the path-state layers they have in
+common, so a push imports only its new layers; see
+[Git browse projection, format 2](browse-projection.md). Retained summaries
+cannot authorize a revision: the foreground reader still checks current ref
+visibility before querying the Cell.
 
 New repository Cells use one canonical schema containing only consumed commit
 summaries and attribution data. Only native Cellar application storage is
