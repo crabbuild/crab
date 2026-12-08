@@ -1,0 +1,309 @@
+//! Ref lease admission overlaps backend round trips and drains every claim on every exit.
+
+use super::*;
+use crab_storage::{StorageObservation, StorageObserver, StorageOperation};
+use object_store::{
+    memory::InMemory,
+    throttle::{ThrottleConfig, ThrottledStore},
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+const TTL: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct Requests {
+    started: AtomicUsize,
+    active: AtomicUsize,
+    maximum: AtomicUsize,
+    cancel_at: Option<(usize, CancellationToken)>,
+}
+
+impl StorageObserver for Requests {
+    fn started(&self, _: StorageOperation) {
+        let started = self.started.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some((threshold, cancel)) = &self.cancel_at
+            && started == *threshold
+        {
+            cancel.cancel();
+        }
+        let active = self.active.fetch_add(1, Ordering::Relaxed) + 1;
+        self.maximum.fetch_max(active, Ordering::Relaxed);
+    }
+
+    fn finished(&self, _: StorageObservation) {
+        self.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Requests {
+    /// Assert that lease I/O since the last check overlapped within the bound
+    /// and that nothing still runs, or starts later, on behalf of the call.
+    async fn assert_drained(&self) {
+        assert_eq!(
+            self.active.load(Ordering::Relaxed),
+            0,
+            "a request outlived the call"
+        );
+        let maximum = self.maximum.swap(0, Ordering::Relaxed);
+        assert!(maximum > 1, "lease requests stayed serial");
+        assert!(
+            maximum <= REF_LEASE_CONCURRENCY,
+            "{maximum} lease requests overlapped"
+        );
+        // A lease dropped instead of released would release later from a spawned task.
+        let settled = self.started.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            self.started.load(Ordering::Relaxed),
+            settled,
+            "lease cleanup ran after the call returned"
+        );
+    }
+}
+
+fn fixture(requests: &Arc<Requests>) -> (Store, StoreLayout<Store>) {
+    let backend = ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig {
+            wait_get_per_call: Duration::from_millis(5),
+            wait_put_per_call: Duration::from_millis(5),
+            ..Default::default()
+        },
+    );
+    let store = Store::new(Arc::new(backend)).with_storage_observer(requests.clone());
+    let layout = StoreLayout::new(store.clone(), "repositories/ref-leases".to_owned());
+    (store, layout)
+}
+
+/// More refs than two claim windows.
+fn names() -> Vec<String> {
+    (0..=2 * REF_LEASE_CONCURRENCY)
+        .map(|i| format!("refs/heads/branch-{i:04}"))
+        .collect()
+}
+
+fn options(wait: Duration, renewal_interval: Option<Duration>) -> LeaseOptions {
+    LeaseOptions {
+        ttl: TTL,
+        wait,
+        renewal_interval,
+    }
+}
+
+async fn assert_free(store: &Store, layout: &StoreLayout<Store>, names: &[String]) {
+    let leases = acquire_ref_leases(
+        store,
+        layout,
+        names.to_vec(),
+        options(Duration::ZERO, None),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("every ref lease is free once the call returns");
+    leases.release().await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Exit {
+    Release,
+    ReleaseAfterCommit,
+    FenceHeld,
+    FenceCancelled,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admitted_leases_overlap_claims_and_drain_on_every_exit() {
+    for (exit, renewal_interval) in [
+        (Exit::Release, None),
+        (Exit::ReleaseAfterCommit, Some(TTL / 3)),
+        (Exit::FenceHeld, Some(TTL / 3)),
+        (Exit::FenceCancelled, None),
+    ] {
+        let requests = Arc::new(Requests::default());
+        let (store, layout) = fixture(&requests);
+        let names = names();
+        let cancel = CancellationToken::new();
+        let options = options(Duration::ZERO, renewal_interval);
+        let leases = acquire_ref_leases(&store, &layout, names.clone(), options, &cancel)
+            .await
+            .unwrap();
+        assert!(leases.holders().keys().eq(names.iter()), "{exit:?}");
+        assert_eq!(
+            leases.renewing_ref_count(),
+            renewal_interval.map_or(0, |_| names.len())
+        );
+        requests.assert_drained().await;
+
+        let sweep = match exit {
+            Exit::FenceHeld => Some(
+                GcFenceLease::acquire_sweep(store.inner(), layout.repo_prefix(), TTL)
+                    .await
+                    .unwrap(),
+            ),
+            _ => None,
+        };
+        requests.maximum.store(0, Ordering::Relaxed);
+        match exit {
+            Exit::Release => leases.release().await,
+            Exit::ReleaseAfterCommit => leases.release_after_commit().await,
+            Exit::FenceHeld => assert!(matches!(
+                leases
+                    .with_gc_fences(&store, &layout, options, &cancel)
+                    .await,
+                Err(Error::Coordination(CoordinationError::GcFenceHeld { .. }))
+            )),
+            Exit::FenceCancelled => {
+                cancel.cancel();
+                assert!(matches!(
+                    leases
+                        .with_gc_fences(&store, &layout, options, &cancel)
+                        .await,
+                    Err(Error::Cancelled)
+                ));
+            }
+        }
+        requests.assert_drained().await;
+        if let Some(sweep) = sweep {
+            sweep.release().await.unwrap();
+        }
+        assert_free(&store, &layout, &names).await;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Failure {
+    Contention,
+    Timeout,
+    InvalidRef,
+    Cancelled,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_admission_drains_in_flight_claims_before_returning() {
+    for failure in [
+        Failure::Contention,
+        Failure::Timeout,
+        Failure::InvalidRef,
+        Failure::Cancelled,
+    ] {
+        let cancel = CancellationToken::new();
+        let requests = Arc::new(Requests {
+            cancel_at: matches!(failure, Failure::Cancelled).then(|| (8, cancel.clone())),
+            ..Default::default()
+        });
+        let (store, layout) = fixture(&requests);
+        let names = names();
+        // The middle ref fails while claims on both sides of it are in flight.
+        let middle = &names[REF_LEASE_CONCURRENCY];
+        let blocker = match failure {
+            Failure::Contention | Failure::Timeout => Some(
+                PushLock::acquire_ref(store.inner(), layout.repo_prefix(), middle, TTL)
+                    .await
+                    .unwrap(),
+            ),
+            Failure::InvalidRef | Failure::Cancelled => None,
+        };
+        let mut requested = names.clone();
+        if matches!(failure, Failure::InvalidRef) {
+            requested.push(format!("{middle}..invalid"));
+        }
+        let wait = match failure {
+            Failure::Timeout => Duration::from_millis(300),
+            _ => Duration::ZERO,
+        };
+        requests.maximum.store(0, Ordering::Relaxed);
+
+        let result = acquire_ref_leases(&store, &layout, requested, options(wait, None), &cancel)
+            .await
+            .map(|leases| leases.len());
+
+        match (failure, result) {
+            (
+                Failure::Contention | Failure::Timeout,
+                Err(Error::Coordination(CoordinationError::PushLockHeld { .. })),
+            )
+            | (
+                Failure::InvalidRef,
+                Err(Error::Coordination(CoordinationError::Configuration { .. })),
+            )
+            | (Failure::Cancelled, Err(Error::Cancelled)) => {}
+            (failure, result) => panic!("{failure:?} admission returned {result:?}"),
+        }
+        requests.assert_drained().await;
+        if let Some(blocker) = blocker {
+            blocker.release().await.unwrap();
+        }
+        assert_free(&store, &layout, &names).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn visible_commit_reclaims_a_stale_holder_inside_overlapping_admission() {
+    use crab_metadata::{manifest_store, manifests::Manifest, ref_journal::RefJournalEdit};
+
+    let requests = Arc::new(Requests::default());
+    let (store, layout) = fixture(&requests);
+    crab_metadata::layout_descriptor::ensure_canonical_layout(&store, &layout)
+        .await
+        .unwrap();
+    manifest_store::create_manifest(
+        &store,
+        &layout,
+        &Manifest::default_for_repo("refs/heads/main"),
+    )
+    .await
+    .unwrap();
+    let names = names();
+    let stale_name = &names[REF_LEASE_CONCURRENCY];
+    // The stale writer committed under its lease and stopped before releasing it.
+    let stale = PushLock::acquire_ref(store.inner(), layout.repo_prefix(), stale_name, TTL)
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let snapshot = manifest_store::read_repository_snapshot(&store, &layout)
+        .await
+        .unwrap();
+    crab_write::journal::commit_edits(
+        &store,
+        &layout,
+        &snapshot,
+        vec![RefJournalEdit {
+            ref_name: stale_name.clone(),
+            old_oid: None,
+            new_oid: Some("b".repeat(40)),
+            peeled_oid: None,
+            lock_holder: Some(stale.holder().to_owned()),
+            visibility_evidence_hash: None,
+        }],
+        None,
+        vec![],
+        vec![],
+        crab_write::journal::CommitOptions::new(TTL, &cancel),
+    )
+    .await
+    .unwrap();
+
+    let leases = acquire_ref_leases(
+        &store,
+        &layout,
+        names.clone(),
+        options(Duration::ZERO, None),
+        &cancel,
+    )
+    .await
+    .unwrap();
+
+    let announced = PushLock::ref_successor_was_announced(
+        store.inner(),
+        layout.repo_prefix(),
+        stale_name,
+        stale.holder(),
+    )
+    .await
+    .unwrap();
+    assert_eq!((leases.len(), announced), (names.len(), true));
+    leases.release().await;
+}
