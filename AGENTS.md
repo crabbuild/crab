@@ -75,118 +75,67 @@ composes native v2 SDK reads and the bundled CLI. There is no Python package.
 
 ## Rust builds across worktrees
 
-Share one local Kache store. Keep Cargo's intermediates and final artifacts
-private to each checkout under `$HOME/Workspace`, which links to
-`/Volumes/Workspace` on this host. Keep all build artifacts, including
-scratch outputs, off the Mac's internal disk. Use the mounted volume for
-these artifacts and avoid other paths under `$HOME`, plus `/tmp`, `/var`,
-`/private/tmp`, and `/private/var`. If the volume is unmounted, stop and
-report.
+This host runs [huacnlee/cargo](https://huacnlee.github.io/cargo/), a Cargo
+fork; `cargo -V` names it. Every checkout and worktree of this repository
+shares one build directory, `~/.cargo/targets/Crab-<hash>/`, and registry and
+Git dependencies build once in `~/.cargo/targets/shared-deps/` for all
+projects. Cargo collects both on its own.
+
+Keep the build directory and scratch outputs on the mounted volume, never on
+the Mac's internal disk (other paths under `$HOME`, `/tmp`, `/var`,
+`/private/tmp`, `/private/var`): `~/.cargo/targets` links to
+`/Volumes/Workspace/CrabBuild/cargo-targets`. If the volume is unmounted,
+stop and report.
 
 ### One-time host setup
 
-Install Kache. This setup was verified with Kache 2.4.0.
-[Installation guide](https://ninja.kunobi.com/docs/kache/getting-started/installation)
+1. Install the fork with its [installer](https://huacnlee.github.io/cargo/).
+   It replaces `~/.cargo/bin/cargo` and keeps itself installed and current.
+2. With no build running, move the build directory to the volume:
 
-Run `kache init --check --no-service` to preview, then `kache init --no-service`
-to enable the Cargo wrapper and shell shims. Open a new terminal so the Kache
-Cargo shim is on `PATH`.
+   ```bash
+   mkdir -p /Volumes/Workspace/CrabBuild/cargo-targets
+   rm -rf ~/.cargo/targets
+   ln -s /Volumes/Workspace/CrabBuild/cargo-targets ~/.cargo/targets
+   ```
 
-Merge these settings into the user config files. Use absolute paths in the
-TOML settings and `$HOME/Workspace` in shell commands. Keep the other
-settings written by `kache init`. When migrating an existing host, clear old
-`RUSTC_WRAPPER` overrides and the old global `incremental = false` setting.
+3. Merge these settings into `~/.cargo/config.toml`:
 
-```toml
-# ~/.cargo/config.toml
-[build]
-rustc-wrapper = "kache"
-build-dir = "/Volumes/Workspace/CrabBuild{workspace-root}/out"
-jobs = 4
-```
+   ```toml
+   [build]
+   jobs = 4  # per Cargo process: about cores / concurrent agents
 
-```toml
-# ~/.config/kache/config.toml
-[cache]
-local_store = "/Volumes/Workspace/CrabBuild/cargo-cache"
-local_max_size = "200GB"
-count_held_in_max_size = true
-local_only = true
-seed_new_targets = true
-auto_clean_orphaned_targets = false
-auto_clean_unused_units_days = 0
-```
+   [build.gc]
+   shared-max-size = "500 GiB"  # shared dependencies; default 50 GiB
+   ```
 
-Cargo expands `{workspace-root}` to the checkout's absolute path. The
-`out` leaf keeps nested worktrees outside the parent checkout's build
-directory. Kache 2.4 resolves this template for preseeding and skips the
-`{workspace-path-hash}` template. After edits, restart the daemon when builds
-are idle with `kache daemon restart`. Run `kache doctor --probe` from a
-checkout with its target directory set.
+When migrating from Kache, delete `build-dir`, `rustc-wrapper`, `rustdoc` and
+the Kache `[env]` entries from `~/.cargo/config.toml`, and the Kache `PATH`
+block from `~/.zshrc`. `df -h ~/.cargo/targets/` must show
+`/Volumes/Workspace`.
 
-### Per-worktree commands
+### Per-checkout commands
 
-- Set `CARGO_TARGET_DIR` for every Cargo or Make invocation. Use
-  `$HOME/Workspace/crabbuild-target/crab-main` for the primary checkout and
-  `$HOME/Workspace/crabbuild-target/crab-<worktree-name>` for each worktree.
-  Pick a unique name once and reuse it for that checkout. Cargo puts binaries,
-  libraries and docs in this target directory. Tests and scripts also use it
-  as scratch space.
-- Verify both paths from the checkout. Both must point to that checkout's
-  own directories on the mounted volume.
-
-  ```bash
-  export CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-review"
-  cargo metadata --locked --no-deps --format-version 1 |
-    jq '{build_directory, target_directory}'
-  cargo check -p crab-types --locked
-  ```
-
-- Let Kache preseed eligible registry and Git dependencies on a fresh host
-  debug build. To verify preseeding, use matching inputs and fresh build
-  directories in two worktrees. Run `cargo check -v -p crab-types --locked`
-  in each, finishing the first build before starting the second.
-  Look for seeded units in the daemon log (`kache daemon status` shows its
-  path) and `Fresh` dependencies in Cargo's output for the second worktree.
-  To check compiler restores separately, use fresh build directories with
-  `KACHE_SEED_NEW_TARGETS=0 KACHE_PROGRESS=hits` and look for local hits.
-  [Kache worktree guide](https://ninja.kunobi.com/docs/kache/getting-started/worktrees)
-- Keep build inputs compatible across worktrees. Use rustup's default
-  toolchain (except documented MSRV checks), `--locked`, and the documented
-  feature sets. Use `cargo clippy ... -- -D warnings` for strict linting.
-- Default to `cargo check` or `cargo clippy`. Build or test only crates whose
-  behavior needs proof. Use `cargo nextest run -p <crate> --locked` for focused
-  tests and `cargo test --doc` for doctests. CI and Make use `cargo test`.
+- Run Cargo and Make without directory overrides. The fork ignores
+  `CARGO_TARGET_DIR`, `--target-dir`, `build.target-dir` and `build.build-dir`
+  with a warning.
+- Binaries are still copied into the checkout's `./target`, the
+  `target_directory` that `cargo metadata` reports. Put scratch and
+  qualification checkouts under `$HOME/Workspace` so those copies stay on the
+  volume. Before packaging, install, release, benchmark or smoke-test runs,
+  check that scripts look for binaries there, not under `$CARGO_TARGET_DIR`.
+- Keep build inputs compatible across worktrees so they reuse each other's
+  builds: rustup's default toolchain (except documented MSRV checks),
+  `--locked`, and the documented feature sets.
+- Default to `cargo check` or `cargo clippy` (`-- -D warnings` for strict
+  linting). Build or test only crates whose behavior needs proof. Use
+  `cargo nextest run -p <crate> --locked` for focused tests and
+  `cargo test --doc` for doctests. CI and Make use `cargo test`.
 - No rust-analyzer, `cargo watch`, or `bacon` in agent worktrees.
-- Before packaging, install, release, benchmark, or smoke-test targets,
-  inspect how they locate artifacts under `CARGO_TARGET_DIR` to avoid
-  triggering a second build.
-
-### Scratch builds and disk cleanup
-
-- Put temporary builds under `$HOME/Workspace`. Set both Cargo directory
-  variables so outputs from a temporary checkout stay together, including
-  when using a separate target for qualification. Use a fresh directory for
-  each concurrent run.
-
-  ```bash
-  (
-    scratch=$(mktemp -d "$HOME/Workspace/crabbuild-target/crab-scratch.XXXXXXXX") || exit
-    printf 'Crab scratch directory %s\n' "$scratch"
-    export CARGO_TARGET_DIR="$scratch/target"
-    export CARGO_BUILD_BUILD_DIR="$scratch/build"
-    cargo check -p crab-types --locked
-  )
-  ```
-
-- Check free space with `df -h "$HOME" "$HOME/Workspace"` and cache usage
-  with `kache stats`. The 200 GB eviction budget counts cached blobs shared
-  with worktrees. Cargo outputs have separate disk usage. [Kache storage guide](https://ninja.kunobi.com/docs/kache/getting-started/storage)
-- Preview candidates with `kache clean --dry-run`. For a worktree being
-  removed, use `cargo metadata` as shown above to identify its directories.
-  For a finished scratch build, remove its generated build and target
-  directories once idle. Preserve source, logs and qualification evidence.
-  Run `cargo clean` only when the task requires it.
+- Never run a bare `cargo clean`: it deletes the build directory that every
+  worktree shares, without waiting for builds that use it. Use
+  `cargo clean -p <crate>` only when a task requires it. Check usage with
+  `du -sh ~/.cargo/targets/*/` and `df -h "$HOME/Workspace"`.
 
 ## External checkouts
 
@@ -208,16 +157,13 @@ mounted workspace volume, not in this checkout or on the main disk.
 
 ### Rust (crab)
 
-These examples use the primary checkout's target directory. Set the
-worktree's own `CARGO_TARGET_DIR` when running them in a worktree.
-
 ```bash
 cd crab
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-main" make install  # release binaries + install + git-remote-crab symlink
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-main" make test     # full cargo test + error_codes test
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-main" make clippy   # lint
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-main" make fmt      # format
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-main" make check    # fast compile check
+make install  # release binaries + install + git-remote-crab symlink
+make test     # full cargo test + error_codes test
+make clippy   # lint
+make fmt      # format
+make check    # fast compile check
 ```
 
 Always install Crab binaries with `make install`.
@@ -294,7 +240,7 @@ npm run check:links        # docs/link validation
 
 ## Tests
 
-- **Rust**: Run `make test` from `crab/` with the checkout's `CARGO_TARGET_DIR`. Property tests with `proptest`. Snapshot tests with `cargo insta`. `#[tokio::test(flavor = "multi_thread")]` for concurrency.
+- **Rust**: Run `make test` from `crab/`. Property tests with `proptest`. Snapshot tests with `cargo insta`. `#[tokio::test(flavor = "multi_thread")]` for concurrency.
 - **Web**: `cd packages/web && npm run test` (Vitest); also run `npm run typecheck` and `npm run lint`, plus `npm run check:links` for docs/link changes.
 - Name the property, not the requirement: `batch_remove_preserves_entries_for_non_deleted_xorbs`.
 - One logical assertion per test. Clean timers/env/globals/mocks.
