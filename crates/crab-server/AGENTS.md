@@ -614,7 +614,7 @@ These are the cross-path rules. Read them before changing any owner above.
 - Collection seals retired epochs and layers. Each step deletes at most 2,048 rows by full key, no more than one layer import batch inserts. Layers leave children first, and rows leave before their owner row.
 - Never revive a collecting epoch or layer. Never replace collection with a full attribution-graph traversal.
 - Unchanged-source reconciliation remains read-only while pending cleanup resumes.
-- Before path state, `tree-attribution` answers only the default root's first page that the capture's browse-index record names (`BrowseRepository::first_page`). Serve it only when the reader's listing has the page's commit and exact rows; everything else, including an unreadable page, stays 202. The complete record names no page.
+- Before path state, `tree-attribution` answers only the default root's first page that the capture's browse-index record names (`BrowseRepository::first_page`). Serve it only when the reader's listing has the page's commit and exact rows; everything else, including an unreadable page, stays 202. The complete record names no page. A first-page request may wait (`api::read`) for this server's running pass, but never while holding read admission.
 - Repository code searches bind the UUID, commit, and query filters.
 - Keep unknown evidence under negation. Apply trigram pruning only to byte runs required by every match, after parsing flags and Unicode case folding.
 - The indexed reader bounds path rows for Boolean and regex queries.

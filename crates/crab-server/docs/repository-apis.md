@@ -77,7 +77,11 @@ every replica serves it: the producing server at once, others after their
 2-second record probe. Until complete path state replaces the record, the page
 is served with `state: "ready"` only when the reader's own listing has the page's
 commit and exact rows. Other paths, cursors, limits, revisions and later captures
-keep the 202 contract, as does an unreadable page. Corrupt published metadata returns HTTP 503 and
+keep the 202 contract, as does an unreadable page. A request for that page that
+finds this server's pass running waits up to 10 seconds, holding no read
+admission, and reads again once the pass publishes or ends. The browser's first
+request after an import therefore usually returns the page instead of a 202.
+Corrupt published metadata returns HTTP 503 and
 starts a CAS-fenced rebuild. No case falls back to an interactive history scan.
 Initial builds checkpoint the first 32 verified commits, then checkpoint batches
 of up to 1,024 commits subject to the buffered input threshold. An interrupted

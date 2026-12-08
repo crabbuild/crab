@@ -510,6 +510,90 @@ async fn early_first_page_serves_before_the_projection() {
     early_first_page_matches_complete_attribution(fixture().await).await;
 }
 
+/// The browser's first request answers from the page that this server's build
+/// publishes, in one response, and frees its read admission while it waits.
+#[tokio::test]
+async fn first_request_waits_for_the_page_its_build_publishes() {
+    let server = fixture_without_cells().await;
+    let faults = install_fault_store(&server);
+    let repo = repository(&server);
+    let mut git = HistoryBuilder::new();
+    let mut tree: Tree<'_> = BTreeMap::from([
+        (b"a".as_slice(), Item::File(FILE, b"a0")),
+        (b"b".as_slice(), Item::File(FILE, b"b0")),
+    ]);
+    let root = write(&mut git, &tree, &[], "root");
+    tree.insert(b"b", Item::File(FILE, b"b1"));
+    let head = write(&mut git, &tree, &[&root], "head");
+    let history = git.finish();
+    let base = crab_write::capsule_protocol::open_root(&repo.layout)
+        .await
+        .unwrap();
+    publish_next(&repo, base, None, head.clone(), Some(history.pack)).await;
+    // Path state waits at its checkpoint read, so the walk publishes the page
+    // and only that publication can end the wait.
+    let snapshot = repo.open_view().await.unwrap().git_snapshot().unwrap();
+    let checkpoint = repo
+        .layout
+        .repo_path(&crab_metadata::path_state::path_state_checkpoint_path(
+            &snapshot.manifest.git_validation_digest,
+        ));
+    let complete = faults.park_body_reads_for(&checkpoint);
+    let held = faults.park_writes_containing("first-page-");
+    // Leave one bulk read slot; the waiting request must give it back.
+    let others = server.bulk_reads.available_permits() - 1;
+    let reserved = server
+        .bulk_reads
+        .clone()
+        .acquire_many_owned(others.try_into().unwrap())
+        .await
+        .unwrap();
+    let request = tokio::spawn({
+        let server = Arc::clone(&server);
+        async move { get(&server, "tree-attribution").await }
+    });
+    // The request starts the build, which holds its path state and page write.
+    for parked in [&complete, &held] {
+        tokio::time::timeout(Duration::from_secs(30), parked.notified())
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while repo.browse_probes.0.receiver_count() == 0
+            || server.bulk_reads.available_permits() == 0
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // The page answers no other request, so those keep the prompt 202.
+    let other = get(&server, "tree-attribution?limit=99").await.0;
+    let waiting = !request.is_finished();
+    faults.resume_writes();
+    let (status, body) = request.await.unwrap();
+    faults.resume_body_reads();
+    drop(reserved);
+    let settled = settle_maintenance(&server, &repo).await;
+    close(&server).await;
+    let commits = body["items"].as_array().map(|items| {
+        items
+            .iter()
+            .map(|item| item["last_commit"]["oid"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        (other, waiting, status, commits, settled.is_ok()),
+        (
+            StatusCode::ACCEPTED,
+            true,
+            StatusCode::OK,
+            Some(vec![Some(root), Some(head)]),
+            true,
+        )
+    );
+}
+
 #[tokio::test]
 async fn graph_build_reads_its_uploaded_objects_only_to_verify_them() {
     let server = fixture_without_cells().await;

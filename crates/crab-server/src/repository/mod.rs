@@ -32,16 +32,22 @@ pub(crate) const FIRST_PAGE_ENTRIES: usize = 100;
 /// Pushes, maintenance and early browse-index publication advance it. A probe
 /// that began before the latest invalidation no longer proves current refs or
 /// indexes, so the next read probes origin instead of waiting out its window.
+/// A first-page read waiting on this server's build wakes on the next one.
 #[derive(Clone, Default)]
-pub(crate) struct BrowseProbes(Arc<std::sync::atomic::AtomicU64>);
+pub(crate) struct BrowseProbes(tokio::sync::watch::Sender<u64>);
 
 impl BrowseProbes {
     pub(crate) fn invalidate(&self) {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.0.send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// Observes the invalidations that follow this call.
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.0.subscribe()
     }
 
     fn count(&self) -> u64 {
-        self.0.load(std::sync::atomic::Ordering::Acquire)
+        *self.0.borrow()
     }
 }
 
@@ -299,10 +305,10 @@ impl Repository {
                     state.completed = completed.map(|source| (source, Instant::now()));
                 }
             }
-            self.browse_probes.invalidate();
             *self.projection_source.lock().await = None;
-            // Retain the completed source while forcing a control/index probe;
-            // invalidate would erase completion and reschedule the same epoch.
+            // The worker's exit already forced a control/index probe. Retain the
+            // completed source; invalidate would erase completion and reschedule
+            // the same epoch.
             return Ok(MaintenanceSchedule::Completed);
         }
         if state.worker.is_some() {
@@ -320,24 +326,32 @@ impl Repository {
             Ok(permit) => permit,
             Err(_) => return Ok(MaintenanceSchedule::Deferred),
         };
+        let probes = self.browse_probes.clone();
+        let maintenance = maintenance::run(
+            self.layout.clone(),
+            Arc::clone(&server.maintenance_admission),
+            Some(permit),
+            server.cancellation.clone(),
+            maintenance::Pass::BackgroundMaintenance,
+            Some(maintenance::ProjectionContext {
+                repository_id: self.id,
+                client: server.cells().map(|router| (*router).clone()),
+                metrics: server.metrics.clone(),
+                identity: self.identity.clone(),
+                runtime: Arc::clone(&server.runtime),
+                options: server.options,
+                probes: probes.clone(),
+            }),
+        );
         *state = MaintenanceState {
             completed: None,
-            worker: Some(tokio::spawn(maintenance::run(
-                self.layout.clone(),
-                Arc::clone(&server.maintenance_admission),
-                Some(permit),
-                server.cancellation.clone(),
-                maintenance::Pass::BackgroundMaintenance,
-                Some(maintenance::ProjectionContext {
-                    repository_id: self.id,
-                    client: server.cells().map(|router| (*router).clone()),
-                    metrics: server.metrics.clone(),
-                    identity: self.identity.clone(),
-                    runtime: Arc::clone(&server.runtime),
-                    options: server.options,
-                    probes: self.browse_probes.clone(),
-                }),
-            ))),
+            worker: Some(tokio::spawn(async move {
+                let result = maintenance.await;
+                // However the build ended, readers re-probe what it left, and
+                // first-page reads waiting on it stop waiting.
+                probes.invalidate();
+                result
+            })),
         };
         Ok(MaintenanceSchedule::Started)
     }
