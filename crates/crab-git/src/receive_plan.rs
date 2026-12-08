@@ -21,6 +21,7 @@ mod changed_paths;
 mod visibility;
 pub use visibility::{
     CommitObserver, RefVisibility, VisibilitySource, plan_visibility, plan_visibility_with_commits,
+    received_frontier,
 };
 
 /// One exact ref comparison and replacement; `None` represents absence/deletion.

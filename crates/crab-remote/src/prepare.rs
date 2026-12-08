@@ -1367,18 +1367,25 @@ fn plan_refs<R: receive_plan::Received>(
             // borrowed from another ref can include newly published commits.
             (true, _) => update.old.map(|old| (update.name.clone(), old)),
             (false, Some((name, tip))) => Some((name.clone(), *tip)),
-            (false, None) => {
-                update
-                    .old
-                    .map(|old| (update.name.clone(), old))
-                    .or_else(|| {
-                        // New refs at an existing tip can reuse that exact
-                        // committed ref closure instead of walking the graph.
-                        base.iter()
-                            .find(|(name, tip)| **tip == new && source.contains_ref(name))
-                            .map(|(name, tip)| (name.clone(), *tip))
-                    })
-            }
+            (false, None) => match update.old {
+                Some(old) if !plan.rewritten_refs().contains(&update.name) => {
+                    Some((update.name.clone(), old))
+                }
+                // A new or rewritten ref usually starts at another proven
+                // tip; borrowing that closure avoids walking all committed
+                // history. Otherwise keep the old tip, which a forward-moved
+                // tag still reaches. Planning reuses either only once reached.
+                old => {
+                    let frontier =
+                        receive_plan::received_frontier(incoming, new, source, graph, || {
+                            cancel.is_cancelled()
+                        })?;
+                    base.iter()
+                        .find(|(name, tip)| frontier.contains(*tip) && source.contains_ref(name))
+                        .map(|(name, tip)| (name.clone(), *tip))
+                        .or_else(|| old.map(|old| (update.name.clone(), old)))
+                }
+            },
         };
         let proof = receive_plan::plan_visibility_with_commits(
             incoming,

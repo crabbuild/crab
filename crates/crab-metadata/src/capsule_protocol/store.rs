@@ -662,8 +662,10 @@ pub async fn load_ref_heads_for_push(
     root: &super::RepositoryRoot,
 ) -> Result<Vec<CapsuleRefHead>> {
     let origin = super::ref_head::cache::origin(router);
-    let cached = load_checkpoint_ref_heads(router, root, origin.as_deref()).await?;
-    let objects = list_ref_head_objects(router).await?;
+    let (cached, objects) = futures_util::try_join!(
+        load_checkpoint_ref_heads(router, root, origin.as_deref()),
+        list_ref_head_objects(router),
+    )?;
     Ok(load_ref_head_bodies(router, &objects, &cached, None)
         .await?
         .into_iter()
@@ -771,11 +773,17 @@ async fn capture_ref_head_snapshot_inner(
     let origin = super::ref_head::cache::origin(router);
     // Diagnostics deliberately use physical heads; the derived checkpoint cache
     // would consume an immutable payload outside their explicit control budget.
-    let mut previous = match budget {
-        Some(_) => BTreeMap::new(),
-        None => load_checkpoint_ref_heads(router, root, origin.as_deref()).await?,
-    };
-    let mut before = list_ref_head_objects_bounded(router, budget).await?;
+    // Bodies are reused only when the listing names the same identity, so the
+    // cache read can overlap the first listing instead of adding a round trip.
+    let (mut previous, mut before) = futures_util::try_join!(
+        async {
+            match budget {
+                Some(_) => Ok(BTreeMap::new()),
+                None => load_checkpoint_ref_heads(router, root, origin.as_deref()).await,
+            }
+        },
+        list_ref_head_objects_bounded(router, budget),
+    )?;
     for attempt in 0_u32..32 {
         // Independent writers need not settle within eight short probes. Keep
         // a finite retry bound and reuse the preceding final inventory; success

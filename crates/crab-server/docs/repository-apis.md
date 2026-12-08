@@ -78,7 +78,14 @@ durable checkpoint.
 Browse-reader and background source caches share a two-second change probe of
 the capsule root, a stable visible-ref capture and the bounded browse-index
 record. Ref CAS can change without changing the root ETag, and graph/path
-publication can change without moving a ref; both are checked. Immutable path
+publication can change without moving a ref; both are checked. The projection
+sweep reuses a verified snapshot for as long as a repository has been idle,
+from 5 up to 60 seconds. Code-search and dataset followers act only when that
+snapshot names a source they have not finished. Pushes and maintenance on a
+node invalidate its snapshot at once, and browse reads refresh it. A push
+through another replica reaches this node's derived indexes at the sweep's
+first visit after the window: about a minute with up to 16 repositories, and
+one full sweep cycle once a cycle takes longer than that. Immutable path
 descriptors are verified on source changes, explicit invalidation and expiry of
 the existing hourly scrub interval. Transport failures retain their source
 error; missing or corrupt path metadata retains the corruption response.

@@ -319,9 +319,10 @@ async fn prepare_update(
                 max_read_bytes: LIMIT,
             },
             pack: limits,
-            policy: |_: &str| crab_git::receive_plan::RefPolicy {
+            // Tags may move, as a permitted force push does; branches only advance.
+            policy: |name: &str| crab_git::receive_plan::RefPolicy {
                 allow_delete: true,
-                allow_non_fast_forward: false,
+                allow_non_fast_forward: name.starts_with("refs/tags/"),
                 inspect_linear_history: false,
             },
         },
