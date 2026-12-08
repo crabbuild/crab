@@ -71,11 +71,13 @@ with `state: "indexing"`, `retry_after_ms`, and `Retry-After`; the browser keeps
 the rendered tree and retries. One page is answered earlier: a maintenance pass
 that builds path state from scratch also attributes the default branch's root
 page of 100 entries with one bounded first-parent walk, running beside path
-state so complete readiness does not wait for it. Until complete path
-state publishes, that page is served with `state: "ready"` only for the same
-captured state, commit and exact rows. Other paths, cursors, limits, revisions
-and later captures keep the 202 contract. The page is process-local, one per
-repository, so another replica keeps returning 202. Corrupt published metadata returns HTTP 503 and
+state so complete readiness does not wait for it. The pass stores the proven
+page as an immutable object named by that capture's browse-index record, so
+every replica serves it: the producing server at once, others after their
+2-second record probe. Until complete path state replaces the record, the page
+is served with `state: "ready"` only when the reader's own listing has the page's
+commit and exact rows. Other paths, cursors, limits, revisions and later captures
+keep the 202 contract, as does an unreadable page. Corrupt published metadata returns HTTP 503 and
 starts a CAS-fenced rebuild. No case falls back to an interactive history scan.
 Initial builds checkpoint the first 32 verified commits, then checkpoint batches
 of up to 1,024 commits subject to the buffered input threshold. An interrupted

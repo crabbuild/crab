@@ -404,6 +404,11 @@ physical object lookup and optional complete path attribution to the exact
 capsule state, including visible per-ref transactions. Physical lookup readiness
 requires complete verified pack coverage before publication; path completion
 retains that binding. Graph publication does not wait for path construction.
+Before path completion, the record may also name a first page: an immutable
+`manifests/first-page-<blake3>` object, at most 1 MiB, holding exact last-change
+attribution for the default branch's first root rows at one commit. Readers serve
+it only when their own listing of that commit has exactly its rows. A record never
+names both a first page and complete path attribution.
 
 Unsupported experimental readiness records require republishing. Readers ignore
 stale records; absent indexes remain a readiness state.
@@ -416,14 +421,14 @@ The separate `v2/browse-retention` CAS head owns a bounded chain of authenticate
 `v2/browse-roots/` captures. Maintenance records original checkpoint, Git source and all pending capsule-run
 identities before advertising replacement readiness. Ref-only visibility/catalog
 runs remain dependencies even when they contain no Git pack members. GC follows every
-retained capture's graph, path-state, physical pages and original source bodies;
+retained capture's graph, path-state, physical pages, first page and original source bodies;
 foreground reads still load only the current bounded readiness record. An
 unchanged capture does not append a node. Missing/corrupt lifetime dependencies
 stop GC before deletion. A valid readiness record without lifetime ownership
 requires background browse maintenance before GC; there is no scan fallback.
 
 Full capsule fsck also authenticates the retained chain, decodes complete
-graph/path-state indexes, and verifies physical-index and original source bytes,
+graph/path-state indexes and first pages, and verifies physical-index and original source bytes,
 including superseded ref-only runs. Shared captures stream each source body once
 during this phase. Fsck holds the verified lifetime/readiness capture through
 payload verification and the final snapshot check. Revalidation reads only bounded

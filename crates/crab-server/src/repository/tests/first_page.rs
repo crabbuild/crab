@@ -296,10 +296,6 @@ async fn reappearing_directory_without_files_waits_for_complete_path_state() {
         .await
         .unwrap();
     publish_next(&repo, root, None, head.clone(), Some(history.pack)).await;
-    let published = AtomicUsize::new(0);
-    let count = |_| {
-        published.fetch_add(1, Ordering::Relaxed);
-    };
     let complete = crab_remote::browse_indexes::ensure(
         &repo.layout,
         &repo.identity,
@@ -308,12 +304,19 @@ async fn reappearing_directory_without_files_waits_for_complete_path_state() {
         2 * 1024 * 1024 * 1024,
         Some(crab_remote::browse_indexes::FirstPage {
             limit: crate::repository::FIRST_PAGE_ENTRIES,
-            publish: &count,
+            published: &|| {},
         }),
         &CancellationToken::new(),
     )
     .await
     .unwrap();
+    // An unprovable walk stores no page for any record to name.
+    let pages = repo
+        .layout
+        .store()
+        .list_prefix(&repo.layout.repo_path("manifests/first-page-"))
+        .await
+        .unwrap();
     let opened = repo.open(&server, &CancellationToken::new()).await.unwrap();
     let restored = attribute(&opened.git, &head).await;
     let removed = attribute(&opened.git, &removed).await;
@@ -321,7 +324,7 @@ async fn reappearing_directory_without_files_waits_for_complete_path_state() {
     assert_eq!(
         (
             complete.is_some_and(|indexes| indexes.path_state_hash().is_some()),
-            published.load(Ordering::Relaxed),
+            pages.len(),
             restored.walked,
             removed.walked.as_ref() == removed.canonical.as_ref().ok(),
         ),
@@ -383,7 +386,8 @@ async fn settle_maintenance(server: &Server, repo: &Repository) -> crate::Result
     .unwrap()
 }
 
-/// Serve the producer's page while path state fails, then compare it with the
+/// Serve the producer's stored page while path state fails, on this server as
+/// soon as it publishes and on another replica, then compare it with the
 /// complete answer. No other request shape or capture may use the page.
 async fn early_first_page_matches_complete_attribution(server: Arc<Server>) {
     let faults = install_fault_store(&server);
@@ -417,6 +421,8 @@ async fn early_first_page_matches_complete_attribution(server: Arc<Server>) {
             &snapshot.manifest.git_validation_digest,
         ));
     faults.block_body_reads_for(&checkpoint);
+    // A probe pinned before the page exists must not hide it for its window.
+    repo.open(&server, &CancellationToken::new()).await.unwrap();
     let failed = settle_maintenance(&server, &repo).await;
 
     // Requests must not start a builder that could finish path state early.
@@ -426,9 +432,19 @@ async fn early_first_page_matches_complete_attribution(server: Arc<Server>) {
         .acquire_many_owned(2)
         .await
         .unwrap();
-    repo.invalidate().await;
     let early = get(&server, "tree-attribution").await;
     let browser = get(&server, "tree-attribution?rev=main&path_hex=&limit=100").await;
+    // A replica that never walked or built anything reads the same record.
+    let replica = fixture_with_store(Store::new(Arc::clone(repo.store.inner()))).await;
+    let replica_admission = replica
+        .maintenance_admission
+        .clone()
+        .acquire_many_owned(2)
+        .await
+        .unwrap();
+    let replicated = get(&replica, "tree-attribution").await;
+    drop(replica_admission);
+    close(&replica).await;
     let cursor = get(&server, "tree?limit=100").await.1["next"]
         .as_str()
         .unwrap()
@@ -451,13 +467,11 @@ async fn early_first_page_matches_complete_attribution(server: Arc<Server>) {
     drop(admission);
     faults.unblock_body_reads_for(&checkpoint);
     let completed = settle_maintenance(&server, &repo).await;
-    let digest = repo
-        .open(&server, &CancellationToken::new())
+    // The complete record replaces the early one, so no reader keeps the page.
+    let retained = crab_metadata::capsule_protocol::load_browse_indexes(&repo.layout)
         .await
         .unwrap()
-        .source
-        .journal_state_digest;
-    let retained = repo.first_page.current(&digest).is_some();
+        .is_some_and(|indexes| indexes.first_page_hash().is_some());
     let complete = get(&server, "tree-attribution").await;
     close(&server).await;
     assert_eq!(
@@ -465,6 +479,7 @@ async fn early_first_page_matches_complete_attribution(server: Arc<Server>) {
             failed.is_err(),
             (early.0, &early.1["items"]),
             browser.1["items"] == early.1["items"],
+            (replicated.0, &replicated.1["items"]),
             waiting,
             superseded,
             completed.is_ok(),
@@ -475,6 +490,7 @@ async fn early_first_page_matches_complete_attribution(server: Arc<Server>) {
             true,
             (StatusCode::OK, &complete.1["items"]),
             true,
+            (StatusCode::OK, &complete.1["items"]),
             vec![StatusCode::ACCEPTED; 4],
             StatusCode::ACCEPTED,
             true,

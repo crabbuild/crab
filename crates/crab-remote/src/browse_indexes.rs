@@ -6,14 +6,16 @@ use std::{
 };
 
 use crab_metadata::capsule_protocol::{
-    BrowseIndexes, MAX_BROWSE_INDEXES_BYTES, load_root, retain_browse_indexes,
+    self as protocol, BrowseIndexes, MAX_BROWSE_INDEXES_BYTES, load_first_page, load_root,
+    retain_browse_indexes, store_first_page,
 };
 use crab_read::capsule_protocol::{
     CapsuleReadLimits, open_view_from_root_with_metadata, read_activity_from_root,
 };
 use crab_remote_git::{
-    CommitSummary, GitPath, OperationKind, OperationLimits, PageRequest, RemoteGitRepository,
-    RemoteGitRuntime, RepositoryIdentity, RepositoryOptions, Revision, TreeEntry,
+    CommitSummary, EntryMode, GitPath, OperationKind, OperationLimits, PageRequest,
+    RemoteGitRepository, RemoteGitRuntime, RepositoryIdentity, RepositoryOptions, Revision,
+    TreeEntry,
 };
 use crab_storage::{ETag, StorageError, Store, StoreLayout};
 use gix_hash::ObjectId;
@@ -34,15 +36,13 @@ pub enum Error {
     Coordination(#[from] crab_coordination::CoordinationError),
 }
 
-/// Exact attribution of the first root page at the captured default branch.
+/// Exact attribution of the default branch's first root page at one commit.
 ///
-/// The page binds one capture and commit. A reader must still match its own
-/// listing row by row before serving these commits.
+/// Attribution depends only on the commit and each row's path, so a reader
+/// serves it only when its own listing of that commit has exactly these rows.
 #[derive(Debug)]
 pub struct RootPage {
-    /// Captured state the page was computed from.
-    pub state_digest: String,
-    /// Default-branch commit at that capture.
+    /// Default-branch commit whose root was listed.
     pub commit: ObjectId,
     /// Listed root entries in canonical Git order.
     pub entries: Vec<TreeEntry>,
@@ -50,20 +50,111 @@ pub struct RootPage {
     pub commits: Vec<CommitSummary>,
 }
 
+impl RootPage {
+    /// Whether this page attributes exactly the `listed` rows of `commit`.
+    #[must_use]
+    pub fn answers(&self, commit: ObjectId, listed: &[TreeEntry]) -> bool {
+        self.commit == commit
+            && self.entries.len() == listed.len()
+            && self.entries.iter().zip(listed).all(|(row, entry)| {
+                row.path == entry.path && row.oid == entry.oid && row.mode == entry.mode
+            })
+    }
+
+    fn record(&self) -> Result<protocol::FirstPage, Error> {
+        if self.entries.len() != self.commits.len() {
+            return Err(corrupt("first page rows and last changes differ in count"));
+        }
+        let mut commits = Vec::new();
+        let mut positions = std::collections::HashMap::new();
+        let mut entries = Vec::with_capacity(self.entries.len());
+        for (entry, commit) in self.entries.iter().zip(&self.commits) {
+            let position = *positions.entry(commit.oid).or_insert_with(|| {
+                commits.push(protocol::FirstPageCommit {
+                    oid: commit.oid.to_string(),
+                    author: commit.author.to_vec(),
+                    author_seconds: commit.author_seconds,
+                    message: commit.message.to_vec(),
+                });
+                commits.len() - 1
+            });
+            entries.push(protocol::FirstPageEntry {
+                path: entry.path.as_bytes().to_vec(),
+                oid: entry.oid.to_string(),
+                mode: entry.mode.raw(),
+                commit: position,
+            });
+        }
+        Ok(protocol::FirstPage::new(
+            self.commit.to_string(),
+            entries,
+            commits,
+        )?)
+    }
+
+    fn from_record(record: &protocol::FirstPage) -> Result<Self, Error> {
+        let oid = |hex: &str| {
+            ObjectId::from_hex(hex.as_bytes()).map_err(|_| corrupt("invalid object ID"))
+        };
+        let mut entries = Vec::with_capacity(record.entries().len());
+        let mut commits = Vec::with_capacity(record.entries().len());
+        for row in record.entries() {
+            let mode = EntryMode::try_from(row.mode).map_err(|_| corrupt("unsupported mode"))?;
+            entries.push(TreeEntry {
+                path: GitPath::new(row.path.clone()).map_err(|_| corrupt("invalid path"))?,
+                oid: oid(&row.oid)?,
+                mode,
+                kind: mode.kind(),
+                size: None,
+            });
+            let commit = record
+                .commits()
+                .get(row.commit)
+                .ok_or_else(|| corrupt("row names a missing commit"))?;
+            commits.push(CommitSummary {
+                oid: oid(&commit.oid)?,
+                author: commit.author.clone().into(),
+                author_seconds: commit.author_seconds,
+                message: commit.message.clone().into(),
+            });
+        }
+        Ok(Self {
+            commit: oid(record.commit())?,
+            entries,
+            commits,
+        })
+    }
+}
+
+/// Load the verified first root page a browse-index record names.
+pub async fn load_root_page(layout: &StoreLayout<Store>, hash: &str) -> Result<RootPage, Error> {
+    RootPage::from_record(&load_first_page(layout, hash).await?)
+}
+
+fn corrupt(reason: &str) -> Error {
+    crab_metadata::error::MetadataError::CorruptObject {
+        path: "browse first page".to_owned(),
+        reason: reason.to_owned(),
+    }
+    .into()
+}
+
 /// First-page attribution requested from a pass that builds path state from scratch.
 pub struct FirstPage<'a> {
     /// Root entries per page, as the browser's first directory request lists them.
     pub limit: usize,
-    /// Receives the page once every row is proven, before complete attribution.
-    pub publish: &'a (dyn Fn(RootPage) + Send + Sync),
+    /// Runs once the record naming the page is current, so readers in this
+    /// process stop reusing a probe that predates it.
+    pub published: &'a (dyn Fn() + Send + Sync),
 }
 
 /// Publish graph and physical readiness, then complete attribution, for one captured state.
 ///
 /// This is opt-in background work, never a prerequisite for ref publication. A
 /// superseded snapshot is not published; readers independently reject stale records.
-/// With `first_page`, a pass without reusable path state also publishes an exact
-/// first root page if its bounded walk succeeds before path state completes.
+/// With `first_page`, a pass without reusable path state also publishes the
+/// default branch's first root page, named by the record, if its bounded walk
+/// proves every row before path state completes.
 /// Returns the verified complete record only after owning and completing the pass.
 pub async fn ensure(
     layout: &StoreLayout<Store>,
@@ -161,27 +252,58 @@ pub async fn ensure(
             // Replaying every commit can take minutes after an import. A bounded
             // walk answers the default root meanwhile, beside path state rather
             // than ahead of it, so complete readiness does not wait for the walk.
-            // Reused path state finishes an incremental pass sooner than the walk.
+            // Reused path state finishes an incremental pass sooner than the walk,
+            // and a resumed pass keeps the page its capture already published.
             let walk = cancel.child_token();
             let early = async {
-                let Some(first_page) = first_page.as_ref().filter(|_| {
-                    previous.as_ref().and_then(BrowseIndexes::path_state_hash).is_none()
-                }) else {
-                    return;
-                };
+                let first_page = first_page.as_ref().filter(|_| {
+                    indexes.first_page_hash().is_none()
+                        && previous.as_ref().and_then(BrowseIndexes::path_state_hash).is_none()
+                })?;
                 let started = Instant::now();
-                match root_page(&repository, indexes, first_page.limit, options, &walk).await {
-                    Ok(Some(page)) => (first_page.publish)(page),
+                let page = match root_page(&repository, indexes, first_page.limit, options, &walk).await {
+                    Ok(page) => page,
                     // Cancelled means path state finished first, or shutdown,
                     // which path state reports.
-                    Ok(None) | Err(crab_remote_git::Error::Cancelled) => {}
-                    Err(error) => tracing::debug!(
-                        target: "crab_remote::index_build",
-                        error = %error,
-                        "first-page attribution waits for complete path state"
-                    ),
-                }
+                    Err(crab_remote_git::Error::Cancelled) => None,
+                    Err(error) => {
+                        tracing::debug!(
+                            target: "crab_remote::index_build",
+                            error = %error,
+                            "first-page attribution waits for complete path state"
+                        );
+                        None
+                    }
+                };
                 tracing::debug!(target: "crab_remote::index_build", phase = "first_page", elapsed_us = started.elapsed().as_micros() as u64);
+                // Complete path state answers every page, so a page proven after
+                // it would only add a record that no reader needs.
+                let page = page.filter(|_| !walk.is_cancelled())?;
+                let published = async {
+                    let hash = store_first_page(layout, &page.record()?).await?;
+                    let record = indexes.clone().with_first_page(hash)?;
+                    retain_browse_indexes(
+                        layout, &record, snapshot.manifest.generation, view.layered_checkpoint(),
+                        view.capsule_run_pointers(),
+                    ).await?;
+                    publish_current(layout, &record, etag.clone(), cancel).await
+                }
+                .await;
+                match published {
+                    Ok(Some(etag)) => {
+                        (first_page.published)();
+                        Some(etag)
+                    }
+                    Ok(None) => None,
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "crab_remote::index_build",
+                            error = %error,
+                            "first-page publication failed; complete path state still publishes"
+                        );
+                        None
+                    }
+                }
             };
             // Attribution consumes the same capture, graph and verified Git
             // reader. Physical readiness serves foreground readers independently.
@@ -196,13 +318,16 @@ pub async fn ensure(
                 }
                 complete
             };
-            let ((), complete) = tokio::join!(early, complete);
+            let (early, complete) = tokio::join!(early, complete);
             let complete = complete?;
             retain_browse_indexes(
                 layout, &complete, snapshot.manifest.generation, view.layered_checkpoint(),
                 view.capsule_run_pointers(),
             ).await?;
-            if publish_current(layout, &complete, etag, cancel)
+            // A published page advanced the record's CAS token. A failed or
+            // uncertain page publication keeps the old token, so this CAS
+            // fails closed rather than replace a record it has not seen.
+            if publish_current(layout, &complete, early.or(etag), cancel)
                 .await?
                 .is_some()
             {
@@ -259,7 +384,6 @@ async fn root_page(
             return Ok(None);
         };
         Ok(Some(RootPage {
-            state_digest: indexes.state_digest().to_owned(),
             commit: snapshot.commit_oid(),
             entries: page.items,
             commits,
@@ -372,6 +496,50 @@ mod tests {
             .await
             .unwrap();
         layout
+    }
+
+    #[test]
+    fn stored_first_page_restores_exact_rows_and_shared_commits() {
+        let oid = |byte: u8| ObjectId::from_bytes_or_panic(&[byte; 20]);
+        let entry = |name: &'static [u8], byte, mode: EntryMode| TreeEntry {
+            path: GitPath::new(name).unwrap(),
+            oid: oid(byte),
+            mode,
+            kind: mode.kind(),
+            size: None,
+        };
+        let commit = |byte, message: &'static [u8]| CommitSummary {
+            oid: oid(byte),
+            author: bytes::Bytes::from_static(b"\xffauthor"),
+            author_seconds: 7,
+            message: bytes::Bytes::from_static(message),
+        };
+        let page = RootPage {
+            commit: oid(1),
+            entries: vec![
+                entry(b"a", 2, EntryMode::Regular),
+                entry(b"b\xff", 3, EntryMode::Tree),
+                entry(b"c", 4, EntryMode::Symlink),
+            ],
+            commits: vec![commit(1, b"head"), commit(5, b"older"), commit(1, b"head")],
+        };
+        let record = page.record().unwrap();
+        let restored =
+            RootPage::from_record(&protocol::FirstPage::decode(&record.encode().unwrap()).unwrap())
+                .unwrap();
+        let mut moved = page.entries.clone();
+        moved[1].oid = oid(9);
+        assert_eq!(
+            (
+                record.commits().len(),
+                restored.entries == page.entries && restored.commits == page.commits,
+                restored.answers(oid(1), &page.entries),
+                restored.answers(oid(1), &moved),
+                restored.answers(oid(1), &page.entries[..2]),
+                restored.answers(oid(5), &page.entries),
+            ),
+            (2, true, true, false, false, false)
+        );
     }
 
     #[tokio::test]

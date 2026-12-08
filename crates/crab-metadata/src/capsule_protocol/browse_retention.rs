@@ -392,6 +392,9 @@ pub async fn verify_retained_browse_indexes(
             )
             .await?;
         }
+        if let Some(hash) = record.indexes().first_page_hash() {
+            super::load_first_page(layout, hash).await?;
+        }
         // Captures may share original multi-gigabyte sources. Authenticate each
         // immutable body once, including ref-only sources absent from current history.
         for path in record.source_paths(layout) {
