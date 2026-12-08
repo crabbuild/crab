@@ -24,6 +24,46 @@ use uuid::Uuid;
 pub(crate) mod access;
 pub(crate) mod catalog;
 pub(crate) const BROWSE_PROBE_INTERVAL: Duration = Duration::from_secs(2);
+/// Entries in the browser's first directory request, the only early-attributed page.
+pub(crate) const FIRST_PAGE_ENTRIES: usize = 100;
+
+/// Exact default-branch root page proven before complete path state.
+///
+/// Process-local and bounded to one page per repository. Maintenance replaces
+/// it for each capture built from scratch and clears it once path state completes.
+#[derive(Clone, Default)]
+pub(crate) struct FirstPageSlot(
+    Arc<std::sync::RwLock<Option<Arc<crab_remote::browse_indexes::RootPage>>>>,
+);
+
+impl FirstPageSlot {
+    pub(crate) fn publish(&self, page: crab_remote::browse_indexes::RootPage) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(page));
+    }
+
+    /// Return the page computed for this exact capture, if any.
+    pub(crate) fn current(
+        &self,
+        state_digest: &str,
+    ) -> Option<Arc<crab_remote::browse_indexes::RootPage>> {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|page| page.state_digest == state_digest)
+            .cloned()
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+}
 
 pub(crate) struct Repository {
     pub(crate) id: Uuid,
@@ -51,6 +91,7 @@ pub(crate) struct Repository {
     /// change installs a new repository object, so its followers start over.
     pub(crate) code_index_source: Mutex<Option<String>>,
     pub(crate) dataset_source: Mutex<Option<String>>,
+    pub(crate) first_page: FirstPageSlot,
     maintenance: Mutex<MaintenanceState>,
     pub(crate) integrity: crate::integrity::Status,
 }
@@ -80,6 +121,10 @@ struct PinnedRepository {
     checked: Option<Instant>,
     state_digest: String,
     browse_indexes: Option<crab_metadata::capsule_protocol::BrowseIndexes>,
+    // Captured view retained until its state has path state, the last derived
+    // index. Earlier index publications at the same state reuse it instead of
+    // repeating capture and visibility validation for every reopen.
+    view: Option<crab_read::capsule_protocol::CapsuleRepositoryView>,
     opened: BrowseRepository,
 }
 
@@ -163,6 +208,7 @@ impl Repository {
             projection_source: Mutex::new(None),
             code_index_source: Mutex::new(None),
             dataset_source: Mutex::new(None),
+            first_page: FirstPageSlot::default(),
             maintenance: Mutex::new(MaintenanceState::default()),
             integrity: crate::integrity::Status::default(),
         }
@@ -273,6 +319,7 @@ impl Repository {
                     identity: self.identity.clone(),
                     runtime: Arc::clone(&server.runtime),
                     options: server.options,
+                    first_page: self.first_page.clone(),
                 }),
             ))),
         };
@@ -599,6 +646,7 @@ impl Repository {
             pinned = pinned.lock() => pinned,
         };
         let probe_started = Instant::now();
+        let mut retained = None;
         if let Some(cached) = pinned.as_mut() {
             // A probe must start after a queued call to cover ref and index
             // changes that could predate that call.
@@ -612,15 +660,21 @@ impl Repository {
             // can arrive without a ref change. Check both before reusing the
             // immutable reader instead of rebuilding it on every cache expiry.
             let (activity, indexes) = self.browse_state(cancellation).await?;
-            if activity.state_digest() == cached.state_digest && indexes == cached.browse_indexes {
-                cached.checked = Some(probe_started);
-                return Ok(cached.opened.clone());
+            if activity.state_digest() == cached.state_digest {
+                if indexes == cached.browse_indexes {
+                    cached.checked = Some(probe_started);
+                    return Ok(cached.opened.clone());
+                }
+                retained = cached
+                    .view
+                    .take()
+                    .map(|view| view.with_browse_indexes(indexes));
             }
         }
         let mut cached = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(crab_remote_git::Error::Cancelled.into()),
-            cached = self.open_browse(layout, identity, server, server.options, cancellation) => cached?,
+            cached = self.open_browse(retained, layout, identity, server, cancellation) => cached?,
         };
         cached.checked = Some(probe_started);
         let opened = cached.opened.clone();
@@ -643,13 +697,16 @@ impl Repository {
 
     async fn open_browse(
         &self,
+        retained: Option<crab_read::capsule_protocol::CapsuleRepositoryView>,
         layout: &StoreLayout<Store>,
         identity: &RepositoryIdentity,
         server: &Server,
-        options: RepositoryOptions,
         cancellation: &CancellationToken,
     ) -> Result<PinnedRepository> {
-        let view = crate::repository::projection::open_view(layout).await?;
+        let view = match retained {
+            Some(view) => view,
+            None => crate::repository::projection::open_view(layout).await?,
+        };
         let state_digest = view.state_digest();
         let browse_indexes = view.browse_indexes().cloned();
         let source = crate::repository::projection::source_identity(&view.git_snapshot()?)?;
@@ -658,16 +715,20 @@ impl Repository {
                 layout.clone(),
                 identity.clone(),
                 Arc::clone(&server.runtime),
-                options,
+                server.options,
                 2 * 1024 * 1024 * 1024,
                 cancellation,
                 None,
             )
             .await?;
+        let complete = browse_indexes
+            .as_ref()
+            .is_some_and(|indexes| indexes.path_state_hash().is_some());
         Ok(PinnedRepository {
             checked: None,
             state_digest,
             browse_indexes,
+            view: (!complete).then_some(view),
             opened: BrowseRepository { git, source },
         })
     }

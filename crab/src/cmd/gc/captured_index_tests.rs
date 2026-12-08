@@ -250,6 +250,7 @@ async fn cold_capture_after_gc(replace_readiness: bool) -> crab_metadata::error:
         runtime.clone(),
         RepositoryOptions::default(),
         LIMIT,
+        None,
         &cancel,
     )
     .await
@@ -298,6 +299,7 @@ async fn cold_capture_after_gc(replace_readiness: bool) -> crab_metadata::error:
             runtime.clone(),
             RepositoryOptions::default(),
             LIMIT,
+            None,
             &cancel,
         )
         .await

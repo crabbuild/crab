@@ -5,13 +5,16 @@
 Capsule browse indexing is background work, independent of native Git receive.
 Canonical attribution is available without a Cell projection; configured Cells
 project one captured snapshot and promote only if its complete source identity
-still matches. Missing/stale indexes return HTTP 202 with retry guidance;
+still matches. Missing/stale indexes return HTTP 202 with retry guidance,
+except the default branch's first root page once maintenance has proven it;
 corrupt derived records or path metadata return 503 and schedule repair. Native
 Git and mutation validation do not load the optional browse-index record.
 
 Browse readers retain verified immutable data while revalidating the root,
 transaction-consistent refs, and derived index hashes every two seconds. Ref or
-index changes open a new reader. Attribution uses that reader's captured source
+index changes open a new reader. Index publications for the same captured state
+reuse its verified view until path state, the last index, arrives; only a ref
+or root change captures again. Attribution uses that reader's captured source
 identity instead of opening the capsule payloads again for the same request.
 Conditional preview/blob requests probe that authority immediately before using
 validators, including within the ordinary two-second browse freshness window.

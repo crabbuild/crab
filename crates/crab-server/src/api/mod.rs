@@ -396,7 +396,17 @@ pub(crate) async fn read(
         let opened = opened?;
         let repository = &opened.git;
         generation = Some(repository.generation());
+        let mut first_page = None;
         let projection_source = if matches!(action, Action::TreeAttribution) {
+            // While complete attribution builds, only the default root's first
+            // page can be answered early; every other request keeps the 202 contract.
+            let early = || {
+                (path.is_root()
+                    && page.after().is_none()
+                    && page.limit() == crate::repository::FIRST_PAGE_ENTRIES)
+                    .then(|| entry.first_page.current(&opened.source.journal_state_digest))
+                    .flatten()
+            };
             if let Some(router) = server.cells() {
                 // Attribution must identify the same immutable snapshot as the
                 // directory reader, even if refs advance during this request.
@@ -426,24 +436,22 @@ pub(crate) async fn read(
                         entry
                             .schedule_maintenance(&server, MaintenanceTrigger::Repair)
                             .await?;
-                        return Ok((
-                            StatusCode::ACCEPTED,
-                            [("retry-after", "2")],
-                            Json(json!({"state":"indexing", "retry_after_ms": 2000})),
-                        )
-                            .into_response());
+                        first_page = early();
+                        if first_page.is_none() {
+                            return Ok(indexing());
+                        }
+                        None
                     }
                 }
             } else if !repository.path_state_available() {
                 entry
                     .schedule_maintenance(&server, MaintenanceTrigger::Repair)
                     .await?;
-                return Ok((
-                    StatusCode::ACCEPTED,
-                    [("retry-after", "2")],
-                    Json(json!({"state":"indexing", "retry_after_ms": 2000})),
-                )
-                    .into_response());
+                first_page = early();
+                if first_page.is_none() {
+                    return Ok(indexing());
+                }
+                None
             } else {
                 None
             }
@@ -476,6 +484,7 @@ pub(crate) async fn read(
                 search_query,
                 &cancellation,
                 projection_source.as_deref(),
+                first_page.as_deref(),
                 &headers,
             )
             .await
@@ -549,6 +558,16 @@ pub(crate) async fn read(
             ),
         ],
         response,
+    )
+        .into_response()
+}
+
+/// Attribution is still building for this request; the browser retries.
+fn indexing() -> Response {
+    (
+        StatusCode::ACCEPTED,
+        [("retry-after", "2")],
+        Json(json!({"state":"indexing", "retry_after_ms": 2000})),
     )
         .into_response()
 }

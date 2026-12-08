@@ -250,7 +250,9 @@ emits at most one lookahead beyond the requested page, and can collapse a
 delimiter subtree into one common prefix. Its canonical depth-first order is
 the bytewise order of complete paths, including the implicit `/` after a tree
 name. It never reads blob bodies. `list_tree_recursive` remains the exhaustive
-metadata traversal for callers that need the complete tree. Child sizes are
+metadata traversal for callers that need a complete tree. Given a directory, it
+reads only that subtree, so path-state construction lists a type-replaced
+directory without the rest of the snapshot. Child sizes are
 absent unless the caller requests bounded page-only metadata. Directory cursors
 resume after an exact entry in the pinned tree, preserving Git order when files
 and directories share a name prefix. Comparison prunes equal tree IDs and
@@ -341,6 +343,14 @@ Absent or superseded indexes cause no index-origin reads. Graph opening obeys
 request/byte budgets, the operation deadline, caller cancellation and runtime
 shutdown. This reader contract does not publish or discover capsule browse
 indexes; the maintenance owner must first bind them to the captured v2 state.
+
+`walk_root_entry_commits` attributes listed root entries without path state. It
+reads first-parent waves of up to 256 graph-selected commits, confirms every raw
+parent link, and batch-reads each wave's root trees. Only pending entries are
+compared; a directory recurses until a file difference decides it. Rows follow
+path-state semantics, including the parentless-commit fallback. It returns
+`None` without a graph, or when a directory without files reappears: only path
+state keeps that reset history. Operation limits bound the walk.
 
 `with_commit_graph` attaches a newly durable graph to an immutable copy of a
 pinned handle. It keeps authenticated pack lookup sources and runtime identity;

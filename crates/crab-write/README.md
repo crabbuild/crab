@@ -103,10 +103,14 @@ It does not rewrite source packs or publish an embedded checkpoint.
 
 `generation::browse::build_graph` consumes a pinned, origin-backed capsule Git
 reader and exact snapshot. It persists a reusable attribution prefix before the
-orchestrator publishes graph readiness. The owner reuses the verified graph
-for path attribution and resumes from its durable checkpoint. An initial
+orchestrator publishes graph readiness. Upload verification proves the stored
+graph equals the one built in memory, so the owner validates and reuses that
+graph for path attribution without downloading it, and resumes from its durable
+checkpoint. An initial
 checkpoint covers 32 commits. Later checkpoints cover up to 1,024 commits and
-close earlier when buffered inputs reach the byte threshold. Completion replaces
+close earlier when buffered inputs reach the byte threshold. The next
+checkpoint's inputs are read while the previous one uploads and publishes; each
+append still follows the previous publication. Completion replaces
 the partial record through its CAS token. Cached readers can observe both phases
 without a ref change.
 

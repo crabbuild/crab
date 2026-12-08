@@ -499,6 +499,39 @@ async fn prefetched_pages_still_require_their_own_authentication() {
 }
 
 #[tokio::test]
+async fn pages_hit_between_fills_survive_cache_turnover() {
+    let mut writer = Writer::default();
+    let root = writer
+        .tree(Kind::VisibilityChanges, vec![(vec![1; 20], vec![])])
+        .unwrap();
+    let region = 0..writer.bytes.len() as u64;
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let path = object_store::path::Path::from("proof");
+    store
+        .create_strict(&path, writer.bytes.into())
+        .await
+        .unwrap();
+    let cache = PageCache::default();
+    cache
+        .fetch(&store, &path, 0, region, &root, Kind::VisibilityChanges)
+        .await
+        .unwrap();
+    for offset in 1..=2 * CACHE_PAGES as u64 {
+        cache
+            .cache_block(offset * READ_AHEAD_BYTES, bytes::Bytes::from_static(&[0]))
+            .unwrap();
+        let hit = cache
+            .cached_page((0, root.offset), &root, Kind::VisibilityChanges)
+            .unwrap();
+        let state = cache.state().unwrap();
+        assert!(
+            hit.is_some() && state.pages.len() + state.blocks.len() <= CACHE_PAGES,
+            "hit page left the cache after {offset} fills"
+        );
+    }
+}
+
+#[tokio::test]
 async fn proof_blocks_and_decoded_pages_share_one_cache_bound() {
     let region = 0..256 * READ_AHEAD_BYTES;
     let cache = PageCache::for_region(region.clone());

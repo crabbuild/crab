@@ -30,6 +30,7 @@ pub(super) async fn execute(
     search_query: Option<&str>,
     cancellation: &CancellationToken,
     projection_source: Option<&str>,
+    first_page: Option<&crab_remote::browse_indexes::RootPage>,
     headers: &axum::http::HeaderMap,
 ) -> crab_remote_git::Result<Payload> {
     if matches!(action, Action::Refs) {
@@ -207,6 +208,22 @@ pub(super) async fn execute(
                         .into_iter()
                         .map(|item| json_attribution_summary(&item))
                         .collect::<Vec<_>>()
+                } else if let Some(first_page) = first_page {
+                    // Attribution depends on the commit and its exact rows; the
+                    // page proves nothing else, so any other listing keeps 202.
+                    if snapshot.commit_oid() != first_page.commit
+                        || result.items != first_page.entries
+                    {
+                        return Ok(Payload::Response(
+                            super::indexing(),
+                            std::time::Duration::ZERO,
+                        ));
+                    }
+                    first_page
+                        .commits
+                        .iter()
+                        .map(commit_summary_json)
+                        .collect::<Vec<_>>()
                 } else {
                     snapshot
                         .latest_directory_entry_commits(&path, &result.items, &operation)
@@ -237,7 +254,7 @@ pub(super) async fn execute(
                     invariant: "validated repository search had no query",
                 })?;
                 let mut matches = Vec::new();
-                for entry in snapshot.list_tree_recursive(&operation).await? {
+                for entry in snapshot.list_tree_recursive(&GitPath::root(), &operation).await? {
                     if entry.kind == EntryKind::Tree {
                         continue;
                     }

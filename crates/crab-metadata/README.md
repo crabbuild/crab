@@ -719,7 +719,9 @@ than treating it as absence.
 Bulk materialization shares encoded run proof blocks with point readers. Each
 section still passes its complete hash, descriptor and canonical-delta checks.
 Large ranges reuse a completely warm span; a cold large range uses one transfer
-without filling or evicting the point cache.
+without filling or evicting the point cache. Point caches give an entry hit since
+it last reached the eviction front one more pass, so upper pages shared by every
+lookup stay warm while single-use pages leave in arrival order.
 Read-ahead stays inside the caller's byte ceiling; tight ceilings select exact
 ranges, with the same planning rule for cold and warm caches.
 
@@ -729,6 +731,8 @@ section hash and descriptor, checks canonical delta bytes, and retains immutable
 shared results.
 
 Metadata owns shared lazy closure reconciliation for catalog and Git captures.
+A many-ref Git control reads its tips' edit evidence concurrently, at most 16 at
+once, and checks closures in edit order, so errors keep sequential precedence.
 Complete metadata capture remains available for maintenance and publication.
 Native Xet preparation captures catalog roots directly; shared/protected
 publishers keep the lookup from their already authorized captured view.

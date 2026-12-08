@@ -11,8 +11,12 @@ use crab_metadata::capsule_protocol::{
 use crab_read::capsule_protocol::{
     CapsuleReadLimits, open_view_from_root_with_metadata, read_activity_from_root,
 };
-use crab_remote_git::{RemoteGitRuntime, RepositoryIdentity, RepositoryOptions};
+use crab_remote_git::{
+    CommitSummary, GitPath, OperationKind, OperationLimits, PageRequest, RemoteGitRepository,
+    RemoteGitRuntime, RepositoryIdentity, RepositoryOptions, Revision, TreeEntry,
+};
 use crab_storage::{ETag, StorageError, Store, StoreLayout};
+use gix_hash::ObjectId;
 use tokio_util::sync::CancellationToken;
 
 /// Failure while building or publishing derived browse indexes.
@@ -30,10 +34,36 @@ pub enum Error {
     Coordination(#[from] crab_coordination::CoordinationError),
 }
 
+/// Exact attribution of the first root page at the captured default branch.
+///
+/// The page binds one capture and commit. A reader must still match its own
+/// listing row by row before serving these commits.
+#[derive(Debug)]
+pub struct RootPage {
+    /// Captured state the page was computed from.
+    pub state_digest: String,
+    /// Default-branch commit at that capture.
+    pub commit: ObjectId,
+    /// Listed root entries in canonical Git order.
+    pub entries: Vec<TreeEntry>,
+    /// Last first-parent change for each entry, in entry order.
+    pub commits: Vec<CommitSummary>,
+}
+
+/// First-page attribution requested from a pass that builds path state from scratch.
+pub struct FirstPage<'a> {
+    /// Root entries per page, as the browser's first directory request lists them.
+    pub limit: usize,
+    /// Receives the page once every row is proven, before complete attribution.
+    pub publish: &'a (dyn Fn(RootPage) + Send + Sync),
+}
+
 /// Publish graph and physical readiness, then complete attribution, for one captured state.
 ///
 /// This is opt-in background work, never a prerequisite for ref publication. A
 /// superseded snapshot is not published; readers independently reject stale records.
+/// With `first_page`, a pass without reusable path state also publishes an exact
+/// first root page if its bounded walk succeeds before path state completes.
 /// Returns the verified complete record only after owning and completing the pass.
 pub async fn ensure(
     layout: &StoreLayout<Store>,
@@ -41,6 +71,7 @@ pub async fn ensure(
     runtime: Arc<RemoteGitRuntime>,
     options: RepositoryOptions,
     max_bytes: u64,
+    first_page: Option<FirstPage<'_>>,
     cancel: &CancellationToken,
 ) -> Result<Option<BrowseIndexes>, Error> {
     let mut ready = None;
@@ -127,16 +158,46 @@ pub async fn ensure(
                     None => return Ok(()),
                 }
             };
+            // Replaying every commit can take minutes after an import. A bounded
+            // walk answers the default root meanwhile, beside path state rather
+            // than ahead of it, so complete readiness does not wait for the walk.
+            // Reused path state finishes an incremental pass sooner than the walk.
+            let walk = cancel.child_token();
+            let early = async {
+                let Some(first_page) = first_page.as_ref().filter(|_| {
+                    previous.as_ref().and_then(BrowseIndexes::path_state_hash).is_none()
+                }) else {
+                    return;
+                };
+                let started = Instant::now();
+                match root_page(&repository, indexes, first_page.limit, options, &walk).await {
+                    Ok(Some(page)) => (first_page.publish)(page),
+                    // Cancelled means path state finished first, or shutdown,
+                    // which path state reports.
+                    Ok(None) | Err(crab_remote_git::Error::Cancelled) => {}
+                    Err(error) => tracing::debug!(
+                        target: "crab_remote::index_build",
+                        error = %error,
+                        "first-page attribution waits for complete path state"
+                    ),
+                }
+                tracing::debug!(target: "crab_remote::index_build", phase = "first_page", elapsed_us = started.elapsed().as_micros() as u64);
+            };
             // Attribution consumes the same capture, graph and verified Git
             // reader. Physical readiness serves foreground readers independently.
-            let complete = built.build_path_state(
-                layout,
-                &repository,
-                &snapshot,
-                options,
-                cancel,
-            )
-            .await?;
+            let complete = async {
+                let complete = built
+                    .build_path_state(layout, &repository, &snapshot, options, cancel)
+                    .await;
+                // Complete path state answers every page, so an unfinished walk
+                // is moot. After a failure the walk still serves its page.
+                if complete.is_ok() {
+                    walk.cancel();
+                }
+                complete
+            };
+            let ((), complete) = tokio::join!(early, complete);
+            let complete = complete?;
             retain_browse_indexes(
                 layout, &complete, snapshot.manifest.generation, view.layered_checkpoint(),
                 view.capsule_run_pointers(),
@@ -152,6 +213,60 @@ pub async fn ensure(
     )
     .await?;
     Ok(ready)
+}
+
+/// Attribute the default branch's first root page from the just-published graph.
+async fn root_page(
+    repository: &RemoteGitRepository,
+    indexes: &BrowseIndexes,
+    limit: usize,
+    options: RepositoryOptions,
+    cancel: &CancellationToken,
+) -> Result<Option<RootPage>, crab_remote_git::Error> {
+    let Some(head) = &repository.refs().head else {
+        return Ok(None);
+    };
+    let repository = repository
+        .with_commit_graph(indexes.commit_graph_hash(), cancel)
+        .await?;
+    // Unchanged ancient rows can walk a whole first-parent history. Past this
+    // budget the row waits for complete path state instead of delaying it.
+    let limits = OperationLimits {
+        max_duration: Duration::from_secs(60),
+        max_history_commits: 50_000,
+        max_logical_objects: 150_000,
+        max_entries: 20_000_000,
+        ..options.operation_limits()
+    };
+    let operation = repository
+        .operation_with_limits(OperationKind::DirectoryAttribution, cancel, limits)
+        .await?;
+    let result = async {
+        let snapshot = repository
+            .snapshot(&Revision::Reference(head.name.clone()), &operation)
+            .await?;
+        let page = snapshot
+            .list_directory(
+                &GitPath::root(),
+                &PageRequest::new(limit, None)?,
+                &operation,
+            )
+            .await?;
+        let Some(commits) = snapshot
+            .walk_root_entry_commits(&page.items, &operation)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(RootPage {
+            state_digest: indexes.state_digest().to_owned(),
+            commit: snapshot.commit_oid(),
+            entries: page.items,
+            commits,
+        }))
+    }
+    .await;
+    operation.finish(result).await
 }
 
 async fn publish_current(

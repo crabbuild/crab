@@ -51,25 +51,24 @@ pub(super) fn encode_layer(layer: &PathStateLayer) -> Result<EncodedLayer> {
     };
     let mut nodes = Vec::new();
     for (index, node) in layer.nodes.iter().enumerate() {
-        let rows = node
-            .children
-            .iter()
-            .map(|(name, child)| {
-                let ordinal = names
-                    .get(name.as_ref())
-                    .ok_or_else(|| corruption("missing component ordinal"))?;
-                let mut value = child.layer.to_le_bytes().to_vec();
-                value.extend_from_slice(&child.index.to_le_bytes());
-                Ok((ordinal.to_be_bytes().to_vec(), value))
-            })
-            .collect::<Result<Vec<_>>>()?;
         let mut value = node.value.unwrap_or(u32::MAX).to_le_bytes().to_vec();
         value.extend_from_slice(&node.reset.unwrap_or(u32::MAX).to_le_bytes());
-        if rows.is_empty() {
+        if node.children.is_empty() {
             value.push(0);
         } else {
             value.push(1);
-            let root = writer.tree(Kind::Children, rows)?;
+            // Each change below a wide directory copies its whole child map,
+            // so stream fixed-width rows instead of allocating two per child.
+            let rows = node.children.iter().map(|(name, child)| {
+                let ordinal = names
+                    .get(name.as_ref())
+                    .ok_or_else(|| corruption("missing component ordinal"))?;
+                let mut reference = [0; 8];
+                reference[..4].copy_from_slice(&child.layer.to_le_bytes());
+                reference[4..].copy_from_slice(&child.index.to_le_bytes());
+                Ok((ordinal.to_be_bytes(), reference))
+            });
+            let root = writer.tree_from_iter(Kind::Children, rows)?;
             paged::encode_ref(&mut value, &root);
         }
         let key = u32::try_from(index)
