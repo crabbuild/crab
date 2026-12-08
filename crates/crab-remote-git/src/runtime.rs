@@ -25,7 +25,8 @@ use crate::{
 };
 
 pub(crate) const PACK_WINDOW_BYTES: u64 = 4 * 1024;
-const PACK_WINDOWS: usize = 8;
+// Raw pack windows take this fraction of the object-cache byte budget.
+const PACK_WINDOW_SHARE: usize = 8;
 
 /// Process-wide bounds for remote Git caches and execution admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +41,9 @@ pub struct RuntimeOptions {
     pub max_pack_index_flights: usize,
     /// Maximum verified Git objects retained in memory.
     pub max_object_cache_entries: usize,
-    /// Maximum verified Git-object payload bytes retained in memory.
+    /// Maximum Git-object payload bytes retained in memory.
+    ///
+    /// An eighth holds raw 4-KiB pack windows; verified objects use the rest.
     pub max_object_cache_bytes: usize,
     /// Maximum verified pack indexes retained in memory.
     pub max_pack_index_cache_entries: usize,
@@ -294,6 +297,7 @@ pub struct RemoteGitRuntime {
     generated_pack_flight_admission: Arc<Semaphore>,
     object_cache: Mutex<BoundedLru<ObjectCacheKey, Arc<GitObject>>>,
     pack_windows: Mutex<BoundedLru<(PackIndexCacheKey, u64), bytes::Bytes>>,
+    pack_window_bytes: usize,
     pack_windows_enabled: AtomicBool,
     pack_index_cache: Mutex<BoundedLru<PackIndexCacheKey, Arc<PackIndex>>>,
     parsed_cache: Mutex<BoundedLru<ObjectCacheKey, ParsedObject>>,
@@ -402,6 +406,14 @@ impl RemoteGitRuntime {
             .saturating_mul(2);
         let resident =
             crate::resident::ResidentBudget::new(cached.saturating_add(transient), metrics.clone());
+        // Windows are carved from the object-cache budget, so the resident
+        // envelope and callers' memory sizing keep counting the same five caps.
+        let windows = if options.max_object_cache_entries == 0 {
+            0
+        } else {
+            options.max_object_cache_bytes / PACK_WINDOW_SHARE / PACK_WINDOW_BYTES as usize
+        };
+        let pack_window_bytes = windows * PACK_WINDOW_BYTES as usize;
         Self {
             options,
             metrics,
@@ -414,15 +426,11 @@ impl RemoteGitRuntime {
             )),
             object_cache: Mutex::new(BoundedLru::new(
                 options.max_object_cache_entries,
-                options.max_object_cache_bytes,
+                options.max_object_cache_bytes - pack_window_bytes,
             )),
             pack_windows_enabled: AtomicBool::new(true),
-            pack_windows: Mutex::new(BoundedLru::new(
-                options.max_object_cache_entries.min(PACK_WINDOWS),
-                options
-                    .max_object_cache_bytes
-                    .min(PACK_WINDOWS * PACK_WINDOW_BYTES as usize),
-            )),
+            pack_windows: Mutex::new(BoundedLru::new(windows, pack_window_bytes)),
+            pack_window_bytes,
             pack_index_cache: Mutex::new(BoundedLru::new(
                 options.max_pack_index_cache_entries,
                 options.max_pack_index_cache_bytes,
@@ -636,45 +644,106 @@ impl RemoteGitRuntime {
         self.object_cache.lock().await.remove(key);
     }
 
-    /// Integration tests count origin reads per object, which a shared pack
-    /// window would merge. No production caller turns windows off.
+    /// Integration tests count or gate origin reads per object, which windows
+    /// retained from earlier reads would serve. No production caller turns
+    /// windows off.
     #[doc(hidden)]
     pub fn disable_pack_windows(&self) {
         self.pack_windows_enabled.store(false, Ordering::Relaxed);
     }
 
     pub(crate) fn pack_windows_enabled(&self) -> bool {
-        self.pack_windows_enabled.load(Ordering::Relaxed)
+        self.pack_window_bytes > 0 && self.pack_windows_enabled.load(Ordering::Relaxed)
     }
 
-    pub(crate) async fn cached_pack_window(
+    /// Largest origin read whose windows are retained.
+    ///
+    /// One large entry must not displace the windows that concurrent walks share.
+    pub(crate) fn pack_window_retention(&self) -> u64 {
+        (self.pack_window_bytes / 4).max(PACK_WINDOW_BYTES as usize) as u64
+    }
+
+    /// Return `start..end` when every window it touches is cached.
+    pub(crate) async fn cached_pack_range(
         &self,
         identity: &RepositoryIdentity,
         pack_id: MerkleHash,
         start: u64,
         end: u64,
     ) -> Option<bytes::Bytes> {
-        let offset = start / PACK_WINDOW_BYTES * PACK_WINDOW_BYTES;
-        let key = (PackIndexCacheKey::new(identity, pack_id), offset);
-        let bytes = self.pack_windows.lock().await.get(&key)?;
-        let start = usize::try_from(start.checked_sub(offset)?).ok()?;
-        let end = usize::try_from(end.checked_sub(offset)?).ok()?;
-        bytes.get(start..end)?;
-        Some(bytes.slice(start..end))
+        let key = PackIndexCacheKey::new(identity, pack_id);
+        let first = start / PACK_WINDOW_BYTES * PACK_WINDOW_BYTES;
+        let windows = {
+            let mut cache = self.pack_windows.lock().await;
+            (first..end)
+                .step_by(PACK_WINDOW_BYTES as usize)
+                .map(|offset| cache.get(&(key.clone(), offset)))
+                .collect::<Option<Vec<_>>>()?
+        };
+        let relative = usize::try_from(start - first).ok()?..usize::try_from(end - first).ok()?;
+        let joined = match windows.as_slice() {
+            [window] => window.clone(),
+            // Only a pack's final window may be short; a short inner window
+            // would shift every later byte. The copy owns its reservation.
+            [inner @ .., _] => {
+                if inner
+                    .iter()
+                    .any(|window| window.len() as u64 != PACK_WINDOW_BYTES)
+                {
+                    return None;
+                }
+                let length = windows.iter().map(bytes::Bytes::len).sum();
+                let reservation = self.resident.reserve(length).ok()?;
+                reservation.bind(windows.concat().into()).ok()?
+            }
+            [] => return None,
+        };
+        joined.get(relative.clone())?;
+        Some(joined.slice(relative))
     }
 
-    pub(crate) async fn cache_pack_window(
+    /// Retain every complete window inside one length-checked origin read.
+    pub(crate) async fn cache_pack_windows(
         &self,
         identity: &RepositoryIdentity,
         pack_id: MerkleHash,
-        offset: u64,
-        bytes: bytes::Bytes,
+        pack_size: u64,
+        start: u64,
+        bytes: &bytes::Bytes,
     ) {
-        // Delta walks alternate between nearby bases and distant selected
-        // entries. Small bounded windows retain both without large overreads.
-        let key = (PackIndexCacheKey::new(identity, pack_id), offset);
-        let length = bytes.len();
-        self.pack_windows.lock().await.insert(key, bytes, length);
+        if bytes.len() as u64 > self.pack_window_retention() {
+            return;
+        }
+        let end = start + bytes.len() as u64;
+        let mut windows = Vec::new();
+        let mut offset = start.div_ceil(PACK_WINDOW_BYTES) * PACK_WINDOW_BYTES;
+        while offset < end {
+            let window_end = offset.saturating_add(PACK_WINDOW_BYTES).min(pack_size);
+            if window_end > end {
+                break;
+            }
+            let range = (offset - start) as usize..(window_end - start) as usize;
+            // A slice would pin the whole read buffer past its window's
+            // eviction, so a partial window is copied under its own reservation.
+            let window = if range.len() == bytes.len() {
+                bytes.clone()
+            } else {
+                let Ok(window) = self.resident.reserve(range.len()).and_then(|reservation| {
+                    reservation.bind(bytes::Bytes::copy_from_slice(&bytes[range]))
+                }) else {
+                    break;
+                };
+                window
+            };
+            windows.push((offset, window));
+            offset = window_end;
+        }
+        let key = PackIndexCacheKey::new(identity, pack_id);
+        let mut cache = self.pack_windows.lock().await;
+        for (offset, window) in windows {
+            let length = window.len();
+            cache.insert((key.clone(), offset), window, length);
+        }
     }
 
     pub(crate) async fn discard_pack_windows(&self) {

@@ -729,19 +729,16 @@ impl RemoteGitReader {
         // Resolve the captured physical mapping even on a cache hit. Raw cached
         // bytes are not a locator, visibility proof, or verified Git object.
         self.pack_path_range(pack_id, start, end)?;
-        let options = self.runtime.options();
-        let cache_enabled = self.runtime.pack_windows_enabled()
-            && options.max_object_cache_entries > 0
-            && options.max_object_cache_bytes >= crate::runtime::PACK_WINDOW_BYTES as usize;
-        let pack_size = self.inventory.get(pack_id).map(|pack| pack.pack_size);
+        let pack_size = self
+            .inventory
+            .get(pack_id)
+            .map(|pack| pack.pack_size)
+            .filter(|size| length > 0 && end <= *size && self.runtime.pack_windows_enabled());
         let mut window = None;
-        if cache_enabled
-            && length > 0
-            && let Some(pack_size) = pack_size.filter(|size| end <= *size)
-        {
+        if let Some(pack_size) = pack_size {
             if let Some(bytes) = self
                 .runtime
-                .cached_pack_window(&self.identity, *pack_id, start, end)
+                .cached_pack_range(&self.identity, *pack_id, start, end)
                 .await
             {
                 admission.bytes(length).await.map_err(|source| {
@@ -752,14 +749,16 @@ impl RemoteGitReader {
             }
             let window_start =
                 start / crate::runtime::PACK_WINDOW_BYTES * crate::runtime::PACK_WINDOW_BYTES;
-            let window_end = window_start
-                .saturating_add(crate::runtime::PACK_WINDOW_BYTES)
+            let window_end = end
+                .div_ceil(crate::runtime::PACK_WINDOW_BYTES)
+                .saturating_mul(crate::runtime::PACK_WINDOW_BYTES)
                 .min(pack_size);
             let window_bytes = window_end - window_start;
+            // Aligned edges let the next delta or batch read reuse neighbours.
             // Speculation must fit current I/O and memory admission. Failed
             // origin reads remain terminal; admission alone chooses the range.
-            if end <= window_end
-                && window_bytes <= maximum
+            if window_bytes <= maximum
+                && window_bytes <= self.runtime.pack_window_retention()
                 && let Ok(reservation) = self.runtime.resident.reserve(window_bytes as usize)
             {
                 window = Some((window_start, window_end, reservation));
@@ -799,9 +798,9 @@ impl RemoteGitReader {
             });
         }
         let bytes = reservation.bind(bytes)?;
-        if fetch_start != start || fetch_end != end {
+        if let Some(pack_size) = pack_size {
             self.runtime
-                .cache_pack_window(&self.identity, *pack_id, fetch_start, bytes.clone())
+                .cache_pack_windows(&self.identity, *pack_id, pack_size, fetch_start, &bytes)
                 .await;
         }
         let start = usize_limit(start - fetch_start, "pack window offset")?;
@@ -2330,8 +2329,9 @@ impl RemoteGitReader {
         budget: &OperationBudget,
         cancellation: &CancellationToken,
     ) -> Result<Bytes> {
-        // The batch planner already chose useful gaps. Reuse cached windows,
-        // but a multi-entry miss should fetch that planned range exactly.
+        // The batch planner already chose useful gaps, and dense assembly sizes
+        // its byte budget to them. A multi-entry miss fetches exactly; cached
+        // windows can still serve it, and it retains its complete windows.
         let read_ahead = range.entries.len() == 1;
         match &range.source {
             CoalescedRangeSource::Pack(pack_id) => {
@@ -5043,6 +5043,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exact_pack_reads_retain_only_their_complete_windows() {
+        let runtime = Arc::new(RemoteGitRuntime::default());
+        let (reader, pack_id, bytes) = stored_pack_reader(runtime.clone(), "repository").await;
+        let budget = OperationBudget::new(crate::OperationLimits::default(), runtime.clone());
+        let cancellation = CancellationToken::new();
+        reader
+            .read_pack_range(&pack_id, 100, 8300, &budget, &cancellation, false)
+            .await
+            .unwrap();
+        let mut reads = Vec::new();
+        for start in [5000, 50] {
+            reads.push(
+                reader
+                    .read_pack_range(&pack_id, start, start + 8, &budget, &cancellation, true)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let usage = budget.usage().await;
+        runtime.shutdown().await;
+        assert_eq!(
+            (reads, usage.amount(BudgetDimension::StorageRequests)),
+            (vec![bytes.slice(5000..5008), bytes.slice(50..58)], 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn pack_reads_across_windows_are_served_from_joined_windows() {
+        let runtime = Arc::new(RemoteGitRuntime::default());
+        let (reader, pack_id, bytes) = stored_pack_reader(runtime.clone(), "repository").await;
+        let budget = OperationBudget::new(crate::OperationLimits::default(), runtime.clone());
+        let cancellation = CancellationToken::new();
+        reader
+            .read_pack_range(&pack_id, 4090, 4110, &budget, &cancellation, true)
+            .await
+            .unwrap();
+        let joined = reader
+            .read_pack_range(&pack_id, 100, 8100, &budget, &cancellation, true)
+            .await
+            .unwrap();
+        let usage = budget.usage().await;
+        runtime.shutdown().await;
+        assert_eq!(
+            (
+                joined,
+                usage.amount(BudgetDimension::StorageRequests),
+                usage.amount(BudgetDimension::FetchedBytes)
+            ),
+            (bytes.slice(100..8100), 1, 8192 + 8000)
+        );
+    }
+
+    #[tokio::test]
+    async fn only_reads_within_the_retention_bound_keep_windows() {
+        // A 256-KiB object cache leaves 32 KiB of windows and an 8-KiB bound.
+        for (end, requests) in [(8 * 1024, 1), (12 * 1024, 2)] {
+            let options = crate::RuntimeOptions {
+                max_object_cache_bytes: 256 * 1024,
+                ..Default::default()
+            };
+            let runtime =
+                Arc::new(RemoteGitRuntime::new(options, Arc::new(crate::NoopMetrics)).unwrap());
+            let (reader, pack_id, _) = stored_pack_reader(runtime.clone(), "repository").await;
+            let budget = OperationBudget::new(crate::OperationLimits::default(), runtime.clone());
+            let cancellation = CancellationToken::new();
+            reader
+                .read_pack_range(&pack_id, 0, end, &budget, &cancellation, false)
+                .await
+                .unwrap();
+            reader
+                .read_pack_range(&pack_id, 100, 108, &budget, &cancellation, true)
+                .await
+                .unwrap();
+            let usage = budget.usage().await;
+            runtime.shutdown().await;
+            assert_eq!(
+                usage.amount(BudgetDimension::StorageRequests),
+                requests,
+                "{end}-byte read"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn embedded_coalesced_reads_reuse_pack_windows() {
         let pack_id = MerkleHash::from_hex(&"11".repeat(32)).unwrap();
         let reader = reader_with_embedded_pack_sources(&[(pack_id, 1, 100, 64)]);
@@ -5305,7 +5389,7 @@ mod tests {
             ]))
             .unwrap();
         runtime
-            .cache_pack_window(&reader.identity, pack_id, 0, corrupt)
+            .cache_pack_windows(&reader.identity, pack_id, bytes.len() as u64, 0, &corrupt)
             .await;
         let oid = gix_hash::ObjectId::from([4; 20]);
         let locator = GitObjectLocator {

@@ -2966,6 +2966,7 @@ async fn metadata_batch_concurrency_is_bounded_by_aggregate_byte_limits() {
         ..RuntimeOptions::default()
     };
     let fixture = publish_with_runtime(DeltaKind::Ref, false, options, runtime_options).await;
+    fixture.runtime.disable_pack_windows();
     let cancellation = CancellationToken::new();
     let operation = fixture
         .repository
@@ -3076,6 +3077,7 @@ async fn capped_read_checks_the_final_delta_size_and_verifies_eligible_bytes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_cold_blob_reads_are_single_flight_and_warm_reads_hit_cache() {
     let fixture = publish(DeltaKind::Ref, false, RepositoryOptions::default()).await;
+    fixture.runtime.disable_pack_windows();
     let setup_cancellation = CancellationToken::new();
     let setup_operation = fixture
         .repository
@@ -3161,6 +3163,7 @@ async fn concurrent_cold_blob_reads_are_single_flight_and_warm_reads_hit_cache()
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_blob_read_does_not_inherit_another_operations_budget_failure() {
     let fixture = publish(DeltaKind::Ref, false, RepositoryOptions::default()).await;
+    fixture.runtime.disable_pack_windows();
     let setup = fixture
         .repository
         .operation(OperationKind::Repository, &CancellationToken::new())
@@ -3435,6 +3438,7 @@ async fn batched_delta_read_reuses_a_base_verified_by_an_earlier_operation() {
 #[tokio::test(flavor = "multi_thread")]
 async fn batched_objects_materialize_selected_delta_bases_from_one_range() {
     let fixture = publish(DeltaKind::Ref, false, RepositoryOptions::default()).await;
+    fixture.runtime.disable_pack_windows();
     let cancellation = CancellationToken::new();
     let setup = fixture
         .repository
@@ -3492,6 +3496,7 @@ async fn slow_distinct_reads_never_exceed_origin_admission_bound() {
         runtime_options,
     )
     .await;
+    fixture.runtime.disable_pack_windows();
     let setup_cancellation = CancellationToken::new();
     let setup = fixture
         .repository
@@ -6189,6 +6194,7 @@ async fn storage_telemetry_counts_shared_reads_once_and_excludes_warm_hits() {
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(reads.clone()))
         .unwrap();
     let fixture = publish(DeltaKind::Ref, false, RepositoryOptions::default()).await;
+    fixture.runtime.disable_pack_windows();
     let cancellation = CancellationToken::new();
     let setup = fixture
         .repository

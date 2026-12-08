@@ -36,6 +36,8 @@ async fn prepare_at(
     path: &GitPath,
     warm_blob: bool,
 ) -> crab_remote_git::RemoteGitSnapshot {
+    // Each caller gates the blame producer on its next origin read.
+    fixture.runtime.disable_pack_windows();
     let cancel = CancellationToken::new();
     let operation = fixture
         .repository
