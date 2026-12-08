@@ -147,7 +147,7 @@ async fn execute_mutation(
                             names,
                             LEASE_TTL,
                             &cancel,
-                            |_holders, cancel| async move {
+                            |_, cancel| async move {
                                 let capture = client
                                     .0
                                     .capture_repository(&locator, readiness_options, &cancel)

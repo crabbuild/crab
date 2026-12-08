@@ -102,7 +102,7 @@ async fn fixture(
         names,
         LEASE_TTL,
         &cancel,
-        |_holders, cancel| {
+        |_, cancel| {
             let layout = &layout;
             async move {
                 let captured = client

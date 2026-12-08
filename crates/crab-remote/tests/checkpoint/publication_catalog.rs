@@ -212,7 +212,7 @@ async fn fixed_pointer_publication_and_hydration_keep_unrelated_history_cold() {
                 let reader_runtime = runtime.clone();
                 crab_remote::publication::with_leases(
                     &lease_store, &lease_layout, [target.clone()], std::time::Duration::from_secs(60), &cancel,
-                    move |_holders, cancel| async move {
+                    move |_, cancel| async move {
                         let view = open_history_view(&layout).await;
                         assert_eq!(view.pointer_catalog().await?, catalog);
                         let repository = view.git_repository_from_store(

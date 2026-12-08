@@ -277,7 +277,7 @@ pub(super) async fn import_repository(
         Vec::<String>::new(),
         std::time::Duration::from_secs(300),
         cancellation,
-        |_holders, scoped| async move {
+        |_, scoped| async move {
             let cancellation = &scoped;
             job.update(jobs::State::Running, "Cloning from Git").await?;
             // Leave the receiver's initial pack reservation available while cloning.
