@@ -211,9 +211,7 @@ pub(super) async fn execute(
                 } else if let Some(first_page) = first_page {
                     // Attribution depends on the commit and its exact rows; the
                     // page proves nothing else, so any other listing keeps 202.
-                    if snapshot.commit_oid() != first_page.commit
-                        || result.items != first_page.entries
-                    {
+                    if !first_page.answers(snapshot.commit_oid(), &result.items) {
                         return Ok(Payload::Response(
                             super::indexing(),
                             std::time::Duration::ZERO,

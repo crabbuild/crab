@@ -156,7 +156,7 @@ async fn projected_attribution_survives_force_push_rewind_with_retained_graph_re
                 identity: repo.identity.clone(),
                 runtime: Arc::clone(&server.runtime),
                 options: server.options,
-                first_page: repo.first_page.clone(),
+                probes: repo.browse_probes.clone(),
             }),
         )
         .await;
@@ -280,6 +280,7 @@ async fn push_projects_only_the_path_state_layer_it_appended() {
                 identity: repo.identity.clone(),
                 runtime: Arc::clone(&server.runtime),
                 options: server.options,
+                probes: repo.browse_probes.clone(),
             }),
         )
         .await;

@@ -400,13 +400,9 @@ pub(crate) async fn read(
         let projection_source = if matches!(action, Action::TreeAttribution) {
             // While complete attribution builds, only the default root's first
             // page can be answered early; every other request keeps the 202 contract.
-            let early = || {
-                (path.is_root()
-                    && page.after().is_none()
-                    && page.limit() == crate::repository::FIRST_PAGE_ENTRIES)
-                    .then(|| entry.first_page.current(&opened.source.journal_state_digest))
-                    .flatten()
-            };
+            let first_page_request = path.is_root()
+                && page.after().is_none()
+                && page.limit() == crate::repository::FIRST_PAGE_ENTRIES;
             if let Some(router) = server.cells() {
                 // Attribution must identify the same immutable snapshot as the
                 // directory reader, even if refs advance during this request.
@@ -436,7 +432,11 @@ pub(crate) async fn read(
                         entry
                             .schedule_maintenance(&server, MaintenanceTrigger::Repair)
                             .await?;
-                        first_page = early();
+                        first_page = if first_page_request {
+                            opened.first_page().await
+                        } else {
+                            None
+                        };
                         if first_page.is_none() {
                             return Ok(indexing());
                         }
@@ -447,7 +447,11 @@ pub(crate) async fn read(
                 entry
                     .schedule_maintenance(&server, MaintenanceTrigger::Repair)
                     .await?;
-                first_page = early();
+                first_page = if first_page_request {
+                    opened.first_page().await
+                } else {
+                    None
+                };
                 if first_page.is_none() {
                     return Ok(indexing());
                 }

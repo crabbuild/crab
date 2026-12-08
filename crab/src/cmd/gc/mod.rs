@@ -3365,6 +3365,7 @@ async fn sweep_capsule_objects(
     let path_state_descriptor_prefix = layout.repo_path("manifests/path-state-");
     let commit_graph_descriptor_prefix = layout.repo_path("manifests/commit-graph-");
     let object_index_descriptor_prefix = layout.repo_path("manifests/git-object-index-");
+    let first_page_prefix = layout.repo_path("manifests/first-page-");
     let (
         capsules,
         checkpoints,
@@ -3412,6 +3413,7 @@ async fn sweep_capsule_objects(
             key.starts_with(path_state_descriptor_prefix.as_ref())
                 || key.starts_with(commit_graph_descriptor_prefix.as_ref())
                 || key.starts_with(object_index_descriptor_prefix.as_ref())
+                || key.starts_with(first_page_prefix.as_ref())
         }))
         .collect::<Vec<_>>();
     let derived_index_keys = derived_index_objects
@@ -3575,6 +3577,10 @@ async fn mark_derived_index_objects(
             )
             .await?;
             reachable.extend(paths.into_iter().map(|path| path.to_string()));
+        }
+
+        if let Some(hash) = indexes.first_page_hash() {
+            reachable.insert(layout.bulk_manifest_path("first-page", hash).to_string());
         }
 
         if let Some(path_state_hash) = indexes.path_state_hash() {
@@ -6050,13 +6056,55 @@ mod tests {
         )
         .await
         .unwrap();
+        let page = |message: &[u8]| {
+            crab_metadata::capsule_protocol::FirstPage::new(
+                "03".repeat(20),
+                vec![crab_metadata::capsule_protocol::FirstPageEntry {
+                    path: b"file".to_vec(),
+                    oid: "04".repeat(20),
+                    mode: 0o100644,
+                    commit: 0,
+                }],
+                vec![crab_metadata::capsule_protocol::FirstPageCommit {
+                    oid: "03".repeat(20),
+                    author: b"author".to_vec(),
+                    author_seconds: 1,
+                    message: message.to_vec(),
+                }],
+            )
+            .unwrap()
+        };
+        let first_page_hash =
+            crab_metadata::capsule_protocol::store_first_page(&layout, &page(b"change"))
+                .await
+                .unwrap();
+        // Stored but never named by a record, as after a failed publication.
+        let unnamed_page_hash =
+            crab_metadata::capsule_protocol::store_first_page(&layout, &page(b"unnamed"))
+                .await
+                .unwrap();
+        let graph_ready =
+            BrowseIndexes::new(state_digest.clone(), current_graph_hash.clone(), None)
+                .unwrap()
+                .with_object_index(physical_hash.clone())
+                .unwrap();
         let mut index_etag = None;
-        for path_state in [None, Some(current_path_state_hash.clone())] {
-            let indexes =
-                BrowseIndexes::new(state_digest.clone(), current_graph_hash.clone(), path_state)
-                    .unwrap()
-                    .with_object_index(physical_hash.clone())
-                    .unwrap();
+        // Production publishes graph readiness, then the early first page, then
+        // complete path state, retaining each record before it becomes current.
+        for indexes in [
+            graph_ready.clone(),
+            graph_ready
+                .with_first_page(first_page_hash.clone())
+                .unwrap(),
+            BrowseIndexes::new(
+                state_digest.clone(),
+                current_graph_hash.clone(),
+                Some(current_path_state_hash.clone()),
+            )
+            .unwrap()
+            .with_object_index(physical_hash.clone())
+            .unwrap(),
+        ] {
             crab_metadata::capsule_protocol::retain_browse_indexes(
                 &layout,
                 &indexes,
@@ -6184,6 +6232,7 @@ mod tests {
         );
         let current_indexes = [
             layout.bulk_manifest_path("git-object-index", &physical_hash),
+            layout.bulk_manifest_path("first-page", &first_page_hash),
             physical_body,
             current_graph_descriptor.clone(),
             current_graph_layer.clone(),
@@ -6193,6 +6242,7 @@ mod tests {
         ];
         let stale_indexes = [
             layout.bulk_manifest_path("git-object-index", &stale_physical_hash),
+            layout.bulk_manifest_path("first-page", &unnamed_page_hash),
             stale_graph_descriptor.clone(),
             stale_graph_layer.clone(),
             stale_path_state_descriptor.clone(),
@@ -6293,7 +6343,7 @@ mod tests {
             );
         }
         assert_eq!(outcome.packs_deleted, 0);
-        assert_eq!(outcome.derived_index_objects_deleted, 6);
+        assert_eq!(outcome.derived_index_objects_deleted, 7);
     }
 
     #[tokio::test]

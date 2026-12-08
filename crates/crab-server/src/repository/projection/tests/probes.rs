@@ -57,7 +57,7 @@ async fn unchanged_projection_reconciliation_does_not_publish_a_mutation() {
         identity: repository.identity.clone(),
         runtime: Arc::clone(&server.runtime),
         options: server.options,
-        first_page: repository.first_page.clone(),
+        probes: repository.browse_probes.clone(),
     };
     reconcile(&repository.layout, context(), &server.cancellation)
         .await
@@ -282,7 +282,7 @@ async fn contended_generation_owner_cannot_prove_completed_maintenance() {
             identity: repository.identity.clone(),
             runtime: Arc::clone(&server.runtime),
             options: server.options,
-            first_page: repository.first_page.clone(),
+            probes: repository.browse_probes.clone(),
         }),
     )
     .await

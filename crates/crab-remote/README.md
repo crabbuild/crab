@@ -5,11 +5,14 @@ snapshot under renewed generation ownership and GC fences, reuses the shared
 Git index builders, and publishes `v2/browse-indexes` only after checking a fresh
 root and visible ref positions. Conditional record publication cannot overwrite
 a newer maintenance result; readers independently reject a stale binding.
-Given a `FirstPage` request, a pass without reusable path state also attributes
-the default branch's first root page under its own 60-second, 50,000-commit
-budget. The walk runs beside path state and hands the page to the caller once
-proven; completed path state cancels an unfinished walk. A failed or unprovable
-walk only logs; complete attribution proceeds unchanged.
+Given `FirstPage`, a pass without reusable path state also attributes the
+default branch's first root page under its own 60-second, 50,000-commit budget.
+The walk runs beside path state. Once every row is proven, the pass stores the
+page under its content hash, retains and then publishes a record that names it,
+calls `published` so the caller's readers stop reusing older probes, and hands
+the newer CAS token to the complete publication, whose record names no page. A resumed pass for the same capture keeps the published page;
+completed path state cancels an unfinished walk. A failed or unprovable walk, or a
+failed page publication, only logs; complete attribution proceeds unchanged.
 
 Physical OID and pack-offset pages are built from authenticated complete source sidecars,
 verified in full before readiness, and carried through final path publication.
