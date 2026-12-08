@@ -70,6 +70,7 @@ pub(crate) struct ProjectionContext {
     pub(crate) identity: RepositoryIdentity,
     pub(crate) runtime: Arc<RemoteGitRuntime>,
     pub(crate) options: RepositoryOptions,
+    pub(crate) first_page: crate::repository::FirstPageSlot,
 }
 
 pub(crate) async fn run(
@@ -97,12 +98,18 @@ pub(crate) async fn run(
             && !cancel.is_cancelled()
             && let Some(projection) = projection
         {
+            let first_page = projection.first_page.clone();
+            let publish = |page| first_page.publish(page);
             let indexed = crab_remote::browse_indexes::ensure(
                 &layout,
                 &projection.identity,
                 Arc::clone(&projection.runtime),
                 projection.options,
                 CHECKPOINT_BYTES,
+                Some(crab_remote::browse_indexes::FirstPage {
+                    limit: crate::repository::FIRST_PAGE_ENTRIES,
+                    publish: &publish,
+                }),
                 &cancel,
             )
             .await;
@@ -110,6 +117,10 @@ pub(crate) async fn run(
                 return Err(Error::Cancelled);
             }
             let indexed = indexed?;
+            if indexed.is_some() {
+                // Complete path state now serves every page of this capture.
+                first_page.clear();
+            }
             let repository_id = projection.repository_id;
             let reconciled = async {
                 if projection.client.is_some() {

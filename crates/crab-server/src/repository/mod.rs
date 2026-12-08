@@ -24,6 +24,46 @@ use uuid::Uuid;
 pub(crate) mod access;
 pub(crate) mod catalog;
 pub(crate) const BROWSE_PROBE_INTERVAL: Duration = Duration::from_secs(2);
+/// Entries in the browser's first directory request, the only early-attributed page.
+pub(crate) const FIRST_PAGE_ENTRIES: usize = 100;
+
+/// Exact default-branch root page proven before complete path state.
+///
+/// Process-local and bounded to one page per repository. Maintenance replaces
+/// it for each capture built from scratch and clears it once path state completes.
+#[derive(Clone, Default)]
+pub(crate) struct FirstPageSlot(
+    Arc<std::sync::RwLock<Option<Arc<crab_remote::browse_indexes::RootPage>>>>,
+);
+
+impl FirstPageSlot {
+    pub(crate) fn publish(&self, page: crab_remote::browse_indexes::RootPage) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(page));
+    }
+
+    /// Return the page computed for this exact capture, if any.
+    pub(crate) fn current(
+        &self,
+        state_digest: &str,
+    ) -> Option<Arc<crab_remote::browse_indexes::RootPage>> {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|page| page.state_digest == state_digest)
+            .cloned()
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+}
 
 pub(crate) struct Repository {
     pub(crate) id: Uuid,
@@ -51,6 +91,7 @@ pub(crate) struct Repository {
     /// change installs a new repository object, so its followers start over.
     pub(crate) code_index_source: Mutex<Option<String>>,
     pub(crate) dataset_source: Mutex<Option<String>>,
+    pub(crate) first_page: FirstPageSlot,
     maintenance: Mutex<MaintenanceState>,
     pub(crate) integrity: crate::integrity::Status,
 }
@@ -163,6 +204,7 @@ impl Repository {
             projection_source: Mutex::new(None),
             code_index_source: Mutex::new(None),
             dataset_source: Mutex::new(None),
+            first_page: FirstPageSlot::default(),
             maintenance: Mutex::new(MaintenanceState::default()),
             integrity: crate::integrity::Status::default(),
         }
@@ -273,6 +315,7 @@ impl Repository {
                     identity: self.identity.clone(),
                     runtime: Arc::clone(&server.runtime),
                     options: server.options,
+                    first_page: self.first_page.clone(),
                 }),
             ))),
         };

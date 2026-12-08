@@ -57,7 +57,7 @@ impl OperationContext {
         Ok(())
     }
 
-    async fn read_comparison_trees(
+    pub(crate) async fn read_comparison_trees(
         &self,
         oids: BTreeSet<ObjectId>,
     ) -> Result<HashMap<ObjectId, SharedTree>> {

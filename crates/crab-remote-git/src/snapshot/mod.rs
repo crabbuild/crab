@@ -3,6 +3,7 @@ mod blame;
 mod history;
 mod membership;
 mod merge_base;
+mod root_attribution;
 pub use blame::SharedBlame;
 pub use membership::CommitMembership;
 

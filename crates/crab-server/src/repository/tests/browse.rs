@@ -155,6 +155,7 @@ async fn projected_attribution_survives_force_push_rewind_with_retained_graph_re
                 identity: repo.identity.clone(),
                 runtime: Arc::clone(&server.runtime),
                 options: server.options,
+                first_page: repo.first_page.clone(),
             }),
         )
         .await;
@@ -277,6 +278,7 @@ async fn capsule_merge_and_nested_tag_preserve_graph_and_first_parent_attributio
         Arc::clone(&server.runtime),
         server.options,
         2 * 1024 * 1024 * 1024,
+        None,
         &CancellationToken::new(),
     )
     .await
@@ -367,6 +369,7 @@ async fn graph_publication_survives_failed_attribution_and_reader_restart() {
         Arc::clone(&first_runtime),
         server.options,
         2 * 1024 * 1024 * 1024,
+        None,
         &CancellationToken::new(),
     )
     .await;
@@ -436,6 +439,7 @@ async fn graph_publication_survives_failed_attribution_and_reader_restart() {
         Arc::clone(&server.runtime),
         server.options,
         2 * 1024 * 1024 * 1024,
+        None,
         &CancellationToken::new(),
     )
     .await
@@ -487,6 +491,7 @@ async fn reusable_complete_prefix_repairs_a_corrupt_successor_checkpoint() {
         Arc::clone(&server.runtime),
         server.options,
         2 * 1024 * 1024 * 1024,
+        None,
         &CancellationToken::new(),
     )
     .await
@@ -529,6 +534,7 @@ async fn reusable_complete_prefix_repairs_a_corrupt_successor_checkpoint() {
         Arc::clone(&server.runtime),
         server.options,
         2 * 1024 * 1024 * 1024,
+        None,
         &CancellationToken::new(),
     )
     .await;
@@ -563,6 +569,7 @@ async fn retired_attribution_semantics_rebuild_completion_and_checkpoint() {
                 Arc::clone(&server.runtime),
                 server.options,
                 2 * 1024 * 1024 * 1024,
+                None,
                 &server.cancellation,
             )
         };
@@ -676,6 +683,7 @@ async fn attribution_restart_reuses_the_verified_thirty_two_commit_checkpoint() 
         Arc::clone(&server.runtime),
         server.options,
         2 * 1024 * 1024 * 1024,
+        None,
         &CancellationToken::new(),
     )
     .await
@@ -793,6 +801,7 @@ async fn superseded_partial_graph_does_not_authorize_retained_history() {
         Arc::clone(&server.runtime),
         server.options,
         2 * 1024 * 1024 * 1024,
+        None,
         &CancellationToken::new(),
     )
     .await
@@ -847,6 +856,7 @@ async fn unchanged_projection_probe_reuses_its_verified_descriptor() {
             Arc::clone(&server.runtime),
             server.options,
             2 * 1024 * 1024 * 1024,
+            None,
             &CancellationToken::new(),
         )
         .await
@@ -989,9 +999,10 @@ async fn source_probe_cancels_a_pending_cold_control_read() {
 }
 
 #[derive(Debug)]
-struct BrowseFaultStore {
+pub(super) struct BrowseFaultStore {
     inner: Arc<dyn object_store::ObjectStore>,
     body_reads: AtomicUsize,
+    read_paths: std::sync::Mutex<Vec<String>>,
     lists: AtomicUsize,
     blocked: std::sync::Mutex<std::collections::BTreeSet<String>>,
     parked: std::sync::Mutex<Option<(String, Arc<tokio::sync::Notify>)>>,
@@ -999,10 +1010,11 @@ struct BrowseFaultStore {
 }
 
 impl BrowseFaultStore {
-    fn new(inner: Arc<dyn object_store::ObjectStore>) -> Self {
+    pub(super) fn new(inner: Arc<dyn object_store::ObjectStore>) -> Self {
         Self {
             inner,
             body_reads: AtomicUsize::new(0),
+            read_paths: Default::default(),
             lists: AtomicUsize::new(0),
             blocked: Default::default(),
             parked: Default::default(),
@@ -1010,11 +1022,11 @@ impl BrowseFaultStore {
         }
     }
 
-    fn block_body_reads_for(&self, path: &ObjectPath) {
+    pub(super) fn block_body_reads_for(&self, path: &ObjectPath) {
         self.blocked.lock().unwrap().insert(path.to_string());
     }
 
-    fn unblock_body_reads_for(&self, path: &ObjectPath) {
+    pub(super) fn unblock_body_reads_for(&self, path: &ObjectPath) {
         self.blocked.lock().unwrap().remove(path.as_ref());
     }
 
@@ -1029,13 +1041,19 @@ impl BrowseFaultStore {
         self.resume.notify_one();
     }
 
-    fn reset(&self) {
+    pub(super) fn reset(&self) {
         self.body_reads.store(0, Ordering::Relaxed);
+        self.read_paths.lock().unwrap().clear();
         self.lists.store(0, Ordering::Relaxed);
     }
 
     fn body_requests(&self) -> usize {
         self.body_reads.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn body_reads_containing(&self, needle: &str) -> usize {
+        let paths = self.read_paths.lock().unwrap();
+        paths.iter().filter(|path| path.contains(needle)).count()
     }
 
     fn list_requests(&self) -> usize {
@@ -1075,6 +1093,7 @@ impl object_store::ObjectStore for BrowseFaultStore {
     ) -> object_store::Result<object_store::GetResult> {
         if !options.head {
             self.body_reads.fetch_add(1, Ordering::Relaxed);
+            self.read_paths.lock().unwrap().push(path.to_string());
             // Release the synchronous guard before awaiting the real provider.
             let blocked = self.blocked.lock().unwrap().contains(path.as_ref());
             if blocked {

@@ -613,6 +613,7 @@ These are the cross-path rules. Read them before changing any owner above.
 - Collection seals retired epochs. It deletes bounded child/node ranges before deleting their checkpoint.
 - Never revive a collecting epoch. Never replace collection with a full attribution-graph traversal.
 - Unchanged-source reconciliation remains read-only while pending cleanup resumes.
+- Before path state, `tree-attribution` answers only the default root's first page from `Repository::first_page`. Serve it only for the same capture digest, commit and exact rows; everything else stays 202. Maintenance clears it once path state completes.
 - Repository code searches bind the UUID, commit, and query filters.
 - Keep unknown evidence under negation. Apply trigram pruning only to byte runs required by every match, after parsing flags and Unicode case folding.
 - The indexed reader bounds path rows for Boolean and regex queries.
