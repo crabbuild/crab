@@ -212,23 +212,23 @@ impl CapsuleVisibilityReader {
             .ok_or_else(|| corrupt("visibility source span overflows"))?;
         // Bulk transitions share encoded pool blocks with point proofs. Reusing
         // transport bytes must still pass the full section hash and decoder below.
-        let bytes = self
+        let delta = self
             .cache
-            .read_range(store, &self.path, self.offset..end, self.maximum)
+            .read_verified(store, &self.path, self.offset..end, self.maximum, |bytes| {
+                let hash = self.hash.clone();
+                let descriptor = self.descriptor.clone();
+                crate::capsule_protocol::decode::run(move || {
+                    if blake3::hash(&bytes).to_hex().as_str() != hash
+                        || Descriptor::decode(&bytes)? != descriptor
+                    {
+                        return Err(corrupt(
+                            "visibility section differs from its captured descriptor",
+                        ));
+                    }
+                    CapsuleVisibilityDelta::decode(&bytes).map(std::sync::Arc::new)
+                })
+            })
             .await?;
-        let hash = self.hash.clone();
-        let descriptor = self.descriptor.clone();
-        let delta = crate::capsule_protocol::decode::run(move || {
-            if blake3::hash(&bytes).to_hex().as_str() != hash
-                || Descriptor::decode(&bytes)? != descriptor
-            {
-                return Err(corrupt(
-                    "visibility section differs from its captured descriptor",
-                ));
-            }
-            CapsuleVisibilityDelta::decode(&bytes).map(std::sync::Arc::new)
-        })
-        .await?;
         Ok(self.complete.get_or_init(|| delta).clone())
     }
 

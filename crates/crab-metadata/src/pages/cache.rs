@@ -383,21 +383,17 @@ impl PageCache {
             return Ok(page);
         }
         // Page-call admission remains with the owning query.
-        let bytes = self
-            .read_range(
+        let page = self
+            .read_verified(
                 store,
                 path,
                 offset..offset + u64::from(reference.bytes),
                 u64::MAX,
+                |bytes| async move {
+                    decode(&bytes, reference, kind, source_bytes, path.as_ref()).map(Arc::new)
+                },
             )
             .await?;
-        let page = Arc::new(decode(
-            &bytes,
-            reference,
-            kind,
-            source_bytes,
-            path.as_ref(),
-        )?);
         self.remember_page(key, reference, kind, page)
     }
 
@@ -468,74 +464,138 @@ impl PageCache {
         Ok(page)
     }
 
-    pub(crate) async fn read_range(
+    /// Read and verify one authenticated range.
+    ///
+    /// Service stores retain verified origin ranges for later captures.
+    pub(crate) async fn read_verified<T, F, Fut>(
         &self,
         store: &Store,
         path: &object_store::path::Path,
         range: std::ops::Range<u64>,
         maximum: u64,
-    ) -> Result<bytes::Bytes> {
-        let length = range
-            .end
-            .checked_sub(range.start)
-            .filter(|length| *length <= maximum)
-            .ok_or_else(|| corruption("metadata range exceeds its byte limit"))?;
-        if let Some((offset, body)) = &self.prefetched {
-            // An immutable prefetch is the entire verification source. A bad
-            // reference cannot mix an origin page into an edge attempt.
-            let start = range
-                .start
-                .checked_sub(*offset)
-                .filter(|start| *start <= body.len() as u64 && length <= body.len() as u64 - *start)
-                .ok_or_else(|| corruption("metadata range is outside the prefetched region"))?;
-            return Ok(body.slice(start as usize..(start + length) as usize));
-        }
-        let blocks = self.blocks(range.clone());
-        let expanded = blocks
-            .first()
-            .zip(blocks.last())
-            .map_or(0, |(first, last)| last.end - first.start);
-        // Tight bulk budgets retain exact reads; read-ahead never expands the
-        // caller's admission. Warm blocks use the same planning rule as cold ones.
-        if !self
-            .read_ahead
-            .as_ref()
-            .is_some_and(|region| region.start <= range.start && range.end <= region.end)
-            || expanded > maximum
+        verify: F,
+    ) -> Result<T>
+    where
+        F: Fn(bytes::Bytes) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        range_length(&range, maximum)?;
+        if let Some(value) = self
+            .reuse_verified(store, path, range.clone(), &verify)
+            .await?
         {
-            return Ok(store.range_get(path, range).await?);
+            return Ok(value);
         }
-        // Cold bulk scans use one transfer without evicting point proofs.
-        // Pin complete warm spans so concurrent eviction cannot manufacture I/O.
-        let warm = if length > READ_AHEAD_BYTES {
-            let cache = self.state()?;
-            blocks
-                .iter()
-                .map(|block| cache.blocks.get(&block.start).cloned())
-                .collect::<Option<Vec<_>>>()
-        } else {
-            None
-        };
-        if length > READ_AHEAD_BYTES && warm.is_none() {
-            return Ok(store.range_get(path, range).await?);
+        let bytes = self.read_range(store, path, range.clone(), maximum).await?;
+        self.verify_and_retain(store, path, range, bytes, &verify)
+            .await
+    }
+
+    // A prefetched body already holds this capture's bytes and may come from an
+    // edge, so it neither consults nor feeds service-store retention.
+    async fn reuse_verified<T, F, Fut>(
+        &self,
+        store: &Store,
+        path: &object_store::path::Path,
+        range: std::ops::Range<u64>,
+        verify: &F,
+    ) -> Result<Option<T>>
+    where
+        F: Fn(bytes::Bytes) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        if self.prefetched.is_some() {
+            return Ok(None);
         }
-        let capacity = usize::try_from(length)
-            .map_err(|_| corruption("metadata range length cannot be represented"))?;
-        let mut bytes = Vec::with_capacity(capacity);
-        for (index, block) in blocks.into_iter().enumerate() {
-            let body = match warm.as_ref().and_then(|bodies| bodies.get(index)) {
-                Some(body) => body.clone(),
-                None => self.read_block(store, path, block.clone()).await?,
+        store.reuse_verified(path, range, verify).await
+    }
+
+    async fn verify_and_retain<T, F, Fut>(
+        &self,
+        store: &Store,
+        path: &object_store::path::Path,
+        range: std::ops::Range<u64>,
+        bytes: bytes::Bytes,
+        verify: &F,
+    ) -> Result<T>
+    where
+        F: Fn(bytes::Bytes) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        if self.prefetched.is_some() {
+            return verify(bytes).await;
+        }
+        store.verify_and_retain(path, range, bytes, verify).await
+    }
+
+    pub(crate) fn read_range<'a>(
+        &'a self,
+        store: &'a Store,
+        path: &'a object_store::path::Path,
+        range: std::ops::Range<u64>,
+        maximum: u64,
+    ) -> futures_util::future::BoxFuture<'a, Result<bytes::Bytes>> {
+        // Page queries nest under catalog capture and run admission. Boxing the
+        // transport keeps every caller's Send proof within the compiler's depth.
+        Box::pin(async move {
+            let length = range_length(&range, maximum)?;
+            if let Some((offset, body)) = &self.prefetched {
+                // An immutable prefetch is the entire verification source. A bad
+                // reference cannot mix an origin page into an edge attempt.
+                let start = range
+                    .start
+                    .checked_sub(*offset)
+                    .filter(|start| {
+                        *start <= body.len() as u64 && length <= body.len() as u64 - *start
+                    })
+                    .ok_or_else(|| corruption("metadata range is outside the prefetched region"))?;
+                return Ok(body.slice(start as usize..(start + length) as usize));
+            }
+            let blocks = self.blocks(range.clone());
+            let expanded = blocks
+                .first()
+                .zip(blocks.last())
+                .map_or(0, |(first, last)| last.end - first.start);
+            // Tight bulk budgets retain exact reads; read-ahead never expands the
+            // caller's admission. Warm blocks use the same planning rule as cold ones.
+            if !self
+                .read_ahead
+                .as_ref()
+                .is_some_and(|region| region.start <= range.start && range.end <= region.end)
+                || expanded > maximum
+            {
+                return Ok(store.range_get(path, range).await?);
+            }
+            // Cold bulk scans use one transfer without evicting point proofs.
+            // Pin complete warm spans so concurrent eviction cannot manufacture I/O.
+            let warm = if length > READ_AHEAD_BYTES {
+                let cache = self.state()?;
+                blocks
+                    .iter()
+                    .map(|block| cache.blocks.get(&block.start).cloned())
+                    .collect::<Option<Vec<_>>>()
+            } else {
+                None
             };
-            let start = range.start.max(block.start) - block.start;
-            let end = range.end.min(block.end) - block.start;
-            bytes.extend_from_slice(
-                body.get(start as usize..end as usize).ok_or_else(|| {
-                    corruption("metadata read-ahead block does not cover its range")
-                })?,
-            );
-        }
-        Ok(bytes.into())
+            if length > READ_AHEAD_BYTES && warm.is_none() {
+                return Ok(store.range_get(path, range).await?);
+            }
+            let capacity = usize::try_from(length)
+                .map_err(|_| corruption("metadata range length cannot be represented"))?;
+            let mut bytes = Vec::with_capacity(capacity);
+            for (index, block) in blocks.into_iter().enumerate() {
+                let body = match warm.as_ref().and_then(|bodies| bodies.get(index)) {
+                    Some(body) => body.clone(),
+                    None => self.read_block(store, path, block.clone()).await?,
+                };
+                let start = range.start.max(block.start) - block.start;
+                let end = range.end.min(block.end) - block.start;
+                bytes.extend_from_slice(body.get(start as usize..end as usize).ok_or_else(
+                    || corruption("metadata read-ahead block does not cover its range"),
+                )?);
+            }
+            Ok(bytes.into())
+        })
     }
 
     async fn read_block(
@@ -580,6 +640,14 @@ impl PageCache {
         }
         Ok(())
     }
+}
+
+fn range_length(range: &std::ops::Range<u64>, maximum: u64) -> Result<u64> {
+    range
+        .end
+        .checked_sub(range.start)
+        .filter(|length| *length <= maximum)
+        .ok_or_else(|| corruption("metadata range exceeds its byte limit"))
 }
 
 fn block_weight(body: &bytes::Bytes) -> usize {

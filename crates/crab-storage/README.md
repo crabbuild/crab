@@ -119,6 +119,15 @@ read or staging routes disable that proof: a routed child can otherwise make
 LIST and GET observe different stores with coincident ETags. Disjoint payload
 routes and admission/observation wrappers preserve the prefix's proof.
 
+`Store::with_verified_read_cache` attaches a bounded, process-local
+`VerifiedReadCache` that clones share. Origin `read_verified` reads,
+`read_retained`, and caller-paired `reuse_verified`/`verify_and_retain` key
+entries by store instance, bound transport target, path and exact range of at
+most 64 KiB. Routed and staged prefixes are never retained. Every hit runs the
+caller's verifier again; a rejected hit is dropped and the origin answers.
+Retained bytes can outlive the origin object, so strict presence proofs use
+`without_cdn_route`, which drops both edge routes and retention.
+
 Signed-range acceleration is used only when no object-store read wrapper is
 required. Routed reads, caller admission/cancellation, and lifecycle observers
 keep the canonical transport path; direct HTTP must not bypass their policy or
@@ -284,7 +293,8 @@ fields only to the provider construction boundary.
 - Metadata schemas and indexes belong to
   [`crab-metadata`](../crab-metadata/README.md).
 - Caching belongs to [`crab-cache-store`](../crab-cache-store/README.md), which wraps
-  this facade without changing origin semantics.
+  this facade without changing origin semantics. The facade itself keeps only
+  caller-attached, bounded retention of verified immutable reads.
 - `Store::flush_staged_writes` is the publication barrier for protected pushes;
   finalizers must wait for it before committing metadata.
 

@@ -1,14 +1,18 @@
 use crab_git::url::{ObjectUrl, UrlForm};
 use crab_storage::{
     StaticEnvStoreTarget, StaticEnvStoreTargetSelection, StaticEnvStoreUrlForm,
-    StaticEnvStoreUrlParts, StorageProviderKind, Store, StoreLayout, build_static_env_s3_store,
-    build_static_env_target_store, static_env_target_selection_for_provider,
+    StaticEnvStoreUrlParts, StorageProviderKind, Store, StoreLayout, VerifiedReadCache,
+    build_static_env_s3_store, build_static_env_target_store,
+    static_env_target_selection_for_provider,
 };
 
 use crate::{Error, Result, StorageConfig};
 
 pub(crate) const POLICY_LEASE_RESOURCE: &str = "branch-rulesets";
 pub(crate) const POLICY_LEASE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+// Every repository capture re-reads unchanged immutable capsule controls and
+// pages. One process-wide bound lets later captures reuse verified bytes.
+const VERIFIED_READ_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct StorageRoot {
@@ -50,7 +54,8 @@ impl StorageRoot {
             ) => build_static_env_s3_store(bucket, region)?,
             (_, None) => build_static_env_target_store(selection.target)?,
             (_, Some(_)) => return Err(Error::Config("storage.region is only supported for S3")),
-        };
+        }
+        .with_verified_read_cache(VerifiedReadCache::new(VERIFIED_READ_CACHE_BYTES));
         let identity = store.bucket_identity();
         let provider = match identity.cloud {
             StorageProviderKind::S3 => "s3",

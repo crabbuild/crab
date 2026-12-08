@@ -44,8 +44,11 @@ impl PageCache {
             let mut pages = Vec::new();
             let mut cold = Vec::new();
             for (reference, positions) in std::mem::take(&mut pending) {
-                let offset = source.start + reference.offset;
-                match self.cached_page((layer, offset), &reference, kind)? {
+                let key = (layer, source.start + reference.offset);
+                match self
+                    .warm_page(store, path, key, source_bytes, &reference, kind)
+                    .await?
+                {
                     Some(page) => pages.push((page, positions)),
                     None => cold.push((reference, positions)),
                 }
@@ -111,6 +114,30 @@ impl PageCache {
         Ok(results)
     }
 
+    // Pages an earlier capture verified through the same service store never
+    // join a cold transfer.
+    async fn warm_page(
+        &self,
+        store: &Store,
+        path: &object_store::path::Path,
+        key: (usize, u64),
+        source_bytes: u64,
+        reference: &PageRef,
+        kind: Kind,
+    ) -> Result<Option<Arc<Page>>> {
+        if let Some(page) = self.cached_page(key, reference, kind)? {
+            return Ok(Some(page));
+        }
+        let verify = |bytes: bytes::Bytes| async move {
+            decode(&bytes, reference, kind, source_bytes, path.as_ref()).map(Arc::new)
+        };
+        let range = key.1..key.1 + u64::from(reference.bytes);
+        match self.reuse_verified(store, path, range, &verify).await? {
+            Some(page) => self.remember_page(key, reference, kind, page).map(Some),
+            None => Ok(None),
+        }
+    }
+
     async fn fetch_pages(
         &self,
         store: &Store,
@@ -118,16 +145,8 @@ impl PageCache {
         layer: usize,
         source: std::ops::Range<u64>,
         kind: Kind,
-        mut group: LookupGroup,
+        group: LookupGroup,
     ) -> Result<Vec<(Arc<Page>, Vec<usize>)>> {
-        if group.pages.len() == 1
-            && let Some((reference, positions)) = group.pages.pop()
-        {
-            let page = self
-                .fetch(store, path, layer, source, &reference, kind)
-                .await?;
-            return Ok(vec![(page, positions)]);
-        }
         // Only adjacent requested pages share a transfer. Every page retains
         // its own authenticated reference, admission and cache ownership.
         let start = source
@@ -142,6 +161,7 @@ impl PageCache {
         if bytes.len() as u64 != end - start {
             return Err(corruption("metadata page group length mismatch"));
         }
+        let source_bytes = source.end - source.start;
         let mut pages = Vec::with_capacity(group.pages.len());
         for (reference, positions) in group.pages {
             let offset = reference.offset - group.range.start;
@@ -152,16 +172,18 @@ impl PageCache {
                 .ok_or_else(|| corruption("page group length overflows"))?;
             let body = bytes
                 .get(start..end)
+                .map(|body| bytes.slice_ref(body))
                 .ok_or_else(|| corruption("page group does not cover its member"))?;
-            let page = Arc::new(decode(
-                body,
-                &reference,
-                kind,
-                source.end - source.start,
-                path.as_ref(),
-            )?);
+            let reference = &reference;
+            let verify = |bytes: bytes::Bytes| async move {
+                decode(&bytes, reference, kind, source_bytes, path.as_ref()).map(Arc::new)
+            };
             let key = (layer, source.start + reference.offset);
-            let page = self.remember_page(key, &reference, kind, page)?;
+            let range = key.1..key.1 + u64::from(reference.bytes);
+            let page = self
+                .verify_and_retain(store, path, range, body, &verify)
+                .await?;
+            let page = self.remember_page(key, reference, kind, page)?;
             pages.push((page, positions));
         }
         Ok(pages)

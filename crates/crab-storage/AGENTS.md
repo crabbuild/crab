@@ -67,6 +67,13 @@ dependency source before asserting provider behavior.
 - Logical bucket identity and credential-free transport target identity serve different consumers; do not derive the latter from display text.
   Source: `crates/crab-storage/src/identity.rs`.
 
+- Verified read retention binds bytes to the store instance, transport target,
+  path and exact range; routed or staged prefixes, CDN routes and
+  `without_cdn_route` stores never reuse it. Hits run the verifier again and a
+  rejected hit is dropped. Pass only this store's origin bytes to
+  `verify_and_retain`. Source and inline tests:
+  `crates/crab-storage/src/store/verified_cache.rs`.
+
 - Explicit CDN diagnostics use only admitted immutable read forms. They
   prove both edge reads against a bounded, verified native object before
   checking mutable-root denial with the same viewer. Only the diagnostic
