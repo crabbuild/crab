@@ -819,7 +819,7 @@ pub(super) async fn publish_updates(
         names,
         LEASE_TTL,
         cancel,
-        move |_holders, cancel| async move {
+        move |writers, cancel| async move {
             let options =
                 crate::git::receive::repository_options(server).map_err(ImportError::Setup)?;
             let (mut view, mut reader) = repository
@@ -979,7 +979,7 @@ pub(super) async fn publish_updates(
             if cancel.is_cancelled() {
                 return Err(ImportError::Cancelled);
             }
-            let authorize = fence.map(|fence| fence.authorizer(server, repository));
+            let authorize = fence.map(|fence| fence.authorizer(server, repository, &writers));
             match indexed {
                 Some((pack, hasher, prefix, staged, path)) => {
                     let run = run(&transaction, staged, pack, hasher, sections)?;
@@ -1054,7 +1054,7 @@ pub(super) async fn follow_head(
         [head.to_owned()],
         LEASE_TTL,
         cancel,
-        |_holders, cancel| async move {
+        |writers, cancel| async move {
             // Default-branch rulesets match HEAD; serialize with their edits.
             crate::repository::settings::with_ruleset_lease(
                 server,
@@ -1072,6 +1072,7 @@ pub(super) async fn follow_head(
                         server,
                         repository,
                         fence,
+                        &writers,
                         view.root_snapshot().clone(),
                         crate::cells::repository::git_publication::Head {
                             expected: view.head().to_owned(),

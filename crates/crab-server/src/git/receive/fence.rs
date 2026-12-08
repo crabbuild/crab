@@ -1,5 +1,6 @@
 use crab_coordination::PublicationPin;
 use crab_metadata::capsule_protocol::{prepare_capsule_plan, publish_capsule_plan_repair_receipt};
+use crab_remote::publication::GcWriters;
 use crab_write::capsule_protocol::{
     PublicationDecision, RootSnapshot, coordinated_transaction, materialize_coordinated_repair,
     open_root, retarget_head,
@@ -56,16 +57,28 @@ impl Fence {
         &'a self,
         server: &'a Server,
         repo: &'a Repository,
+        writers: &'a GcWriters,
     ) -> Box<PublicationDecision<'a>> {
         Box::new(move |capsule| {
-            Box::pin(self.decide(server, repo, git_publication::Update::Capsule(capsule)))
+            Box::pin(self.decide(
+                server,
+                repo,
+                writers,
+                git_publication::Update::Capsule(capsule),
+            ))
         })
     }
 
+    /// Pin this attempt, then ask the Repository Cell to decide it.
+    ///
+    /// `writers` must be the admission of the lease scope publishing to `repo`.
+    /// Renewal after each pin proves that admission was still live, so no sweep
+    /// can pass the scope without seeing the pin.
     pub(crate) async fn decide(
         &self,
         server: &Server,
         repo: &Repository,
+        writers: &GcWriters,
         update: git_publication::Update,
     ) -> crab_write::Result<bool> {
         let client = server
@@ -73,20 +86,8 @@ impl Fence {
             .ok_or_else(|| authority(CellError::Unavailable))?;
         let pin = self.pin(repo);
         let identity = crate::app::mutation_identity().map_err(authority)?;
-        let cancel = server.cancellation.child_token();
-        let leases = crab_remote::publication::acquire_leases(
-            &repo.store,
-            &repo.layout,
-            std::iter::empty(),
-            crab_remote::publication::LeaseOptions::renewing(TTL),
-            &cancel,
-        )
-        .await
-        .map_err(authority)?;
-        let pinned = leases.pin_publication(pin).await;
-        if let Err(error) = pinned {
+        if let Err(error) = writers.pin_publication(pin).await {
             retire_fenced_pin(repo, pin).await;
-            leases.release().await;
             return Err(authority(error));
         }
         let result = client
@@ -101,9 +102,8 @@ impl Fence {
                     materialized: false,
                 },
             )
-            .await;
-        leases.release().await;
-        let result = result.map_err(authority)?;
+            .await
+            .map_err(authority)?;
         if !result.output {
             retire_fenced_pin(repo, pin).await;
         }
@@ -169,6 +169,7 @@ pub(crate) async fn retarget(
     server: &Server,
     repo: &Repository,
     fence: Option<&Fence>,
+    writers: &GcWriters,
     base: RootSnapshot,
     change: git_publication::Head,
 ) -> crab_write::Result<()> {
@@ -178,7 +179,12 @@ pub(crate) async fn retarget(
     });
     if let Some(fence) = &fence
         && !fence
-            .decide(server, repo, git_publication::Update::Head(change.clone()))
+            .decide(
+                server,
+                repo,
+                writers,
+                git_publication::Update::Head(change.clone()),
+            )
             .await?
     {
         return Err(crab_write::WriteError::Cancelled);

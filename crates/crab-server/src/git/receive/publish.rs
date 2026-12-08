@@ -9,7 +9,7 @@ use crab_coordination::LFS_LOCKS_RESOURCE;
 use crab_git::receive_wire;
 use crab_lfs::LfsLockManager;
 use crab_read::{dependency_proof::DependencyProofLimits, pointer_proof::PointerProofLimits};
-use crab_remote::publication::LeaseOptions;
+use crab_remote::publication::{GcWriters, LeaseOptions};
 use crab_remote_git::RepositoryOptions;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
@@ -350,7 +350,7 @@ pub(crate) async fn publish_default_branch(
         [branch.to_owned()],
         TTL,
         cancel,
-        move |_holders, cancel| {
+        move |writers, cancel| {
             let entry = Arc::clone(&leased_entry);
             async move {
                 let entry = entry.as_ref();
@@ -379,6 +379,7 @@ pub(crate) async fn publish_default_branch(
                             server,
                             entry,
                             fence.as_ref(),
+                            &writers,
                             view.root_snapshot().clone(),
                             Head {
                                 expected: expected_head.to_owned(),
@@ -657,7 +658,7 @@ async fn run_request(
             names,
             TTL,
             &cancel,
-            move |_holders, cancel| async move {
+            move |writers, cancel| async move {
                 let run = |cancel| async move {
                     let mut fork_leases = Vec::new();
                     let result = async {
@@ -673,7 +674,7 @@ async fn run_request(
                         }
                         // The prepared capsule future is large on debug Tokio workers.
                         Box::pin(publish_attempt(
-                            server, principal, entry, request, input, attempt, &cancel,
+                            server, principal, entry, request, input, attempt, &writers, &cancel,
                         ))
                         .await
                     }
@@ -692,7 +693,7 @@ async fn run_request(
                         [branch],
                         TTL,
                         &cancel,
-                        |_holders, scoped| run(scoped),
+                        |_, scoped| run(scoped),
                     )
                     .await
                 } else {
@@ -712,7 +713,7 @@ async fn run_request(
                 [branch],
                 TTL,
                 &cancel,
-                |_holders, scoped| publish_destination(scoped),
+                |_, scoped| publish_destination(scoped),
             )
             .await
         } else {
@@ -795,6 +796,7 @@ fn sends_publication_webhook(
 
 struct RefMutation<'a> {
     fence: Option<&'a Fence>,
+    writers: &'a GcWriters,
     updates: &'a [crab_git::receive_plan::RefUpdate],
     previous: &'a crab_read::capsule_protocol::CapsuleRepositoryView,
     publication: &'a Publication,
@@ -942,6 +944,7 @@ async fn publish_attempt(
     request: &receive_wire::ReceiveRequest,
     input: ReceiveInput,
     attempt: PublishAttempt,
+    writers: &GcWriters,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>> {
     check_cancelled(cancel)?;
@@ -1125,6 +1128,7 @@ async fn publish_attempt(
         .flatten();
     let mut mutation = RefMutation {
         fence: attempt.fence.as_ref(),
+        writers,
         updates: &request.updates,
         previous: &view,
         publication: &input.publication,
@@ -1960,7 +1964,7 @@ async fn commit_authorized(
         tracing::warn!(repository = %entry.id, ?error, "Git push attribution was not recorded");
     }
     let outcome = if let Some(fence) = mutation.fence {
-        let decide = fence.authorizer(server, entry);
+        let decide = fence.authorizer(server, entry, mutation.writers);
         let outcome = artifacts
             .commit_authorized(plan_id, TTL, cancel, Some(decide.as_ref()))
             .await;
@@ -1992,6 +1996,7 @@ async fn commit_authorized(
                 server,
                 entry,
                 mutation.fence,
+                mutation.writers,
                 root,
                 Head {
                     expected,

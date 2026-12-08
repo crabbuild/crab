@@ -85,23 +85,39 @@ pub struct PublicationLeases {
     fences: Vec<(GcFenceLease, GcFenceHeartbeat)>,
 }
 
-impl PublicationLeases {
+/// GC writer admission that a publication scope lends to its operation.
+///
+/// It shares the scope's global and repository claims. Only the scope renews
+/// and releases them, so a decision pinned through it cannot outlive the
+/// admission that protects it.
+pub struct GcWriters(Vec<GcFenceLease>);
+
+impl GcWriters {
     /// Persist recovery protection in both GC domains before committing a decision.
     pub async fn pin_publication(
         &self,
         pin: crab_coordination::PublicationPin,
     ) -> Result<(), Error> {
-        if self.fences.is_empty() {
+        if self.0.is_empty() {
             return Err(CoordinationError::Configuration {
                 key: pin.attempt.to_string(),
                 origin: "publication recovery requires GC writer admission".into(),
             }
             .into());
         }
-        for (lease, _) in &self.fences {
+        // Global first: recovery discovers repository pins through that copy.
+        for lease in &self.0 {
             lease.pin_publication(pin).await?;
         }
         Ok(())
+    }
+}
+
+impl PublicationLeases {
+    /// Return the GC writer admission held by this owner.
+    #[must_use]
+    pub fn gc_writers(&self) -> GcWriters {
+        GcWriters(self.fences.iter().map(|(lease, _)| lease.clone()).collect())
     }
 
     /// Return the number of owned ref or batch leases.
@@ -634,9 +650,11 @@ where
 /// Run publication under sorted ref leases and global then repository GC fences.
 ///
 /// Authorize before entering; hold any operation-identity lease outside this
-/// scope. The callback must preserve marker-attempt outcomes and check its token
-/// before publication. Await this future to completion even after cancellation;
-/// dropping it does not drain the operation or release its leases.
+/// scope. The operation receives the scope's GC writers: publication decisions
+/// pin through them instead of taking a second claim. The callback must preserve
+/// marker-attempt outcomes and check its token before publication. Await this
+/// future to completion even after cancellation; dropping it does not drain the
+/// operation or release its leases.
 pub async fn with_leases<T, E, F, Fut>(
     store: &Store,
     layout: &StoreLayout<Store>,
@@ -647,14 +665,14 @@ pub async fn with_leases<T, E, F, Fut>(
 ) -> Result<T, E>
 where
     E: From<Error>,
-    F: FnOnce(BTreeMap<String, String>, CancellationToken) -> Fut,
+    F: FnOnce(GcWriters, CancellationToken) -> Fut,
     Fut: Future<Output = Result<T, E>>,
 {
     let cancel = cancel.child_token();
     let leases = acquire_leases(store, layout, names, LeaseOptions::renewing(ttl), &cancel)
         .await
         .map_err(E::from)?;
-    let result = operation(leases.holders().clone(), cancel.clone()).await;
+    let result = operation(leases.gc_writers(), cancel.clone()).await;
     // The operation may have crossed its visibility boundary. Drain every
     // acquired resource without converting that recorded outcome to rejection.
     leases.release().await;
