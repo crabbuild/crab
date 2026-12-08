@@ -2338,7 +2338,9 @@ async fn recursive_tree_listing_reads_metadata_without_blob_bodies() {
             .snapshot(&Revision::Reference("main".to_owned()), &operation)
             .await?;
         let revision = snapshot.commit_oid().to_string();
-        let entries = snapshot.list_tree_recursive(&operation).await?;
+        let entries = snapshot
+            .list_tree_recursive(&GitPath::root(), &operation)
+            .await?;
         let mut actual = entries
             .iter()
             .map(|entry| entry.path.as_bytes().to_vec())
@@ -2377,6 +2379,47 @@ async fn recursive_tree_listing_reads_metadata_without_blob_bodies() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn recursive_subtree_listing_skips_unrelated_siblings() {
+    // The root holds over a thousand flat entries, which this budget rejects.
+    let options = RepositoryOptions::new(
+        ObjectLimits::default(),
+        OperationLimits {
+            max_entries: 64,
+            ..OperationLimits::default()
+        },
+    )
+    .expect("repository options");
+    let fixture = publish(DeltaKind::Ref, false, options).await;
+    let cancellation = CancellationToken::new();
+    let operation = fixture
+        .repository
+        .operation(OperationKind::Tree, &cancellation)
+        .await
+        .expect("operation");
+    let result = async {
+        let snapshot = fixture
+            .repository
+            .snapshot(&Revision::Reference("main".to_owned()), &operation)
+            .await?;
+        let directory = GitPath::new(Bytes::from_static(b"dir"))?;
+        snapshot.list_tree_recursive(&directory, &operation).await
+    }
+    .await;
+    let entries = operation.finish(result).await.expect("subtree listing");
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| (entry.path.as_bytes(), entry.kind))
+            .collect::<Vec<_>>(),
+        [
+            (b"dir/nested".as_slice(), EntryKind::Tree),
+            (b"dir/nested/deep.txt".as_slice(), EntryKind::Blob),
+        ]
+    );
+    fixture.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn bounded_tree_listing_seeks_late_prefixes_without_a_full_tree_scan() {
     let options = RepositoryOptions::new(
         ObjectLimits::default(),
@@ -2398,7 +2441,9 @@ async fn bounded_tree_listing_seeks_late_prefixes_without_a_full_tree_scan() {
         .snapshot(&Revision::Reference("main".to_owned()), &exhaustive)
         .await
         .expect("snapshot");
-    let result = snapshot.list_tree_recursive(&exhaustive).await;
+    let result = snapshot
+        .list_tree_recursive(&GitPath::root(), &exhaustive)
+        .await;
     let error = exhaustive
         .finish(result)
         .await

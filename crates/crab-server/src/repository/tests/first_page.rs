@@ -493,3 +493,51 @@ async fn early_first_page_serves_before_path_state() {
 async fn early_first_page_serves_before_the_projection() {
     early_first_page_matches_complete_attribution(fixture().await).await;
 }
+
+#[tokio::test]
+async fn graph_build_reads_its_uploaded_objects_only_to_verify_them() {
+    let server = fixture_without_cells().await;
+    let faults = install_fault_store(&server);
+    let repo = repository(&server);
+    let history = git_history(64);
+    let root = crab_write::capsule_protocol::open_root(&repo.layout)
+        .await
+        .unwrap();
+    publish_next(
+        &repo,
+        root,
+        None,
+        history.oids[63].clone(),
+        Some(history.pack),
+    )
+    .await;
+    let captured = repo.open_view().await.unwrap();
+    let snapshot = captured.git_snapshot().unwrap();
+    let reader = captured
+        .git_repository_from_store(
+            repo.layout.clone(),
+            repo.identity.clone(),
+            Arc::clone(&server.runtime),
+            server.options,
+            2 * 1024 * 1024 * 1024,
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    faults.reset();
+    crab_write::generation::browse::build_graph(
+        &repo.layout,
+        &reader,
+        &snapshot,
+        None,
+        server.options,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    close(&server).await;
+    // Readback verifies the new layer and descriptor once each; path state then
+    // starts from the graph in memory instead of downloading it again.
+    assert_eq!(faults.body_reads_containing("commit-graph"), 2);
+}

@@ -166,9 +166,10 @@ pub async fn build_graph_with_candidates(
         WriteError::Internal("remote commit graph traversal was incomplete".to_owned())
     })?;
     upload_split_commit_graph(store, layout, &write).await?;
-    let graph_hash = write.descriptor_hash;
-    let graph =
-        load_split_commit_graph(store, layout, &graph_hash, limits.max_commit_graph_bytes).await?;
+    let graph_hash = write.descriptor_hash.clone();
+    // Upload proved the stored objects equal this write, so reuse its validated
+    // graph instead of downloading and decoding every layer again.
+    let graph = write.into_graph(limits.max_commit_graph_bytes)?;
     if let Some(paths) = old_paths.filter(|paths| path_state_is_prefix(paths, &graph)) {
         let (progress, replace_checkpoint) =
             path_state_progress(store, layout, &graph, limits.max_path_state_bytes).await?;
@@ -263,39 +264,18 @@ async fn build_verified_path_state(
     let mut build = PathStateBuild::new(graph);
     let (mut base, mut replace_checkpoint) =
         path_state_progress(store, layout, graph, limits.max_path_state_bytes).await?;
+    let first = base
+        .as_ref()
+        .map_or(0, |index| index.descriptor().commit_count);
+    let mut inputs = checkpoint_inputs(repository, graph, first, cancel).await?;
     loop {
         check_cancelled(cancel)?;
-        let first = base
-            .as_ref()
-            .map_or(0, |index| index.descriptor().commit_count);
-        let checkpoint_commits = if first == 0 {
-            PATH_STATE_FIRST_CHECKPOINT_COMMITS
-        } else {
-            PATH_STATE_CHECKPOINT_COMMITS
-        };
-        let limit = first
-            .saturating_add(checkpoint_commits)
-            .min(graph.descriptor.commit_count);
-        let mut inputs = Vec::new();
-        let mut input_bytes = 0_usize;
-        let mut end = first;
-        let inputs_started = Instant::now();
-        while end < limit && input_bytes < PATH_STATE_CHECKPOINT_INPUT_BYTES {
-            let next = end.saturating_add(PATH_STATE_READ_BATCH_COMMITS).min(limit);
-            let batch = collect_path_state_inputs(repository, graph, end, next, cancel).await?;
-            for input in &batch {
-                input_bytes = input_bytes.saturating_add(path_state_input_bytes(input));
-            }
-            inputs.extend(batch);
-            end = next;
-        }
-        tracing::debug!(target: "crab_remote::index_build", phase = "path_inputs", elapsed_us = inputs_started.elapsed().as_micros() as u64);
         let encoding_started = Instant::now();
         let write = build.append(base, inputs)?;
         tracing::debug!(target: "crab_remote::index_build", phase = "path_encoding", elapsed_us = encoding_started.elapsed().as_micros() as u64);
         let storage_started = Instant::now();
-        upload_path_state(store, layout, &write, limits.max_path_state_bytes).await?;
         if write.commit_count() == graph.descriptor.commit_count {
+            upload_path_state(store, layout, &write, limits.max_path_state_bytes).await?;
             tracing::debug!(target: "crab_remote::index_build", phase = "path_storage", elapsed_us = storage_started.elapsed().as_micros() as u64);
             let complete = BrowseIndexes::new(
                 snapshot.manifest_etag.clone(),
@@ -311,19 +291,66 @@ async fn build_verified_path_state(
                 None => Ok(complete),
             };
         }
-        build
-            .publish_checkpoint(
-                store,
-                layout,
-                &write.descriptor_hash,
-                write.commit_count(),
-                replace_checkpoint.as_deref(),
-            )
-            .await?;
-        tracing::debug!(target: "crab_remote::index_build", phase = "path_storage", elapsed_us = storage_started.elapsed().as_micros() as u64);
+        // Inputs come from immutable packs, so the next checkpoint's reads
+        // overlap this checkpoint's object-store round trips. Publication still
+        // follows its upload, the next append follows publication, and both
+        // sides drain before an error returns.
+        let storage = async {
+            upload_path_state(store, layout, &write, limits.max_path_state_bytes).await?;
+            build
+                .publish_checkpoint(
+                    store,
+                    layout,
+                    &write.descriptor_hash,
+                    write.commit_count(),
+                    replace_checkpoint.as_deref(),
+                )
+                .await?;
+            tracing::debug!(target: "crab_remote::index_build", phase = "path_storage", elapsed_us = storage_started.elapsed().as_micros() as u64);
+            Ok::<_, WriteError>(())
+        };
+        let next = checkpoint_inputs(repository, graph, write.commit_count(), cancel);
+        let (stored, next) = futures_util::future::join(storage, next).await;
+        stored?;
+        inputs = next?;
         replace_checkpoint = None;
         base = Some(write.into_index());
     }
+}
+
+/// Collect one checkpoint's inputs from commit ordinal `first`.
+///
+/// A checkpoint ends at its commit bound or once its inputs reach the byte
+/// bound, so peak memory stays bounded whatever the commits change.
+async fn checkpoint_inputs(
+    repository: &RemoteGitRepository,
+    graph: &SplitCommitGraph,
+    first: u32,
+    cancel: &CancellationToken,
+) -> Result<Vec<PathStateInput>> {
+    let started = Instant::now();
+    let checkpoint_commits = if first == 0 {
+        PATH_STATE_FIRST_CHECKPOINT_COMMITS
+    } else {
+        PATH_STATE_CHECKPOINT_COMMITS
+    };
+    let limit = first
+        .saturating_add(checkpoint_commits)
+        .min(graph.descriptor.commit_count);
+    let mut inputs = Vec::new();
+    let mut input_bytes = 0_usize;
+    let mut end = first;
+    while end < limit && input_bytes < PATH_STATE_CHECKPOINT_INPUT_BYTES {
+        let next = end.saturating_add(PATH_STATE_READ_BATCH_COMMITS).min(limit);
+        let batch = collect_path_state_inputs(repository, graph, end, next, cancel).await?;
+        for input in &batch {
+            input_bytes = input_bytes.saturating_add(path_state_input_bytes(input));
+        }
+        inputs.extend(batch);
+        end = next;
+    }
+    tracing::debug!(target: "crab_remote::index_build", phase = "path_inputs", elapsed_us = started.elapsed().as_micros() as u64);
+    Ok(inputs)
 }
 
 async fn commit_roots(

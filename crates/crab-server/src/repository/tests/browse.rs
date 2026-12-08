@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::git::{HistoryBuilder, Item};
 use crab_metadata::capsule_protocol::{BrowseIndexes, load_browse_indexes};
 use crab_remote_git::OperationKind;
 
@@ -323,6 +324,105 @@ async fn capsule_merge_and_nested_tag_preserve_graph_and_first_parent_attributio
         (history.oids[1..3].to_vec(), history.oids[0].clone())
     );
     eprintln!("capsule merge/tag construction: {construction_reads} body reads");
+}
+
+#[tokio::test]
+async fn type_replacement_reads_only_the_new_directory() {
+    const FILE: u32 = 0o100644;
+    // Each commit's changes fit this entry budget but the final snapshot does
+    // not, so listing all of it for the type change would fail the build.
+    let mut server = fixture_without_cells().await;
+    Arc::get_mut(&mut server).unwrap().options = RepositoryOptions::new(
+        server.options.object_limits(),
+        crab_remote_git::OperationLimits {
+            max_entries: 64,
+            ..server.options.operation_limits()
+        },
+    )
+    .unwrap();
+    let names = (0..96)
+        .map(|index| format!("f{index:02}").into_bytes())
+        .collect::<Vec<_>>();
+    let files = names
+        .iter()
+        .map(|name| (name.as_slice(), Item::File(FILE, name.as_slice())))
+        .collect::<Vec<_>>();
+    let nested = [(b"y".as_slice(), Item::File(FILE, b"y"))];
+    let replacement = [
+        (b"deep".as_slice(), Item::Tree(&nested)),
+        (b"z".as_slice(), Item::File(FILE, b"z")),
+    ];
+    let file = (b"type".as_slice(), Item::File(FILE, b"type"));
+    let mut git = HistoryBuilder::new();
+    let tree = git.tree(&[(b"big".as_slice(), Item::Tree(&files[..48])), file]);
+    let root = git.commit(&tree, &[], "root");
+    let tree = git.tree(&[(b"big".as_slice(), Item::Tree(&files)), file]);
+    let grown = git.commit(&tree, &[&root], "grow");
+    let tree = git.tree(&[
+        (b"big".as_slice(), Item::Tree(&files)),
+        (b"type".as_slice(), Item::Tree(&replacement)),
+    ]);
+    let head = git.commit(&tree, &[&grown], "replace");
+    let history = git.finish();
+    let repo = repository(&server);
+    let base = crab_write::capsule_protocol::open_root(&repo.layout)
+        .await
+        .unwrap();
+    publish_next(&repo, base, None, head.clone(), Some(history.pack)).await;
+    crab_remote::browse_indexes::ensure(
+        &repo.layout,
+        &repo.identity,
+        Arc::clone(&server.runtime),
+        server.options,
+        2 * 1024 * 1024 * 1024,
+        None,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let indexes = load_browse_indexes(&repo.layout).await.unwrap().unwrap();
+    let graph = crab_metadata::split_commit_graph::load_split_commit_graph(
+        &repo.store,
+        &repo.layout,
+        indexes.commit_graph_hash(),
+        server.options.object_limits().max_commit_graph_bytes,
+    )
+    .await
+    .unwrap();
+    let paths = crab_metadata::path_state::load_path_state(
+        &repo.store,
+        &repo.layout,
+        indexes.path_state_hash().unwrap(),
+        &graph,
+        server.options.object_limits().max_path_state_bytes,
+    )
+    .await
+    .unwrap();
+    let head: [u8; 20] = gix_hash::ObjectId::from_hex(head.as_bytes())
+        .unwrap()
+        .as_bytes()
+        .try_into()
+        .unwrap();
+    let latest = paths.latest(
+        &graph,
+        &head,
+        &[
+            b"type/z",
+            b"type/deep",
+            b"type/deep/y",
+            b"big/f00",
+            b"big/f95",
+        ],
+    );
+    close(&server).await;
+    assert_eq!(
+        latest
+            .unwrap()
+            .iter()
+            .map(|summary| String::from_utf8_lossy(&summary.message).into_owned())
+            .collect::<Vec<_>>(),
+        ["replace", "replace", "replace", "root", "grow"]
+    );
 }
 
 #[tokio::test]

@@ -250,7 +250,9 @@ emits at most one lookahead beyond the requested page, and can collapse a
 delimiter subtree into one common prefix. Its canonical depth-first order is
 the bytewise order of complete paths, including the implicit `/` after a tree
 name. It never reads blob bodies. `list_tree_recursive` remains the exhaustive
-metadata traversal for callers that need the complete tree. Child sizes are
+metadata traversal for callers that need a complete tree. Given a directory, it
+reads only that subtree, so path-state construction lists a type-replaced
+directory without the rest of the snapshot. Child sizes are
 absent unless the caller requests bounded page-only metadata. Directory cursors
 resume after an exact entry in the pinned tree, preserving Git order when files
 and directories share a name prefix. Comparison prunes equal tree IDs and

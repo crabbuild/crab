@@ -254,7 +254,7 @@ pub(super) async fn execute(
                     invariant: "validated repository search had no query",
                 })?;
                 let mut matches = Vec::new();
-                for entry in snapshot.list_tree_recursive(&operation).await? {
+                for entry in snapshot.list_tree_recursive(&GitPath::root(), &operation).await? {
                     if entry.kind == EntryKind::Tree {
                         continue;
                     }

@@ -24,8 +24,8 @@ use crab_metadata::{
     },
 };
 use crab_remote_git::{
-    ChangeKind, EntryKind, OperationContext, OperationKind, RemoteGitObject, RemoteGitRepository,
-    RemoteGitSnapshot, RepositoryOptions, Revision, TreeChange,
+    ChangeKind, EntryKind, GitPath, OperationContext, OperationKind, RemoteGitObject,
+    RemoteGitRepository, RemoteGitSnapshot, RepositoryOptions, Revision, TreeChange,
 };
 use crab_storage::{StorageError, Store, StoreLayout};
 use futures_util::{FutureExt, StreamExt, stream};
@@ -310,7 +310,7 @@ async fn root_path_state_mutations(
     }];
     mutations.extend(
         snapshot
-            .list_tree_recursive(operation)
+            .list_tree_recursive(&GitPath::root(), operation)
             .await?
             .into_iter()
             .map(|entry| PathStateMutation {
@@ -328,24 +328,14 @@ async fn path_state_mutations(
     operation: &OperationContext,
 ) -> crab_remote_git::Result<Vec<PathStateMutation>> {
     let mut mutations = Vec::new();
-    let mut replaced_trees = Vec::new();
     for change in changes {
         let path = change.path.as_bytes();
         let reset = change.kind == ChangeKind::TypeChanged;
-        let present = change.new.is_some();
-        let replaced_tree = reset
-            && change
-                .new
-                .as_ref()
-                .is_some_and(|entry| entry.kind == EntryKind::Tree);
         mutations.push(PathStateMutation {
             path: path.to_vec(),
-            present,
+            present: change.new.is_some(),
             reset,
         });
-        if replaced_tree {
-            replaced_trees.push(path.to_vec());
-        }
         for (index, byte) in path.iter().enumerate() {
             if *byte == b'/' {
                 mutations.push(PathStateMutation {
@@ -355,28 +345,27 @@ async fn path_state_mutations(
                 });
             }
         }
-    }
-    if !replaced_trees.is_empty() {
-        mutations.extend(
-            snapshot
-                .list_tree_recursive(operation)
-                .await?
-                .into_iter()
-                .filter(|entry| {
-                    replaced_trees.iter().any(|prefix| {
-                        entry
-                            .path
-                            .as_bytes()
-                            .strip_prefix(prefix.as_slice())
-                            .is_some_and(|suffix| suffix.starts_with(b"/"))
-                    })
-                })
-                .map(|entry| PathStateMutation {
-                    path: entry.path.as_bytes().to_vec(),
-                    present: true,
-                    reset: false,
-                }),
-        );
+        // Comparison reports a type change without descending into the new
+        // tree, and the reset hides older descendants. Every new descendant
+        // is therefore present; read only that subtree, not the snapshot.
+        if reset
+            && change
+                .new
+                .as_ref()
+                .is_some_and(|entry| entry.kind == EntryKind::Tree)
+        {
+            mutations.extend(
+                snapshot
+                    .list_tree_recursive(&change.path, operation)
+                    .await?
+                    .into_iter()
+                    .map(|entry| PathStateMutation {
+                        path: entry.path.as_bytes().to_vec(),
+                        present: true,
+                        reset: false,
+                    }),
+            );
+        }
     }
     Ok(mutations)
 }

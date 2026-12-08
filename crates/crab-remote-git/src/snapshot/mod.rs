@@ -796,19 +796,34 @@ impl RemoteGitSnapshot {
         Ok(entries)
     }
 
-    /// Traverse all snapshot entries without reading blob bodies.
+    /// Traverse every entry beneath one directory without reading blob bodies.
     ///
-    /// Results use deterministic raw path order. Tree reads are batched while the
+    /// The root lists the whole snapshot; another directory reads only its own
+    /// subtree and excludes itself. Results use deterministic raw path order. A
+    /// missing path fails with [`Error::PathNotFound`] and a non-directory with
+    /// [`Error::PathComponentNotTree`]. Tree reads are batched while the
     /// operation's object, entry, response-byte, depth, time, and cancellation
     /// limits bound the traversal.
     pub async fn list_tree_recursive(
         &self,
+        path: &GitPath,
         operation: &OperationContext,
     ) -> Result<Vec<TreeEntry>> {
         const TREE_READ_BATCH: usize = 64;
 
         self.ensure_operation(operation)?;
-        let mut pending = vec![(self.root_tree_oid, GitPath::root(), 0u64)];
+        let directory = self
+            .entry(path, operation)
+            .await?
+            .ok_or(Error::PathNotFound)?;
+        if directory.kind != EntryKind::Tree {
+            return Err(Error::PathComponentNotTree {
+                actual: directory.kind,
+            });
+        }
+        // Depth stays absolute, so a subtree meets the same bound as a full listing.
+        let depth = path.components().count() as u64;
+        let mut pending = vec![(directory.oid, directory.path, depth)];
         let mut entries = Vec::new();
         while !pending.is_empty() {
             operation.ensure_active()?;
