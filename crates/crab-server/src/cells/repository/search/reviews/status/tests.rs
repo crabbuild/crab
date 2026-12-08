@@ -95,17 +95,19 @@ async fn refs(cell: &RepositoryCell, generation: u64, heads: &[(u64, &str)]) -> 
         head_ref: b"refs/heads/main".to_vec(),
     };
     let source = serde_json::to_vec(&source).unwrap();
-    let started = write::<ApplyProjectionBatch>(
+    let ProjectionAck::Building { epoch_id, .. } = write::<ApplyProjectionBatch>(
         cell,
         ProjectionBatch {
             operation: OP_BEGIN,
             epoch_id: 0,
             source: source.clone(),
-            payload: vec![],
+            payload: b"[]".to_vec(),
         },
     )
-    .await;
-    let epoch_id = started.epoch_id.unwrap();
+    .await
+    else {
+        panic!("projection source is already ready")
+    };
     let rows: Vec<_> = heads
         .iter()
         .map(|(number, oid)| RefRow {

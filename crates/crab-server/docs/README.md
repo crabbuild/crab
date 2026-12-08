@@ -16,6 +16,7 @@ limitations. Only native Cellar application storage is supported.
 | Understand the process, storage boundaries, and source layout | [Architecture and ownership](architecture.md) |
 | See how Cellar models repositories, issues, and cross-Cell workflows | [Cellar entity architecture](cellar-architecture.md) |
 | Understand browse indexing, navigation, and stars | [Repository browser behavior](browser.md) |
+| Change the browse projection's Cell storage or build protocol | [Git browse projection, format 2](browse-projection.md) |
 | Call repository browser APIs | [Repository browser and application APIs](repository-apis.md) |
 | Configure browser sign-in (OIDC or GitHub OAuth) | [Team sign-in](sign-in.md) |
 | Import a repository from Git | [Git imports](repository-apis.md#git-imports) |

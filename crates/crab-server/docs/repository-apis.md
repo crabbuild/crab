@@ -97,14 +97,18 @@ requests and source changes reopen maintenance; unchanged completed epochs are
 not repeatedly imported between scrubs. Cell reconciliation does not preload
 tree rows: tree/blob responses continue through the verified remote Git reader.
 Attribution batches obey both row and serialized-byte limits, preserving raw
-path bytes. Reconciliation streams authenticated path-state nodes, edges and
-summaries in dependency order, without assembling the complete path-state index
-or reading raw Git commits. Each layer's complete hash and physical page closure
-must validate before the scan finishes. Partial ingestion remains a provisional
-epoch; only successful EOF and a matching source permit promotion. Maintenance
-retains the current layer's component dictionary, page audit and bounded page
-cache. It reads and verifies small layers once and decodes their pages from the
-same bytes. Larger layers use a streaming hash pass and bounded page reads.
+path bytes. Epochs share unchanged path-state layers, so reconciliation imports
+only the layers the Cell does not already hold; see
+[Git browse projection, format 2](browse-projection.md). It streams their
+authenticated nodes, edges and summaries without assembling the complete
+path-state index or reading raw Git commits. Each layer's complete hash and
+physical page closure must validate before the scan finishes. A layer becomes
+ready only when its sealed row counts match. Partial ingestion remains a
+provisional epoch; only sealed layers and a matching source permit promotion.
+Maintenance retains the current layer's component dictionary, page audit and
+bounded page cache. It reads and verifies small layers once and decodes their
+pages from the same bytes. Larger layers use a streaming hash pass and bounded
+page reads.
 The commit graph still loads eagerly; bounded opening is a separate milestone.
 
 Projection summaries include retained graph ordinals, including commits removed
