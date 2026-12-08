@@ -28,6 +28,7 @@ pub struct PathStateScan<'a> {
     store: &'a Store,
     graph: &'a SplitCommitGraph,
     layer: usize,
+    end: usize,
     phase: Phase,
     names: Vec<Arc<[u8]>>,
     used: Vec<bool>,
@@ -54,26 +55,33 @@ struct Cursor {
 }
 
 impl PathStateReader {
-    /// Scan every layer through authenticated pages; errors invalidate the unfinished traversal.
+    /// Scan the given layer positions through authenticated pages; errors invalidate the unfinished traversal.
+    ///
+    /// Items of a layer may reference earlier layers; callers that scan a
+    /// suffix must already hold those layers.
     pub fn scan<'a>(
         &'a self,
         store: &'a Store,
         graph: &'a SplitCommitGraph,
+        layers: std::ops::Range<usize>,
     ) -> Result<PathStateScan<'a>> {
         if !matches_graph(&self.descriptor, CommitGraphView::Materialized(graph))
             || self.graph_layers != graph.descriptor.layers
         {
             return corrupt("path-state scan graph identity changed");
         }
-        let bytes =
-            self.descriptor
-                .layers
-                .iter()
-                .try_fold(self.descriptor_bytes, |bytes, layer| {
-                    bytes
-                        .checked_add(layer.decoded_bytes())
-                        .ok_or_else(|| corruption("scan byte count overflows"))
-                })?;
+        let selected = self
+            .descriptor
+            .layers
+            .get(layers.clone())
+            .ok_or_else(|| corruption("path-state scan range is out of bounds"))?;
+        let bytes = selected
+            .iter()
+            .try_fold(self.descriptor_bytes, |bytes, layer| {
+                bytes
+                    .checked_add(layer.decoded_bytes())
+                    .ok_or_else(|| corruption("scan byte count overflows"))
+            })?;
         if bytes > self.max_bytes {
             return corrupt("path-state scan exceeds its byte limit");
         }
@@ -81,7 +89,8 @@ impl PathStateReader {
             reader: self,
             store,
             graph,
-            layer: 0,
+            layer: layers.start,
+            end: layers.end,
             phase: Phase::Begin,
             names: Vec::new(),
             used: Vec::new(),
@@ -108,7 +117,7 @@ impl PathStateScan<'_> {
     }
 
     async fn advance(&mut self) -> Result<Option<PathStateItem>> {
-        while self.layer < self.reader.descriptor.layers.len() {
+        while self.layer < self.end {
             let reference = &self.reader.descriptor.layers[self.layer];
             let path = &self.reader.paths[self.layer];
             if let Some((parent, cursor)) = self.children.as_mut() {
@@ -434,7 +443,9 @@ mod tests {
         .unwrap();
         let reads = Arc::new(ScanReads::default());
         let store = store.with_storage_observer(reads.clone());
-        let mut scan = reader.scan(&store, &graph).unwrap();
+        let mut scan = reader
+            .scan(&store, &graph, 0..reader.descriptor.layers.len())
+            .unwrap();
         let mut layers = reader
             .descriptor
             .layers
@@ -488,6 +499,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn layer_range_scan_reads_only_the_selected_layers() {
+        let (store, layout, graph, write) = fixture().await;
+        let reader = PathStateReader::load(
+            &store,
+            &layout,
+            &write.descriptor_hash,
+            CommitGraphView::Materialized(&graph),
+            DEFAULT_MAX_PATH_STATE_BYTES,
+        )
+        .await
+        .unwrap();
+        let layers = reader.descriptor.layers.len();
+        let mut full = Vec::new();
+        let mut scan = reader.scan(&store, &graph, 0..layers).unwrap();
+        while let Some(item) = scan.next().await.unwrap() {
+            full.push(item);
+        }
+        assert!(reader.scan(&store, &graph, layers..layers + 1).is_err());
+        let reads = Arc::new(ScanReads::default());
+        let observed = store.with_storage_observer(reads.clone());
+        let mut last = Vec::new();
+        let mut scan = reader.scan(&observed, &graph, layers - 1..layers).unwrap();
+        while let Some(item) = scan.next().await.unwrap() {
+            last.push(item);
+        }
+        assert!(!last.is_empty());
+        assert_eq!(last, full[full.len() - last.len()..]);
+        assert!(last.iter().all(|item| match item {
+            PathStateItem::Node { reference, .. } => reference.layer as usize == layers - 1,
+            PathStateItem::Edge { parent, .. } => parent.layer as usize == layers - 1,
+            PathStateItem::Record { .. } => true,
+        }));
+        assert_eq!(reads.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
     async fn full_scan_rejects_unreferenced_bytes_and_cannot_resume_after_error() {
         let (store, layout, graph, write) = fixture().await;
         let mut descriptor = write.index.descriptor().clone();
@@ -524,7 +571,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut scan = reader.scan(&store, &graph).unwrap();
+        let mut scan = reader
+            .scan(&store, &graph, 0..reader.descriptor.layers.len())
+            .unwrap();
         while matches!(scan.next().await, Ok(Some(_))) {}
         assert!(scan.next().await.is_err());
     }

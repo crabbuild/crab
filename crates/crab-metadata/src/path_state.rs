@@ -49,7 +49,8 @@ const MAX_PATH_BYTES: usize = 1024 * 1024;
 const MAX_PATH_COMPONENTS: usize = 1024;
 const MAX_MUTATIONS_PER_COMMIT: usize = 10_000_000;
 const MAX_CHILDREN_PER_NODE: usize = 10_000_000;
-const MAX_LAYERS_BEFORE_COMPACTION: usize = 32;
+/// Most layers one descriptor holds; appends compact a suffix before exceeding it.
+pub const MAX_LAYERS_BEFORE_COMPACTION: usize = 32;
 const COMPACTION_FAN_IN: usize = 4;
 
 /// Default aggregate descriptor and layer budget for one repository path-state index.
