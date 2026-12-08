@@ -8,8 +8,12 @@ use crate::error::{MetadataError, Result};
 use crate::git_visibility::{GitVisibilityIndex, decode_oid, encode_oid};
 use crate::pages::PageWork;
 use crab_storage::Store;
+use futures_util::StreamExt;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+/// Tip evidence reads in flight while one many-ref control applies.
+const TIP_READS: usize = 16;
 
 /// Reconcile captured controls against complete or paged visibility evidence.
 pub enum VisibilityReconciliation {
@@ -295,7 +299,39 @@ impl CapturedVisibility {
             }
             return Ok(());
         };
-        for (edit, header) in control.transaction().edits().iter().zip(headers) {
+        let edits = control.transaction().edits();
+        // A tip's own edit evidence does not depend on earlier closure layers.
+        // Serial reads cost one storage round trip per page per ref, so read
+        // later tips ahead. Consumption stays in edit order: closure checks and
+        // their errors keep sequential precedence. The first read runs alone to
+        // warm the pages every tip shares.
+        let store = self.store.clone();
+        let mut reads = edits
+            .iter()
+            .zip(&headers)
+            .map(|(edit, header)| {
+                let tip = header.as_ref().map(|header| decode_oid(header.new_oid()));
+                (edit.ref_name().to_owned(), tip)
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|(name, tip)| {
+                // Owned inputs keep the stream Send for spawned callers.
+                let (reader, store) = (Arc::clone(&reader), store.clone());
+                async move {
+                    let Some(tip) = tip.transpose()? else {
+                        return Ok(None);
+                    };
+                    let change = reader.lookup(&store, &name, &[tip]).await?;
+                    Ok::<_, MetadataError>(Some((tip, change)))
+                }
+            });
+        let tips = futures_util::stream::iter(reads.next())
+            .then(|read| read)
+            .chain(futures_util::stream::iter(reads).buffered(TIP_READS));
+        let mut tips = std::pin::pin!(tips);
+        for (edit, header) in edits.iter().zip(headers) {
+            let tip = tips.next().await;
             let Some(header) = header else {
                 self.refs.remove(edit.ref_name());
                 continue;
@@ -315,10 +351,10 @@ impl CapturedVisibility {
                     "visibility delta prior closure does not contain its old ref tip",
                 ));
             }
-            let new = decode_oid(header.new_oid())?;
-            let change = reader
-                .lookup(&self.store, edit.ref_name(), &[new])
-                .await?
+            let (new, change) = tip.transpose()?.flatten().ok_or_else(|| {
+                MetadataError::Internal("captured tip read is missing".to_owned())
+            })?;
+            let change = change
                 .ok_or_else(|| corrupt_path("capsule Git visibility", "required edit is absent"))?;
             let visible = match change[0] {
                 Some(VisibilityChange::Added) => true,

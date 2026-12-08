@@ -24,17 +24,22 @@ pub(crate) struct PageCache {
 struct State {
     pages: BTreeMap<(usize, u64), (Kind, PageRef, Arc<Page>)>,
     order: VecDeque<Entry>,
+    // Entries hit since they last reached the front of `order`.
+    referenced: BTreeSet<Entry>,
     bytes: usize,
     blocks: BTreeMap<u64, bytes::Bytes>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Entry {
     Page((usize, u64)),
     Block(u64),
 }
 
 impl State {
+    // Second chance: a hit entry moves to the back once instead of leaving.
+    // Every point lookup shares a few upper pages; first-in eviction dropped
+    // those first and re-read them on each later lookup.
     fn evict_for(&mut self, weight: usize) {
         while self.bytes.saturating_add(weight) > CACHE_BYTES
             || self.pages.len() + self.blocks.len() >= CACHE_PAGES
@@ -42,6 +47,10 @@ impl State {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
+            if self.referenced.remove(&oldest) {
+                self.order.push_back(oldest);
+                continue;
+            }
             let removed = match oldest {
                 Entry::Page(key) => self
                     .pages
@@ -54,6 +63,12 @@ impl State {
             };
             self.bytes = self.bytes.saturating_sub(removed);
         }
+    }
+
+    fn block(&mut self, offset: u64) -> Option<bytes::Bytes> {
+        let body = self.blocks.get(&offset).cloned()?;
+        self.referenced.insert(Entry::Block(offset));
+        Some(body)
     }
 }
 
@@ -350,14 +365,16 @@ impl PageCache {
         reference: &PageRef,
         kind: Kind,
     ) -> Result<Option<Arc<Page>>> {
-        let cache = self.state()?;
+        let mut cache = self.state()?;
         let Some((previous_kind, previous, page)) = cache.pages.get(&key) else {
             return Ok(None);
         };
         if *previous_kind != kind || previous != reference {
             return Err(corruption("cached page routing metadata changed"));
         }
-        Ok(Some(page.clone()))
+        let page = page.clone();
+        cache.referenced.insert(Entry::Page(key));
+        Ok(Some(page))
     }
 
     pub(crate) async fn fetch(
@@ -452,7 +469,10 @@ impl PageCache {
                 if *previous_kind != kind || previous != reference {
                     return Err(corruption("cached page routing metadata changed"));
                 }
-                return Ok(existing.clone());
+                // Concurrent misses that decoded the same page count as a hit.
+                let existing = existing.clone();
+                cache.referenced.insert(Entry::Page(key));
+                return Ok(existing);
             }
             cache.evict_for(weight);
             cache.bytes += weight;
@@ -604,7 +624,7 @@ impl PageCache {
         path: &object_store::path::Path,
         block: std::ops::Range<u64>,
     ) -> Result<bytes::Bytes> {
-        if let Some(body) = self.state()?.blocks.get(&block.start).cloned() {
+        if let Some(body) = self.state()?.block(block.start) {
             return Ok(body);
         }
         // A page wave can request neighboring pages in the same proof block.
@@ -612,7 +632,7 @@ impl PageCache {
         // warm hits stay independent of cold reads in the four fetch lanes.
         let lane = (block.start / READ_AHEAD_BYTES) as usize % self.block_reads.len();
         let _guard = self.block_reads[lane].lock().await;
-        if let Some(body) = self.state()?.blocks.get(&block.start).cloned() {
+        if let Some(body) = self.state()?.block(block.start) {
             return Ok(body);
         }
         let body = store.range_get(path, block.clone()).await?;
