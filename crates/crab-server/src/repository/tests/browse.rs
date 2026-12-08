@@ -1276,6 +1276,8 @@ pub(super) struct BrowseFaultStore {
     blocked: std::sync::Mutex<std::collections::BTreeSet<String>>,
     parked: std::sync::Mutex<Option<(String, Arc<tokio::sync::Notify>)>>,
     resume: tokio::sync::Notify,
+    parked_writes: std::sync::Mutex<Option<(String, Arc<tokio::sync::Notify>)>>,
+    resume_writes: tokio::sync::Notify,
 }
 
 impl BrowseFaultStore {
@@ -1288,7 +1290,22 @@ impl BrowseFaultStore {
             blocked: Default::default(),
             parked: Default::default(),
             resume: tokio::sync::Notify::new(),
+            parked_writes: Default::default(),
+            resume_writes: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Holds the next write whose path contains `needle` until `resume_writes`;
+    /// the returned signal fires once it is held.
+    pub(super) fn park_writes_containing(&self, needle: &str) -> Arc<tokio::sync::Notify> {
+        let started = Arc::new(tokio::sync::Notify::new());
+        *self.parked_writes.lock().unwrap() = Some((needle.to_owned(), Arc::clone(&started)));
+        started
+    }
+
+    pub(super) fn resume_writes(&self) {
+        self.parked_writes.lock().unwrap().take();
+        self.resume_writes.notify_one();
     }
 
     pub(super) fn block_body_reads_for(&self, path: &ObjectPath) {
@@ -1299,13 +1316,13 @@ impl BrowseFaultStore {
         self.blocked.lock().unwrap().remove(path.as_ref());
     }
 
-    fn park_body_reads_for(&self, path: &ObjectPath) -> Arc<tokio::sync::Notify> {
+    pub(super) fn park_body_reads_for(&self, path: &ObjectPath) -> Arc<tokio::sync::Notify> {
         let started = Arc::new(tokio::sync::Notify::new());
         *self.parked.lock().unwrap() = Some((path.to_string(), Arc::clone(&started)));
         started
     }
 
-    fn resume_body_reads(&self) {
+    pub(super) fn resume_body_reads(&self) {
         self.parked.lock().unwrap().take();
         self.resume.notify_one();
     }
@@ -1344,6 +1361,17 @@ impl object_store::ObjectStore for BrowseFaultStore {
         payload: object_store::PutPayload,
         options: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
+        let parked = self
+            .parked_writes
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(needle, _)| path.as_ref().contains(needle.as_str()))
+            .map(|(_, started)| Arc::clone(started));
+        if let Some(started) = parked {
+            started.notify_one();
+            self.resume_writes.notified().await;
+        }
         self.inner.put_opts(path, payload, options).await
     }
 
