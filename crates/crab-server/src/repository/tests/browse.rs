@@ -1061,6 +1061,57 @@ async fn queued_revalidation_shares_only_probes_started_after_the_request() {
     close(&server).await;
 }
 
+#[tokio::test]
+async fn same_state_index_publication_reuses_the_captured_view() {
+    let counting = Arc::new(BrowseFaultStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let server = fixture_with_store(Store::new(counting.clone())).await;
+    let repo = repository(&server);
+    let history = git_history(1);
+    let root = crab_write::capsule_protocol::open_root(&repo.layout)
+        .await
+        .unwrap();
+    publish_next(
+        &repo,
+        root,
+        None,
+        history.oids[0].clone(),
+        Some(history.pack),
+    )
+    .await;
+    let cancel = &server.cancellation;
+    repo.open(&server, cancel).await.unwrap();
+    crab_remote::browse_indexes::ensure(
+        &repo.layout,
+        &repo.identity,
+        Arc::clone(&server.runtime),
+        server.options,
+        2 * 1024 * 1024 * 1024,
+        None,
+        cancel,
+    )
+    .await
+    .unwrap();
+    repo.pinned.lock().await.as_mut().unwrap().checked =
+        Some(Instant::now() - Duration::from_secs(3));
+    counting.reset();
+
+    let current = repo.open(&server, cancel).await.unwrap();
+
+    // Complete indexes end same-state publication, so the view is released.
+    let released = repo.pinned.lock().await.as_ref().unwrap().view.is_none();
+    assert_eq!(
+        (
+            current.git.commit_graph_available(),
+            counting.body_reads_containing("v2/capsules/"),
+            released,
+        ),
+        (true, 0, true)
+    );
+    close(&server).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn source_probe_cancels_a_pending_cold_control_read() {
     let server = fixture_without_cells().await;

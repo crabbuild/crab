@@ -12,7 +12,9 @@ Git and mutation validation do not load the optional browse-index record.
 
 Browse readers retain verified immutable data while revalidating the root,
 transaction-consistent refs, and derived index hashes every two seconds. Ref or
-index changes open a new reader. Attribution uses that reader's captured source
+index changes open a new reader. Index publications for the same captured state
+reuse its verified view until path state, the last index, arrives; only a ref
+or root change captures again. Attribution uses that reader's captured source
 identity instead of opening the capsule payloads again for the same request.
 Conditional preview/blob requests probe that authority immediately before using
 validators, including within the ordinary two-second browse freshness window.
