@@ -37,7 +37,9 @@ const GENERATED_PACK_UPLOAD_PART_BYTES: usize = 8 * 1024 * 1024;
 // expiry so a short object-store stall cannot create duplicate producers.
 const GENERATED_PACK_LEASE_TTL: Duration = Duration::from_secs(5 * 60);
 const GENERATED_PACK_LEASE_RENEWAL: Duration = Duration::from_secs(60);
-const GENERATED_PACK_CACHE_POLL_INITIAL: Duration = Duration::from_secs(1);
+// Waiters poll an immutable descriptor. Starting near one GET's latency finds a
+// short production promptly; doubling to the cap keeps long waits to a few polls.
+const GENERATED_PACK_CACHE_POLL_INITIAL: Duration = Duration::from_millis(100);
 const GENERATED_PACK_CACHE_POLL_MAX: Duration = Duration::from_secs(30);
 const GENERATED_PACK_LEASE_PROBE_MAX: Duration = Duration::from_secs(60);
 const GENERATED_PACK_TAKEOVER_JITTER_MAX: Duration = Duration::from_secs(30);
@@ -2006,7 +2008,7 @@ async fn produce_cached_pack(
 fn generated_pack_cache_poll(attempt: usize, seed: u64) -> Duration {
     // Jitter keeps independent helper processes from polling the same descriptor
     // at once while preserving a bounded publication-detection delay.
-    let exponent = attempt.min(5) as u32;
+    let exponent = attempt.min(9) as u32;
     let multiplier = 1_u32.checked_shl(exponent).unwrap_or(u32::MAX);
     let ceiling = GENERATED_PACK_CACHE_POLL_INITIAL
         .saturating_mul(multiplier)
@@ -3566,8 +3568,13 @@ mod tests {
 
     #[test]
     fn generated_pack_wait_delays_are_jittered_and_bounded() {
-        for (attempt, ceiling) in [1_u64, 2, 4, 8, 16, 30, 30].into_iter().enumerate() {
-            let ceiling = Duration::from_secs(ceiling);
+        for (attempt, ceiling) in [
+            100_u64, 200, 400, 800, 1_600, 3_200, 6_400, 12_800, 25_600, 30_000, 30_000,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ceiling = Duration::from_millis(ceiling);
             for seed in [0, 1, 0xfeed_beef] {
                 let delay = generated_pack_cache_poll(attempt, seed);
                 assert!(delay >= ceiling / 2);
