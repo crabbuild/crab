@@ -272,6 +272,12 @@ download permit and reconstruction buffer admission. It caches each requested
 range independently and finishes fills before returning decoded bytes. Xet is
 not given a cache, so it cannot retain data in detached cache-write tasks.
 
+Store clients of one hydrator share term fetches. Each caller checks the
+decoded-range cache, read authority and availability itself, then joins a
+running fetch of the same xorb ranges and read mode, or starts one. Waiters
+return once that fetch has filled the decoded-range cache. A failed or
+cancelled fetch passes to the next waiter, which fetches with its own client.
+
 Cache write errors remain best-effort and cannot replace valid origin output.
 Cancellation/drop stops pending write attempts. This is not a persistence
 promise when caching is unavailable, over budget, or concurrently evicted,

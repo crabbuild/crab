@@ -121,6 +121,7 @@ impl ReadRuntimeBuilder {
                 (self.buffer_budget_bytes, self.buffer_budget_bytes),
             ),
             chunk_cache,
+            term_flights: Arc::default(),
             metrics: None,
             availability: self.availability,
             file_index_lookup: self.file_index_lookup,
@@ -138,6 +139,8 @@ pub struct ShardHydrator {
     concurrency: Arc<AdaptiveConcurrencyController>,
     buffer_semaphore: Arc<AdjustableSemaphore>,
     chunk_cache: Option<Arc<dyn xet_client::chunk_cache::ChunkCache>>,
+    // Concurrent reconstructions, such as a hydrate's files, share term fetches.
+    term_flights: Arc<crate::store_client::TermFlights>,
     metrics: Option<Arc<dyn ReadMetrics>>,
     availability: Option<Arc<dyn XorbAvailability>>,
     file_index_lookup: Option<SharedFileIndexLookup>,
@@ -282,7 +285,8 @@ impl ShardHydrator {
             self.store.clone(),
             self.router.clone(),
             Arc::clone(&self.concurrency),
-        );
+        )
+        .with_term_flights(Arc::clone(&self.term_flights));
         if let Some(metrics) = self.metrics.clone() {
             client = client.with_dyn_metrics(metrics);
         }

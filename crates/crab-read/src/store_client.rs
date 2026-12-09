@@ -32,6 +32,9 @@ use xet_client::error::{ClientError, Result as ClientResult};
 use crate::{ReadError, Result};
 
 mod term_cache;
+mod term_flights;
+
+pub(crate) use term_flights::TermFlights;
 
 type StoreLayout = crab_storage::StoreLayout<crab_storage::Store>;
 
@@ -120,6 +123,7 @@ pub struct StoreClient {
     failures: Option<Arc<crate::error::OperationFailures>>,
     cancellation: CancellationToken,
     chunk_cache: Option<term_cache::TermCache>,
+    term_flights: Arc<TermFlights>,
     xorb_read_mode: XorbReadMode,
     // Xet tasks may outlive the caller future. Its shared client keeps the
     // admitted read pinned until the last source worker exits.
@@ -146,6 +150,7 @@ impl StoreClient {
             failures: None,
             cancellation: CancellationToken::new(),
             chunk_cache: None,
+            term_flights: Arc::default(),
             xorb_read_mode: XorbReadMode::Whole,
             _retention: None,
         }
@@ -213,6 +218,12 @@ impl StoreClient {
         prefix: String,
     ) -> Self {
         self.chunk_cache = Some(term_cache::TermCache::new(cache, prefix));
+        self
+    }
+
+    /// Share term fetches with the other store clients of one hydrator.
+    pub(crate) fn with_term_flights(mut self, flights: Arc<TermFlights>) -> Self {
+        self.term_flights = flights;
         self
     }
 
@@ -484,6 +495,78 @@ impl StoreClient {
                 Ok(Arc::new(ShardReader::from_bytes(data, location.hash)))
             } => result,
         }
+    }
+
+    /// Read one term's decoded range from the local cache.
+    async fn cached_term(
+        &self,
+        xorb_path: &object_store::path::Path,
+        xorb_hash: MerkleHash,
+        chunk_ranges: &[ChunkRange],
+    ) -> Option<(Bytes, Vec<u32>)> {
+        let cached = self
+            .chunk_cache
+            .as_ref()?
+            .read(xorb_hash, chunk_ranges)
+            .await?;
+        // Disk cache checks its stored data. Hydration still verifies the
+        // reconstructed file hash before publishing these decoded chunks.
+        if !cached.0.is_empty() {
+            self.store
+                .origin()
+                .observe_verified_xorb_cache_hit(xorb_path);
+        }
+        Some(cached)
+    }
+
+    /// Fetch one term from its xorb's sources and publish its decoded range.
+    async fn fetch_term(
+        &self,
+        xorb_path: &object_store::path::Path,
+        xorb_hash: MerkleHash,
+        chunk_ranges: &[ChunkRange],
+        chunk_count: Option<usize>,
+    ) -> ClientResult<(Bytes, Vec<u32>)> {
+        // A fetch that finished after this caller's cache check published it.
+        if let Some(cached) = self.cached_term(xorb_path, xorb_hash, chunk_ranges).await {
+            return Ok(cached);
+        }
+        let ranges = chunk_ranges
+            .iter()
+            .map(|range| (range.start, range.end))
+            .collect::<Vec<_>>();
+        let encoded_size = if self.store.origin().cdn_attempt(xorb_path).is_some() {
+            match (&self.projection_file, &self.file_index_lookup) {
+                (Some(file), _) => file.xorb_sizes.get(&xorb_hash).copied(),
+                (_, Some(lookup)) => lookup.cached_xorb_encoded_size(&xorb_hash).await,
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let decoded = self
+            .store
+            .get_xorb_chunks_with_mode(
+                xorb_path,
+                &xorb_hash,
+                &ranges,
+                self.xorb_read_mode,
+                XorbReadHint {
+                    encoded_size,
+                    chunk_count,
+                },
+            )
+            .await
+            .map_err(ReadError::from)
+            .map_err(|error| self.map_read_error(error))?;
+        // Keep cache publication within the download and decoded-buffer admission.
+        // Returning first would let a detached put retain bytes after permit release.
+        if let Some(cache) = &self.chunk_cache {
+            cache
+                .write(xorb_hash, chunk_ranges, &decoded.0, &decoded.1)
+                .await;
+        }
+        Ok(decoded)
     }
 }
 
@@ -897,13 +980,7 @@ impl Client for StoreClient {
         self.store.origin().check_cached_read(&xorb_path).await
             .map_err(ReadError::from)
             .map_err(|error| self.map_read_error(error))?;
-        if let Some(cache) = &self.chunk_cache
-            && let Some(cached) = cache.read(xorb_hash, &chunk_ranges).await {
-            // Disk cache checks its stored data. Hydration still verifies the
-            // reconstructed file hash before publishing these decoded chunks.
-            if !cached.0.is_empty() {
-                self.store.origin().observe_verified_xorb_cache_hit(&xorb_path);
-            }
+        if let Some(cached) = self.cached_term(&xorb_path, xorb_hash, &chunk_ranges).await {
             return Ok(cached);
         }
         if let Some(availability) = &self.availability {
@@ -912,31 +989,13 @@ impl Client for StoreClient {
                 .await
                 .map_err(|error| self.map_read_error(error))?;
         }
-        let ranges = chunk_ranges
-            .iter()
-            .map(|range| (range.start, range.end))
-            .collect::<Vec<_>>();
-        let encoded_size = if self.store.origin().cdn_attempt(&xorb_path).is_some() {
-            match (&self.projection_file, &self.file_index_lookup) {
-                (Some(file), _) => file.xorb_sizes.get(&xorb_hash).copied(),
-                (_, Some(lookup)) => lookup.cached_xorb_encoded_size(&xorb_hash).await,
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let decoded = self.store
-            .get_xorb_chunks_with_mode(&xorb_path, &xorb_hash, &ranges, self.xorb_read_mode,
-                                       XorbReadHint { encoded_size, chunk_count })
+        // Identical files reconstruct the same terms together. Later callers
+        // wait for a running fetch, through its decoded-range write, instead
+        // of downloading the whole xorb again; each passed its own checks above.
+        let flight = self.term_flights.join(xorb_hash, &chunk_ranges, self.xorb_read_mode);
+        flight
+            .term(|| self.fetch_term(&xorb_path, xorb_hash, &chunk_ranges, chunk_count))
             .await
-            .map_err(ReadError::from)
-            .map_err(|error| self.map_read_error(error))?;
-        // Keep cache publication within the download and decoded-buffer admission.
-        // Returning first would let a detached put retain bytes after permit release.
-        if let Some(cache) = &self.chunk_cache {
-            cache.write(xorb_hash, &chunk_ranges, &decoded.0, &decoded.1).await;
-        }
-        Ok(decoded)
             } => result,
         }
     }
