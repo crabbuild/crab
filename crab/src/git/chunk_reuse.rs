@@ -7,6 +7,7 @@ use super::xorb_proof::{
 use crate::core::config::DEFAULT_PUSH_HEAD_CHECK_CONCURRENCY;
 use crate::core::error::{CrabError, Result, check_cancelled};
 use crate::storage::{StoreLayout, store::Store};
+use crab_metadata::capsule_protocol::PointerCatalogLookup;
 use crab_xet::hash::MerkleHash;
 use crab_xet::xorb::format::XorbRef;
 use futures_util::StreamExt;
@@ -25,6 +26,47 @@ pub(super) struct ChunkVerifier {
     caching_store: Option<crab_cache_store::CachingStore>,
     router: StoreLayout,
     pub(super) cancel: CancellationToken,
+}
+
+/// Source repositories whose catalog lookups one add session keeps.
+///
+/// A lookup holds at most two bounded page caches, 16 MiB together.
+const ADD_SESSION_SOURCE_LOOKUPS: usize = 4;
+
+/// Source catalog lookups reused by one add session's staged batches, most
+/// recently used last.
+///
+/// Every batch otherwise reloads each source's root, refs, capsules and
+/// catalog pages, although batches of one add mostly ask for the same shards.
+#[derive(Default)]
+pub(super) struct SourceLookups(std::sync::Mutex<Vec<(String, Arc<PointerCatalogLookup>)>>);
+
+impl SourceLookups {
+    fn get(&self, repo: &str) -> Option<Arc<PointerCatalogLookup>> {
+        let mut lookups = self.0.lock().ok()?;
+        let index = lookups.iter().position(|(source, _)| source == repo)?;
+        let entry = lookups.remove(index);
+        let lookup = Arc::clone(&entry.1);
+        lookups.push(entry);
+        Some(lookup)
+    }
+
+    fn remember(&self, repo: &str, lookup: Arc<PointerCatalogLookup>) {
+        let Ok(mut lookups) = self.0.lock() else {
+            return;
+        };
+        lookups.retain(|(source, _)| source != repo);
+        if lookups.len() == ADD_SESSION_SOURCE_LOOKUPS {
+            lookups.remove(0);
+        }
+        lookups.push((repo.to_owned(), lookup));
+    }
+
+    fn forget(&self, repo: &str) {
+        if let Ok(mut lookups) = self.0.lock() {
+            lookups.retain(|(source, _)| source != repo);
+        }
+    }
 }
 
 impl ChunkVerifier {
@@ -87,7 +129,9 @@ impl ChunkVerifier {
                         })
                 });
                 let matched = candidates.placements.len();
-                let verified = self.verify_capsule_chunk_candidates(candidates).await?;
+                let verified = self
+                    .verify_capsule_chunk_candidates(candidates, None)
+                    .await?;
                 Ok::<_, CrabError>((verified, indexed, matched))
             })
             .await
@@ -115,6 +159,7 @@ impl ChunkVerifier {
         &self,
         hashes: &[MerkleHash],
         index: &crab_metadata::capsule_protocol::CapsuleChunkIndex,
+        sources: &SourceLookups,
     ) -> Result<HashMap<MerkleHash, crab_staging::push_plan::ExistingChunkCandidate>> {
         let store = &self.store;
         let candidates = index
@@ -124,7 +169,7 @@ impl ChunkVerifier {
                 crab_metadata::capsule_protocol::MAX_CATALOG_BYTES,
             )
             .await?;
-        self.verify_capsule_chunk_candidates(candidates)
+        self.verify_capsule_chunk_candidates(candidates, Some(sources))
             .await
             .map(|verified| verified.candidates)
     }
@@ -132,6 +177,7 @@ impl ChunkVerifier {
     async fn verify_capsule_chunk_candidates(
         &self,
         candidates: crab_metadata::capsule_protocol::CapsuleChunkCandidates,
+        sources: Option<&SourceLookups>,
     ) -> Result<VerifiedRemoteCandidates> {
         #[derive(Default)]
         struct SourceCandidates<'a> {
@@ -165,17 +211,6 @@ impl ChunkVerifier {
                 repo.to_owned(),
                 self.router.global_prefix().to_owned(),
             );
-            let root = match crab_metadata::capsule_protocol::load_root(&layout).await {
-                Ok(root) => root,
-                Err(crab_metadata::error::MetadataError::Storage {
-                    source: crab_storage::StorageError::NotFound { .. },
-                }) => continue,
-                Err(error) => return Err(error.into()),
-            };
-            let lookup = crab_metadata::capsule_protocol::load_current_pointer_catalog_lookup(
-                &layout, &root,
-            )
-            .await?;
             let hashes = source
                 .shards
                 .into_iter()
@@ -183,7 +218,10 @@ impl ChunkVerifier {
                 .collect::<Vec<_>>();
             // Validate and release one source closure before opening the next;
             // otherwise each source could retain its entire format byte budget.
-            let catalog = lookup.shards(layout.store(), &hashes).await?;
+            // Only the bounded lookup survives, for the add session's next batch.
+            let Some(catalog) = source_shards(&layout, &hashes, sources).await? else {
+                continue;
+            };
             for placement in source.placements {
                 let Some(anchor) = candidates.anchors.get(&placement.source_anchor_id) else {
                     continue;
@@ -362,6 +400,41 @@ impl ChunkVerifier {
     }
 }
 
+/// Select one source repository's requested shards, or `None` once it no longer exists.
+async fn source_shards(
+    layout: &crab_storage::StoreLayout<crab_storage::Store>,
+    hashes: &[String],
+    sources: Option<&SourceLookups>,
+) -> Result<Option<crab_metadata::capsule_protocol::PointerCatalog>> {
+    let repo = layout.repo_prefix();
+    if let Some(sources) = sources
+        && let Some(lookup) = sources.get(repo)
+    {
+        match lookup.shards(layout.store(), hashes).await {
+            // A long session can outlive catalog runs that later publications
+            // superseded and GC removed; reload the source's current catalog.
+            Err(crab_metadata::error::MetadataError::Storage {
+                source: crab_storage::StorageError::NotFound { .. },
+            }) => sources.forget(repo),
+            result => return result.map(Some).map_err(Into::into),
+        }
+    }
+    let root = match crab_metadata::capsule_protocol::load_root(layout).await {
+        Ok(root) => root,
+        Err(crab_metadata::error::MetadataError::Storage {
+            source: crab_storage::StorageError::NotFound { .. },
+        }) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let lookup =
+        crab_metadata::capsule_protocol::load_current_pointer_catalog_lookup(layout, &root).await?;
+    let catalog = lookup.shards(layout.store(), hashes).await?;
+    if let Some(sources) = sources {
+        sources.remember(repo, Arc::new(lookup));
+    }
+    Ok(Some(catalog))
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct VerifiedRemoteCandidates {
     pub candidates: HashMap<MerkleHash, crab_staging::push_plan::ExistingChunkCandidate>,
@@ -415,6 +488,8 @@ pub(crate) struct AddRemoteChunkClassifier {
     verifier: ChunkVerifier,
     remote_chunk_index:
         tokio::sync::OnceCell<Option<crab_metadata::capsule_protocol::CapsuleChunkIndex>>,
+    // Add-time only: push revalidation reloads every source's current catalog.
+    source_lookups: SourceLookups,
     candidate_cache: Option<Arc<crate::cache::add_remote_candidates::AddRemoteCandidateCache>>,
     candidate_cache_hits: std::sync::atomic::AtomicU64,
     candidate_cache_misses: std::sync::atomic::AtomicU64,
@@ -456,6 +531,7 @@ impl AddRemoteChunkClassifier {
         Self {
             verifier,
             remote_chunk_index: tokio::sync::OnceCell::new(),
+            source_lookups: SourceLookups::default(),
             candidate_cache,
             candidate_cache_hits: std::sync::atomic::AtomicU64::new(0),
             candidate_cache_misses: std::sync::atomic::AtomicU64::new(0),
@@ -499,6 +575,7 @@ impl AddRemoteChunkClassifier {
                 CancellationToken::new(),
             ),
             remote_chunk_index: tokio::sync::OnceCell::new(),
+            source_lookups: SourceLookups::default(),
             candidate_cache,
             candidate_cache_hits: std::sync::atomic::AtomicU64::new(0),
             candidate_cache_misses: std::sync::atomic::AtomicU64::new(0),
@@ -641,8 +718,11 @@ impl crab_staging::push_plan::ExistingChunkLookup for AddRemoteChunkClassifier {
                 if let Some(chunk_index) = chunk_index {
                     tokio::time::timeout(
                         GLOBAL_CHUNK_LOOKUP_BUDGET,
-                        self.verifier
-                            .lookup_capsule_chunks_for_add(&misses, chunk_index),
+                        self.verifier.lookup_capsule_chunks_for_add(
+                            &misses,
+                            chunk_index,
+                            &self.source_lookups,
+                        ),
                     )
                     .await
                     .map_err(|_| {

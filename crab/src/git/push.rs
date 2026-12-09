@@ -2763,13 +2763,10 @@ mod tests {
             }
         }
 
-        #[tokio::test(flavor = "multi_thread")]
-        async fn capsule_push_exposes_committed_chunks_to_cold_cross_repository_add() {
-            use crab_staging::push_plan::ExistingChunkLookup;
+        /// Commit `content` as a Crab pointer in a new repository and push it to `repos/source`.
+        async fn publish_source_payload(store: &Store, content: &[u8]) -> Vec<(MerkleHash, u64)> {
             use crab_staging::stream::{StreamStageProgress, stage_reader_streaming};
 
-            let _git_env = CleanGitEnvGuard::new();
-            let content = test_deterministic_bytes(0x4cab, 2 * 1024 * 1024);
             let source = tempfile::tempdir().unwrap();
             let git = |args: &[&str]| {
                 let output = Command::new("git")
@@ -2793,7 +2790,7 @@ mod tests {
                 .await
                 .unwrap();
             let staged = stage_reader_streaming(
-                &mut std::io::Cursor::new(content.as_slice()),
+                &mut std::io::Cursor::new(content),
                 std::path::Path::new("model.bin"),
                 &staging,
                 StreamStageProgress::default(),
@@ -2825,8 +2822,6 @@ mod tests {
                     .await
                     .unwrap(),
             );
-            let reads = Arc::new(RangeCountingStore::new(Arc::new(AtomicUsize::new(0))));
-            let store = Store::new(reads.clone());
             let source_router = StoreLayout::new(store.clone(), "repos/source".to_owned());
             let layout = crab_storage::StoreLayout::new(
                 store.as_storage().clone(),
@@ -2858,7 +2853,65 @@ mod tests {
             .await
             .unwrap();
             assert!(result.all_ok(), "source publication failed: {result:?}");
-            drop(staging);
+            chunks
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn add_classifier_batches_reuse_the_source_catalog() {
+            use crab_staging::push_plan::ExistingChunkLookup;
+
+            let _git_env = CleanGitEnvGuard::new();
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let store = Store::new(Arc::new(RecordingReadStore {
+                inner: Arc::new(object_store::memory::InMemory::new()),
+                reads: Arc::clone(&reads),
+            }));
+            let content = test_deterministic_bytes(0x4cac, 2 * 1024 * 1024);
+            let chunks = publish_source_payload(&store, &content).await;
+            let classifier = AddRemoteChunkClassifier::with_test_cache(
+                store.clone(),
+                StoreLayout::new(store.clone(), "repos/consumer".to_owned()),
+                None,
+            );
+            let first = classifier
+                .lookup_existing_candidates(&chunks)
+                .await
+                .unwrap();
+            assert!(first.iter().all(Option::is_some), "{first:?}");
+            reads.lock().unwrap().clear();
+
+            let repeated = classifier
+                .lookup_existing_candidates(&chunks)
+                .await
+                .unwrap();
+
+            let source_reads = reads
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| path.starts_with("repos/source/"))
+                .cloned()
+                .collect::<Vec<_>>();
+            assert!(
+                repeated == first && source_reads.is_empty(),
+                "a later batch reloaded the source catalog: {source_reads:?}"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn capsule_push_exposes_committed_chunks_to_cold_cross_repository_add() {
+            use crab_staging::push_plan::ExistingChunkLookup;
+            use crab_staging::stream::{StreamStageProgress, stage_reader_streaming};
+
+            let _git_env = CleanGitEnvGuard::new();
+            let content = test_deterministic_bytes(0x4cab, 2 * 1024 * 1024);
+            let reads = Arc::new(RangeCountingStore::new(Arc::new(AtomicUsize::new(0))));
+            let store = Store::new(reads.clone());
+            let chunks = publish_source_payload(&store, &content).await;
+            let layout = crab_storage::StoreLayout::new(
+                store.as_storage().clone(),
+                "repos/source".to_owned(),
+            );
 
             let router = StoreLayout::new(store.clone(), "repos/consumer".to_owned());
             let cache_root = tempfile::tempdir().unwrap();
@@ -3171,7 +3224,11 @@ mod tests {
             let hashes = planned.keys().copied().collect::<Vec<_>>();
             let fresh = classifier
                 .verifier_for_test()
-                .lookup_capsule_chunks_for_add(&hashes, &index)
+                .lookup_capsule_chunks_for_add(
+                    &hashes,
+                    &index,
+                    &crate::git::chunk_reuse::SourceLookups::default(),
+                )
                 .await;
             let fresh = fresh.unwrap();
             assert_eq!(
