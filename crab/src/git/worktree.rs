@@ -155,12 +155,12 @@ pub(crate) fn refresh_index_stats(root: &Path, paths: &[PathBuf]) -> Result<usiz
     for path in paths {
         let rel = path.strip_prefix(root).unwrap_or(path);
         let metadata = gix_index::fs::Metadata::from_path_no_follow(path).map_err(CrabError::Io)?;
-        let stat = gix_index::entry::Stat::from_fs(&metadata)
+        let verified = crate::cmd::stream_stage::VerifiedIndexStat::from_metadata(&metadata)
             .map_err(|error| CrabError::Internal(format!("read worktree file stat: {error}")))?;
         updates.insert(
             index_path_bytes(rel),
             IndexStatUpdate {
-                stat,
+                stat: verified.stat,
                 expected_pointer: None,
             },
         );
@@ -176,13 +176,11 @@ pub(crate) fn refresh_verified_index_stats(
 ) -> Result<usize> {
     let mut updates = HashMap::with_capacity(paths.len());
     for (path, verified_stat, verified_len, file_hash, size) in paths {
-        let Ok(metadata) = gix_index::fs::Metadata::from_path_no_follow(path) else {
+        let Some(current) = crate::cmd::stream_stage::VerifiedIndexStat::from_path_no_follow(path)
+        else {
             continue;
         };
-        let Ok(current_stat) = gix_index::entry::Stat::from_fs(&metadata) else {
-            continue;
-        };
-        if current_stat != *verified_stat || metadata.len() != *verified_len {
+        if current.stat != *verified_stat || current.len != *verified_len {
             continue;
         }
         let Ok(rel) = path.strip_prefix(root) else {
