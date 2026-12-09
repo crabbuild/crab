@@ -3193,7 +3193,6 @@ async fn fetch_capsule_incremental_packs(
                 pack.path(),
                 &canonical_name,
                 maximum,
-                false,
             )
             .await
         } else {
@@ -3202,7 +3201,6 @@ async fn fetch_capsule_incremental_packs(
                 pack.path(),
                 &canonical_name,
                 maximum,
-                false,
             )
             .await
         };
@@ -3506,7 +3504,6 @@ async fn fetch_capsule_constrained_pack(
         pack.path(),
         &canonical_name,
         0,
-        false,
     )
     .await?;
     let apply_result = async {
@@ -3666,7 +3663,6 @@ async fn fetch_capsule_promisor_objects(
         pack.path(),
         &canonical_name,
         0,
-        true,
     )
     .await?;
     if let Err(error) = install_promisor_sidecar(&pack_dir, &canonical_name).await {

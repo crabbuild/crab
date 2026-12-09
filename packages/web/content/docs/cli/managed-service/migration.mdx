@@ -59,11 +59,13 @@ source repository's normal integrity and byte checks before copying:
 ```bash
 crab fsck
 crab clone --no-lazy crab://team-bucket/ml/models direct-proof
-git -C direct-proof fsck --strict --full
+git -C direct-proof fsck --full
 ```
 
-Hash representative hydrated files and retain the results as migration
-evidence. Resolve source corruption before creating a managed target.
+Omit `--strict`: it also rejects legacy objects that Crab accepts, such as the
+zero-padded tree modes early Git wrote. Hash representative hydrated files and
+retain the results as migration evidence. Resolve source corruption before
+creating a managed target.
 
 ### 2. Create the managed target
 

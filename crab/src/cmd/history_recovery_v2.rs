@@ -413,7 +413,9 @@ fn verify_git_refs(
     super::run_git(
         Command::new("git")
             .arg(format!("--git-dir={}", repository.display()))
-            .args(["fsck", "--strict", "--full", "--no-reflogs"])
+            // Connectivity and integrity only: `--strict` would reject
+            // legacy objects, such as zero-padded tree modes, that Crab admits.
+            .args(["fsck", "--full", "--no-reflogs"])
             .stdout(std::process::Stdio::null()),
         "verify capsule historical Git connectivity",
     )?;

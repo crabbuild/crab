@@ -166,7 +166,6 @@ async fn publish_blob(layout: &StoreLayout<crab_storage::Store>, name: &str) -> 
         &path,
         blake3::hash(&bytes).to_hex().as_ref(),
         LIMIT,
-        true,
     )
     .unwrap();
     let checksum = gix_hash::ObjectId::from_hex(installed.git_sha1.as_bytes()).unwrap();

@@ -145,6 +145,18 @@ pub(crate) fn inspect(
     Ok(structure)
 }
 
+/// Return the kind a tree entry links to, or `None` for a gitlink.
+fn entry_kind(mode: u16) -> Result<Option<Kind>, Violation> {
+    match mode {
+        0o040000 => Ok(Some(Kind::Tree)),
+        // Git accepts group-writable 100664 entries outside `fsck --strict`;
+        // early public histories, including Git's own, still contain them.
+        0o100644 | 0o100664 | 0o100755 | 0o120000 => Ok(Some(Kind::Blob)),
+        0o160000 => Ok(None),
+        _ => Err(Violation::Invalid("unsupported tree mode")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,16 +180,32 @@ mod tests {
             Err(Violation::Invalid("unsorted or duplicate tree entries"))
         ));
     }
-}
 
-/// Return the kind a tree entry links to, or `None` for a gitlink.
-fn entry_kind(mode: u16) -> Result<Option<Kind>, Violation> {
-    match mode {
-        0o040000 => Ok(Some(Kind::Tree)),
-        // Git accepts group-writable 100664 entries outside `fsck --strict`;
-        // early public histories, including Git's own, still contain them.
-        0o100644 | 0o100664 | 0o100755 | 0o120000 => Ok(Some(Kind::Blob)),
-        0o160000 => Ok(None),
-        _ => Err(Violation::Invalid("unsupported tree mode")),
+    #[test]
+    fn zero_padded_tree_modes_are_trees() {
+        // Early Git wrote `040000`; `git fsck --strict` rejects it, but such
+        // trees remain in long-lived public histories. `lib.c` sorts before
+        // `lib` only when `lib` is a tree.
+        let mut tree = Vec::new();
+        for (entry, oid) in [
+            (b"100644 lib.c\0".as_slice(), 1),
+            (b"040000 lib\0", 2),
+            (b"40000 src\0", 3),
+        ] {
+            tree.extend_from_slice(entry);
+            tree.extend_from_slice(&[oid; 20]);
+        }
+        let links = inspect(Kind::Tree, &tree, false)
+            .map(|structure| structure.links)
+            .ok();
+
+        assert_eq!(
+            links,
+            Some(vec![
+                (ObjectId::from_bytes_or_panic(&[1; 20]), Kind::Blob),
+                (ObjectId::from_bytes_or_panic(&[2; 20]), Kind::Tree),
+                (ObjectId::from_bytes_or_panic(&[3; 20]), Kind::Tree),
+            ])
+        );
     }
 }

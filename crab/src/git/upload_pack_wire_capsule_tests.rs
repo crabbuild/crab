@@ -195,7 +195,6 @@ async fn publish_commit(
         &source,
         blake3::hash(&pack_bytes).to_hex().as_ref(),
         LIMIT,
-        true,
     )
     .unwrap();
     let kinds = objects.iter().map(|(kind, _)| *kind).collect::<Vec<_>>();
