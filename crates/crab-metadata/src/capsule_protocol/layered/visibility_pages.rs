@@ -233,9 +233,11 @@ pub(super) fn encode(snapshot: &LayeredVisibilitySnapshot) -> Result<Bytes> {
     crate::pages::put_u32(&mut writer.bytes, header.len())?;
     writer.bytes.extend_from_slice(MAGIC);
     if writer.bytes.len() > MAX_LAYERED_VISIBILITY_BYTES {
-        return Err(corrupt(
-            "checkpoint visibility proof exceeds its byte bound",
-        ));
+        return Err(MetadataError::VisibilityProofLimit {
+            proof: "checkpoint Git visibility",
+            unit: "byte",
+            maximum: MAX_LAYERED_VISIBILITY_BYTES as u64,
+        });
     }
     Ok(writer.bytes.into())
 }

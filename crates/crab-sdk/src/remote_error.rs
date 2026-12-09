@@ -160,7 +160,7 @@ pub(crate) fn metadata_kind(error: &crab_metadata::error::MetadataError) -> Erro
         E::RepositoryFormatUpgradeRequired { .. } => ErrorKind::UnsupportedCapability,
         #[cfg(any(feature = "files", feature = "publish"))]
         E::FileLookupLimit { .. } => ErrorKind::LimitExceeded,
-        E::CapsulePlanSize { .. } => ErrorKind::LimitExceeded,
+        E::CapsulePlanSize { .. } | E::VisibilityProofLimit { .. } => ErrorKind::LimitExceeded,
         E::Storage { source } => storage_kind(source),
         E::CorruptObject { .. }
         | E::BrowseIndexRecord { .. }
@@ -398,6 +398,16 @@ mod tests {
             let mapped = crab_storage::map_object_store_error(wrapped, "object");
             assert_eq!(storage_kind(&mapped), expected);
         }
+    }
+
+    #[test]
+    fn visibility_proof_limit_is_a_limit_not_corruption() {
+        let error = crab_metadata::error::MetadataError::VisibilityProofLimit {
+            proof: "shared Git visibility",
+            unit: "byte",
+            maximum: 512,
+        };
+        assert_eq!(metadata_kind(&error), ErrorKind::LimitExceeded);
     }
 
     #[test]

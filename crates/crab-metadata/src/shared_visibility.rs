@@ -311,7 +311,11 @@ impl Prepared {
             for oid in set.iter() {
                 objects.insert(oid.clone());
                 if objects.len() as u64 > MAX_GIT_VISIBILITY_OBJECTS {
-                    return Err(corrupt("shared visibility dictionary exceeds object bound"));
+                    return Err(MetadataError::VisibilityProofLimit {
+                        proof: "shared Git visibility dictionary",
+                        unit: "object",
+                        maximum: MAX_GIT_VISIBILITY_OBJECTS,
+                    });
                 }
             }
         }
@@ -421,7 +425,11 @@ impl Prepared {
             cached.insert(key, root.clone());
             roots.push(Some(root));
             if writer.bytes.len() as u64 > MAX_GIT_VISIBILITY_INDEX_BYTES {
-                return Err(corrupt("shared visibility exceeds byte bound"));
+                return Err(MetadataError::VisibilityProofLimit {
+                    proof: "shared Git visibility",
+                    unit: "byte",
+                    maximum: MAX_GIT_VISIBILITY_INDEX_BYTES,
+                });
             }
         }
         Ok((descriptor, roots))
