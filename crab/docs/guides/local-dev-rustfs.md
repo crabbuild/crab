@@ -113,17 +113,16 @@ export AWS_ENDPOINT_URL=http://127.0.0.1:9000
 export AWS_EC2_METADATA_DISABLED=true   # skip IMDS lookup on macOS/Linux
 ```
 
-For Crab-specific config, point the remote URL at your bucket:
+Then point the remote URL at your bucket:
 
 ```bash
 crab init crab://dev-bucket/my-repo
-crab config set storage.endpoint http://127.0.0.1:9000
-crab config set storage.force_path_style true
 ```
 
-`force_path_style = true` is important. RustFS (like single-node MinIO) does not
-serve virtual-hosted-style URLs by default — requests go to
-`http://127.0.0.1:9000/<bucket>/<key>`, not `http://<bucket>.127.0.0.1:9000/`.
+The storage endpoint comes only from `AWS_ENDPOINT_URL`; `.crab.toml` has no
+setting for it. Crab addresses a custom endpoint path-style, as RustFS (like
+single-node MinIO) requires: requests go to `http://127.0.0.1:9000/<bucket>/<key>`,
+not `http://<bucket>.127.0.0.1:9000/`.
 
 ## Smoke Test
 
@@ -410,8 +409,7 @@ pgrep -lf "minio server"             # find PID
 kill <pid>
 ```
 
-Or pick a different port and update `AWS_ENDPOINT_URL` + `storage.endpoint`
-accordingly.
+Or pick a different port and update `AWS_ENDPOINT_URL` accordingly.
 
 ### Data disappeared after reboot (macOS)
 
