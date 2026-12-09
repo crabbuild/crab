@@ -1739,13 +1739,15 @@ async fn write_fetch_response<W: AsyncWrite + Unpin>(
         .then_some(plan.common_haves.as_slice())
         .unwrap_or_default();
     let allow_external_bases = external_thin_pack_eligible(request, &plan);
-    if request.haves.is_empty() && request.done {
+    let shared = request.haves.is_empty()
+        && RemoteGitRepository::shares_generated_pack(plan.object_ids.len());
+    if shared && request.done {
         // Identical cache waiters do not perform repository reads while the
         // producer builds the immutable response artifact.
         release_read_admission(admission).await?;
         tracing::debug!("released upload-pack read admission before generated-pack cache wait");
     }
-    let generated = if request.haves.is_empty() {
+    let generated = if shared {
         let authorization_digest = proof.authorization_digest_for_refs(visible_ref_names);
         let cache_key = repository.generated_pack_cache_key(
             authorization_digest,
