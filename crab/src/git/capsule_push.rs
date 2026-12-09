@@ -682,12 +682,14 @@ async fn run_inner(
             let result = if changes_namespace {
                 let commit_layout = layout.clone();
                 let commit_push_ref_head_bases = push_ref_head_bases.clone();
-                crab_write::with_ref_namespaces_wait(
+                // Namespace contention is not a semantic conflict: sibling ref
+                // creations share the lease. Wait like every other publisher;
+                // `lock_wait` governs contested refs, not their namespaces.
+                crab_write::with_ref_namespaces(
                     layout.store(),
                     &layout,
                     &ref_names,
                     config.lock_ttl,
-                    config.lock_wait,
                     cancel,
                     |scoped| async move {
                         if scoped.is_cancelled() {

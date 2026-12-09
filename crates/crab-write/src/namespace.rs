@@ -47,7 +47,7 @@ where
 }
 
 /// Serialize ref-name changes with an explicit contention wait budget.
-pub async fn with_ref_namespaces_wait<T, E, F, Fut>(
+async fn with_ref_namespaces_wait<T, E, F, Fut>(
     store: &Store,
     layout: &StoreLayout<Store>,
     ref_names: &[String],

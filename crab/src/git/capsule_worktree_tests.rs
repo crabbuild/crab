@@ -408,8 +408,18 @@ async fn publish_ref(
         git_dir: Some(git_dir.to_path_buf()),
         ..Default::default()
     };
+    publish_ref_with(&config, store, router, staging, reference).await
+}
+
+async fn publish_ref_with(
+    config: &PushConfig,
+    store: &Store,
+    router: &StoreLayout,
+    staging: &Arc<StagingAreaReadOnly>,
+    reference: &str,
+) -> crate::core::error::Result<PushResult> {
     super::capsule_push::run(
-        &config,
+        config,
         &[PushSpec {
             force: false,
             src: reference.to_owned(),
@@ -848,17 +858,23 @@ async fn namespace_contention_retains_linked_recipe_until_successful_retry() {
     let cancel = CancellationToken::new();
     // Current publication may leave immutable orphans after preparation. The
     // namespace lease must still prevent visibility and preserve retry authority.
-    crab_write::with_ref_namespaces_wait(
+    // A short TTL bounds the contender's namespace wait to four seconds.
+    let contender = PushConfig {
+        git_dir: Some(git_dir.clone()),
+        lock_ttl: std::time::Duration::from_secs(2),
+        ..Default::default()
+    };
+    crab_write::with_ref_namespaces(
         layout.store(),
         &layout,
         &["refs/heads/linked".to_owned()],
         std::time::Duration::from_mins(1),
-        std::time::Duration::ZERO,
         &cancel,
         |_| async {
-            let error = publish_ref(&store, &router, &git_dir, &staging, "refs/heads/linked")
-                .await
-                .unwrap_err();
+            let error =
+                publish_ref_with(&contender, &store, &router, &staging, "refs/heads/linked")
+                    .await
+                    .unwrap_err();
             assert!(matches!(
                 crate::git::push::PushRejectReason::from_error(&error),
                 crate::git::push::PushRejectReason::LockContention { .. }
@@ -890,4 +906,58 @@ async fn namespace_contention_retains_linked_recipe_until_successful_retry() {
         hydrator.reconstruct_from_pointer(&pointer).await.unwrap(),
         content
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_ref_push_waits_for_a_sibling_namespace_lease() {
+    let _git_env = crate::test::git_repo::CleanGitEnvGuard::new();
+    let cache_root = tempfile::tempdir().unwrap();
+    let _cache = crate::test::git_repo::CacheDirGuard::new(cache_root.path());
+    let fixture = GitFixture::new();
+    std::fs::write(fixture.work_tree().join("README.md"), b"init").unwrap();
+    GitFixture::run_git(fixture.work_tree(), &["add", "README.md"]);
+    GitFixture::run_git(fixture.work_tree(), &["commit", "-m", "initial"]);
+    let linked = fixture.add_linked_worktree("team/b");
+    let git_dir = GitFixture::linked_git_dir(&linked);
+    let content = deterministic_content(12, 64 * 1024);
+    let root = commit_linked_pointer(&linked, "team.bin", &content).await;
+    let staging = Arc::new(StagingAreaReadOnly::open(root).await.unwrap());
+    let store = Store::new(Arc::new(InMemory::new()));
+    let router = StoreLayout::new(store.clone(), "namespace-wait".to_owned());
+    initialize_remote(&store, &router).await;
+    let layout = crab_storage::StoreLayout::with_global_prefix(
+        store.as_storage().clone(),
+        router.repo_prefix().to_owned(),
+        router.global_prefix().to_owned(),
+    );
+    // Creating `team/a` holds the `refs/heads/team` namespace that `team/b` needs.
+    let (held, held_rx) = tokio::sync::oneshot::channel();
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let holder = tokio::spawn({
+        let released = Arc::clone(&released);
+        async move {
+            crab_write::with_ref_namespaces(
+                layout.store(),
+                &layout,
+                &["refs/heads/team/a".to_owned()],
+                std::time::Duration::from_mins(1),
+                &CancellationToken::new(),
+                |_| async move {
+                    let _ = held.send(());
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    released.store(true, std::sync::atomic::Ordering::Release);
+                    Ok::<(), crab_write::WriteError>(())
+                },
+            )
+            .await
+        }
+    });
+    held_rx.await.unwrap();
+
+    let result = publish_ref(&store, &router, &git_dir, &staging, "refs/heads/team/b")
+        .await
+        .expect("namespace contention waits instead of rejecting the push");
+
+    assert!(result.all_ok() && released.load(std::sync::atomic::Ordering::Acquire));
+    holder.await.unwrap().unwrap();
 }
