@@ -8,7 +8,12 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { buildIntegrationSnippets, registryHostFromLocation } from "./api";
+import {
+  buildEcosystemSnippets,
+  buildIntegrationSnippets,
+  ecosystemInfo,
+  registryHostFromLocation,
+} from "./api";
 import { CopyButton } from "./copy-button";
 
 function CommandBlock({
@@ -41,21 +46,109 @@ function CommandBlock({
 export function IntegrationDialog({
   open,
   onOpenChange,
+  ecosystem = "oci",
   owner,
   registrySlug,
   image,
   reference = "latest",
+  packageName,
+  version = "1.0.0",
   onManageTokens,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  ecosystem?: string;
   owner: string;
   registrySlug: string;
   image?: string;
   reference?: string;
+  packageName?: string;
+  version?: string;
   onManageTokens?: () => void;
 }) {
   const host = registryHostFromLocation();
+  const eco = ecosystemInfo(ecosystem);
+
+  if (ecosystem !== "oci") {
+    const ecoSnippets = buildEcosystemSnippets({
+      ecosystem,
+      host,
+      owner,
+      registrySlug,
+      packageName,
+      version,
+    });
+    const firstTab = ecoSnippets.tabs[0]?.key ?? "cli";
+    return (
+      <Dialog open={open} onOpenChange={onOpenChange}>
+        <DialogContent className="max-h-[88vh] overflow-y-auto sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-base">
+              <TerminalIcon className="size-4 text-muted-foreground" />
+              <span>
+                Integrate {eco.shortLabel}: {owner}/{registrySlug}
+              </span>
+            </DialogTitle>
+            <DialogDescription>
+              Endpoint:{" "}
+              <code className="rounded bg-muted px-1 py-0.5 text-xs">
+                {ecoSnippets.endpointUrl}
+              </code>
+              . Authenticate with a scoped{" "}
+              <code className="rounded bg-muted px-1 py-0.5 text-xs">
+                crab_pkg_
+              </code>{" "}
+              token (large uploads ≥ 16 MiB use Xet deduplication).
+            </DialogDescription>
+          </DialogHeader>
+
+          <Tabs defaultValue={firstTab} className="min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <TabsList>
+                {ecoSnippets.tabs.map((tab) => (
+                  <TabsTrigger key={tab.key} value={tab.key}>
+                    {tab.label}
+                  </TabsTrigger>
+                ))}
+              </TabsList>
+              {onManageTokens && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    onOpenChange(false);
+                    onManageTokens();
+                  }}
+                >
+                  <KeyRoundIcon />
+                  Manage Tokens
+                </Button>
+              )}
+            </div>
+
+            {ecoSnippets.tabs.map((tab) => (
+              <TabsContent
+                key={tab.key}
+                value={tab.key}
+                className="mt-3 grid gap-3"
+              >
+                {tab.blocks.map((block) => (
+                  <CommandBlock
+                    key={block.title}
+                    title={block.title}
+                    description={block.description}
+                    code={block.code}
+                  />
+                ))}
+              </TabsContent>
+            ))}
+          </Tabs>
+        </DialogContent>
+      </Dialog>
+    );
+  }
+
   const snippets = buildIntegrationSnippets({
     host,
     owner,

@@ -5,6 +5,7 @@ use std::{
 
 use axum::{
     Extension, Json, Router,
+    body::Body,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
     middleware,
@@ -22,6 +23,14 @@ use crate::{
         Address,
         package_registry::{
             RegistryRecord, RegistryVisibility, UpdateRegistryPolicyInput,
+            artifacts::{
+                GetPackageDetail, GetPackageDetailInput, ListPackageSummaries, PackageAssetRecord,
+                PackageSummary, PackageTagHistoryEntry, PackageTagView, PackageVersionActionInput,
+                PackageVersionRecord, PublishPackageAsset, PublishPackageAssetInput,
+                PublishPackageOutcome, RestorePackageVersion, RestorePackageVersionOutcome,
+                SetPackageTag, SetPackageTagInput, SetPackageTagOutcome, SetPackageYank,
+                SetPackageYankInput, SoftDeletePackageVersion,
+            },
             blobs::{BlobRecord, BlobStorageKind},
             manifests::{
                 ChildKind, ChildManifestMeta, DeleteManifestOrTag, DeleteManifestOrTagInput,
@@ -38,7 +47,7 @@ use crate::{
     packages::{
         CreatedRegistryToken, ECOSYSTEM_OCI, PackageError, cell_identity, cells, create_registry,
         create_registry_token, get_registry_by_id, list_owner_registries, list_registry_tokens,
-        oci::auth::authorize_owner_management, package_storage, retire_registry,
+        oci::auth::authorize_owner_management, package_storage, protocols, retire_registry,
         revoke_registry_token, update_registry_policy, valid_image_name, valid_sha256_digest,
         valid_tag, xet::XetRecipeSummary,
     },
@@ -46,9 +55,10 @@ use crate::{
 };
 
 const MAX_INSPECT_CONFIG_BYTES: usize = 2 * 1024 * 1024;
+const MAX_UI_ASSET_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
-    Router::new()
+    let json_routes = Router::new()
         .route(
             "/api/owners/{owner}/package-registries",
             get(list_registries).post(create_registry_handler),
@@ -84,6 +94,30 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
             post(restore_version_handler),
         )
         .route(
+            "/api/package-registries/{registry_id}/packages",
+            get(list_packages_handler),
+        )
+        .route(
+            "/api/package-registries/{registry_id}/packages/detail",
+            get(package_detail_handler),
+        )
+        .route(
+            "/api/package-registries/{registry_id}/packages/tags",
+            put(set_package_tag_handler),
+        )
+        .route(
+            "/api/package-registries/{registry_id}/packages/yank",
+            post(set_package_yank_handler),
+        )
+        .route(
+            "/api/package-registries/{registry_id}/packages/versions",
+            delete(delete_package_version_handler),
+        )
+        .route(
+            "/api/package-registries/{registry_id}/packages/versions/restore",
+            post(restore_package_version_handler),
+        )
+        .route(
             "/api/package-registries/{registry_id}/tokens",
             get(list_tokens_handler).post(create_token_handler),
         )
@@ -91,7 +125,17 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
             "/api/package-registries/{registry_id}/tokens/{token_id}",
             delete(revoke_token_handler),
         )
-        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(DefaultBodyLimit::max(64 * 1024));
+
+    let upload_routes = Router::new()
+        .route(
+            "/api/package-registries/{registry_id}/packages/upload",
+            put(upload_package_asset_handler),
+        )
+        .layer(DefaultBodyLimit::max(MAX_UI_ASSET_UPLOAD_BYTES));
+
+    json_routes
+        .merge(upload_routes)
         .route_layer(middleware::from_fn_with_state(server, app::admit))
 }
 
@@ -1027,4 +1071,431 @@ async fn revoke_token_handler(
     let actor = authorize_owner_management(&server, &principal, &record.owner, true).await?;
     revoke_registry_token(&server, registry_id, token_id, &actor).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+struct PackagesListResponse {
+    packages: Vec<PackageSummary>,
+}
+
+async fn list_packages_handler(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(registry_id): Path<Uuid>,
+) -> Result<Json<PackagesListResponse>, ApiPkgError> {
+    let record = get_registry_by_id(&server, registry_id)
+        .await?
+        .ok_or(PackageError::NotFound)?;
+    let _actor = authorize_owner_management(&server, &principal, &record.owner, false).await?;
+    let packages = cells(&server)?
+        .query::<ListPackageSummaries>(Address::PackageRegistry(registry_id), None, ())
+        .await?
+        .output;
+    Ok(Json(PackagesListResponse { packages }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackageDetailQuery {
+    package: String,
+    #[serde(default)]
+    include_deleted: bool,
+}
+
+#[derive(Serialize)]
+struct PackageAssetView {
+    #[serde(flatten)]
+    record: PackageAssetRecord,
+    storage_kind: BlobStorageKind,
+    xet_recipe: Option<XetRecipeSummary>,
+    download_path: String,
+}
+
+#[derive(Serialize)]
+struct PackageVersionDetailView {
+    record: PackageVersionRecord,
+    assets: Vec<PackageAssetView>,
+    tags: Vec<PackageTagView>,
+}
+
+#[derive(Serialize)]
+struct PackageDetailResponse {
+    registry: RegistryRecord,
+    package: String,
+    display_name: String,
+    versions: Vec<PackageVersionDetailView>,
+    tags: Vec<PackageTagView>,
+    tag_history: Vec<PackageTagHistoryEntry>,
+}
+
+async fn package_detail_handler(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(registry_id): Path<Uuid>,
+    Query(query): Query<PackageDetailQuery>,
+) -> Result<Json<PackageDetailResponse>, ApiPkgError> {
+    if query.package.trim().is_empty() {
+        return Err(PackageError::Invalid("package name is required").into());
+    }
+    let registry = get_registry_by_id(&server, registry_id)
+        .await?
+        .ok_or(PackageError::NotFound)?;
+    let _actor = authorize_owner_management(&server, &principal, &registry.owner, false).await?;
+    let detail = cells(&server)?
+        .query::<GetPackageDetail>(
+            Address::PackageRegistry(registry_id),
+            None,
+            GetPackageDetailInput {
+                package: query.package,
+                include_deleted: query.include_deleted,
+            },
+        )
+        .await?
+        .output
+        .ok_or(PackageError::NotFound)?;
+
+    let blob_by_digest: HashMap<&str, &BlobRecord> = detail
+        .blobs
+        .iter()
+        .map(|blob| (blob.digest.as_str(), blob))
+        .collect();
+    let storage = package_storage(&server)?;
+
+    let mut versions = Vec::with_capacity(detail.versions.len());
+    for ver in detail.versions {
+        let mut assets = Vec::with_capacity(ver.assets.len());
+        for asset in ver.assets {
+            let blob = blob_by_digest.get(asset.digest.as_str());
+            let storage_kind = blob.map_or(BlobStorageKind::Whole, |b| b.storage_kind);
+            let xet_recipe = if let Some(b) = blob
+                && b.storage_kind == BlobStorageKind::Xet
+            {
+                storage
+                    .read_xet_recipe_summary(registry.id, b.storage_generation, b.locator_id)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            let download_path = build_asset_download_path(
+                &registry,
+                &detail.package,
+                &ver.record.version,
+                &asset.filename,
+            );
+            assets.push(PackageAssetView {
+                record: asset,
+                storage_kind,
+                xet_recipe,
+                download_path,
+            });
+        }
+        versions.push(PackageVersionDetailView {
+            record: ver.record,
+            assets,
+            tags: ver.tags,
+        });
+    }
+
+    Ok(Json(PackageDetailResponse {
+        registry,
+        package: detail.package,
+        display_name: detail.display_name,
+        versions,
+        tags: detail.tags,
+        tag_history: detail.tag_history,
+    }))
+}
+
+fn build_asset_download_path(
+    registry: &RegistryRecord,
+    package: &str,
+    version: &str,
+    filename: &str,
+) -> String {
+    let base = format!(
+        "/pkg/{}/{}/{}",
+        registry.owner, registry.slug, registry.ecosystem
+    );
+    match registry.ecosystem.as_str() {
+        "npm" => {
+            let encoded = package.replace('/', "%2F");
+            format!("{base}/{encoded}/-/{filename}")
+        }
+        "pypi" => format!("{base}/files/{package}/{version}/{filename}"),
+        "cargo" => format!("{base}/api/v1/crates/{package}/{version}/download"),
+        "maven" => {
+            if let Some((group, artifact)) = package.split_once(':') {
+                let group_path = group.replace('.', "/");
+                format!("{base}/{group_path}/{artifact}/{version}/{filename}")
+            } else {
+                format!("{base}/{package}/{version}/{filename}")
+            }
+        }
+        _ => format!("{base}/{package}/{version}/{filename}"),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetPackageTagRequest {
+    package: String,
+    tag: String,
+    target_version: String,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+}
+
+async fn set_package_tag_handler(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(registry_id): Path<Uuid>,
+    Json(input): Json<SetPackageTagRequest>,
+) -> Result<Json<SetPackageTagOutcome>, ApiPkgError> {
+    if input.package.trim().is_empty()
+        || input.tag.trim().is_empty()
+        || input.target_version.trim().is_empty()
+    {
+        return Err(PackageError::Invalid("package, tag, and target_version are required").into());
+    }
+    let record = get_registry_by_id(&server, registry_id)
+        .await?
+        .ok_or(PackageError::NotFound)?;
+    let actor = authorize_owner_management(&server, &principal, &record.owner, true).await?;
+    let outcome = cells(&server)?
+        .command::<SetPackageTag>(
+            Address::PackageRegistry(registry_id),
+            cell_identity()?,
+            SetPackageTagInput {
+                package: input.package,
+                tag: input.tag,
+                target_version: input.target_version,
+                expected_revision: input.expected_revision,
+                actor,
+            },
+        )
+        .await?
+        .output;
+    match outcome {
+        SetPackageTagOutcome::Updated { .. } => Ok(Json(outcome)),
+        SetPackageTagOutcome::TargetNotFound => Err(PackageError::NotFound.into()),
+        SetPackageTagOutcome::Conflict { .. } => {
+            Err(PackageError::Conflict("package tag revision mismatch").into())
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetPackageYankRequest {
+    package: String,
+    version: String,
+    yanked: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn set_package_yank_handler(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(registry_id): Path<Uuid>,
+    Json(input): Json<SetPackageYankRequest>,
+) -> Result<Json<PackageVersionRecord>, ApiPkgError> {
+    if input.package.trim().is_empty() || input.version.trim().is_empty() {
+        return Err(PackageError::Invalid("package and version are required").into());
+    }
+    let record = get_registry_by_id(&server, registry_id)
+        .await?
+        .ok_or(PackageError::NotFound)?;
+    let actor = authorize_owner_management(&server, &principal, &record.owner, true).await?;
+    let updated = cells(&server)?
+        .command::<SetPackageYank>(
+            Address::PackageRegistry(registry_id),
+            cell_identity()?,
+            SetPackageYankInput {
+                package: input.package,
+                version: input.version,
+                yanked: input.yanked,
+                reason: input.reason,
+                actor,
+            },
+        )
+        .await?
+        .output
+        .ok_or(PackageError::NotFound)?;
+    Ok(Json(updated))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackageVersionQuery {
+    package: String,
+    version: String,
+}
+
+async fn delete_package_version_handler(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(registry_id): Path<Uuid>,
+    Query(query): Query<PackageVersionQuery>,
+) -> Result<StatusCode, ApiPkgError> {
+    let record = get_registry_by_id(&server, registry_id)
+        .await?
+        .ok_or(PackageError::NotFound)?;
+    let actor = authorize_owner_management(&server, &principal, &record.owner, true).await?;
+    let deleted = cells(&server)?
+        .command::<SoftDeletePackageVersion>(
+            Address::PackageRegistry(registry_id),
+            cell_identity()?,
+            PackageVersionActionInput {
+                package: query.package,
+                version: query.version,
+                actor,
+            },
+        )
+        .await?
+        .output;
+    if deleted {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(PackageError::NotFound.into())
+    }
+}
+
+async fn restore_package_version_handler(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(registry_id): Path<Uuid>,
+    Query(query): Query<PackageVersionQuery>,
+) -> Result<Json<RestorePackageVersionOutcome>, ApiPkgError> {
+    let record = get_registry_by_id(&server, registry_id)
+        .await?
+        .ok_or(PackageError::NotFound)?;
+    let actor = authorize_owner_management(&server, &principal, &record.owner, true).await?;
+    let outcome = cells(&server)?
+        .command::<RestorePackageVersion>(
+            Address::PackageRegistry(registry_id),
+            cell_identity()?,
+            PackageVersionActionInput {
+                package: query.package,
+                version: query.version,
+                actor,
+            },
+        )
+        .await?
+        .output;
+    match outcome {
+        RestorePackageVersionOutcome::Restored(_)
+        | RestorePackageVersionOutcome::AlreadyActive(_) => Ok(Json(outcome)),
+        RestorePackageVersionOutcome::NotFound => Err(PackageError::NotFound.into()),
+        RestorePackageVersionOutcome::WindowExpired => {
+            Err(PackageError::Conflict("restore window has expired").into())
+        }
+        RestorePackageVersionOutcome::IncompleteAssets => {
+            Err(PackageError::Conflict("referenced blobs are no longer retained").into())
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadAssetQuery {
+    package: String,
+    version: String,
+    filename: String,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    tag: Option<String>,
+}
+
+async fn upload_package_asset_handler(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(registry_id): Path<Uuid>,
+    Query(query): Query<UploadAssetQuery>,
+    body: Body,
+) -> Result<(StatusCode, Json<PublishPackageOutcome>), ApiPkgError> {
+    let package = query.package.trim().to_owned();
+    let version = query.version.trim().to_owned();
+    let filename = query.filename.trim().to_owned();
+    if package.is_empty()
+        || version.is_empty()
+        || filename.is_empty()
+        || package.contains("..")
+        || version.contains('/')
+        || filename.contains('/')
+    {
+        return Err(PackageError::Invalid("invalid package, version, or filename").into());
+    }
+    let record = get_registry_by_id(&server, registry_id)
+        .await?
+        .ok_or(PackageError::NotFound)?;
+    let actor = authorize_owner_management(&server, &principal, &record.owner, true).await?;
+    let bytes = axum::body::to_bytes(body, MAX_UI_ASSET_UPLOAD_BYTES)
+        .await
+        .map_err(|_| PackageError::Invalid("uploaded asset exceeds 64 MiB browser upload limit"))?;
+    let digests = protocols::compute_asset_digests(&bytes);
+    let storage = package_storage(&server)?;
+    let staged = storage
+        .stage_body_to_blob(
+            &server.local_staging,
+            &server.cancellation,
+            record.id,
+            record.storage_generation,
+            Body::from(bytes),
+            Some(&digests.sha256),
+        )
+        .await
+        .map_err(PackageError::from)?;
+    let tags = query.tag.into_iter().filter(|t| !t.is_empty()).collect();
+    let summary = query.summary.unwrap_or_default();
+    let outcome = cells(&server)?
+        .command::<PublishPackageAsset>(
+            Address::PackageRegistry(record.id),
+            cell_identity()?,
+            PublishPackageAssetInput {
+                package: package.clone(),
+                display_name: package,
+                version,
+                summary: summary.clone(),
+                description: summary,
+                license: None,
+                author: Some(actor.clone()),
+                homepage: None,
+                metadata_json: None,
+                filename,
+                digest: staged.digest,
+                sha1: (!digests.sha1.is_empty()).then_some(digests.sha1),
+                sha512_sri: Some(digests.sha512_sri),
+                md5: Some(digests.md5),
+                media_type: "application/octet-stream".to_owned(),
+                size: staged.size,
+                locator_id: staged.locator_id,
+                storage_generation: record.storage_generation,
+                storage_kind: staged.storage_kind,
+                asset_metadata_json: None,
+                tags,
+                allow_multi_asset: true,
+                actor,
+            },
+        )
+        .await?
+        .output;
+    match outcome {
+        PublishPackageOutcome::Published { .. } => Ok((StatusCode::CREATED, Json(outcome))),
+        PublishPackageOutcome::VersionExists
+        | PublishPackageOutcome::AssetConflict
+        | PublishPackageOutcome::VersionDeleted => {
+            storage
+                .delete_blob_best_effort(
+                    record.id,
+                    record.storage_generation,
+                    staged.locator_id,
+                    staged.storage_kind,
+                )
+                .await;
+            Err(PackageError::Conflict("package asset conflicts with existing version").into())
+        }
+    }
 }

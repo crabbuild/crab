@@ -1,4 +1,5 @@
 pub(crate) mod oci;
+pub(crate) mod protocols;
 pub(crate) mod storage;
 pub(crate) mod xet;
 
@@ -32,6 +33,23 @@ pub(crate) use storage::PackageStorageRoot;
 
 pub(crate) const TOKEN_PREFIX: &str = "crab_pkg_";
 pub(crate) const ECOSYSTEM_OCI: &str = "oci";
+pub(crate) const ECOSYSTEM_NPM: &str = "npm";
+pub(crate) const ECOSYSTEM_PYPI: &str = "pypi";
+pub(crate) const ECOSYSTEM_CARGO: &str = "cargo";
+pub(crate) const ECOSYSTEM_MAVEN: &str = "maven";
+pub(crate) const ECOSYSTEM_GENERIC: &str = "generic";
+
+pub(crate) fn is_supported_ecosystem(value: &str) -> bool {
+    matches!(
+        value,
+        ECOSYSTEM_OCI
+            | ECOSYSTEM_NPM
+            | ECOSYSTEM_PYPI
+            | ECOSYSTEM_CARGO
+            | ECOSYSTEM_MAVEN
+            | ECOSYSTEM_GENERIC
+    )
+}
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PackageError {
@@ -218,9 +236,9 @@ pub(crate) async fn create_registry(
     if !valid_registry_slug(slug) {
         return Err(PackageError::Invalid("registry slug is invalid"));
     }
-    if ecosystem != ECOSYSTEM_OCI {
+    if !is_supported_ecosystem(ecosystem) {
         return Err(PackageError::Invalid(
-            "only the 'oci' ecosystem is currently enabled",
+            "unsupported package registry ecosystem",
         ));
     }
     if request_id.is_nil() {

@@ -248,58 +248,67 @@ export function RegistrySettings({
               </CardTitle>
               <CardDescription>
                 Mint scoped <code className="text-xs">crab_pkg_</code> tokens
-                for Docker CLI, GitHub Actions, and Kubernetes{" "}
-                <code className="text-xs">imagePullSecrets</code>.
+                for CLI, CI/CD, and automated package workflows.
               </CardDescription>
             </div>
           </div>
         </CardHeader>
 
         <CardContent className="grid gap-5">
-          {createdSecret && (
-            <div
-              role="status"
-              className="grid gap-3 rounded-lg border border-success/40 bg-success/10 p-4"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-sm font-semibold text-foreground">
-                  Token “{createdSecret.summary.name}” created — copy it now
-                </div>
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="ghost"
-                  onClick={() => setCreatedSecret(null)}
+          {createdSecret &&
+            (() => {
+              const quickCmd =
+                registry.ecosystem === "oci"
+                  ? `echo "${createdSecret.secret}" | docker login ${host} -u crab --password-stdin`
+                  : registry.ecosystem === "cargo"
+                    ? `cargo login --registry crab-${registry.slug} "${createdSecret.secret}"`
+                    : registry.ecosystem === "pypi"
+                      ? `twine upload --repository-url http://${host}/pkg/${registry.owner}/${registry.slug}/pypi/ -u crab -p "${createdSecret.secret}" dist/*`
+                      : registry.ecosystem === "npm"
+                        ? `npm config set //${host}/pkg/${registry.owner}/${registry.slug}/npm/:_authToken "${createdSecret.secret}"`
+                        : `curl -fsSL -H "Authorization: Bearer ${createdSecret.secret}" http://${host}/pkg/${registry.owner}/${registry.slug}/${registry.ecosystem}/...`;
+              return (
+                <div
+                  role="status"
+                  className="grid gap-3 rounded-lg border border-success/40 bg-success/10 p-4"
                 >
-                  Dismiss
-                </Button>
-              </div>
-              <p className="m-0 text-xs text-muted-foreground">
-                This secret is shown once and never stored in plaintext.
-              </p>
-              <div className="flex flex-wrap items-center gap-2 rounded-md border bg-background px-3 py-2 font-mono text-xs">
-                <span className="min-w-0 flex-1 break-all select-all">
-                  {createdSecret.secret}
-                </span>
-                <CopyButton
-                  value={createdSecret.secret}
-                  label="Copy secret"
-                  size="xs"
-                />
-              </div>
-              <div className="flex flex-wrap items-center gap-2 rounded-md border bg-background px-3 py-2 font-mono text-xs">
-                <span className="min-w-0 flex-1 break-all">
-                  echo &quot;{createdSecret.secret}&quot; | docker login {host}{" "}
-                  -u crab --password-stdin
-                </span>
-                <CopyButton
-                  value={`echo "${createdSecret.secret}" | docker login ${host} -u crab --password-stdin`}
-                  label="Copy login"
-                  size="xs"
-                />
-              </div>
-            </div>
-          )}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-sm font-semibold text-foreground">
+                      Token “{createdSecret.summary.name}” created — copy it now
+                    </div>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => setCreatedSecret(null)}
+                    >
+                      Dismiss
+                    </Button>
+                  </div>
+                  <p className="m-0 text-xs text-muted-foreground">
+                    This secret is shown once and never stored in plaintext.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2 rounded-md border bg-background px-3 py-2 font-mono text-xs">
+                    <span className="min-w-0 flex-1 break-all select-all">
+                      {createdSecret.secret}
+                    </span>
+                    <CopyButton
+                      value={createdSecret.secret}
+                      label="Copy secret"
+                      size="xs"
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 rounded-md border bg-background px-3 py-2 font-mono text-xs">
+                    <span className="min-w-0 flex-1 break-all">{quickCmd}</span>
+                    <CopyButton
+                      value={quickCmd}
+                      label="Copy command"
+                      size="xs"
+                    />
+                  </div>
+                </div>
+              );
+            })()}
 
           {tokenError && (
             <p

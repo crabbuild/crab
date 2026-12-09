@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildEcosystemSnippets,
+  buildInstallCommand,
   buildIntegrationSnippets,
+  ecosystemInfo,
   normalizeDockerInstruction,
   packagesHref,
   parsePackagesRouteState,
@@ -36,9 +39,68 @@ describe("packages helpers", () => {
       registry: "containers",
       image: "backend/api",
       ref: "v1.4.2",
+      pkg: undefined,
+      ver: undefined,
       view: "catalog",
       subtab: "versions",
     });
+
+    const pypiHref = packagesHref(acmeOrg, {
+      registry: "python",
+      pkg: "acme-sdk",
+      ver: "1.2.3",
+      subtab: "assets",
+    });
+    expect(
+      parsePackagesRouteState(new URL(pypiHref, "https://crab.build")),
+    ).toEqual({
+      registry: "python",
+      image: undefined,
+      ref: undefined,
+      pkg: "acme-sdk",
+      ver: "1.2.3",
+      view: "catalog",
+      subtab: "assets",
+    });
+  });
+
+  it("formats ecosystem install commands and integration snippets", () => {
+    expect(ecosystemInfo("pypi").shortLabel).toBe("PyPI");
+    expect(
+      buildInstallCommand({
+        ecosystem: "pypi",
+        host: "localhost:8788",
+        owner: "acme",
+        registrySlug: "python",
+        packageName: "acme-sdk",
+        version: "0.4.2",
+      }),
+    ).toBe(
+      "pip install --index-url http://localhost:8788/pkg/acme/python/pypi/simple/ acme-sdk==0.4.2",
+    );
+    expect(
+      buildInstallCommand({
+        ecosystem: "npm",
+        host: "registry.crab.build",
+        owner: "acme",
+        registrySlug: "npm",
+        packageName: "@acme/sdk",
+        version: "1.2.0",
+      }),
+    ).toBe(
+      "npm install @acme/sdk@1.2.0 --registry=https://registry.crab.build/pkg/acme/npm/npm",
+    );
+    const cargo = buildEcosystemSnippets({
+      ecosystem: "cargo",
+      host: "localhost:8788",
+      owner: "acme",
+      registrySlug: "crates",
+      packageName: "acme-core",
+      version: "0.1.0",
+    });
+    expect(cargo.endpointUrl).toBe(
+      "sparse+http://localhost:8788/pkg/acme/crates/cargo/index/",
+    );
   });
 
   it("formats short digests cleanly", () => {

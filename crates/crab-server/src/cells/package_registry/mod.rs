@@ -9,6 +9,7 @@ use super::{
     },
 };
 
+pub(crate) mod artifacts;
 pub(crate) mod blobs;
 pub(crate) mod manifests;
 #[cfg(test)]
@@ -313,6 +314,13 @@ pub(in crate::cells) fn initialize(
             "package registry Cell identity disagrees with its address",
         ));
     }
+    let pkg_tables = context.query(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pkg_versions'",
+        &[],
+    )?;
+    if pkg_tables.rows.is_empty() {
+        context.install_schema(artifacts::UPGRADE_PKG_TABLES_SQL)?;
+    }
     Ok(())
 }
 
@@ -337,6 +345,18 @@ pub(in crate::cells) fn dispatch_read(
         }
         manifests::GetManifestInspectionMeta::ID => {
             invoke_read::<manifests::GetManifestInspectionMeta>(context, input)
+        }
+        artifacts::ListPackageSummaries::ID => {
+            invoke_read::<artifacts::ListPackageSummaries>(context, input)
+        }
+        artifacts::GetPackageDetail::ID => {
+            invoke_read::<artifacts::GetPackageDetail>(context, input)
+        }
+        artifacts::ResolvePackageAsset::ID => {
+            invoke_read::<artifacts::ResolvePackageAsset>(context, input)
+        }
+        artifacts::ListActivePackageVersions::ID => {
+            invoke_read::<artifacts::ListActivePackageVersions>(context, input)
         }
         _ => Err(Error::Invalid("unknown package registry query")),
     }
@@ -369,6 +389,22 @@ pub(in crate::cells) fn dispatch_mutation(
             invoke_mutation::<manifests::RestoreManifest>(context, input)
         }
         manifests::SetTagAlias::ID => invoke_mutation::<manifests::SetTagAlias>(context, input),
+        artifacts::PublishPackageAsset::ID => {
+            invoke_mutation::<artifacts::PublishPackageAsset>(context, input)
+        }
+        artifacts::SetPackageTag::ID => invoke_mutation::<artifacts::SetPackageTag>(context, input),
+        artifacts::DeletePackageTag::ID => {
+            invoke_mutation::<artifacts::DeletePackageTag>(context, input)
+        }
+        artifacts::SetPackageYank::ID => {
+            invoke_mutation::<artifacts::SetPackageYank>(context, input)
+        }
+        artifacts::SoftDeletePackageVersion::ID => {
+            invoke_mutation::<artifacts::SoftDeletePackageVersion>(context, input)
+        }
+        artifacts::RestorePackageVersion::ID => {
+            invoke_mutation::<artifacts::RestorePackageVersion>(context, input)
+        }
         _ => Err(Error::Invalid("unknown package registry command")),
     }
 }

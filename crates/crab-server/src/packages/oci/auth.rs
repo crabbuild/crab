@@ -731,7 +731,7 @@ async fn identity_is_any_org_member(
     identity_belongs_to_owner(server, identity, owner).await
 }
 
-async fn identity_belongs_to_owner(
+pub(crate) async fn identity_belongs_to_owner(
     server: &Server,
     identity: &IdentityKey,
     owner: &str,

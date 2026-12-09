@@ -146,3 +146,61 @@ CREATE TABLE registry_command_receipts (
 
 CREATE INDEX registry_command_receipts_expiry
 ON registry_command_receipts(expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS pkg_versions (
+    package TEXT NOT NULL,
+    version TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    publication_id BLOB NOT NULL CHECK (length(publication_id) = 16),
+    summary TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    license TEXT NULL,
+    author TEXT NULL,
+    homepage TEXT NULL,
+    metadata_json TEXT NULL,
+    yanked INTEGER NOT NULL DEFAULT 0 CHECK (yanked IN (0, 1)),
+    yank_reason TEXT NULL,
+    deleted_at_ms INTEGER NULL,
+    published_by TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
+    updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0),
+    PRIMARY KEY (package, version)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS pkg_assets (
+    package TEXT NOT NULL,
+    version TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    digest TEXT NOT NULL REFERENCES registry_blobs(digest),
+    sha1 TEXT NULL,
+    sha512_sri TEXT NULL,
+    md5 TEXT NULL,
+    media_type TEXT NOT NULL,
+    size INTEGER NOT NULL CHECK (size >= 0),
+    asset_metadata_json TEXT NULL,
+    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
+    PRIMARY KEY (package, version, filename)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS pkg_assets_by_digest
+ON pkg_assets(digest);
+
+CREATE TABLE IF NOT EXISTS pkg_tags (
+    package TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    version TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+    updated_by TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0),
+    PRIMARY KEY (package, tag)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS pkg_tag_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    package TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    previous_version TEXT NULL,
+    new_version TEXT NULL,
+    actor TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0)
+) STRICT;
