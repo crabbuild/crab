@@ -3383,17 +3383,26 @@ async fn capsule_git_repository(
         router.repo_prefix().to_owned(),
         router.global_prefix().to_owned(),
     );
-    view.git_repository_from_store(
-        layout,
-        identity,
-        Arc::clone(runtime),
-        options,
-        capsule_fetch_maximum(config),
-        cancel,
-        None,
-    )
-    .await
-    .map_err(Into::into)
+    let repository = view
+        .git_repository_from_store(
+            layout,
+            identity,
+            Arc::clone(runtime),
+            options,
+            capsule_fetch_maximum(config),
+            cancel,
+            None,
+        )
+        .await?;
+    // Every caller runs inside `fetch_packs`, whose session read admission
+    // covers production and cache downloads. The lease makes identical
+    // constrained fetches in other processes wait for one producer.
+    Ok(repository.with_generated_pack_lease_provider(
+        crate::git::upload_pack_wire::session_admitted_generated_pack_leases(
+            Arc::clone(store.as_storage().inner()),
+            router.repo_prefix().to_owned(),
+        ),
+    ))
 }
 
 async fn fetch_capsule_constrained_pack(

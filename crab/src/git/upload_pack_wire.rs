@@ -44,17 +44,34 @@ const MIB: u64 = 1024 * 1024;
 struct ObjectStoreGeneratedPackLeaseProvider {
     store: Arc<dyn object_store::ObjectStore>,
     prefix: String,
+    // Remote-helper fetches hold one read-admission slot for the whole session.
+    // A second slot per producer or download would let sixteen waiting
+    // sessions starve the one producer they wait on.
+    session_admitted: bool,
+}
+
+/// Coordinate generated-pack production for a session that already holds a
+/// read-admission slot, so identical fetches build one pack across processes.
+pub(crate) fn session_admitted_generated_pack_leases(
+    store: Arc<dyn object_store::ObjectStore>,
+    prefix: String,
+) -> Arc<dyn crab_remote_git::GeneratedPackLeaseProvider> {
+    Arc::new(ObjectStoreGeneratedPackLeaseProvider {
+        store,
+        prefix,
+        session_admitted: true,
+    })
 }
 
 struct ObjectStoreGeneratedPackLease {
     lock: crab_coordination::PushLock,
     // Cache waiters release the session lease before polling; the producer
     // reacquires one here so only actual pack generation consumes read capacity.
-    read_admission: crab_coordination::ReadAdmissionTicket,
+    read_admission: Option<crab_coordination::ReadAdmissionTicket>,
 }
 
 struct ObjectStoreGeneratedPackReadPermit {
-    read_admission: crab_coordination::ReadAdmissionTicket,
+    read_admission: Option<crab_coordination::ReadAdmissionTicket>,
 }
 
 impl crab_remote_git::GeneratedPackLease for ObjectStoreGeneratedPackReadPermit {
@@ -65,7 +82,10 @@ impl crab_remote_git::GeneratedPackLease for ObjectStoreGeneratedPackReadPermit 
         std::result::Result<(), crab_remote_git::GeneratedPackLeaseError>,
     > {
         Box::pin(async move {
-            if let Err(error) = self.read_admission.renew().await {
+            let Some(read_admission) = self.read_admission.as_mut() else {
+                return Ok(());
+            };
+            if let Err(error) = read_admission.renew().await {
                 // Admission bounds load but does not protect artifact correctness.
                 // A transient renewal failure must not discard a verified pack.
                 tracing::warn!(
@@ -84,7 +104,10 @@ impl crab_remote_git::GeneratedPackLease for ObjectStoreGeneratedPackReadPermit 
         std::result::Result<(), crab_remote_git::GeneratedPackLeaseError>,
     > {
         Box::pin(async move {
-            if let Err(error) = self.read_admission.release().await {
+            let Some(read_admission) = self.read_admission else {
+                return Ok(());
+            };
+            if let Err(error) = read_admission.release().await {
                 // Slots are crash-reclaimable, so release failure is load leakage
                 // until TTL expiry rather than a reason to fail a completed fetch.
                 tracing::warn!(
@@ -190,6 +213,14 @@ impl crab_remote_git::GeneratedPackLeaseProvider for ObjectStoreGeneratedPackLea
                 .try_acquire_internal(&self.prefix, resource, ttl)
                 .await
             {
+                Ok(lock) if self.session_admitted => {
+                    Ok(crab_remote_git::GeneratedPackLeaseAttempt::Acquired(
+                        Box::new(ObjectStoreGeneratedPackLease {
+                            lock,
+                            read_admission: None,
+                        }),
+                    ))
+                }
                 Ok(lock) => {
                     let read_admission = acquire_read_admission(
                         &self.store,
@@ -202,7 +233,7 @@ impl crab_remote_git::GeneratedPackLeaseProvider for ObjectStoreGeneratedPackLea
                             Ok(crab_remote_git::GeneratedPackLeaseAttempt::Acquired(
                                 Box::new(ObjectStoreGeneratedPackLease {
                                     lock,
-                                    read_admission,
+                                    read_admission: Some(read_admission),
                                 }),
                             ))
                         }
@@ -247,10 +278,20 @@ impl crab_remote_git::GeneratedPackLeaseProvider for ObjectStoreGeneratedPackLea
         >,
     > {
         Box::pin(async move {
-            let read_admission =
-                acquire_read_admission_with_wait(&self.store, &self.prefix, cancellation, max_wait)
+            let read_admission = if self.session_admitted {
+                None
+            } else {
+                Some(
+                    acquire_read_admission_with_wait(
+                        &self.store,
+                        &self.prefix,
+                        cancellation,
+                        max_wait,
+                    )
                     .await
-                    .map_err(crab_remote_git::GeneratedPackLeaseError::new)?;
+                    .map_err(crab_remote_git::GeneratedPackLeaseError::new)?,
+                )
+            };
             Ok(
                 Box::new(ObjectStoreGeneratedPackReadPermit { read_admission })
                     as Box<dyn crab_remote_git::GeneratedPackLease>,
@@ -267,10 +308,12 @@ impl crab_remote_git::GeneratedPackLease for ObjectStoreGeneratedPackLease {
         std::result::Result<(), crab_remote_git::GeneratedPackLeaseError>,
     > {
         Box::pin(async move {
-            self.read_admission
-                .renew()
-                .await
-                .map_err(crab_remote_git::GeneratedPackLeaseError::new)?;
+            if let Some(read_admission) = self.read_admission.as_mut() {
+                read_admission
+                    .renew()
+                    .await
+                    .map_err(crab_remote_git::GeneratedPackLeaseError::new)?;
+            }
             self.lock
                 .renew()
                 .await
@@ -285,7 +328,10 @@ impl crab_remote_git::GeneratedPackLease for ObjectStoreGeneratedPackLease {
         std::result::Result<(), crab_remote_git::GeneratedPackLeaseError>,
     > {
         Box::pin(async move {
-            let read_result = self.read_admission.release().await;
+            let read_result = match self.read_admission {
+                Some(read_admission) => read_admission.release().await,
+                None => Ok(()),
+            };
             let lock_result = self.lock.release().await;
             match (read_result, lock_result) {
                 (Ok(()), Ok(())) => Ok(()),
@@ -1081,6 +1127,7 @@ async fn open_capsule_repository_from_capture(
     let lease_provider = ObjectStoreGeneratedPackLeaseProvider {
         store: Arc::clone(store.inner()),
         prefix: prefix.to_owned(),
+        session_admitted: false,
     };
     Ok((
         repository.with_generated_pack_lease_provider(Arc::new(lease_provider)),
