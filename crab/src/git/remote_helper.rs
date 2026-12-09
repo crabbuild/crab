@@ -3479,13 +3479,18 @@ async fn fetch_capsule_constrained_pack(
     let plan =
         crab_read::plan_upload_pack(&repository, &visibility, &visible_refs, &request, cancel)
             .await?;
-    let authorization_digest =
-        visibility.authorization_digest_for_refs(visible_refs.iter().map(String::as_str));
-    let cache_key =
-        repository.generated_pack_cache_key(authorization_digest, &plan.object_ids, false);
-    let pack = repository
-        .generate_pack_cached(&plan.object_ids, cache_key, cancel)
-        .await
+    let pack =
+        if crab_remote_git::RemoteGitRepository::shares_generated_pack(plan.object_ids.len()) {
+            let authorization_digest =
+                visibility.authorization_digest_for_refs(visible_refs.iter().map(String::as_str));
+            let cache_key =
+                repository.generated_pack_cache_key(authorization_digest, &plan.object_ids, false);
+            repository
+                .generate_pack_cached(&plan.object_ids, cache_key, cancel)
+                .await
+        } else {
+            repository.generate_pack(&plan.object_ids, cancel).await
+        }
         .map_err(CrabError::from)?;
     let pack_dir = git_dir.join("objects").join("pack");
     let _install_lock = crate::git::fetch::acquire_fetch_install_lock(&pack_dir).await?;
@@ -5957,6 +5962,32 @@ mod tests {
                 boundary
             );
         }
+    }
+
+    #[tokio::test]
+    async fn small_constrained_fetch_skips_the_generated_pack_cache() {
+        let (_source, store, router, commits, _) = capsule_history_fixture().await;
+        let target = tempfile::tempdir().expect("target repository");
+        run_git(target.path(), &["init", "-q"]);
+        let git_dir = target.path().join(".git");
+        let _guard = GitEnvCwdGuard::set(target.path(), &git_dir, target.path());
+        let tip = commits.last().expect("history tip");
+        let input = format!("option depth 1\nfetch {tip} refs/heads/main\n\n");
+        let context = test_context(store.clone(), router.repo_prefix());
+
+        let (_, result) =
+            run_with_context(&input, context, tokio_util::sync::CancellationToken::new()).await;
+
+        result.expect("fetch depth-one capsule history");
+        let published = store
+            .as_storage()
+            .list_prefix(&router.repo_path("generated-packs/"))
+            .await
+            .expect("list the generated-pack cache");
+        assert!(
+            published.is_empty(),
+            "three-object fetch published {published:?}"
+        );
     }
 
     #[tokio::test]

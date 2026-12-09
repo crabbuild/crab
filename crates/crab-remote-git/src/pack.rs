@@ -37,6 +37,8 @@ const SIDEBAND_PAYLOAD: usize = 65_515;
 pub const GENERATED_PACK_CACHE_VERSION: u32 = 4;
 const GENERATED_PACK_DESCRIPTOR_MAX_BYTES: u64 = 4 * 1024;
 const GENERATED_PACK_UPLOAD_PART_BYTES: usize = 8 * 1024 * 1024;
+/// Smallest no-have response that the generated-pack cache shares.
+const GENERATED_PACK_CACHE_MIN_OBJECTS: usize = 64;
 // Generated response packs can require a large catalog lookup plus pack
 // production. Match the repository lease safety window and renew well before
 // expiry so a short object-store stall cannot create duplicate producers.
@@ -1441,6 +1443,17 @@ impl RemoteGitRepository {
         let selected_objects = u64::try_from(selected_objects).unwrap_or(u64::MAX);
         selected_objects >= u64::try_from(minimum_objects).unwrap_or(u64::MAX)
             && selected_objects < inventory_objects
+    }
+
+    /// Whether a no-have response of `object_count` objects should be shared
+    /// through [`Self::generate_pack_cached`] rather than generated directly.
+    ///
+    /// A cache miss publishes the pack under a cross-process lease: several
+    /// sequential storage round trips. Rebuilding a smaller response for each
+    /// requester costs less, and Git's one-object lazy fetches are this small.
+    #[must_use]
+    pub fn shares_generated_pack(object_count: usize) -> bool {
+        object_count >= GENERATED_PACK_CACHE_MIN_OBJECTS
     }
 
     /// Reuse or publish one immutable generation- and authorization-bound pack.
