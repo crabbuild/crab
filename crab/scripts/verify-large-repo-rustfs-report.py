@@ -537,7 +537,7 @@ def verify_cache_service(cache_service: Any) -> None:
         "cache service capabilities schema is invalid",
     )
     require(
-        cache_service.get("route_schema") == "crab-cache-service.routes.v3",
+        cache_service.get("route_schema") == "crab-cache-service.routes.v1",
         "cache service route schema is invalid",
     )
 

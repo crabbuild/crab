@@ -703,7 +703,7 @@ def valid_cache_service() -> dict[str, Any]:
         "health_status": 200,
         "capabilities_status": 200,
         "capabilities_schema": "crab-cache-service.capabilities.v1",
-        "route_schema": "crab-cache-service.routes.v3",
+        "route_schema": "crab-cache-service.routes.v1",
         "stats": {
             "status": 200,
             "error": None,
