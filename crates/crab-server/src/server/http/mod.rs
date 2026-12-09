@@ -7,6 +7,7 @@ use serde_json::json;
 use std::sync::Arc;
 
 mod boundary;
+pub(crate) use boundary::is_local_host;
 mod moved;
 pub(crate) mod owner;
 
@@ -38,6 +39,9 @@ pub(crate) fn router(server: Arc<Server>) -> Router {
             Arc::clone(&server),
             boundary::protect,
         ))
+        // Native OCI endpoints keep protocol-shaped auth challenges, errors, and
+        // streaming upload lifetimes outside the browser session/CSRF boundary.
+        .merge(crate::packages::oci::router(Arc::clone(&server)))
         .with_state(server)
 }
 

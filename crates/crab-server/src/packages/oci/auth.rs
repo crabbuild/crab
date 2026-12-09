@@ -1,0 +1,862 @@
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Json,
+    extract::{Request, State},
+    http::{HeaderMap, HeaderValue, header},
+    response::{IntoResponse, Response},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::{
+    error::{OciError, OciErrorCode},
+    path::OciRepoName,
+};
+use crate::{
+    auth::{Principal, personal_tokens::Scope as PatScope},
+    cells::{
+        Address, Error as CellError,
+        directory::{GetActor, IdentityKey, organizations::ResolveOrganizationHandle},
+        organization::{Caller, GetOrganization, Role as OrgRole},
+        package_registry::{
+            GetRegistry, RegistryRecord, RegistryVisibility,
+            tokens::{TokenScope, VerifyToken, VerifyTokenInput},
+        },
+    },
+    packages::{PackageError, cells, parse_token_secret, resolve_registry, verify_registry_token},
+    server::Server,
+};
+
+const JWT_TTL_SECS: u64 = 300;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OciAction {
+    Pull,
+    Push,
+    Delete,
+}
+
+impl OciAction {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Pull => "pull",
+            Self::Push => "push",
+            Self::Delete => "delete",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "pull" => Some(Self::Pull),
+            "push" => Some(Self::Push),
+            "delete" => Some(Self::Delete),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AuthorizedOci {
+    pub registry: RegistryRecord,
+    pub actor: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AccessGrant {
+    #[serde(rename = "type")]
+    kind: String,
+    name: String,
+    actions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OciTokenClaims {
+    iss: String,
+    sub: String,
+    aud: String,
+    exp: u64,
+    iat: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registry_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pat_user: Option<IdentityKey>,
+    #[serde(default)]
+    anonymous: bool,
+    #[serde(default)]
+    access: Vec<AccessGrant>,
+}
+
+#[derive(Serialize)]
+struct TokenReply {
+    token: String,
+    access_token: String,
+    expires_in: u64,
+    issued_at: String,
+}
+
+enum BasicCred {
+    None,
+    Invalid,
+    PackageToken {
+        raw: String,
+        registry_id: Uuid,
+        token_id: Uuid,
+        digest: [u8; 32],
+    },
+    PersonalToken(Principal),
+}
+
+pub(crate) async fn token_endpoint(
+    State(server): State<Arc<Server>>,
+    request: Request,
+) -> Result<Response, OciError> {
+    let (parts, body) = request.into_parts();
+    let headers = parts.headers;
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("localhost")
+        .to_owned();
+    let query = parts.uri.query().unwrap_or("");
+    let mut service = url::form_urlencoded::parse(query.as_bytes())
+        .find(|(k, _)| k == "service")
+        .map(|(_, v)| v.into_owned());
+    let mut scopes: Vec<String> = url::form_urlencoded::parse(query.as_bytes())
+        .filter(|(k, _)| k == "scope")
+        .flat_map(|(_, v)| {
+            v.split_whitespace()
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut form_password: Option<String> = None;
+
+    if parts.method == axum::http::Method::POST {
+        let raw_body = axum::body::to_bytes(body, 16 * 1024)
+            .await
+            .map_err(|_| OciError::unauthorized(None))?;
+        let mut grant_type: Option<String> = None;
+        for (key, value) in url::form_urlencoded::parse(&raw_body) {
+            match key.as_ref() {
+                "service" if service.is_none() => {
+                    service = Some(value.into_owned());
+                }
+                "scope" => {
+                    scopes.extend(value.split_whitespace().map(ToOwned::to_owned));
+                }
+                "grant_type" => {
+                    grant_type = Some(value.into_owned());
+                }
+                "password" if !value.is_empty() => {
+                    form_password = Some(value.into_owned());
+                }
+                _ => {}
+            }
+        }
+        if let Some(grant) = grant_type.as_deref()
+            && grant != "password"
+        {
+            return Err(OciError::unauthorized(None));
+        }
+    }
+
+    let service = service.unwrap_or_else(|| host.clone());
+    let cred = if headers.contains_key(header::AUTHORIZATION) {
+        parse_basic_credentials(&server, &headers).await
+    } else if let Some(password) = form_password.as_deref() {
+        parse_password_credential(&server, password).await
+    } else {
+        BasicCred::None
+    };
+    if matches!(cred, BasicCred::Invalid) {
+        return Err(OciError::unauthorized(None));
+    }
+
+    let now = now_secs()?;
+    let mut granted_access = Vec::new();
+    let mut subject = "anonymous".to_owned();
+    let mut bound_registry_id = None;
+    let mut bound_token_id = None;
+    let mut bound_token_digest = None;
+    let mut pat_user = None;
+    let mut anonymous = false;
+
+    match &cred {
+        BasicCred::PackageToken {
+            raw,
+            registry_id,
+            token_id,
+            digest,
+        } => {
+            let Some(verified) = verify_registry_token(&server, *registry_id, raw).await? else {
+                return Err(OciError::unauthorized(None));
+            };
+            subject = format!("token:{}", verified.token_id);
+            bound_registry_id = Some(*registry_id);
+            bound_token_id = Some(*token_id);
+            bound_token_digest = Some(crate::packages::storage::hex_lower(digest));
+            for scope_str in &scopes {
+                let Some((repo, actions)) = parse_scope(scope_str) else {
+                    continue;
+                };
+                let Some(record) = load_registry_for_repo(&server, &repo).await? else {
+                    continue;
+                };
+                if record.id != *registry_id {
+                    continue;
+                }
+                let allowed: Vec<String> = actions
+                    .into_iter()
+                    .filter(|action| scope_allows_action(verified.scope, *action))
+                    .map(|action| action.as_str().to_owned())
+                    .collect();
+                if !allowed.is_empty() {
+                    granted_access.push(AccessGrant {
+                        kind: "repository".into(),
+                        name: repo.full_name(),
+                        actions: allowed,
+                    });
+                }
+            }
+        }
+        BasicCred::PersonalToken(principal) => {
+            let Some(identity) = principal.identity() else {
+                return Err(OciError::unauthorized(None));
+            };
+            subject = format!("{}:{}", identity.issuer, identity.subject);
+            pat_user = Some(IdentityKey {
+                issuer: identity.issuer.clone(),
+                subject: identity.subject.clone(),
+            });
+            for scope_str in &scopes {
+                let Some((repo, actions)) = parse_scope(scope_str) else {
+                    continue;
+                };
+                let Some(record) = load_registry_for_repo(&server, &repo).await? else {
+                    continue;
+                };
+                let allowed = pat_allowed_actions(&server, principal, &record, &actions).await?;
+                if !allowed.is_empty() {
+                    granted_access.push(AccessGrant {
+                        kind: "repository".into(),
+                        name: repo.full_name(),
+                        actions: allowed.into_iter().map(|a| a.as_str().to_owned()).collect(),
+                    });
+                }
+            }
+        }
+        BasicCred::None => {
+            if scopes.is_empty() {
+                return Err(OciError::unauthorized(None));
+            }
+            anonymous = true;
+            for scope_str in &scopes {
+                let Some((repo, actions)) = parse_scope(scope_str) else {
+                    continue;
+                };
+                let Some(record) = load_registry_for_repo(&server, &repo).await? else {
+                    continue;
+                };
+                if record.visibility == RegistryVisibility::Public
+                    && actions.contains(&OciAction::Pull)
+                {
+                    granted_access.push(AccessGrant {
+                        kind: "repository".into(),
+                        name: repo.full_name(),
+                        actions: vec!["pull".into()],
+                    });
+                }
+            }
+            if granted_access.is_empty() {
+                return Err(OciError::unauthorized(None));
+            }
+        }
+        BasicCred::Invalid => return Err(OciError::unauthorized(None)),
+    }
+
+    let claims = OciTokenClaims {
+        iss: "crab-registry".into(),
+        sub: subject,
+        aud: service,
+        exp: now + JWT_TTL_SECS,
+        iat: now,
+        registry_id: bound_registry_id,
+        token_id: bound_token_id,
+        token_digest: bound_token_digest,
+        pat_user,
+        anonymous,
+        access: granted_access,
+    };
+    let token = jsonwebtoken::encode(
+        &Header::new(Algorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(&server.oci_token_key),
+    )
+    .map_err(|_| OciError::new(OciErrorCode::Unavailable, "token signing failed"))?;
+
+    let issued_at = i64::try_from(now)
+        .ok()
+        .and_then(|secs| time::OffsetDateTime::from_unix_timestamp(secs).ok())
+        .and_then(|dt| {
+            dt.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .ok_or_else(|| OciError::new(OciErrorCode::Unavailable, "system clock unavailable"))?;
+
+    let mut response = Json(TokenReply {
+        token: token.clone(),
+        access_token: token,
+        expires_in: JWT_TTL_SECS,
+        issued_at,
+    })
+    .into_response();
+    response.headers_mut().insert(
+        "docker-distribution-api-version",
+        HeaderValue::from_static("registry/2.0"),
+    );
+    Ok(response)
+}
+
+pub(crate) async fn check_base_v2_auth(
+    server: &Server,
+    headers: &HeaderMap,
+) -> Result<(), OciError> {
+    if let Some(bearer) = bearer_token(headers) {
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.validate_aud = false;
+        let data = jsonwebtoken::decode::<OciTokenClaims>(
+            bearer,
+            &DecodingKey::from_secret(&server.oci_token_key),
+            &validation,
+        )
+        .map_err(|_| OciError::unauthorized(Some(bearer_challenge(server, headers, None))))?;
+        if data.claims.anonymous {
+            return Err(OciError::unauthorized(Some(bearer_challenge(
+                server, headers, None,
+            ))));
+        }
+        if let (Some(reg_id), Some(token_id), Some(digest_hex)) = (
+            data.claims.registry_id,
+            data.claims.token_id,
+            data.claims.token_digest.as_deref(),
+        ) {
+            verify_claim_package_token(server, reg_id, token_id, digest_hex)
+                .await
+                .map_err(|_| {
+                    OciError::unauthorized(Some(bearer_challenge(server, headers, None)))
+                })?;
+        }
+        return Ok(());
+    }
+
+    match parse_basic_credentials(server, headers).await {
+        BasicCred::PackageToken {
+            raw, registry_id, ..
+        } => {
+            if verify_registry_token(server, registry_id, &raw)
+                .await?
+                .is_some()
+            {
+                return Ok(());
+            }
+            Err(OciError::unauthorized(Some(bearer_challenge(
+                server, headers, None,
+            ))))
+        }
+        BasicCred::PersonalToken(_) => Ok(()),
+        BasicCred::None | BasicCred::Invalid => Err(OciError::unauthorized(Some(
+            bearer_challenge(server, headers, None),
+        ))),
+    }
+}
+
+pub(crate) async fn authorize_repo(
+    server: &Server,
+    headers: &HeaderMap,
+    repo: &OciRepoName,
+    action: OciAction,
+) -> Result<AuthorizedOci, OciError> {
+    let scope_actions = match action {
+        OciAction::Pull => "pull",
+        OciAction::Push => "pull,push",
+        OciAction::Delete => "delete",
+    };
+    let scope_hint = format!("repository:{}:{scope_actions}", repo.full_name());
+    let record = load_registry_for_repo(server, repo).await?;
+
+    if let Some(bearer) = bearer_token(headers) {
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.validate_aud = false;
+        let data = jsonwebtoken::decode::<OciTokenClaims>(
+            bearer,
+            &DecodingKey::from_secret(&server.oci_token_key),
+            &validation,
+        )
+        .map_err(|_| {
+            OciError::unauthorized(Some(bearer_challenge(server, headers, Some(&scope_hint))))
+        })?;
+        let claims = data.claims;
+        let Some(registry) = record else {
+            return Err(OciError::new(
+                OciErrorCode::NameUnknown,
+                "repository name not known",
+            ));
+        };
+        if claims.anonymous {
+            if action == OciAction::Pull && registry.visibility == RegistryVisibility::Public {
+                return Ok(AuthorizedOci {
+                    registry,
+                    actor: "anonymous".into(),
+                });
+            }
+            return Err(OciError::unauthorized(Some(bearer_challenge(
+                server,
+                headers,
+                Some(&scope_hint),
+            ))));
+        }
+
+        if let (Some(token_reg_id), Some(token_id), Some(digest_hex)) =
+            (claims.registry_id, claims.token_id, claims.token_digest)
+        {
+            if token_reg_id != registry.id {
+                return Err(OciError::denied("token is scoped to a different registry"));
+            }
+            let verified =
+                verify_claim_package_token(server, token_reg_id, token_id, &digest_hex).await?;
+            if !scope_allows_action(verified.scope, action) {
+                return Err(OciError::denied("insufficient token scope"));
+            }
+        } else if let Some(pat_user) = claims.pat_user {
+            if !pat_identity_allows(server, &pat_user, &registry, action).await? {
+                return Err(OciError::denied("insufficient permissions for registry"));
+            }
+        } else {
+            return Err(OciError::unauthorized(Some(bearer_challenge(
+                server,
+                headers,
+                Some(&scope_hint),
+            ))));
+        }
+
+        let repo_name = repo.full_name();
+        let has_grant = claims.access.iter().any(|grant| {
+            grant.kind == "repository"
+                && grant.name == repo_name
+                && grant.actions.iter().any(|a| a == action.as_str())
+        });
+        if !has_grant {
+            // Re-challenge cached Bearer tokens (such as login-time or pull-scoped JWTs) when
+            // the underlying credential permits the action so Docker/containerd fetches a new
+            // token for this repository scope rather than aborting with 403.
+            return Err(OciError::unauthorized(Some(bearer_challenge(
+                server,
+                headers,
+                Some(&scope_hint),
+            ))));
+        }
+        return Ok(AuthorizedOci {
+            registry,
+            actor: claims.sub,
+        });
+    }
+
+    match parse_basic_credentials(server, headers).await {
+        BasicCred::PackageToken {
+            raw, registry_id, ..
+        } => {
+            let Some(verified) = verify_registry_token(server, registry_id, &raw).await? else {
+                return Err(OciError::unauthorized(Some(bearer_challenge(
+                    server,
+                    headers,
+                    Some(&scope_hint),
+                ))));
+            };
+            let Some(registry) = record else {
+                return Err(OciError::new(
+                    OciErrorCode::NameUnknown,
+                    "repository name not known",
+                ));
+            };
+            if registry.id != registry_id {
+                return Err(OciError::denied("token is scoped to a different registry"));
+            }
+            if !scope_allows_action(verified.scope, action) {
+                return Err(OciError::denied("insufficient token scope"));
+            }
+            Ok(AuthorizedOci {
+                registry,
+                actor: format!("token:{}", verified.token_id),
+            })
+        }
+        BasicCred::PersonalToken(principal) => {
+            let Some(registry) = record else {
+                return Err(OciError::new(
+                    OciErrorCode::NameUnknown,
+                    "repository name not known",
+                ));
+            };
+            let allowed = pat_allowed_actions(server, &principal, &registry, &[action]).await?;
+            if !allowed.contains(&action) {
+                return Err(OciError::denied("insufficient permissions for registry"));
+            }
+            let actor = principal
+                .identity()
+                .map(|id| format!("{}:{}", id.issuer, id.subject))
+                .unwrap_or_else(|| "user".into());
+            Ok(AuthorizedOci { registry, actor })
+        }
+        BasicCred::Invalid => Err(OciError::unauthorized(Some(bearer_challenge(
+            server,
+            headers,
+            Some(&scope_hint),
+        )))),
+        BasicCred::None => {
+            if action == OciAction::Pull
+                && let Some(registry) = record
+                && registry.visibility == RegistryVisibility::Public
+            {
+                return Ok(AuthorizedOci {
+                    registry,
+                    actor: "anonymous".into(),
+                });
+            }
+            Err(OciError::unauthorized(Some(bearer_challenge(
+                server,
+                headers,
+                Some(&scope_hint),
+            ))))
+        }
+    }
+}
+
+pub(crate) fn bearer_challenge(
+    server: &Server,
+    headers: &HeaderMap,
+    scope: Option<&str>,
+) -> String {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("localhost");
+    let scheme = request_scheme(server, headers);
+    let mut challenge = format!("Bearer realm=\"{scheme}://{host}/v2/token\",service=\"{host}\"");
+    if let Some(scope) = scope {
+        challenge.push_str(&format!(",scope=\"{scope}\""));
+    }
+    challenge
+}
+
+fn request_scheme(server: &Server, headers: &HeaderMap) -> &'static str {
+    if headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|proto| proto.eq_ignore_ascii_case("https"))
+    {
+        return "https";
+    }
+    if server
+        .auth
+        .as_ref()
+        .is_some_and(|auth| auth.origin().starts_with("https://"))
+    {
+        return "https";
+    }
+    "http"
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        Some(token.trim())
+    } else {
+        None
+    }
+}
+
+async fn parse_basic_credentials(server: &Server, headers: &HeaderMap) -> BasicCred {
+    let Some(header_value) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| value.len() <= 2048)
+    else {
+        return BasicCred::None;
+    };
+    let Some((scheme, encoded)) = header_value.split_once(' ') else {
+        return BasicCred::Invalid;
+    };
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return BasicCred::None;
+    }
+    let Ok(decoded) = STANDARD.decode(encoded.trim()) else {
+        return BasicCred::Invalid;
+    };
+    let Ok(pair) = std::str::from_utf8(&decoded) else {
+        return BasicCred::Invalid;
+    };
+    let Some((_, password)) = pair.split_once(':') else {
+        return BasicCred::Invalid;
+    };
+    parse_password_credential(server, password).await
+}
+
+async fn parse_password_credential(server: &Server, password: &str) -> BasicCred {
+    if let Some((registry_id, token_id, digest)) = parse_token_secret(password) {
+        return BasicCred::PackageToken {
+            raw: password.to_owned(),
+            registry_id,
+            token_id,
+            digest,
+        };
+    }
+    if let Some(auth) = &server.auth
+        && let Some(principal) = auth.verify_oci_personal_token(password).await
+    {
+        return BasicCred::PersonalToken(principal);
+    }
+    BasicCred::Invalid
+}
+
+async fn load_registry_for_repo(
+    server: &Server,
+    repo: &OciRepoName,
+) -> Result<Option<RegistryRecord>, OciError> {
+    let Some(route) = resolve_registry(server, &repo.owner, &repo.registry).await? else {
+        return Ok(None);
+    };
+    let cells = cells(server)?;
+    let record = match cells
+        .query::<GetRegistry>(Address::PackageRegistry(route.registry_id), None, ())
+        .await
+    {
+        Ok(observed) => observed.output.filter(|r| !r.retired),
+        Err(CellError::NotInitialized) => None,
+        Err(err) => return Err(err.into()),
+    };
+    Ok(record)
+}
+
+async fn verify_claim_package_token(
+    server: &Server,
+    registry_id: Uuid,
+    token_id: Uuid,
+    digest_hex: &str,
+) -> Result<crate::cells::package_registry::tokens::VerifiedToken, OciError> {
+    let digest = decode_hex32(digest_hex).ok_or_else(|| OciError::unauthorized(None))?;
+    let cells = cells(server)?;
+    let verified = match cells
+        .query::<VerifyToken>(
+            Address::PackageRegistry(registry_id),
+            None,
+            VerifyTokenInput {
+                token_id,
+                secret_digest: digest,
+            },
+        )
+        .await
+    {
+        Ok(observed) => observed.output,
+        Err(CellError::NotInitialized) => None,
+        Err(err) => return Err(err.into()),
+    };
+    verified.ok_or_else(|| OciError::unauthorized(None))
+}
+
+async fn pat_allowed_actions(
+    server: &Server,
+    principal: &Principal,
+    registry: &RegistryRecord,
+    requested: &[OciAction],
+) -> Result<Vec<OciAction>, OciError> {
+    let Some(pat) = principal.personal_token() else {
+        return Ok(Vec::new());
+    };
+    let Some(identity) = principal.identity() else {
+        return Ok(Vec::new());
+    };
+    let has_repo_scope = pat.has(PatScope::Repo);
+    let key = IdentityKey {
+        issuer: identity.issuer.clone(),
+        subject: identity.subject.clone(),
+    };
+    let is_member = identity_belongs_to_owner(server, &key, &registry.owner).await?;
+    let mut allowed = Vec::new();
+    for &action in requested {
+        let permit = match action {
+            OciAction::Pull => {
+                registry.visibility == RegistryVisibility::Public
+                    || (has_repo_scope
+                        && (is_member || registry.visibility == RegistryVisibility::Internal)
+                        && (is_member
+                            || identity_is_any_org_member(server, &key, &registry.owner).await?))
+            }
+            OciAction::Push | OciAction::Delete => has_repo_scope && is_member,
+        };
+        if permit {
+            allowed.push(action);
+        }
+    }
+    Ok(allowed)
+}
+
+async fn pat_identity_allows(
+    server: &Server,
+    identity: &IdentityKey,
+    registry: &RegistryRecord,
+    action: OciAction,
+) -> Result<bool, OciError> {
+    let is_member = identity_belongs_to_owner(server, identity, &registry.owner).await?;
+    Ok(match action {
+        OciAction::Pull => registry.visibility == RegistryVisibility::Public || is_member,
+        OciAction::Push | OciAction::Delete => is_member,
+    })
+}
+
+async fn identity_is_any_org_member(
+    server: &Server,
+    identity: &IdentityKey,
+    owner: &str,
+) -> Result<bool, OciError> {
+    identity_belongs_to_owner(server, identity, owner).await
+}
+
+async fn identity_belongs_to_owner(
+    server: &Server,
+    identity: &IdentityKey,
+    owner: &str,
+) -> Result<bool, OciError> {
+    let Ok(actor) = crate::repository::access::actor_id(server, identity.clone()).await else {
+        return Ok(false);
+    };
+    let Some(actor_id) = actor else {
+        return Ok(false);
+    };
+    let cells = cells(server)?;
+    if let Ok(observed) = cells
+        .query::<ResolveOrganizationHandle>(Address::Directory, None, owner.to_owned())
+        .await
+        && let Some(org_id) = observed.output
+    {
+        return Ok(cells
+            .query::<GetOrganization>(
+                Address::Organization(org_id),
+                None,
+                Caller { actor: actor_id },
+            )
+            .await
+            .is_ok_and(|res| res.output.is_some()));
+    }
+    if let Ok(observed) = cells
+        .query::<GetActor>(Address::Directory, None, actor_id)
+        .await
+        && let Some(profile) = observed.output
+    {
+        return Ok(profile.handle.eq_ignore_ascii_case(owner));
+    }
+    Ok(false)
+}
+
+pub(crate) async fn authorize_owner_management(
+    server: &Server,
+    principal: &Principal,
+    owner: &str,
+    require_owner: bool,
+) -> Result<String, PackageError> {
+    if principal.is_local() {
+        return Ok("local".into());
+    }
+    let identity = crate::app::account(principal).map_err(|_| PackageError::NotFound)?;
+    let actor_id = crate::repository::access::actor_id(server, identity.clone())
+        .await
+        .map_err(|_| PackageError::Unavailable)?
+        .ok_or(PackageError::NotFound)?;
+    let cells = cells(server)?;
+    if let Some(org_id) = cells
+        .query::<ResolveOrganizationHandle>(Address::Directory, None, owner.to_owned())
+        .await?
+        .output
+    {
+        let view = match cells
+            .query::<GetOrganization>(
+                Address::Organization(org_id),
+                None,
+                Caller { actor: actor_id },
+            )
+            .await
+        {
+            Ok(observed) => observed.output.ok_or(PackageError::NotFound)?,
+            Err(CellError::AccessDenied | CellError::NotInitialized) => {
+                return Err(PackageError::NotFound);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if require_owner && view.role != OrgRole::Owner {
+            return Err(PackageError::Invalid(
+                "organization owner role is required for this registry operation",
+            ));
+        }
+        return Ok(format!("{}:{}", identity.issuer, identity.subject));
+    }
+    if let Some(profile) = cells
+        .query::<GetActor>(Address::Directory, None, actor_id)
+        .await?
+        .output
+        && profile.handle.eq_ignore_ascii_case(owner)
+    {
+        return Ok(format!("{}:{}", identity.issuer, identity.subject));
+    }
+    Err(PackageError::NotFound)
+}
+
+fn scope_allows_action(scope: TokenScope, action: OciAction) -> bool {
+    match action {
+        OciAction::Pull => scope.allows_pull(),
+        OciAction::Push => scope.allows_push(),
+        OciAction::Delete => scope.allows_delete(),
+    }
+}
+
+fn parse_scope(raw: &str) -> Option<(OciRepoName, Vec<OciAction>)> {
+    let rest = raw.strip_prefix("repository:")?;
+    let (repo_part, actions_part) = rest.rsplit_once(':')?;
+    let repo = OciRepoName::parse_repository_scope(repo_part).ok()?;
+    let actions: Vec<OciAction> = actions_part
+        .split(',')
+        .filter_map(|part| OciAction::parse(part.trim()))
+        .collect();
+    if actions.is_empty() {
+        return None;
+    }
+    Some((repo, actions))
+}
+
+fn decode_hex32(hex: &str) -> Option<[u8; 32]> {
+    let (chunks, rem) = hex.as_bytes().as_chunks::<2>();
+    if chunks.len() != 32 || !rem.is_empty() {
+        return None;
+    }
+    let mut out = [0_u8; 32];
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let s = std::str::from_utf8(chunk).ok()?;
+        out[idx] = u8::from_str_radix(s, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn now_secs() -> Result<u64, OciError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| OciError::new(OciErrorCode::Unavailable, "system clock unavailable"))
+}
