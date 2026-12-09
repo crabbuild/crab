@@ -176,6 +176,15 @@ belong in `.crab.toml`.
 See [Static Credentials](/docs/cli/authentication/static-credentials#s3-compatible-storage)
 for complete Cloudflare R2 and local MinIO/RustFS examples.
 
+### Write Verification Cost
+
+Crab confirms the bytes of each new immutable object before it acknowledges a
+push. On AWS S3, uploads carry a SHA-256 checksum that S3 verifies, so most
+writes need no extra traffic. For Google Cloud Storage, Azure Blob Storage and
+S3-compatible endpoints, Crab instead reads each new object back and checks its
+BLAKE3 hash. A push to those providers downloads most of what it uploads: a
+5.09 GiB push to RustFS read back 4.05 GiB. Budget egress and push time for it.
+
 ## After Initialization
 
 Once initialized, start adding files:
