@@ -48,11 +48,12 @@ pub use pack::{
 };
 pub use pack_locator::{
     PackKindMetadataIter, PackLocationIter, PackLocatorError, PackObjectLocation,
-    decode_pack_kind_metadata, decode_pack_kind_metadata_iter, decode_pack_kind_metadata_records,
+    decode_pack_kind_metadata, decode_pack_kind_metadata_external_bases,
+    decode_pack_kind_metadata_iter, decode_pack_kind_metadata_records,
     decode_pack_kind_metadata_with_external_deltas, encode_pack_kind_metadata,
     encode_pack_kind_metadata_with_external_deltas, max_pack_index_size,
-    max_pack_kind_metadata_size, pack_kind_metadata_size, pack_reverse_index_size,
-    validate_pack_kind_metadata, write_pack_reverse_index,
+    max_pack_kind_metadata_external_bases, max_pack_kind_metadata_size, pack_kind_metadata_size,
+    pack_reverse_index_size, validate_pack_kind_metadata, write_pack_reverse_index,
 };
 pub use pointer_detect::{PointerKind, classify};
 pub use pointer_ref::{PointerRefError, resolve_pointer_commit, resolve_pointer_ref};

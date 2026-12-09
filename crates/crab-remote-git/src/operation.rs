@@ -1329,38 +1329,6 @@ impl OperationContext {
         Ok(objects)
     }
 
-    pub(crate) async fn read_packed_entries(
-        &self,
-        oids: &[gix_hash::ObjectId],
-    ) -> Result<Vec<RemoteGitPackedEntry>> {
-        check_cancelled(&self.cancellation)?;
-        self.budget
-            .charge(BudgetDimension::LogicalObjects, oids.len() as u64)
-            .await?;
-        let reader = self.state.reader.as_ref().ok_or(Error::EmptyRepository)?;
-        let session = self
-            .session
-            .as_ref()
-            .and_then(TrackedLocatorSession::session)
-            .ok_or(Error::InternalInvariant {
-                invariant: "non-empty operation has no locator session",
-            })?;
-        reader
-            .read_packed_many_with_session(
-                session,
-                oids,
-                batch_concurrency(
-                    self.state.runtime.options(),
-                    self.state.options.object_limits(),
-                    self.limits,
-                ),
-                &self.budget,
-                &self.cancellation,
-            )
-            .instrument(self.span.clone())
-            .await
-    }
-
     pub(crate) async fn materialize_packed_entries(
         &self,
         entries: Vec<RemoteGitPackedEntry>,

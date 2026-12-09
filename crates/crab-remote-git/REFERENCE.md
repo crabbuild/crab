@@ -110,10 +110,19 @@ managed blame/comparison results and CPU working sets before allocation. Its cap
 is existing cache byte caps plus twice the default maximum object size; the
 default is 417 MiB. Returned managed results and bound `Bytes` retain charges
 through their final owner, including after LRU eviction. Disposable caches are
-evicted on admission pressure; remaining active ownership yields an immediate
-typed limit error. Caller-owned DTO copies and dependency/process overhead remain
+evicted on admission pressure, including admissions made on blocking CPU
+workers; remaining active ownership yields an immediate typed limit error.
+Read-ahead windows and cache fills admit only spare capacity and never evict
+other cached owners. Caller-owned DTO copies and dependency/process overhead remain
 outside this envelope. Measure RSS separately instead of equating it to either
 the resident counter or cache-map estimates.
+
+A pack-index parse admits its retained arrays and external-base table at exact
+sizes, plus the decoded sidecar records it holds while building that table. The
+kind sidecar is admitted at its format maximum until the response reveals its
+stored size. A parsed index then retains exactly the bytes its cache entry
+charges, so the default envelope admits a load at the reader's maximum index
+size.
 
 `shared_blame` owns a complete semantic flight, with a separate producer context
 and locator. Keys include snapshot/path/semantics and all immutable object limits.
@@ -214,7 +223,14 @@ and offset before bounded read batches. This prevents OID-ordered batches from
 repeatedly fetching overlapping coalesced ranges. OID-based REF_DELTA links
 preserve bases across batch boundaries; per-entry CRCs and aggregate byte limits
 remain mandatory. Negotiated thin selections share this ordering; conservative
-responses without a proven selected-base set retain dependency ordering. Shallow,
+responses without a proven selected-base set retain dependency ordering. Every
+batch is read in parts of at most one eighth of the resident envelope in packed
+source bytes, so a part's range buffers are released before the next part reads.
+A small delta can expand to a large object, so each part is then written in
+slices whose materialized objects and their immediate delta bases, sized from
+the delta headers, fit the same share; each slice is written before the next is
+materialized. Conservative batches are sorted by pack position before
+splitting, which keeps same-pack bases in the same or an earlier part. Shallow,
 path-context, and other filters retain the conservative selected-repack path
 until their reachability proofs can bound the same optimization. Repository
 GC treats these objects as a soft acceleration cache: recent descriptors

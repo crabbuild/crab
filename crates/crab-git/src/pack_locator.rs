@@ -487,6 +487,17 @@ pub fn max_pack_kind_metadata_size(object_count: u64) -> Option<u64> {
         .checked_add(KIND_METADATA_TRAILER_LEN as u64)
 }
 
+/// Return the most external delta bases a kind sidecar of `len` bytes can hold.
+///
+/// Exact for a valid sidecar; zero for one without external bases.
+#[must_use]
+pub fn max_pack_kind_metadata_external_bases(len: u64, object_count: u64) -> u64 {
+    let fixed = (KIND_METADATA_HEADER_LEN
+        + KIND_METADATA_EXTERNAL_COUNT_LEN
+        + KIND_METADATA_TRAILER_LEN) as u64;
+    len.saturating_sub(fixed.saturating_add(object_count)) / KIND_METADATA_EXTERNAL_ENTRY_LEN as u64
+}
+
 /// Encode one compact, checksummed object-kind sidecar.
 ///
 /// Entries are ordered by increasing pack offset, matching
@@ -685,6 +696,20 @@ pub fn decode_pack_kind_metadata_records(
     decode_pack_kind_metadata_payload(bytes, pack_checksum, object_count)
 }
 
+/// Decode only the cross-pack delta bases of one kind sidecar.
+///
+/// Returns `(position, base)` pairs sorted by unique position, where positions
+/// count objects in increasing pack-offset order. The sidecar is validated as
+/// completely as [`decode_pack_kind_metadata_records`], but memory scales with
+/// the external bases instead of the object count.
+pub fn decode_pack_kind_metadata_external_bases(
+    bytes: &[u8],
+    pack_checksum: gix_hash::ObjectId,
+    object_count: u64,
+) -> Result<Vec<(u64, gix_hash::ObjectId)>, PackLocatorError> {
+    parse_pack_kind_metadata(bytes, pack_checksum, object_count).map(|view| view.external_bases)
+}
+
 /// Validate one kind sidecar against a pack checksum and object count.
 pub fn validate_pack_kind_metadata(
     bytes: &[u8],
@@ -699,6 +724,36 @@ fn decode_pack_kind_metadata_payload(
     pack_checksum: gix_hash::ObjectId,
     object_count: u64,
 ) -> Result<Vec<(gix_object::Kind, Option<gix_hash::ObjectId>)>, PackLocatorError> {
+    let view = parse_pack_kind_metadata(bytes, pack_checksum, object_count)?;
+    let mut metadata = view
+        .kinds
+        .iter()
+        .map(|code| decode_kind_code(*code).map(|kind| (kind, None)))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (position, base) in view.external_bases {
+        let entry = usize::try_from(position)
+            .ok()
+            .and_then(|position| metadata.get_mut(position))
+            .ok_or_else(|| PackLocatorError::InvalidKindMetadata {
+                reason: "external delta object index exceeds object count".to_owned(),
+            })?;
+        entry.1 = Some(base);
+    }
+    Ok(metadata)
+}
+
+/// A checksummed kind sidecar whose kind codes and external bases are valid.
+struct PackKindMetadataView<'a> {
+    kinds: &'a [u8],
+    /// Sorted by unique position in increasing pack-offset order.
+    external_bases: Vec<(u64, gix_hash::ObjectId)>,
+}
+
+fn parse_pack_kind_metadata(
+    bytes: &[u8],
+    pack_checksum: gix_hash::ObjectId,
+    object_count: u64,
+) -> Result<PackKindMetadataView<'_>, PackLocatorError> {
     if bytes.len() < KIND_METADATA_HEADER_LEN + KIND_METADATA_TRAILER_LEN {
         return Err(PackLocatorError::InvalidKindMetadata {
             reason: "sidecar is truncated".to_owned(),
@@ -761,17 +816,21 @@ fn decode_pack_kind_metadata_payload(
             .ok_or_else(|| PackLocatorError::InvalidKindMetadata {
                 reason: "kind payload is truncated".to_owned(),
             })?;
-    let mut metadata = kind_bytes
-        .iter()
-        .map(|code| decode_kind_code(*code).map(|kind| (kind, None)))
-        .collect::<Result<Vec<_>, _>>()?;
+    // Validate codes in place: per-object records would make external-base
+    // readers allocate memory proportional to the whole pack.
+    for code in kind_bytes {
+        decode_kind_code(*code)?;
+    }
     if version == KIND_METADATA_VERSION {
         if kind_end != digest_start {
             return Err(PackLocatorError::InvalidKindMetadata {
                 reason: "version 1 sidecar has trailing payload".to_owned(),
             });
         }
-        return Ok(metadata);
+        return Ok(PackKindMetadataView {
+            kinds: kind_bytes,
+            external_bases: Vec::new(),
+        });
     }
 
     let external_count =
@@ -798,6 +857,7 @@ fn decode_pack_kind_metadata_payload(
             reason: "external delta payload length does not match its count".to_owned(),
         });
     }
+    let mut external_bases = Vec::with_capacity(external_count);
     for record in bytes[records_start..digest_start]
         .as_chunks::<KIND_METADATA_EXTERNAL_ENTRY_LEN>()
         .0
@@ -806,18 +866,9 @@ fn decode_pack_kind_metadata_payload(
             read_u64_le(record, 0).ok_or_else(|| PackLocatorError::InvalidKindMetadata {
                 reason: "external delta object index is truncated".to_owned(),
             })?;
-        let index = usize::try_from(index).map_err(|_| PackLocatorError::InvalidKindMetadata {
-            reason: "external delta object index does not fit in memory".to_owned(),
-        })?;
-        let entry =
-            metadata
-                .get_mut(index)
-                .ok_or_else(|| PackLocatorError::InvalidKindMetadata {
-                    reason: "external delta object index exceeds object count".to_owned(),
-                })?;
-        if entry.1.is_some() {
+        if index >= object_count as u64 {
             return Err(PackLocatorError::InvalidKindMetadata {
-                reason: "external delta object index is duplicated".to_owned(),
+                reason: "external delta object index exceeds object count".to_owned(),
             });
         }
         let base = <[u8; SHA1_LEN]>::try_from(&record[8..]).map_err(|_| {
@@ -825,9 +876,18 @@ fn decode_pack_kind_metadata_payload(
                 reason: "external delta base identity is truncated".to_owned(),
             }
         })?;
-        entry.1 = Some(gix_hash::ObjectId::from(base));
+        external_bases.push((index, gix_hash::ObjectId::from(base)));
     }
-    Ok(metadata)
+    external_bases.sort_unstable_by_key(|(index, _)| *index);
+    if external_bases.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(PackLocatorError::InvalidKindMetadata {
+            reason: "external delta object index is duplicated".to_owned(),
+        });
+    }
+    Ok(PackKindMetadataView {
+        kinds: kind_bytes,
+        external_bases,
+    })
 }
 
 /// Iterator over object IDs and kinds in increasing pack-offset order.
@@ -1195,11 +1255,12 @@ mod tests {
     use sha1::{Digest, Sha1};
 
     use super::{
-        PackLocationIter, PackLocatorError, decode_pack_kind_metadata,
+        KIND_METADATA_EXTERNAL_ENTRY_LEN, KIND_METADATA_TRAILER_LEN, PackLocationIter,
+        PackLocatorError, decode_pack_kind_metadata, decode_pack_kind_metadata_external_bases,
         decode_pack_kind_metadata_with_external_deltas, encode_pack_kind_metadata,
         encode_pack_kind_metadata_with_external_deltas, max_pack_index_size,
-        max_pack_kind_metadata_size, pack_kind_metadata_size, pack_reverse_index_size,
-        write_pack_reverse_index,
+        max_pack_kind_metadata_external_bases, max_pack_kind_metadata_size,
+        pack_kind_metadata_size, pack_reverse_index_size, write_pack_reverse_index,
     };
 
     struct PackFixture {
@@ -1418,6 +1479,55 @@ mod tests {
             ]
         );
         assert!(bytes.len() as u64 <= max_pack_kind_metadata_size(3).unwrap());
+    }
+
+    #[test]
+    fn external_base_decoding_returns_sorted_bases_and_rejects_bad_positions() {
+        let checksum = gix_hash::ObjectId::from([0x21; 20]);
+        let base = |byte| gix_hash::ObjectId::from([byte; 20]);
+        let v1 = encode_pack_kind_metadata(checksum, &[gix_object::Kind::Blob; 3]).unwrap();
+        let v2 = encode_pack_kind_metadata_with_external_deltas(
+            checksum,
+            &[
+                (gix_object::Kind::Blob, Some(base(0x51))),
+                (gix_object::Kind::Tree, None),
+                (gix_object::Kind::Blob, Some(base(0x52))),
+            ],
+        )
+        .unwrap();
+        // Rewrite the second record's position, then re-seal the sidecar so
+        // only the position check can reject it.
+        let reposition = |position: u64| {
+            let mut bytes = v2.clone();
+            let digest_start = bytes.len() - KIND_METADATA_TRAILER_LEN;
+            let record = digest_start - KIND_METADATA_EXTERNAL_ENTRY_LEN;
+            bytes[record..record + 8].copy_from_slice(&position.to_le_bytes());
+            let digest = blake3::hash(&bytes[..digest_start]);
+            bytes[digest_start..].copy_from_slice(digest.as_bytes());
+            bytes
+        };
+        for (name, bytes, expected) in [
+            ("v1", v1.clone(), Some(vec![])),
+            (
+                "v2",
+                v2.clone(),
+                Some(vec![(0, base(0x51)), (2, base(0x52))]),
+            ),
+            (
+                "unsorted",
+                reposition(1),
+                Some(vec![(0, base(0x51)), (1, base(0x52))]),
+            ),
+            ("duplicate", reposition(0), None),
+            ("out of range", reposition(3), None),
+        ] {
+            let decoded = decode_pack_kind_metadata_external_bases(&bytes, checksum, 3).ok();
+            assert_eq!(decoded, expected, "{name}");
+        }
+        assert_eq!(
+            [&v1, &v2].map(|bytes| max_pack_kind_metadata_external_bases(bytes.len() as u64, 3)),
+            [0, 2]
+        );
     }
 
     #[test]
