@@ -8,6 +8,8 @@ mod client;
 pub(crate) mod directory;
 mod initializer;
 pub(crate) mod organization;
+pub(crate) mod package_registry;
+pub(crate) mod package_registry_catalog;
 pub(crate) mod planning;
 mod records;
 pub(crate) mod runtime;

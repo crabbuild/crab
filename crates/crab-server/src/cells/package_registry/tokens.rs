@@ -1,0 +1,317 @@
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::{
+    CLASS, MAX_VERSION, advance, now_u64, opt_u64, record_event, req_text, req_u64, req_uuid,
+    require_active_metadata,
+};
+use crate::cells::{
+    Error, Result,
+    application::{Mutation, MutationResult, Read, SqlValue, Transaction},
+};
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TokenScope {
+    Read,
+    Write,
+    Admin,
+}
+
+impl TokenScope {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Admin => "admin",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Result<Self> {
+        match value {
+            "read" => Ok(Self::Read),
+            "write" => Ok(Self::Write),
+            "admin" => Ok(Self::Admin),
+            _ => Err(Error::Invalid("package registry token scope is invalid")),
+        }
+    }
+
+    pub(crate) fn allows_pull(self) -> bool {
+        true
+    }
+
+    pub(crate) fn allows_push(self) -> bool {
+        matches!(self, Self::Write | Self::Admin)
+    }
+
+    pub(crate) fn allows_delete(self) -> bool {
+        matches!(self, Self::Write | Self::Admin)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TokenSummary {
+    pub token_id: Uuid,
+    pub name: String,
+    pub scope: TokenScope,
+    pub created_by: String,
+    pub created_at_ms: u64,
+    pub expires_at_ms: Option<u64>,
+    pub revoked_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateTokenInput {
+    pub token_id: Uuid,
+    pub name: String,
+    pub scope: TokenScope,
+    pub secret_digest: [u8; 32],
+    pub created_by: String,
+    pub expires_at_ms: Option<u64>,
+}
+
+pub(crate) struct CreateToken;
+impl Mutation for CreateToken {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 10;
+    type Input = CreateTokenInput;
+    type Output = TokenSummary;
+
+    fn execute(
+        context: &mut Transaction<'_>,
+        input: Self::Input,
+    ) -> Result<MutationResult<Self::Output>> {
+        let _ = require_active_metadata(context)?;
+        if input.token_id.is_nil() || input.name.trim().is_empty() || input.name.len() > 128 {
+            return Err(Error::Invalid("invalid package registry token input"));
+        }
+        let now = now_u64(context.now_ms())?;
+        if let Some(expires_at_ms) = input.expires_at_ms
+            && (expires_at_ms <= now || expires_at_ms > MAX_VERSION)
+        {
+            return Err(Error::Invalid("package registry token expiry is invalid"));
+        }
+        let existing = context.query(
+            "SELECT token_id FROM registry_tokens WHERE token_id = ?",
+            &[SqlValue::Blob(input.token_id.as_bytes().to_vec())],
+        )?;
+        if !existing.rows.is_empty() {
+            return Err(Error::RequestConflict);
+        }
+        context.query(
+            "INSERT INTO registry_tokens
+             (token_id, name, scope, secret_digest, created_by, created_at_ms, expires_at_ms, revoked_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+            &[
+                SqlValue::Blob(input.token_id.as_bytes().to_vec()),
+                SqlValue::Text(input.name.trim().to_owned()),
+                SqlValue::Text(input.scope.as_str().to_owned()),
+                SqlValue::Blob(input.secret_digest.to_vec()),
+                SqlValue::Text(input.created_by.clone()),
+                SqlValue::Integer(now as i64),
+                match input.expires_at_ms {
+                    Some(ts) => SqlValue::Integer(ts as i64),
+                    None => SqlValue::Null,
+                },
+            ],
+        )?;
+        record_event(
+            context,
+            "token.created",
+            &input.created_by,
+            serde_json::json!({
+                "token_id": input.token_id,
+                "scope": input.scope,
+            }),
+        )?;
+        advance(context)?;
+        Ok(MutationResult::Success(TokenSummary {
+            token_id: input.token_id,
+            name: input.name.trim().to_owned(),
+            scope: input.scope,
+            created_by: input.created_by,
+            created_at_ms: now,
+            expires_at_ms: input.expires_at_ms,
+            revoked_at_ms: None,
+        }))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RevokeTokenInput {
+    pub token_id: Uuid,
+    pub actor: String,
+}
+
+pub(crate) struct RevokeToken;
+impl Mutation for RevokeToken {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 11;
+    type Input = RevokeTokenInput;
+    type Output = bool;
+
+    fn execute(
+        context: &mut Transaction<'_>,
+        input: Self::Input,
+    ) -> Result<MutationResult<Self::Output>> {
+        let _ = require_active_metadata(context)?;
+        if input.token_id.is_nil() {
+            return Err(Error::Invalid("token ID is invalid"));
+        }
+        let now = now_u64(context.now_ms())?;
+        let res = context.query(
+            "UPDATE registry_tokens
+             SET revoked_at_ms = ?
+             WHERE token_id = ? AND revoked_at_ms IS NULL",
+            &[
+                SqlValue::Integer(now as i64),
+                SqlValue::Blob(input.token_id.as_bytes().to_vec()),
+            ],
+        )?;
+        if res.rows_affected == 0 {
+            let exists = context.query(
+                "SELECT revoked_at_ms FROM registry_tokens WHERE token_id = ?",
+                &[SqlValue::Blob(input.token_id.as_bytes().to_vec())],
+            )?;
+            return if exists.rows.is_empty() {
+                Ok(MutationResult::Rejected(false))
+            } else {
+                Ok(MutationResult::Success(true))
+            };
+        }
+        record_event(
+            context,
+            "token.revoked",
+            &input.actor,
+            serde_json::json!({ "token_id": input.token_id }),
+        )?;
+        advance(context)?;
+        Ok(MutationResult::Success(true))
+    }
+}
+
+pub(crate) struct ListTokens;
+impl Read for ListTokens {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 12;
+    type Input = ();
+    type Output = Vec<TokenSummary>;
+
+    fn execute(context: &mut Transaction<'_>, _: ()) -> Result<Self::Output> {
+        let _ = require_active_metadata(context)?;
+        let rows = context.query(
+            "SELECT token_id, name, scope, created_by, created_at_ms, expires_at_ms, revoked_at_ms
+             FROM registry_tokens
+             ORDER BY created_at_ms DESC, token_id DESC
+             LIMIT 200",
+            &[],
+        )?;
+        rows.rows
+            .iter()
+            .map(|row| {
+                let [
+                    token_id,
+                    name,
+                    scope,
+                    created_by,
+                    created_at_ms,
+                    expires_at_ms,
+                    revoked_at_ms,
+                ] = row.as_slice()
+                else {
+                    return Err(Error::Invalid("token row is invalid"));
+                };
+                Ok(TokenSummary {
+                    token_id: req_uuid(token_id)?,
+                    name: req_text(name)?,
+                    scope: TokenScope::parse(&req_text(scope)?)?,
+                    created_by: req_text(created_by)?,
+                    created_at_ms: req_u64(created_at_ms)?,
+                    expires_at_ms: opt_u64(expires_at_ms)?,
+                    revoked_at_ms: opt_u64(revoked_at_ms)?,
+                })
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VerifyTokenInput {
+    pub token_id: Uuid,
+    pub secret_digest: [u8; 32],
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VerifiedToken {
+    pub token_id: Uuid,
+    pub name: String,
+    pub scope: TokenScope,
+    pub policy_revision: u64,
+}
+
+pub(crate) struct VerifyToken;
+impl Read for VerifyToken {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 13;
+    type Input = VerifyTokenInput;
+    type Output = Option<VerifiedToken>;
+
+    fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
+        if input.token_id.is_nil() {
+            return Ok(None);
+        }
+        let Some(metadata) = super::load_metadata(context)? else {
+            return Ok(None);
+        };
+        if metadata.retired {
+            return Ok(None);
+        }
+        let now = now_u64(context.now_ms())?;
+        let rows = context.query(
+            "SELECT name, scope, secret_digest, expires_at_ms, revoked_at_ms
+             FROM registry_tokens
+             WHERE token_id = ?",
+            &[SqlValue::Blob(input.token_id.as_bytes().to_vec())],
+        )?;
+        let Some(row) = rows.rows.first() else {
+            return Ok(None);
+        };
+        let [
+            name,
+            scope,
+            SqlValue::Blob(stored_digest),
+            expires_at_ms,
+            revoked_at_ms,
+        ] = row.as_slice()
+        else {
+            return Err(Error::Invalid("token verification row is invalid"));
+        };
+        if opt_u64(revoked_at_ms)?.is_some() {
+            return Ok(None);
+        }
+        if opt_u64(expires_at_ms)?.is_some_and(|exp| now >= exp) {
+            return Ok(None);
+        }
+        if stored_digest.len() != 32 {
+            return Ok(None);
+        }
+        let mut diff = 0_u8;
+        for (a, b) in stored_digest.iter().zip(input.secret_digest.iter()) {
+            diff |= a ^ b;
+        }
+        if diff != 0 {
+            return Ok(None);
+        }
+        Ok(Some(VerifiedToken {
+            token_id: input.token_id,
+            name: req_text(name)?,
+            scope: TokenScope::parse(&req_text(scope)?)?,
+            policy_revision: metadata.policy_revision,
+        }))
+    }
+}
