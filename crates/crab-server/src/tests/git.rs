@@ -325,7 +325,6 @@ fn finish(
         &source_pack,
         blake3::hash(&pack_bytes).to_hex().as_ref(),
         64 * 1024 * 1024,
-        true,
     )
     .unwrap();
     let mut locations = crab_git::pack_locator::PackLocationIter::open(

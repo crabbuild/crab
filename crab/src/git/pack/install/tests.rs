@@ -40,16 +40,12 @@ async fn timeout_drains_indexer_tree_before_releasing_workspace() {
     let workspace = Arc::new(tempfile::tempdir().unwrap());
     let retained = Arc::downgrade(&workspace);
     let command = slow_indexer(observations.path(), &started, &late);
-    let result = run_install(
-        Some(Duration::from_secs(2)),
-        "fixture".to_owned(),
-        move |cancel| {
-            run_indexer(command, None, &cancel)?;
-            Err(crab_git::pack::PackError::IndexMissing {
-                path: workspace.path().join("unfinished.idx"),
-            })
-        },
-    )
+    let result = run_install(Some(Duration::from_secs(2)), move |cancel| {
+        run_indexer(command, None, &cancel)?;
+        Err(crab_git::pack::PackError::IndexMissing {
+            path: workspace.path().join("unfinished.idx"),
+        })
+    })
     .await;
 
     assert_eq!(
@@ -72,7 +68,7 @@ async fn dropping_install_cancels_indexer_and_retains_workspace_until_exit() {
     let workspace = Arc::new(tempfile::tempdir().unwrap());
     let retained = Arc::downgrade(&workspace);
     let command = slow_indexer(observations.path(), &started, &late);
-    let operation = tokio::spawn(run_install(None, "fixture".to_owned(), move |cancel| {
+    let operation = tokio::spawn(run_install(None, move |cancel| {
         run_indexer(command, None, &cancel)?;
         Err(crab_git::pack::PackError::IndexMissing {
             path: workspace.path().join("unfinished.idx"),
@@ -188,18 +184,11 @@ async fn supervised_full_and_external_thin_installs_preserve_object_bytes() {
                 prepared.pack_path(),
                 "fixture",
                 0,
-                true,
             )
             .await
         } else {
-            install_pack_file_locally_with_timeout(
-                &pack_dir,
-                prepared.pack_path(),
-                "fixture",
-                0,
-                true,
-            )
-            .await
+            install_pack_file_locally_with_timeout(&pack_dir, prepared.pack_path(), "fixture", 0)
+                .await
         }
         .unwrap();
         let output = git_output(

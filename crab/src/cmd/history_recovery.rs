@@ -704,7 +704,6 @@ fn prepare_git_repository(
             path,
             &pack.pack_id,
             pack.size,
-            false,
         )?;
         if installed.git_sha1 != *indexed_git_sha1 {
             return Err(CrabError::CorruptObject {
@@ -737,7 +736,9 @@ fn prepare_git_repository(
     run_git(
         Command::new("git")
             .arg(format!("--git-dir={}", repository.display()))
-            .args(["fsck", "--strict", "--full", "--no-reflogs"]),
+            // Connectivity and integrity only: `--strict` would reject
+            // legacy objects, such as zero-padded tree modes, that Crab admits.
+            .args(["fsck", "--full", "--no-reflogs"]),
         "verify historical Git connectivity",
     )?;
     for (name, expected) in &manifest.peeled_refs {

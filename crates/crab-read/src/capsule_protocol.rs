@@ -7804,7 +7804,6 @@ mod tests {
             &pack_path,
             blake3::hash(&pack_bytes).to_hex().as_ref(),
             0,
-            true,
         )
         .unwrap();
         let mut locations = crab_git::pack_locator::PackLocationIter::open(

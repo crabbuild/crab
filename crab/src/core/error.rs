@@ -243,8 +243,9 @@ pub enum CrabError {
     #[error("pack too large [CRAB-E0092]: {size} bytes exceeds limit {limit}")]
     PackTooLarge { size: u64, limit: u64 },
 
-    // Push-side fsck — git rejected an object while indexing a generated
-    // pack. Surfaced before pack upload or manifest commit.
+    // Push-side object rules — a generated commit, tree or tag violates the
+    // rules receive and import apply. Surfaced before pack upload or manifest
+    // commit.
     #[error("malformed object [CRAB-E0093]: {kind} {oid}: {detail}")]
     PushMalformedObject {
         oid: String,

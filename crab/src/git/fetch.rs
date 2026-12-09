@@ -917,14 +917,9 @@ async fn download_and_install<S: PackStore>(
     // the push-intake cap is a defense against hostile clients, not
     // against remotes we fetch from. The fetch-side equivalent
     // (`uploadpack.maxEgressBytes`) is tracked separately (F0-2).
-    let installed = crate::git::pack::install_pack_file_locally(
-        pack_dir,
-        &temp_path,
-        &pack_info.pack_id,
-        0,
-        false,
-    )
-    .await?;
+    let installed =
+        crate::git::pack::install_pack_file_locally(pack_dir, &temp_path, &pack_info.pack_id, 0)
+            .await?;
     if let Some(expected) = published_pack_checksum
         && expected != installed.git_sha1
     {

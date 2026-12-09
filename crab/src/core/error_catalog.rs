@@ -585,15 +585,15 @@ pub fn lookup(code: &str) -> Option<ErrorExplanation> {
             code: "CRAB-E0093",
             summary: "Malformed object rejected by push fsck",
             causes: "\
-  - A commit or tree in the push is not in git's canonical encoding:\n\
-    out-of-order tree entries, an invalid file mode, a missing\n\
-    required commit header (tree/author/committer), or a\n\
-    malformed timestamp\n\
-  - Crab always validates object bodies while indexing each generated\n\
-    pack before publication",
+  - A commit, tree or tag in the push violates Crab's object rules:\n\
+    out-of-order or duplicate tree entries, an unsupported file mode,\n\
+    an unsafe path component such as `.git`, or a commit or tag\n\
+    header that does not parse\n\
+  - Crab checks every pushed commit, tree and tag with the rules\n\
+    server receive and import apply before publication",
             remediation: "\
   Fix the local history so the offending object parses cleanly —\n\
-  `git fsck --strict` will surface the same violations. Semantic\n\
+  `git fsck` reports most of the same violations. Semantic\n\
   validation is mandatory before Crab publishes a manifest.",
         }),
         "CRAB-E0094" => Some(ErrorExplanation {

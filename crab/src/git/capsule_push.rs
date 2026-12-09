@@ -1324,9 +1324,7 @@ async fn prepare_generated_git_packs(
         }
         let directory = Arc::clone(&evidence_dir);
         let installed =
-            install_generated_pack_file(directory, Arc::clone(&generated), max_input_size)
-                .await
-                .map_err(map_push_pack_error)?;
+            install_generated_pack_file(directory, Arc::clone(&generated), max_input_size).await?;
         let mut locations = crab_git::pack_locator::PackLocationIter::open(
             &installed.idx_path,
             &installed.rev_path,
@@ -1341,20 +1339,20 @@ async fn prepare_generated_git_packs(
                 reason: "generated pack identity disagrees with its verified locator".to_owned(),
             });
         }
-        let object_ids = locations
+        let entries = locations
             .by_ref()
-            .map(|location| location.map(|location| location.oid))
+            .map(|location| location.map(|location| (location.oid, location.pack_offset)))
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(crab_git::pack::PackError::from)?;
         if visibility_objects.as_ref().is_some_and(|objects| {
-            objects.len().saturating_add(object_ids.len()) > max_visibility_objects
+            objects.len().saturating_add(entries.len()) > max_visibility_objects
         }) {
             visibility_objects = None;
         }
         if let Some(objects) = &mut visibility_objects {
-            objects.extend(object_ids.iter().copied());
+            objects.extend(entries.iter().map(|(oid, _)| *oid));
         }
-        let inventory = inspect_generated_objects(git_dir, &object_ids, literals)?;
+        let inventory = inspect_generated_objects(&installed, &entries, literals)?;
         lfs_delta_empty &= !inventory.has_lfs_objects;
         pointers.extend(inventory.pointers);
         let checksum =
@@ -1399,67 +1397,129 @@ fn locally_available_remote_tips(
         .collect())
 }
 
+#[derive(Default)]
 struct GeneratedObjectInventory {
     kinds: Vec<gix_object::Kind>,
     pointers: Vec<crab_types::pointer::Pointer>,
     has_lfs_objects: bool,
 }
 
-// Native index-pack has already validated the generated pack. Inspect local
-// physical headers once for its ordered locator kinds and small pointer blobs.
+/// Decoding stops scaling past this many threads on large histories.
+const GENERATED_INSPECTION_THREADS: usize = 8;
+/// Offset-ordered decoding resolves most deltas from the objects decoded just
+/// before them, so a larger delta-base cache does not make inspection faster.
+const GENERATED_INSPECTION_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+// Native index-pack verified every object identity in the generated pack, so
+// decoding that pack checks exactly the bytes the push publishes without
+// hashing them again. Commits, trees and tags must pass the object rules
+// receive and import apply; small blobs may be pointers. Larger blobs have no
+// rule and are not read. `entries` is in pack-offset order, the locator order.
 fn inspect_generated_objects(
-    git_dir: &Path,
-    object_ids: &[gix_hash::ObjectId],
+    installed: &crab_git::pack::InstalledPack,
+    entries: &[(gix_hash::ObjectId, u64)],
     literals: &BTreeMap<String, u64>,
 ) -> Result<GeneratedObjectInventory> {
-    let objects = gix_odb::at_opts(
-        git_dir.join("objects"),
-        [],
-        gix_odb::store::init::Options {
-            alloc_limit_bytes: Some(LOCAL_OBJECT_ALLOCATION_BYTES),
-            ..Default::default()
-        },
-    )
-    .map_err(|error| CrabError::Internal(format!("failed to open local Git objects: {error}")))?;
+    let open_error = |error: &dyn std::fmt::Display| {
+        CrabError::Internal(format!("failed to open generated pack: {error}"))
+    };
+    let pack = gix_pack::Bundle {
+        pack: gix_pack::data::File::at(&installed.pack_path, gix_hash::Kind::Sha1)
+            .map_err(|error| open_error(&error))?
+            .with_alloc_limit_bytes(Some(LOCAL_OBJECT_ALLOCATION_BYTES)),
+        index: gix_pack::index::File::at(&installed.idx_path, gix_hash::Kind::Sha1)
+            .map_err(|error| open_error(&error))?,
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(GENERATED_INSPECTION_THREADS);
+    let parts = std::thread::scope(|scope| {
+        entries
+            .chunks(entries.len().div_ceil(threads).max(1))
+            .map(|part| scope.spawn(|| inspect_generated_part(&pack, part, literals)))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|part| {
+                part.join().map_err(|_| {
+                    CrabError::Internal("generated object inspection panicked".to_owned())
+                })?
+            })
+            .collect::<Result<Vec<_>>>()
+    })?;
+    let mut inventory = GeneratedObjectInventory {
+        kinds: Vec::with_capacity(entries.len()),
+        ..Default::default()
+    };
+    for part in parts {
+        inventory.kinds.extend(part.kinds);
+        inventory.pointers.extend(part.pointers);
+        inventory.has_lfs_objects |= part.has_lfs_objects;
+    }
+    Ok(inventory)
+}
+
+fn inspect_generated_part(
+    pack: &gix_pack::Bundle,
+    entries: &[(gix_hash::ObjectId, u64)],
+    literals: &BTreeMap<String, u64>,
+) -> Result<GeneratedObjectInventory> {
+    let pointer_limit = crab_types::pointer::MAX_POINTER_SIZE
+        .max(crab_git::lfs_pointer::MAX_LFS_POINTER_SIZE) as u64;
+    // Generated packs are not thin, so every delta base is in this pack.
+    let base = |oid: &gix_hash::oid| {
+        let index = pack.index.lookup(oid)?;
+        pack.pack.entry(pack.index.pack_offset_at_index(index)).ok()
+    };
+    let mut inflate = gix_features::zlib::Inflate::default();
+    let mut cache =
+        gix_pack::cache::lru::MemoryCappedHashmap::new(GENERATED_INSPECTION_CACHE_BYTES);
     let mut buffer = Vec::new();
-    let mut pointers = Vec::new();
-    let mut has_lfs_objects = false;
-    let mut kinds = Vec::with_capacity(object_ids.len());
-    for oid in object_ids {
-        let header = objects
-            .try_header(oid)
-            .map_err(|error| {
-                CrabError::Internal(format!("failed to inspect Git object {oid}: {error}"))
-            })?
-            .ok_or_else(|| CrabError::CorruptObject {
-                path: git_dir.display().to_string(),
-                reason: format!("generated pack object {oid} is missing locally"),
-            })?;
-        kinds.push(header.kind);
-        if header.kind != gix_object::Kind::Blob
-            || header.size
-                > crab_types::pointer::MAX_POINTER_SIZE
-                    .max(crab_git::lfs_pointer::MAX_LFS_POINTER_SIZE) as u64
-        {
+    let mut inventory = GeneratedObjectInventory {
+        kinds: Vec::with_capacity(entries.len()),
+        ..Default::default()
+    };
+    for (oid, offset) in entries {
+        let read_error = |error: &dyn std::fmt::Display| {
+            CrabError::Internal(format!(
+                "failed to read generated Git object {oid}: {error}"
+            ))
+        };
+        let entry = pack
+            .pack
+            .entry(*offset)
+            .map_err(|error| read_error(&error))?;
+        let header = pack
+            .pack
+            .decode_header(entry.clone(), &mut inflate, &|oid| {
+                base(oid).map(gix_pack::data::decode::header::ResolvedBase::InPack)
+            })
+            .map_err(|error| read_error(&error))?;
+        inventory.kinds.push(header.kind);
+        if header.kind == gix_object::Kind::Blob && header.object_size > pointer_limit {
             continue;
         }
-        let data = objects
-            .try_find(oid, &mut buffer)
-            .map_err(|error| {
-                CrabError::Internal(format!("failed to read Git blob {oid}: {error}"))
-            })?
-            .ok_or_else(|| CrabError::CorruptObject {
-                path: git_dir.display().to_string(),
-                reason: format!("generated pack object {oid} is missing locally"),
+        let kind = pack
+            .pack
+            .decode_entry(
+                entry,
+                &mut buffer,
+                &mut inflate,
+                &|oid, _| base(oid).map(gix_pack::data::decode::entry::ResolvedBase::InPack),
+                &mut cache,
+            )
+            .map_err(|error| read_error(&error))?
+            .kind;
+        let pointer =
+            crab_git::receive_plan::check_object(*oid, kind, &buffer).map_err(|error| {
+                CrabError::PushMalformedObject {
+                    oid: oid.to_string(),
+                    kind: kind.to_string(),
+                    detail: error_chain(&error),
+                }
             })?;
-        data.verify_checksum(oid)
-            .map_err(|error| CrabError::CorruptObject {
-                path: git_dir.display().to_string(),
-                reason: format!("Git blob {oid} failed checksum validation: {error}"),
-            })?;
-        match crab_git::classify(data.data) {
+        match pointer {
             crab_git::PointerKind::Crab(pointer) => match literals.get(&oid.to_string()) {
-                Some(length) if *length != data.data.len() as u64 => {
+                Some(length) if *length != buffer.len() as u64 => {
                     return Err(CrabError::CorruptObject {
                         path: oid.to_string(),
                         reason: "literal Git blob length differs from authenticated catalog"
@@ -1467,17 +1527,13 @@ fn inspect_generated_objects(
                     });
                 }
                 Some(_) => {}
-                None => pointers.push(pointer),
+                None => inventory.pointers.push(pointer),
             },
-            crab_git::PointerKind::Lfs(pointer) => has_lfs_objects |= pointer.size > 0,
+            crab_git::PointerKind::Lfs(pointer) => inventory.has_lfs_objects |= pointer.size > 0,
             crab_git::PointerKind::NotAPointer => {}
         }
     }
-    Ok(GeneratedObjectInventory {
-        kinds,
-        pointers,
-        has_lfs_objects,
-    })
+    Ok(inventory)
 }
 
 // Absence is a bounded local optimization; larger or incomplete histories still
@@ -1643,13 +1699,15 @@ fn verify_literal_intent(
     Ok(())
 }
 
-fn map_push_pack_error(error: CrabError) -> CrabError {
-    match error {
-        CrabError::FetchMalformedObject {
-            oid, kind, detail, ..
-        } => CrabError::PushMalformedObject { oid, kind, detail },
-        other => other,
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut detail = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        detail.push_str(": ");
+        detail.push_str(&cause.to_string());
+        source = cause.source();
     }
+    detail
 }
 
 #[cfg(test)]

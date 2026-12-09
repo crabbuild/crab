@@ -172,6 +172,17 @@ pub enum ReceivePlanError {
     Cancelled,
 }
 
+/// Apply the object rules receive and import share to one identity-verified object.
+///
+/// Every publisher applies these rules before an object becomes visible; Git's
+/// own fsck severities differ. Returns a blob's pointer classification and
+/// `NotAPointer` for other kinds.
+pub fn check_object(oid: ObjectId, kind: Kind, data: &[u8]) -> Result<PointerKind> {
+    crate::object_check::inspect(kind, data, false)
+        .map(|structure| structure.pointer)
+        .map_err(|violation| ReceivePlanError::violation(oid, violation))
+}
+
 impl ReceivePlanError {
     fn violation(oid: ObjectId, violation: crate::object_check::Violation) -> Self {
         use crate::object_check::Violation;

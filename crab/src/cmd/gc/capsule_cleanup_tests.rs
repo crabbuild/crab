@@ -514,7 +514,6 @@ async fn planned_receipt_survives_checkpoint_and_aged_gc_after_ref_advances() {
         &pack_path,
         blake3::hash(&bytes).to_hex().as_ref(),
         LIMIT,
-        true,
     )
     .unwrap();
     let checksum = gix_hash::ObjectId::from_hex(installed.git_sha1.as_bytes()).unwrap();
