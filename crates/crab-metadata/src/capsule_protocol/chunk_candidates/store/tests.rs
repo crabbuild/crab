@@ -269,6 +269,42 @@ async fn hint_reads_and_selected_writes_do_not_follow_unrelated_history() {
     }
 }
 
+#[tokio::test]
+async fn later_queries_on_one_index_read_only_the_root() {
+    let observations = Arc::new(Observations::default());
+    let layout = StoreLayout::new(
+        Store::new(Arc::new(object_store::memory::InMemory::new()))
+            .with_storage_observer(observations.clone()),
+        "source".to_owned(),
+    );
+    let (catalog, origins, hashes) = fixture(10_000, 3);
+    write_capsule_chunk_candidates(&layout, &catalog, &origins, &|| false)
+        .await
+        .unwrap();
+    let index = CapsuleChunkIndex::new(&layout);
+    let batch = &hashes[..1024];
+    index
+        .candidates(layout.store(), batch, 64 * 1024 * 1024)
+        .await
+        .unwrap();
+    observations.0.lock().unwrap().clear();
+
+    let repeated = index
+        .candidates(layout.store(), batch, 64 * 1024 * 1024)
+        .await
+        .unwrap();
+
+    assert_eq!(repeated.placements.len(), batch.len());
+    let reads = observations
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|observation| observation.bytes_read > 0)
+        .count();
+    assert_eq!(reads, 1, "a repeated query re-read run pages");
+}
+
 mod races;
 
 mod packed;
