@@ -30,6 +30,7 @@ mod members;
 mod milestones;
 mod notifications;
 mod organizations;
+mod packages;
 mod personal_work;
 mod profiles;
 mod projects;
@@ -619,6 +620,7 @@ pub(crate) fn routes(server: Arc<Server>) -> axum::Router<Arc<Server>> {
         .merge(notifications::routes(Arc::clone(&server)))
         .merge(stars::routes(Arc::clone(&server)))
         .merge(organizations::routes(Arc::clone(&server)))
+        .merge(packages::routes(Arc::clone(&server)))
         .merge(members::routes())
         .merge(milestones::routes(Arc::clone(&server)))
         .merge(activity::routes(Arc::clone(&server)))
