@@ -2104,6 +2104,7 @@ impl From<crab_metadata::error::MetadataError> for CrabError {
             | crab_metadata::error::MetadataError::PathStateSize { .. }
             | crab_metadata::error::MetadataError::CheckpointSize { .. }
             | crab_metadata::error::MetadataError::CheckpointFooterSize { .. }
+            | crab_metadata::error::MetadataError::VisibilityProofLimit { .. }
             | crab_metadata::error::MetadataError::BrowseIndexRecord { .. }
             | crab_metadata::error::MetadataError::SourceRetentionRecord { .. }
             | crab_metadata::error::MetadataError::GitObjectIndexRecord { .. }
@@ -4369,7 +4370,7 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_admission_error_survives_direct_and_read_boundaries() {
+    fn metadata_size_limits_survive_direct_and_read_boundaries() {
         for through_read in [false, true] {
             for source in [
                 crab_metadata::error::MetadataError::CheckpointSize {
@@ -4380,6 +4381,11 @@ mod tests {
                     bytes: 1024,
                     maximum: 512,
                 },
+                crab_metadata::error::MetadataError::VisibilityProofLimit {
+                    proof: "shared Git visibility",
+                    unit: "byte",
+                    maximum: 512,
+                },
             ] {
                 let expected = (std::mem::discriminant(&source), source.to_string());
                 let error = if through_read {
@@ -4388,7 +4394,7 @@ mod tests {
                     CrabError::from(source)
                 };
                 let CrabError::Io(error) = error else {
-                    panic!("expected typed checkpoint admission error");
+                    panic!("expected a typed metadata size limit");
                 };
                 let source = error.get_ref().and_then(|source| {
                     source.downcast_ref::<crab_metadata::error::MetadataError>()
