@@ -1110,7 +1110,7 @@ async fn plan_with_operation(
         cancellation,
     )
     .await?;
-    let deduplicate_by_oid = should_deduplicate_by_oid(request);
+    let queue_context = QueueContext::for_request(request);
     let sparse_matchers =
         prepare_sparse_matchers(operation, visibility, visible_ref_names, &request.filter).await?;
     let mut queue = VecDeque::new();
@@ -1134,7 +1134,7 @@ async fn plan_with_operation(
             &mut queue,
             &mut queued,
             maximum_objects,
-            deduplicate_by_oid,
+            queue_context,
         )?;
     }
 
@@ -1307,7 +1307,7 @@ async fn plan_with_operation(
                     &mut shallow,
                     &mut unshallow,
                     cancellation,
-                    deduplicate_by_oid,
+                    queue_context,
                 )
                 .await?;
             }
@@ -2113,12 +2113,58 @@ enum QueueKey {
     Object(ObjectId),
     Context {
         oid: ObjectId,
-        depth: TraversalDepth,
-        tree_depth: u32,
-        path: Vec<u8>,
+        depth: Option<TraversalDepth>,
+        tree_depth: Option<u32>,
+        path: Option<Vec<u8>>,
         follow_children: bool,
         known_kind: Option<gix_object::Kind>,
     },
+}
+
+/// Traversal context that can change what a queued object selects. The queue
+/// key drops every other field: keeping commit distances without a shallow
+/// selector walks each merge path of a history separately.
+#[derive(Debug, Clone, Copy, Default)]
+struct QueueContext {
+    commit_depth: bool,
+    tree_depth: bool,
+    path: bool,
+}
+
+impl QueueContext {
+    fn for_request(request: &UploadPackRequest) -> Self {
+        Self {
+            // A shallow boundary without a depth update is OID-defined, and
+            // breadth-first order reaches every commit at its least distance.
+            commit_depth: request.deepen_relative
+                || (!request.shallow.is_empty() && request.deepen.is_some()),
+            tree_depth: filter_any(&request.filter, |filter| {
+                matches!(filter, UploadPackFilter::TreeDepth(_))
+            }),
+            path: filter_any(&request.filter, |filter| {
+                matches!(filter, UploadPackFilter::Sparse { .. })
+            }),
+        }
+    }
+
+    fn key(self, item: &QueueItem) -> QueueKey {
+        if !(self.commit_depth || self.tree_depth || self.path) {
+            return QueueKey::Object(item.oid);
+        }
+        // Trees and blobs pass commit distances on to their entries unread.
+        let tree_or_blob = matches!(
+            item.known_kind,
+            Some(gix_object::Kind::Tree | gix_object::Kind::Blob)
+        );
+        QueueKey::Context {
+            oid: item.oid,
+            depth: (self.commit_depth && !tree_or_blob).then_some(item.depth),
+            tree_depth: self.tree_depth.then_some(item.tree_depth),
+            path: self.path.then(|| item.path.clone()),
+            follow_children: item.follow_children,
+            known_kind: item.known_kind,
+        }
+    }
 }
 
 struct SparseMatchers {
@@ -2234,20 +2280,13 @@ fn filter_rejects_known_blob_without_size(
     }
 }
 
-fn filter_requires_traversal_context(filter: &UploadPackFilter) -> bool {
+fn filter_any(filter: &UploadPackFilter, matches: fn(&UploadPackFilter) -> bool) -> bool {
     match filter {
-        UploadPackFilter::TreeDepth(_) | UploadPackFilter::Sparse { .. } => true,
-        UploadPackFilter::Combine(filters) => filters.iter().any(filter_requires_traversal_context),
-        _ => false,
+        UploadPackFilter::Combine(filters) => {
+            filters.iter().any(|filter| filter_any(filter, matches))
+        }
+        filter => matches(filter),
     }
-}
-
-fn should_deduplicate_by_oid(request: &UploadPackRequest) -> bool {
-    // A shallow boundary without a depth update is OID-defined, so revisiting an unchanged
-    // tree cannot change selection unless the filter depends on its traversal context.
-    !request.deepen_relative
-        && !filter_requires_traversal_context(&request.filter)
-        && (request.shallow.is_empty() || request.deepen.is_none())
 }
 
 async fn ensure_visible_objects(
@@ -2408,7 +2447,7 @@ async fn enqueue_children(
     shallow: &mut HashSet<ObjectId>,
     unshallow: &mut HashSet<ObjectId>,
     cancellation: &CancellationToken,
-    deduplicate_by_oid: bool,
+    queue_context: QueueContext,
 ) -> crab_remote_git::Result<()> {
     if cancellation.is_cancelled() {
         return Err(RemoteGitError::Cancelled);
@@ -2434,7 +2473,7 @@ async fn enqueue_children(
                 queue,
                 queued,
                 maximum_objects,
-                deduplicate_by_oid,
+                queue_context,
             )?;
             match item.depth {
                 TraversalDepth::RelativeBoundary => {
@@ -2465,7 +2504,7 @@ async fn enqueue_children(
                                 queue,
                                 queued,
                                 maximum_objects,
-                                deduplicate_by_oid,
+                                queue_context,
                             )?;
                         }
                     } else {
@@ -2494,7 +2533,7 @@ async fn enqueue_children(
                                 queue,
                                 queued,
                                 maximum_objects,
-                                deduplicate_by_oid,
+                                queue_context,
                             )?;
                         }
                     }
@@ -2543,7 +2582,7 @@ async fn enqueue_children(
                             queue,
                             queued,
                             maximum_objects,
-                            deduplicate_by_oid,
+                            queue_context,
                         )?;
                     }
                     if selector_crossed_boundary && !shallow.contains(&item.oid) {
@@ -2582,7 +2621,7 @@ async fn enqueue_children(
                             queue,
                             queued,
                             maximum_objects,
-                            deduplicate_by_oid,
+                            queue_context,
                         )?;
                     }
                 }
@@ -2643,7 +2682,7 @@ async fn enqueue_children(
                         queue,
                         queued,
                         maximum_objects,
-                        deduplicate_by_oid,
+                        queue_context,
                     )?;
                 }
             }
@@ -2667,7 +2706,7 @@ async fn enqueue_children(
                     queue,
                     queued,
                     maximum_objects,
-                    deduplicate_by_oid,
+                    queue_context,
                 )?;
             }
         }
@@ -2741,20 +2780,9 @@ fn enqueue(
     queue: &mut VecDeque<QueueItem>,
     queued: &mut HashSet<QueueKey>,
     maximum_objects: u64,
-    deduplicate_by_oid: bool,
+    queue_context: QueueContext,
 ) -> crab_remote_git::Result<()> {
-    let key = if deduplicate_by_oid {
-        QueueKey::Object(item.oid)
-    } else {
-        QueueKey::Context {
-            oid: item.oid,
-            depth: item.depth,
-            tree_depth: item.tree_depth,
-            path: item.path.clone(),
-            follow_children: item.follow_children,
-            known_kind: item.known_kind,
-        }
-    };
+    let key = queue_context.key(&item);
     if queued.contains(&key) {
         return Ok(());
     }
@@ -3172,34 +3200,91 @@ mod tests {
     }
 
     #[test]
-    fn traversal_deduplicates_only_when_depth_and_filter_context_cannot_change_semantics() {
-        let mut request = UploadPackRequest {
+    fn traversal_queue_keeps_only_context_that_changes_selection() {
+        use gix_object::Kind::{Commit, Tree};
+        fn item(kind: gix_object::Kind, depth: u32, tree_depth: u32, path: &[u8]) -> QueueItem {
+            QueueItem {
+                oid: oid('1'),
+                depth: TraversalDepth::Absolute(depth),
+                tree_depth,
+                path: path.to_vec(),
+                follow_children: true,
+                known_kind: Some(kind),
+            }
+        }
+        let unfiltered = UploadPackRequest::default();
+        let shallow_update = UploadPackRequest {
+            shallow: vec![oid('9')],
             deepen: Some(100),
             ..UploadPackRequest::default()
         };
-        assert!(should_deduplicate_by_oid(&request));
-
-        request.shallow.push(oid('1'));
-        assert!(!should_deduplicate_by_oid(&request));
-
-        request.shallow.clear();
-        request.deepen_relative = true;
-        assert!(!should_deduplicate_by_oid(&request));
-
-        request.deepen_relative = false;
-        request.deepen = None;
-        request.shallow.push(oid('1'));
-        assert!(should_deduplicate_by_oid(&request));
-
-        request.filter = UploadPackFilter::TreeDepth(1);
-        assert!(!should_deduplicate_by_oid(&request));
-
-        request.shallow.clear();
-        assert!(!should_deduplicate_by_oid(&request));
-
-        request.filter = UploadPackFilter::BlobNone;
-        request.shallow.push(oid('1'));
-        assert!(should_deduplicate_by_oid(&request));
+        let tree_depth = UploadPackRequest {
+            filter: UploadPackFilter::TreeDepth(2),
+            ..UploadPackRequest::default()
+        };
+        let sparse = UploadPackRequest {
+            filter: UploadPackFilter::Combine(vec![
+                UploadPackFilter::BlobNone,
+                UploadPackFilter::Sparse { oid: oid('8') },
+            ]),
+            ..UploadPackRequest::default()
+        };
+        // Each case queues one object twice in different contexts and counts
+        // the entries the traversal walks.
+        let cases = [
+            // A commit reached along two merge paths is walked once unless a
+            // shallow update reads its distance.
+            (
+                &unfiltered,
+                item(Commit, 1, 0, b""),
+                item(Commit, 2, 0, b""),
+                1,
+            ),
+            (
+                &tree_depth,
+                item(Commit, 1, 0, b""),
+                item(Commit, 2, 0, b""),
+                1,
+            ),
+            (&sparse, item(Commit, 1, 0, b""), item(Commit, 2, 0, b""), 1),
+            (
+                &shallow_update,
+                item(Commit, 1, 0, b""),
+                item(Commit, 2, 0, b""),
+                2,
+            ),
+            // Trees never read commit distances.
+            (
+                &shallow_update,
+                item(Tree, 1, 0, b""),
+                item(Tree, 2, 0, b""),
+                1,
+            ),
+            // Tree depth matters only to tree:<depth>, and paths only to sparse.
+            (
+                &tree_depth,
+                item(Tree, 0, 1, b"a"),
+                item(Tree, 0, 2, b"a"),
+                2,
+            ),
+            (
+                &tree_depth,
+                item(Tree, 0, 1, b"a"),
+                item(Tree, 0, 1, b"b"),
+                1,
+            ),
+            (&sparse, item(Tree, 0, 1, b"a"), item(Tree, 0, 1, b"b"), 2),
+            (&sparse, item(Tree, 0, 1, b"a"), item(Tree, 0, 2, b"a"), 1),
+        ];
+        for (case, (request, first, second, entries)) in cases.into_iter().enumerate() {
+            let context = QueueContext::for_request(request);
+            let mut queue = VecDeque::new();
+            let mut queued = HashSet::new();
+            for item in [first, second] {
+                enqueue(item, &mut queue, &mut queued, 10, context).expect("queue bound");
+            }
+            assert_eq!(queue.len(), entries, "case {case}");
+        }
     }
 
     #[test]
@@ -3640,7 +3725,7 @@ mod tests {
             &mut queue,
             &mut queued,
             1,
-            false,
+            QueueContext::default(),
         )
         .expect("first object fits the bound");
         let error = enqueue(
@@ -3655,7 +3740,7 @@ mod tests {
             &mut queue,
             &mut queued,
             1,
-            false,
+            QueueContext::default(),
         )
         .expect_err("second object must exceed the bound");
         assert!(matches!(error, RemoteGitError::LimitExceeded { .. }));
@@ -3678,29 +3763,12 @@ mod tests {
                 &mut queue,
                 &mut queued,
                 1,
-                true,
+                QueueContext::default(),
             )
             .expect("shared object should be queued once");
         }
         assert_eq!(queue.len(), 1);
         assert_eq!(queued.len(), 1);
-    }
-
-    #[test]
-    fn path_and_depth_filters_retain_traversal_context() {
-        assert!(!filter_requires_traversal_context(&UploadPackFilter::None));
-        assert!(!filter_requires_traversal_context(
-            &UploadPackFilter::BlobLimit(1)
-        ));
-        assert!(filter_requires_traversal_context(
-            &UploadPackFilter::TreeDepth(1)
-        ));
-        assert!(filter_requires_traversal_context(
-            &UploadPackFilter::Sparse { oid: oid('1') }
-        ));
-        assert!(filter_requires_traversal_context(
-            &UploadPackFilter::Combine(vec![UploadPackFilter::TreeDepth(1)])
-        ));
     }
 
     #[test]
@@ -3840,7 +3908,7 @@ mod tests {
             &mut shallow,
             &mut unshallow,
             &CancellationToken::new(),
-            false,
+            QueueContext::default(),
         )
         .await
         .expect("gitlink traversal should succeed without a submodule object");
