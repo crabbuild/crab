@@ -1188,6 +1188,350 @@ async fn oci_mount_index_referrers_range_tags_rollback_and_delete_restore() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn oci_management_inspect_layers_config_xet_and_index() {
+    let mut server = fixture().await;
+    {
+        let mutable = Arc::get_mut(&mut server).unwrap();
+        let storage = mutable
+            .package_storage
+            .take()
+            .unwrap()
+            .with_xet_config(true, 4096);
+        mutable.package_storage = Some(storage);
+    }
+    let app = http::router(Arc::clone(&server));
+
+    let registry = create_test_registry(&app, "acme", "hub", RegistryVisibility::Private).await;
+    let regs_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/owners/acme/package-registries")
+                .header("host", "localhost:8788")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(regs_resp.status(), StatusCode::OK);
+    let regs_json = json_body(regs_resp).await;
+    assert_eq!(regs_json["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        regs_json["registries"][0]["display_name"],
+        registry.display_name
+    );
+
+    let write_tok = create_test_token(&app, registry.id, "ci", TokenScope::Write).await;
+    let jwt = exchange_bearer(
+        &app,
+        &write_tok.secret,
+        &["repository:acme/hub/app-multi:pull,push"],
+    )
+    .await;
+
+    // 1. Push linux/amd64 image with one Xet-backed layer (>= 4096 B) + config + Dockerfile history.
+    let mut xet_layer_bytes = Vec::with_capacity(4096);
+    for i in 0..4096_u32 {
+        xet_layer_bytes.push((i.wrapping_mul(31) ^ (i >> 3)) as u8);
+    }
+    let layer_amd64 = build_tar_archive("usr/bin/server", &xet_layer_bytes);
+    let layer_amd64_digest =
+        push_blob_monolithic(&app, &jwt, "acme/hub/app-multi", &layer_amd64).await;
+
+    let cfg_amd64 = serde_json::to_vec(&json!({
+        "architecture": "amd64",
+        "os": "linux",
+        "author": "Crab CI",
+        "created": "2026-12-09T10:00:00Z",
+        "config": {
+            "Env": ["PATH=/usr/local/bin:/usr/bin", "APP_ENV=production"],
+            "Entrypoint": ["/usr/bin/server"],
+            "Cmd": ["--port=8080"],
+            "WorkingDir": "/srv/app",
+            "User": "1000:1000",
+            "ExposedPorts": { "8080/tcp": {} },
+            "Labels": { "org.opencontainers.image.source": "https://crab.build/acme/app" }
+        },
+        "rootfs": {
+            "type": "layers",
+            "diff_ids": [sha256_digest(&layer_amd64)]
+        },
+        "history": [
+            {
+                "created": "2026-12-09T09:59:00Z",
+                "created_by": "COPY ./server /usr/bin/server",
+                "comment": "install binary"
+            },
+            {
+                "created": "2026-12-09T10:00:00Z",
+                "created_by": "CMD [\"--port=8080\"]",
+                "empty_layer": true
+            }
+        ]
+    }))
+    .unwrap();
+    let cfg_amd64_digest = push_blob_monolithic(&app, &jwt, "acme/hub/app-multi", &cfg_amd64).await;
+
+    let manifest_amd64_bytes = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": cfg_amd64_digest,
+            "size": cfg_amd64.len()
+        },
+        "layers": [{
+            "mediaType": "application/vnd.oci.image.layer.v1.tar",
+            "digest": layer_amd64_digest,
+            "size": layer_amd64.len()
+        }]
+    }))
+    .unwrap();
+    let manifest_amd64_digest = sha256_digest(&manifest_amd64_bytes);
+    let put_amd64 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!(
+                    "/v2/acme/hub/app-multi/manifests/{manifest_amd64_digest}"
+                ))
+                .header("host", "localhost:8788")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::CONTENT_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE)
+                .body(Body::from(manifest_amd64_bytes.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_amd64.status(), StatusCode::CREATED);
+
+    // 2. Push linux/arm64 image manifest.
+    let layer_arm64 = build_tar_archive("usr/bin/server-arm64", b"arm64-binary");
+    let layer_arm64_digest =
+        push_blob_monolithic(&app, &jwt, "acme/hub/app-multi", &layer_arm64).await;
+    let cfg_arm64 = serde_json::to_vec(&json!({
+        "architecture": "arm64",
+        "os": "linux",
+        "config": { "Cmd": ["/usr/bin/server-arm64"] },
+        "rootfs": { "type": "layers", "diff_ids": [sha256_digest(&layer_arm64)] }
+    }))
+    .unwrap();
+    let cfg_arm64_digest = push_blob_monolithic(&app, &jwt, "acme/hub/app-multi", &cfg_arm64).await;
+    let manifest_arm64_bytes = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": cfg_arm64_digest,
+            "size": cfg_arm64.len()
+        },
+        "layers": [{
+            "mediaType": "application/vnd.oci.image.layer.v1.tar",
+            "digest": layer_arm64_digest,
+            "size": layer_arm64.len()
+        }]
+    }))
+    .unwrap();
+    let manifest_arm64_digest = sha256_digest(&manifest_arm64_bytes);
+    let put_arm64 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!(
+                    "/v2/acme/hub/app-multi/manifests/{manifest_arm64_digest}"
+                ))
+                .header("host", "localhost:8788")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::CONTENT_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE)
+                .body(Body::from(manifest_arm64_bytes.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_arm64.status(), StatusCode::CREATED);
+
+    // 3. Push multi-arch index tagged :latest + SPDX referrer.
+    let index_bytes = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_IMAGE_INDEX_MEDIA_TYPE,
+        "manifests": [
+            {
+                "mediaType": OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+                "digest": manifest_amd64_digest,
+                "size": manifest_amd64_bytes.len(),
+                "platform": { "os": "linux", "architecture": "amd64" }
+            },
+            {
+                "mediaType": OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+                "digest": manifest_arm64_digest,
+                "size": manifest_arm64_bytes.len(),
+                "platform": { "os": "linux", "architecture": "arm64" }
+            }
+        ]
+    }))
+    .unwrap();
+    let index_digest = sha256_digest(&index_bytes);
+    let put_index = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/v2/acme/hub/app-multi/manifests/latest")
+                .header("host", "localhost:8788")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::CONTENT_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE)
+                .body(Body::from(index_bytes.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_index.status(), StatusCode::CREATED);
+
+    let empty_cfg = b"{}";
+    let empty_cfg_digest = push_blob_monolithic(&app, &jwt, "acme/hub/app-multi", empty_cfg).await;
+    let sbom_layer = br#"{"spdxVersion":"SPDX-2.3"}"#;
+    let sbom_digest = push_blob_monolithic(&app, &jwt, "acme/hub/app-multi", sbom_layer).await;
+    let ref_bytes = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+        "artifactType": "application/spdx+json",
+        "config": {
+            "mediaType": "application/vnd.oci.empty.v1+json",
+            "digest": empty_cfg_digest,
+            "size": empty_cfg.len()
+        },
+        "layers": [{
+            "mediaType": "application/spdx+json",
+            "digest": sbom_digest,
+            "size": sbom_layer.len()
+        }],
+        "subject": {
+            "mediaType": OCI_IMAGE_INDEX_MEDIA_TYPE,
+            "digest": index_digest,
+            "size": index_bytes.len()
+        }
+    }))
+    .unwrap();
+    let put_ref = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!(
+                    "/v2/acme/hub/app-multi/manifests/{}",
+                    sha256_digest(&ref_bytes)
+                ))
+                .header("host", "localhost:8788")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::CONTENT_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE)
+                .body(Body::from(ref_bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_ref.status(), StatusCode::CREATED);
+
+    // 4. Verify enriched images list endpoint.
+    let images_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/package-registries/{}/images", registry.id))
+                .header("host", "localhost:8788")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(images_resp.status(), StatusCode::OK);
+    let images_json = json_body(images_resp).await;
+    assert_eq!(images_json["images"], json!(["app-multi"]));
+    assert_eq!(images_json["summaries"][0]["tag_count"], 1);
+    assert_eq!(images_json["summaries"][0]["tags"][0]["tag"], "latest");
+    assert_eq!(
+        images_json["summaries"][0]["platforms"],
+        json!(["linux/amd64", "linux/arm64"])
+    );
+
+    // 5. Inspect :latest index -> resolves default linux/amd64 target, Xet layer stats, config, referrers, and tag history.
+    let inspect_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/package-registries/{}/inspect?image=app-multi&reference=latest",
+                    registry.id
+                ))
+                .header("host", "localhost:8788")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inspect_resp.status(), StatusCode::OK);
+    let inspected = json_body(inspect_resp).await;
+    assert_eq!(inspected["is_index"], true);
+    assert_eq!(inspected["resolved_tag"], "latest");
+    assert_eq!(inspected["platforms"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        inspected["target_manifest"]["digest"],
+        manifest_amd64_digest
+    );
+    assert_eq!(inspected["config"]["architecture"], "amd64");
+    assert_eq!(inspected["config"]["working_dir"], "/srv/app");
+    assert_eq!(
+        inspected["config"]["labels"]["org.opencontainers.image.source"],
+        "https://crab.build/acme/app"
+    );
+    assert_eq!(
+        inspected["layers"][0]["created_by"],
+        "COPY ./server /usr/bin/server"
+    );
+    assert_eq!(inspected["layers"][0]["storage_kind"], "xet");
+    assert!(
+        inspected["layers"][0]["xet_recipe"]["chunk_count"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    assert_eq!(inspected["referrers"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        inspected["referrers"][0]["artifact_type"],
+        "application/spdx+json"
+    );
+    assert_eq!(inspected["tag_history"][0]["tag"], "latest");
+
+    // 6. Inspect arm64 child manifest directly by digest.
+    let arm_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/package-registries/{}/inspect?image=app-multi&reference={manifest_arm64_digest}",
+                    registry.id
+                ))
+                .header("host", "localhost:8788")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(arm_resp.status(), StatusCode::OK);
+    let arm = json_body(arm_resp).await;
+    assert_eq!(arm["is_index"], false);
+    assert_eq!(arm["config"]["architecture"], "arm64");
+    assert_eq!(arm["layers"][0]["storage_kind"], "whole");
+
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn chunked_upload_resumes_after_cellar_restart() {
     let local = tempfile::tempdir().unwrap();
     let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));

@@ -622,6 +622,55 @@ pub(crate) async fn read_xet_blob(
     Ok((total, actual_range, Box::pin(stream)))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct XetRecipeSummary {
+    pub version: u32,
+    pub total_bytes: u64,
+    pub chunk_count: u64,
+    pub term_count: usize,
+    pub unique_xorbs: usize,
+    pub packed_bytes: u64,
+}
+
+pub(crate) async fn read_recipe_summary(
+    store: &Store,
+    prefix: &str,
+    registry_id: Uuid,
+    storage_generation: u64,
+    locator_id: Uuid,
+) -> Result<XetRecipeSummary, PackageStorageError> {
+    let rpath = recipe_path(prefix, registry_id, storage_generation, locator_id);
+    let (raw_recipe, _) = store
+        .get_with_etag_bounded(&rpath, 64 * 1024 * 1024)
+        .await
+        .map_err(|err| match err {
+            StorageError::NotFound { .. } => PackageStorageError::NotFound,
+            other => PackageStorageError::Storage(other),
+        })?;
+    let recipe: XetBlobRecipe = serde_json::from_slice(&raw_recipe).map_err(|err| {
+        PackageStorageError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    })?;
+    let mut unique_xorbs = std::collections::HashSet::new();
+    let mut chunk_count = 0_u64;
+    let mut packed_bytes = 0_u64;
+    for term in &recipe.terms {
+        unique_xorbs.insert(term.xorb_hash_hex.as_str());
+        chunk_count =
+            chunk_count.saturating_add(u64::from(term.chunk_end.saturating_sub(term.chunk_start)));
+        packed_bytes =
+            packed_bytes.saturating_add(term.xorb_byte_end.saturating_sub(term.xorb_byte_start));
+    }
+    Ok(XetRecipeSummary {
+        version: recipe.version,
+        total_bytes: recipe.size,
+        chunk_count,
+        term_count: recipe.terms.len(),
+        unique_xorbs: unique_xorbs.len(),
+        packed_bytes,
+    })
+}
+
 struct ReadWindow {
     xorb_hash_hex: String,
     metas: Vec<ChunkMeta>,

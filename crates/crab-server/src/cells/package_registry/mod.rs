@@ -332,6 +332,12 @@ pub(in crate::cells) fn dispatch_read(
         manifests::ListReferrers::ID => invoke_read::<manifests::ListReferrers>(context, input),
         manifests::ListImages::ID => invoke_read::<manifests::ListImages>(context, input),
         manifests::ListVersions::ID => invoke_read::<manifests::ListVersions>(context, input),
+        manifests::ListImageSummaries::ID => {
+            invoke_read::<manifests::ListImageSummaries>(context, input)
+        }
+        manifests::GetManifestInspectionMeta::ID => {
+            invoke_read::<manifests::GetManifestInspectionMeta>(context, input)
+        }
         _ => Err(Error::Invalid("unknown package registry query")),
     }
 }

@@ -22,7 +22,7 @@ use crate::{
     auth::{Principal, personal_tokens::Scope as PatScope},
     cells::{
         Address, Error as CellError,
-        directory::{GetActor, IdentityKey, organizations::ResolveOrganizationHandle},
+        directory::{IdentityKey, organizations::ResolveOrganizationHandle},
         organization::{Caller, GetOrganization, Role as OrgRole},
         package_registry::{
             GetRegistry, RegistryRecord, RegistryVisibility,
@@ -757,13 +757,6 @@ async fn identity_belongs_to_owner(
             .await
             .is_ok_and(|res| res.output.is_some()));
     }
-    if let Ok(observed) = cells
-        .query::<GetActor>(Address::Directory, None, actor_id)
-        .await
-        && let Some(profile) = observed.output
-    {
-        return Ok(profile.handle.eq_ignore_ascii_case(owner));
-    }
     Ok(false)
 }
 
@@ -806,14 +799,6 @@ pub(crate) async fn authorize_owner_management(
                 "organization owner role is required for this registry operation",
             ));
         }
-        return Ok(format!("{}:{}", identity.issuer, identity.subject));
-    }
-    if let Some(profile) = cells
-        .query::<GetActor>(Address::Directory, None, actor_id)
-        .await?
-        .output
-        && profile.handle.eq_ignore_ascii_case(owner)
-    {
         return Ok(format!("{}:{}", identity.issuer, identity.subject));
     }
     Err(PackageError::NotFound)

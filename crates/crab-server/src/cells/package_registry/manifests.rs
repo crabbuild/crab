@@ -1,9 +1,12 @@
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    CLASS, RESTORE_WINDOW_MS, advance, blobs::load_repo_blob, now_u64, opt_text, opt_u64,
-    record_event, req_text, req_u64, req_uuid, require_active_metadata,
+    CLASS, RESTORE_WINDOW_MS, advance,
+    blobs::{BlobRecord, load_repo_blob},
+    now_u64, opt_text, opt_u64, record_event, req_text, req_u64, req_uuid, require_active_metadata,
 };
 use crate::cells::{
     Error, Result,
@@ -825,6 +828,391 @@ impl Read for ListVersions {
         };
         Ok(ListVersionsOutput { items, next_digest })
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ImageSummary {
+    pub image: String,
+    pub manifest_count: u64,
+    pub tag_count: u64,
+    pub tags: Vec<TagAliasView>,
+    pub latest_manifest: Option<ManifestRecord>,
+    pub total_size_bytes: u64,
+    pub platforms: Vec<String>,
+    pub updated_at_ms: u64,
+}
+
+pub(crate) struct ListImageSummaries;
+impl Read for ListImageSummaries {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 39;
+    type Input = ();
+    type Output = Vec<ImageSummary>;
+
+    fn execute(context: &mut Transaction<'_>, _: ()) -> Result<Self::Output> {
+        let Some(metadata) = super::load_metadata(context)? else {
+            return Ok(Vec::new());
+        };
+        if metadata.retired {
+            return Ok(Vec::new());
+        }
+        let image_rows = context.query(
+            "SELECT DISTINCT image
+             FROM oci_manifests
+             WHERE deleted_at_ms IS NULL
+             ORDER BY image ASC
+             LIMIT 500",
+            &[],
+        )?;
+        let mut summaries = Vec::with_capacity(image_rows.rows.len());
+        for row in image_rows.rows {
+            let image = req_text(&row[0])?;
+            let count_rows = context.query(
+                "SELECT COUNT(*), COALESCE(MAX(created_at_ms), 0)
+                 FROM oci_manifests
+                 WHERE image = ? AND deleted_at_ms IS NULL",
+                &[SqlValue::Text(image.clone())],
+            )?;
+            let (manifest_count, max_manifest_ms) = match count_rows.rows.first() {
+                Some(r) => (req_u64(&r[0])?, req_u64(&r[1])?),
+                None => (0, 0),
+            };
+            let latest_rows = context.query(
+                "SELECT m.image, m.digest, m.publication_id, m.media_type, m.artifact_type, m.subject_digest,
+                        m.size, m.locator_id, m.storage_generation, m.config_digest, m.annotations_json,
+                        m.deleted_at_ms, m.created_at_ms
+                 FROM oci_manifests m
+                 WHERE m.image = ? AND m.deleted_at_ms IS NULL
+                 ORDER BY
+                   (m.subject_digest IS NULL) DESC,
+                   EXISTS (SELECT 1 FROM oci_tags t WHERE t.image = m.image AND t.digest = m.digest) DESC,
+                   m.created_at_ms DESC,
+                   m.digest ASC
+                 LIMIT 1",
+                &[SqlValue::Text(image.clone())],
+            )?;
+            let latest_manifest = latest_rows
+                .rows
+                .first()
+                .map(|r| decode_manifest(r))
+                .transpose()?;
+            let tag_count_rows = context.query(
+                "SELECT COUNT(*)
+                 FROM oci_tags t
+                 JOIN oci_manifests m ON m.image = t.image AND m.digest = t.digest
+                 WHERE t.image = ? AND m.deleted_at_ms IS NULL",
+                &[SqlValue::Text(image.clone())],
+            )?;
+            let tag_count = tag_count_rows
+                .rows
+                .first()
+                .map(|r| req_u64(&r[0]))
+                .transpose()?
+                .unwrap_or(0);
+            let tag_rows = context.query(
+                "SELECT t.tag, t.revision, t.updated_at_ms
+                 FROM oci_tags t
+                 JOIN oci_manifests m ON m.image = t.image AND m.digest = t.digest
+                 WHERE t.image = ? AND m.deleted_at_ms IS NULL
+                 ORDER BY t.updated_at_ms DESC, t.tag ASC
+                 LIMIT 24",
+                &[SqlValue::Text(image.clone())],
+            )?;
+            let tags: Vec<TagAliasView> = tag_rows
+                .rows
+                .iter()
+                .map(|r| {
+                    Ok(TagAliasView {
+                        tag: req_text(&r[0])?,
+                        revision: req_u64(&r[1])?,
+                        updated_at_ms: req_u64(&r[2])?,
+                    })
+                })
+                .collect::<Result<_>>()?;
+            let size_rows = context.query(
+                "SELECT COALESCE(SUM(size), 0)
+                 FROM (
+                     SELECT DISTINCT e.child_digest, e.size
+                     FROM oci_manifest_edges e
+                     JOIN oci_manifests m ON m.image = e.image AND m.digest = e.parent_digest
+                     WHERE e.image = ?
+                       AND m.deleted_at_ms IS NULL
+                       AND e.child_kind IN ('config', 'layer')
+                 )",
+                &[SqlValue::Text(image.clone())],
+            )?;
+            let total_size_bytes = size_rows
+                .rows
+                .first()
+                .map(|r| req_u64(&r[0]))
+                .transpose()?
+                .unwrap_or(0);
+            let mut platforms = Vec::new();
+            let mut seen_platforms = HashSet::new();
+            if let Some(latest) = &latest_manifest {
+                for edge in load_edges(context, &image, &latest.digest)? {
+                    if edge.child_kind == ChildKind::Manifest
+                        && let Some(raw_platform) = edge.platform_json.as_deref()
+                        && let Some(label) = format_platform_label(raw_platform)
+                        && seen_platforms.insert(label.clone())
+                    {
+                        platforms.push(label);
+                    }
+                }
+            }
+            platforms.sort();
+            let updated_at_ms = tags
+                .iter()
+                .map(|tag| tag.updated_at_ms)
+                .max()
+                .unwrap_or(0)
+                .max(max_manifest_ms);
+            summaries.push(ImageSummary {
+                image,
+                manifest_count,
+                tag_count,
+                tags,
+                latest_manifest,
+                total_size_bytes,
+                platforms,
+                updated_at_ms,
+            });
+        }
+        Ok(summaries)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GetManifestInspectionMetaInput {
+    pub image: String,
+    pub reference: String,
+    #[serde(default)]
+    pub include_deleted: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChildManifestMeta {
+    pub digest: String,
+    pub media_type: String,
+    pub size: u64,
+    pub platform_json: Option<String>,
+    pub manifest: Option<ManifestRecord>,
+    pub edges: Vec<ManifestEdgeInput>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TagHistoryEntry {
+    pub id: u64,
+    pub tag: String,
+    pub previous_digest: Option<String>,
+    pub new_digest: Option<String>,
+    pub actor: String,
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManifestInspectionMeta {
+    pub manifest: ManifestRecord,
+    pub resolved_tag: Option<String>,
+    pub tags: Vec<TagAliasView>,
+    pub edges: Vec<ManifestEdgeInput>,
+    pub child_manifests: Vec<ChildManifestMeta>,
+    pub referrers: Vec<ManifestRecord>,
+    pub tag_history: Vec<TagHistoryEntry>,
+    pub blobs: Vec<BlobRecord>,
+}
+
+pub(crate) struct GetManifestInspectionMeta;
+impl Read for GetManifestInspectionMeta {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 40;
+    type Input = GetManifestInspectionMetaInput;
+    type Output = Option<ManifestInspectionMeta>;
+
+    fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
+        let Some(metadata) = super::load_metadata(context)? else {
+            return Ok(None);
+        };
+        if metadata.retired {
+            return Ok(None);
+        }
+        let (manifest, resolved_tag) = if input.reference.starts_with("sha256:") {
+            let Some(record) = load_manifest_by_digest(
+                context,
+                &input.image,
+                &input.reference,
+                input.include_deleted,
+            )?
+            else {
+                return Ok(None);
+            };
+            (record, None)
+        } else {
+            let rows = context.query(
+                "SELECT digest FROM oci_tags WHERE image = ? AND tag = ?",
+                &[
+                    SqlValue::Text(input.image.clone()),
+                    SqlValue::Text(input.reference.clone()),
+                ],
+            )?;
+            let Some(row) = rows.rows.first() else {
+                return Ok(None);
+            };
+            let digest = req_text(&row[0])?;
+            let Some(record) =
+                load_manifest_by_digest(context, &input.image, &digest, input.include_deleted)?
+            else {
+                return Ok(None);
+            };
+            (record, Some(input.reference))
+        };
+
+        let tag_rows = context.query(
+            "SELECT tag, revision, updated_at_ms
+             FROM oci_tags
+             WHERE image = ? AND digest = ?
+             ORDER BY tag ASC",
+            &[
+                SqlValue::Text(input.image.clone()),
+                SqlValue::Text(manifest.digest.clone()),
+            ],
+        )?;
+        let tags: Vec<TagAliasView> = tag_rows
+            .rows
+            .iter()
+            .map(|row| {
+                Ok(TagAliasView {
+                    tag: req_text(&row[0])?,
+                    revision: req_u64(&row[1])?,
+                    updated_at_ms: req_u64(&row[2])?,
+                })
+            })
+            .collect::<Result<_>>()?;
+
+        let edges = load_edges(context, &input.image, &manifest.digest)?;
+        let mut child_manifests = Vec::new();
+        let mut blob_digests = HashSet::new();
+        for edge in &edges {
+            match edge.child_kind {
+                ChildKind::Config | ChildKind::Layer => {
+                    blob_digests.insert(edge.child_digest.clone());
+                }
+                ChildKind::Manifest => {
+                    let child_record = load_manifest_by_digest(
+                        context,
+                        &input.image,
+                        &edge.child_digest,
+                        input.include_deleted,
+                    )?;
+                    let child_edges = if child_record.is_some() {
+                        load_edges(context, &input.image, &edge.child_digest)?
+                    } else {
+                        Vec::new()
+                    };
+                    for child_edge in &child_edges {
+                        if matches!(child_edge.child_kind, ChildKind::Config | ChildKind::Layer) {
+                            blob_digests.insert(child_edge.child_digest.clone());
+                        }
+                    }
+                    child_manifests.push(ChildManifestMeta {
+                        digest: edge.child_digest.clone(),
+                        media_type: edge.media_type.clone(),
+                        size: edge.size,
+                        platform_json: edge.platform_json.clone(),
+                        manifest: child_record,
+                        edges: child_edges,
+                    });
+                }
+            }
+        }
+
+        let referrer_rows = context.query(
+            "SELECT image, digest, publication_id, media_type, artifact_type, subject_digest,
+                    size, locator_id, storage_generation, config_digest, annotations_json,
+                    deleted_at_ms, created_at_ms
+             FROM oci_manifests
+             WHERE image = ? AND subject_digest = ? AND deleted_at_ms IS NULL
+             ORDER BY digest ASC
+             LIMIT 200",
+            &[
+                SqlValue::Text(input.image.clone()),
+                SqlValue::Text(manifest.digest.clone()),
+            ],
+        )?;
+        let referrers: Vec<ManifestRecord> = referrer_rows
+            .rows
+            .iter()
+            .map(|row| decode_manifest(row))
+            .collect::<Result<_>>()?;
+
+        let history_rows = context.query(
+            "SELECT id, tag, previous_digest, new_digest, actor, created_at_ms
+             FROM oci_tag_history
+             WHERE image = ?
+             ORDER BY id DESC
+             LIMIT 40",
+            &[SqlValue::Text(input.image.clone())],
+        )?;
+        let tag_history: Vec<TagHistoryEntry> = history_rows
+            .rows
+            .iter()
+            .map(|row| {
+                Ok(TagHistoryEntry {
+                    id: req_u64(&row[0])?,
+                    tag: req_text(&row[1])?,
+                    previous_digest: opt_text(&row[2])?,
+                    new_digest: opt_text(&row[3])?,
+                    actor: req_text(&row[4])?,
+                    created_at_ms: req_u64(&row[5])?,
+                })
+            })
+            .collect::<Result<_>>()?;
+
+        let mut blobs = Vec::with_capacity(blob_digests.len());
+        let mut sorted_digests: Vec<String> = blob_digests.into_iter().collect();
+        sorted_digests.sort();
+        for digest in sorted_digests {
+            if let Some(blob) = load_repo_blob(context, &input.image, &digest)? {
+                blobs.push(blob);
+            }
+        }
+
+        Ok(Some(ManifestInspectionMeta {
+            manifest,
+            resolved_tag,
+            tags,
+            edges,
+            child_manifests,
+            referrers,
+            tag_history,
+            blobs,
+        }))
+    }
+}
+
+fn format_platform_label(platform_json: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(platform_json).ok()?;
+    let os = parsed
+        .get("os")
+        .and_then(|value| value.as_str())
+        .unwrap_or("unknown");
+    let arch = parsed
+        .get("architecture")
+        .and_then(|value| value.as_str())
+        .unwrap_or("unknown");
+    if os == "unknown" && arch == "unknown" {
+        return None;
+    }
+    let variant = parsed.get("variant").and_then(|value| value.as_str());
+    Some(match variant {
+        Some(v) if !v.is_empty() => format!("{os}/{arch}/{v}"),
+        _ => format!("{os}/{arch}"),
+    })
 }
 
 fn upsert_tag(

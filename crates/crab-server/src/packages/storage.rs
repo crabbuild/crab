@@ -600,6 +600,53 @@ impl PackageStorageRoot {
         }
     }
 
+    pub(crate) async fn read_blob_bounded(
+        &self,
+        registry_id: Uuid,
+        storage_generation: u64,
+        locator_id: Uuid,
+        storage_kind: BlobStorageKind,
+        max_bytes: usize,
+    ) -> Result<Option<Bytes>, PackageStorageError> {
+        let (total, _range, mut stream) = self
+            .read_blob(
+                registry_id,
+                storage_generation,
+                locator_id,
+                storage_kind,
+                None,
+            )
+            .await?;
+        if total > max_bytes as u64 {
+            return Ok(None);
+        }
+        let mut out = Vec::with_capacity(total as usize);
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Ok(None);
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(Some(Bytes::from(out)))
+    }
+
+    pub(crate) async fn read_xet_recipe_summary(
+        &self,
+        registry_id: Uuid,
+        storage_generation: u64,
+        locator_id: Uuid,
+    ) -> Result<xet::XetRecipeSummary, PackageStorageError> {
+        xet::read_recipe_summary(
+            &self.store,
+            &self.prefix,
+            registry_id,
+            storage_generation,
+            locator_id,
+        )
+        .await
+    }
+
     pub(crate) async fn delete_keys_best_effort(&self, keys: &[String]) {
         for key in keys {
             let _ = self.store.delete(&ObjectPath::from(key.clone())).await;
