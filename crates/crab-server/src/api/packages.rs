@@ -188,10 +188,119 @@ struct ListRegistriesQuery {
 }
 
 #[derive(Serialize)]
+struct RegistrySampleItem {
+    name: String,
+    reference: Option<String>,
+    size_bytes: u64,
+    updated_at_ms: u64,
+}
+
+#[derive(Default, Serialize)]
+struct RegistryUsageSummary {
+    package_count: u64,
+    version_count: u64,
+    asset_count: u64,
+    total_size_bytes: u64,
+    latest_updated_at_ms: Option<u64>,
+    sample_items: Vec<RegistrySampleItem>,
+}
+
+#[derive(Serialize)]
 struct RegistriesResponse {
     items: Vec<RegistryRoute>,
     next_slug: Option<String>,
     registries: Vec<RegistryRecord>,
+    stats: HashMap<Uuid, RegistryUsageSummary>,
+}
+
+async fn summarize_registry_usage(
+    server: &Server,
+    record: &RegistryRecord,
+) -> RegistryUsageSummary {
+    let Ok(registry_cells) = cells(server) else {
+        return RegistryUsageSummary::default();
+    };
+    let addr = Address::PackageRegistry(record.id);
+    if record.ecosystem == ECOSYSTEM_OCI {
+        let Ok(res) = registry_cells
+            .query::<ListImageSummaries>(addr, None, ())
+            .await
+        else {
+            return RegistryUsageSummary::default();
+        };
+        let mut summaries = res.output;
+        let package_count = u64::try_from(summaries.len()).unwrap_or(u64::MAX);
+        let version_count = summaries.iter().map(|s| s.manifest_count).sum();
+        let asset_count = summaries.iter().map(|s| s.tag_count).sum();
+        let total_size_bytes = summaries.iter().map(|s| s.total_size_bytes).sum();
+        let latest_updated_at_ms = summaries.iter().map(|s| s.updated_at_ms).max();
+        summaries.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.image.cmp(&b.image))
+        });
+        let sample_items = summaries
+            .into_iter()
+            .take(4)
+            .map(|item| {
+                let reference = item
+                    .tags
+                    .first()
+                    .map(|t| t.tag.clone())
+                    .or_else(|| item.latest_manifest.map(|m| m.digest));
+                RegistrySampleItem {
+                    name: item.image,
+                    reference,
+                    size_bytes: item.total_size_bytes,
+                    updated_at_ms: item.updated_at_ms,
+                }
+            })
+            .collect();
+        return RegistryUsageSummary {
+            package_count,
+            version_count,
+            asset_count,
+            total_size_bytes,
+            latest_updated_at_ms,
+            sample_items,
+        };
+    }
+
+    let Ok(res) = registry_cells
+        .query::<ListPackageSummaries>(addr, None, ())
+        .await
+    else {
+        return RegistryUsageSummary::default();
+    };
+    let mut packages = res.output;
+    let package_count = u64::try_from(packages.len()).unwrap_or(u64::MAX);
+    let version_count = packages.iter().map(|p| p.version_count).sum();
+    let asset_count = packages.iter().map(|p| p.asset_count).sum();
+    let total_size_bytes = packages.iter().map(|p| p.total_size_bytes).sum();
+    let latest_updated_at_ms = packages.iter().map(|p| p.updated_at_ms).max();
+    packages.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| a.package.cmp(&b.package))
+    });
+    let sample_items = packages
+        .into_iter()
+        .take(4)
+        .map(|item| RegistrySampleItem {
+            name: item.package,
+            reference: item.latest_version,
+            size_bytes: item.total_size_bytes,
+            updated_at_ms: item.updated_at_ms,
+        })
+        .collect();
+    RegistryUsageSummary {
+        package_count,
+        version_count,
+        asset_count,
+        total_size_bytes,
+        latest_updated_at_ms,
+        sample_items,
+    }
 }
 
 async fn list_registries(
@@ -204,8 +313,11 @@ async fn list_registries(
     let page =
         list_owner_registries(&server, &owner, query.after, query.limit.unwrap_or(50)).await?;
     let mut registries = Vec::with_capacity(page.items.len());
+    let mut stats = HashMap::with_capacity(page.items.len());
     for item in &page.items {
         if let Some(record) = get_registry_by_id(&server, item.registry_id).await? {
+            let summary = summarize_registry_usage(&server, &record).await;
+            stats.insert(record.id, summary);
             registries.push(record);
         }
     }
@@ -213,6 +325,7 @@ async fn list_registries(
         items: page.items,
         next_slug: page.next_slug,
         registries,
+        stats,
     }))
 }
 

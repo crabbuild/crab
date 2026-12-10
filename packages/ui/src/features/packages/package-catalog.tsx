@@ -46,6 +46,7 @@ import {
   type RegistryRecord,
 } from "./api";
 import { CopyButton } from "./copy-button";
+import { EcosystemIcon, ecosystemProfile } from "./ecosystem-meta";
 
 export function PackageCatalog({
   organization,
@@ -82,12 +83,22 @@ export function PackageCatalog({
 
   const host = registryHostFromLocation();
   const eco = ecosystemInfo(registry.ecosystem);
+  const profile = ecosystemProfile(registry.ecosystem);
   const snippets = buildEcosystemSnippets({
     ecosystem: registry.ecosystem,
     host,
     owner: organization.handle,
     registrySlug: registry.slug,
   });
+
+  function openUploadDialog() {
+    setUpPkg(
+      registry.ecosystem === "maven"
+        ? `com.${organization.handle}:sdk-core`
+        : "release-bundle",
+    );
+    setUploadOpen(true);
+  }
 
   async function submitUpload(event: React.FormEvent) {
     event.preventDefault();
@@ -161,15 +172,15 @@ export function PackageCatalog({
                         <code className="text-xs">{snippets.endpointUrl}</code>
                       </CardDescription>
                     </div>
-                    {owner && (
+                    {owner && profile.supportsBrowserUpload && (
                       <Button
                         type="button"
                         size="sm"
                         variant="outline"
-                        onClick={() => setUploadOpen(true)}
+                        onClick={openUploadDialog}
                       >
                         <UploadIcon />
-                        Upload Artifact
+                        Upload {profile.itemLabel}
                       </Button>
                     )}
                   </div>
@@ -212,23 +223,24 @@ export function PackageCatalog({
                   <Input
                     value={filter}
                     onChange={(e) => setFilter(e.target.value)}
-                    placeholder={`Filter ${eco.shortLabel} packages...`}
+                    placeholder={`Filter ${eco.shortLabel} ${profile.itemLabelPlural.toLowerCase()}...`}
                     className="pl-8"
                   />
                 </div>
                 <div className="flex items-center gap-3">
-                  <span className="text-xs text-muted-foreground">
-                    {filtered.length} of {packages.length} packages
+                  <span className="text-xs text-muted-foreground tabular-nums">
+                    {filtered.length} of {packages.length}{" "}
+                    {profile.itemLabelPlural.toLowerCase()}
                   </span>
-                  {owner && registry.ecosystem === "generic" && (
+                  {owner && profile.supportsBrowserUpload && (
                     <Button
                       type="button"
                       size="sm"
                       variant="outline"
-                      onClick={() => setUploadOpen(true)}
+                      onClick={openUploadDialog}
                     >
                       <UploadIcon />
-                      Upload File
+                      Upload {profile.itemLabel}
                     </Button>
                   )}
                 </div>
@@ -238,11 +250,17 @@ export function PackageCatalog({
                 <Table>
                   <TableHeader>
                     <TableRow>
-                      <TableHead>Package</TableHead>
-                      <TableHead>Latest</TableHead>
-                      <TableHead>Tags</TableHead>
+                      <TableHead>{profile.itemLabel}</TableHead>
+                      <TableHead>
+                        {registry.ecosystem === "npm"
+                          ? "Latest Dist-Tag"
+                          : "Latest Version"}
+                      </TableHead>
+                      <TableHead>
+                        {registry.ecosystem === "npm" ? "Dist-Tags" : "Tags"}
+                      </TableHead>
                       <TableHead>License</TableHead>
-                      <TableHead>Assets / Size</TableHead>
+                      <TableHead>{profile.assetLabelPlural} / Size</TableHead>
                       <TableHead>Updated</TableHead>
                       <TableHead className="text-right">Install</TableHead>
                     </TableRow>
@@ -257,6 +275,12 @@ export function PackageCatalog({
                         packageName: item.package,
                         version: item.latest_version,
                       });
+                      const isMavenCoord =
+                        registry.ecosystem === "maven" &&
+                        item.package.includes(":");
+                      const [mavenGroup, mavenArtifact] = isMavenCoord
+                        ? item.package.split(":", 2)
+                        : [null, item.display_name || item.package];
                       return (
                         <TableRow key={item.package}>
                           <TableCell>
@@ -270,11 +294,29 @@ export function PackageCatalog({
                               }
                               className="flex items-center gap-2 text-left font-mono text-sm font-semibold text-foreground hover:underline"
                             >
-                              <PackageIcon className="size-4 shrink-0 text-muted-foreground" />
-                              <span>{item.display_name || item.package}</span>
+                              <span
+                                className={`flex size-6 shrink-0 items-center justify-center rounded border ${profile.accentTileClass}`}
+                              >
+                                <EcosystemIcon
+                                  ecosystem={registry.ecosystem}
+                                  className="size-3.5"
+                                />
+                              </span>
+                              <span>
+                                {mavenGroup ? (
+                                  <>
+                                    <span className="font-normal text-muted-foreground">
+                                      {mavenGroup}:
+                                    </span>
+                                    <span>{mavenArtifact}</span>
+                                  </>
+                                ) : (
+                                  item.display_name || item.package
+                                )}
+                              </span>
                             </button>
                             {item.summary && (
-                              <div className="mt-0.5 line-clamp-1 max-w-md pl-6 text-xs text-muted-foreground">
+                              <div className="mt-0.5 line-clamp-1 max-w-md pl-8 text-xs text-muted-foreground">
                                 {item.summary}
                               </div>
                             )}
@@ -309,7 +351,7 @@ export function PackageCatalog({
                           <TableCell className="text-xs text-muted-foreground">
                             {item.license ?? "-"}
                           </TableCell>
-                          <TableCell className="font-mono text-xs">
+                          <TableCell className="font-mono text-xs tabular-nums">
                             {item.asset_count} files ·{" "}
                             {formatBytes(item.total_size_bytes)}
                           </TableCell>

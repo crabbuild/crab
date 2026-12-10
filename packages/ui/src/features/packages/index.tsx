@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  BoxIcon,
+  ChevronRightIcon,
   ContainerIcon,
   KeyRoundIcon,
   LayersIcon,
@@ -42,9 +42,11 @@ import {
 import { navigate, useRequest } from "@/lib/api";
 import type { Organization } from "@/lib/contracts";
 import { formatBytes } from "@/lib/format";
+import { cn } from "@/lib/utils";
 import {
   ECOSYSTEM_LIST,
   buildIntegrationSnippets,
+  ecosystemEndpointDisplay,
   ecosystemInfo,
   mutatePackage,
   packagesHref,
@@ -61,6 +63,8 @@ import {
   type RegistryVisibility,
 } from "./api";
 import { CopyButton } from "./copy-button";
+import { EcosystemDashboard, EcosystemDetailView } from "./ecosystem-dashboard";
+import { EcosystemIcon, ecosystemProfile } from "./ecosystem-meta";
 import { IntegrationDialog } from "./integration-dialog";
 import { LayerInspector } from "./layer-inspector";
 import { PackageCatalog } from "./package-catalog";
@@ -333,7 +337,9 @@ export function OrganizationPackages({
   );
 
   const [createOpen, setCreateOpen] = useState(false);
-  const [integrateOpen, setIntegrateOpen] = useState(false);
+  const [integrateTarget, setIntegrateTarget] = useState<RegistryRecord | null>(
+    null,
+  );
   const [ecosystem, setEcosystem] = useState<PackageEcosystem>("oci");
   const [slug, setSlug] = useState("containers");
   const [displayName, setDisplayName] = useState(
@@ -354,18 +360,19 @@ export function OrganizationPackages({
     setDescription(info.description);
   }
 
+  function openCreateDialog(preferred?: PackageEcosystem) {
+    selectCreateEcosystem(preferred ?? route.ecosystem ?? "oci");
+    setCreateOpen(true);
+  }
+
   function go(next: PackagesRouteParams) {
     navigate(packagesHref(organization, next));
   }
 
   const activeRegistry = useMemo(() => {
+    if (!route.registry) return null;
     const list = registriesState.data?.registries ?? [];
-    if (list.length === 0) return null;
-    if (route.registry) {
-      const matched = list.find((r) => r.slug === route.registry);
-      if (matched) return matched;
-    }
-    return list[0];
+    return list.find((r) => r.slug === route.registry) ?? null;
   }, [registriesState.data, route.registry]);
 
   useEffect(() => {
@@ -395,7 +402,10 @@ export function OrganizationPackages({
       setCreateOpen(false);
       setRev((v) => v + 1);
       if (created) {
-        go({ registry: created.slug });
+        go({
+          ecosystem: created.ecosystem as PackageEcosystem,
+          registry: created.slug,
+        });
       }
     } catch (error) {
       setCreateError(
@@ -418,7 +428,11 @@ export function OrganizationPackages({
           </p>
         </div>
         {owner && (
-          <Button type="button" size="sm" onClick={() => setCreateOpen(true)}>
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => openCreateDialog(route.ecosystem)}
+          >
             <PlusIcon />
             New Package Registry
           </Button>
@@ -426,147 +440,268 @@ export function OrganizationPackages({
       </div>
 
       <Result state={registriesState} timingLabel="Package registries">
-        {({ registries }) => {
-          if (registries.length === 0 || !activeRegistry) {
+        {({ registries, stats }) => {
+          const host = registryHostFromLocation();
+
+          if (!activeRegistry) {
             return (
-              <Card>
-                <CardHeader>
-                  <CardTitle className="flex items-center gap-2 text-base">
-                    <BoxIcon className="size-4 text-muted-foreground" />
-                    <span>No package registries yet</span>
-                  </CardTitle>
-                  <CardDescription>
-                    Create an organization-level registry for Docker/OCI images,
-                    Python (PyPI), JavaScript (npm), Rust (Cargo), Java (Maven),
-                    or generic binary artifacts with scoped{" "}
-                    <code className="text-xs">crab_pkg_</code> tokens and Xet
-                    deduplication.
-                  </CardDescription>
-                </CardHeader>
-                {owner && (
-                  <CardContent>
-                    <Button type="button" onClick={() => setCreateOpen(true)}>
-                      <PlusIcon />
-                      Create Organization Registry
-                    </Button>
-                  </CardContent>
+              <>
+                {route.ecosystem ? (
+                  <EcosystemDetailView
+                    organization={organization}
+                    ecosystem={route.ecosystem}
+                    registries={registries}
+                    stats={stats}
+                    owner={owner}
+                    onNavigate={go}
+                    onOpenCreate={openCreateDialog}
+                    onOpenIntegrate={(reg) => setIntegrateTarget(reg)}
+                  />
+                ) : (
+                  <EcosystemDashboard
+                    organization={organization}
+                    registries={registries}
+                    stats={stats}
+                    owner={owner}
+                    onNavigate={go}
+                    onOpenCreate={openCreateDialog}
+                    onOpenIntegrate={(reg) => setIntegrateTarget(reg)}
+                  />
                 )}
-              </Card>
+
+                {integrateTarget && (
+                  <IntegrationDialog
+                    open
+                    onOpenChange={(open) => {
+                      if (!open) setIntegrateTarget(null);
+                    }}
+                    ecosystem={integrateTarget.ecosystem}
+                    owner={organization.handle}
+                    registrySlug={integrateTarget.slug}
+                    onManageTokens={() => {
+                      const target = integrateTarget;
+                      setIntegrateTarget(null);
+                      go({
+                        ecosystem: ecosystemProfile(target.ecosystem).id,
+                        registry: target.slug,
+                        view: "tokens",
+                      });
+                    }}
+                  />
+                )}
+              </>
             );
           }
 
-          const host = registryHostFromLocation();
           const isOci = activeRegistry.ecosystem === "oci";
-          const endpointLabel = isOci
-            ? `${host}/${organization.handle}/${activeRegistry.slug}`
-            : `${host}/pkg/${organization.handle}/${activeRegistry.slug}/${activeRegistry.ecosystem}`;
+          const activeProfile = ecosystemProfile(activeRegistry.ecosystem);
+          const sameEcosystemSiblings = registries.filter(
+            (r) => r.ecosystem === activeRegistry.ecosystem,
+          );
+          const endpointLabel = ecosystemEndpointDisplay(
+            activeRegistry.ecosystem,
+            host,
+            organization.handle,
+            activeRegistry.slug,
+          );
+          const workspaceTabs: {
+            id: "catalog" | "tokens" | "settings";
+            label: string;
+            icon: React.ReactNode;
+          }[] = [
+            {
+              id: "catalog",
+              label: activeProfile.itemLabelPlural,
+              icon: isOci ? (
+                <LayersIcon className="size-3.5" />
+              ) : (
+                <PackageIcon className="size-3.5" />
+              ),
+            },
+            {
+              id: "tokens",
+              label: "Access Tokens",
+              icon: <KeyRoundIcon className="size-3.5" />,
+            },
+            {
+              id: "settings",
+              label: "Settings & Policy",
+              icon: <SettingsIcon className="size-3.5" />,
+            },
+          ];
 
           return (
             <div className="grid gap-5">
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-card px-4 py-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  {registries.map((reg) => {
-                    const eco = ecosystemInfo(reg.ecosystem);
-                    return (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => go({})}
+                    className="font-medium text-muted-foreground hover:text-foreground hover:underline"
+                  >
+                    Packages
+                  </button>
+                  <ChevronRightIcon className="size-4 text-muted-foreground" />
+                  <button
+                    type="button"
+                    onClick={() => go({ ecosystem: activeProfile.id })}
+                    className="font-medium text-muted-foreground hover:text-foreground hover:underline"
+                  >
+                    {activeProfile.name}
+                  </button>
+                  <ChevronRightIcon className="size-4 text-muted-foreground" />
+                  <span className="overflow-hidden text-ellipsis whitespace-nowrap font-semibold text-foreground">
+                    {activeRegistry.display_name || activeRegistry.slug}
+                  </span>
+                </div>
+
+                {sameEcosystemSiblings.length > 1 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    {sameEcosystemSiblings.map((sibling) => (
                       <Button
-                        key={reg.id}
+                        key={sibling.id}
                         type="button"
-                        size="sm"
+                        size="xs"
                         variant={
-                          reg.id === activeRegistry.id ? "secondary" : "ghost"
+                          sibling.id === activeRegistry.id
+                            ? "secondary"
+                            : "ghost"
                         }
                         onClick={() =>
                           go({
-                            registry: reg.slug,
-                            view:
-                              route.view === "settings"
-                                ? "settings"
-                                : "catalog",
+                            ecosystem: activeProfile.id,
+                            registry: sibling.slug,
+                            view: route.view,
                           })
                         }
                       >
-                        {reg.ecosystem === "oci" ? (
-                          <ContainerIcon />
-                        ) : (
-                          <PackageIcon />
-                        )}
-                        <span>{reg.display_name || reg.slug}</span>
-                        <Badge variant="secondary" className="font-mono">
-                          {eco.shortLabel}
+                        {sibling.display_name || sibling.slug}
+                      </Button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="grid gap-4 rounded-xl border bg-card px-5 py-4">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div className="flex min-w-0 items-start gap-3">
+                    <span
+                      className={cn(
+                        "flex size-10 shrink-0 items-center justify-center rounded-lg border",
+                        activeProfile.accentTileClass,
+                      )}
+                    >
+                      <EcosystemIcon
+                        ecosystem={activeRegistry.ecosystem}
+                        className="size-6"
+                      />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="m-0 text-base font-semibold">
+                          {activeRegistry.display_name || activeRegistry.slug}
+                        </h3>
+                        <Badge
+                          variant="outline"
+                          className={cn(
+                            "font-mono text-[11px]",
+                            activeProfile.accentBadgeClass,
+                          )}
+                        >
+                          {activeProfile.protocolBadge}
                         </Badge>
                         <Badge variant="outline" className="font-mono">
-                          {visibilityLabel(reg.visibility)}
+                          {visibilityLabel(activeRegistry.visibility)}
                         </Badge>
-                      </Button>
-                    );
-                  })}
+                      </div>
+                      {activeRegistry.description && (
+                        <p className="mt-1 mb-0 text-xs text-muted-foreground">
+                          {activeRegistry.description}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex max-w-full items-center gap-1.5 rounded-lg border bg-muted/30 px-2.5 py-1 font-mono text-xs">
+                      <span className="max-w-72 overflow-hidden text-ellipsis whitespace-nowrap">
+                        {endpointLabel}
+                      </span>
+                      <CopyButton
+                        value={endpointLabel}
+                        size="icon-xs"
+                        variant="ghost"
+                        label="Copy endpoint"
+                      />
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setIntegrateTarget(activeRegistry)}
+                    >
+                      <TerminalIcon />
+                      CLI & CI Setup
+                    </Button>
+                  </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="hidden font-mono text-xs text-muted-foreground md:inline">
-                    {endpointLabel}
-                  </span>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={() => setIntegrateOpen(true)}
-                  >
-                    <TerminalIcon />
-                    Integrate
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant={route.view === "settings" ? "default" : "outline"}
-                    onClick={() =>
-                      go({
-                        registry: activeRegistry.slug,
-                        view:
-                          route.view === "settings" ? "catalog" : "settings",
-                      })
-                    }
-                  >
-                    {route.view === "settings" ? (
-                      <>
-                        <LayersIcon />
-                        {isOci ? "Images" : "Packages"}
-                      </>
-                    ) : (
-                      <>
-                        <KeyRoundIcon className="mr-0.5" />
-                        <SettingsIcon />
-                        Tokens & Settings
-                      </>
-                    )}
-                  </Button>
+                <div className="flex flex-wrap items-center gap-1 border-t pt-3">
+                  {workspaceTabs.map((tab) => (
+                    <Button
+                      key={tab.id}
+                      type="button"
+                      size="sm"
+                      variant={route.view === tab.id ? "secondary" : "ghost"}
+                      onClick={() =>
+                        go({
+                          ecosystem: activeProfile.id,
+                          registry: activeRegistry.slug,
+                          view: tab.id,
+                        })
+                      }
+                    >
+                      {tab.icon}
+                      <span>{tab.label}</span>
+                    </Button>
+                  ))}
                 </div>
               </div>
 
               <IntegrationDialog
-                open={integrateOpen}
-                onOpenChange={setIntegrateOpen}
-                ecosystem={activeRegistry.ecosystem}
+                open={integrateTarget !== null}
+                onOpenChange={(open) => {
+                  if (!open) setIntegrateTarget(null);
+                }}
+                ecosystem={
+                  integrateTarget?.ecosystem ?? activeRegistry.ecosystem
+                }
                 owner={organization.handle}
-                registrySlug={activeRegistry.slug}
+                registrySlug={integrateTarget?.slug ?? activeRegistry.slug}
                 image={route.image}
                 reference={route.ref ?? "latest"}
                 packageName={route.pkg}
                 version={route.ver}
-                onManageTokens={() =>
-                  go({ registry: activeRegistry.slug, view: "settings" })
-                }
+                onManageTokens={() => {
+                  setIntegrateTarget(null);
+                  go({
+                    ecosystem: activeProfile.id,
+                    registry: activeRegistry.slug,
+                    view: "tokens",
+                  });
+                }}
               />
 
-              {route.view === "settings" ? (
+              {route.view === "tokens" || route.view === "settings" ? (
                 <RegistrySettings
                   registry={activeRegistry}
                   csrf={csrf}
                   owner={owner}
+                  section={route.view === "tokens" ? "tokens" : "settings"}
                   onUpdated={() => setRev((v) => v + 1)}
                   onRetired={() => {
                     setRev((v) => v + 1);
-                    go({});
+                    go({ ecosystem: activeProfile.id });
                   }}
                 />
               ) : isOci ? (
@@ -578,9 +713,15 @@ export function OrganizationPackages({
                     csrf={csrf}
                     owner={owner}
                     initialSubtab={route.subtab}
-                    onBack={() => go({ registry: activeRegistry.slug })}
+                    onBack={() =>
+                      go({
+                        ecosystem: "oci",
+                        registry: activeRegistry.slug,
+                      })
+                    }
                     onSelectReference={(nextRef, subtab) =>
                       go({
+                        ecosystem: "oci",
                         registry: activeRegistry.slug,
                         image: route.image,
                         ref: nextRef,
@@ -589,6 +730,7 @@ export function OrganizationPackages({
                     }
                     onChangeSubtab={(subtab) =>
                       go({
+                        ecosystem: "oci",
                         registry: activeRegistry.slug,
                         image: route.image,
                         ref: route.ref,
@@ -596,7 +738,11 @@ export function OrganizationPackages({
                       })
                     }
                     onManageTokens={() =>
-                      go({ registry: activeRegistry.slug, view: "settings" })
+                      go({
+                        ecosystem: "oci",
+                        registry: activeRegistry.slug,
+                        view: "tokens",
+                      })
                     }
                   />
                 ) : (
@@ -604,9 +750,14 @@ export function OrganizationPackages({
                     organization={organization}
                     registry={activeRegistry}
                     onSelectImage={(image, ref) =>
-                      go({ registry: activeRegistry.slug, image, ref })
+                      go({
+                        ecosystem: "oci",
+                        registry: activeRegistry.slug,
+                        image,
+                        ref,
+                      })
                     }
-                    onOpenIntegrate={() => setIntegrateOpen(true)}
+                    onOpenIntegrate={() => setIntegrateTarget(activeRegistry)}
                   />
                 )
               ) : route.pkg ? (
@@ -617,9 +768,15 @@ export function OrganizationPackages({
                   csrf={csrf}
                   owner={owner}
                   initialSubtab={route.subtab}
-                  onBack={() => go({ registry: activeRegistry.slug })}
+                  onBack={() =>
+                    go({
+                      ecosystem: activeProfile.id,
+                      registry: activeRegistry.slug,
+                    })
+                  }
                   onSelectVersion={(ver, subtab) =>
                     go({
+                      ecosystem: activeProfile.id,
                       registry: activeRegistry.slug,
                       pkg: route.pkg,
                       ver,
@@ -628,6 +785,7 @@ export function OrganizationPackages({
                   }
                   onChangeSubtab={(subtab) =>
                     go({
+                      ecosystem: activeProfile.id,
                       registry: activeRegistry.slug,
                       pkg: route.pkg,
                       ver: route.ver,
@@ -635,7 +793,11 @@ export function OrganizationPackages({
                     })
                   }
                   onManageTokens={() =>
-                    go({ registry: activeRegistry.slug, view: "settings" })
+                    go({
+                      ecosystem: activeProfile.id,
+                      registry: activeRegistry.slug,
+                      view: "tokens",
+                    })
                   }
                 />
               ) : (
@@ -645,9 +807,14 @@ export function OrganizationPackages({
                   owner={owner}
                   csrf={csrf}
                   onSelectPackage={(pkg, ver) =>
-                    go({ registry: activeRegistry.slug, pkg, ver })
+                    go({
+                      ecosystem: activeProfile.id,
+                      registry: activeRegistry.slug,
+                      pkg,
+                      ver,
+                    })
                   }
-                  onOpenIntegrate={() => setIntegrateOpen(true)}
+                  onOpenIntegrate={() => setIntegrateTarget(activeRegistry)}
                 />
               )}
             </div>
@@ -680,33 +847,50 @@ export function OrganizationPackages({
             <div className="grid gap-1.5">
               <Label>Package Ecosystem</Label>
               <div className="grid grid-cols-2 gap-2">
-                {ECOSYSTEM_LIST.map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => selectCreateEcosystem(item.id)}
-                    className={`rounded-lg border p-2.5 text-left transition-colors ${
-                      ecosystem === item.id
-                        ? "border-foreground bg-muted/50"
-                        : "border-border bg-card hover:bg-muted/25"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold">
-                        {item.shortLabel}
-                      </span>
-                      <Badge
-                        variant={ecosystem === item.id ? "default" : "outline"}
-                        className="font-mono"
-                      >
-                        {item.id}
-                      </Badge>
-                    </div>
-                    <div className="mt-1 line-clamp-2 text-[11px] text-muted-foreground">
-                      {item.description}
-                    </div>
-                  </button>
-                ))}
+                {ECOSYSTEM_LIST.map((item) => {
+                  const prof = ecosystemProfile(item.id);
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => selectCreateEcosystem(item.id)}
+                      className={cn(
+                        "rounded-lg border p-2.5 text-left transition-colors",
+                        ecosystem === item.id
+                          ? "border-foreground bg-muted/50"
+                          : "border-border bg-card hover:bg-muted/25",
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-2 text-xs font-semibold">
+                          <span
+                            className={cn(
+                              "flex size-5 shrink-0 items-center justify-center rounded border",
+                              prof.accentTileClass,
+                            )}
+                          >
+                            <EcosystemIcon
+                              ecosystem={item.id}
+                              className="size-3"
+                            />
+                          </span>
+                          <span>{item.shortLabel}</span>
+                        </span>
+                        <Badge
+                          variant={
+                            ecosystem === item.id ? "default" : "outline"
+                          }
+                          className="font-mono"
+                        >
+                          {item.id}
+                        </Badge>
+                      </div>
+                      <div className="mt-1.5 line-clamp-2 text-[11px] text-muted-foreground">
+                        {item.description}
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
             </div>
             <div className="grid gap-1.5">

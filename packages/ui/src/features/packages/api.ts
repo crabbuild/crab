@@ -27,10 +27,27 @@ export interface RegistryRecord {
   updated_at_ms: number;
 }
 
+export interface RegistrySampleItem {
+  name: string;
+  reference: string | null;
+  size_bytes: number;
+  updated_at_ms: number;
+}
+
+export interface RegistryUsageSummary {
+  package_count: number;
+  version_count: number;
+  asset_count: number;
+  total_size_bytes: number;
+  latest_updated_at_ms: number | null;
+  sample_items: RegistrySampleItem[];
+}
+
 export interface RegistriesResponse {
   items: RegistryRoute[];
   next_slug: string | null;
   registries: RegistryRecord[];
+  stats?: Record<string, RegistryUsageSummary>;
 }
 
 export interface TagAliasView {
@@ -257,6 +274,10 @@ export const ECOSYSTEM_LIST: EcosystemInfo[] = [
   },
 ];
 
+export function isPackageEcosystem(value: string): value is PackageEcosystem {
+  return ECOSYSTEM_LIST.some((item) => item.id === value);
+}
+
 export function ecosystemInfo(ecosystem: string): EcosystemInfo {
   return (
     ECOSYSTEM_LIST.find((item) => item.id === ecosystem) ?? {
@@ -364,12 +385,13 @@ export interface CreatedRegistryToken {
 }
 
 export interface PackagesRouteParams {
+  ecosystem?: PackageEcosystem;
   registry?: string;
   image?: string;
   ref?: string;
   pkg?: string;
   ver?: string;
-  view?: "catalog" | "settings";
+  view?: "catalog" | "tokens" | "settings";
   subtab?: string;
 }
 
@@ -379,6 +401,7 @@ export function packagesHref(
 ) {
   const query = new URLSearchParams();
   query.set("tab", "packages");
+  if (params.ecosystem) query.set("ecosystem", params.ecosystem);
   if (params.registry) query.set("registry", params.registry);
   if (params.image) query.set("image", params.image);
   if (params.ref) query.set("ref", params.ref);
@@ -390,15 +413,39 @@ export function packagesHref(
 }
 
 export function parsePackagesRouteState(url: URL): PackagesRouteParams {
+  const rawEco = url.searchParams.get("ecosystem");
+  const ecosystem = rawEco && isPackageEcosystem(rawEco) ? rawEco : undefined;
   const registry = url.searchParams.get("registry") ?? undefined;
   const image = url.searchParams.get("image") ?? undefined;
   const ref = url.searchParams.get("ref") ?? undefined;
   const pkg = url.searchParams.get("pkg") ?? undefined;
   const ver = url.searchParams.get("ver") ?? undefined;
   const rawView = url.searchParams.get("view");
-  const view = rawView === "settings" ? "settings" : "catalog";
+  const view =
+    rawView === "settings"
+      ? "settings"
+      : rawView === "tokens"
+        ? "tokens"
+        : "catalog";
   const subtab = url.searchParams.get("subtab") ?? undefined;
-  return { registry, image, ref, pkg, ver, view, subtab };
+  return { ecosystem, registry, image, ref, pkg, ver, view, subtab };
+}
+
+export function ecosystemEndpointDisplay(
+  ecosystem: string,
+  host: string,
+  owner: string,
+  slug: string,
+) {
+  const origin =
+    host.startsWith("localhost") || host.startsWith("127.0.0.1")
+      ? `http://${host}`
+      : `https://${host}`;
+  if (ecosystem === "oci") return `${host}/${owner}/${slug}`;
+  const base = `${origin}/pkg/${owner}/${slug}/${ecosystem}`;
+  if (ecosystem === "cargo") return `sparse+${base}/index/`;
+  if (ecosystem === "pypi") return `${base}/simple/`;
+  return base;
 }
 
 export function shortDigest(digest: string, chars = 12) {

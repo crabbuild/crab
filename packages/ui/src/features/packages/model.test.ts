@@ -3,6 +3,7 @@ import {
   buildEcosystemSnippets,
   buildInstallCommand,
   buildIntegrationSnippets,
+  ecosystemEndpointDisplay,
   ecosystemInfo,
   normalizeDockerInstruction,
   packagesHref,
@@ -11,6 +12,7 @@ import {
   summarizeXetLayers,
   type InspectLayerView,
 } from "./api";
+import { ecosystemProfile } from "./ecosystem-meta";
 import type { Organization } from "@/lib/contracts";
 
 const acmeOrg: Organization = {
@@ -36,6 +38,7 @@ describe("packages helpers", () => {
     );
     const parsed = parsePackagesRouteState(new URL(href, "https://crab.build"));
     expect(parsed).toEqual({
+      ecosystem: undefined,
       registry: "containers",
       image: "backend/api",
       ref: "v1.4.2",
@@ -45,7 +48,26 @@ describe("packages helpers", () => {
       subtab: "versions",
     });
 
+    const ecoHref = packagesHref(acmeOrg, {
+      ecosystem: "cargo",
+      view: "tokens",
+    });
+    expect(ecoHref).toBe("/acme?tab=packages&ecosystem=cargo&view=tokens");
+    expect(
+      parsePackagesRouteState(new URL(ecoHref, "https://crab.build")),
+    ).toEqual({
+      ecosystem: "cargo",
+      registry: undefined,
+      image: undefined,
+      ref: undefined,
+      pkg: undefined,
+      ver: undefined,
+      view: "tokens",
+      subtab: undefined,
+    });
+
     const pypiHref = packagesHref(acmeOrg, {
+      ecosystem: "pypi",
       registry: "python",
       pkg: "acme-sdk",
       ver: "1.2.3",
@@ -54,6 +76,7 @@ describe("packages helpers", () => {
     expect(
       parsePackagesRouteState(new URL(pypiHref, "https://crab.build")),
     ).toEqual({
+      ecosystem: "pypi",
       registry: "python",
       image: undefined,
       ref: undefined,
@@ -62,6 +85,24 @@ describe("packages helpers", () => {
       view: "catalog",
       subtab: "assets",
     });
+  });
+
+  it("formats ecosystem endpoints and differentiated management profiles", () => {
+    expect(
+      ecosystemEndpointDisplay("oci", "localhost:8788", "acme", "containers"),
+    ).toBe("localhost:8788/acme/containers");
+    expect(
+      ecosystemEndpointDisplay("cargo", "localhost:8788", "acme", "crates"),
+    ).toBe("sparse+http://localhost:8788/pkg/acme/crates/cargo/index/");
+    expect(
+      ecosystemEndpointDisplay("pypi", "registry.crab.build", "acme", "python"),
+    ).toBe("https://registry.crab.build/pkg/acme/python/pypi/simple/");
+
+    expect(ecosystemProfile("oci").itemLabelPlural).toBe("Images");
+    expect(ecosystemProfile("cargo").itemLabelPlural).toBe("Crates");
+    expect(ecosystemProfile("pypi").protocolBadge).toBe("PEP 503 / PEP 691");
+    expect(ecosystemProfile("generic").supportsBrowserUpload).toBe(true);
+    expect(ecosystemProfile("npm").supportsBrowserUpload).toBe(false);
   });
 
   it("formats ecosystem install commands and integration snippets", () => {

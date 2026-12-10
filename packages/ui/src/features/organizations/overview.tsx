@@ -3,7 +3,6 @@ import {
   LocationIcon,
   MailIcon,
   OrganizationIcon,
-  PackageIcon,
   RepoIcon,
 } from "@primer/octicons-react";
 import { RelativeTime } from "@/components/discussion/time";
@@ -15,6 +14,10 @@ import {
   visibilityLabel,
   type RegistriesResponse,
 } from "@/features/packages/api";
+import {
+  EcosystemIcon,
+  ecosystemProfile,
+} from "@/features/packages/ecosystem-meta";
 import { useRequest, type Repository } from "@/lib/api";
 import type {
   Organization,
@@ -222,59 +225,72 @@ export function OrganizationOverview({
               </Link>
             </div>
             <Result state={registries} timingLabel="Package registries">
-              {({ registries: items }) =>
+              {({ registries: items, stats }) =>
                 items.length ? (
                   <ul
-                    aria-label="Container registries"
+                    aria-label="Package registries"
                     className="m-0 grid list-none gap-3 p-0 sm:grid-cols-2"
                   >
-                    {items.map((reg) => (
-                      <li
-                        key={reg.id}
-                        className="grid min-w-0 content-start gap-1.5 rounded-lg border p-4"
-                      >
-                        <div className="flex min-w-0 flex-wrap items-center gap-2">
-                          <PackageIcon
-                            size={16}
-                            aria-hidden="true"
-                            className="shrink-0 text-muted-foreground"
-                          />
-                          <Link
-                            href={organizationHref(
-                              organization,
-                              `?tab=packages&registry=${encodeURIComponent(reg.slug)}`,
-                            )}
-                            className="min-w-0 font-semibold wrap-anywhere"
-                          >
-                            {reg.display_name || reg.slug}
-                          </Link>
-                          <Badge variant="outline">
-                            {visibilityLabel(reg.visibility)}
-                          </Badge>
-                          <Badge variant="secondary" className="font-mono">
-                            {reg.ecosystem.toUpperCase()}
-                          </Badge>
-                        </div>
-                        {reg.description && (
-                          <p
-                            dir="auto"
-                            className="m-0 line-clamp-2 text-sm wrap-anywhere text-muted-foreground"
-                          >
-                            {reg.description}
+                    {items.map((reg) => {
+                      const prof = ecosystemProfile(reg.ecosystem);
+                      const s = stats?.[reg.id];
+                      return (
+                        <li
+                          key={reg.id}
+                          className="grid min-w-0 content-start gap-1.5 rounded-lg border p-4"
+                        >
+                          <div className="flex min-w-0 flex-wrap items-center gap-2">
+                            <span
+                              className={`flex size-6 shrink-0 items-center justify-center rounded border ${prof.accentTileClass}`}
+                            >
+                              <EcosystemIcon
+                                ecosystem={reg.ecosystem}
+                                className="size-3.5"
+                              />
+                            </span>
+                            <Link
+                              href={organizationHref(
+                                organization,
+                                `?tab=packages&ecosystem=${encodeURIComponent(reg.ecosystem)}&registry=${encodeURIComponent(reg.slug)}`,
+                              )}
+                              className="min-w-0 font-semibold wrap-anywhere"
+                            >
+                              {reg.display_name || reg.slug}
+                            </Link>
+                            <Badge
+                              variant="outline"
+                              className={`font-mono ${prof.accentBadgeClass}`}
+                            >
+                              {prof.shortLabel}
+                            </Badge>
+                            <Badge variant="outline">
+                              {visibilityLabel(reg.visibility)}
+                            </Badge>
+                          </div>
+                          {reg.description && (
+                            <p
+                              dir="auto"
+                              className="m-0 line-clamp-2 text-sm wrap-anywhere text-muted-foreground"
+                            >
+                              {reg.description}
+                            </p>
+                          )}
+                          <p className="m-0 font-mono text-xs text-muted-foreground tabular-nums">
+                            {reg.owner}/{reg.slug}
+                            {s
+                              ? ` · ${s.package_count} ${s.package_count === 1 ? prof.itemLabel.toLowerCase() : prof.itemLabelPlural.toLowerCase()}`
+                              : ""}
                           </p>
-                        )}
-                        <p className="m-0 font-mono text-xs text-muted-foreground">
-                          {reg.owner}/{reg.slug}
-                        </p>
-                      </li>
-                    ))}
+                        </li>
+                      );
+                    })}
                   </ul>
                 ) : (
                   <p
                     role="status"
                     className="m-0 rounded-lg border p-6 text-center text-sm text-muted-foreground"
                   >
-                    No container registries created in this organization yet.
+                    No package registries created in this organization yet.
                   </p>
                 )
               }
