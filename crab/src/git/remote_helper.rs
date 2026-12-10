@@ -3488,28 +3488,47 @@ async fn fetch_capsule_constrained_pack(
         filter: options.filter.clone().unwrap_or_default(),
     };
     let repository = capsule_git_repository(&view, store, router, config, runtime, cancel).await?;
-    let visibility = view.git_visibility_index().await?;
-    let native =
-        crab_read::native_shallow_fetch(&repository, &visibility, &visible_refs, &request, cancel)
-            .await?;
-    let (pack, shallow, unshallow) = if let Some(selection) = native {
-        let pack = repository
-            .generate_shallow_fetch_pack(
-                &request.wants,
-                &selection.common_haves,
-                &selection.shallow,
-                &selection.included_tags,
+    let (pack, shallow, unshallow) = if fresh_shallow_clone(&request)
+        && repository.shares_generated_responses()
+    {
+        let pack =
+            shared_shallow_clone_pack(&repository, &view, &visible_refs, &request, cancel).await?;
+        let shallow = pack.shallow_boundary().to_vec();
+        (pack, shallow, Vec::new())
+    } else {
+        let visibility = view.git_visibility_index().await?;
+        let native = crab_read::native_shallow_fetch(
+            &repository,
+            &visibility,
+            &visible_refs,
+            &request,
+            cancel,
+        )
+        .await?;
+        if let Some(selection) = native {
+            let pack = repository
+                .generate_shallow_fetch_pack(
+                    &request.wants,
+                    &selection.common_haves,
+                    &selection.shallow,
+                    &selection.included_tags,
+                    cancel,
+                )
+                .await
+                .map_err(CrabError::from)?;
+            (pack, Vec::new(), Vec::new())
+        } else {
+            let plan = crab_read::plan_upload_pack(
+                &repository,
+                &visibility,
+                &visible_refs,
+                &request,
                 cancel,
             )
-            .await
-            .map_err(CrabError::from)?;
-        (pack, Vec::new(), Vec::new())
-    } else {
-        let plan =
-            crab_read::plan_upload_pack(&repository, &visibility, &visible_refs, &request, cancel)
-                .await?;
-        let pack =
-            if crab_remote_git::RemoteGitRepository::shares_generated_pack(plan.object_ids.len()) {
+            .await?;
+            let pack = if crab_remote_git::RemoteGitRepository::shares_generated_pack(
+                plan.object_ids.len(),
+            ) {
                 let authorization_digest = visibility
                     .authorization_digest_for_refs(visible_refs.iter().map(String::as_str));
                 let cache_key = repository.generated_pack_cache_key(
@@ -3524,7 +3543,8 @@ async fn fetch_capsule_constrained_pack(
                 repository.generate_pack(&plan.object_ids, cancel).await
             }
             .map_err(CrabError::from)?;
-        (pack, plan.shallow, plan.unshallow)
+            (pack, plan.shallow, plan.unshallow)
+        }
     };
     let pack_dir = git_dir.join("objects").join("pack");
     let _install_lock = crate::git::fetch::acquire_fetch_install_lock(&pack_dir).await?;
@@ -3599,6 +3619,75 @@ async fn fetch_capsule_constrained_pack(
         "capsule-protocol constrained fetch installed generated pack"
     );
     Ok(())
+}
+
+/// Whether a constrained fetch is a fresh depth clone whose response other
+/// identical clones can share.
+///
+/// Classic fetch sends no haves, so the response depends only on the wants,
+/// depth and tag following, never on the local object store.
+fn fresh_shallow_clone(request: &crab_read::UploadPackRequest) -> bool {
+    request.deepen.is_some()
+        && request.haves.is_empty()
+        && request.shallow.is_empty()
+        && request.deepen_since.is_none()
+        && request.deepen_not.is_empty()
+        && !request.deepen_relative
+        && matches!(request.filter, crab_read::UploadPackFilter::None)
+}
+
+/// Serve identical fresh depth clones from one plan and pack.
+///
+/// The key binds the pinned snapshot and the visible ref names, so waiters
+/// skip the complete visibility proof that only the producer needs to plan.
+async fn shared_shallow_clone_pack(
+    repository: &crab_remote_git::RemoteGitRepository,
+    view: &crab_read::capsule_protocol::CapsuleRepositoryView,
+    visible_refs: &[String],
+    request: &crab_read::UploadPackRequest,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<crab_remote_git::GeneratedPack> {
+    let key = repository.generated_pack_request_cache_key(
+        crate::git::upload_pack_wire::tip_bound_authorization_digest(visible_refs),
+        shallow_clone_request_digest(request),
+    );
+    let producer = |producer_cancel: tokio_util::sync::CancellationToken| async move {
+        let visibility = view.git_visibility_index().await?;
+        let plan = crab_read::plan_upload_pack(
+            repository,
+            &visibility,
+            visible_refs,
+            request,
+            &producer_cancel,
+        )
+        .await?;
+        let pack = repository
+            .generate_pack(&plan.object_ids, &producer_cancel)
+            .await?;
+        Ok::<_, CrabError>(pack.with_shallow_boundary(plan.shallow))
+    };
+    repository
+        .generate_pack_request_cached(key, producer, cancel)
+        .await
+        .map_err(|error| match error {
+            crab_remote_git::GeneratedPackRequestCacheError::Producer(error) => error,
+            crab_remote_git::GeneratedPackRequestCacheError::Cache(error) => error.into(),
+        })
+}
+
+fn shallow_clone_request_digest(request: &crab_read::UploadPackRequest) -> [u8; 32] {
+    let mut wants = request.wants.clone();
+    wants.sort_unstable();
+    wants.dedup();
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"crab.remote-helper.shallow-clone-request.v1\0");
+    hash.update(&request.deepen.unwrap_or_default().to_be_bytes());
+    hash.update(&[u8::from(request.include_tags)]);
+    hash.update(&(wants.len() as u64).to_be_bytes());
+    for oid in wants {
+        hash.update(oid.as_bytes());
+    }
+    *hash.finalize().as_bytes()
 }
 
 fn classify_raw_object_fetch(entries: &[FetchEntry]) -> Result<bool> {
@@ -6088,6 +6177,149 @@ mod tests {
         assert_eq!(output, "ok\n\n");
         assert!(!full_git_dir.join("shallow").exists());
         assert!(git_object_exists(full_target.path(), &commits[0]));
+    }
+
+    /// Identical fresh depth clones share one published response per protocol,
+    /// and its descriptor carries the boundary that every clone records.
+    #[tokio::test]
+    async fn fresh_depth_clones_share_one_response_and_its_boundary() {
+        let (source, store, router, commits, _tag) = capsule_history_fixture().await;
+        // Clear the sharing threshold so the request cache coordinates the clones.
+        for index in 0..64 {
+            std::fs::write(
+                source.path().join(format!("wide-{index}.txt")),
+                format!("{index}\n"),
+            )
+            .expect("write wide tree");
+        }
+        run_git(source.path(), &["add", "."]);
+        run_git(source.path(), &["commit", "-q", "-m", "wide tree"]);
+        let tip = String::from_utf8(run_git(source.path(), &["rev-parse", "HEAD"]))
+            .expect("oid is utf8")
+            .trim()
+            .to_owned();
+        {
+            let git_dir = source.path().join(".git");
+            let _guard = GitEnvCwdGuard::set(source.path(), &git_dir, source.path());
+            let (result, _) = crate::git::capsule_push::run(
+                &PushConfig {
+                    git_dir: Some(git_dir),
+                    ..PushConfig::default()
+                },
+                &[PushSpec {
+                    force: false,
+                    src: "refs/heads/main".to_owned(),
+                    dst: "refs/heads/main".to_owned(),
+                }],
+                &store,
+                &router,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .expect("publish the wide tree");
+            assert!(result.all_ok());
+        }
+
+        let input = format!("option depth 1\nfetch {tip} refs/heads/main\n\n");
+        for _ in 0..2 {
+            let target = tempfile::tempdir().expect("target repository");
+            run_git(target.path(), &["init", "-q"]);
+            let git_dir = target.path().join(".git");
+            let _guard = GitEnvCwdGuard::set(target.path(), &git_dir, target.path());
+            let context = test_context(store.clone(), router.repo_prefix());
+            let (output, result) =
+                run_with_context(&input, context, tokio_util::sync::CancellationToken::new()).await;
+            result.expect("fresh depth-one clone");
+            assert_eq!(output, "ok\n\n");
+            assert_eq!(
+                crate::git::shallow::read_shallow_file(&git_dir)
+                    .await
+                    .expect("read the clone boundary"),
+                vec![tip.clone()]
+            );
+            assert!(!git_object_exists(target.path(), &commits[2]));
+        }
+
+        // Protocol v2 shares its own response and sends the boundary as shallow-info.
+        let layout = crab_storage::StoreLayout::with_global_prefix(
+            store.as_storage().clone(),
+            router.repo_prefix().to_owned(),
+            router.global_prefix().to_owned(),
+        );
+        let packet = |line: String| format!("{:04x}{line}", line.len() + 4);
+        let request = [
+            packet("command=fetch\n".to_owned()),
+            "0001".to_owned(),
+            packet(format!("want {tip}\n")),
+            packet("deepen 1\n".to_owned()),
+            packet("done\n".to_owned()),
+            "0000".to_owned(),
+        ]
+        .concat();
+        let boundary = [
+            packet("shallow-info\n".to_owned()),
+            packet(format!("shallow {tip}\n")),
+        ]
+        .concat();
+        for _ in 0..2 {
+            let root = crab_write::capsule_protocol::open_root(&layout)
+                .await
+                .expect("pinned root");
+            let runtime = Arc::new(crab_remote_git::RemoteGitRuntime::default());
+            let mut output = Vec::new();
+            let result = crate::git::upload_pack_wire::serve(
+                &mut BufReader::new(Cursor::new(request.clone().into_bytes())),
+                &mut output,
+                store.as_storage(),
+                router.repo_prefix(),
+                &[],
+                &crab_read::FetchAdmissionPolicy::default(),
+                false,
+                root,
+                &runtime,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+            runtime.shutdown().await;
+            result.expect("protocol-v2 depth clone");
+            assert!(
+                output
+                    .windows(boundary.len())
+                    .any(|bytes| bytes == boundary.as_bytes()),
+                "protocol-v2 response declares the depth-one boundary"
+            );
+        }
+
+        let published = store
+            .as_storage()
+            .list_prefix(&router.repo_path("generated-packs/"))
+            .await
+            .expect("list the generated-pack cache");
+        let mut boundaries = Vec::new();
+        for object in &published {
+            if !object.location.as_ref().ends_with(".json") {
+                continue;
+            }
+            let (bytes, _) = store
+                .as_storage()
+                .get_with_etag(&object.location)
+                .await
+                .expect("read a shared descriptor");
+            let descriptor: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("descriptor is JSON");
+            boundaries.push(descriptor["shallow"].clone());
+        }
+        // One shared response per protocol, each carrying the boundary.
+        assert_eq!(
+            boundaries,
+            [serde_json::json!([tip]), serde_json::json!([tip])],
+            "{published:?}"
+        );
     }
 
     /// Git cuts a shallow client's walk only at its own boundaries, so a merge

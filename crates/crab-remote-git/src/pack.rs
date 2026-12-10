@@ -35,7 +35,8 @@ const OBJECT_BATCH_SIZE: usize = 50_000;
 const GENERATION_PART_SHARE: usize = 8;
 const SIDEBAND_PAYLOAD: usize = 65_515;
 pub const GENERATED_PACK_CACHE_VERSION: u32 = 4;
-const GENERATED_PACK_DESCRIPTOR_MAX_BYTES: u64 = 4 * 1024;
+// Request-cached shallow clones carry their boundary; this bounds about 24,000 commits.
+const GENERATED_PACK_DESCRIPTOR_MAX_BYTES: u64 = 1024 * 1024;
 const GENERATED_PACK_UPLOAD_PART_BYTES: usize = 8 * 1024 * 1024;
 /// Smallest no-have response that the generated-pack cache shares.
 const GENERATED_PACK_CACHE_MIN_OBJECTS: usize = 64;
@@ -307,6 +308,7 @@ struct GeneratedPackDescriptor {
     size: u64,
     object_count: u32,
     selection_object_count: u64,
+    shallow: Vec<ObjectId>,
 }
 
 /// A temporary, checksummed Git pack generated from one pinned snapshot.
@@ -317,6 +319,7 @@ pub struct GeneratedPack {
     checksum: [u8; 20],
     content_hash: [u8; 32],
     object_count: u32,
+    shallow_boundary: Arc<[ObjectId]>,
 }
 
 /// A temporary exact canonical pack inventory ready for local Git installation.
@@ -358,6 +361,22 @@ impl std::fmt::Debug for GeneratedPack {
 }
 
 impl GeneratedPack {
+    /// Attach the shallow boundary that a request-cached shallow clone response declares.
+    ///
+    /// The request cache publishes the boundary with the pack, so every caller
+    /// sharing the response writes the same `shallow` lines.
+    #[must_use]
+    pub fn with_shallow_boundary(mut self, boundary: Vec<ObjectId>) -> Self {
+        self.shallow_boundary = boundary.into();
+        self
+    }
+
+    /// Return the shallow boundary published with this response pack.
+    #[must_use]
+    pub fn shallow_boundary(&self) -> &[ObjectId] {
+        &self.shallow_boundary
+    }
+
     /// Return the temporary pack path while this generated pack is alive.
     #[must_use]
     pub fn path(&self) -> &std::path::Path {
@@ -1456,6 +1475,20 @@ impl RemoteGitRepository {
         object_count >= GENERATED_PACK_CACHE_MIN_OBJECTS
     }
 
+    /// Whether a response planned from this pinned snapshot can be large enough to share.
+    ///
+    /// Request-bound caching coordinates before planning. A snapshot smaller than
+    /// the sharing threshold only yields responses that are cheaper to rebuild.
+    #[must_use]
+    pub fn shares_generated_responses(&self) -> bool {
+        let objects = self
+            .state
+            .inventory
+            .values()
+            .fold(0_u64, |total, pack| total.saturating_add(pack.object_count));
+        Self::shares_generated_pack(usize::try_from(objects).unwrap_or(usize::MAX))
+    }
+
     /// Reuse or publish one immutable generation- and authorization-bound pack.
     ///
     /// Callers must use this only for no-have requests. Incremental fetches
@@ -1671,6 +1704,7 @@ async fn adopt_pack_path(
             actual: object_count,
             maximum: u32::MAX as u64,
         })?,
+        shallow_boundary: Arc::default(),
     };
     // The producer validated and hashed these bytes before ownership transfer.
     // Rehashing here would scan the response pack before publication and streaming.
@@ -2572,6 +2606,7 @@ async fn load_cached_pack(
             checksum,
             content_hash,
             object_count: descriptor.object_count,
+            shallow_boundary: descriptor.shallow.into(),
         })
     };
     let result = match read_admission {
@@ -2663,6 +2698,8 @@ fn generated_pack_descriptor_matches_request(
         })
         && u64::from(descriptor.object_count) >= descriptor.selection_object_count
         && u64::from(descriptor.object_count) <= max_logical_objects
+        // Only request keys bind the shallow semantics a boundary answers.
+        && (expected_objects.is_none() || descriptor.shallow.is_empty())
 }
 
 async fn publish_cached_pack(
@@ -2693,7 +2730,7 @@ async fn publish_cached_pack(
             None,
         )
         .await?;
-    let descriptor = serde_json::json!({
+    let mut descriptor = serde_json::json!({
         "version": GENERATED_PACK_CACHE_VERSION,
         "request_hash": request_hash.clone(),
         "content_hash": content_hash,
@@ -2702,6 +2739,13 @@ async fn publish_cached_pack(
         "object_count": generated.object_count,
         "selection_object_count": selection_object_count,
     });
+    if !generated.shallow_boundary.is_empty() {
+        descriptor["shallow"] = generated
+            .shallow_boundary
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+    }
     let bytes = serde_json::to_vec(&descriptor).map_err(|_| Error::InternalInvariant {
         invariant: "generated pack descriptor serialization failed",
     })?;
@@ -2757,7 +2801,26 @@ fn decode_generated_pack_descriptor(bytes: &[u8]) -> Result<GeneratedPackDescrip
     if version != GENERATED_PACK_CACHE_VERSION {
         return Err(corrupt());
     }
-    if object.len() != 7 {
+    let shallow = match object.get("shallow") {
+        None => Vec::new(),
+        Some(value) => {
+            let boundary = value
+                .as_array()
+                .ok_or_else(corrupt)?
+                .iter()
+                .map(|oid| {
+                    oid.as_str()
+                        .and_then(|oid| ObjectId::from_hex(oid.as_bytes()).ok())
+                        .ok_or_else(corrupt)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if boundary.is_empty() {
+                return Err(corrupt());
+            }
+            boundary
+        }
+    };
+    if object.len() != 7 + usize::from(!shallow.is_empty()) {
         return Err(corrupt());
     }
     Ok(GeneratedPackDescriptor {
@@ -2769,6 +2832,7 @@ fn decode_generated_pack_descriptor(bytes: &[u8]) -> Result<GeneratedPackDescrip
         object_count: u32::try_from(number("object_count").ok_or_else(corrupt)?)
             .map_err(|_| corrupt())?,
         selection_object_count: number("selection_object_count").ok_or_else(corrupt)?,
+        shallow,
     })
 }
 
@@ -2864,6 +2928,7 @@ async fn try_reuse_exact_pack(
             checksum: verified_identity.git_sha1,
             content_hash: verified_identity.content_hash,
             object_count,
+            shallow_boundary: Arc::default(),
         }));
     }
     Ok(None)
@@ -3400,6 +3465,7 @@ impl PackWriter {
             checksum,
             content_hash,
             object_count: self.object_count,
+            shallow_boundary: Arc::default(),
         };
         // HashingWriter covered every header and entry write. Re-scanning this
         // file would add a second repository-sized read to every assembled
@@ -5063,6 +5129,7 @@ mod tests {
             size: 64,
             object_count: 5,
             selection_object_count: 3,
+            shallow: Vec::new(),
         };
 
         assert!(generated_pack_descriptor_matches_request(
@@ -5095,6 +5162,7 @@ mod tests {
             size: 64,
             object_count: 2,
             selection_object_count: 3,
+            shallow: Vec::new(),
         };
 
         assert!(!generated_pack_descriptor_matches_request(
@@ -5103,6 +5171,42 @@ mod tests {
             Some(3),
             10,
         ));
+    }
+
+    #[test]
+    fn only_request_cache_descriptors_carry_a_shallow_boundary() {
+        let oid = "1".repeat(40);
+        let mut fields = serde_json::json!({
+            "version": GENERATED_PACK_CACHE_VERSION,
+            "request_hash": "request",
+            "content_hash": "a".repeat(64),
+            "checksum": "b".repeat(40),
+            "size": 64,
+            "object_count": 3,
+            "selection_object_count": 3,
+            "shallow": [oid],
+        });
+        let descriptor = decode_generated_pack_descriptor(&serde_json::to_vec(&fields).unwrap())
+            .expect("a request descriptor carries its boundary");
+
+        assert_eq!(
+            descriptor.shallow,
+            [ObjectId::from_hex(oid.as_bytes()).unwrap()]
+        );
+        assert!(generated_pack_descriptor_matches_request(
+            &descriptor,
+            "request",
+            None,
+            10,
+        ));
+        assert!(!generated_pack_descriptor_matches_request(
+            &descriptor,
+            "request",
+            Some(3),
+            10,
+        ));
+        fields["shallow"] = serde_json::json!([]);
+        assert!(decode_generated_pack_descriptor(&serde_json::to_vec(&fields).unwrap()).is_err());
     }
 
     #[test]
