@@ -1,15 +1,22 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::sync::OnceCell;
 
 use super::*;
 use crate::CacheServiceAuth;
 use crate::cache_client::{CacheClient, build_cache_service_http_client};
 
 const TEST_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn use_timeout(client: &mut CacheClient, timeout: Duration) {
+    let http = build_cache_service_http_client(timeout, None, None, None).unwrap();
+    client.http = Arc::new(OnceCell::new_with(Some(http)));
+}
 
 struct Endpoint {
     address: SocketAddr,
@@ -203,8 +210,7 @@ async fn header_and_body_timeouts_preserve_sources_and_suppress_followups() {
     for stalled_body in [false, true] {
         let endpoint = Endpoint::start(200, !stalled_body, stalled_body).await;
         let mut client = endpoint.client();
-        client.client =
-            build_cache_service_http_client(TEST_REQUEST_TIMEOUT, None, None, None).unwrap();
+        use_timeout(&mut client, TEST_REQUEST_TIMEOUT);
         let error = if stalled_body {
             let response = client.get_stream("object").await.unwrap().unwrap();
             let results: Vec<_> = response.into_stream().collect().await;
@@ -224,10 +230,9 @@ async fn header_and_body_timeouts_preserve_sources_and_suppress_followups() {
 async fn cancelled_header_probe_releases_admission_for_later_recovery() {
     let endpoint = Endpoint::start(200, true, false).await;
     let mut client = endpoint.client();
-    client.client =
-        build_cache_service_http_client(TEST_REQUEST_TIMEOUT, None, None, None).unwrap();
+    use_timeout(&mut client, TEST_REQUEST_TIMEOUT);
     assert!(client.get("first").await.is_err());
-    client.client = build_cache_service_http_client(REQUEST_TIMEOUT, None, None, None).unwrap();
+    use_timeout(&mut client, REQUEST_TIMEOUT);
     advance_recovery(&client);
     let clone = client.clone();
     let worker = tokio::spawn(async move { clone.get("probe").await });
@@ -243,8 +248,7 @@ async fn cancelled_header_probe_releases_admission_for_later_recovery() {
     assert!(client.get("still-deferred").await.is_err());
     assert_eq!(endpoint.count(), 2);
     advance_recovery(&client);
-    client.client =
-        build_cache_service_http_client(TEST_REQUEST_TIMEOUT, None, None, None).unwrap();
+    use_timeout(&mut client, TEST_REQUEST_TIMEOUT);
     assert!(client.get("next-probe").await.is_err());
     assert_eq!(endpoint.count(), 3);
     endpoint.stop().await;
