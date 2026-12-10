@@ -9,6 +9,7 @@ struct PausedUpdateStore {
     lose_response: AtomicBool,
     pause_get_path: Mutex<Option<String>>,
     clock_advance_secs: std::sync::atomic::AtomicU64,
+    requests: std::sync::Mutex<Vec<&'static str>>,
     entered: tokio::sync::Notify,
     resume: tokio::sync::Notify,
 }
@@ -27,6 +28,7 @@ impl ObjectStore for PausedUpdateStore {
         payload: object_store::PutPayload,
         options: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
+        self.requests.lock().unwrap().push("PUT");
         if matches!(options.mode, object_store::PutMode::Update(_))
             && self.pause.swap(false, Ordering::SeqCst)
         {
@@ -58,6 +60,10 @@ impl ObjectStore for PausedUpdateStore {
         path: &Path,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
+        self.requests
+            .lock()
+            .unwrap()
+            .push(if options.head { "HEAD" } else { "GET" });
         let pause = {
             let mut target = self.pause_get_path.lock().await;
             if target.as_deref() == Some(path.as_ref()) {
@@ -112,6 +118,34 @@ impl ObjectStore for PausedUpdateStore {
 }
 
 const TTL: Duration = Duration::from_secs(30);
+
+#[tokio::test]
+async fn paired_admission_shares_clock_samples_and_rooted_release_skips_reads() {
+    let backend = Arc::new(PausedUpdateStore::default());
+    let store: Arc<dyn ObjectStore> = backend.clone();
+    let domains = ["global", "repo"];
+    // First use initializes both domains; every later push pays the steady state.
+    let [global, repo] = GcFenceLease::acquire_writers(&store, domains, TTL)
+        .await
+        .unwrap();
+    global.release_committed_writer().await.unwrap();
+    repo.release_committed_writer().await.unwrap();
+    backend.requests.lock().unwrap().clear();
+
+    let [global, repo] = GcFenceLease::acquire_writers(&store, domains, TTL)
+        .await
+        .unwrap();
+    let (global_released, repo_released) = tokio::join!(
+        global.release_committed_writer(),
+        repo.release_committed_writer()
+    );
+    global_released.unwrap();
+    repo_released.unwrap();
+
+    let requests = backend.requests.lock().unwrap().clone();
+    let count = |verb| requests.iter().filter(|request| **request == verb).count();
+    assert_eq!([count("GET"), count("HEAD"), count("PUT")], [8, 2, 6]);
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn renewal_is_independent_of_another_writer_admission() {
@@ -224,7 +258,7 @@ async fn delayed_renewal_cannot_restore_lost_authority() {
                 store
                     .put(
                         &Path::from(path.as_str()),
-                        ledger.encode(path, &control).unwrap().into(),
+                        ledger.encode(path).unwrap().into(),
                     )
                     .await
                     .unwrap();
@@ -562,7 +596,7 @@ async fn expired_slot_retirement_cannot_erase_a_racing_live_claim() {
     // Its outstanding slot CAS must still be respected until it drains.
     slot.epoch += 2;
     slot.writer = Some(Holder::new("late-contender", now, TTL).unwrap());
-    let expected = ledger.encode(path, &control).unwrap();
+    let expected = ledger.encode(path).unwrap();
     update(
         &store,
         &Path::from(path.as_str()),

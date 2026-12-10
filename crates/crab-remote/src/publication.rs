@@ -184,27 +184,16 @@ impl PublicationLeases {
             self.release().await;
             return Err(Error::Cancelled);
         }
-        let (global, repo) = tokio::join!(
-            GcFenceLease::acquire_writer(store.inner(), layout.global_prefix(), options.ttl),
-            GcFenceLease::acquire_writer(store.inner(), layout.repo_prefix(), options.ttl),
-        );
-        let fences = match (global, repo) {
-            (Ok(global), Ok(repo)) => [global, repo],
-            (Ok(global), Err(error)) => {
-                if let Err(release_error) = global.release().await {
-                    tracing::warn!(%release_error, "partial global GC fence release failed");
-                }
-                self.release().await;
-                return Err(error.into());
-            }
-            (Err(error), Ok(repo)) => {
-                if let Err(release_error) = repo.release().await {
-                    tracing::warn!(%release_error, "partial repository GC fence release failed");
-                }
-                self.release().await;
-                return Err(error.into());
-            }
-            (Err(error), Err(_)) => {
+        // Admission is all-or-none: a failed domain releases the other's slot.
+        let fences = match GcFenceLease::acquire_writers(
+            store.inner(),
+            [layout.global_prefix(), layout.repo_prefix()],
+            options.ttl,
+        )
+        .await
+        {
+            Ok(fences) => fences,
+            Err(error) => {
                 self.release().await;
                 return Err(error.into());
             }

@@ -119,6 +119,8 @@ enum Claim {
         offset: usize,
         admitted: Slot,
         version: UpdateVersion,
+        /// The ledger as admitted, for a rooted release without a read.
+        ledger: WriterLedger,
     },
     Sweep {
         epoch: u64,
@@ -221,8 +223,26 @@ impl GcFenceLease {
         domain: &str,
         ttl: Duration,
     ) -> Result<Self> {
+        let [lease] = Self::acquire_writers(store, [domain], ttl).await?;
+        Ok(lease)
+    }
+
+    /// Acquire shared writer admission in every domain, or in none.
+    ///
+    /// Each domain gets its own private slot. The domains share their backend
+    /// clock samples, so admission to several costs no more clock probes than one.
+    pub async fn acquire_writers<const N: usize>(
+        store: &Arc<dyn ObjectStore>,
+        domains: [&str; N],
+        ttl: Duration,
+    ) -> Result<[Self; N]> {
         validate_ttl(ttl)?;
-        writer::acquire(store, domain, ttl, generate_holder_id()).await
+        writer::acquire(
+            store,
+            domains.map(|domain| (domain, generate_holder_id())),
+            ttl,
+        )
+        .await
     }
 
     /// Close writer admission and verify all slots before admitting a sweep.

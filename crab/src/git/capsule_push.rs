@@ -754,6 +754,9 @@ async fn run_inner(
         progress.inc_git_pack();
         progress.set_phase(super::progress::NativePushProgress::PHASE_FINALIZING);
     }
+    // A committed push roots every object it uploaded unless a post-commit
+    // write below fails and may leave objects that no root references yet.
+    let mut rooted = publication.as_ref().is_ok_and(Option::is_some);
     // Root visibility precedes advisory discovery, while global admission
     // still pins immutable hint pages until their own root becomes durable.
     let hint_indexed = if publication.as_ref().is_ok_and(Option::is_some)
@@ -770,6 +773,7 @@ async fn run_inner(
             Ok(()) => true,
             Err(error) => {
                 tracing::warn!(%error, "capsule committed; chunk candidate index needs repair");
+                rooted = false;
                 false
             }
         }
@@ -805,9 +809,13 @@ async fn run_inner(
         // exact root intact and must not turn that acknowledgement into rejection.
         if let Err(error) = Box::pin(maintenance).await {
             tracing::warn!(%error, "capsule committed; catalog checkpoint maintenance failed");
+            rooted = false;
         }
     }
     let release = match gc_writer {
+        // Only a fully rooted, uncancelled push may skip the probe that keeps
+        // an expired, uncommitted claim quarantined against in-flight writes.
+        Some(writer) if rooted && !cancel.is_cancelled() => writer.release_committed().await,
         Some(writer) => writer.release().await,
         None => Ok(()),
     };

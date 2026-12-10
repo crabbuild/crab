@@ -166,7 +166,7 @@ impl Slot {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WriterLedger {
     pub slots: Vec<Slot>,
@@ -196,11 +196,12 @@ impl WriterLedger {
         Ok(ledger)
     }
 
-    pub fn encode(&self, path: &str, control: &Control) -> Result<Bytes> {
-        if control.ledger_width() == 1 {
-            encode(path, &self.slots[0])
-        } else {
-            encode(path, self)
+    pub fn encode(&self, path: &str) -> Result<Bytes> {
+        // `empty` and `decode` tie the width to the schema, so a lone slot is
+        // the individual-object layout.
+        match self.slots.as_slice() {
+            [slot] => encode(path, slot),
+            _ => encode(path, self),
         }
     }
 }
@@ -270,13 +271,7 @@ pub(super) async fn initialize_ledgers(
 ) -> Result<()> {
     let empty = WriterLedger::empty(control);
     for key in control.ledgers(path) {
-        match create_strict(
-            store,
-            &Path::from(key.as_str()),
-            empty.encode(&key, control)?,
-        )
-        .await
-        {
+        match create_strict(store, &Path::from(key.as_str()), empty.encode(&key)?).await {
             Ok(_) => {}
             Err(
                 object_store::Error::AlreadyExists { .. }
