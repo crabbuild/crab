@@ -205,7 +205,7 @@ pub(crate) struct Size {
     size: u64,
 }
 
-fn pointer(oid: &str, size: u64, store: &crab_storage::Store) -> Result<LfsPointer> {
+pub(crate) fn pointer(oid: &str, size: u64, store: &crab_storage::Store) -> Result<LfsPointer> {
     validate_size(size, store)?;
     if oid.len() != 64 {
         return Err(Error::Request("Expected a SHA-256 object ID"));
@@ -274,36 +274,7 @@ pub(crate) async fn batch(
     headers: HeaderMap,
     request: Request,
 ) -> Result<Response> {
-    repository(&server, &principal, &owner, &name, false)?;
-    let _permit = server.admission.try_acquire().map_err(|_| Error::Busy)?;
-    let Json(batch) = tokio::select! {
-        () = server.cancellation.cancelled() => return Err(Error::Cancelled),
-        result = tokio::time::timeout(Duration::from_secs(30), Json::<Batch>::from_request(request, &server)) => result.map_err(|_| Error::Cancelled)??,
-    };
-    let upload = matches!(batch.operation, Operation::Upload);
-    let entry = repository(&server, &principal, &owner, &name, upload)?;
-    if batch.objects.len() > 200 {
-        return Err(Error::TooLarge);
-    }
-    if batch
-        .hash_algo
-        .as_deref()
-        .is_some_and(|hash| hash != "sha256")
-        || batch
-            .transfers
-            .as_ref()
-            .is_some_and(|transfers| !transfers.iter().any(|transfer| transfer == "basic"))
-    {
-        return Err(Error::Request("Only SHA-256 basic transfers are supported"));
-    }
-    let objects = batch
-        .objects
-        .iter()
-        .map(|object| pointer(&object.oid, object.size, &entry.store))
-        .collect::<Result<Vec<_>>>()?;
-    if upload {
-        ensure_active(&server, &principal, &entry).await?;
-    }
+    let entry = repository(&server, &principal, &owner, &name, false)?;
     // Host was validated by the boundary; authenticated deployments always use
     // their configured origin so action URLs cannot redirect Git credentials.
     let origin = match &server.auth {
@@ -316,10 +287,74 @@ pub(crate) async fn batch(
                 .ok_or(Error::NotFound)?
         ),
     };
+    let objects_url = format!("{origin}/git/{owner}/{name}/info/lfs/objects");
+    let action_url = |pointer: &LfsPointer, _| {
+        format!(
+            "{objects_url}/{}?size={}",
+            crab_git::lfs_pointer::hex_encode(&pointer.oid),
+            pointer.size
+        )
+    };
+    batch_for_repository(&server, &principal, &entry, request, false, action_url).await
+}
+
+/// Exchange the LFS batch protocol for a repository admitted by its HTTP surface.
+pub(crate) async fn batch_for_repository(
+    server: &Arc<Server>,
+    principal: &Principal,
+    entry: &Repository,
+    request: Request,
+    allow_xet: bool,
+    action_url: impl Fn(&LfsPointer, bool) -> String,
+) -> Result<Response> {
+    let headers = request.headers().clone();
+    let _permit = server.admission.try_acquire().map_err(|_| Error::Busy)?;
+    let Json(batch) = tokio::select! {
+        () = server.cancellation.cancelled() => return Err(Error::Cancelled),
+        result = tokio::time::timeout(Duration::from_secs(30), Json::<Batch>::from_request(request, server)) => result.map_err(|_| Error::Cancelled)??,
+    };
+    let upload = matches!(batch.operation, Operation::Upload);
+    if batch.objects.len() > 200 {
+        return Err(Error::TooLarge);
+    }
+    let offers = |name| {
+        batch
+            .transfers
+            .as_ref()
+            .is_some_and(|transfers| transfers.iter().any(|transfer| transfer == name))
+    };
+    let xet = allow_xet && upload && offers("xet");
+    if batch
+        .hash_algo
+        .as_deref()
+        .is_some_and(|hash| hash != "sha256")
+        || (!xet && batch.transfers.is_some() && !offers("basic"))
+    {
+        return Err(Error::Request(
+            "Only supported SHA-256 transfers can be requested",
+        ));
+    }
+    let objects = batch
+        .objects
+        .iter()
+        .map(|object| pointer(&object.oid, object.size, &entry.store))
+        .collect::<Result<Vec<_>>>()?;
+    if upload {
+        ensure_active(server, principal, entry).await?;
+    }
+    if xet {
+        let objects = batch
+            .objects
+            .iter()
+            .map(|object| json!({"oid":object.oid,"size":object.size,"authenticated":true}))
+            .collect::<Vec<_>>();
+        return Ok(batch_response("xet", objects));
+    }
     let mut action_headers = serde_json::Map::new();
-    if let Some(value) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
+    if !allow_xet
+        && let Some(value) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
     {
         action_headers.insert("Authorization".into(), json!(value));
     }
@@ -331,10 +366,10 @@ pub(crate) async fn batch(
             match lfs.verify_size(&pointer.oid, pointer.size).await {
                 Ok(()) if upload => {}
                 Ok(()) => {
-                    result["actions"] = json!({"download":{"href":format!("{origin}/git/{owner}/{name}/info/lfs/objects/{}?size={}",object.oid,object.size),"header":action_headers}});
+                    result["actions"] = json!({"download":{"href":action_url(&pointer, false),"header":action_headers}});
                 }
                 Err(LfsError::ObjectMissing { .. } | LfsError::ObjectCorrupt { .. }) if upload => {
-                    result["actions"] = json!({"upload":{"href":format!("{origin}/git/{owner}/{name}/info/lfs/objects/{}?size={}",object.oid,object.size),"header":action_headers}});
+                    result["actions"] = json!({"upload":{"href":action_url(&pointer, true),"header":action_headers}});
                 }
                 Err(LfsError::ObjectMissing { .. }) => {
                     result["error"] = json!({"code":404,"message":"LFS object not found"})
@@ -353,11 +388,15 @@ pub(crate) async fn batch(
         () = server.cancellation.cancelled() => return Err(Error::Cancelled),
         result = tokio::time::timeout(BUDGET, work) => result.map_err(|_| Error::Cancelled)??,
     };
-    Ok((
+    Ok(batch_response("basic", results))
+}
+
+fn batch_response(transfer: &str, objects: Vec<serde_json::Value>) -> Response {
+    (
         [(header::CONTENT_TYPE, CONTENT_TYPE)],
-        Json(json!({"transfer":"basic","hash_algo":"sha256","objects":results})),
+        Json(json!({"transfer":transfer,"hash_algo":"sha256","objects":objects})),
     )
-        .into_response())
+        .into_response()
 }
 
 pub(crate) async fn download(
@@ -574,8 +613,20 @@ pub(crate) async fn upload(
     request: Request,
 ) -> Result<Response> {
     let entry = repository(&server, &principal, &owner, &name, true)?;
-    ensure_active(&server, &principal, &entry).await?;
     let pointer = pointer(&oid, size.size, &entry.store)?;
+    upload_object(&server, principal, entry, pointer, headers, request).await
+}
+
+/// Stream and verify an LFS object after repository admission by the HTTP surface.
+pub(crate) async fn upload_object(
+    server: &Arc<Server>,
+    principal: Principal,
+    entry: Arc<Repository>,
+    pointer: LfsPointer,
+    headers: HeaderMap,
+    request: Request,
+) -> Result<Response> {
+    ensure_active(server, &principal, &entry).await?;
     if headers
         .get(header::CONTENT_ENCODING)
         .is_some_and(|value| value != "identity")
@@ -587,7 +638,7 @@ pub(crate) async fn upload(
     let cancel = server.cancellation.child_token();
     let permit = server.acquire_transfer(&cancel).await?;
     let _guard = cancel.clone().drop_guard();
-    let worker_server = Arc::clone(&server);
+    let worker_server = Arc::clone(server);
     let (send, result) = tokio::sync::oneshot::channel();
     server.receives.spawn(async move {
         let _permit = permit;
@@ -623,7 +674,14 @@ pub(crate) async fn upload(
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let entry = repository(&worker_server, &principal, &owner, &name, true)?;
+            // Recheck the destination after streaming without retargeting
+            // the upload if the address was reused.
+            let key = (entry.config.owner.clone(), entry.config.name.clone());
+            let entry = worker_server
+                .repositories
+                .get(&key)
+                .filter(|current| current.id == entry.id)
+                .ok_or(Error::NotFound)?;
             ensure_active(&worker_server, &principal, &entry).await?;
             if let Some(admission) = principal.repository_owner() {
                 admission

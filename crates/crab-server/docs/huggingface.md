@@ -77,25 +77,28 @@ Clients cache by ETag, so an unchanged file is never downloaded twice.
 
 A commit stores each file by its upload mode:
 
-- **Regular files** (1 MiB or less) travel inside the commit request and
-  become Git blobs.
-- **Large files** upload over Xet first. The commit rebuilds each one from
-  the uploaded chunks, checks it against the SHA-256 the client names, and
-  stores it as a Crab file. A path that already holds a Git LFS file keeps
-  LFS. A path that becomes a Crab file gains a literal rule naming it in its
-  folder's `.gitattributes`, so Git clients with Crab installed hydrate it.
-- A small file shaped like an LFS or Crab pointer uploads as a large file, so
-  its bytes never become a pointer by accident.
+- **Regular files** travel inside the commit request and become Git blobs.
+- **Large files** include files over 1 MiB, paths already stored as Crab or Git
+  LFS, pointer-shaped files, and paths selected by committed
+  `.gitattributes` filters. Crab reads the root and nested attribute files
+  from the requested revision.
+- Xet uploads are rebuilt and checked against the client's SHA-256 before
+  they are prepared as native Crab files. An existing Git LFS path stays in
+  Git LFS. Newly stored paths receive a literal rule for their storage format.
+- The Git LFS batch protocol selects Xet when the upload client offers it,
+  including clients that negotiate Xet through the batch endpoint. Otherwise
+  it selects basic HTTP upload. The upload URL expires within five minutes and
+  grants access to one object and size while the issuing credential remains
+  active. The server verifies the LFS object before committing its pointer.
+  Buffered uploads and clients with Xet disabled use this HTTP path.
 
-`create_repo` creates personal or organization repositories through the same
-path as the browser; they are private unless the request asks for public.
-`create_branch` creates a branch from the default branch or a revision.
-Commits go to existing branches, except the first commit of an empty
-repository, which creates its default branch. Until that commit the
-repository has no revision to read: repository info answers with a null `sha`,
-and file reads answer `RevisionNotFound`. A commit with `parent_commit`
-fails with `412` when the branch has moved; without one, a commit that loses
-a race to another writer is rebuilt on the new head and retried.
+`create_repo` creates a personal or organization repository through native
+creation and publishes the default branch with initial large-file attributes
+for `*.bin`, `*.parquet`, and `*.safetensors`. Repositories are private unless
+the request asks for public visibility. `create_branch` starts at the default
+branch or a selected revision. A commit with `parent_commit` fails with `412`
+when the branch has moved. Without it, a commit that loses a race to another
+writer is rebuilt on the new head and retried.
 
 ### Upload staging
 
@@ -112,8 +115,7 @@ Xet cache (`HF_HOME/xet`) makes it resend every chunk.
 Crab answers these with `404` or `400`:
 
 - Pull requests: `create_pr=True` and `create_discussion`.
-- `CommitOperationCopy`, and uploads from binary IO buffers, which use the
-  Git LFS batch API instead of Xet.
+- `CommitOperationCopy`.
 - Listing refs or commits (`list_repo_refs`, `list_repo_commits`), tags,
   deleting repositories or branches, and repository settings.
 - Discussions, likes, Spaces runtime, inference, and collections.
@@ -121,3 +123,24 @@ Crab answers these with `404` or `400`:
   to version 1 and upload every new chunk.
 
 `.gitignore` files do not filter uploads.
+
+## Run the client qualification
+
+The ignored process test runs two `crab-server` binaries behind Caddy with
+TLS and a shared, isolated RustFS bucket. Use the existing Cellar process
+fixture variables `CRAB_HTTP_CELL_TEST_BINARY`, `CRAB_HTTP_CELL_TEST_BUCKET`,
+`CRAB_HTTP_CELL_TEST_PREFIX`, and `AWS_ENDPOINT_URL_S3`, and put Caddy on
+`PATH`. Set `CRAB_HF_LEGACY_PYTHON` to Python with
+`huggingface_hub==1.19.0` and `hf_xet==1.8.2`. Set `CRAB_HF_PYTHON` to
+Python with `huggingface_hub==2.6.0`, `hf_xet==1.8.2`, `datasets==5.2.0`,
+`transformers==5.27.0`, and `torch==2.15.0`.
+
+```sh
+RUST_MIN_STACK=8388608 cargo test -p crab-server --locked --lib \
+  server::peer_e2e_tests::huggingface::rustfs_hub_clients_operate_through_https_and_repository_handoff \
+  -- --ignored --exact --nocapture
+```
+
+Set `CRAB_HF_TEST_LARGE=1` for the 2 GiB+ checkpoint and Parquet round trips.
+The fixture needs enough scratch and object storage for both transfers and
+the server's native preparation.

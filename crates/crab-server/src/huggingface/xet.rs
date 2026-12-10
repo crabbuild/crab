@@ -183,7 +183,7 @@ pub(super) fn authorize(
     headers: &HeaderMap,
     repository: Uuid,
     needed: Scope,
-) -> Result<(), HubError> {
+) -> Result<u64, HubError> {
     let key = signing_key(hub)?;
     // Xet clients refresh their token and retry on 401.
     let denied = || {
@@ -221,7 +221,7 @@ pub(super) fn authorize(
             "This Xet token cannot upload",
         ));
     }
-    Ok(())
+    Ok(expires)
 }
 
 /// Issues a CAS token for an admitted caller, in headers and in the body.
@@ -456,7 +456,7 @@ pub(super) async fn reconstruction(
     Path((id, file)): Path<(Uuid, String)>,
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
-    authorize(&hub, &headers, id, Scope::Read)?;
+    let expires = authorize(&hub, &headers, id, Scope::Read)?;
     let _admission =
         read_admission::acquire_metadata(&hub.server).map_err(|_| HubError::unavailable())?;
     let repository = repository(&hub, id)?;
@@ -546,7 +546,6 @@ pub(super) async fn reconstruction(
     }
     let (offset, terms) = plan(&info.segments, &chunks, &range)?;
     let key = signing_key(&hub)?;
-    let expires = now() + GRANT_SECONDS;
     let base = hub.base(&headers);
     let mut fetch_info = BTreeMap::new();
     for (xorb, ranges) in merged(&terms) {
@@ -578,11 +577,12 @@ pub(super) async fn reconstruction(
         .await
         .map_err(HubError::content)?;
     let shutdown = hub.server.cancellation.clone();
+    let remaining = Duration::from_secs(expires.saturating_sub(now()));
     tokio::spawn(async move {
         let _retained = retained;
         tokio::select! {
             () = shutdown.cancelled() => {}
-            () = tokio::time::sleep(Duration::from_secs(GRANT_SECONDS)) => {}
+            () = tokio::time::sleep(remaining) => {}
         }
     });
     Ok(Json(Reconstruction {

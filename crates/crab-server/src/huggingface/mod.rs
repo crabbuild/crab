@@ -36,6 +36,7 @@ use crate::{
 
 mod commit;
 mod hub;
+mod lfs;
 mod repos;
 mod staging;
 mod xet;
@@ -47,6 +48,13 @@ pub(crate) use staging::sweep;
 
 /// The repository kinds a Hub repository id can name. Every catalog
 /// repository answers to each of them.
+// Model and dataset clients preupload tracked artifacts before committing them.
+pub(crate) const INITIAL_ATTRIBUTES: &str = concat!(
+    "*.bin filter=crab diff=crab merge=crab -text\n",
+    "*.parquet filter=crab diff=crab merge=crab -text\n",
+    "*.safetensors filter=crab diff=crab merge=crab -text\n",
+);
+
 const KINDS: [&str; 3] = ["models", "datasets", "spaces"];
 
 /// The state Hub handlers share.
@@ -106,6 +114,22 @@ pub(crate) fn router(server: Arc<Server>, public: Router) -> Router {
             "/api/{kind}/{owner}/{name}/branch/{branch}",
             post(repos::create_branch),
         )
+        .route(
+            "/{owner}/{name}/info/lfs/objects/batch",
+            post(lfs::model_batch),
+        )
+        .route(
+            "/{kind}/{owner}/{name}/info/lfs/objects/batch",
+            post(lfs::typed_batch),
+        )
+        .route(
+            "/{owner}/{name}/info/lfs/objects/{oid}",
+            get(lfs::model_object).put(lfs::model_object),
+        )
+        .route(
+            "/{kind}/{owner}/{name}/info/lfs/objects/{oid}",
+            get(lfs::typed_object).put(lfs::typed_object),
+        )
         .merge(xet::routes())
         .merge(staging::routes())
         .fallback(hub::resolve)
@@ -149,6 +173,10 @@ fn repository_of(server: &Server, path: &str) -> Option<Uuid> {
                 .and_then(|id| server.repositories.by_id(id))
                 .map(|repository| repository.id);
         }
+        [kind, owner, name, "info", "lfs", ..] if KINDS[1..].contains(kind) => {
+            (*owner, name.strip_suffix(".git")?)
+        }
+        [owner, name, "info", "lfs", ..] => (*owner, name.strip_suffix(".git")?),
         ["api", kind, owner, name, ..] if KINDS.contains(kind) => (*owner, *name),
         [kind, owner, name, "resolve", ..] if KINDS[1..].contains(kind) => (*owner, *name),
         [owner, name, "resolve", ..] => (*owner, *name),

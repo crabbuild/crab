@@ -1,7 +1,7 @@
 //! Hub writes around commits: repository and branch creation, and the
 //! upload mode of each file a commit will add.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, path::Path as FsPath, sync::Arc};
 
 use axum::{
     Json,
@@ -13,7 +13,7 @@ use axum::{
 use base64::Engine as _;
 use crab_git::PointerKind;
 use crab_remote_git::{
-    Error as ReadError, GitPath, OperationContext, OperationKind, RemoteGitSnapshot,
+    EntryKind, Error as ReadError, GitPath, OperationContext, OperationKind, RemoteGitSnapshot,
 };
 use crab_s3_gateway::protocol::DEFAULT_GIT_BLOB_MAX_BYTES;
 use serde::Deserialize;
@@ -55,7 +55,7 @@ pub(super) async fn create_repository(
     if let Some(visibility) = visibility {
         body["visibility"] = json!(visibility);
     }
-    let native = hub.native(principal);
+    let native = hub.native(principal).with_hub_initial_attributes();
     let route = if owner.eq_ignore_ascii_case(&login) {
         "/api/repos/creation".to_owned()
     } else {
@@ -192,13 +192,33 @@ pub(super) async fn preupload(
         } else {
             Some(pinned.git.snapshot(&revision, &pinned.operation).await?)
         };
+        let mut metadata = gix_attributes::search::MetadataCollection::default();
+        let search = match &snapshot {
+            Some(snapshot) => {
+                attributes(snapshot, &pinned.operation, &input.files, &mut metadata).await?
+            }
+            None => gix_attributes::Search::default(),
+        };
         let mut files = Vec::with_capacity(input.files.len());
         for file in &input.files {
             let held = match (&snapshot, GitPath::new(file.path.clone().into_bytes())) {
                 (Some(snapshot), Ok(path)) => held(snapshot, &path, &pinned.operation).await?,
                 _ => None,
             };
-            files.push(upload_mode(file, held.as_ref()));
+            let mut matched = gix_attributes::search::Outcome::default();
+            matched.initialize_with_selection(&metadata, ["filter"]);
+            search.pattern_matching_relative_path(
+                file.path.as_bytes().into(),
+                gix_glob::pattern::Case::Sensitive,
+                Some(false),
+                &mut matched,
+            );
+            let tracked = matched.iter_selected().any(|entry| {
+                entry.assignment.state.as_bstr().is_some_and(|filter| {
+                    matches!(AsRef::<[u8]>::as_ref(filter), b"crab" | b"lfs" | b"xet")
+                })
+            });
+            files.push(upload_mode(file, held.as_ref(), tracked));
         }
         Ok(files)
     }
@@ -211,13 +231,58 @@ pub(super) async fn preupload(
     Ok(Json(json!({"files": files})))
 }
 
-fn upload_mode(file: &PreuploadFile, held: Option<&hub::File>) -> Value {
+async fn attributes(
+    snapshot: &RemoteGitSnapshot,
+    operation: &OperationContext,
+    files: &[PreuploadFile],
+    metadata: &mut gix_attributes::search::MetadataCollection,
+) -> crab_remote_git::Result<gix_attributes::Search> {
+    let mut search = gix_attributes::Search::default();
+    let mut directories = BTreeSet::from([""]);
+    for file in files {
+        if GitPath::new(file.path.as_bytes().to_vec()).is_ok() {
+            directories.extend(
+                file.path
+                    .match_indices('/')
+                    .map(|(offset, _)| &file.path[..=offset]),
+            );
+        }
+    }
+    // Load each ancestor once, in root-to-leaf Git precedence.
+    for directory in directories {
+        let source = format!("{directory}.gitattributes");
+        let path = GitPath::new(source.clone().into_bytes())?;
+        match snapshot.entry(&path, operation).await {
+            Ok(Some(entry)) if entry.kind == EntryKind::Blob => {
+                let blob = snapshot.read_blob(&path, operation).await?;
+                search.add_patterns_buffer(
+                    &blob.bytes,
+                    source.into(),
+                    Some(FsPath::new("")),
+                    metadata,
+                    directory.is_empty(),
+                );
+            }
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    shared_cause(&error),
+                    ReadError::PathNotFound | ReadError::PathComponentNotTree { .. }
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(search)
+}
+
+fn upload_mode(file: &PreuploadFile, held: Option<&hub::File>, tracked: bool) -> Value {
     let sample = base64::engine::general_purpose::STANDARD
         .decode(&file.sample)
         .unwrap_or_default();
     let stored = held.is_some_and(|held| !matches!(held.stored, Stored::Git));
     let lfs = file.size > DEFAULT_GIT_BLOB_MAX_BYTES
         || stored
+        || tracked
         || !matches!(crab_git::classify(&sample), PointerKind::NotAPointer);
     json!({
         "path": file.path,

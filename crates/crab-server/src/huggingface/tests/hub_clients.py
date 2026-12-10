@@ -6,6 +6,7 @@ the first difference between what the clients see and what they wrote.
 """
 
 import hashlib
+import io
 import os
 import random
 import subprocess
@@ -140,6 +141,13 @@ def reupload(api: HfApi, work: Path) -> None:
         commit_message="Nothing new",
     )
     check(unchanged.oid, info.oid, "head after an unchanged upload")
+    same_weights = api.upload_file(
+        path_or_fileobj=str(work / "copy.bin"),
+        path_in_repo="weights/model.bin",
+        repo_id=REPO,
+        commit_message="Same Crab content",
+    )
+    check(same_weights.oid, info.oid, "head after an unchanged Crab upload")
 
 
 def lfs(api: HfApi, work: Path) -> None:
@@ -211,6 +219,18 @@ def download(api: HfApi, work: Path) -> None:
     local = hf_hub_download(REPO, "dev.txt", revision="dev", cache_dir=work / "cache")
     check(Path(local).read_bytes(), b"dev only\n", "branch download")
     check(api.file_exists(REPO, "dev.txt"), False, "main after a dev commit")
+
+    buffered_repo = "alice/buffered"
+    api.create_repo(buffered_repo, private=True)
+    api.upload_file(
+        path_or_fileobj=io.BytesIO(CLI_BLOB),
+        path_in_repo="large.bin",
+        repo_id=buffered_repo,
+    )
+    [entry] = api.get_paths_info(buffered_repo, ["large.bin"])
+    check(entry.lfs and entry.lfs.sha256, hashlib.sha256(CLI_BLOB).hexdigest(), "basic upload LFS identity")
+    local = hf_hub_download(buffered_repo, "large.bin", cache_dir=work / "cache")
+    check(Path(local).read_bytes(), CLI_BLOB, "buffered LFS download")
 
 
 if __name__ == "__main__":

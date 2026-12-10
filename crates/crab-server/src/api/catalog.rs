@@ -626,13 +626,14 @@ async fn create_organization(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path(organization): Path<Uuid>,
+    hub: Option<Extension<HubInitialAttributes>>,
     Json(mut input): Json<BrowserCreation>,
 ) -> app::Result<(StatusCode, Json<CreatedRepository>)> {
     let actor = super::organizations::actor(&server, &principal).await?;
     input.normalize_templates();
     input.validate()?;
     app::account(&principal)?;
-    let initial = InitialFiles::from_creation(&input);
+    let initial = InitialFiles::from_creation(&input, hub.is_some());
     let worker = Arc::clone(&server);
     let account = principal.clone();
     let prepare = move |cancel: tokio_util::sync::CancellationToken| async move {
@@ -709,9 +710,14 @@ async fn create_organization(
     Ok(response)
 }
 
+/// In-process marker for the Hub's initial large-file attributes.
+#[derive(Clone)]
+pub(crate) struct HubInitialAttributes;
+
 #[derive(Clone)]
 struct InitialFiles {
     add_readme: bool,
+    hub_attributes: bool,
     gitignore_template: Option<String>,
     license_template: Option<String>,
     repo_name: String,
@@ -719,9 +725,10 @@ struct InitialFiles {
 }
 
 impl InitialFiles {
-    fn from_creation(input: &BrowserCreation) -> Self {
+    fn from_creation(input: &BrowserCreation, hub_attributes: bool) -> Self {
         Self {
             add_readme: input.add_readme,
+            hub_attributes,
             gitignore_template: input.gitignore_template.clone(),
             license_template: input.license_template.clone(),
             repo_name: input.name.clone(),
@@ -730,7 +737,10 @@ impl InitialFiles {
     }
 
     fn is_empty(&self) -> bool {
-        !self.add_readme && self.gitignore_template.is_none() && self.license_template.is_none()
+        !self.add_readme
+            && !self.hub_attributes
+            && self.gitignore_template.is_none()
+            && self.license_template.is_none()
     }
 }
 
@@ -781,6 +791,7 @@ impl BrowserCreation {
 async fn create(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
+    hub: Option<Extension<HubInitialAttributes>>,
     Json(mut input): Json<BrowserCreation>,
 ) -> app::Result<(StatusCode, Json<CreatedRepository>)> {
     let identity = app::account(&principal)?;
@@ -797,7 +808,7 @@ async fn create(
             "Choose a visibility available for this account",
         ));
     }
-    let initial = InitialFiles::from_creation(&input);
+    let initial = InitialFiles::from_creation(&input, hub.is_some());
     let destination = if principal.is_local() {
         BrowserNamespace::Personal(owner)
     } else {
@@ -896,6 +907,12 @@ async fn publish_initial_commit(
     };
 
     let mut owned_files = Vec::new();
+    if initial.hub_attributes {
+        owned_files.push((
+            ".gitattributes",
+            crate::huggingface::INITIAL_ATTRIBUTES.as_bytes().to_vec(),
+        ));
+    }
     if initial.add_readme {
         owned_files.push((
             "README.md",

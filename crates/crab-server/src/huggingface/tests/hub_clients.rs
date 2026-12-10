@@ -212,7 +212,8 @@ async fn hub_clients_upload_download_and_deduplicate_through_crab() {
             "Add big, drop nested",
             "Add folder",
             "Add weights",
-            "Add config"
+            "Add config",
+            "Initial commit"
         ]
     );
     assert_eq!(

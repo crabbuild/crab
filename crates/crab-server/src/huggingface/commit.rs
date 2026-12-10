@@ -26,8 +26,7 @@ use crab_remote_git::{
     EntryKind, EntryMode, Error as ReadError, GitPath, OperationContext, OperationKind,
     RemoteGitRepository, RemoteGitSnapshot,
 };
-use crab_s3_gateway::protocol::crab_attributes_line;
-use crab_xet::hash::MerkleHash;
+use crab_s3_gateway::protocol::{crab_attributes_line, lfs_attributes_line};
 use gix_hash::ObjectId;
 use gix_object::{Kind, tree};
 use serde::Deserialize;
@@ -36,7 +35,7 @@ use serde_json::{Value, json};
 use super::{
     Caller, Hub, HubError,
     hub::{self, Stored},
-    staging::{Prepared, Rebuilt, Uploads},
+    staging::{Prepared, Rebuilt, Upload, Uploads},
 };
 use crate::{
     api::revalidation::shared_cause,
@@ -153,7 +152,15 @@ fn parse(body: &[u8]) -> Result<Parsed, HubError> {
                 if algo != "sha256" || hex_decode(&oid, &mut sha256).is_none() {
                     return Err(HubError::bad_request("Large files are named by SHA-256"));
                 }
-                uploads.insert(sha256, size);
+                let declared = uploads.entry(sha256).or_insert(size);
+                if let Some(size) = size {
+                    if declared.is_some_and(|previous| previous != size) {
+                        return Err(HubError::bad_request(
+                            "Conflicting sizes for the same upload",
+                        ));
+                    }
+                    *declared = Some(size);
+                }
                 Operation::Upload {
                     path: git_path(&path)?,
                     sha256,
@@ -313,8 +320,10 @@ async fn publish(
         };
         // LFS bytes exist before the pointer that names them publishes.
         for sha256 in &built.lfs {
-            if stored_lfs.insert(*sha256) {
-                store_lfs(repository, sha256, uploads.file(sha256)?).await?;
+            if stored_lfs.insert(*sha256)
+                && let Upload::Xet(file) = uploads.file(sha256)?
+            {
+                store_lfs(repository, sha256, file).await?;
             }
         }
         let update = crab_git::receive_plan::RefUpdate {
@@ -342,6 +351,12 @@ async fn publish(
                 if error.branch_moved()
                     && attempt < PUBLISH_ATTEMPTS
                     && header.parent_commit.is_none() => {}
+            Err(error) if error.branch_moved() && header.parent_commit.is_some() => {
+                return Err(HubError::new(
+                    StatusCode::PRECONDITION_FAILED,
+                    "The branch moved past the parent commit",
+                ));
+            }
             Err(error) => return Err(HubError::publication(error)),
         }
     }
@@ -522,38 +537,41 @@ impl Build<'_> {
                     let file = self.uploads.file(sha256)?;
                     let held = self.replaced(path).await?;
                     let executable = held.as_ref().is_some_and(|held| held.1);
-                    let pointer = match held.as_ref().map(|held| &held.0.stored) {
-                        // A path that holds an LFS file keeps that representation.
-                        Some(Stored::Lfs { .. }) => {
-                            lfs.insert(*sha256);
-                            crab_git::LfsPointer {
-                                oid: *sha256,
-                                size: file.size,
-                                extensions: Vec::new(),
-                            }
-                            .serialize()
+                    let stored = held.as_ref().map(|held| &held.0.stored);
+                    let lfs_size = match file {
+                        Upload::Lfs(size) => Some(*size),
+                        // Preserve Git LFS at paths which already use it.
+                        Upload::Xet(file) if matches!(stored, Some(Stored::Lfs { .. })) => {
+                            Some(file.size)
                         }
-                        // The same content already stored here.
-                        Some(Stored::Crab { hash })
-                            if MerkleHash::from(*hash) == file.xet_hash
-                                && held.as_ref().is_some_and(|held| held.0.size == file.size) =>
+                        Upload::Xet(_) => None,
+                    };
+                    let pointer = if let Some(size) = lfs_size {
+                        if !matches!(stored, Some(Stored::Lfs { .. })) {
+                            track(&mut tracked, path, lfs_attributes_line);
+                        }
+                        lfs.insert(*sha256);
+                        crab_git::LfsPointer {
+                            oid: *sha256,
+                            size,
+                            extensions: Vec::new(),
+                        }
+                        .serialize()
+                    } else {
+                        if !matches!(stored, Some(Stored::Crab { .. })) {
+                            track(&mut tracked, path, crab_attributes_line);
+                        }
+                        crab.insert(*sha256);
+                        // Compare the resulting Git tree after native preparation.
+                        // A client shard's file hash cannot establish a no-op.
+                        match self
+                            .prepared
+                            .and_then(|prepared| prepared.pointers.get(sha256))
                         {
-                            continue;
-                        }
-                        stored => {
-                            if !matches!(stored, Some(Stored::Crab { .. })) {
-                                track(&mut tracked, path);
-                            }
-                            crab.insert(*sha256);
-                            match self
-                                .prepared
-                                .and_then(|prepared| prepared.pointers.get(sha256))
-                            {
-                                Some(pointer) => pointer.clone(),
-                                None => {
-                                    waiting = true;
-                                    continue;
-                                }
+                            Some(pointer) => pointer.clone(),
+                            None => {
+                                waiting = true;
+                                continue;
                             }
                         }
                     };
@@ -743,8 +761,12 @@ impl Build<'_> {
     }
 }
 
-/// Records the literal rule that filters `path` with Crab in its folder.
-fn track(tracked: &mut BTreeMap<Vec<u8>, Vec<String>>, path: &GitPath) {
+/// Records the literal rule that filters an uploaded file in its folder.
+fn track(
+    tracked: &mut BTreeMap<Vec<u8>, Vec<String>>,
+    path: &GitPath,
+    attributes_line: fn(&[u8]) -> String,
+) {
     let bytes = path.as_bytes();
     let (attributes, filename) = match bytes.iter().rposition(|byte| *byte == b'/') {
         Some(slash) => (
@@ -756,7 +778,7 @@ fn track(tracked: &mut BTreeMap<Vec<u8>, Vec<String>>, path: &GitPath) {
     tracked
         .entry(attributes)
         .or_default()
-        .push(crab_attributes_line(filename));
+        .push(attributes_line(filename));
 }
 
 #[cfg(test)]

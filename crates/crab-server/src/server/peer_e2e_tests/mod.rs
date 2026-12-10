@@ -15,6 +15,7 @@ mod fence_requests;
 mod file_recovery;
 mod flow_audit;
 mod git_publication;
+mod huggingface;
 mod pending_credentials;
 mod process;
 mod protected_pull;

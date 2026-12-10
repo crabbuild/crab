@@ -51,13 +51,15 @@ endpoint `xet-{read,write}-token` mints for one repository and scope. It is a
 BLAKE3 keyed MAC, under a key derived from the shared state key, over the
 repository UUID, the scope, and the expiry, so every replica verifies it. The
 listener therefore requires `auth.state_key_file`, as the S3 listener does.
-A token outlives revocation of its PAT for at most its lifetime, five minutes.
-Write tokens only stage data: the commit that publishes it authenticates with
-the PAT again.
+Revoking the PAT blocks new CAS tokens and commits. Issued CAS tokens stay
+valid for at most five minutes, and signed chunk URLs expire with their
+parent grant. Write tokens stage data. The commit authenticates again with
+a current PAT.
 
 ## Authorization
 
-Every request admits through `app::membership`, with public reads allowed,
+Hub metadata, token, and publication requests admit through
+`app::membership`, with public reads allowed,
 exactly as the S3 listener does. A repository the principal cannot read
 answers `RepoNotFound`, so the listener reveals no private repository. Writes
 need `can_write`. Requests for a repository run on its owner node through the
@@ -99,9 +101,13 @@ collection cannot remove a xorb that a pending fetch needs.
 
 ## Writes
 
-`preupload` sends small files that are not pointer-shaped as regular Git
-blobs, and everything else, or any file replacing a Crab or LFS file, as large
-files. With `hf_xet` the client uploads large files over Xet:
+The native repository creation path seeds a default branch containing Hub
+large-file attributes. `preupload` reads committed attributes with Git
+precedence and checks size, pointer shape, and the current stored format.
+Track rules apply even to small model and Parquet artifacts, which lets
+clients preupload them before discarding local staging. Older clients
+negotiate Xet over Git LFS batch. Basic HTTP uploads share native LFS
+admission, staging and verification. Xet uploads use the CAS routes:
 
 - `POST /v1/xorbs/default/{hash}` receives a xorb as Xet chunk frames. The
   server decodes every chunk, checks that the chunk hashes produce the xorb's
@@ -136,7 +142,9 @@ verified bytes are kept. Then:
   `receive::publish_objects` attaches its artifacts to the capsule. A path
   that did not hold a Crab file gains a literal `.gitattributes` rule, as S3
   writes do.
-- The same Crab content at the same path changes nothing.
+- A basic HTTP upload publishes a native LFS pointer after verification.
+- The commit builder compares the Git tree produced from server-prepared
+  pointers with its parent to detect an unchanged commit.
 
 Adopting the client's xorbs and shard as published content would cost less
 CPU, but it would publish a recipe the server never verified and a second
@@ -160,8 +168,6 @@ content whose xorbs expired answers `400` and asks for a fresh upload.
 
 ## Known gaps
 
-- Uploads from binary IO buffers and clients without `hf_xet` use the Git
-  LFS batch API, which the listener does not serve.
 - `CommitOperationCopy`, pull requests, ref and commit listings, tags,
   repository and branch deletion, and settings are not served.
 - `.gitignore` never filters uploads, and literal `.gitattributes` rules

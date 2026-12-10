@@ -251,20 +251,23 @@ async fn sweep_once(server: &Server) -> Result<(), StorageError> {
 
 /// The files a commit adds from Xet uploads, rebuilt in local staging.
 pub(super) struct Uploads {
-    files: BTreeMap<[u8; 32], Rebuilt>,
+    files: BTreeMap<[u8; 32], Upload>,
     staging: Option<local_disk::StagingDirectory>,
 }
 
 pub(super) struct Rebuilt {
     pub(super) path: PathBuf,
     pub(super) size: u64,
-    /// The Xet file hash the client computed.
-    pub(super) xet_hash: MerkleHash,
+}
+
+pub(super) enum Upload {
+    Xet(Rebuilt),
+    Lfs(u64),
 }
 
 impl Uploads {
-    /// Rebuilds each uploaded file from the xorbs its upload staged and
-    /// checks it against the SHA-256 the commit names.
+    /// Rebuilds and hashes Xet files, or verifies the native LFS payload of
+    /// files transferred through the LFS batch protocol.
     pub(super) async fn rebuild(
         server: &Server,
         repository: &Repository,
@@ -277,41 +280,69 @@ impl Uploads {
             });
         }
         let staged = Staging::open(server, repository.id)?;
-        let mut recipes = Vec::with_capacity(wanted.len());
+        let lfs =
+            crab_lfs::LfsObjectStore::new(repository.store.clone(), &repository.config.prefix);
+        let mut recipes = Vec::new();
+        let mut files = BTreeMap::new();
         for (sha256, size) in wanted {
-            let recipe = staged.recipe(&hub::hex(&sha256)).await?.ok_or_else(|| {
-                HubError::bad_request(format!(
-                    "No Xet upload holds the file with SHA-256 {}; upload it again",
-                    hub::hex(&sha256)
-                ))
-            })?;
-            if size.is_some_and(|size| size != recipe.file_size()) {
-                return Err(HubError::bad_request(
-                    "A large file's size does not match its upload",
-                ));
+            let hex = hub::hex(&sha256);
+            if let Some(recipe) = staged.recipe(&hex).await? {
+                if size.is_some_and(|size| size != recipe.file_size()) {
+                    return Err(HubError::bad_request(
+                        "A large file's size does not match its upload",
+                    ));
+                }
+                recipes.push((sha256, recipe));
+                continue;
             }
-            recipes.push((sha256, recipe));
+            let missing = || {
+                HubError::bad_request(format!(
+                    "No verified upload holds the file with SHA-256 {hex}; upload it again"
+                ))
+            };
+            let size = size.ok_or_else(missing)?;
+            match lfs.verify_size(&sha256, size).await {
+                Ok(()) => {
+                    files.insert(sha256, Upload::Lfs(size));
+                }
+                Err(
+                    crab_lfs::LfsError::ObjectMissing { .. }
+                    | crab_lfs::LfsError::ObjectCorrupt { .. },
+                ) => return Err(missing()),
+                Err(error) => {
+                    tracing::error!(%error, "Hugging Face LFS validation failed");
+                    return Err(HubError::internal(
+                        "The uploaded file could not be verified",
+                    ));
+                }
+            }
+        }
+        if recipes.is_empty() {
+            return Ok(Self {
+                files,
+                staging: None,
+            });
         }
         // Rebuilt content, then the Crab artifacts that hold it again at most.
-        let total: u64 = recipes.iter().map(|(_, recipe)| recipe.file_size()).sum();
+        let total = recipes.iter().fold(0_u64, |total, (_, recipe)| {
+            total.saturating_add(recipe.file_size())
+        });
         let budget = total.saturating_mul(3).saturating_add(XET_OVERHEAD_BYTES);
         let staging = server
             .local_staging
             .create(budget, &server.cancellation)
             .await
             .map_err(staging_error)?;
-        let mut files = BTreeMap::new();
         let mut xorb = None;
         for (index, (sha256, recipe)) in recipes.into_iter().enumerate() {
             let path = staging.path().join(format!("upload-{index}"));
             rebuild(&staged, &recipe, &path, &sha256, &mut xorb).await?;
             files.insert(
                 sha256,
-                Rebuilt {
+                Upload::Xet(Rebuilt {
                     path,
                     size: recipe.file_size(),
-                    xet_hash: recipe.metadata.file_hash,
-                },
+                }),
             );
         }
         Ok(Self {
@@ -320,7 +351,7 @@ impl Uploads {
         })
     }
 
-    pub(super) fn file(&self, sha256: &[u8; 32]) -> Result<&Rebuilt, HubError> {
+    pub(super) fn file(&self, sha256: &[u8; 32]) -> Result<&Upload, HubError> {
         self.files
             .get(sha256)
             .ok_or_else(|| HubError::internal("An upload was not rebuilt"))
@@ -340,7 +371,9 @@ impl Uploads {
         let mut sources = Vec::with_capacity(wanted.len());
         let mut total = 0_u64;
         for sha256 in wanted {
-            let file = self.file(sha256)?;
+            let Upload::Xet(file) = self.file(sha256)? else {
+                return Err(HubError::internal("An Xet upload was not rebuilt"));
+            };
             total = total.saturating_add(file.size);
             sources.push(NativeSource::Hydrated(HydratedSource {
                 path: file.path.clone(),

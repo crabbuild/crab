@@ -80,6 +80,7 @@ impl Scope {
 
 /// A verified token bound to one account and request.
 pub(crate) struct PersonalToken {
+    id: Uuid,
     identity: Identity,
     scopes: BTreeSet<Scope>,
     expires_at: u64,
@@ -209,29 +210,104 @@ fn parse(token: &str) -> Option<Uuid> {
     Uuid::parse_str(id).ok().filter(|id| !id.is_nil())
 }
 impl Authentication {
-    pub(super) async fn verify_personal_token(&self, token: &str) -> Option<Principal> {
+    async fn live_personal_token(&self, id: Uuid) -> Option<credentials::LiveCredential> {
         self.require_credential_preparation().await.ok()?;
-        let record = self
-            .state
-            .live_credential(self.issuer(), Family::PersonalToken, parse(token)?)
+        self.state
+            .live_credential(self.issuer(), Family::PersonalToken, id)
             .await
-            .ok()??;
+            .ok()?
+    }
+
+    pub(super) async fn verify_personal_token(&self, token: &str) -> Option<Principal> {
+        let id = parse(token)?;
+        let record = self.live_personal_token(id).await?;
         let SecretMaterial::PersonalToken { digest } = record.material else {
             return None;
         };
         if blake3::Hash::from_bytes(digest) != blake3::Hash::from_bytes(key(token)) {
             return None;
         }
-        let credentials::Scope::PersonalToken(scopes) = record.scope else {
+        personal_principal(id, record)
+    }
+
+    /// LFS clients PUT to the advertised URL without sending their PAT.
+    pub(crate) fn sign_hub_lfs_action(
+        &self,
+        principal: &Principal,
+        repository: Uuid,
+        pointer: &crab_git::LfsPointer,
+        upload: bool,
+    ) -> Option<String> {
+        let token = principal.personal_token()?;
+        let expires = token.expires_at.min(now_epoch().ok()?.saturating_add(300));
+        let signature = lfs_action_mac(
+            self.xet_key()?,
+            repository,
+            pointer,
+            upload,
+            token.id,
+            expires,
+        );
+        Some(format!(
+            "{}.{expires}.{}",
+            token.id.simple(),
+            signature.to_hex()
+        ))
+    }
+
+    pub(crate) async fn verify_hub_lfs_action(
+        &self,
+        grant: &str,
+        repository: Uuid,
+        pointer: &crab_git::LfsPointer,
+        upload: bool,
+    ) -> Option<Principal> {
+        let (id, grant) = grant.split_once('.')?;
+        let (expires, signature) = grant.split_once('.')?;
+        let id = Uuid::parse_str(id).ok()?;
+        let expires = expires.parse().ok()?;
+        if now_epoch().ok()? >= expires
+            || blake3::Hash::from_hex(signature).ok()?
+                != lfs_action_mac(self.xet_key()?, repository, pointer, upload, id, expires)
+        {
             return None;
-        };
-        Some(Principal::token(Arc::new(PersonalToken {
-            identity: record.identity,
-            scopes,
-            expires_at: record.expires_at,
-        })))
+        }
+        personal_principal(id, self.live_personal_token(id).await?)
     }
 }
+
+fn personal_principal(id: Uuid, record: credentials::LiveCredential) -> Option<Principal> {
+    let credentials::Scope::PersonalToken(scopes) = record.scope else {
+        return None;
+    };
+    Some(Principal::token(Arc::new(PersonalToken {
+        id,
+        identity: record.identity,
+        scopes,
+        expires_at: record.expires_at,
+    })))
+}
+
+// All fields after the protocol tag have fixed widths.
+fn lfs_action_mac(
+    key: &[u8; 32],
+    repository: Uuid,
+    pointer: &crab_git::LfsPointer,
+    upload: bool,
+    credential: Uuid,
+    expires: u64,
+) -> blake3::Hash {
+    blake3::Hasher::new_keyed(key)
+        .update(b"crab/HF LFS action/v1")
+        .update(repository.as_bytes())
+        .update(&pointer.oid)
+        .update(&pointer.size.to_le_bytes())
+        .update(&[u8::from(upload)])
+        .update(credential.as_bytes())
+        .update(&expires.to_le_bytes())
+        .finalize()
+}
+
 pub(super) fn routes() -> Router<Arc<Server>> {
     Router::new()
         .route("/api/personal-access-tokens", get(list).post(create))

@@ -121,6 +121,15 @@ async fn hub_clients_create_repositories_and_read_back_their_commits() {
     assert_eq!(status, StatusCode::OK, "{created}");
     let url = format!("{}/alice/model", listener.endpoint);
     assert_eq!(created["url"], url);
+    let (status, initial) = hub
+        .json(
+            Method::GET,
+            "/api/models/alice/model/revision/main",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{initial}");
+    assert_eq!(initial["sha"].as_str().unwrap().len(), 40);
     // `exist_ok` clients read the URL from the conflict.
     let (status, again) = hub
         .json(Method::POST, "/api/repos/create", json!({"name": "model"}))
@@ -134,6 +143,7 @@ async fn hub_clients_create_repositories_and_read_back_their_commits() {
             json!({"files": [
                 {"path": "config.json", "sample": "e30=", "size": 2},
                 {"path": "weights.bin", "sample": "", "size": 2_000_000},
+                {"path": "data/tiny.parquet", "sample": "", "size": 400},
             ]}),
         )
         .await;
@@ -144,7 +154,7 @@ async fn hub_clients_create_repositories_and_read_back_their_commits() {
         .iter()
         .map(|file| file["uploadMode"].as_str().unwrap())
         .collect();
-    assert_eq!(modes, ["regular", "lfs"]);
+    assert_eq!(modes, ["regular", "lfs", "lfs"]);
 
     let (status, committed) = hub
         .commit(
@@ -166,7 +176,7 @@ async fn hub_clients_create_repositories_and_read_back_their_commits() {
     assert_eq!(info["sha"], commit.as_str());
     assert_eq!(
         info["siblings"],
-        json!([{"rfilename": "config.json"}, {"rfilename": "docs/README.md"}])
+        json!([{"rfilename": ".gitattributes"}, {"rfilename": "config.json"}, {"rfilename": "docs/README.md"}])
     );
     let resolved = hub
         .request(Method::GET, "/alice/model/resolve/main/docs/README.md")
@@ -205,6 +215,7 @@ async fn hub_clients_create_repositories_and_read_back_their_commits() {
     assert_eq!(
         listed,
         [
+            ("file", ".gitattributes"),
             ("file", "config.json"),
             ("directory", "docs"),
             ("file", "docs/README.md")
@@ -235,7 +246,10 @@ async fn hub_clients_create_repositories_and_read_back_their_commits() {
     let (_, info) = hub
         .json(Method::GET, "/api/models/alice/model", Value::Null)
         .await;
-    assert_eq!(info["siblings"], json!([{"rfilename": "config.json"}]));
+    assert_eq!(
+        info["siblings"],
+        json!([{"rfilename": ".gitattributes"}, {"rfilename": "config.json"}])
+    );
     h.close().await;
 }
 

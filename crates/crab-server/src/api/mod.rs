@@ -5,6 +5,7 @@ pub(crate) mod asset_transfer;
 mod assignees;
 mod branches;
 pub(crate) mod catalog;
+pub(crate) use catalog::HubInitialAttributes;
 mod catalog_browse;
 mod checks;
 mod comment_visibility;

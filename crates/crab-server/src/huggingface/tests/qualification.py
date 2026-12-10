@@ -1,0 +1,121 @@
+"""Exercise unchanged Hub clients through the HTTPS process test."""
+
+import hashlib
+import io
+import json
+import os
+import random
+import sys
+from importlib.metadata import version
+from pathlib import Path
+
+from huggingface_hub import HfApi, hf_hub_download
+
+
+def digest(path):
+    with Path(path).open("rb") as body:
+        return hashlib.file_digest(body, "sha256").digest()
+
+
+def download(repo, name, kind="model"):
+    return Path(hf_hub_download(repo, name, repo_type=kind, force_download=True))
+
+
+def legacy(api, owner, work):
+    assert version("huggingface_hub") == "1.19.0"
+    repo = f"{owner}/legacy"
+    source = work / "legacy.bin"
+    source.write_bytes(random.Random(7).randbytes(2 * 1024 * 1024))
+    api.create_repo(repo, private=True)
+    api.upload_file(repo_id=repo, path_in_repo=source.name, path_or_fileobj=source)
+    [entry] = api.get_paths_info(repo, [source.name])
+    assert entry.xet_hash, "1.19 negotiated Xet through Git LFS batch"
+    assert digest(download(repo, source.name)) == digest(source)
+
+
+def applications(api, owner, work):
+    from datasets import Dataset, load_dataset
+    import torch
+    from transformers import AutoModel, BertConfig, BertModel
+
+    assert version("huggingface_hub") == "2.6.0"
+    assert version("datasets") == "5.2.0"
+    assert version("transformers") == "5.27.0"
+    assert version("torch").split("+", 1)[0] == "2.15.0"
+    torch.set_num_threads(1)
+    torch.manual_seed(17)
+    model = BertModel(BertConfig(vocab_size=4096, hidden_size=128,
+        num_hidden_layers=2, num_attention_heads=4, intermediate_size=256)).eval()
+    repo = f"{owner}/checkpoint"
+    model.push_to_hub(repo, private=True, max_shard_size="1MB")
+    assert any(getattr(entry, "xet_hash", None) for entry in api.list_repo_tree(repo))
+    loaded = AutoModel.from_pretrained(repo).eval()
+    tokens = torch.tensor([[1, 3, 5, 7]])
+    with torch.inference_mode():
+        assert torch.equal(model(tokens).last_hidden_state, loaded(tokens).last_hidden_state)
+
+    name = f"{owner}/parquet"
+    Dataset.from_dict({"id": [11, 22]}).push_to_hub(name, private=True)
+    assert list(load_dataset(name, split="train")["id"]) == [11, 22]
+    assert [row["id"] for row in load_dataset(name, split="train", streaming=True)] == [11, 22]
+    assert any(getattr(entry, "xet_hash", None) for entry in api.list_repo_tree(name, repo_type="dataset", recursive=True))
+
+    data = random.Random(18).randbytes(2 * 1024 * 1024)
+    api.upload_file(repo_id=repo, path_in_repo="buffer.bin", path_or_fileobj=io.BytesIO(data))
+    [entry] = api.get_paths_info(repo, ["buffer.bin"])
+    assert entry.lfs.sha256 == hashlib.sha256(data).hexdigest()
+    assert download(repo, "buffer.bin").read_bytes() == data
+    api.upload_file(repo_id=repo, path_in_repo="buffer.bin", path_or_fileobj=io.BytesIO(data))
+
+
+def large(api, owner, work):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from safetensors import safe_open
+
+    size = 2 * 1024**3 + 65536
+    block = 8 * 1024**2
+    for name, kind, filename in (
+        ("large-checkpoint", "model", "checkpoint.safetensors"),
+        ("large-parquet", "dataset", "data/train.parquet"),
+    ):
+        source = work / Path(filename).name
+        rng = random.Random(832)
+        if kind == "dataset":
+            schema = pa.schema([("payload", pa.binary())])
+            with pq.ParquetWriter(source, schema, compression=None) as writer:
+                for start in range(0, size, block):
+                    payload = rng.randbytes(min(block, size - start))
+                    writer.write_table(pa.table({"payload": [payload]}, schema=schema))
+        else:
+            header = json.dumps({
+                "payload": {"dtype": "U8", "shape": [size], "data_offsets": [0, size]},
+            }).encode()
+            header = header.ljust((len(header) + 7) // 8 * 8, b" ")
+            with source.open("wb") as out:
+                out.write(len(header).to_bytes(8, "little"))
+                out.write(header)
+                for start in range(0, size, block):
+                    out.write(rng.randbytes(min(block, size - start)))
+        repo = f"{owner}/{name}"
+        api.create_repo(repo, repo_type=kind, private=True)
+        api.upload_file(repo_id=repo, repo_type=kind, path_in_repo=filename, path_or_fileobj=source)
+        [entry] = api.get_paths_info(repo, [filename], repo_type=kind)
+        assert entry.size > 2 * 1024**3 and entry.xet_hash
+        downloaded = download(repo, filename, kind)
+        assert digest(downloaded) == digest(source)
+        if kind == "dataset":
+            assert pq.ParquetFile(downloaded).metadata.num_rows == (size + block - 1) // block
+        else:
+            with safe_open(downloaded, framework="pt") as checkpoint:
+                assert checkpoint.get_slice("payload").get_shape() == [size]
+        print(f"{kind}: verified {entry.size} bytes through Xet", flush=True)
+        source.unlink()
+        downloaded.resolve().unlink()
+
+
+if __name__ == "__main__":
+    phase, owner, work = sys.argv[1:]
+    assert version("hf_xet") == "1.8.2"
+    assert os.environ["HF_ENDPOINT"].startswith("https://localhost:")
+    {"legacy": legacy, "applications": applications, "large": large}[phase](HfApi(), owner, Path(work))
