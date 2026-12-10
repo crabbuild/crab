@@ -65,19 +65,21 @@ pub async fn run(
     let result = async {
         validate_publication_plan_context(config)?;
         let Some(plan_id) = config.mirror_plan_id.as_deref() else {
-            return run_inner(
+            return push_in_batches(
                 config,
                 specs,
                 store,
                 router,
                 advertised,
+                &BTreeMap::new(),
                 hidden_ref_patterns,
                 staging,
                 caching_store,
                 metrics,
                 cancel,
             )
-            .await;
+            .await
+            .map(|(result, view, _)| (result, view));
         };
         let layout = crab_storage::StoreLayout::with_global_prefix(
             store.as_storage().clone(),
@@ -91,12 +93,13 @@ pub async fn run(
             config.lock_ttl,
             cancel,
             |cancel| async move {
-                run_inner(
+                push_in_batches(
                     config,
                     specs,
                     store,
                     router,
                     advertised,
+                    &BTreeMap::new(),
                     hidden_ref_patterns,
                     staging,
                     caching_store,
@@ -104,6 +107,7 @@ pub async fn run(
                     &cancel,
                 )
                 .await
+                .map(|(result, view, _)| (result, view))
             },
         )
         .await
@@ -135,6 +139,177 @@ fn validate_publication_plan_context(config: &PushConfig) -> Result<()> {
     Ok(())
 }
 
+/// One publication attempt over a set of refspecs.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one short-lived value per publication attempt"
+)]
+enum Attempt {
+    /// `published` maps every ref this attempt committed to its new tip.
+    Finished {
+        result: PushResult,
+        view: Option<crab_read::capsule_protocol::CapsuleRefView>,
+        published: BTreeMap<String, String>,
+    },
+    /// The refs' combined visibility proof exceeds its bound. Nothing was
+    /// uploaded, and the caller may publish the refs in smaller batches.
+    ProofTooLarge(crab_read::capsule_protocol::CapsuleRefView),
+}
+
+impl Attempt {
+    fn finished(
+        result: PushResult,
+        view: Option<crab_read::capsule_protocol::CapsuleRefView>,
+    ) -> Self {
+        Self::Finished {
+            result,
+            view,
+            published: BTreeMap::new(),
+        }
+    }
+}
+
+/// Publish `specs`, halving any non-atomic set whose visibility proof is too large.
+///
+/// Each batch commits its own capsule and returns the tips it published. Later
+/// batches exclude those tips, so their packs do not upload the objects again.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "push pipeline dependencies are explicit"
+)]
+async fn push_in_batches(
+    config: &PushConfig,
+    specs: &[PushSpec],
+    store: &crate::storage::store::Store,
+    router: &crate::storage::StoreLayout,
+    advertised: Option<crab_read::capsule_protocol::CapsuleRefView>,
+    known_refs: &BTreeMap<String, String>,
+    hidden_ref_patterns: &[String],
+    staging: Option<&Arc<StagingAreaReadOnly>>,
+    caching_store: Option<&crab_cache_store::CachingStore>,
+    metrics: Option<&Metrics>,
+    cancel: &CancellationToken,
+) -> Result<(
+    PushResult,
+    Option<crab_read::capsule_protocol::CapsuleRefView>,
+    BTreeMap<String, String>,
+)> {
+    let view = match Box::pin(run_inner(
+        config,
+        specs,
+        store,
+        router,
+        advertised,
+        known_refs,
+        hidden_ref_patterns,
+        staging,
+        caching_store,
+        metrics,
+        cancel,
+    ))
+    .await?
+    {
+        Attempt::Finished {
+            result,
+            view,
+            published,
+        } => return Ok((result, view, published)),
+        Attempt::ProofTooLarge(view) => view,
+    };
+    let (first, rest) = specs.split_at(specs.len() / 2);
+    tracing::info!(
+        refs = specs.len(),
+        first = first.len(),
+        "Git visibility proof exceeds its bound; publishing the refs in smaller batches"
+    );
+    // Advertised refs remain valid pack exclusions after the first batch
+    // replaces this view; the tips that batch publishes join them below.
+    let mut known = known_refs.clone();
+    known.extend(view.refs().clone());
+    let (first_result, _, mut published) = match Box::pin(push_in_batches(
+        config,
+        first,
+        store,
+        router,
+        Some(view),
+        &known,
+        hidden_ref_patterns,
+        staging,
+        caching_store,
+        metrics,
+        cancel,
+    ))
+    .await
+    {
+        Ok(done) => done,
+        Err(error @ CrabError::PushPartialOutcome { .. }) => {
+            return Err(with_unattempted(PushResult::empty(), rest, error));
+        }
+        Err(error) => return Err(error),
+    };
+    known.extend(published.clone());
+    match Box::pin(push_in_batches(
+        config,
+        rest,
+        store,
+        router,
+        None,
+        &known,
+        hidden_ref_patterns,
+        staging,
+        caching_store,
+        metrics,
+        cancel,
+    ))
+    .await
+    {
+        Ok((rest_result, view, rest_published)) => {
+            published.extend(rest_published);
+            Ok((merge_results(first_result, rest_result), view, published))
+        }
+        Err(error) => Err(with_unattempted(first_result, rest, error)),
+    }
+}
+
+/// Combine the per-ref results of two committed batches.
+fn merge_results(mut first: PushResult, rest: PushResult) -> PushResult {
+    first.outcomes.extend(rest.outcomes);
+    first.failure_stage = first.failure_stage.or(rest.failure_stage);
+    first.transfer_stats = match (first.transfer_stats, rest.transfer_stats) {
+        (Some(left), Some(right)) => Some(PushTransferStats {
+            xorbs_uploaded: left.xorbs_uploaded + right.xorbs_uploaded,
+            shards_uploaded: left.shards_uploaded + right.shards_uploaded,
+            xorb_bytes_uploaded: left.xorb_bytes_uploaded + right.xorb_bytes_uploaded,
+        }),
+        (left, right) => left.or(right),
+    };
+    first
+}
+
+/// Report a batch failure without hiding refs that earlier batches committed.
+///
+/// Refs the failing batches never settled are rejected with the failure's reason.
+fn with_unattempted(mut committed: PushResult, specs: &[PushSpec], error: CrabError) -> CrabError {
+    let source = match error {
+        CrabError::PushPartialOutcome { outcomes, source } => {
+            committed.outcomes.extend(outcomes.outcomes);
+            source
+        }
+        error => Box::new(error),
+    };
+    let reason = PushRejectReason::from_error(&source);
+    for spec in specs {
+        committed
+            .outcomes
+            .entry(spec.dst.clone())
+            .or_insert_with(|| RefPushOutcome::Rejected(reason.clone()));
+    }
+    CrabError::PushPartialOutcome {
+        outcomes: Box::new(committed),
+        source,
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "push pipeline dependencies are explicit"
@@ -145,17 +320,15 @@ async fn run_inner(
     store: &crate::storage::store::Store,
     router: &crate::storage::StoreLayout,
     advertised: Option<crab_read::capsule_protocol::CapsuleRefView>,
+    known_refs: &BTreeMap<String, String>,
     hidden_ref_patterns: &[String],
     staging: Option<&Arc<StagingAreaReadOnly>>,
     caching_store: Option<&crab_cache_store::CachingStore>,
     metrics: Option<&Metrics>,
     cancel: &CancellationToken,
-) -> Result<(
-    PushResult,
-    Option<crab_read::capsule_protocol::CapsuleRefView>,
-)> {
+) -> Result<Attempt> {
     if let Some(result) = duplicate_destination_result(specs) {
-        return Ok((result, advertised));
+        return Ok(Attempt::finished(result, advertised));
     }
     if cancel.is_cancelled() {
         return Err(CrabError::Cancelled);
@@ -163,7 +336,7 @@ async fn run_inner(
     // Reviewed plan admission encloses this operation, including no-op batches.
     // Returning earlier would let an attempted plan bypass its replay fence.
     if specs.is_empty() {
-        return Ok((PushResult::empty(), advertised));
+        return Ok(Attempt::finished(PushResult::empty(), advertised));
     }
 
     let layout = crab_storage::StoreLayout::with_global_prefix(
@@ -340,11 +513,11 @@ async fn run_inner(
                 })
             });
         }
-        return Ok((PushResult::new(outcomes), Some(view)));
+        return Ok(Attempt::finished(PushResult::new(outcomes), Some(view)));
     }
 
     if edits.is_empty() {
-        return Ok((PushResult::new(outcomes), Some(view)));
+        return Ok(Attempt::finished(PushResult::new(outcomes), Some(view)));
     }
     validate_candidate_namespace(remote_refs, &edits).map_err(|reason| {
         CrabError::Protocol(format!(
@@ -354,11 +527,27 @@ async fn run_inner(
     if cancel.is_cancelled() {
         return Err(CrabError::Cancelled);
     }
+    // A multi-ref proof does not depend on the pack, so size it first: an
+    // oversized non-atomic push then splits before generating a pack it
+    // could not publish. One ref keeps the pack-assisted fast-forward proof.
+    let early_visibility = if edits.len() > 1 {
+        match prepare_visibility_section(&common_git_dir, &edits, &fast_forward_refs, None, cancel)
+            .await?
+        {
+            Ok(section) => Some(section),
+            Err(_) if splittable(config, specs) => return Ok(Attempt::ProofTooLarge(view)),
+            Err(limit) => return Err(limit.into()),
+        }
+    } else {
+        None
+    };
 
     if let Some(progress) = &config.progress {
         progress.begin_git_pack();
     }
-    let mut pack_refs = remote_refs.clone();
+    // Remote refs replace stale known values for the same names.
+    let mut pack_refs = known_refs.clone();
+    pack_refs.extend(remote_refs.clone());
     if !config.force_full_graph
         && updates.iter().any(|update| update.old_sha.is_none())
         && !pack_refs.contains_key(root.head())
@@ -507,26 +696,18 @@ async fn run_inner(
     }
 
     let staging_snapshot = capture_staging_snapshot(staging, &prepared.pointers)?;
-    // A shared graph can inspect a large physical history. Keep that blocking
-    // work off the async runtime so cancellation and lease supervision can run.
-    let visibility_git_dir = common_git_dir.clone();
-    let visibility_edits = edits.clone();
-    let visibility_fast_forwards = fast_forward_refs.clone();
-    let visibility_pack_objects = prepared.visibility_objects.clone();
-    let visibility_cancel = cancel.clone();
-    let visibility_delta = tokio::task::spawn_blocking(move || {
-        prepare_visibility_delta(
-            &visibility_git_dir,
-            &visibility_edits,
-            &visibility_fast_forwards,
-            visibility_pack_objects.as_deref(),
-            &visibility_cancel,
+    let visibility_section = match early_visibility {
+        Some(section) => section,
+        None => prepare_visibility_section(
+            &common_git_dir,
+            &edits,
+            &fast_forward_refs,
+            prepared.visibility_objects.clone(),
+            cancel,
         )
-    })
-    .await
-    .map_err(|error| {
-        CrabError::Internal(format!("Git visibility preparation worker failed: {error}"))
-    })??;
+        .await?
+        .map_err(CrabError::from)?,
+    };
     tracing::debug!(
         git_packs = prepared.packs.len(),
         pointers = prepared.pointers.len(),
@@ -549,6 +730,10 @@ async fn run_inner(
         .iter()
         .map(|edit| edit.ref_name().to_owned())
         .collect::<Vec<_>>();
+    let published = edits
+        .iter()
+        .filter_map(|edit| Some((edit.ref_name().to_owned(), edit.new_oid()?.to_owned())))
+        .collect::<BTreeMap<_, _>>();
     let changes_namespace = edits
         .iter()
         .any(|edit| edit.expected_old().is_none() != edit.new_oid().is_none());
@@ -635,10 +820,10 @@ async fn run_inner(
                     pointer_delta.encode_delta()?,
                 ));
             }
-            if let Some(visibility_delta) = visibility_delta {
+            if let Some(visibility_section) = visibility_section {
                 sections.push(crab_metadata::capsule_protocol::CapsuleSection::new(
                     crab_metadata::capsule_protocol::CapsuleSectionKind::VisibilityDelta,
-                    visibility_delta.encode()?,
+                    visibility_section,
                 ));
             }
             let capsule = crab_metadata::capsule_protocol::Capsule::build(
@@ -878,14 +1063,15 @@ async fn run_inner(
             Some(outcome) => PushResult::new(outcomes).with_active_active_commit(outcome),
             None => PushResult::new(outcomes),
         };
-        return Ok((
-            result.with_transfer_stats(PushTransferStats {
+        return Ok(Attempt::Finished {
+            result: result.with_transfer_stats(PushTransferStats {
                 xorbs_uploaded: xet_stats.xorbs_uploaded,
                 shards_uploaded: xet_stats.shards_uploaded,
                 xorb_bytes_uploaded: xet_stats.xorb_bytes_uploaded,
             }),
-            None,
-        ));
+            view: None,
+            published,
+        });
     }
     for ref_name in ref_names {
         outcomes.insert(
@@ -893,7 +1079,7 @@ async fn run_inner(
             RefPushOutcome::Rejected(PushRejectReason::StaleInfo),
         );
     }
-    Ok((PushResult::new(outcomes), None))
+    Ok(Attempt::finished(PushResult::new(outcomes), None))
 }
 
 fn capture_staging_snapshot(
@@ -1150,6 +1336,59 @@ fn prepare_visibility_delta(
             .map(Some)
             .map_err(Into::into)
     }
+}
+
+/// Prove and encode the edits' visibility delta off the async runtime.
+///
+/// A shared graph can inspect a large physical history, so this blocking work
+/// must not stall cancellation or lease supervision. The inner error is a
+/// proof over its byte or object bound, which a non-atomic push may split.
+async fn prepare_visibility_section(
+    git_dir: &Path,
+    edits: &[crab_metadata::capsule_protocol::CapsuleRefEdit],
+    fast_forward_refs: &BTreeSet<String>,
+    fast_forward_pack_objects: Option<Vec<gix_hash::ObjectId>>,
+    cancel: &CancellationToken,
+) -> Result<std::result::Result<Option<Bytes>, crab_metadata::error::MetadataError>> {
+    let git_dir = git_dir.to_owned();
+    let edits = edits.to_vec();
+    let fast_forward_refs = fast_forward_refs.clone();
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        let Some(delta) = prepare_visibility_delta(
+            &git_dir,
+            &edits,
+            &fast_forward_refs,
+            fast_forward_pack_objects.as_deref(),
+            &cancel,
+        )?
+        else {
+            return Ok(Ok(None));
+        };
+        match delta.encode() {
+            Ok(section) => Ok(Ok(Some(section))),
+            Err(limit @ crab_metadata::error::MetadataError::VisibilityProofLimit { .. }) => {
+                Ok(Err(limit))
+            }
+            Err(error) => Err(error.into()),
+        }
+    })
+    .await
+    .map_err(|error| {
+        CrabError::Internal(format!("Git visibility preparation worker failed: {error}"))
+    })?
+}
+
+/// Whether an oversized proof may publish its refs in smaller batches.
+///
+/// Atomic pushes, reviewed plans, protected sessions and replicated commits
+/// each promise one transaction, so they report the limit instead.
+fn splittable(config: &PushConfig, specs: &[PushSpec]) -> bool {
+    specs.len() > 1
+        && !config.atomic
+        && config.mirror_plan_id.is_none()
+        && config.protected_push.is_none()
+        && config.active_active_replication.is_none()
 }
 
 fn visibility_limit_error(ref_name: &str) -> CrabError {

@@ -48,6 +48,12 @@ Each transaction installs and verifies its pack before publishing its index and
 metadata. A failure stops new transactions, waits for active transactions to
 finish, and leaves the remote refs unchanged.
 
+A push also proves which objects each of its refs can read. When that proof
+exceeds its limit for a push of several refs, Crab publishes the refs in
+smaller batches, each committed on its own. If a later batch fails, the refs
+earlier batches published stay published and the rest are rejected. An
+`--atomic` push reports the limit instead.
+
 ## Verify publication
 
 Check the ref and repository closure after a successful push:
