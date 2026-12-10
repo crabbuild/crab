@@ -3457,8 +3457,22 @@ async fn fetch_capsule_constrained_pack(
         })
         .collect::<Result<Vec<_>>>()?;
     let full_depth = fetch_options.depth == Some(0);
+    // Classic `fetch` carries no haves. A shallow client's ordinary fetch
+    // offers its local tips, as protocol-v2 negotiation does; without them
+    // Git's walk past merges resends history the client already holds.
+    let shallow_negotiation = !existing_shallow.is_empty()
+        && fetch_options.depth.is_none()
+        && fetch_options.deepen_since.is_none()
+        && fetch_options.deepen_not.is_empty()
+        && !fetch_options.deepen_relative
+        && options.filter.is_none();
     let request = crab_read::UploadPackRequest {
         wants,
+        haves: if shallow_negotiation {
+            local_fetch_have_tips(&git_dir)?
+        } else {
+            Vec::new()
+        },
         shallow: (!full_depth)
             .then_some(existing_shallow.clone())
             .unwrap_or_default(),
@@ -3472,26 +3486,46 @@ async fn fetch_capsule_constrained_pack(
         deepen_relative: !full_depth && fetch_options.deepen_relative,
         include_tags: options.followtags,
         filter: options.filter.clone().unwrap_or_default(),
-        ..Default::default()
     };
     let repository = capsule_git_repository(&view, store, router, config, runtime, cancel).await?;
     let visibility = view.git_visibility_index().await?;
-    let plan =
-        crab_read::plan_upload_pack(&repository, &visibility, &visible_refs, &request, cancel)
+    let native =
+        crab_read::native_shallow_fetch(&repository, &visibility, &visible_refs, &request, cancel)
             .await?;
-    let pack =
-        if crab_remote_git::RemoteGitRepository::shares_generated_pack(plan.object_ids.len()) {
-            let authorization_digest =
-                visibility.authorization_digest_for_refs(visible_refs.iter().map(String::as_str));
-            let cache_key =
-                repository.generated_pack_cache_key(authorization_digest, &plan.object_ids, false);
-            repository
-                .generate_pack_cached(&plan.object_ids, cache_key, cancel)
-                .await
-        } else {
-            repository.generate_pack(&plan.object_ids, cancel).await
-        }
-        .map_err(CrabError::from)?;
+    let (pack, shallow, unshallow) = if let Some(selection) = native {
+        let pack = repository
+            .generate_shallow_fetch_pack(
+                &request.wants,
+                &selection.common_haves,
+                &selection.shallow,
+                &selection.included_tags,
+                cancel,
+            )
+            .await
+            .map_err(CrabError::from)?;
+        (pack, Vec::new(), Vec::new())
+    } else {
+        let plan =
+            crab_read::plan_upload_pack(&repository, &visibility, &visible_refs, &request, cancel)
+                .await?;
+        let pack =
+            if crab_remote_git::RemoteGitRepository::shares_generated_pack(plan.object_ids.len()) {
+                let authorization_digest = visibility
+                    .authorization_digest_for_refs(visible_refs.iter().map(String::as_str));
+                let cache_key = repository.generated_pack_cache_key(
+                    authorization_digest,
+                    &plan.object_ids,
+                    false,
+                );
+                repository
+                    .generate_pack_cached(&plan.object_ids, cache_key, cancel)
+                    .await
+            } else {
+                repository.generate_pack(&plan.object_ids, cancel).await
+            }
+            .map_err(CrabError::from)?;
+        (pack, plan.shallow, plan.unshallow)
+    };
     let pack_dir = git_dir.join("objects").join("pack");
     let _install_lock = crate::git::fetch::acquire_fetch_install_lock(&pack_dir).await?;
     let pack_kind = if options.filter.is_some() {
@@ -3525,10 +3559,10 @@ async fn fetch_capsule_constrained_pack(
             install_promisor_sidecar(&pack_dir, &canonical_name).await?;
         }
         let mut boundary = existing_shallow.into_iter().collect::<BTreeSet<_>>();
-        for oid in plan.unshallow {
+        for oid in unshallow {
             boundary.remove(&oid);
         }
-        boundary.extend(plan.shallow);
+        boundary.extend(shallow);
         if full_depth || boundary.is_empty() {
             crate::git::shallow::remove_shallow_file(&git_dir).await?;
         } else {
@@ -6054,6 +6088,256 @@ mod tests {
         assert_eq!(output, "ok\n\n");
         assert!(!full_git_dir.join("shallow").exists());
         assert!(git_object_exists(full_target.path(), &commits[0]));
+    }
+
+    /// Git cuts a shallow client's walk only at its own boundaries, so a merge
+    /// of a branch that forked behind the boundary carries that branch's
+    /// history. Only such escaping walks use the native producer, and both
+    /// fetch protocols must send exactly Git's history.
+    #[tokio::test]
+    async fn shallow_client_fetch_follows_merges_past_its_boundary() {
+        use std::io::Write as _;
+
+        let (source, store, router, commits, _tag) = capsule_history_fixture().await;
+        let boundary = commits.last().expect("history tip").clone();
+        let source_url = format!("file://{}", source.path().display());
+        let clients = (0..2)
+            .map(|_| tempfile::tempdir().expect("shallow client"))
+            .collect::<Vec<_>>();
+        for client in &clients {
+            run_git(
+                client.path(),
+                &[
+                    "clone",
+                    "-q",
+                    "--depth=1",
+                    "--branch=main",
+                    &source_url,
+                    ".",
+                ],
+            );
+        }
+
+        std::fs::write(source.path().join("linear.txt"), "linear\n").expect("write linear");
+        run_git(source.path(), &["add", "linear.txt"]);
+        run_git(source.path(), &["commit", "-q", "-m", "linear"]);
+        // Fork a side history behind the boundary, longer than the native
+        // producer's 1,024-commit walk budget.
+        let commit = "commit refs/heads/side\ncommitter Crab Test <crab@example.invalid> 1 +0000\ndata 4\nside\n";
+        let mut side_history = format!(
+            "{commit}from {}\nM 100644 inline side.txt\ndata 5\nside\n\n",
+            commits[0]
+        );
+        side_history.push_str(&format!("{commit}\n").repeat(1_100));
+        let mut import = std::process::Command::new("git")
+            .args(["fast-import", "--quiet"])
+            .current_dir(source.path())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn fast-import");
+        import
+            .stdin
+            .take()
+            .expect("fast-import stdin")
+            .write_all(side_history.as_bytes())
+            .expect("write side history");
+        assert!(import.wait().expect("fast-import").success());
+        run_git(
+            source.path(),
+            &["merge", "-q", "--no-ff", "-m", "merge side", "side"],
+        );
+        let revision = |name: &str| {
+            String::from_utf8(run_git(source.path(), &["rev-parse", name]))
+                .expect("oid is utf8")
+                .trim()
+                .to_owned()
+        };
+        let (linear, side, merge) = (revision("main^1"), revision("side"), revision("main"));
+        {
+            let git_dir = source.path().join(".git");
+            let _guard = GitEnvCwdGuard::set(source.path(), &git_dir, source.path());
+            let (result, _) = crate::git::capsule_push::run(
+                &PushConfig {
+                    git_dir: Some(git_dir),
+                    ..PushConfig::default()
+                },
+                &[PushSpec {
+                    force: false,
+                    src: "refs/heads/main".to_owned(),
+                    dst: "refs/heads/main".to_owned(),
+                }],
+                &store,
+                &router,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .expect("publish the merge");
+            assert!(result.all_ok());
+        }
+
+        let layout = crab_storage::StoreLayout::with_global_prefix(
+            store.as_storage().clone(),
+            router.repo_prefix().to_owned(),
+            router.global_prefix().to_owned(),
+        );
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let runtime = Arc::new(crab_remote_git::RemoteGitRuntime::default());
+        let view = crab_read::capsule_protocol::open_view(
+            &layout,
+            crab_read::capsule_protocol::CapsuleReadLimits {
+                max_capsule_bytes: 32 * 1024 * 1024,
+                max_frontier_bytes: 64 * 1024 * 1024,
+            },
+        )
+        .await
+        .expect("open capsule view");
+        let repository = view
+            .git_repository_from_store(
+                layout.clone(),
+                crab_remote_git::RepositoryIdentity::new("memory", router.repo_prefix(), 1)
+                    .expect("repository identity"),
+                Arc::clone(&runtime),
+                crab_read::upload_pack_repository_options().expect("upload-pack options"),
+                64 * 1024 * 1024,
+                &cancellation,
+                None,
+            )
+            .await
+            .expect("open capsule reader");
+        let visibility = view.git_visibility_index().await.expect("visibility proof");
+        let object_id = |hex: &str| gix_hash::ObjectId::from_hex(hex.as_bytes()).expect("oid");
+        let mut escapes = Vec::new();
+        for want in [&linear, &merge] {
+            let request = crab_read::UploadPackRequest {
+                wants: vec![object_id(want)],
+                haves: vec![object_id(&boundary)],
+                shallow: vec![object_id(&boundary)],
+                ..Default::default()
+            };
+            let native = crab_read::native_shallow_fetch(
+                &repository,
+                &visibility,
+                &["refs/heads/main".to_owned()],
+                &request,
+                &cancellation,
+            )
+            .await
+            .expect("classify the shallow walk");
+            escapes.push(native.is_some());
+        }
+        assert_eq!(escapes, [false, true], "only the merge leaves the boundary");
+
+        // Protocol v2, as Git negotiates it over stateless-connect.
+        let root = crab_write::capsule_protocol::open_root(&layout)
+            .await
+            .expect("pinned root");
+        let packet = |line: String| format!("{:04x}{line}", line.len() + 4);
+        let request = [
+            packet("command=fetch\n".to_owned()),
+            "0001".to_owned(),
+            packet(format!("want {merge}\n")),
+            packet(format!("have {boundary}\n")),
+            packet(format!("shallow {boundary}\n")),
+            packet("done\n".to_owned()),
+            "0000".to_owned(),
+        ]
+        .concat();
+        let mut output = Vec::new();
+        let result = crate::git::upload_pack_wire::serve(
+            &mut BufReader::new(Cursor::new(request.into_bytes())),
+            &mut output,
+            store.as_storage(),
+            router.repo_prefix(),
+            &[],
+            &crab_read::FetchAdmissionPolicy::default(),
+            false,
+            root,
+            &runtime,
+            &cancellation,
+        )
+        .await;
+        runtime.shutdown().await;
+        result.expect("protocol-v2 shallow fetch");
+        let (mut sections, mut pack, mut cursor) = (Vec::new(), Vec::new(), &output[1..]);
+        while cursor.len() >= 4 {
+            let length = usize::from_str_radix(
+                std::str::from_utf8(&cursor[..4]).expect("packet header"),
+                16,
+            )
+            .expect("packet length");
+            if length < 4 {
+                cursor = &cursor[4..];
+                continue;
+            }
+            let payload = &cursor[4..length];
+            match sections.last() {
+                Some(section) if section == b"packfile\n" => {
+                    assert_eq!(payload[0], 1, "pack data travels on sideband 1");
+                    pack.extend_from_slice(&payload[1..]);
+                }
+                _ => sections.push(payload.to_vec()),
+            }
+            cursor = &cursor[length..];
+        }
+        assert!(
+            !sections.iter().any(|section| section == b"shallow-info\n"),
+            "a non-deepening fetch keeps the client's boundary"
+        );
+        let mut index = std::process::Command::new("git")
+            .args(["index-pack", "--stdin"])
+            .current_dir(clients[0].path())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn git index-pack");
+        index
+            .stdin
+            .take()
+            .expect("index-pack stdin")
+            .write_all(&pack)
+            .expect("write the fetched pack");
+        assert!(index.wait().expect("git index-pack").success());
+
+        // Classic `fetch`, as Git drives it with protocol v0.
+        {
+            let git_dir = clients[1].path().join(".git");
+            let _guard = GitEnvCwdGuard::set(clients[1].path(), &git_dir, clients[1].path());
+            let input = format!("option followtags true\nfetch {merge} refs/heads/main\n\n");
+            let context = test_context(store.clone(), router.repo_prefix());
+            let (_, result) =
+                run_with_context(&input, context, tokio_util::sync::CancellationToken::new()).await;
+            result.expect("classic shallow fetch");
+        }
+
+        for client in &clients {
+            let client = client.path();
+            for (object, expected) in [
+                (&merge, true),
+                (&linear, true),
+                (&side, true),
+                (&commits[0], true),
+                (&commits[1], false),
+            ] {
+                assert_eq!(git_object_exists(client, object), expected, "{object}");
+            }
+            assert_eq!(
+                std::fs::read_to_string(client.join(".git/shallow")).expect("shallow file"),
+                format!("{boundary}\n")
+            );
+            run_git(client, &["update-ref", "HEAD", &merge]);
+            run_git(client, &["fsck", "--connectivity-only"]);
+        }
     }
 
     #[tokio::test]

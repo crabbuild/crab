@@ -2059,6 +2059,198 @@ fn shallow_closure_tags_are_complete(
         })
 }
 
+/// Commits Git's shallow walk may visit before local Git selection is cheaper.
+///
+/// The planner reads each response object from storage, while the native
+/// producer downloads the pinned inventory once. A walk that ends within this
+/// budget sends a small response; one that runs past it has usually escaped the
+/// client's boundaries through a merge of older history, and Git then sends
+/// history approaching the whole repository.
+const NATIVE_SHALLOW_FETCH_COMMITS: usize = 1_024;
+
+/// Negotiated inputs for an existing shallow client's non-deepening fetch.
+///
+/// Git walks every parent of the wanted history except at the client's
+/// boundaries, so merges of older branches reach history behind them.
+/// Callers generate the response with
+/// `RemoteGitRepository::generate_shallow_fetch_pack`.
+#[derive(Debug, Clone)]
+pub struct ShallowFetchSelection {
+    /// Visible haves, deduplicated in request order; their closures are excluded.
+    pub common_haves: Vec<ObjectId>,
+    /// The client's visible shallow boundaries.
+    pub shallow: Vec<ObjectId>,
+    /// Visible annotated tags that `include-tag` may add.
+    pub included_tags: Vec<crab_git::repack::ShallowFetchTag>,
+}
+
+/// Select Git's native shallow negotiation when its walk escapes the client.
+///
+/// Applies only to an unfiltered, non-deepening fetch with visible wants, a
+/// visible have and a visible shallow boundary. Returns `None`, keeping the
+/// object planner and its authorization errors, for other requests and when
+/// Git's commit walk ends within [`NATIVE_SHALLOW_FETCH_COMMITS`] commits.
+pub async fn native_shallow_fetch(
+    repository: &RemoteGitRepository,
+    visibility: &GitVisibilityIndex,
+    visible_ref_names: &[String],
+    request: &UploadPackRequest,
+    cancellation: &CancellationToken,
+) -> Result<Option<ShallowFetchSelection>> {
+    let Some(selection) = shallow_fetch_selection(
+        &repository.refs().entries,
+        visibility,
+        visible_ref_names,
+        request,
+    ) else {
+        return Ok(None);
+    };
+    let operation = repository
+        .operation(OperationKind::UploadPack, cancellation)
+        .await?;
+    let escapes = shallow_walk_escapes(&operation, &request.wants, &selection, cancellation).await;
+    let escapes = operation.finish(escapes).await?;
+    tracing::debug!(escapes, "classified shallow fetch commit walk");
+    Ok(escapes.then_some(selection))
+}
+
+/// Walk commits from `wants` the way Git's shallow walk would, until the
+/// budget runs out. The walk stops at haves and boundaries but not at their
+/// ancestors, so commits a deeper shallow client already holds may count.
+async fn shallow_walk_escapes(
+    operation: &OperationContext,
+    wants: &[ObjectId],
+    selection: &ShallowFetchSelection,
+    cancellation: &CancellationToken,
+) -> crab_remote_git::Result<bool> {
+    let haves = selection
+        .common_haves
+        .iter()
+        .copied()
+        .collect::<HashSet<_>>();
+    let boundaries = selection.shallow.iter().copied().collect::<HashSet<_>>();
+    let mut seen = wants.iter().copied().collect::<HashSet<_>>();
+    let mut queue = wants
+        .iter()
+        .copied()
+        .filter(|oid| !haves.contains(oid))
+        .collect::<VecDeque<_>>();
+    let mut commits = 0_usize;
+    while !queue.is_empty() {
+        if cancellation.is_cancelled() {
+            return Err(RemoteGitError::Cancelled);
+        }
+        let batch = queue
+            .drain(..queue.len().min(OBJECT_BATCH_SIZE))
+            .collect::<Vec<_>>();
+        for object in operation.read_objects(&batch).await? {
+            let next = match object.kind {
+                gix_object::Kind::Commit => {
+                    commits += 1;
+                    if commits > NATIVE_SHALLOW_FETCH_COMMITS {
+                        return Ok(true);
+                    }
+                    if boundaries.contains(&object.oid) {
+                        continue;
+                    }
+                    gix_object::CommitRef::from_bytes(&object.data, gix_hash::Kind::Sha1)
+                        .map_err(|_| RemoteGitError::Corrupt {
+                            stage: CorruptionStage::Commit,
+                        })?
+                        .parents()
+                        .collect()
+                }
+                gix_object::Kind::Tag => {
+                    let tag = gix_object::TagRef::from_bytes(&object.data, gix_hash::Kind::Sha1)
+                        .map_err(|_| RemoteGitError::Corrupt {
+                            stage: CorruptionStage::Tag,
+                        })?;
+                    vec![tag.target()]
+                }
+                _ => Vec::new(),
+            };
+            queue.extend(
+                next.into_iter()
+                    .filter(|oid| !haves.contains(oid) && seen.insert(*oid)),
+            );
+        }
+    }
+    Ok(false)
+}
+
+fn shallow_fetch_selection(
+    references: &[RepositoryRef],
+    visibility: &GitVisibilityIndex,
+    visible_ref_names: &[String],
+    request: &UploadPackRequest,
+) -> Option<ShallowFetchSelection> {
+    if request.wants.is_empty()
+        || request.haves.is_empty()
+        || request.shallow.is_empty()
+        || request.deepen.is_some()
+        || request.deepen_since.is_some()
+        || !request.deepen_not.is_empty()
+        || request.deepen_relative
+        || !matches!(request.filter, UploadPackFilter::None)
+    {
+        return None;
+    }
+    let visible = |oid: &ObjectId| {
+        <[u8; 20]>::try_from(oid.as_bytes()).is_ok_and(|oid| {
+            visibility.contains_for_refs(visible_ref_names.iter().map(String::as_str), &oid)
+        })
+    };
+    if !request.wants.iter().all(visible) {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let common_haves = request
+        .haves
+        .iter()
+        .copied()
+        .filter(|oid| visible(oid) && seen.insert(*oid))
+        .collect::<Vec<_>>();
+    // Visible wants reach only visible commits, so a boundary outside every
+    // visible closure cannot cut Git's walk.
+    let shallow = request
+        .shallow
+        .iter()
+        .copied()
+        .filter(visible)
+        .collect::<Vec<_>>();
+    if common_haves.is_empty() || shallow.is_empty() {
+        return None;
+    }
+    let visible_refs = visible_ref_names
+        .iter()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
+    let included_tags = if request.include_tags {
+        references
+            .iter()
+            .filter(|reference| {
+                reference.name.starts_with("refs/tags/")
+                    && visible_refs.contains(reference.name.as_str())
+            })
+            .filter_map(|reference| {
+                reference
+                    .peeled
+                    .map(|peeled| crab_git::repack::ShallowFetchTag {
+                        target: reference.target,
+                        peeled,
+                    })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Some(ShallowFetchSelection {
+        common_haves,
+        shallow,
+        included_tags,
+    })
+}
+
 async fn plan_from_visibility_source(
     references: &[RepositoryRef],
     visible_ref_names: &[String],
@@ -3325,6 +3517,159 @@ mod tests {
         ] {
             assert!(!shallow_closure_request_supported(&request));
         }
+    }
+
+    fn shallow_fetch(
+        references: &[RepositoryRef],
+        visible_ref_names: &[&str],
+        request: &UploadPackRequest,
+    ) -> Option<ShallowFetchSelection> {
+        let names = visible_ref_names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>();
+        shallow_fetch_selection(references, &visibility(), &names, request)
+    }
+
+    #[test]
+    fn shallow_fetch_selection_keeps_only_visible_negotiation_inputs() {
+        let request = UploadPackRequest {
+            wants: vec![oid('1')],
+            haves: vec![oid('3'), oid('2'), oid('3')],
+            shallow: vec![oid('2'), oid('3')],
+            ..UploadPackRequest::default()
+        };
+
+        let selection = shallow_fetch(&references(), &["refs/heads/main"], &request)
+            .expect("visible shallow negotiation");
+
+        assert_eq!(
+            (selection.common_haves, selection.shallow),
+            (vec![oid('3')], vec![oid('3')])
+        );
+    }
+
+    #[test]
+    fn shallow_fetch_selection_includes_only_visible_annotated_tags() {
+        let mut references = references();
+        for (name, target) in [("refs/tags/v1", '4'), ("refs/tags/hidden", '5')] {
+            references.push(RepositoryRef {
+                name: name.to_owned(),
+                target: oid(target),
+                peeled: Some(oid('1')),
+            });
+        }
+        let request = UploadPackRequest {
+            wants: vec![oid('1')],
+            haves: vec![oid('3')],
+            shallow: vec![oid('3')],
+            include_tags: true,
+            ..UploadPackRequest::default()
+        };
+
+        let selection = shallow_fetch(&references, &["refs/heads/main", "refs/tags/v1"], &request)
+            .expect("visible shallow negotiation");
+
+        assert_eq!(
+            selection
+                .included_tags
+                .iter()
+                .map(|tag| (tag.target, tag.peeled))
+                .collect::<Vec<_>>(),
+            vec![(oid('4'), oid('1'))]
+        );
+    }
+
+    #[test]
+    fn shallow_fetch_selection_leaves_other_requests_to_the_planner() {
+        let shallow_fetch_request = UploadPackRequest {
+            wants: vec![oid('1')],
+            haves: vec![oid('3')],
+            shallow: vec![oid('3')],
+            ..UploadPackRequest::default()
+        };
+        let cases = [
+            (
+                "not shallow",
+                UploadPackRequest {
+                    shallow: Vec::new(),
+                    ..shallow_fetch_request.clone()
+                },
+            ),
+            (
+                "no haves",
+                UploadPackRequest {
+                    haves: Vec::new(),
+                    ..shallow_fetch_request.clone()
+                },
+            ),
+            (
+                "deepen",
+                UploadPackRequest {
+                    deepen: Some(1),
+                    ..shallow_fetch_request.clone()
+                },
+            ),
+            (
+                "deepen-since",
+                UploadPackRequest {
+                    deepen_since: Some(1),
+                    ..shallow_fetch_request.clone()
+                },
+            ),
+            (
+                "deepen-not",
+                UploadPackRequest {
+                    deepen_not: vec!["refs/heads/main".to_owned()],
+                    ..shallow_fetch_request.clone()
+                },
+            ),
+            (
+                "deepen-relative",
+                UploadPackRequest {
+                    deepen_relative: true,
+                    ..shallow_fetch_request.clone()
+                },
+            ),
+            (
+                "filter",
+                UploadPackRequest {
+                    filter: UploadPackFilter::BlobNone,
+                    ..shallow_fetch_request.clone()
+                },
+            ),
+            (
+                "hidden want",
+                UploadPackRequest {
+                    wants: vec![oid('1'), oid('2')],
+                    ..shallow_fetch_request.clone()
+                },
+            ),
+            (
+                "only hidden haves",
+                UploadPackRequest {
+                    haves: vec![oid('2')],
+                    ..shallow_fetch_request.clone()
+                },
+            ),
+            (
+                "only hidden boundaries",
+                UploadPackRequest {
+                    shallow: vec![oid('2')],
+                    ..shallow_fetch_request.clone()
+                },
+            ),
+        ];
+
+        let selected = cases
+            .iter()
+            .filter(|(_, request)| {
+                shallow_fetch(&references(), &["refs/heads/main"], request).is_some()
+            })
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>();
+
+        assert!(selected.is_empty(), "selected: {selected:?}");
     }
 
     #[test]
