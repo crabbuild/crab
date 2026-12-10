@@ -16,7 +16,7 @@ fn writer_key(lease: &GcFenceLease) -> &str {
 #[tokio::test]
 async fn compact_ledger_release_preserves_a_sibling_claim() {
     let store = memory_store();
-    let first = writer::acquire(&store, "repo", TTL, "first".into())
+    let [first] = writer::acquire(&store, [("repo", "first".into())], TTL)
         .await
         .unwrap();
     let slot = |holder: &str| usize::from(blake3::hash(holder.as_bytes()).as_bytes()[0]) % 64;
@@ -24,7 +24,9 @@ async fn compact_ledger_release_preserves_a_sibling_claim() {
         .map(|index| format!("sibling-{index}"))
         .find(|holder| slot(holder) != slot("first") && slot(holder) / 8 == slot("first") / 8)
         .unwrap();
-    let second = writer::acquire(&store, "repo", TTL, sibling).await.unwrap();
+    let [second] = writer::acquire(&store, [("repo", sibling)], TTL)
+        .await
+        .unwrap();
     assert_eq!(writer_key(&first), writer_key(&second));
     first.release_committed_writer().await.unwrap();
     second.renew().await.unwrap();
@@ -76,7 +78,7 @@ pub(super) async fn expire(store: &Arc<dyn ObjectStore>, lease: &GcFenceLease, e
             store
                 .put(
                     &Path::from(path.as_str()),
-                    ledger.encode(path, &control).unwrap().into(),
+                    ledger.encode(path).unwrap().into(),
                 )
                 .await
                 .unwrap();
@@ -119,6 +121,30 @@ async fn writer_and_sweep_are_mutually_exclusive() {
     ));
     sweep.renew().await.unwrap();
     sweep.release().await.unwrap();
+}
+
+#[tokio::test]
+async fn paired_admission_releases_admitted_domains_when_another_refuses() {
+    let store = memory_store();
+    let mut full = Vec::new();
+    for _ in 0..GC_FENCE_MAX_WRITERS {
+        full.push(
+            GcFenceLease::acquire_writer(&store, "repo", TTL)
+                .await
+                .unwrap(),
+        );
+    }
+
+    let refused = GcFenceLease::acquire_writers(&store, ["global", "repo"], TTL).await;
+
+    assert!(matches!(
+        refused,
+        Err(CoordinationError::GcFenceHeld { sweep: false, .. })
+    ));
+    // A sweep is admitted only when no live writer holds a global slot.
+    GcFenceLease::acquire_sweep(&store, "global", TTL)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -454,7 +480,7 @@ async fn initialization_resumes_only_zero_ledgers() {
             store
                 .put(
                     &Path::from(key.as_str()),
-                    ledger.encode(&key, &control).unwrap().into(),
+                    ledger.encode(&key).unwrap().into(),
                 )
                 .await
                 .unwrap();

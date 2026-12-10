@@ -196,14 +196,7 @@ async fn retire_expired(
         }
         // Revoke the expired version before granting destructive admission.
         // A suspended old renewal must not succeed after this sweep's scan.
-        match update(
-            &inner.store,
-            &Path::from(key),
-            ledger.encode(key, control)?,
-            version,
-        )
-        .await
-        {
+        match update(&inner.store, &Path::from(key), ledger.encode(key)?, version).await {
             Ok(_) => return Ok(history),
             Err(error) if conditional_conflict(&error) => {
                 now = backend_unix_time(&inner.store, &Path::from(inner.path.as_str())).await?;

@@ -425,7 +425,7 @@ async fn inspection_validates_last_slot_and_refuses_unknown_incarnations_or_cont
                 store
                     .put(
                         &Path::from(last.as_str()),
-                        ledger.encode(&last, &control).unwrap().into(),
+                        ledger.encode(&last).unwrap().into(),
                     )
                     .await
                     .unwrap();
@@ -445,7 +445,7 @@ async fn inspection_validates_last_slot_and_refuses_unknown_incarnations_or_cont
                     store
                         .put(
                             &Path::from(key.as_str()),
-                            ledger.encode(&key, &control).unwrap().into(),
+                            ledger.encode(&key).unwrap().into(),
                         )
                         .await
                         .unwrap();
@@ -585,7 +585,7 @@ async fn inspection_uses_all_slot_history_and_rejects_unknown_push_payload_field
         store
             .put(
                 &Path::from(key.as_str()),
-                ledger.encode(&key, &control).unwrap().into(),
+                ledger.encode(&key).unwrap().into(),
             )
             .await
             .unwrap();

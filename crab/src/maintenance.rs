@@ -55,7 +55,7 @@ pub(crate) struct GcWriterLeases {
 }
 
 impl GcWriterLeases {
-    /// Acquire global content admission before repository admission.
+    /// Acquire global content and repository admission together, or neither.
     pub(crate) async fn acquire(
         store: &Store,
         global_domain: &str,
@@ -63,33 +63,21 @@ impl GcWriterLeases {
         cancel: &CancellationToken,
     ) -> Result<Self> {
         check_cancelled(cancel)?;
-        let global = GcFenceLease::acquire_writer(store.inner(), global_domain, GC_FENCE_TTL)
-            .await
-            .map_err(CrabError::from)?;
-        let global_heartbeat = GcFenceHeartbeat::spawn(&global, cancel.clone(), GC_FENCE_TTL / 3);
-        let repo = match GcFenceLease::acquire_writer(store.inner(), repo_domain, GC_FENCE_TTL)
-            .await
-            .map_err(CrabError::from)
-        {
-            Ok(repo) => repo,
-            Err(error) => {
-                global_heartbeat.stop().await;
-                let _ = global.release().await;
-                return Err(error);
-            }
+        let [global, repo] = GcFenceLease::acquire_writers(
+            store.inner(),
+            [global_domain, repo_domain],
+            GC_FENCE_TTL,
+        )
+        .await
+        .map_err(CrabError::from)?;
+        // Both domains must renew for the whole publication.
+        let renewing = |lease: GcFenceLease| GcFenceLeaseWithHeartbeat {
+            heartbeat: GcFenceHeartbeat::spawn(&lease, cancel.clone(), GC_FENCE_TTL / 3),
+            lease,
         };
-        let repo_heartbeat = GcFenceHeartbeat::spawn(&repo, cancel.clone(), GC_FENCE_TTL / 3);
-        // Keep the heartbeat handles alive by wrapping them in the private
-        // lease type below; both domains must renew for the whole publication.
         Ok(Self {
-            global: GcFenceLeaseWithHeartbeat {
-                lease: global,
-                heartbeat: global_heartbeat,
-            },
-            repo: GcFenceLeaseWithHeartbeat {
-                lease: repo,
-                heartbeat: repo_heartbeat,
-            },
+            global: renewing(global),
+            repo: renewing(repo),
             operation_cancel: cancel.clone(),
         })
     }
@@ -114,19 +102,29 @@ impl GcWriterLeases {
         }
     }
 
-    /// Stop both heartbeats and release repository before global admission.
+    /// Stop both heartbeats and release both admissions.
     pub(crate) async fn release(self) -> Result<()> {
+        self.release_with(false).await
+    }
+
+    /// Release after a committed publication rooted every object this writer uploaded.
+    ///
+    /// This skips the backend-clock check that keeps an expired claim
+    /// quarantined, so error and cancellation paths must use [`Self::release`].
+    pub(crate) async fn release_committed(self) -> Result<()> {
+        self.release_with(true).await
+    }
+
+    async fn release_with(self, committed: bool) -> Result<()> {
         let cancelled = self.operation_cancel.is_cancelled();
-        let repo_result = self.repo.release().await;
-        let global_result = self.global.release().await;
-        match repo_result {
-            Err(error) => Err(error),
-            Ok(()) => match global_result {
-                Err(error) => Err(error),
-                Ok(()) if cancelled => Err(CrabError::Cancelled),
-                Ok(()) => Ok(()),
-            },
+        let (repo_result, global_result) =
+            tokio::join!(self.repo.release(committed), self.global.release(committed));
+        repo_result?;
+        global_result?;
+        if cancelled {
+            return Err(CrabError::Cancelled);
         }
+        Ok(())
     }
 }
 
@@ -136,9 +134,14 @@ struct GcFenceLeaseWithHeartbeat {
 }
 
 impl GcFenceLeaseWithHeartbeat {
-    async fn release(self) -> Result<()> {
+    async fn release(self, committed: bool) -> Result<()> {
         self.heartbeat.stop().await;
-        self.lease.release().await.map_err(CrabError::from)
+        let released = if committed {
+            self.lease.release_committed_writer().await
+        } else {
+            self.lease.release().await
+        };
+        released.map_err(CrabError::from)
     }
 }
 
