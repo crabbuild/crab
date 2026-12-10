@@ -1,6 +1,6 @@
 //! Committed Git attributes selecting managed native pointer representations.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use bstr::ByteSlice;
@@ -120,6 +120,100 @@ pub fn managed_blobs(
     Ok(managed)
 }
 
+/// Collect native-pointer-shaped blobs at occurrences the given commits introduce.
+///
+/// `commits` must hold every commit a pushed pack's revision walk includes:
+/// those reachable from its tips but not from its excluded tips, which must be
+/// visible history. Visible history already satisfies literal intent: evidence
+/// is never admitted for visible content, and pushes reject literals at managed
+/// paths. An occurrence equal to its first parent's (same path, entry and
+/// committed attributes) adds nothing, so that pack carries only blobs read
+/// here. Old blobs that move or gain new attributes are read like new ones.
+/// `read` must verify object identities.
+pub fn introduced_pointer_blobs(
+    commits: &[ObjectId],
+    limits: GraphLimits,
+    read: &mut dyn FnMut(&ObjectId) -> Result<Option<BaseObject>, SourceError>,
+    cancelled: impl Fn() -> bool,
+) -> Result<BTreeMap<ObjectId, u64>, IntentError> {
+    let mut never = |_: &ObjectId, _: Kind| -> Result<bool, SourceError> { Ok(false) };
+    let mut walk = Walk {
+        limits,
+        read,
+        admitted: &mut never,
+        prune_trees: false,
+        cancelled,
+        steps: 0,
+        bytes: 0,
+    };
+    let mut pointers = BTreeMap::new();
+    let mut blobs = HashSet::new();
+    let mut trees = HashSet::new();
+    for commit in commits {
+        let (tree, parent) = walk.commit(*commit)?;
+        let previous = match parent {
+            Some(parent) => Some(walk.commit(parent)?.0),
+            None => None,
+        };
+        let mut pending = vec![(tree, previous)];
+        while let Some((tree, previous)) = pending.pop() {
+            // Changed attributes clear `previous`: an equal tree is unchanged.
+            if previous == Some(tree) || !trees.insert((tree, previous)) {
+                continue;
+            }
+            let current = walk.object(tree, Some(Kind::Tree))?;
+            let current = entries(tree, &current.data)?;
+            let prior = match previous {
+                Some(oid) => Some((oid, walk.object(oid, Some(Kind::Tree))?)),
+                None => None,
+            };
+            let prior = match &prior {
+                Some((oid, object)) => entries(*oid, &object.data)?,
+                None => Vec::new(),
+            };
+            let prior = prior
+                .into_iter()
+                .map(|entry| (entry.filename, entry))
+                .collect::<HashMap<_, _>>();
+            let attributes = b".gitattributes".as_bstr();
+            let identity =
+                |entry: &gix_object::tree::EntryRef<'_>| (entry.mode, entry.oid.to_owned());
+            // A changed attributes file can reclassify every path below it.
+            let changed = current
+                .iter()
+                .find(|entry| entry.filename == attributes)
+                .map(identity)
+                != prior.get(attributes).map(identity);
+            for entry in current {
+                walk.step()?;
+                let before = prior.get(entry.filename).filter(|_| !changed);
+                if before.is_some_and(|before| identity(before) == identity(&entry)) {
+                    continue;
+                }
+                let oid = entry.oid.to_owned();
+                if entry.mode.is_tree() {
+                    let before = before
+                        .filter(|before| before.mode.is_tree())
+                        .map(|before| before.oid.to_owned());
+                    pending.push((oid, before));
+                } else if !entry.mode.is_commit() && blobs.insert(oid) {
+                    let blob = walk.object(oid, Some(Kind::Blob))?;
+                    if matches!(crate::classify(&blob.data), crate::PointerKind::Crab(_)) {
+                        pointers.insert(oid, blob.data.len() as u64);
+                    }
+                }
+            }
+        }
+    }
+    Ok(pointers)
+}
+
+fn entries(oid: ObjectId, data: &[u8]) -> Result<Vec<gix_object::tree::EntryRef<'_>>, IntentError> {
+    gix_object::TreeRefIter::from_bytes(data, gix_hash::Kind::Sha1)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|source| IntentError::Decode { oid, source })
+}
+
 struct Walk<'a, C> {
     limits: GraphLimits,
     read: &'a mut dyn FnMut(&ObjectId) -> Result<Option<BaseObject>, SourceError>,
@@ -159,6 +253,13 @@ impl<C: Fn() -> bool> Walk<'_, C> {
             .filter(|n| *n <= self.limits.max_graph_steps)
             .ok_or(IntentError::Limit("graph steps"))?;
         Ok(())
+    }
+
+    fn commit(&mut self, oid: ObjectId) -> Result<(ObjectId, Option<ObjectId>), IntentError> {
+        let object = self.object(oid, Some(Kind::Commit))?;
+        let commit = gix_object::CommitRef::from_bytes(&object.data, gix_hash::Kind::Sha1)
+            .map_err(|source| IntentError::Decode { oid, source })?;
+        Ok((commit.tree(), commit.parents().next()))
     }
 
     fn object(&mut self, oid: ObjectId, kind: Option<Kind>) -> Result<BaseObject, IntentError> {

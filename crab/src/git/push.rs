@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1838,19 +1838,42 @@ pub(crate) fn enumerate_visibility_difference(
     exclude: Option<&str>,
     maximum: usize,
 ) -> Result<Option<Vec<String>>> {
-    let mut command = crab_git::raw_object_command(git_dir);
+    let mut revisions = vec![include.to_owned()];
+    revisions.extend(exclude.map(|exclude| format!("^{exclude}")));
     // Visibility needs only object IDs. Optional pathname hints are ambiguous
     // and can make the text reader reject otherwise valid raw Git paths.
+    list_revisions(
+        git_dir,
+        &["--objects", "--no-object-names"],
+        &revisions,
+        maximum,
+    )
+}
+
+/// List sorted unique object IDs that `git rev-list` prints for `revisions`.
+///
+/// Revisions go through standard input, so long exclusion lists cannot exceed
+/// argument limits. Returns `None` past `maximum` objects or when a named
+/// object is missing.
+pub(crate) fn list_revisions(
+    git_dir: &Path,
+    arguments: &[&str],
+    revisions: &[String],
+    maximum: usize,
+) -> Result<Option<Vec<String>>> {
+    let mut command = crab_git::raw_object_command(git_dir);
     command
-        .args(["rev-list", "--objects", "--no-object-names"])
-        .arg(include);
-    if let Some(exclude) = exclude {
-        command.arg("--not").arg(exclude);
-    }
-    command
+        .arg("rev-list")
+        .args(arguments)
+        .arg("--stdin")
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = command.spawn().map_err(CrabError::Io)?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| CrabError::Internal("git rev-list stdin unavailable".to_owned()))?;
     let stdout = child
         .stdout
         .take()
@@ -1866,6 +1889,15 @@ pub(crate) fn enumerate_visibility_difference(
             .read_to_end(&mut bytes);
         bytes
     });
+    // rev-list reads every revision before it prints. A partial list would
+    // silently drop tips, so a write failure decides the result unless Git
+    // already failed on an earlier revision.
+    let mut writer = std::io::BufWriter::new(stdin);
+    let written = revisions
+        .iter()
+        .try_for_each(|revision| writeln!(writer, "{revision}"))
+        .and_then(|()| writer.flush());
+    drop(writer);
 
     let mut objects = Vec::new();
     let mut exceeded = false;
@@ -1888,7 +1920,7 @@ pub(crate) fn enumerate_visibility_difference(
             Ok(oid) => oid,
             Err(error) => {
                 operation_error = Some(CrabError::Internal(format!(
-                    "git rev-list returned invalid visibility object id: {error}"
+                    "git rev-list returned an invalid object id: {error}"
                 )));
                 let _ = child.kill();
                 break;
@@ -1912,9 +1944,10 @@ pub(crate) fn enumerate_visibility_difference(
             return Ok(None);
         }
         return Err(CrabError::Internal(format!(
-            "git rev-list failed while building visibility evidence: {stderr}"
+            "git rev-list failed: {stderr}"
         )));
     }
+    written.map_err(CrabError::Io)?;
     objects.sort_unstable();
     objects.dedup();
     Ok(Some(objects))

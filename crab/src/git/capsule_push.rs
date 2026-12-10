@@ -377,6 +377,9 @@ async fn run_inner(
         .await?;
         pack_refs.extend(published_base.refs().clone());
     }
+    // Candidate discovery and the pushed pack must share one boundary: blobs
+    // outside the probed history may otherwise enter the pack unclassified.
+    let excluded_tips = pack_exclusions(&common_git_dir, &pack_refs, config.force_full_graph)?;
     let shallow = gix_shallow::read(&common_git_dir.join("shallow"))
         .map_err(std::io::Error::other)?
         .map(|oids| oids.into_iter().collect::<Vec<_>>())
@@ -384,9 +387,15 @@ async fn run_inner(
     let candidates = if shallow.is_empty() {
         let candidate_git_dir = common_git_dir.clone();
         let candidate_updates = updates.clone();
+        let candidate_excluded = excluded_tips.clone().unwrap_or_default();
         let candidate_cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
-            incoming_native_candidates(&candidate_git_dir, &candidate_updates, &candidate_cancel)
+            incoming_native_candidates(
+                &candidate_git_dir,
+                &candidate_updates,
+                &candidate_excluded,
+                &candidate_cancel,
+            )
         })
         .await
         .map_err(std::io::Error::other)??
@@ -464,9 +473,9 @@ async fn run_inner(
     let prepared = prepare_git_packs(
         &common_git_dir,
         &pack_refs,
+        excluded_tips.as_deref(),
         &updates,
         config.receive_max_input_size,
-        config.force_full_graph,
         &literals,
     )
     .await?;
@@ -1245,32 +1254,25 @@ fn validate_candidate_namespace(
 async fn prepare_git_packs(
     git_dir: &Path,
     remote_refs: &BTreeMap<String, String>,
+    excluded_tips: Option<&[String]>,
     updates: &[RefUpdate],
     max_input_size: u64,
-    force_full_graph: bool,
     literals: &BTreeMap<String, u64>,
 ) -> Result<PreparedGitPush> {
     if updates.is_empty() {
         return Ok(PreparedGitPush::default());
     }
-    let excluded_tips = if force_full_graph {
-        None
-    } else {
-        Some(locally_available_remote_tips(git_dir, remote_refs)?)
-    };
-    let pack_is_exact_visibility_delta = if !force_full_graph
+    let pack_is_exact_visibility_delta = if let Some(tips) = excluded_tips
         && let [update] = updates
         && !update.force
         && let Some(old_sha) = update.old_sha.as_ref()
         && remote_refs.get(&update.ref_name) == Some(old_sha)
     {
-        excluded_tips
-            .as_ref()
-            .is_some_and(|tips| tips.contains(old_sha) && tips.iter().all(|tip| tip == old_sha))
+        tips.contains(old_sha) && tips.iter().all(|tip| tip == old_sha)
     } else {
         false
     };
-    let exclusions = excluded_tips.as_deref().map(RemotePackExclusions::RefTips);
+    let exclusions = excluded_tips.map(RemotePackExclusions::RefTips);
     let generated = generate_push_pack_files_with_exclusions(
         updates,
         exclusions,
@@ -1384,19 +1386,26 @@ async fn prepare_generated_git_packs(
     })
 }
 
-fn locally_available_remote_tips(
+/// Remote tips bounding the pushed pack, or `None` when the full graph is sent.
+fn pack_exclusions(
     git_dir: &Path,
     remote_refs: &BTreeMap<String, String>,
-) -> Result<Vec<String>> {
+    force_full_graph: bool,
+) -> Result<Option<Vec<String>>> {
+    if force_full_graph {
+        return Ok(None);
+    }
     let objects = gix_odb::at(git_dir.join("objects")).map_err(|error| {
         CrabError::Internal(format!("failed to open local Git object database: {error}"))
     })?;
-    Ok(remote_refs
-        .values()
-        .filter_map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()).ok())
-        .filter(|oid| objects.exists(oid))
-        .map(|oid| oid.to_string())
-        .collect())
+    Ok(Some(
+        remote_refs
+            .values()
+            .filter_map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()).ok())
+            .filter(|oid| objects.exists(oid))
+            .map(|oid| oid.to_string())
+            .collect(),
+    ))
 }
 
 #[derive(Default)]
@@ -1538,40 +1547,41 @@ fn inspect_generated_part(
     Ok(inventory)
 }
 
-// Absence is a bounded local optimization; larger or incomplete histories still
-// use complete captured catalog authority instead of expanding push memory.
-// The caller excludes canonical shallow histories before starting this probe.
+#[derive(Debug, thiserror::Error)]
+#[error("local Git object exceeds the native candidate probe bound")]
+struct OversizedProbeObject;
+
+// Literal evidence classifies native-pointer-shaped blobs. A pack bounded by
+// `excluded` carries only blobs at occurrences its new commits introduce, so
+// their absence skips catalog capture. Larger or incomplete histories still use
+// complete captured catalog authority. The caller excludes canonical shallow
+// histories before starting this probe.
 fn incoming_native_candidates(
     git_dir: &Path,
     updates: &[RefUpdate],
+    excluded: &[String],
     cancel: &CancellationToken,
 ) -> Result<Option<BTreeMap<String, u64>>> {
+    if updates.is_empty() {
+        return Ok(Some(BTreeMap::new()));
+    }
     let maximum =
         usize::try_from(crab_metadata::git_visibility::MAX_SYNCHRONOUS_GIT_VISIBILITY_OBJECTS)
             .map_err(|_| {
                 CrabError::Internal("Git visibility limit does not fit usize".to_owned())
             })?;
-    let roots = updates
+    // A tag naming a tree or blob does not peel to a commit; Git's refusal
+    // sends that push to catalog capture, as it has no first parent to compare.
+    let revisions = updates
         .iter()
-        .map(|update| update.new_sha.as_str())
-        .collect::<BTreeSet<_>>();
-    let mut objects = BTreeSet::new();
-    let mut remaining_objects = maximum;
-    for root in roots {
-        check_cancelled(cancel)?;
-        if remaining_objects == 0 {
-            return Ok(None);
-        }
-        let Some(closure) =
-            super::push::enumerate_visibility_difference(git_dir, root, None, remaining_objects)?
-        else {
-            return Ok(None);
-        };
-        remaining_objects -= closure.len();
-        objects.extend(closure);
-    }
-    let objects = objects
-        .into_iter()
+        .map(|update| format!("{}^{{commit}}", update.new_sha))
+        .chain(excluded.iter().map(|tip| format!("^{tip}")))
+        .collect::<Vec<_>>();
+    let Some(commits) = super::push::list_revisions(git_dir, &[], &revisions, maximum)? else {
+        return Ok(None);
+    };
+    let commits = commits
+        .iter()
         .map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()).map_err(std::io::Error::other))
         .collect::<std::io::Result<Vec<_>>>()?;
     let database = gix_odb::at_opts(
@@ -1583,48 +1593,54 @@ fn incoming_native_candidates(
         },
     )
     .map_err(std::io::Error::other)?;
-    let mut candidates = BTreeMap::new();
-    let mut remaining = LOCAL_OBJECT_ALLOCATION_BYTES as u64;
     let mut buffer = Vec::new();
-    for oid in objects {
-        check_cancelled(cancel)?;
-        let missing = || CrabError::CorruptObject {
-            path: oid.to_string(),
-            reason: "incoming Git closure object is missing".to_owned(),
-        };
-        let header = database
-            .try_header(&oid)
-            .map_err(std::io::Error::other)?
-            .ok_or_else(missing)?;
-        if header.size > remaining {
-            return Ok(None);
-        }
-        let object = database
-            .try_find(&oid, &mut buffer)
-            .map_err(std::io::Error::other)?
-            .ok_or_else(missing)?;
-        if object.data.len() as u64 != header.size || object.kind != header.kind {
-            return Err(CrabError::CorruptObject {
-                path: oid.to_string(),
-                reason: "incoming Git object changed during inspection".to_owned(),
-            });
-        }
-        // A header alone cannot prove absence: corrupt excluded trees can hide
-        // a retained literal, and corrupt excluded blobs can fake a large size.
-        object
-            .verify_checksum(&oid)
-            .map_err(std::io::Error::other)?;
-        remaining -= header.size;
-        if object.kind == gix_object::Kind::Blob
-            && matches!(
-                crab_git::classify(object.data),
-                crab_git::PointerKind::Crab(_)
-            )
+    let introduced = crab_git::pointer_intent::introduced_pointer_blobs(
+        &commits,
+        crab_git::receive_plan::GraphLimits {
+            max_ref_updates: updates.len(),
+            max_graph_steps: maximum,
+            max_object_bytes: LOCAL_OBJECT_ALLOCATION_BYTES,
+            max_read_bytes: LOCAL_OBJECT_ALLOCATION_BYTES as u64,
+        },
+        &mut |oid| {
+            let Some(header) = database.try_header(oid)? else {
+                return Ok(None);
+            };
+            if header.size > LOCAL_OBJECT_ALLOCATION_BYTES as u64 {
+                return Err(Box::new(OversizedProbeObject));
+            }
+            let Some(object) = database.try_find(oid, &mut buffer)? else {
+                return Ok(None);
+            };
+            // A header alone cannot prove absence: corrupt trees can hide a
+            // retained literal, and corrupt blobs can fake a large size.
+            object.verify_checksum(oid)?;
+            Ok(Some(crab_git::incoming_pack::BaseObject {
+                kind: object.kind,
+                data: object.data.to_vec(),
+            }))
+        },
+        || cancel.is_cancelled(),
+    );
+    match introduced {
+        Ok(pointers) => Ok(Some(
+            pointers
+                .into_iter()
+                .map(|(oid, size)| (oid.to_string(), size))
+                .collect(),
+        )),
+        Err(
+            crab_git::pointer_intent::IntentError::Limit(_)
+            | crab_git::pointer_intent::IntentError::Missing(_),
+        ) => Ok(None),
+        Err(crab_git::pointer_intent::IntentError::Source { source, .. })
+            if source.is::<OversizedProbeObject>() =>
         {
-            candidates.insert(oid.to_string(), header.size);
+            Ok(None)
         }
+        Err(crab_git::pointer_intent::IntentError::Cancelled) => Err(CrabError::Cancelled),
+        Err(error) => Err(std::io::Error::other(error).into()),
     }
-    Ok(Some(candidates))
 }
 
 fn verify_literal_intent(
