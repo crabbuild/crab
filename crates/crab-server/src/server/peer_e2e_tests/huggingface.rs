@@ -243,7 +243,8 @@ async fn rustfs_hub_clients_operate_through_https_and_repository_handoff() {
         .timeout(Duration::from_secs(45))
         .build()
         .unwrap();
-    let first = fixture.start(&fixture.first).await;
+    let large = std::env::var_os("CRAB_HF_TEST_LARGE").is_some_and(|value| value == "1");
+    let mut first = fixture.start(&fixture.first).await;
     let public = &fixture.first.origin;
     run(fixture
         .command(&fixture.first)
@@ -314,6 +315,23 @@ async fn rustfs_hub_clients_operate_through_https_and_repository_handoff() {
         .unwrap()
         .error_for_status()
         .unwrap();
+    let mut large_repositories = Vec::new();
+    if large {
+        // The serving replica is alone when it initializes both Repository Cells.
+        for (name, kind) in [("large-checkpoint", "model"), ("large-parquet", "dataset")] {
+            client
+                .post(format!("{a}/api/repos/create"))
+                .bearer_auth(&token)
+                .json(&json!({"name":name,"type":kind,"visibility":"private"}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            large_repositories
+                .push(repository_cell(&fixture, &fixture.first, &format!("alice/{name}")).await);
+        }
+    }
     let second = fixture.start(&fixture.second).await;
 
     let info = format!("{b}/api/models/{org}");
@@ -508,7 +526,18 @@ async fn rustfs_hub_clients_operate_through_https_and_repository_handoff() {
 
     client_phase("legacy", &endpoint, &token, &ca, fixture.local.path()).await;
     client_phase("applications", &endpoint, &token, &ca, fixture.local.path()).await;
-    let large = std::env::var_os("CRAB_HF_TEST_LARGE").is_some_and(|value| value == "1");
+    if large {
+        large_through_owner_stop(
+            &fixture,
+            &endpoint,
+            &token,
+            &ca,
+            first,
+            large_repositories.try_into().unwrap(),
+        )
+        .await;
+        first = fixture.start(&fixture.first).await;
+    }
 
     let refresh = format!("/api/models/{org}/xet-read-token/main");
     let before: Value = client
@@ -536,23 +565,6 @@ async fn rustfs_hub_clients_operate_through_https_and_repository_handoff() {
         .unwrap();
     assert!(after["exp"].as_u64().unwrap() > before["exp"].as_u64().unwrap());
     assert_ne!(after["accessToken"], before["accessToken"]);
-    let mut large_repositories = Vec::new();
-    if large {
-        // The serving replica is alone when it initializes both Repository Cells.
-        for (name, kind) in [("large-checkpoint", "model"), ("large-parquet", "dataset")] {
-            client
-                .post(format!("{b}/api/repos/create"))
-                .bearer_auth(&token)
-                .json(&json!({"name":name,"type":kind,"visibility":"private"}))
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap();
-            large_repositories
-                .push(repository_cell(&fixture, &fixture.second, &format!("alice/{name}")).await);
-        }
-    }
     let restarted = fixture.start(&fixture.first).await;
     client
         .get(format!("{a}{refresh}"))
@@ -690,20 +702,7 @@ async fn rustfs_hub_clients_operate_through_https_and_repository_handoff() {
             .status(),
         StatusCode::FORBIDDEN
     );
-    if large {
-        let (_, fresh) = second_browser.token().await;
-        large_through_owner_stop(
-            &fixture,
-            &endpoint,
-            &fresh,
-            &ca,
-            second,
-            large_repositories.try_into().unwrap(),
-        )
-        .await;
-    } else {
-        stop(second).await;
-    }
+    stop(second).await;
     stop(restarted).await;
     proxy.kill().await.unwrap();
 }
@@ -781,8 +780,8 @@ async fn large_through_owner_stop(
     let storage = crate::storage_root::StorageRoot::build(&config.storage).unwrap();
     let mut staged = [false; 2];
     let mut next_probe = Instant::now();
-    let first = metrics_request(fixture, &fixture.first);
-    let second = metrics_request(fixture, &fixture.second);
+    let survivor_metrics = metrics_request(fixture, &fixture.second);
+    let owner_metrics = metrics_request(fixture, &fixture.first);
     let mut surviving_peak = 0;
     let mut owner_peak = 0;
     let mut surviving_reserved = 0;
@@ -801,15 +800,15 @@ async fn large_through_owner_stop(
                 }
                 () = tokio::time::sleep(Duration::from_millis(150)) => {}
             }
-            let first = pressure(&first).await;
-            surviving_peak = surviving_peak.max(first.rss);
-            unconfirmed_samples += usize::from(!first.confirmed);
-            surviving_reserved = surviving_reserved.max(first.reserved);
+            let survivor = pressure(&survivor_metrics).await;
+            surviving_peak = surviving_peak.max(survivor.rss);
+            unconfirmed_samples += usize::from(!survivor.confirmed);
+            surviving_reserved = surviving_reserved.max(survivor.reserved);
             if !killed {
-                let second = pressure(&second).await;
-                owner_peak = owner_peak.max(second.rss);
-                owner_reserved = owner_reserved.max(second.reserved);
-                if second.reserved > 0 && Instant::now() >= next_probe {
+                let owner_load = pressure(&owner_metrics).await;
+                owner_peak = owner_peak.max(owner_load.rss);
+                owner_reserved = owner_reserved.max(owner_load.reserved);
+                if owner_load.reserved > 0 && Instant::now() >= next_probe {
                     for (id, seen) in repositories.into_iter().zip(&mut staged) {
                         if !*seen {
                             *seen = crate::huggingface::has_staged_xorb(&storage, id).await;
@@ -819,11 +818,11 @@ async fn large_through_owner_stop(
                 }
                 // Both uploads must have durably reached CAS. A proxy replica
                 // may use no Hub reservation because writes run on the owner.
-                if second.reserved > 0 && staged == [true, true] {
+                if owner_load.reserved > 0 && staged == [true, true] {
                     assert!(owner.try_wait().unwrap().is_none());
                     owner.kill().await.unwrap();
                     assert!(owner.wait().await.unwrap().signal().is_some());
-                    eprintln!("Hub write capacity bytes={} (owner) {} (survivor)", second.budget, first.budget);
+                    eprintln!("Hub write capacity bytes={} (owner) {} (survivor)", owner_load.budget, survivor.budget);
                     eprintln!(
                         "Stopped the Repository Cell owner after both transfers staged Xet data at {} ms",
                         started.elapsed().as_millis(),
