@@ -179,19 +179,25 @@ impl UploadPackVisibilityProof {
                 visibility.authorization_digest_for_refs(refs.iter().map(String::as_str))
             }
 
-            Self::TipBound { .. } => {
-                let mut names = refs.iter().map(String::as_str).collect::<Vec<_>>();
-                names.sort_unstable();
-                let mut digest = blake3::Hasher::new();
-                digest.update(b"crab.upload-pack.tip-bound.v1\0");
-                for name in names {
-                    digest.update(&(name.len() as u64).to_be_bytes());
-                    digest.update(name.as_bytes());
-                }
-                *digest.finalize().as_bytes()
-            }
+            Self::TipBound { .. } => tip_bound_authorization_digest(refs),
         }
     }
+}
+
+/// Bind cached responses to the visible ref names of one pinned snapshot.
+///
+/// The snapshot pins every ref target, so callers with equal visible names see
+/// equal object closures from advertised tips without materializing them.
+pub(crate) fn tip_bound_authorization_digest(refs: &[String]) -> [u8; 32] {
+    let mut names = refs.iter().map(String::as_str).collect::<Vec<_>>();
+    names.sort_unstable();
+    let mut digest = blake3::Hasher::new();
+    digest.update(b"crab.upload-pack.tip-bound.v1\0");
+    for name in names {
+        digest.update(&(name.len() as u64).to_be_bytes());
+        digest.update(name.as_bytes());
+    }
+    *digest.finalize().as_bytes()
 }
 
 impl crab_remote_git::GeneratedPackLeaseProvider for ObjectStoreGeneratedPackLeaseProvider {
@@ -1560,9 +1566,10 @@ async fn write_preplanned_cached_fetch_response<W: AsyncWrite + Unpin>(
             }
         }
         .map_err(CrabError::from)?;
-        if !plan.shallow.is_empty() || !plan.unshallow.is_empty() {
+        // Only a fresh depth clone may declare a boundary, and it has none to lift.
+        if !plan.unshallow.is_empty() || (request.deepen.is_none() && !plan.shallow.is_empty()) {
             return Err(CrabError::Internal(
-                "non-deepening shallow fetch unexpectedly changed shallow boundaries".to_owned(),
+                "preplanned fetch unexpectedly changed shallow boundaries".to_owned(),
             ));
         }
         tracing::info!(
@@ -1580,6 +1587,7 @@ async fn write_preplanned_cached_fetch_response<W: AsyncWrite + Unpin>(
         repository
             .generate_pack(&plan.object_ids, cancellation)
             .await
+            .map(|pack| pack.with_shallow_boundary(plan.shallow))
             .map_err(CrabError::from)
     };
     let pack = match repository
@@ -1602,6 +1610,14 @@ async fn write_preplanned_cached_fetch_response<W: AsyncWrite + Unpin>(
             write_data(writer, line.as_bytes(), cancellation).await?;
         }
         write_data(writer, b"ready\n", cancellation).await?;
+        write_delimiter(writer, cancellation).await?;
+    }
+    if !pack.shallow_boundary().is_empty() {
+        write_data(writer, b"shallow-info\n", cancellation).await?;
+        for oid in pack.shallow_boundary() {
+            let line = format!("shallow {oid}\n");
+            write_data(writer, line.as_bytes(), cancellation).await?;
+        }
         write_delimiter(writer, cancellation).await?;
     }
     write_data(writer, b"packfile\n", cancellation).await?;
@@ -1661,7 +1677,7 @@ async fn write_fetch_response<W: AsyncWrite + Unpin>(
         include_tags: request.include_tags,
         filter: request.filter.clone(),
     };
-    if request_pack_preplanning_cache_eligible(request) {
+    if request_pack_preplanning_cache_eligible(request, repository.shares_generated_responses()) {
         return write_preplanned_cached_fetch_response(
             writer,
             repository,
@@ -1839,10 +1855,16 @@ async fn write_fetch_response<W: AsyncWrite + Unpin>(
         .map_err(CrabError::from)
 }
 
-fn request_pack_preplanning_cache_eligible(request: &FetchRequest) -> bool {
-    !request.haves.is_empty()
-        && !request.shallow.is_empty()
-        && request.deepen.is_none()
+fn request_pack_preplanning_cache_eligible(request: &FetchRequest, shares_responses: bool) -> bool {
+    // A shallow client's ordinary fetch, or a fresh depth clone whose new
+    // boundary travels with the cached pack.
+    let shallow_fetch =
+        !request.haves.is_empty() && !request.shallow.is_empty() && request.deepen.is_none();
+    let shallow_clone = shares_responses
+        && request.haves.is_empty()
+        && request.shallow.is_empty()
+        && request.deepen.is_some();
+    (shallow_fetch || shallow_clone)
         && request.deepen_since.is_none()
         && request.deepen_not.is_empty()
         && !request.deepen_relative

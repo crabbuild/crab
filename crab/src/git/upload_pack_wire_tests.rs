@@ -183,7 +183,7 @@ fn preplanned_pack_request_digest_binds_shallow_incremental_negotiation() {
         thin_pack: true,
         ..FetchRequest::default()
     };
-    assert!(request_pack_preplanning_cache_eligible(&request));
+    assert!(request_pack_preplanning_cache_eligible(&request, true));
 
     let digest = preplanned_pack_request_digest(&request);
     let mut changed = request.clone();
@@ -197,10 +197,10 @@ fn preplanned_pack_request_digest_binds_shallow_incremental_negotiation() {
     assert_ne!(digest, preplanned_pack_request_digest(&changed));
     changed = request.clone();
     changed.deepen = Some(1);
-    assert!(!request_pack_preplanning_cache_eligible(&changed));
+    assert!(!request_pack_preplanning_cache_eligible(&changed, true));
     changed = request;
     changed.filter = UploadPackFilter::BlobNone;
-    assert!(!request_pack_preplanning_cache_eligible(&changed));
+    assert!(!request_pack_preplanning_cache_eligible(&changed, true));
     let changed = FetchRequest {
         wants: vec![second],
         haves: vec![first],
@@ -208,7 +208,40 @@ fn preplanned_pack_request_digest_binds_shallow_incremental_negotiation() {
         include_tags: true,
         ..FetchRequest::default()
     };
-    assert!(request_pack_preplanning_cache_eligible(&changed));
+    assert!(request_pack_preplanning_cache_eligible(&changed, true));
+}
+
+#[test]
+fn only_fresh_unconstrained_depth_clones_share_a_request_plan() {
+    let tip = ObjectId::from_hex(b"2222222222222222222222222222222222222222").expect("object ID");
+    let clone = FetchRequest {
+        wants: vec![tip],
+        deepen: Some(1),
+        ..FetchRequest::default()
+    };
+    assert!(request_pack_preplanning_cache_eligible(&clone, true));
+
+    for changed in [
+        FetchRequest {
+            haves: vec![tip],
+            ..clone.clone()
+        },
+        FetchRequest {
+            shallow: vec![tip],
+            ..clone.clone()
+        },
+        FetchRequest {
+            deepen_relative: true,
+            ..clone.clone()
+        },
+        FetchRequest {
+            filter: UploadPackFilter::BlobNone,
+            ..clone.clone()
+        },
+    ] {
+        assert!(!request_pack_preplanning_cache_eligible(&changed, true));
+    }
+    assert!(!request_pack_preplanning_cache_eligible(&clone, false));
 }
 
 #[test]
