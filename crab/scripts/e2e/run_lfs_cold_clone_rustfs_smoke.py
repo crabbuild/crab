@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 
-from run_mirror_receipt_rustfs_smoke import MarkerProxy, RUNNER
+from run_mirror_receipt_rustfs_smoke import MarkerProxy, RUNNER, local_rustfs_upstream
 
 
 def probe_broken_output(command):
@@ -145,9 +145,8 @@ def run(smoke, proxy):
 
 def main():
     args = RUNNER.parse_args()
-    if args.endpoint_url != "http://127.0.0.1:9000":
-        raise RuntimeError("this scoped fault qualification requires local RustFS")
     proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LfsReadProxy)
+    proxy.upstream = local_rustfs_upstream(args.endpoint_url)
     proxy.marker_prefix = "/unarmed/"
     proxy.deny_lfs = False
     proxy.denied_reads = []

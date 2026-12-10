@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import threading
+from urllib.parse import urlsplit
 
 
 SPEC = importlib.util.spec_from_file_location(
@@ -22,6 +23,18 @@ SPEC = importlib.util.spec_from_file_location(
 )
 RUNNER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RUNNER)
+
+
+def local_rustfs_upstream(endpoint_url):
+    """Return the loopback RustFS address that fault proxies forward to.
+
+    Fault injection must stay on a disposable local store; any port works, so
+    runs can share the host with another RustFS.
+    """
+    endpoint = urlsplit(endpoint_url)
+    if endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        raise RuntimeError("this isolated qualification requires a loopback RustFS endpoint")
+    return endpoint.hostname, endpoint.port or 80
 
 
 class MarkerProxy(http.server.BaseHTTPRequestHandler):
@@ -39,7 +52,7 @@ class MarkerProxy(http.server.BaseHTTPRequestHandler):
             self.send_error(413, "qualification fixture exceeded body bound")
             return
         body = self.rfile.read(length)
-        connection = http.client.HTTPConnection("127.0.0.1", 9000, timeout=30)
+        connection = http.client.HTTPConnection(*self.server.upstream, timeout=30)
         try:
             connection.request(self.command, self.path, body=body,
                                headers=dict(self.headers.items()))
@@ -198,9 +211,10 @@ def run(smoke, proxy):
 
 def main():
     args = RUNNER.parse_args()
-    if args.endpoint_url != "http://127.0.0.1:9000" or args.rollback_crab_bin is None:
-        raise RuntimeError("this isolated qualification requires local RustFS and a tagged binary")
+    if args.rollback_crab_bin is None:
+        raise RuntimeError("this isolated qualification requires a tagged rollback binary")
     proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MarkerProxy)
+    proxy.upstream = local_rustfs_upstream(args.endpoint_url)
     proxy.marker_prefix = "/unarmed/"
     proxy.marker_writes = []
     proxy.armed = False
