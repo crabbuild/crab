@@ -22,7 +22,7 @@ use bytes::Bytes;
 use crate::defrag::DefragPrevention;
 use crate::entropy::entropy_ratio;
 use crate::error::{Result, XetError};
-use crate::xorb::format::{ChunkPlacement, CompressionScheme};
+use crate::xorb::format::{ChunkMeta, ChunkPlacement, CompressionScheme, seal};
 
 pub use crate::xorb::format::{
     CHUNK_META_ENTRY_SIZE, FOOTER_SIZE, MAX_XORB_SIZE, MIN_XORB_SIZE, TARGET_XORB_SIZE, XORB_MAGIC,
@@ -992,7 +992,7 @@ impl XorbBuilder {
         }
 
         let num_meta_entries = self.staged.len();
-        let num_chunks = u32::try_from(num_meta_entries)
+        u32::try_from(num_meta_entries)
             .map_err(|_| xorb_layout_overflow("chunk count", num_meta_entries))?;
         let metadata_size = num_meta_entries
             .checked_mul(CHUNK_META_ENTRY_SIZE)
@@ -1016,8 +1016,7 @@ impl XorbBuilder {
             .ok_or_else(|| xorb_layout_overflow("xorb object size", total_compressed))?;
 
         let mut offset: u32 = 0;
-        let mut chunk_metas: Vec<(MerkleHash, u32, u32, u32, CompressionScheme)> =
-            Vec::with_capacity(num_meta_entries);
+        let mut chunk_metas = Vec::with_capacity(num_meta_entries);
         for chunk in &self.staged {
             let compressed_len = u32::try_from(chunk.compressed_len).map_err(|_| {
                 xorb_layout_overflow("compressed chunk length", chunk.compressed_len)
@@ -1025,13 +1024,13 @@ impl XorbBuilder {
             let uncompressed_len = u32::try_from(chunk.uncompressed_len).map_err(|_| {
                 xorb_layout_overflow("uncompressed chunk length", chunk.uncompressed_len)
             })?;
-            chunk_metas.push((
-                chunk.hash,
+            chunk_metas.push(ChunkMeta {
+                hash: chunk.hash,
                 offset,
                 compressed_len,
                 uncompressed_len,
-                chunk.scheme,
-            ));
+                scheme: chunk.scheme,
+            });
             let next_offset = u64::from(offset) + u64::from(compressed_len);
             offset = offset
                 .checked_add(compressed_len)
@@ -1053,26 +1052,8 @@ impl XorbBuilder {
             )));
         }
         self.payload.reserve(data_capacity - total_compressed);
-        let mut data = std::mem::take(&mut self.payload);
+        let (data, payload_digest) = seal(std::mem::take(&mut self.payload), &chunk_metas);
         self.staged.clear();
-        let payload_digest = *blake3::hash(&data).as_bytes();
-
-        // Write chunk metadata entries.
-        let meta_offset = data.len() as u64;
-        for (hash_val, off, comp_len, uncomp_len, scheme) in &chunk_metas {
-            let hash_bytes: [u8; 32] = (*hash_val).into();
-            data.extend_from_slice(&hash_bytes);
-            data.extend_from_slice(&off.to_le_bytes());
-            data.extend_from_slice(&comp_len.to_le_bytes());
-            data.extend_from_slice(&uncomp_len.to_le_bytes());
-            data.push(*scheme as u8);
-        }
-
-        // Write footer with the digest of the exact serialized payload region.
-        data.extend_from_slice(&num_chunks.to_le_bytes());
-        data.extend_from_slice(&meta_offset.to_le_bytes());
-        data.extend_from_slice(&payload_digest);
-        data.extend_from_slice(XORB_MAGIC);
 
         self.current_size = 0;
         self.current_uncompressed_size = 0;
