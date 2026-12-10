@@ -78,6 +78,7 @@ pub(crate) struct Server {
     pub(crate) dataset_requests: Semaphore,
     pub(crate) transfer_admission: TransferAdmission,
     pub(crate) dataset_projections: TransferAdmission,
+    pub(crate) hub_writes: crate::huggingface::WriteAdmission,
     pub(crate) local_staging: crate::local_disk::LocalStaging,
     #[cfg(feature = "provider-cdn")]
     pub(crate) lfs_read_cache: Option<crab_cache_store::lfs::LfsPayloadCache>,
@@ -138,6 +139,9 @@ impl Server {
             bulk_reads: Arc::new(Semaphore::new(BULK_READ_CAPACITY)),
             dataset_reads: Arc::new(Semaphore::new(DATASET_READ_CAPACITY)),
             dataset_requests: Semaphore::new(DATASET_REQUEST_CAPACITY),
+            hub_writes: crate::huggingface::WriteAdmission::new(
+                capacity::for_test().hub_write_budget_mib(),
+            ),
             dataset_projections: transfer_admission
                 .dataset_projections(crate::transfer_admission::DATASET_PROJECTION_CAPACITY),
             transfer_admission,
@@ -559,6 +563,7 @@ pub async fn serve(config: Config) -> Result<()> {
         dataset_requests: Semaphore::new(DATASET_REQUEST_CAPACITY),
         transfer_admission,
         dataset_projections,
+        hub_writes: crate::huggingface::WriteAdmission::new(capacity.hub_write_budget_mib()),
         local_staging,
         #[cfg(feature = "provider-cdn")]
         lfs_read_cache,
@@ -740,8 +745,10 @@ pub async fn serve(config: Config) -> Result<()> {
               },
               result = node.finished() => {
                   node_ended = true;
-                  break result.map_err(crate::cells::Error::sdk).map_err(crate::Error::Cell)
-                      .and(Err(crate::Error::Config("Cellar stopped unexpectedly")));
+                  break match result {
+                      Ok(outcome) => Err(crate::Error::CellStopped(outcome)),
+                      Err(error) => Err(crate::cells::Error::sdk(error).into()),
+                  };
               },
               result = background.join_next(), if verified => {
                   break match result {

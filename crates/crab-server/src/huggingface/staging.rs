@@ -15,7 +15,7 @@ use std::{
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{Path, Request, State},
     http::{HeaderMap, StatusCode},
     routing::post,
 };
@@ -35,7 +35,7 @@ use uuid::Uuid;
 
 use super::{
     Hub, HubError, hub,
-    xet::{Scope, authorize, file_hash, now, repository},
+    xet::{Scope, authorize, file_hash, now},
 };
 use crate::{local_disk, repository::Repository, server::Server};
 
@@ -59,12 +59,9 @@ pub(super) fn routes() -> Router<Hub> {
     Router::new()
         .route(
             "/xet/{repository}/v1/xorbs/{prefix}/{hash}",
-            post(upload_xorb).layer(DefaultBodyLimit::max(MAX_XORB_UPLOAD)),
+            post(upload_xorb),
         )
-        .route(
-            "/xet/{repository}/v1/shards",
-            post(upload_shard).layer(DefaultBodyLimit::max(MAX_SHARD_UPLOAD)),
-        )
+        .route("/xet/{repository}/v1/shards", post(upload_shard))
 }
 
 /// Uploads waiting in object storage for the commit that names them. Each
@@ -156,16 +153,29 @@ async fn upload_xorb(
     State(hub): State<Hub>,
     Path((id, _prefix, hash)): Path<(Uuid, String, String)>,
     headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Result<Json<Value>, HubError> {
-    authorize(&hub, &headers, id, Scope::Write)?;
-    let repository = repository(&hub, id)?;
+    let owner = request
+        .extensions()
+        .get::<Arc<crate::server::http::owner::Admission>>()
+        .cloned();
+    let (repository, _) = authorize(&hub, &headers, id, owner.clone(), Scope::Write).await?;
     let hash = file_hash(&hash)?;
     let staging = Staging::open(&hub.server, repository.id)?;
-    let xorb = tokio::task::spawn_blocking(move || frames::crab_xorb_from_frames(&body, &hash))
-        .await
-        .map_err(|_| HubError::internal("Reading the xorb failed"))?
-        .map_err(|error| HubError::bad_request(format!("The xorb is invalid: {error}")))?;
+    let (permit, body) = hub
+        .server
+        .hub_writes
+        .read(&hub.server, "xorb", request, MAX_XORB_UPLOAD)
+        .await?;
+    let parsing = Arc::clone(&permit);
+    let xorb = tokio::task::spawn_blocking(move || {
+        let _permit = parsing;
+        frames::crab_xorb_from_frames(&body, &hash)
+    })
+    .await
+    .map_err(|_| HubError::internal("Reading the xorb failed"))?
+    .map_err(|error| HubError::bad_request(format!("The xorb is invalid: {error}")))?;
+    authorize(&hub, &headers, id, owner, Scope::Write).await?;
     let inserted = staging
         .store
         .put_if_absent(&staging.path("xorbs", &hash.hex()), Bytes::from(xorb))
@@ -181,17 +191,30 @@ async fn upload_shard(
     State(hub): State<Hub>,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Result<Json<Value>, HubError> {
-    authorize(&hub, &headers, id, Scope::Write)?;
-    let repository = repository(&hub, id)?;
+    let owner = request
+        .extensions()
+        .get::<Arc<crate::server::http::owner::Admission>>()
+        .cloned();
+    let (repository, _) = authorize(&hub, &headers, id, owner.clone(), Scope::Write).await?;
     let staging = Staging::open(&hub.server, repository.id)?;
-    let hash = compute_data_hash(&body);
+    let (permit, body) = hub
+        .server
+        .hub_writes
+        .read(&hub.server, "shard", request, MAX_SHARD_UPLOAD)
+        .await?;
+    let parsing = Arc::clone(&permit);
     let parsed = body.clone();
-    let files = tokio::task::spawn_blocking(move || shard_parse::extract_file_infos(&parsed))
-        .await
-        .map_err(|_| HubError::internal("Reading the shard failed"))?
-        .map_err(|error| HubError::bad_request(format!("The shard is invalid: {error}")))?;
+    let (hash, files) = tokio::task::spawn_blocking(move || {
+        let _permit = parsing;
+        let files = shard_parse::extract_file_infos(&parsed)?;
+        Ok::<_, crab_xet::error::XetError>((compute_data_hash(&parsed), files))
+    })
+    .await
+    .map_err(|_| HubError::internal("Reading the shard failed"))?
+    .map_err(|error| HubError::bad_request(format!("The shard is invalid: {error}")))?;
+    authorize(&hub, &headers, id, owner, Scope::Write).await?;
     let name = hash.hex();
     staging
         .store
@@ -419,12 +442,14 @@ async fn rebuild(
     let mut file =
         tokio::io::BufWriter::new(tokio::fs::File::create(path).await.map_err(io_error)?);
     let mut digest = Sha256::new();
+    let mut remaining = recipe.file_size();
     for segment in &recipe.segments {
         let xorb = match last.as_ref() {
             Some((hash, xorb)) if *hash == segment.xorb_hash => Arc::clone(xorb),
             _ => {
                 // hf_xet reuses the xorbs it uploaded in the past three weeks
                 // without sending them again; staging keeps them that long.
+                *last = None;
                 let bytes = staged.xorb(&segment.xorb_hash).await?.ok_or_else(|| {
                     HubError::bad_request(
                         "An upload references content that is no longer staged; \
@@ -440,17 +465,44 @@ async fn rebuild(
                 xorb
             }
         };
-        let (start, end) = (segment.chunk_index_start, segment.chunk_index_end);
-        let (bytes, _) =
-            tokio::task::spawn_blocking(move || xorb.get_chunk_range_bytes(start, end))
-                .await
-                .map_err(|_| HubError::internal("Reading a xorb failed"))?
-                .map_err(|_| mismatch())?;
-        if bytes.len() as u64 != u64::from(segment.unpacked_segment_bytes) {
+        const DECODE_BATCH: u64 = 8 * 1024 * 1024;
+        let (mut start, end) = (segment.chunk_index_start, segment.chunk_index_end);
+        if start > end || end > xorb.num_chunks() {
             return Err(mismatch());
         }
-        digest.update(&bytes);
-        file.write_all(&bytes).await.map_err(io_error)?;
+        let mut segment_remaining = u64::from(segment.unpacked_segment_bytes);
+        while start < end {
+            let mut batch_end = start;
+            let mut declared = 0;
+            while batch_end < end {
+                let chunk = xorb.chunk_meta(batch_end).map_err(|_| mismatch())?;
+                let next = declared + u64::from(chunk.uncompressed_len);
+                if next > DECODE_BATCH && batch_end != start {
+                    break;
+                }
+                declared = next;
+                batch_end += 1;
+            }
+            segment_remaining = segment_remaining
+                .checked_sub(declared)
+                .ok_or_else(mismatch)?;
+            remaining = remaining.checked_sub(declared).ok_or_else(mismatch)?;
+            let parser = Arc::clone(&xorb);
+            let (bytes, _) =
+                tokio::task::spawn_blocking(move || parser.get_chunk_range_bytes(start, batch_end))
+                    .await
+                    .map_err(|_| HubError::internal("Reading a xorb failed"))?
+                    .map_err(|_| mismatch())?;
+            digest.update(&bytes);
+            file.write_all(&bytes).await.map_err(io_error)?;
+            start = batch_end;
+        }
+        if segment_remaining != 0 {
+            return Err(mismatch());
+        }
+    }
+    if remaining != 0 {
+        return Err(mismatch());
     }
     file.flush().await.map_err(io_error)?;
     if digest.finalize().as_slice() != sha256 {

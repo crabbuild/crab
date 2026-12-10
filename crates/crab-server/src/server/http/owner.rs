@@ -40,6 +40,10 @@ pub(crate) enum Surface {
 #[derive(Clone)]
 struct Forwarded(Arc<Binding>);
 
+pub(crate) fn is_forwarded(request: &Request) -> bool {
+    request.extensions().get::<Forwarded>().is_some()
+}
+
 pub(crate) struct Admission {
     repository: Uuid,
     proof: OwnerProof,

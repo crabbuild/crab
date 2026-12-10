@@ -314,7 +314,9 @@ pub(crate) async fn batch_for_repository(
         result = tokio::time::timeout(Duration::from_secs(30), Json::<Batch>::from_request(request, server)) => result.map_err(|_| Error::Cancelled)??,
     };
     let upload = matches!(batch.operation, Operation::Upload);
-    if batch.objects.len() > 200 {
+    // Hub clients negotiate up to 256 paths in one request.
+    let max_objects = if allow_xet { 256 } else { 200 };
+    if batch.objects.len() > max_objects {
         return Err(Error::TooLarge);
     }
     let offers = |name| {
@@ -682,6 +684,20 @@ pub(crate) async fn upload_object(
                 .get(&key)
                 .filter(|current| current.id == entry.id)
                 .ok_or(Error::NotFound)?;
+            if let Some(token) = principal.personal_token() {
+                let auth = worker_server.auth.as_ref().ok_or(Error::Forbidden)?;
+                let (id, _) = token.grant_identity();
+                if auth
+                    .personal_token_grant(id)
+                    .await
+                    .map_err(|error| {
+                        Error::Settings(Box::new(app::Error::IdentityAuthority(Box::new(error))))
+                    })?
+                    .is_none()
+                {
+                    return Err(Error::Forbidden);
+                }
+            }
             ensure_active(&worker_server, &principal, &entry).await?;
             if let Some(admission) = principal.repository_owner() {
                 admission

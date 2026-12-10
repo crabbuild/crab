@@ -87,6 +87,10 @@ pub(crate) struct PersonalToken {
 }
 
 impl PersonalToken {
+    pub(crate) fn grant_identity(&self) -> (Uuid, u64) {
+        (self.id, self.expires_at)
+    }
+
     pub(super) fn active(&self) -> bool {
         now_epoch().is_ok_and(|now| now < self.expires_at)
     }
@@ -210,17 +214,19 @@ fn parse(token: &str) -> Option<Uuid> {
     Uuid::parse_str(id).ok().filter(|id| !id.is_nil())
 }
 impl Authentication {
-    async fn live_personal_token(&self, id: Uuid) -> Option<credentials::LiveCredential> {
-        self.require_credential_preparation().await.ok()?;
+    async fn live_personal_token(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<credentials::LiveCredential>, AuthError> {
+        self.require_credential_preparation().await?;
         self.state
             .live_credential(self.issuer(), Family::PersonalToken, id)
             .await
-            .ok()?
     }
 
     pub(super) async fn verify_personal_token(&self, token: &str) -> Option<Principal> {
         let id = parse(token)?;
-        let record = self.live_personal_token(id).await?;
+        let record = self.live_personal_token(id).await.ok()??;
         let SecretMaterial::PersonalToken { digest } = record.material else {
             return None;
         };
@@ -272,7 +278,18 @@ impl Authentication {
         {
             return None;
         }
-        personal_principal(id, self.live_personal_token(id).await?)
+        self.personal_token_grant(id).await.ok()?
+    }
+
+    /// Resolves a PAT identity already authenticated by a signed, scoped action.
+    pub(crate) async fn personal_token_grant(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<Principal>, AuthError> {
+        Ok(self
+            .live_personal_token(id)
+            .await?
+            .and_then(|record| personal_principal(id, record)))
     }
 }
 

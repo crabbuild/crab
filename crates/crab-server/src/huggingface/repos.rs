@@ -18,6 +18,7 @@ use crab_remote_git::{
 use crab_s3_gateway::protocol::DEFAULT_GIT_BLOB_MAX_BYTES;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tracing::Instrument as _;
 use uuid::Uuid;
 
 use super::{
@@ -55,7 +56,7 @@ pub(super) async fn create_repository(
     if let Some(visibility) = visibility {
         body["visibility"] = json!(visibility);
     }
-    let native = hub.native(principal).with_hub_initial_attributes();
+    let native = hub.native(principal.clone()).with_hub_initial_attributes();
     let route = if owner.eq_ignore_ascii_case(&login) {
         "/api/repos/creation".to_owned()
     } else {
@@ -77,7 +78,25 @@ pub(super) async fn create_repository(
         _ => "",
     };
     let base = hub.base(&headers);
-    match native.send(Method::POST, &route, None, Some(&body)).await {
+    // A disconnect after catalog reservation must not abandon initialization.
+    // A native timeout can be retried with the same bound submission.
+    let created = hub
+        .server
+        .receives
+        .spawn(
+            async move {
+                match native.send(Method::POST, &route, None, Some(&body)).await {
+                    Err(failure) if failure.status == StatusCode::GATEWAY_TIMEOUT => {
+                        native.send(Method::POST, &route, None, Some(&body)).await
+                    }
+                    response => response,
+                }
+            }
+            .in_current_span(),
+        )
+        .await
+        .map_err(|_| HubError::unavailable())?;
+    match created {
         Ok(created) => {
             let url = format!(
                 "{base}/{prefix}{}/{}",
@@ -87,6 +106,24 @@ pub(super) async fn create_repository(
             Ok(Json(json!({"url": url})).into_response())
         }
         Err(failure) if failure.status == StatusCode::CONFLICT => {
+            // After a lost response the catalog name can exist before the first
+            // Git commit. Initialize the current incarnation with native policy.
+            let kind = match prefix {
+                "datasets/" => "datasets",
+                "spaces/" => "spaces",
+                _ => "models",
+            };
+            match hub.writer(&principal, kind, &owner, &input.name).await {
+                Ok((repository, writer)) => {
+                    crate::api::initialize_hub_repository(&hub.server, &writer, &repository)
+                        .await
+                        .map_err(|error| HubError::from_response(&error.into_response()))?
+                }
+                Err(error)
+                    if matches!(error.status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN) => {}
+                Err(error) => return Err(error),
+            }
+
             let url = format!("{base}/{prefix}{owner}/{}", input.name);
             Ok((
                 StatusCode::CONFLICT,
@@ -124,14 +161,10 @@ pub(super) async fn create_branch(
     };
     let (repository, writer) = hub.writer(&principal, &kind, &owner, &name).await?;
     let reference = crate::api::branch_ref(&branch).map_err(HubError::bad_request)?;
-    let start = hub::revision(
-        input
-            .starting_point
-            .as_deref()
-            .unwrap_or(&repository.config.default_branch),
-    )?;
+    let start = hub::revision(input.starting_point.as_deref().unwrap_or("main"))?;
     let pinned = hub.pin(&repository, OperationKind::Repository).await?;
     let exists = pinned.git.refs().find(&reference).is_some();
+    let start = pinned.hub_revision(&repository, start);
     let start = pinned
         .git
         .snapshot(&start, &pinned.operation)
@@ -184,6 +217,7 @@ pub(super) async fn preupload(
     let (repository, _) = hub.writer(&principal, &kind, &owner, &name).await?;
     let revision = hub::revision(&requested)?;
     let pinned = hub.pin(&repository, OperationKind::Repository).await?;
+    let revision = pinned.hub_revision(&repository, revision);
     let read = async {
         // A new repository holds nothing until its first commit creates
         // the default branch.
@@ -218,7 +252,10 @@ pub(super) async fn preupload(
                     matches!(AsRef::<[u8]>::as_ref(filter), b"crab" | b"lfs" | b"xet")
                 })
             });
-            files.push(upload_mode(file, held.as_ref(), tracked));
+            // Datasets releases its temporary Parquet after preupload, even
+            // when the repository was provisioned without Hub attributes.
+            let parquet = kind == "datasets" && file.path.ends_with(".parquet");
+            files.push(upload_mode(file, held.as_ref(), tracked || parquet));
         }
         Ok(files)
     }

@@ -17,7 +17,8 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    body::{Body, Bytes},
+    extract::{Extension, Path, Query, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{any, get},
@@ -40,7 +41,9 @@ use uuid::Uuid;
 use super::{Caller, Hub, HubError};
 use crate::{
     api::{ApiError, artifact_content::Capture, read_admission},
+    auth::Principal,
     repository::Repository,
+    server::http::owner::Admission,
 };
 
 /// How long CAS tokens and chunk URLs stay valid, and how long a
@@ -163,42 +166,79 @@ impl Scope {
         }
     }
 
-    fn mac(self, key: &[u8; 32], repository: Uuid, expires: u64) -> blake3::Hash {
+    fn mac(self, key: &[u8; 32], repository: Uuid, grant: Grant) -> blake3::Hash {
         mac(
             key,
             &[
-                b"cas token",
+                b"cas token v2",
                 self.tag().as_bytes(),
                 repository.as_bytes(),
-                &expires.to_le_bytes(),
+                grant.credential.as_bytes(),
+                &grant.expires.to_le_bytes(),
             ],
         )
     }
 }
 
-/// Admits a CAS request whose Bearer token grants `needed` on `repository`.
-/// A write token also reads.
-pub(super) fn authorize(
+#[derive(Clone, Copy)]
+pub(super) struct Grant {
+    credential: Uuid,
+    expires: u64,
+}
+
+impl Grant {
+    async fn admit(
+        self,
+        hub: &Hub,
+        repository: &Repository,
+        owner: Option<Arc<Admission>>,
+        denied: fn() -> HubError,
+    ) -> Result<Principal, HubError> {
+        let principal = if self.credential.is_nil() {
+            Principal::anonymous()
+        } else {
+            let auth = hub.server.auth.as_ref().ok_or_else(HubError::unavailable)?;
+            auth.personal_token_grant(self.credential)
+                .await
+                .map_err(|error| HubError::from_response(&error.into_response()))?
+                .ok_or_else(denied)?
+        };
+        let principal = principal.with_repository_owner(owner);
+        hub.admit_repository(&principal, repository)
+            .await
+            .map_err(|error| {
+                if error.status == StatusCode::NOT_FOUND {
+                    denied()
+                } else {
+                    error
+                }
+            })
+    }
+}
+
+/// Admits a CAS request against its issuing credential and current repository permissions.
+pub(super) async fn authorize(
     hub: &Hub,
     headers: &HeaderMap,
-    repository: Uuid,
+    id: Uuid,
+    owner: Option<Arc<Admission>>,
     needed: Scope,
-) -> Result<u64, HubError> {
+) -> Result<(Arc<Repository>, Grant), HubError> {
     let key = signing_key(hub)?;
-    // Xet clients refresh their token and retry on 401.
     let denied = || {
         HubError::new(
             StatusCode::UNAUTHORIZED,
-            "The Xet token is invalid or expired",
+            "The Xet grant is invalid, expired, or revoked",
         )
     };
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|token| token.len() <= 256)
         .ok_or_else(denied)?;
     let fields: Vec<&str> = token.split('.').collect();
-    let [scope, id, expires, given] = fields.as_slice() else {
+    let [scope, address, credential, expires, given] = fields.as_slice() else {
         return Err(denied());
     };
     let scope = match *scope {
@@ -206,22 +246,43 @@ pub(super) fn authorize(
         "write" => Scope::Write,
         _ => return Err(denied()),
     };
-    let expires: u64 = expires.parse().map_err(|_| denied())?;
+    let grant = Grant {
+        credential: Uuid::try_parse(credential).map_err(|_| denied())?,
+        expires: expires.parse().map_err(|_| denied())?,
+    };
     let given = blake3::Hash::from_hex(given).map_err(|_| denied())?;
     // blake3::Hash compares in constant time.
-    if Uuid::try_parse(id).ok() != Some(repository)
-        || expires <= now()
-        || given != scope.mac(key, repository, expires)
+    if Uuid::try_parse(address).ok() != Some(id)
+        || grant.expires <= now()
+        || given != scope.mac(key, id, grant)
     {
         return Err(denied());
     }
-    if needed == Scope::Write && scope != Scope::Write {
+    let repository = repository(hub, id)?;
+    let principal = grant.admit(hub, &repository, owner, denied).await?;
+    if needed == Scope::Write {
+        if scope != Scope::Write || !principal.can_write(repository.id) {
+            return Err(HubError::new(
+                StatusCode::FORBIDDEN,
+                "This Xet grant cannot upload",
+            ));
+        }
+        ensure_writable(hub, &repository).await?;
+    }
+    Ok((repository, grant))
+}
+
+async fn ensure_writable(hub: &Hub, repository: &Repository) -> Result<(), HubError> {
+    let settings = crate::repository::settings::load_lifecycle(&hub.server, repository)
+        .await
+        .map_err(|error| HubError::from_response(&error.into_response()))?;
+    if settings.archived {
         return Err(HubError::new(
             StatusCode::FORBIDDEN,
-            "This Xet token cannot upload",
+            "This repository is archived",
         ));
     }
-    Ok(expires)
+    Ok(())
 }
 
 /// Issues a CAS token for an admitted caller, in headers and in the body.
@@ -230,14 +291,24 @@ fn grant(
     headers: &HeaderMap,
     repository: Uuid,
     scope: Scope,
+    principal: &Principal,
 ) -> Result<Response, HubError> {
     let key = signing_key(hub)?;
-    let expires = now() + GRANT_SECONDS;
+    let limit = now().saturating_add(GRANT_SECONDS);
+    let (credential, expires) = principal
+        .personal_token()
+        .map_or((Uuid::nil(), limit), |token| token.grant_identity());
+    let expires = expires.min(limit);
+    let grant = Grant {
+        credential,
+        expires,
+    };
     let token = format!(
-        "{}.{}.{expires}.{}",
+        "{}.{}.{}.{expires}.{}",
         scope.tag(),
         repository.simple(),
-        scope.mac(key, repository, expires).to_hex()
+        credential.simple(),
+        scope.mac(key, repository, grant).to_hex()
     );
     let cas = format!("{}/xet/{repository}", hub.base(headers));
     let mut response =
@@ -262,8 +333,8 @@ pub(super) async fn read_token(
     Path((kind, owner, name, _revision)): Path<(String, String, String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
-    let (repository, _) = hub.admit(&principal, &kind, &owner, &name).await?;
-    grant(&hub, &headers, repository.id, Scope::Read)
+    let (repository, reader) = hub.admit(&principal, &kind, &owner, &name).await?;
+    grant(&hub, &headers, repository.id, Scope::Read, &reader)
 }
 
 pub(super) async fn write_token(
@@ -272,11 +343,12 @@ pub(super) async fn write_token(
     Path((kind, owner, name, _revision)): Path<(String, String, String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
-    let (repository, _) = hub.writer(&principal, &kind, &owner, &name).await?;
-    grant(&hub, &headers, repository.id, Scope::Write)
+    let (repository, writer) = hub.writer(&principal, &kind, &owner, &name).await?;
+    ensure_writable(&hub, &repository).await?;
+    grant(&hub, &headers, repository.id, Scope::Write, &writer)
 }
 
-pub(super) fn repository(hub: &Hub, id: Uuid) -> Result<Arc<Repository>, HubError> {
+fn repository(hub: &Hub, id: Uuid) -> Result<Arc<Repository>, HubError> {
     hub.server
         .repositories
         .by_id(id)
@@ -434,17 +506,18 @@ fn chunk_mac(
     xorb: &str,
     first: u32,
     end: u32,
-    expires: u64,
+    grant: Grant,
 ) -> blake3::Hash {
     mac(
         key,
         &[
-            b"cas chunks",
+            b"cas chunks v2",
             repository.as_bytes(),
             xorb.as_bytes(),
             &first.to_le_bytes(),
             &end.to_le_bytes(),
-            &expires.to_le_bytes(),
+            grant.credential.as_bytes(),
+            &grant.expires.to_le_bytes(),
         ],
     )
 }
@@ -455,11 +528,13 @@ pub(super) async fn reconstruction(
     State(hub): State<Hub>,
     Path((id, file)): Path<(Uuid, String)>,
     headers: HeaderMap,
+    owner: Option<Extension<Arc<Admission>>>,
 ) -> Result<Response, HubError> {
-    let expires = authorize(&hub, &headers, id, Scope::Read)?;
+    let (repository, grant) =
+        authorize(&hub, &headers, id, owner.map(|value| value.0), Scope::Read).await?;
+    let expires = grant.expires;
     let _admission =
         read_admission::acquire_metadata(&hub.server).map_err(|_| HubError::unavailable())?;
-    let repository = repository(&hub, id)?;
     let file = file_hash(&file)?;
     let capture = Capture::observe(&hub.server, &repository.layout)
         .await
@@ -523,7 +598,16 @@ pub(super) async fn reconstruction(
         .map_err(HubError::corrupt)?
         .ok_or_else(missing)?;
     let mut chunks = HashMap::new();
+    let mut position = 0;
     for segment in &info.segments {
+        let start = position;
+        position += u64::from(segment.unpacked_segment_bytes);
+        if position <= range.start {
+            continue;
+        }
+        if start >= range.end {
+            break;
+        }
         if chunks.contains_key(&segment.xorb_hash) {
             continue;
         }
@@ -554,11 +638,11 @@ pub(super) async fn reconstruction(
         let fetches = ranges
             .into_iter()
             .map(|(first, end)| {
-                let signature = chunk_mac(key, id, &name, first, end, expires).to_hex();
+                let signature = chunk_mac(key, id, &name, first, end, grant).to_hex();
                 Fetch {
                     range: ChunkRange { start: first, end },
                     url: format!(
-                        "{base}/xet/{id}/chunks/{name}/{first}/{end}?expires={expires}&signature={signature}"
+                        "{base}/xet/{id}/chunks/{name}/{first}/{end}?expires={expires}&credential={}&signature={signature}", grant.credential.simple()
                     ),
                     url_range: ByteRange {
                         start: framed_offset(metas, first as usize),
@@ -603,6 +687,7 @@ pub(super) async fn reconstruction(
 #[derive(Deserialize)]
 pub(super) struct Signed {
     expires: u64,
+    credential: String,
     signature: String,
 }
 
@@ -612,43 +697,86 @@ pub(super) async fn chunks(
     State(hub): State<Hub>,
     Path((id, xorb, first, end)): Path<(Uuid, String, u32, u32)>,
     Query(signed): Query<Signed>,
+    owner: Option<Extension<Arc<Admission>>>,
 ) -> Result<Response, HubError> {
     let key = signing_key(&hub)?;
     // Xet clients request a new reconstruction on 403.
     let denied = || HubError::new(StatusCode::FORBIDDEN, "The chunk URL is invalid or expired");
+    let grant = Grant {
+        credential: Uuid::try_parse(&signed.credential).map_err(|_| denied())?,
+        expires: signed.expires,
+    };
     let given = blake3::Hash::from_hex(&signed.signature).map_err(|_| denied())?;
     if first >= end
         || signed.expires <= now()
-        || given != chunk_mac(key, id, &xorb, first, end, signed.expires)
+        || given != chunk_mac(key, id, &xorb, first, end, grant)
     {
         return Err(denied());
     }
     let admission =
         read_admission::acquire_bulk(&hub.server).map_err(|_| HubError::unavailable())?;
     let repository = repository(&hub, id)?;
+    grant
+        .admit(&hub, &repository, owner.map(|value| value.0), denied)
+        .await?;
     let hash = file_hash(&xorb)?;
     let path = repository.layout.xorb_path(&xorb);
     let store = repository.layout.store();
     let metas = hub.cas.chunks(store, &hash, None, &path).await?;
-    let selected = metas
-        .get(first as usize..end as usize)
-        .ok_or_else(denied)?
-        .to_vec();
-    let (Some(head), Some(last)) = (selected.first(), selected.last()) else {
-        return Err(denied());
-    };
-    let payload = store
-        .range_get(
-            &path,
-            u64::from(head.offset)..u64::from(last.offset) + u64::from(last.compressed_len),
-        )
-        .await
-        .map_err(HubError::storage)?;
-    let framed = tokio::task::spawn_blocking(move || frames::frames(&selected, &payload))
-        .await
-        .map_err(|_| HubError::internal("Framing chunks failed"))?
-        .map_err(HubError::corrupt)?;
-    let response = ([(header::CONTENT_TYPE, "application/octet-stream")], framed).into_response();
+    let selected = metas.get(first as usize..end as usize).ok_or_else(denied)?;
+    let length = selected
+        .iter()
+        .map(|meta| 8 + u64::from(meta.compressed_len))
+        .sum::<u64>();
+    let stream = futures_util::stream::try_unfold(
+        (store.clone(), path, metas, first as usize, end as usize),
+        |(store, path, metas, start, end)| async move {
+            if start == end {
+                return Ok(None);
+            }
+            // Keep the active range bounded even when the signed URL names a
+            // whole xorb. The response owns its bulk admission until EOF/drop.
+            const FRAME_BATCH_BYTES: u64 = 8 * 1024 * 1024;
+            let head = &metas[start];
+            let offset = u64::from(head.offset);
+            let next = (start + 1..end)
+                .find(|&index| {
+                    let chunk = &metas[index];
+                    u64::from(chunk.offset) + u64::from(chunk.compressed_len) - offset
+                        > FRAME_BATCH_BYTES
+                })
+                .unwrap_or(end);
+            let last = &metas[next - 1];
+            let payload = store
+                .range_get(
+                    &path,
+                    offset..u64::from(last.offset) + u64::from(last.compressed_len),
+                )
+                .await
+                .map_err(|error| {
+                    HubError::storage(error);
+                    std::io::Error::other("reading a Xet frame range failed")
+                })?;
+            let chunks = Arc::clone(&metas);
+            let framed =
+                tokio::task::spawn_blocking(move || frames::frames(&chunks[start..next], &payload))
+                    .await
+                    .map_err(std::io::Error::other)?
+                    .map_err(|error| {
+                        HubError::corrupt(error);
+                        std::io::Error::other("verifying a Xet frame range failed")
+                    })?;
+            Ok::<_, std::io::Error>(Some((Bytes::from(framed), (store, path, metas, next, end))))
+        },
+    );
+    let response = (
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+            (header::CONTENT_LENGTH, length.to_string()),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response();
     Ok(read_admission::retain(response, admission))
 }
 

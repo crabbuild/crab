@@ -237,10 +237,10 @@ jobs:
       - name: Verify server and browser contracts
         run: npm run contracts:check --prefix packages/ui
 
-      - name: Install AWS CLI
+      - name: Install AWS CLI and TLS proxy
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y pipx
+          sudo apt-get install -y pipx caddy
           pipx install awscli
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
@@ -323,6 +323,33 @@ jobs:
               "server::peer_e2e_tests::$test" -- --ignored --exact --nocapture
           done
 
+      - name: Set up Hub client Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify pinned Hugging Face clients through two replicas and TLS
+        env:
+          AWS_ALLOW_HTTP: "true"
+          AWS_VIRTUAL_HOSTED_STYLE_REQUEST: "false"
+        run: |
+          set -euo pipefail
+          legacy="${RUNNER_TEMP}/hub-legacy"
+          apps="${RUNNER_TEMP}/hub-apps"
+          python3 -m venv "$legacy"
+          python3 -m venv "$apps"
+          "$legacy/bin/pip" install --no-cache-dir huggingface_hub==1.19.0 hf_xet==1.8.2
+          "$apps/bin/pip" install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.15.0
+          "$apps/bin/pip" install --no-cache-dir huggingface_hub==2.6.0 hf_xet==1.8.2 datasets==5.2.0 transformers==5.27.0
+          export CRAB_HF_PYTHON="$apps/bin/python" CRAB_HF_LEGACY_PYTHON="$legacy/bin/python"
+          export CRAB_HTTP_CELL_TEST_BINARY="$CARGO_TARGET_DIR/debug/crab-server"
+          export AWS_ENDPOINT_URL_S3="$CRAB_HTTP_CELL_TEST_ENDPOINT"
+          evidence="${RUNNER_TEMP}/crab-huggingface-https.log"
+          cargo test -p crab-server --locked --lib \
+            server::peer_e2e_tests::huggingface::rustfs_hub_clients_operate_through_https_and_repository_handoff \
+            -- --ignored --exact --nocapture 2>&1 | tee "$evidence"
+          grep -Eq '^test result: ok[.] 1 passed; 0 failed;' "$evidence"
+
       - name: Qualify repository creation, Git push, and real process restart
         run: |
           python3 crates/crab-server/tests/qualify_cellar_process.py \
@@ -333,7 +360,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cellar-process-proof-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/crab-cellar-process-proof/**/receipt.json
+          path: |
+            ${{ runner.temp }}/crab-cellar-process-proof/**/receipt.json
+            ${{ runner.temp }}/crab-huggingface-https.log
           if-no-files-found: warn
 
   binary-contracts:

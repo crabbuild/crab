@@ -436,7 +436,7 @@ These are the cross-path rules. Read them before changing any owner above.
 - Personal access tokens are issued, listed, and revoked from a browser session only. Verification uses the account revision pinned at issuance.
 - Personal access tokens carry no OIDC group evidence. Without `repo` scope they hold no member grant.
 - The boundary accepts personal access tokens only in the `Authorization` header of GitHub API requests and as the Basic password on Git transport. The Hugging Face listener accepts them as Bearer credentials on its own port.
-- Xet access tokens and chunk URLs are keyed by a derivation of the state key, scoped to one repository UUID, and expire after five minutes. Only the Hugging Face listener issues and verifies them.
+- Xet access tokens and chunk URLs are keyed by a derivation of the state key. They bind one repository UUID and the issuing PAT or anonymous access, expire within five minutes, and recheck current repository access and the issuing credential on each request. Only the Hugging Face listener issues and verifies them.
 - S3 key secrets derive from the state key and a per-key salt. Only the S3 listener resolves them.
 - Deploy tokens: the Repository Cell stores versioned digests and expiry. Authentication verifies each transport request before binding the principal to that repository UUID.
 - Automation credentials hold an independent grant. It stays out of human membership and ruleset bypass. The Organization Cell owns issuance, token ceilings, revocation, and audit.
@@ -654,6 +654,7 @@ These are the cross-path rules. Read them before changing any owner above.
 - S3 content over the gateway's Git blob limit uploads to the repository's LFS store before its pointer publishes.
 - S3 content replacing a Crab file is prepared as Xet artifacts. `receive::publish_objects` attaches them to the capsule.
 - `src/huggingface/` admits through `app::membership`, creates repositories and branches through native dispatch, and writes only through `receive::publish_objects`. Keep Hub policy out of it.
+- Buffered Hub writes reserve process capacity before reading the request body. The tracked commit owns that reservation and its scratch files through publication, including after disconnect.
 - A Hub commit never trusts uploaded shards: it rebuilds each file from staged xorbs, checks its SHA-256, and prepares Crab artifacts with `prepare_native_content`.
 - A Xet reconstruction retains what its chunk URLs name until they expire. Chunk URLs serve only xorbs a signed reconstruction named.
 - `github/native.rs` keeps repository admission, grants, archive checks, and Cell transactions with their native owners. Never add repository policy in `github/`.

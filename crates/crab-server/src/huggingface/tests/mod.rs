@@ -302,3 +302,87 @@ async fn hub_errors_name_the_missing_repository_revision_or_file() {
     assert_eq!(anonymous.headers()["x-error-code"], "RepoNotFound");
     h.close().await;
 }
+
+#[tokio::test]
+async fn hub_recovers_native_empty_datasets_and_accepts_the_client_batch_limit() {
+    let h = Harness::with_ci_key("huggingface").await;
+    let token = alice(&h).await;
+    let cookie = h.login().await;
+    let browser_create = h
+        .write(
+            Method::POST,
+            "/api/repos/creation",
+            &cookie,
+            json!({"request_id":uuid::Uuid::now_v7(),"name":"existing","description":"","visibility":"private"}),
+        )
+        .await;
+    assert_eq!(browser_create.status(), StatusCode::CREATED);
+    let listener = serve(&h).await;
+    let hub = Client {
+        h: &h,
+        endpoint: &listener.endpoint,
+        token: &token,
+    };
+    let info = "/api/datasets/alice/existing";
+    let (status, _) = hub.json(Method::GET, info, Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = hub
+        .json(
+            Method::POST,
+            "/api/repos/create",
+            json!({"name":"existing","type":"dataset"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, current) = hub.json(Method::GET, info, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(current["sha"].as_str().unwrap().len(), 40);
+
+    let (status, _) = hub
+        .commit(
+            "alice/existing",
+            &[
+                header("Use native attributes"),
+                file(".gitattributes", b"*.bin filter=lfs\n"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, mode) = hub
+        .json(
+            Method::POST,
+            "/api/datasets/alice/existing/preupload/main",
+            json!({"files":[{"path":"data/tiny.parquet","size":12,"sample":""}]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(mode["files"][0]["uploadMode"], "lfs");
+
+    let path = "/datasets/alice/existing.git/info/lfs/objects/batch";
+    let object = json!({"oid":"a".repeat(64),"size":2});
+    let request = |count| {
+        json!({
+            "operation":"upload","transfers":["xet"],"objects":vec![object.clone();count]
+        })
+    };
+    let (status, result) = hub.json(Method::POST, path, request(256)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["transfer"], "xet");
+    assert_eq!(result["objects"].as_array().unwrap().len(), 256);
+    assert_eq!(
+        hub.json(Method::POST, path, request(257)).await.0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+
+    for repo in ["existing", "missing"] {
+        let path = format!("/datasets/alice/{repo}.git/info/lfs/objects/invalid?size=1");
+        let response = h
+            .http
+            .get(format!("{}{path}", listener.endpoint))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    h.close().await;
+}

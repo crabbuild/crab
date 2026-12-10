@@ -182,12 +182,14 @@ async fn rustfs_hub_clients_operate_through_https_and_repository_handoff() {
     let fixture = ProcessFixture::new("huggingface").await;
     let (ca, certificate, private_key) = ingress_certificate(fixture.local.path()).await;
     let config = fixture.local.path().join("Caddyfile");
-    let ports: [TcpListener; 4] =
+    let ports: [TcpListener; 5] =
         std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").unwrap());
-    let [http_a, https_a, http_b, https_b] =
+    let [http_a, https_a, http_b, https_b, ingress] =
         ports.each_ref().map(|port| port.local_addr().unwrap());
     let a = format!("https://localhost:{}", https_a.port());
     let b = format!("https://localhost:{}", https_b.port());
+    let endpoint = format!("https://localhost:{}", ingress.port());
+    use std::fmt::Write as _;
     let mut caddyfile = String::from("{\n admin off\n auto_https disable_redirects\n}\n");
     for (replica, backend, public) in [(&fixture.first, http_a, &a), (&fixture.second, http_b, &b)]
     {
@@ -196,10 +198,9 @@ async fn rustfs_hub_clients_operate_through_https_and_repository_handoff() {
                 .append(true)
                 .open(&replica.config)
                 .unwrap(),
-            "\n[huggingface]\nlisten = \"{backend}\"\nurl = \"{public}\""
+            "\n[huggingface]\nlisten = \"{backend}\"\nurl = \"{endpoint}\""
         )
         .unwrap();
-        use std::fmt::Write as _;
         writeln!(
             &mut caddyfile,
             "{public} {{\n bind 127.0.0.1\n tls {:?} {:?}\n reverse_proxy {backend}\n}}",
@@ -207,6 +208,13 @@ async fn rustfs_hub_clients_operate_through_https_and_repository_handoff() {
         )
         .unwrap();
     }
+    // The direct TLS probes select an ingress replica. The stock clients and
+    // all advertised URLs use the same load-balanced public authority.
+    writeln!(
+        &mut caddyfile,
+        "{endpoint} {{\n bind 127.0.0.1\n tls {:?} {:?}\n reverse_proxy {http_a} {http_b} {{\n lb_policy round_robin\n lb_try_duration 3s\n }}\n}}",
+        certificate, private_key
+    ).unwrap();
     std::fs::write(&config, caddyfile).unwrap();
     drop(ports);
     let mut proxy = Command::new("caddy")
@@ -265,10 +273,26 @@ async fn rustfs_hub_clients_operate_through_https_and_repository_handoff() {
         cookie: login(&fixture.client, public, "/").await,
     };
     let (_, read_token) = bob.token().await;
+    let organization_id = Uuid::now_v7();
     alice
         .request(Method::POST, "/api/organizations")
         .await
-        .json(&json!({"id":Uuid::now_v7(),"handle":"hf-team","name":"HF qualification"}))
+        .json(&json!({"id":organization_id,"handle":"hf-team","name":"HF qualification"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    alice
+        .request(
+            Method::PUT,
+            &format!("/api/organizations/{organization_id}/repository-policy"),
+        )
+        .await
+        .json(
+            &json!({"version":0,"member_creation":false,"member_transfer":false,
+            "baseline":null,"default_branch":"trunk"}),
+        )
         .send()
         .await
         .unwrap()
@@ -299,6 +323,29 @@ async fn rustfs_hub_clients_operate_through_https_and_repository_handoff() {
         .await
         .unwrap();
     assert!(current["sha"].is_string());
+    let implicit: Value = client
+        .get(format!("{info}/revision/main"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let configured: Value = client
+        .get(format!("{info}/revision/trunk"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(implicit["sha"], configured["sha"]);
     assert_eq!(
         client.get(&info).send().await.unwrap().status(),
         StatusCode::NOT_FOUND
@@ -337,6 +384,28 @@ async fn rustfs_hub_clients_operate_through_https_and_repository_handoff() {
     let mut statuses = [one.unwrap().status(), two.unwrap().status()];
     statuses.sort_unstable();
     assert_eq!(statuses, [StatusCode::OK, StatusCode::PRECONDITION_FAILED]);
+    // Once a real main exists, default metadata and implicit writes select it.
+    client
+        .post(format!("{a}/api/models/{org}/branch/main"))
+        .bearer_auth(&token)
+        .json(&json!({"startingPoint":current["sha"]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let with_main: Value = client
+        .get(&info)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(with_main["sha"], current["sha"]);
 
     // A partial native LFS transfer must leave the object available for retry.
     let payload = b"completed body";
@@ -397,10 +466,10 @@ async fn rustfs_hub_clients_operate_through_https_and_repository_handoff() {
         .error_for_status()
         .unwrap();
 
-    client_phase("legacy", &a, &token, &ca, fixture.local.path()).await;
-    client_phase("applications", &b, &token, &ca, fixture.local.path()).await;
+    client_phase("legacy", &endpoint, &token, &ca, fixture.local.path()).await;
+    client_phase("applications", &endpoint, &token, &ca, fixture.local.path()).await;
     if std::env::var_os("CRAB_HF_TEST_LARGE").is_some() {
-        client_phase("large", &b, &token, &ca, fixture.local.path()).await;
+        client_phase("large", &endpoint, &token, &ca, fixture.local.path()).await;
     }
 
     let refresh = format!("/api/models/{org}/xet-read-token/main");
@@ -438,6 +507,67 @@ async fn rustfs_hub_clients_operate_through_https_and_repository_handoff() {
         .unwrap()
         .error_for_status()
         .unwrap();
+    let legacy = "alice/legacy";
+    let stored = client
+        .head(format!("{b}/{legacy}/resolve/main/legacy.bin"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let hash = stored.headers()["x-xet-hash"].to_str().unwrap();
+    let grant: Value = client
+        .get(format!("{b}/api/models/{legacy}/xet-read-token/main"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cas = grant["casUrl"].as_str().unwrap();
+    let bearer = grant["accessToken"].as_str().unwrap();
+    let cas_url = format!("{cas}/v1/reconstructions/{hash}");
+    let reconstruction: Value = client
+        .get(&cas_url)
+        .bearer_auth(bearer)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let signed = reconstruction["fetch_info"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()[0]["url"]
+        .as_str()
+        .unwrap();
+    let chunk = client
+        .get(signed)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .unwrap()
+        .error_for_status()
+        .map_err(reqwest::Error::without_url)
+        .unwrap();
+    assert!(
+        !chunk
+            .bytes()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .unwrap()
+            .is_empty()
+    );
+
     let second_browser = Browser {
         client: &fixture.client,
         origin: &fixture.second.origin,
@@ -484,6 +614,26 @@ async fn rustfs_hub_clients_operate_through_https_and_repository_handoff() {
             .unwrap()
             .status(),
         StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(&cas_url)
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(signed)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
     );
     stop(restarted).await;
     stop(second).await;

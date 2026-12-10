@@ -9,13 +9,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
     Json,
-    body::Bytes,
-    extract::{Path, Query, State},
+    extract::{Path, Query, Request, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
@@ -31,6 +30,7 @@ use gix_hash::ObjectId;
 use gix_object::{Kind, tree};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tracing::Instrument as _;
 
 use super::{
     Caller, Hub, HubError,
@@ -44,7 +44,7 @@ use crate::{
 };
 
 /// The largest commit request; regular files travel inside it.
-pub(super) const MAX_COMMIT_BYTES: usize = 512 * 1024 * 1024;
+const MAX_COMMIT_BYTES: usize = 512 * 1024 * 1024;
 /// A commit rebuilds on the new head when another writer moved the branch.
 const PUBLISH_ATTEMPTS: usize = 4;
 
@@ -206,7 +206,7 @@ pub(super) async fn commit(
     Path((kind, owner, name, revision)): Path<(String, String, String, String)>,
     Query(query): Query<CommitQuery>,
     headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Result<Json<Value>, HubError> {
     if hub::flag(query.create_pr.as_deref()) {
         return Err(HubError::bad_request(
@@ -214,30 +214,73 @@ pub(super) async fn commit(
         ));
     }
     let (repository, writer) = hub.writer(&principal, &kind, &owner, &name).await?;
-    let branch = crate::api::branch_ref(&revision).map_err(|_| HubError::revision_not_found())?;
-    let Parsed {
-        header,
-        operations,
-        uploads,
-    } = parse(&body)?;
-    let uploads = Uploads::rebuild(&hub.server, &repository, uploads).await?;
-    let commit = publish(
-        &hub,
-        &repository,
-        writer,
-        &branch,
-        &header,
-        &operations,
-        &uploads,
-    )
-    .await?;
+    crate::api::branch_ref(&revision).map_err(|_| HubError::revision_not_found())?;
+    let (permit, body) = hub
+        .server
+        .hub_writes
+        .read(&hub.server, "commit", request, MAX_COMMIT_BYTES)
+        .await?;
+    // Native publication drains after disconnect. Keep the staging directory
+    // and its capacity reservation alive until that publication finishes.
+    let base = hub.base(&headers);
+    let server = Arc::clone(&hub.server);
+    let commit = server
+        .receives
+        .spawn(
+            async move {
+                let _permit = permit;
+                let Parsed {
+                    header,
+                    operations,
+                    uploads,
+                } = tokio::task::spawn_blocking(move || parse(&body))
+                    .await
+                    .map_err(|_| HubError::internal("Reading the Hub commit failed"))??;
+                let started = Instant::now();
+                let uploads = Uploads::rebuild(&hub.server, &repository, uploads).await?;
+                tracing::debug!(
+                    elapsed_ms = started.elapsed().as_millis(),
+                    phase = "rebuild",
+                    "Hugging Face commit phase completed"
+                );
+                let auth = hub.server.auth.as_ref().ok_or_else(HubError::unavailable)?;
+                let (id, _) = writer
+                    .personal_token()
+                    .ok_or_else(HubError::repository_not_found)?
+                    .grant_identity();
+                if auth
+                    .personal_token_grant(id)
+                    .await
+                    .map_err(|error| HubError::from_response(&error.into_response()))?
+                    .is_none()
+                {
+                    return Err(HubError::new(
+                        StatusCode::UNAUTHORIZED,
+                        "The publishing credential is no longer active",
+                    ));
+                }
+                publish(
+                    &hub,
+                    &repository,
+                    writer,
+                    &revision,
+                    &header,
+                    &operations,
+                    &uploads,
+                )
+                .await
+            }
+            .in_current_span(),
+        )
+        .await
+        .map_err(|_| HubError::internal("The Hub commit worker stopped"))??;
     let prefix = match kind.as_str() {
         "datasets" => "datasets/",
         "spaces" => "spaces/",
         _ => "",
     };
     Ok(Json(json!({
-        "commitUrl": format!("{}/{prefix}{owner}/{name}/commit/{commit}", hub.base(&headers)),
+        "commitUrl": format!("{base}/{prefix}{owner}/{name}/commit/{commit}"),
         "commitOid": commit.to_string(),
         "pullRequestUrl": Value::Null,
     })))
@@ -249,7 +292,7 @@ async fn publish(
     hub: &Hub,
     repository: &Repository,
     writer: crate::auth::Principal,
-    branch: &str,
+    revision: &str,
     header: &Header,
     operations: &[Operation],
     uploads: &Uploads,
@@ -265,6 +308,7 @@ async fn publish(
     } else {
         format!("{}\n\n{}", header.summary, header.description)
     };
+    let reference = crate::api::branch_ref(revision).map_err(|_| HubError::revision_not_found())?;
     let mut prepared: Option<Prepared> = None;
     let mut stored_lfs = BTreeSet::new();
     for attempt in 1..=PUBLISH_ATTEMPTS {
@@ -274,6 +318,8 @@ async fn publish(
             .open_current(&hub.server, hub.server.options, &cancellation)
             .await
             .map_err(HubError::service)?;
+        let alias = hub::default_branch_alias(repository, &git, revision);
+        let branch = alias.as_deref().unwrap_or(&reference);
         let head = git.refs().find(branch).map(|reference| reference.target);
         // Only an empty repository gains a branch by committing to it.
         if head.is_none()
@@ -312,7 +358,13 @@ async fn publish(
                 .as_ref()
                 .is_none_or(|prepared| prepared.files != built.crab)
         {
+            let started = Instant::now();
             prepared = Some(uploads.prepare(&hub.server, &built.crab).await?);
+            tracing::debug!(
+                elapsed_ms = started.elapsed().as_millis(),
+                phase = "prepare",
+                "Hugging Face commit phase completed"
+            );
             built = commit.build(prepared.as_ref()).await?;
         }
         let Some((commit, objects)) = built.commit else {
@@ -756,12 +808,17 @@ impl Build<'_> {
             }
         };
         for line in lines {
-            if current
-                .split(|byte| *byte == b'\n')
-                .any(|existing| existing.strip_suffix(b"\r").unwrap_or(existing) == line.as_bytes())
-            {
-                continue;
-            }
+            // Move a repeated literal rule to the end so a later wildcard
+            // cannot select a different filter for the new pointer.
+            current = current
+                .split_inclusive(|byte| *byte == b'\n')
+                .filter(|existing| {
+                    let existing = existing.strip_suffix(b"\n").unwrap_or(existing);
+                    existing.strip_suffix(b"\r").unwrap_or(existing) != line.as_bytes()
+                })
+                .flatten()
+                .copied()
+                .collect();
             if !current.is_empty() && !current.ends_with(b"\n") {
                 current.push(b'\n');
             }

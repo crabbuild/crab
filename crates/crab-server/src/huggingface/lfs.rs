@@ -100,16 +100,16 @@ async fn object(
         .repositories
         .get(&(owner.to_owned(), name.to_owned()))
         .ok_or_else(HubError::repository_not_found)?;
-    let pointer = match lfs::pointer(oid, query.size, &repository.store) {
-        Ok(pointer) => pointer,
-        Err(error) => return Ok(error.into_response()),
-    };
+    let pointer = lfs::pointer(oid, query.size, &repository.store);
     let headers = request.headers().clone();
     let method = request.method().clone();
     let auth = hub.server.auth.as_ref().ok_or_else(HubError::unavailable)?;
     let principal = match query.grant {
         Some(grant) => {
-            auth.verify_hub_lfs_action(&grant, repository.id, &pointer, method == Method::PUT)
+            let pointer = pointer
+                .as_ref()
+                .map_err(|_| HubError::repository_not_found())?;
+            auth.verify_hub_lfs_action(&grant, repository.id, pointer, method == Method::PUT)
                 .await
         }
         None => auth.api_principal(&headers).await,
@@ -124,6 +124,10 @@ async fn object(
     if current.id != repository.id {
         return Err(HubError::repository_not_found());
     }
+    let pointer = match pointer {
+        Ok(pointer) => pointer,
+        Err(error) => return Ok(error.into_response()),
+    };
     let result = if method == Method::PUT {
         lfs::upload_object(&hub.server, reader, repository, pointer, headers, request).await
     } else {

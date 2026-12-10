@@ -866,12 +866,36 @@ async fn reserve(
         })
 }
 
+/// Completes an authorized Hub creation against the current repository UUID.
+pub(crate) async fn initialize_hub_repository(
+    server: &Arc<Server>,
+    principal: &Principal,
+    repository: &crate::repository::Repository,
+) -> app::Result<()> {
+    let initial = InitialFiles {
+        hub_attributes: true,
+        add_readme: false,
+        gitignore_template: None,
+        license_template: None,
+        repo_name: repository.config.name.clone(),
+        description: String::new(),
+    };
+    publish_initial_commit(
+        server,
+        principal,
+        principal,
+        repository,
+        &repository.config.default_branch,
+        &initial,
+    )
+    .await
+}
+
 async fn publish_initial_commit(
     server: &Arc<Server>,
     principal: &Principal,
     authorized: &Principal,
     repository: &crate::repository::Repository,
-    record: &CatalogRecord,
     default_branch: &str,
     initial: &InitialFiles,
 ) -> app::Result<()> {
@@ -895,12 +919,12 @@ async fn publish_initial_commit(
         .unwrap_or_default()
         .as_secs();
     let year = crate::git::templates::utc_year(seconds);
-    let holder = if record.organization.is_some() {
-        record.owner.clone()
+    let holder = if repository.organization.is_some() {
+        repository.config.owner.clone()
     } else {
         let name = actor.name.trim();
         if name.is_empty() {
-            record.owner.clone()
+            repository.config.owner.clone()
         } else {
             name.to_owned()
         }
@@ -939,7 +963,10 @@ async fn publish_initial_commit(
     crate::git::receive::publish_objects(
         Arc::clone(server),
         principal.clone(),
-        (record.owner.clone(), record.name.clone()),
+        (
+            repository.config.owner.clone(),
+            repository.config.name.clone(),
+        ),
         crab_git::receive_plan::RefUpdate {
             name: format!("refs/heads/{default_branch}"),
             old: None,
@@ -998,7 +1025,6 @@ async fn publish(
         principal,
         &current.principal,
         &repository,
-        &result,
         &default_branch,
         &initial,
     )

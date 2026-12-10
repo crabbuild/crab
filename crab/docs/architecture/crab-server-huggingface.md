@@ -49,12 +49,13 @@ answers `401`, which the client reports as invalid credentials.
 Xet transfers authenticate with a short-lived access token that the Hub
 endpoint `xet-{read,write}-token` mints for one repository and scope. It is a
 BLAKE3 keyed MAC, under a key derived from the shared state key, over the
-repository UUID, the scope, and the expiry, so every replica verifies it. The
-listener therefore requires `auth.state_key_file`, as the S3 listener does.
-Revoking the PAT blocks new CAS tokens and commits. Issued CAS tokens stay
-valid for at most five minutes, and signed chunk URLs expire with their
-parent grant. Write tokens stage data. The commit authenticates again with
-a current PAT.
+repository UUID, the issuing PAT identity or anonymous marker, scope, and
+expiry. The listener requires the same `auth.state_key_file` on every
+replica. The grant expires within five minutes and within the PAT lifetime.
+CAS requests and signed chunk URLs recheck repository access and, for a PAT,
+the live credential record. Revocation denies subsequent requests on either
+replica. Write tokens only stage data, and publication checks the current
+credential again.
 
 ## Authorization
 

@@ -191,6 +191,30 @@ pub(super) struct Pinned {
     _cancel_on_drop: DropGuard,
 }
 
+impl Pinned {
+    pub(super) fn hub_revision(&self, repository: &Repository, revision: Revision) -> Revision {
+        if let Revision::Reference(name) = &revision
+            && let Some(reference) = default_branch_alias(repository, &self.git, name)
+        {
+            return Revision::Reference(reference);
+        }
+        revision
+    }
+}
+
+/// Hub clients send an implicit "main" even when the configured branch is
+/// different. A real main branch still resolves normally.
+pub(super) fn default_branch_alias(
+    repository: &Repository,
+    git: &RemoteGitRepository,
+    requested: &str,
+) -> Option<String> {
+    (requested == "main"
+        && repository.config.default_branch != "main"
+        && git.refs().find("refs/heads/main").is_none())
+    .then(|| format!("refs/heads/{}", repository.config.default_branch))
+}
+
 impl Hub {
     pub(super) async fn pin(
         &self,
@@ -317,7 +341,7 @@ pub(super) async fn repository_at(
 }
 
 /// Repository information with every file at the revision. Without a
-/// revision, an empty repository answers without a commit.
+/// revision, an empty model or Space can answer without a commit.
 async fn info(
     hub: &Hub,
     principal: &Principal,
@@ -330,11 +354,12 @@ async fn info(
     let _admission =
         read_admission::acquire_metadata(&hub.server).map_err(|_| HubError::unavailable())?;
     let (repository, reader) = hub.admit(principal, kind, owner, name).await?;
-    let revision = revision(requested.unwrap_or(&repository.config.default_branch))?;
+    let revision = revision(requested.unwrap_or("main"))?;
     let blobs = flag(query.blobs.as_deref());
     let pinned = hub.pin(&repository, OperationKind::Repository).await?;
+    let revision = pinned.hub_revision(&repository, revision);
     let read = async {
-        // A new repository has no commit until its first upload.
+        // A repository provisioned outside the Hub can still have an unborn branch.
         if requested.is_none() && pinned.git.refs().entries.is_empty() {
             return Ok(None);
         }
@@ -370,6 +395,11 @@ async fn info(
         .finish(read)
         .await
         .map_err(HubError::read)?;
+    // Datasets calls create_repo only after a missing-repository response.
+    // An authorized writer can then complete native initial publication.
+    if kind == "datasets" && read.is_none() && reader.can_write(repository.id) {
+        return Err(HubError::repository_not_found());
+    }
     let id = format!("{owner}/{name}");
     let mut value = json!({
         "_id": repository.id,
@@ -477,6 +507,7 @@ async fn list(
     let recursive = flag(query.recursive.as_deref());
     let after = query.cursor.as_deref().map(str::as_bytes);
     let pinned = hub.pin(&repository, OperationKind::Repository).await?;
+    let revision = pinned.hub_revision(&repository, revision);
     let read = async {
         let snapshot = pinned.git.snapshot(&revision, &pinned.operation).await?;
         let mut entries = if recursive {
@@ -586,6 +617,7 @@ pub(super) async fn paths_info(
         }
     }
     let pinned = hub.pin(&repository, OperationKind::Repository).await?;
+    let revision = pinned.hub_revision(&repository, revision);
     let read = async {
         let snapshot = pinned.git.snapshot(&revision, &pinned.operation).await?;
         let mut items = Vec::new();
@@ -704,6 +736,7 @@ pub(super) async fn resolve(
     let path =
         GitPath::new(Bytes::from(address.path.clone())).map_err(|_| HubError::entry_not_found())?;
     let pinned = hub.pin(&repository, OperationKind::Content).await?;
+    let revision = pinned.hub_revision(&repository, revision);
     let read = async {
         let snapshot = pinned.git.snapshot(&revision, &pinned.operation).await?;
         let Some(file) = describe(&snapshot, &path, &pinned.operation).await? else {

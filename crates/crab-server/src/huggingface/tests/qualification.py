@@ -6,6 +6,7 @@ import json
 import os
 import random
 import sys
+import time
 from importlib.metadata import version
 from pathlib import Path
 
@@ -33,6 +34,34 @@ def legacy(api, owner, work):
     assert digest(download(repo, source.name)) == digest(source)
 
 
+def proactive_refresh(repo, filename, work):
+    from hf_xet import XetFileInfo, XetSession
+    from huggingface_hub import get_hf_file_metadata, hf_hub_url
+    from huggingface_hub.utils import build_hf_headers
+    from huggingface_hub.utils._xet import refresh_xet_connection_info
+
+    metadata = get_hf_file_metadata(hf_hub_url(repo, filename))
+    file = metadata.xet_file_data
+    assert file and metadata.size
+    headers = build_hf_headers()
+    connection = refresh_xet_connection_info(file_data=file, headers=headers)
+    target = work / "refreshed-xet-download"
+    # The starting grant cannot authorize a CAS request. A complete download
+    # requires hf_xet to use the Hub refresh endpoint before reconstruction.
+    session = XetSession()
+    with session.new_file_download_group(
+        endpoint=connection.endpoint,
+        token="refresh-required",
+        token_expiry_unix_secs=int(time.time()) + 10,
+        token_refresh_url=file.refresh_route,
+        token_refresh_headers=headers,
+    ) as group:
+        group.start_download_file(XetFileInfo(file.file_hash, metadata.size), str(target))
+    assert digest(target) == digest(download(repo, filename))
+    target.unlink()
+    print("Xet proactive grant refresh passed", flush=True)
+
+
 def applications(api, owner, work):
     from datasets import Dataset, load_dataset
     import torch
@@ -48,7 +77,8 @@ def applications(api, owner, work):
         num_hidden_layers=2, num_attention_heads=4, intermediate_size=256)).eval()
     repo = f"{owner}/checkpoint"
     model.push_to_hub(repo, private=True, max_shard_size="1MB")
-    assert any(getattr(entry, "xet_hash", None) for entry in api.list_repo_tree(repo))
+    weight = next(entry for entry in api.list_repo_tree(repo) if getattr(entry, "xet_hash", None))
+    proactive_refresh(repo, weight.path, work)
     loaded = AutoModel.from_pretrained(repo).eval()
     tokens = torch.tensor([[1, 3, 5, 7]])
     with torch.inference_mode():

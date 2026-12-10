@@ -10,17 +10,18 @@
 //! publish native commits. `crab/docs/architecture/crab-server-huggingface.md`
 //! records the design.
 
-use std::{convert::Infallible, sync::Arc};
+use std::{convert::Infallible, sync::Arc, time::Instant};
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, FromRequestParts, Request},
+    extract::{FromRequestParts, Request},
     http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde_json::json;
 use tower::ServiceExt;
+use tracing::Instrument as _;
 use uuid::Uuid;
 
 use crate::{
@@ -34,6 +35,7 @@ use crate::{
     },
 };
 
+mod admission;
 mod commit;
 mod hub;
 mod lfs;
@@ -44,6 +46,7 @@ mod xet;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use admission::WriteAdmission;
 pub(crate) use staging::sweep;
 
 /// The repository kinds a Hub repository id can name. Every catalog
@@ -108,7 +111,7 @@ pub(crate) fn router(server: Arc<Server>, public: Router) -> Router {
         )
         .route(
             "/api/{kind}/{owner}/{name}/commit/{revision}",
-            post(commit::commit).layer(DefaultBodyLimit::max(commit::MAX_COMMIT_BYTES)),
+            post(commit::commit),
         )
         .route(
             "/api/{kind}/{owner}/{name}/branch/{branch}",
@@ -134,20 +137,73 @@ pub(crate) fn router(server: Arc<Server>, public: Router) -> Router {
         .merge(staging::routes())
         .fallback(hub::resolve)
         .with_state(hub);
-    Router::new().fallback_service(tower::service_fn(move |request: Request| {
+    Router::new().fallback_service(tower::service_fn(move |mut request: Request| {
         let server = Arc::clone(&server);
         let routes = routes.clone();
         async move {
-            let repository = repository_of(&server, request.uri().path());
-            let request =
-                match owner::dispatch(&server, request, repository, Surface::HuggingFace).await {
-                    Dispatch::Local(request) => request,
-                    Dispatch::Response(response) => return Ok::<_, Infallible>(response),
+            let peer = owner::is_forwarded(&request);
+            let request_id = if peer {
+                request
+                    .headers()
+                    .get("x-request-id")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| Uuid::try_parse(value).ok())
+                    .unwrap_or_else(Uuid::now_v7)
+            } else {
+                Uuid::now_v7()
+            };
+            let request_id_header = HeaderValue::from_str(&request_id.to_string()).ok();
+            if let Some(value) = &request_id_header {
+                request.headers_mut().insert("x-request-id", value.clone());
+            }
+            let operation = match request
+                .uri()
+                .path()
+                .split('/')
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                ["", "xet", _, "v1", "xorbs", ..] => "xorb_upload",
+                ["", "xet", _, "v1", "shards"] => "shard_upload",
+                ["", "xet", _, "v1", "reconstructions", ..] => "reconstruction",
+                ["", "xet", _, "chunks", ..] => "chunk_download",
+                ["", "api", _, _, _, "commit", ..] => "commit",
+                _ => "hub_api",
+            };
+            let span = tracing::debug_span!("huggingface_request", %request_id, operation, peer);
+            let observed = (!peer).then(|| server.metrics.start_request(request.method()));
+            let started = Instant::now();
+            let response = async {
+                let repository = match repository_of(&server, request.uri().path()).await {
+                    Ok(repository) => repository,
+                    Err(error) => return error.into_response(),
                 };
-            Ok(routes
-                .oneshot(request)
-                .await
-                .unwrap_or_else(|never| match never {}))
+                match owner::dispatch(&server, request, repository, Surface::HuggingFace).await {
+                    Dispatch::Response(response) => response,
+                    Dispatch::Local(request) => routes
+                        .oneshot(request)
+                        .await
+                        .unwrap_or_else(|never| match never {}),
+                }
+            }
+            .instrument(span)
+            .await;
+            let status = response.status();
+            tracing::debug!(%request_id, operation, peer, status = status.as_u16(),
+                elapsed_ms = started.elapsed().as_millis(), "Hugging Face response ready");
+            let (mut parts, body) = response.into_parts();
+            if let Some(value) = request_id_header {
+                parts.headers.insert("x-request-id", value);
+            }
+            let body = if let Some(observation) = observed {
+                axum::body::Body::new(crate::metrics::ObservedBody::new(
+                    body,
+                    observation.response(status),
+                ))
+            } else {
+                body
+            };
+            Ok::<_, Infallible>(Response::from_parts(parts, body))
         }
     }))
 }
@@ -164,30 +220,80 @@ pub(crate) async fn serve(
 }
 
 /// The repository a request addresses, so its owner node serves it.
-fn repository_of(server: &Server, path: &str) -> Option<Uuid> {
+async fn repository_of(server: &Server, path: &str) -> Result<Option<Uuid>, HubError> {
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let address = match segments.as_slice() {
         ["xet", id, ..] => {
-            return Uuid::try_parse(id)
-                .ok()
-                .and_then(|id| server.repositories.by_id(id))
-                .map(|repository| repository.id);
+            let Ok(id) = Uuid::try_parse(id) else {
+                return Ok(None);
+            };
+            if server.repositories.by_id(id).is_some() {
+                return Ok(Some(id));
+            }
+            let _permit = crate::api::read_admission::acquire_metadata(server)
+                .map_err(|_| HubError::unavailable())?;
+            return hydrate_route(server, id).await;
         }
         [kind, owner, name, "info", "lfs", ..] if KINDS[1..].contains(kind) => {
-            (*owner, name.strip_suffix(".git")?)
+            (*owner, name.strip_suffix(".git"))
         }
-        [owner, name, "info", "lfs", ..] => (*owner, name.strip_suffix(".git")?),
-        ["api", kind, owner, name, ..] if KINDS.contains(kind) => (*owner, *name),
-        [kind, owner, name, "resolve", ..] if KINDS[1..].contains(kind) => (*owner, *name),
-        [owner, name, "resolve", ..] => (*owner, *name),
-        _ => return None,
+        [owner, name, "info", "lfs", ..] => (*owner, name.strip_suffix(".git")),
+        ["api", kind, owner, name, ..] if KINDS.contains(kind) => (*owner, Some(*name)),
+        [kind, owner, name, "resolve", ..] if KINDS[1..].contains(kind) => (*owner, Some(*name)),
+        [owner, name, "resolve", ..] => (*owner, Some(*name)),
+        _ => return Ok(None),
     };
-    let owner = urlencoding::decode(address.0).ok()?;
-    let name = urlencoding::decode(address.1).ok()?;
-    server
+    let Some(name) = address.1 else {
+        return Ok(None);
+    };
+    let (Ok(owner), Ok(name)) = (urlencoding::decode(address.0), urlencoding::decode(name)) else {
+        return Ok(None);
+    };
+    let key = (owner.into_owned(), name.into_owned());
+    if let Some(repository) = server.repositories.get(&key) {
+        return Ok(Some(repository.id));
+    }
+    let Some(catalog) = server.catalog() else {
+        return Ok(None);
+    };
+    let _permit = crate::api::read_admission::acquire_metadata(server)
+        .map_err(|_| HubError::unavailable())?;
+    let Some((id, true)) = catalog
+        .named_binding(&key.0, &key.1)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "Hugging Face catalog name lookup failed");
+            HubError::unavailable()
+        })?
+    else {
+        return Ok(None);
+    };
+    // A load balancer may send the next Hub request to a replica that has
+    // not seen a newly created repository in its periodic refresh yet.
+    hydrate_route(server, id).await?;
+    Ok(server
         .repositories
-        .get(&(owner.into_owned(), name.into_owned()))
-        .map(|repository| repository.id)
+        .get(&key)
+        .filter(|repository| repository.id == id)
+        .map(|_| id))
+}
+
+async fn hydrate_route(server: &Server, id: Uuid) -> Result<Option<Uuid>, HubError> {
+    let Some(catalog) = server.catalog() else {
+        return Ok(None);
+    };
+    let (document, _) = catalog.load_snapshot().await.map_err(|error| {
+        tracing::warn!(%error, "Hugging Face catalog snapshot failed");
+        HubError::unavailable()
+    })?;
+    if document.repository_by_id(id).is_none() {
+        return Ok(None);
+    }
+    server
+        .install_catalog(document.as_ref().clone())
+        .await
+        .map_err(HubError::service)?;
+    Ok(server.repositories.by_id(id).map(|_| id))
 }
 
 /// The principal a request's Bearer token names, bound to the repository
@@ -229,10 +335,19 @@ impl Hub {
             .repositories
             .get(&(owner.to_owned(), name.to_owned()))
             .ok_or_else(HubError::repository_not_found)?;
+        let reader = self.admit_repository(principal, &repository).await?;
+        Ok((repository, reader))
+    }
+
+    async fn admit_repository(
+        &self,
+        principal: &Principal,
+        repository: &Repository,
+    ) -> Result<Principal, HubError> {
         let mut reader = principal.clone();
         reader.allow_public_reads();
-        match app::membership(&self.server, &reader, &repository).await {
-            Ok(membership) => Ok((repository, membership.principal)),
+        match app::membership(&self.server, &reader, repository).await {
+            Ok(membership) => Ok(membership.principal),
             Err(app::Error::NotFound) => Err(HubError::repository_not_found()),
             Err(error) => Err(HubError::from_response(&error.into_response())),
         }
@@ -403,6 +518,7 @@ impl HubError {
                 Self::bad_request("The branch name conflicts with another branch")
             }
             ReceiveError::Busy
+            | ReceiveError::Cancelled
             | ReceiveError::Coordination(crab_coordination::CoordinationError::PushLockHeld {
                 ..
             })

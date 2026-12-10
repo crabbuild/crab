@@ -56,6 +56,11 @@ upload_folder(folder_path="checkpoint", repo_id="acme/model")
 ```
 
 A Hub repository ID `OWNER/NAME` is the catalog repository at that address.
+For an existing repository, a Hub create request can complete its first
+commit when the caller can write and the repository has no refs. Hub clients
+use `main` implicitly. If there is no branch named `main`, that spelling
+selects the repository's configured default branch.
+
 The Hub's model, dataset, and Space kinds all name the same repository, so
 `hf download acme/data --repo-type dataset` reads `acme/data` too. A token
 without the `repo` scope, or no token, reads public repositories only. A
@@ -81,7 +86,8 @@ A commit stores each file by its upload mode:
 - **Large files** include files over 1 MiB, paths already stored as Crab or Git
   LFS, pointer-shaped files, and paths selected by committed
   `.gitattributes` filters. Crab reads the root and nested attribute files
-  from the requested revision.
+  from the requested revision. Dataset uploads also preupload Parquet files
+  when an existing repository has no matching tracking rule.
 - Xet uploads are rebuilt and checked against the client's SHA-256 before
   they are prepared as native Crab files. An existing Git LFS path stays in
   Git LFS. Newly stored paths receive a literal rule for their storage format.
@@ -124,10 +130,33 @@ Crab answers these with `404` or `400`:
 
 `.gitignore` files do not filter uploads.
 
+## Capacity and diagnoses
+
+Hub writes reserve memory before reading their request bodies. The budget
+is a third of effective process memory, capped at 4 GiB. A request that
+exceeds the node's available per-request limit receives HTTP 413. A busy
+node returns HTTP 503 and `Retry-After`. Commits hold their reservation and
+staging through publication, including after the client disconnects.
+
+Xet reads stream verified frame ranges, and rebuilding limits each decode
+batch. An Xet grant and its signed chunk URLs recheck the PAT and repository
+access on each new request. Anonymous grants require the repository to
+remain public. Revocation rejects new requests using existing grants.
+Requests already admitted can finish with data they already read.
+
+The Hub returns `X-Request-Id` and carries it through peer forwarding.
+Debug logs record the operation, response status, elapsed time, and commit
+rebuild and preparation times. They omit the request path and signed query.
+When the embedded Cellar stops unexpectedly, the process error includes
+its recorded outcome, such as the fence reason or a component failure.
+The management metrics `crab_server_hub_write_memory_capacity_bytes`
+and `crab_server_hub_write_memory_reserved_bytes` show the node budget and
+the portion currently reserved.
+
 ## Run the client qualification
 
 The ignored process test runs two `crab-server` binaries behind Caddy with
-TLS and a shared, isolated RustFS bucket. Use the existing Cellar process
+one public TLS origin and a shared, isolated RustFS bucket. Use the existing Cellar process
 fixture variables `CRAB_HTTP_CELL_TEST_BINARY`, `CRAB_HTTP_CELL_TEST_BUCKET`,
 `CRAB_HTTP_CELL_TEST_PREFIX`, and `AWS_ENDPOINT_URL_S3`, and put Caddy on
 `PATH`. Set `CRAB_HF_LEGACY_PYTHON` to Python with
