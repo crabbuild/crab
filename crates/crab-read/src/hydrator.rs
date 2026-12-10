@@ -22,6 +22,7 @@ use crab_types::pointer::Pointer;
 use crab_xet::hash::MerkleHash;
 use xet_client::cas_client::adaptive_concurrency::AdaptiveConcurrencyController;
 use xet_client::cas_types::FileRange;
+use xet_runtime::config::ReconstructionConfig;
 use xet_runtime::core::XetContext;
 use xet_runtime::utils::adjustable_semaphore::AdjustableSemaphore;
 
@@ -121,6 +122,7 @@ impl ReadRuntimeBuilder {
                 (self.buffer_budget_bytes, self.buffer_budget_bytes),
             ),
             chunk_cache,
+            term_flights: Arc::default(),
             metrics: None,
             availability: self.availability,
             file_index_lookup: self.file_index_lookup,
@@ -138,6 +140,8 @@ pub struct ShardHydrator {
     concurrency: Arc<AdaptiveConcurrencyController>,
     buffer_semaphore: Arc<AdjustableSemaphore>,
     chunk_cache: Option<Arc<dyn xet_client::chunk_cache::ChunkCache>>,
+    // Concurrent reconstructions, such as a hydrate's files, share term fetches.
+    term_flights: Arc<crate::store_client::TermFlights>,
     metrics: Option<Arc<dyn ReadMetrics>>,
     availability: Option<Arc<dyn XorbAvailability>>,
     file_index_lookup: Option<SharedFileIndexLookup>,
@@ -282,7 +286,8 @@ impl ShardHydrator {
             self.store.clone(),
             self.router.clone(),
             Arc::clone(&self.concurrency),
-        );
+        )
+        .with_term_flights(Arc::clone(&self.term_flights));
         if let Some(metrics) = self.metrics.clone() {
             client = client.with_dyn_metrics(metrics);
         }
@@ -686,6 +691,7 @@ impl ShardHydrator {
         let writer = output.writer(Arc::clone(&failures));
         let reconstructor =
             xet_data::file_reconstruction::FileReconstructor::new(&xet_context, &client, file_hash)
+                .with_config(largest_term_blocks(&xet_context.config.reconstruction))
                 .with_buffer_semaphore(Arc::clone(&self.buffer_semaphore))
                 .with_cancellation_token(cancel.child_token());
         let reconstructor = match range {
@@ -828,6 +834,21 @@ fn checked_range(size: u64, start: u64, end: u64, operation: &str) -> Result<(u6
         )));
     }
     Ok((start.min(size), end.min(size)))
+}
+
+/// Query a reconstruction's terms in Xet's largest blocks.
+///
+/// Xet splits a term that crosses a block boundary, and each part of a
+/// whole-xorb read downloads the complete xorb. Xet ends each block at the
+/// requested range or the end of the file, and Crab answers block queries from
+/// the file's captured shard, so a larger block costs nothing extra. Blocks stay
+/// within Xet's maximum: a block keeps each downloaded xorb range in memory
+/// until the last of its terms that reads the range is written.
+fn largest_term_blocks(config: &ReconstructionConfig) -> ReconstructionConfig {
+    ReconstructionConfig {
+        min_reconstruction_fetch_size: config.max_reconstruction_fetch_size,
+        ..config.clone()
+    }
 }
 
 fn fixed_hydrate_concurrency(concurrency: usize) -> Result<Arc<AdaptiveConcurrencyController>> {
@@ -1460,6 +1481,55 @@ mod tests {
             hydrator.reconstruct_from_pointer(&pointer).await.unwrap(),
             original,
         );
+    }
+
+    #[tokio::test]
+    async fn largest_term_blocks_download_a_split_xorb_once_per_block() {
+        use xet_data::file_reconstruction::FileReconstructor;
+        use xet_runtime::config::ReconstructionConfig;
+
+        // The fixture's file is one term over four 32 KiB chunks. Xet splits
+        // it at each block boundary, and each part of a whole-xorb read
+        // downloads the complete xorb.
+        let blocks = |max: u64| ReconstructionConfig {
+            min_reconstruction_fetch_size: (32 * 1024).into(),
+            max_reconstruction_fetch_size: max.into(),
+            min_prefetch_buffer: (32 * 1024).into(),
+            ..ReconstructionConfig::default()
+        };
+        let configs = [
+            blocks(32 * 1024),
+            super::largest_term_blocks(&blocks(1024 * 1024)),
+            super::largest_term_blocks(&blocks(64 * 1024)),
+        ];
+        let mut xorb_reads = Vec::new();
+        for config in configs {
+            let directory = tempfile::tempdir().unwrap();
+            let origin = Arc::new(crab_storage::test_support::CountingObjectStore::new(
+                Arc::new(object_store::memory::InMemory::new()),
+            ));
+            let (hydrator, pointer, _) = reconstruction_fixture_with_origin(
+                &directory.path().join("cache"),
+                false,
+                crab_storage::Store::new(origin.clone()),
+            )
+            .await;
+            let client: Arc<dyn xet_client::cas_client::Client> =
+                Arc::new(hydrator.store_client_for_pointer(&pointer, None));
+            let context = xet_runtime::core::XetContext::default().unwrap();
+            let file_hash = crab_xet::hash::MerkleHash::from(pointer.file_hash);
+            // Load the file's shard first so the count covers only xorb reads.
+            client.get_reconstruction(&file_hash, None).await.unwrap();
+            let before = origin.counts().full;
+            FileReconstructor::new(&context, &client, file_hash)
+                .with_config(&config)
+                .reconstruct_to_writer(std::fs::File::create(directory.path().join("out")).unwrap())
+                .await
+                .unwrap();
+            xorb_reads.push(origin.counts().full - before);
+        }
+        // Fixed 32 KiB blocks, one block, and blocks capped at 64 KiB.
+        assert_eq!(xorb_reads, [4, 1, 2]);
     }
 
     #[tokio::test]
