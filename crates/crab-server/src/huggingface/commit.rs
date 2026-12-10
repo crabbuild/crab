@@ -1,15 +1,15 @@
 //! Hub commits.
 //!
-//! A commit's regular files become Git blobs. Its large files arrive over the
-//! Xet CAS protocol first: the commit rebuilds each one from the xorbs its
-//! upload staged, checks the SHA-256 the client named, and stores it as a
-//! Crab file, or as a Git LFS object at a path that holds one, as S3 writes
-//! do. Commits publish natively, so branch rules, locks, and repository
-//! policy apply to Hub writes as they do to Git pushes.
+//! A commit's regular files become Git blobs. It rebuilds Xet uploads from
+//! staged xorbs and checks the SHA-256 the client named. A basic LFS upload
+//! references an object already checked by the native LFS store. Native
+//! publication applies the same branch rules, locks, and repository policy
+//! to Hub writes as to Git pushes.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+    time::Duration,
 };
 
 use axum::{
@@ -347,6 +347,17 @@ async fn publish(
         .await
         {
             Ok(()) => return Ok(commit),
+            // Native publication rejects a held ref lease before checking its
+            // predecessor. Retry against the current tip once the holder can
+            // publish, so an explicit parent receives a proven 412.
+            Err(receive::ReceiveError::Coordination(
+                crab_coordination::CoordinationError::PushLockHeld { .. },
+            )) if attempt < PUBLISH_ATTEMPTS => {
+                tokio::select! {
+                    () = cancellation.cancelled() => return Err(HubError::unavailable()),
+                    () = tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))) => {}
+                }
+            }
             Err(error)
                 if error.branch_moved()
                     && attempt < PUBLISH_ATTEMPTS

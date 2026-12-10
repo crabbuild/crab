@@ -133,7 +133,8 @@ fixture variables `CRAB_HTTP_CELL_TEST_BINARY`, `CRAB_HTTP_CELL_TEST_BUCKET`,
 `PATH`. Set `CRAB_HF_LEGACY_PYTHON` to Python with
 `huggingface_hub==1.19.0` and `hf_xet==1.8.2`. Set `CRAB_HF_PYTHON` to
 Python with `huggingface_hub==2.6.0`, `hf_xet==1.8.2`, `datasets==5.2.0`,
-`transformers==5.27.0`, and `torch==2.15.0`.
+`transformers==5.27.0`, and `torch==2.15.0`. Use Linux for these clients so
+`hf_xet` picks up the isolated fixture CA from `SSL_CERT_FILE`.
 
 ```sh
 RUST_MIN_STACK=8388608 cargo test -p crab-server --locked --lib \

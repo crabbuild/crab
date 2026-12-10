@@ -402,9 +402,11 @@ impl HubError {
             | ReceiveError::Write(crab_write::WriteError::Namespace(_)) => {
                 Self::bad_request("The branch name conflicts with another branch")
             }
-            ReceiveError::Busy | ReceiveError::Staging(local_disk::Error::Busy(_)) => {
-                Self::unavailable()
-            }
+            ReceiveError::Busy
+            | ReceiveError::Coordination(crab_coordination::CoordinationError::PushLockHeld {
+                ..
+            })
+            | ReceiveError::Staging(local_disk::Error::Busy(_)) => Self::unavailable(),
             ReceiveError::TooLarge => {
                 Self::new(StatusCode::PAYLOAD_TOO_LARGE, "The commit is too large")
             }
