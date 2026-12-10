@@ -2308,3 +2308,80 @@ async fn multi_ref_visibility_preparation_preserves_exact_shared_replacements_an
         Err(CrabError::Cancelled)
     ));
 }
+
+fn tag_spec(name: &str) -> PushSpec {
+    PushSpec {
+        force: false,
+        src: format!("refs/tags/{name}"),
+        dst: format!("refs/tags/{name}"),
+    }
+}
+
+#[test]
+fn only_independent_multi_ref_pushes_split_an_oversized_proof() {
+    let specs = [tag_spec("a"), tag_spec("b")];
+    let cases = [
+        (PushConfig::default(), &specs[..], true),
+        (PushConfig::default(), &specs[..1], false),
+        (
+            PushConfig {
+                atomic: true,
+                ..PushConfig::default()
+            },
+            &specs[..],
+            false,
+        ),
+        (
+            PushConfig {
+                mirror_plan_id: Some("a".repeat(64)),
+                ..PushConfig::default()
+            },
+            &specs[..],
+            false,
+        ),
+        (
+            PushConfig {
+                active_active_replication: Some(active_active_replication()),
+                ..PushConfig::default()
+            },
+            &specs[..],
+            false,
+        ),
+    ];
+
+    let splits = cases
+        .iter()
+        .map(|(config, specs, _)| splittable(config, specs))
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        splits,
+        cases.iter().map(|(_, _, split)| *split).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn failed_batch_reports_refs_earlier_batches_published() {
+    let mut committed = PushResult::empty();
+    committed
+        .outcomes
+        .insert("refs/tags/a".to_owned(), RefPushOutcome::Ok);
+    let mut nested = PushResult::empty();
+    nested
+        .outcomes
+        .insert("refs/tags/b".to_owned(), RefPushOutcome::Ok);
+    let error = CrabError::PushPartialOutcome {
+        outcomes: Box::new(nested),
+        source: Box::new(CrabError::Cancelled),
+    };
+
+    let CrabError::PushPartialOutcome { outcomes, .. } =
+        with_unattempted(committed, &[tag_spec("b"), tag_spec("c")], error)
+    else {
+        panic!("a failed batch must keep per-ref outcomes");
+    };
+
+    let published = ["refs/tags/a", "refs/tags/b", "refs/tags/c"]
+        .map(|name| matches!(outcomes.outcomes.get(name), Some(RefPushOutcome::Ok)));
+    assert_eq!(published, [true, true, false]);
+}
