@@ -164,8 +164,11 @@ locks, and archive checks.
 xorbs from later uploads without sending them again, so staged xorbs stay
 22 days. Every upload session sends a shard with all its file entries, even
 when every chunk deduplicates, so shards and the SHA-256 index stay one day.
-An hourly sweep deletes staged objects past those ages. A commit that names
-content whose xorbs expired answers `400` and asks for a fresh upload.
+The sweep streams the provider listing under a renewable lease for the
+storage root. A durable completion timestamp lets all replicas share one
+roughly hourly scan. A stopped replica leaves the scan eligible for retry.
+A commit that names a file whose xorbs expired answers `400` and asks for
+a fresh upload.
 
 ## Known gaps
 

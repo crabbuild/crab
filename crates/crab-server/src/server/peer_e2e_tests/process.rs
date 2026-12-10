@@ -189,14 +189,14 @@ scim_token_file = {scim_key:?}
         .await;
     }
 
-    pub(super) async fn handoff(&self, replica: &Replica, process: Child) {
+    fn management_client(&self, replica: &Replica) -> Client {
         let endpoint = format!("https://{}", replica.management).parse().unwrap();
         let tls = self.tls.config(endpoint);
         let mut pem = std::fs::read(tls.peer_certificate).unwrap();
         pem.extend(std::fs::read(tls.peer_private_key).unwrap());
         let identity = reqwest::Identity::from_pem(&pem).unwrap();
         let ca = reqwest::Certificate::from_pem(&std::fs::read(tls.peer_ca).unwrap()).unwrap();
-        let client = Client::builder()
+        Client::builder()
             .use_rustls_tls()
             .no_proxy()
             .tls_built_in_root_certs(false)
@@ -205,12 +205,27 @@ scim_token_file = {scim_key:?}
             .resolve("localhost", replica.management)
             .timeout(Duration::from_secs(15))
             .build()
-            .unwrap();
+            .unwrap()
+    }
+
+    pub(super) fn management_request(
+        &self,
+        replica: &Replica,
+        method: reqwest::Method,
+        path: &str,
+    ) -> RequestBuilder {
         let port = replica.management.port();
-        let response = client
-            .post(format!(
-                "https://localhost:{port}/internal/cells/v1/scale-down"
-            ))
+        self.management_client(replica)
+            .request(method, format!("https://localhost:{port}{path}"))
+    }
+
+    pub(super) async fn handoff(&self, replica: &Replica, process: Child) {
+        let response = self
+            .management_request(
+                replica,
+                reqwest::Method::POST,
+                "/internal/cells/v1/scale-down",
+            )
             .send()
             .await
             .unwrap();

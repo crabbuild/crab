@@ -56,8 +56,11 @@ upload_folder(folder_path="checkpoint", repo_id="acme/model")
 ```
 
 A Hub repository ID `OWNER/NAME` is the catalog repository at that address.
-For an existing repository, a Hub create request can complete its first
-commit when the caller can write and the repository has no refs. Hub clients
+After an interrupted create, the same account can retry its pending
+reservation with the same name and visibility. Organization retries recheck
+current creation permissions and use the branch from the original
+authorization. A Hub create request can also complete the first commit on an
+existing empty repository if the caller can write it. Hub clients
 use `main` implicitly. If there is no branch named `main`, that spelling
 selects the repository's configured default branch.
 
@@ -112,8 +115,10 @@ Uploaded xorbs and shards wait under
 `.crab/http-server/v1/hugging-face-uploads/<repository UUID>/` in the storage
 root until a commit uses them. Shards and their file index stay a day. Xorbs
 stay 22 days, because `hf_xet` reuses the xorbs it uploaded in the previous
-three weeks without sending them again. A commit that names an expired upload
-fails with `400` and asks the client to upload again; clearing the client's
+three weeks without sending them again. One replica at a time streams the
+listing under a shared sweep lease. Once a sweep finishes, its receipt skips
+surplus scans by other replicas. The sweep logs objects scanned, objects
+removed, and bytes removed. A commit that names an expired upload fails with `400` and asks the client to upload again; clearing the client's
 Xet cache (`HF_HOME/xet`) makes it resend every chunk.
 
 ## Know what is not served
@@ -171,6 +176,15 @@ RUST_MIN_STACK=8388608 cargo test -p crab-server --locked --lib \
   -- --ignored --exact --nocapture
 ```
 
-Set `CRAB_HF_TEST_LARGE=1` for the 2 GiB+ checkpoint and Parquet round trips.
-The fixture needs enough scratch and object storage for both transfers and
-the server's native preparation.
+Set `CRAB_HF_TEST_LARGE=1` to transfer a 2 GiB+ safetensors checkpoint and a
+2 GiB+ Parquet dataset concurrently. The test stops the replica that
+initialized both repositories once both uploads have stored Xet data and
+the owner is processing Hub writes. The clients finish through the
+surviving replica. The test checks the
+downloaded SHA-256 and file format of each artifact and reports elapsed time,
+peak RSS, peak reserved Hub write memory, and the surviving node's ownership
+confirmation.
+
+Run the Architecture Gates workflow with `hub_large` enabled to repeat the
+test under a 4 GiB Linux cgroup limit for each server process. Keep enough
+scratch and object storage for both transfers and native preparation.

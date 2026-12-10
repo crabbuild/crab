@@ -9,7 +9,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::Arc,
-    time::Duration,
 };
 
 use axum::{
@@ -35,9 +34,13 @@ use uuid::Uuid;
 
 use super::{
     Hub, HubError, hub,
-    xet::{Scope, authorize, file_hash, now},
+    xet::{Scope, authorize, file_hash},
 };
 use crate::{local_disk, repository::Repository, server::Server};
+
+mod sweep;
+
+pub(crate) use sweep::sweep;
 
 /// The largest xorb upload, in Xet frames.
 const MAX_XORB_UPLOAD: usize = 128 * 1024 * 1024;
@@ -45,13 +48,6 @@ const MAX_XORB_UPLOAD: usize = 128 * 1024 * 1024;
 const MAX_SHARD_UPLOAD: usize = 64 * 1024 * 1024;
 /// Where uploads wait for their commit, under the server's storage root.
 const STAGING: &str = ".crab/http-server/v1/hugging-face-uploads";
-/// How long staged xorbs stay. `hf_xet` caches the shards it uploads for
-/// three weeks and references their xorbs from later uploads without
-/// sending them again.
-const XORB_STAGED_SECONDS: i64 = 22 * 24 * 60 * 60;
-/// How long staged shards and their file index wait for a commit.
-const SHARD_STAGED_SECONDS: i64 = 24 * 60 * 60;
-const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// Local staging for Xet framing, shards, and the chunker's recipes.
 const XET_OVERHEAD_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -62,6 +58,22 @@ pub(super) fn routes() -> Router<Hub> {
             post(upload_xorb),
         )
         .route("/xet/{repository}/v1/shards", post(upload_shard))
+}
+
+#[cfg(all(test, unix))]
+pub(crate) async fn has_staged_xorb(
+    root: &crate::storage_root::StorageRoot,
+    repository: Uuid,
+) -> bool {
+    use futures_util::StreamExt as _;
+    let prefix = root.path(&format!("{STAGING}/{repository}/xorbs"));
+    root.store
+        .list_stream(&prefix)
+        .next()
+        .await
+        .transpose()
+        .unwrap()
+        .is_some()
 }
 
 /// Uploads waiting in object storage for the commit that names them. Each
@@ -234,42 +246,6 @@ async fn upload_shard(
             .map_err(HubError::storage)?;
     }
     Ok(Json(json!({"result": 1})))
-}
-
-/// Removes staged uploads once no commit or later upload can use them.
-pub(crate) async fn sweep(server: Arc<Server>) -> crate::Result<()> {
-    loop {
-        tokio::select! {
-            () = server.cancellation.cancelled() => return Ok(()),
-            () = tokio::time::sleep(SWEEP_INTERVAL) => {}
-        }
-        if let Err(error) = sweep_once(&server).await {
-            tracing::warn!(error = %error, "Hugging Face upload sweep failed");
-        }
-    }
-}
-
-async fn sweep_once(server: &Server) -> Result<(), StorageError> {
-    let Some(catalog) = server.catalog() else {
-        return Ok(());
-    };
-    let root = catalog.root().clone();
-    let now = i64::try_from(now()).unwrap_or(i64::MAX);
-    for object in root.store.list_prefix(&root.path(STAGING)).await? {
-        let kept = if object.location.as_ref().contains("/xorbs/") {
-            XORB_STAGED_SECONDS
-        } else {
-            SHARD_STAGED_SECONDS
-        };
-        if object.last_modified.timestamp() > now - kept {
-            continue;
-        }
-        match root.store.delete(&object.location).await {
-            Ok(()) | Err(StorageError::NotFound { .. }) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
 }
 
 /// The files a commit adds from Xet uploads, rebuilt in local staging.

@@ -1,15 +1,21 @@
 use std::{
-    fs::OpenOptions, io::Write as _, net::TcpListener, path::Path, process::Stdio, time::Duration,
+    fs::OpenOptions,
+    io::Write as _,
+    net::TcpListener,
+    os::unix::process::ExitStatusExt as _,
+    path::Path,
+    process::Stdio,
+    time::{Duration, Instant},
 };
 
 use axum::http::{StatusCode, header};
 use reqwest::{Client, Method, RequestBuilder};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use uuid::Uuid;
 
-use super::process::{ProcessFixture, get_session, login, provision, run, stop};
+use super::process::{ProcessFixture, Replica, get_session, login, provision, run, stop};
 
 struct Browser<'a> {
     client: &'a Client,
@@ -360,11 +366,45 @@ async fn rustfs_hub_clients_operate_through_https_and_repository_handoff() {
             .status(),
         StatusCode::NOT_FOUND
     );
+    let repository = repository_cell(&fixture, &fixture.first, org).await;
+    let members = format!("/api/repos/{org}/members");
+    let access: Value = alice
+        .request(Method::GET, &members)
+        .await
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    alice
+        .request(Method::PUT, &members)
+        .await
+        .header("x-crab-repository-id", repository.to_string())
+        .json(
+            &json!({"expected_revision": access["revision"], "groups": [],
+            "members": [{"subject": "bob-id", "name": "Bob", "access": "read"}]}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    client
+        .get(&info)
+        .bearer_auth(&read_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
     assert_eq!(
         commit(
             &client,
             &b,
-            "team/private",
+            org,
             &read_token,
             json!({"summary":"denied"}),
             "denied.txt"
@@ -468,9 +508,7 @@ async fn rustfs_hub_clients_operate_through_https_and_repository_handoff() {
 
     client_phase("legacy", &endpoint, &token, &ca, fixture.local.path()).await;
     client_phase("applications", &endpoint, &token, &ca, fixture.local.path()).await;
-    if std::env::var_os("CRAB_HF_TEST_LARGE").is_some() {
-        client_phase("large", &endpoint, &token, &ca, fixture.local.path()).await;
-    }
+    let large = std::env::var_os("CRAB_HF_TEST_LARGE").is_some_and(|value| value == "1");
 
     let refresh = format!("/api/models/{org}/xet-read-token/main");
     let before: Value = client
@@ -498,6 +536,23 @@ async fn rustfs_hub_clients_operate_through_https_and_repository_handoff() {
         .unwrap();
     assert!(after["exp"].as_u64().unwrap() > before["exp"].as_u64().unwrap());
     assert_ne!(after["accessToken"], before["accessToken"]);
+    let mut large_repositories = Vec::new();
+    if large {
+        // The serving replica is alone when it initializes both Repository Cells.
+        for (name, kind) in [("large-checkpoint", "model"), ("large-parquet", "dataset")] {
+            client
+                .post(format!("{b}/api/repos/create"))
+                .bearer_auth(&token)
+                .json(&json!({"name":name,"type":kind,"visibility":"private"}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            large_repositories
+                .push(repository_cell(&fixture, &fixture.second, &format!("alice/{name}")).await);
+        }
+    }
     let restarted = fixture.start(&fixture.first).await;
     client
         .get(format!("{a}{refresh}"))
@@ -635,7 +690,155 @@ async fn rustfs_hub_clients_operate_through_https_and_repository_handoff() {
             .status(),
         StatusCode::FORBIDDEN
     );
+    if large {
+        let (_, fresh) = second_browser.token().await;
+        large_through_owner_stop(
+            &fixture,
+            &endpoint,
+            &fresh,
+            &ca,
+            second,
+            large_repositories.try_into().unwrap(),
+        )
+        .await;
+    } else {
+        stop(second).await;
+    }
     stop(restarted).await;
-    stop(second).await;
     proxy.kill().await.unwrap();
+}
+
+async fn repository_cell(fixture: &ProcessFixture, replica: &Replica, repo: &str) -> Uuid {
+    let status: Value = fixture
+        .management_request(
+            replica,
+            Method::GET,
+            &format!("/internal/repositories/{repo}/cell"),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    serde_json::from_value(status["repository"].clone()).unwrap()
+}
+
+struct Pressure {
+    rss: u64,
+    reserved: u64,
+    budget: u64,
+    confirmed: bool,
+}
+
+fn metrics_request(fixture: &ProcessFixture, replica: &Replica) -> RequestBuilder {
+    fixture.management_request(replica, Method::GET, "/metrics")
+}
+
+async fn pressure(request: &RequestBuilder) -> Pressure {
+    let body = request
+        .try_clone()
+        .unwrap()
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let metric = |name| {
+        body.lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once(' ')?;
+                (key == name).then(|| value.parse::<u64>().unwrap())
+            })
+            .unwrap_or_else(|| panic!("missing metrics sample {name}"))
+    };
+    let sample = Pressure {
+        rss: metric("crab_cellar_rss_bytes"),
+        reserved: metric("crab_server_hub_write_memory_reserved_bytes"),
+        budget: metric("crab_server_hub_write_memory_capacity_bytes"),
+        confirmed: metric("crab_cellar_ownership_confirmed") == 1,
+    };
+    assert!(sample.rss > 0 && sample.reserved <= sample.budget);
+    sample
+}
+
+async fn large_through_owner_stop(
+    fixture: &ProcessFixture,
+    endpoint: &str,
+    token: &str,
+    ca: &Path,
+    mut owner: Child,
+    repositories: [Uuid; 2],
+) {
+    let work = fixture.local.path();
+    let config: crate::Config =
+        toml::from_str(&std::fs::read_to_string(&fixture.second.config).unwrap()).unwrap();
+    let storage = crate::storage_root::StorageRoot::build(&config.storage).unwrap();
+    let mut staged = [false; 2];
+    let mut next_probe = Instant::now();
+    let first = metrics_request(fixture, &fixture.first);
+    let second = metrics_request(fixture, &fixture.second);
+    let mut surviving_peak = 0;
+    let mut owner_peak = 0;
+    let mut surviving_reserved = 0;
+    let mut owner_reserved = 0;
+    let mut unconfirmed_samples = 0;
+    let started = Instant::now();
+    let transfers = client_phase("large", endpoint, token, ca, work);
+    tokio::pin!(transfers);
+    tokio::time::timeout(Duration::from_secs(30 * 60), async {
+        let mut killed = false;
+        loop {
+            tokio::select! {
+                () = &mut transfers => {
+                    assert!(killed, "both transfers completed before the owner stop");
+                    break;
+                }
+                () = tokio::time::sleep(Duration::from_millis(150)) => {}
+            }
+            let first = pressure(&first).await;
+            surviving_peak = surviving_peak.max(first.rss);
+            unconfirmed_samples += usize::from(!first.confirmed);
+            surviving_reserved = surviving_reserved.max(first.reserved);
+            if !killed {
+                let second = pressure(&second).await;
+                owner_peak = owner_peak.max(second.rss);
+                owner_reserved = owner_reserved.max(second.reserved);
+                if second.reserved > 0 && Instant::now() >= next_probe {
+                    for (id, seen) in repositories.into_iter().zip(&mut staged) {
+                        if !*seen {
+                            *seen = crate::huggingface::has_staged_xorb(&storage, id).await;
+                        }
+                    }
+                    next_probe = Instant::now() + Duration::from_secs(1);
+                }
+                // Both uploads must have durably reached CAS. A proxy replica
+                // may use no Hub reservation because writes run on the owner.
+                if second.reserved > 0 && staged == [true, true] {
+                    assert!(owner.try_wait().unwrap().is_none());
+                    owner.kill().await.unwrap();
+                    assert!(owner.wait().await.unwrap().signal().is_some());
+                    eprintln!("Hub write capacity bytes={} (owner) {} (survivor)", second.budget, first.budget);
+                    eprintln!(
+                        "Stopped the Repository Cell owner after both transfers staged Xet data at {} ms",
+                        started.elapsed().as_millis(),
+                    );
+                    killed = true;
+                }
+            }
+        }
+    }).await.expect("concurrent Hub transfers must recover within the qualification deadline");
+    assert_eq!(
+        unconfirmed_samples, 0,
+        "the surviving node lost ownership confirmation during Hub transfers"
+    );
+    eprintln!(
+        "Hub qualification elapsed_ms={} surviving_peak_rss_bytes={surviving_peak} owner_peak_rss_bytes={owner_peak} surviving_peak_reserved_bytes={surviving_reserved} owner_peak_reserved_bytes={owner_reserved} surviving_unconfirmed_ownership_samples={unconfirmed_samples}",
+        started.elapsed().as_millis()
+    );
 }

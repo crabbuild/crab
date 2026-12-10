@@ -99,18 +99,22 @@ def applications(api, owner, work):
 
 
 def large(api, owner, work):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    import httpx2
     import pyarrow as pa
     import pyarrow.parquet as pq
+    from huggingface_hub.errors import HfHubHTTPError
     from safetensors import safe_open
 
     size = 2 * 1024**3 + 65536
     block = 8 * 1024**2
-    for name, kind, filename in (
-        ("large-checkpoint", "model", "checkpoint.safetensors"),
-        ("large-parquet", "dataset", "data/train.parquet"),
-    ):
+    ready = Barrier(2, timeout=180)
+
+    def transfer(name, kind, filename, seed):
         source = work / Path(filename).name
-        rng = random.Random(832)
+        rng = random.Random(seed)
         if kind == "dataset":
             schema = pa.schema([("payload", pa.binary())])
             with pq.ParquetWriter(source, schema, compression=None) as writer:
@@ -128,20 +132,41 @@ def large(api, owner, work):
                 for start in range(0, size, block):
                     out.write(rng.randbytes(min(block, size - start)))
         repo = f"{owner}/{name}"
-        api.create_repo(repo, repo_type=kind, private=True)
-        api.upload_file(repo_id=repo, repo_type=kind, path_in_repo=filename, path_or_fileobj=source)
+        ready.wait()
+        for attempt in range(4):
+            try:
+                api.upload_file(repo_id=repo, repo_type=kind, path_in_repo=filename, path_or_fileobj=source)
+                break
+            except (httpx2.TransportError, HfHubHTTPError, RuntimeError) as error:
+                if isinstance(error, HfHubHTTPError) and error.response.status_code not in (408, 429, 500, 502, 503, 504):
+                    raise
+                if isinstance(error, RuntimeError) and not any(
+                    status in str(error).lower() for status in ("connection", "timed out", "502", "503", "504")
+                ):
+                    raise
+                if attempt == 3:
+                    raise
+                print(f"{kind}: retrying interrupted upload ({type(error).__name__})", flush=True)
+                time.sleep(2 ** attempt)
         [entry] = api.get_paths_info(repo, [filename], repo_type=kind)
         assert entry.size > 2 * 1024**3 and entry.xet_hash
         downloaded = download(repo, filename, kind)
-        assert digest(downloaded) == digest(source)
+        expected = digest(source)
+        assert digest(downloaded) == expected
         if kind == "dataset":
             assert pq.ParquetFile(downloaded).metadata.num_rows == (size + block - 1) // block
         else:
             with safe_open(downloaded, framework="pt") as checkpoint:
                 assert checkpoint.get_slice("payload").get_shape() == [size]
-        print(f"{kind}: verified {entry.size} bytes through Xet", flush=True)
+        print(f"{kind}: verified {entry.size} bytes through Xet (SHA-256 {expected.hex()})", flush=True)
         source.unlink()
         downloaded.resolve().unlink()
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        model = workers.submit(transfer, "large-checkpoint", "model", "checkpoint.safetensors", 831)
+        dataset = workers.submit(transfer, "large-parquet", "dataset", "data/train.parquet", 832)
+        model.result()
+        dataset.result()
 
 
 if __name__ == "__main__":

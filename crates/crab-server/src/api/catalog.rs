@@ -632,13 +632,35 @@ async fn create_organization(
     let actor = super::organizations::actor(&server, &principal).await?;
     input.normalize_templates();
     input.validate()?;
-    app::account(&principal)?;
-    let initial = InitialFiles::from_creation(&input, hub.is_some());
+    let identity = app::account(&principal)?;
+    let hub = hub.is_some();
+    let initial = InitialFiles::from_creation(&input, hub);
     let worker = Arc::clone(&server);
     let account = principal.clone();
     let prepare = move |cancel: tokio_util::sync::CancellationToken| async move {
         let cells = worker.cells().ok_or(app::Error::CellUnavailable)?;
         let address = Address::Organization(organization);
+        let owner = organization_owner_name(&worker, organization, actor).await?;
+        // Resume the original policy ticket before authorizing again. The
+        // ticket fixes the branch and creator grant across owner handoffs.
+        if hub
+            && let Some(request_id) = worker
+                .catalog()
+                .ok_or(app::Error::CellUnavailable)?
+                .pending_organization_hub_creation(
+                    organization,
+                    &owner,
+                    &input,
+                    &MembershipActor {
+                        issuer: identity.issuer,
+                        subject: identity.subject,
+                    },
+                )
+                .await
+                .map_err(|source| app::Error::RepositorySetup(Box::new(source.into())))?
+        {
+            input.request_id = request_id;
+        }
         let intent = Creation {
             actor,
             request_id: input.request_id,
@@ -671,7 +693,6 @@ async fn create_organization(
         if cancel.is_cancelled() {
             return Err(app::Error::MergeBusy);
         }
-        let owner = organization_owner_name(&worker, organization, actor).await?;
         let record = reserve(
             &worker,
             &account,
@@ -681,6 +702,7 @@ async fn create_organization(
             },
             grant_creator,
             input,
+            hub,
         )
         .await?;
         if record.application == RepositoryApplicationState::EmptyCellPending
@@ -808,7 +830,8 @@ async fn create(
             "Choose a visibility available for this account",
         ));
     }
-    let initial = InitialFiles::from_creation(&input, hub.is_some());
+    let hub = hub.is_some();
+    let initial = InitialFiles::from_creation(&input, hub);
     let destination = if principal.is_local() {
         BrowserNamespace::Personal(owner)
     } else {
@@ -820,7 +843,7 @@ async fn create(
             },
         }
     };
-    let record = reserve(&server, &principal, destination, true, input).await?;
+    let record = reserve(&server, &principal, destination, true, input, hub).await?;
     publish(
         &server,
         &principal,
@@ -837,6 +860,7 @@ async fn reserve(
     namespace: BrowserNamespace,
     grant_creator: bool,
     input: BrowserCreation,
+    hub: bool,
 ) -> app::Result<CatalogRecord> {
     let actor = app::actor(principal)?;
     let catalog = server.catalog().ok_or(app::Error::CellUnavailable)?;
@@ -858,6 +882,7 @@ async fn reserve(
                 subject: actor.subject,
             },
             members,
+            hub,
         )
         .await
         .map_err(|error| match error {
@@ -1098,6 +1123,7 @@ mod tests {
                     name: "Alice".into(),
                     access: RepositoryAccess::Admin,
                 }],
+                false,
             )
             .await
             .unwrap();

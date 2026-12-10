@@ -125,6 +125,8 @@ pub struct CatalogRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) property_seed: Option<Uuid>,
     pub application: RepositoryApplicationState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hub_reservation: Option<HubReservation>,
     // The creation request matches the original description on replay.
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,6 +156,13 @@ pub struct CatalogRecord {
     // from the moment its refs become visible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mirror: Option<PullMirror>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct HubReservation {
+    request_id: Uuid,
+    actor: MembershipActor,
 }
 
 /// Upstream whose branches and tags a read-only pull mirror follows.
@@ -464,6 +473,7 @@ impl CatalogDocument {
                 || !record.property_seed_valid()
                 || !record.fork_baseline_valid()
                 || !record.fork_creator_valid()
+                || !record.hub_reservation_valid()
                 || (record.visibility.value.is_public()
                     && record.application != RepositoryApplicationState::CellReady)
                 || !names.insert((record.owner.to_lowercase(), record.name.to_lowercase()))
@@ -822,6 +832,21 @@ impl CatalogRecord {
             return NamespaceOwner::Organization(organization);
         }
         NamespaceOwner::Unmanaged
+    }
+
+    fn hub_reservation_valid(&self) -> bool {
+        self.hub_reservation.as_ref().is_none_or(|reservation| {
+            let organization = self.organization_id().map(organization_namespace);
+            let namespace = organization.as_deref().unwrap_or(&self.owner);
+            self.application == RepositoryApplicationState::EmptyCellPending
+                && !reservation.request_id.is_nil()
+                && valid_actor(&reservation.actor)
+                && self.id == browser_repository_id(namespace, reservation.request_id)
+                && self
+                    .personal_owner
+                    .as_ref()
+                    .is_none_or(|owner| owner == &reservation.actor)
+        })
     }
 
     fn fork_creator_valid(&self) -> bool {
@@ -1203,6 +1228,7 @@ impl CatalogStore {
             ownership_epoch: 0,
             property_seed: None,
             application: RepositoryApplicationState::EmptyCellPending,
+            hub_reservation: None,
             description,
             description_edit: None,
             topics: topics::Topics::default(),
@@ -1229,12 +1255,33 @@ impl CatalogStore {
         Ok(record)
     }
 
+    pub(crate) async fn pending_organization_hub_creation(
+        &self,
+        organization: Uuid,
+        owner: &str,
+        input: &BrowserCreation,
+        actor: &MembershipActor,
+    ) -> Result<Option<Uuid>, CatalogError> {
+        let (document, _) = self.load_snapshot().await?;
+        Ok(document.repositories.iter().find_map(|record| {
+            let pending = record.hub_reservation.as_ref()?;
+            (record.organization_id() == Some(organization)
+                && record.owner == owner
+                && record.name == input.name
+                && record.description == input.description
+                && record.creation_visibility == input.visibility
+                && &pending.actor == actor)
+                .then_some(pending.request_id)
+        }))
+    }
+
     pub(crate) async fn reserve_browser_repository(
         &self,
         namespace: BrowserNamespace,
         input: BrowserCreation,
         actor: MembershipActor,
         members: Vec<RepositoryMember>,
+        hub: bool,
     ) -> Result<CatalogRecord, CatalogError> {
         let personal_owner = namespace.personal_owner();
         let org_id_seed = match &namespace {
@@ -1257,6 +1304,10 @@ impl CatalogStore {
             },
             None => attributes::Attributes::default(),
         };
+        let hub_reservation = hub.then(|| HubReservation {
+            request_id: input.request_id,
+            actor: actor.clone(),
+        });
         self.insert_with_mode(
             CatalogRecord {
                 id,
@@ -1275,6 +1326,7 @@ impl CatalogStore {
                 ownership_epoch: 0,
                 property_seed: None,
                 application: RepositoryApplicationState::EmptyCellPending,
+                hub_reservation,
                 description: input.description,
                 description_edit: None,
                 topics: topics::Topics::default(),
@@ -1354,6 +1406,7 @@ impl CatalogStore {
                 ownership_epoch: 0,
                 property_seed: None,
                 application: RepositoryApplicationState::GitImportPending,
+                hub_reservation: None,
                 description,
                 description_edit: None,
                 topics: topics::Topics::default(),
@@ -1425,6 +1478,7 @@ impl CatalogStore {
             ownership_epoch: 0,
             property_seed: None,
             application: RepositoryApplicationState::EmptyCellPending,
+            hub_reservation: None,
             description,
             description_edit: None,
             topics: topics::Topics::default(),
@@ -1829,6 +1883,7 @@ impl CatalogStore {
                 return Err(CatalogError::Conflict);
             }
             record.application = RepositoryApplicationState::CellReady;
+            record.hub_reservation = None;
             if record.creation_visibility.is_public() {
                 record.visibility = visibility::Setting {
                     version: 1,
@@ -1900,8 +1955,19 @@ impl CatalogStore {
                     && match &mode {
                         InsertMode::ExistingPrefix => existing.prefix == record.prefix,
                         InsertMode::Reserved(_) => {
-                            existing.id == record.id
-                                && existing.prefix == record.prefix
+                            // Personal Hub clients cannot supply a creation ticket on retry.
+                            // The catalog CAS must choose the same pending reservation even
+                            // when two fresh submissions race for that name.
+                            let same_hub_creator = record.organization.is_none()
+                                && existing
+                                    .hub_reservation
+                                    .as_ref()
+                                    .zip(record.hub_reservation.as_ref())
+                                    .is_some_and(|(existing, requested)| {
+                                        existing.actor == requested.actor
+                                    });
+                            ((existing.id == record.id && existing.prefix == record.prefix)
+                                || same_hub_creator)
                                 && existing.owner == record.owner
                                 && existing.name == record.name
                                 && existing.description == record.description

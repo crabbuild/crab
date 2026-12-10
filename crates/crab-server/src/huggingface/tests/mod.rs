@@ -304,6 +304,181 @@ async fn hub_errors_name_the_missing_repository_revision_or_file() {
 }
 
 #[tokio::test]
+async fn hub_retries_a_durable_personal_reservation_before_the_cell_exists() {
+    use crate::catalog::{
+        BrowserCreation, BrowserNamespace, MembershipActor, RepositoryApplicationState,
+        visibility::Visibility,
+    };
+
+    let h = Harness::with_ci_key("huggingface").await;
+    let token = alice(&h).await;
+    let listener = serve(&h).await;
+    let hub = Client {
+        h: &h,
+        endpoint: &listener.endpoint,
+        token: &token,
+    };
+    let catalog = h.server.catalog().unwrap();
+    let actor = MembershipActor {
+        issuer: h.provider.issuer.clone(),
+        subject: "alice-id".into(),
+    };
+    let pending = catalog
+        .reserve_browser_repository(
+            BrowserNamespace::ManagedPersonal {
+                owner: "alice".into(),
+                actor: actor.clone(),
+            },
+            BrowserCreation {
+                request_id: uuid::Uuid::now_v7(),
+                name: "interrupted".into(),
+                description: String::new(),
+                visibility: Visibility::Private,
+                properties: Default::default(),
+                add_readme: false,
+                gitignore_template: None,
+                license_template: None,
+            },
+            actor,
+            vec![crate::RepositoryMember {
+                subject: "alice-id".into(),
+                name: "Alice".into(),
+                access: crate::RepositoryAccess::Admin,
+            }],
+            true,
+        )
+        .await
+        .unwrap();
+
+    let create = |visibility| {
+        hub.json(
+            Method::POST,
+            "/api/repos/create",
+            json!({"name":"interrupted","type":"dataset","visibility":visibility}),
+        )
+    };
+    assert_eq!(create("public").await.0, StatusCode::CONFLICT);
+    let (status, response) = create("private").await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+
+    let (snapshot, _) = catalog.load().await.unwrap();
+    let recovered = snapshot.repository_by_id(pending.id).unwrap();
+    assert_eq!(recovered.application, RepositoryApplicationState::CellReady);
+    let (status, info) = hub
+        .json(Method::GET, "/api/datasets/alice/interrupted", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(info["sha"].as_str().unwrap().len(), 40);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn hub_retries_an_organization_reservation_on_its_original_branch() {
+    use crate::{
+        catalog::{BrowserCreation, BrowserNamespace, MembershipActor, visibility::Visibility},
+        cells::{
+            Address,
+            organization::repositories::{AuthorizeCreation, Creation, CreationOutcome},
+        },
+    };
+    use uuid::Uuid;
+
+    let h = Harness::with_ci_key("huggingface").await;
+    let token = alice(&h).await;
+    let (organization, actor, _) = crate::tests::http::organizations::bootstrap(&h).await;
+    let owner = format!("eng-{}", organization.simple());
+    let cookie = h.login().await;
+    let policy = format!("/api/organizations/{organization}/repository-policy");
+    let configure = |version, branch| {
+        h.write(
+            Method::PUT,
+            &policy,
+            &cookie,
+            json!({"version": version, "member_creation": false, "member_transfer": false,
+                   "baseline": null, "default_branch": branch}),
+        )
+    };
+    configure(0, "trunk").await.error_for_status().unwrap();
+    let request_id = Uuid::now_v7();
+    let created = h
+        .server
+        .cells()
+        .unwrap()
+        .command::<AuthorizeCreation>(
+            Address::Organization(organization),
+            crate::app::mutation_identity().unwrap(),
+            Creation {
+                actor,
+                request_id,
+                name: "interrupted".into(),
+                description: String::new(),
+                visibility: Visibility::Private,
+                properties: Default::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(
+        matches!(created, CreationOutcome::Accepted { default_branch, .. } if default_branch == "trunk")
+    );
+    let catalog = h.server.catalog().unwrap();
+    let pending = catalog
+        .reserve_browser_repository(
+            BrowserNamespace::Organization {
+                id: organization,
+                owner: owner.clone(),
+            },
+            BrowserCreation {
+                request_id,
+                name: "interrupted".into(),
+                description: String::new(),
+                visibility: Visibility::Private,
+                properties: Default::default(),
+                add_readme: false,
+                gitignore_template: None,
+                license_template: None,
+            },
+            MembershipActor {
+                issuer: h.provider.issuer.clone(),
+                subject: "alice-id".into(),
+            },
+            Vec::new(),
+            true,
+        )
+        .await
+        .unwrap();
+    configure(1, "develop").await.error_for_status().unwrap();
+
+    let listener = serve(&h).await;
+    let hub = Client {
+        h: &h,
+        endpoint: &listener.endpoint,
+        token: &token,
+    };
+    let (status, _) = hub.json(Method::POST, "/api/repos/create", json!({
+        "name": "interrupted", "type": "model", "organization": owner, "visibility": "private",
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+    let (snapshot, _) = catalog.load().await.unwrap();
+    assert!(snapshot.repository_by_id(pending.id).is_some());
+    let endpoint = format!("/api/models/{owner}/interrupted/revision");
+    assert_eq!(
+        hub.json(Method::GET, &format!("{endpoint}/trunk"), Value::Null)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        hub.json(Method::GET, &format!("{endpoint}/develop"), Value::Null)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    h.close().await;
+}
+
+#[tokio::test]
 async fn hub_recovers_native_empty_datasets_and_accepts_the_client_batch_limit() {
     let h = Harness::with_ci_key("huggingface").await;
     let token = alice(&h).await;

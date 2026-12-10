@@ -47,6 +47,8 @@ mod xet;
 mod tests;
 
 pub(crate) use admission::WriteAdmission;
+#[cfg(all(test, unix))]
+pub(crate) use staging::has_staged_xorb;
 pub(crate) use staging::sweep;
 
 /// The repository kinds a Hub repository id can name. Every catalog
