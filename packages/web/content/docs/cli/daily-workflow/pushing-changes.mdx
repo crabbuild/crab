@@ -48,6 +48,12 @@ Each transaction installs and verifies its pack before publishing its index and
 metadata. A failure stops new transactions, waits for active transactions to
 finish, and leaves the remote refs unchanged.
 
+A push also proves which objects each of its refs can read. When that proof
+exceeds its limit for a push of several refs, Crab publishes the refs in
+smaller batches, each committed on its own. If a later batch fails, the refs
+earlier batches published stay published and the rest are rejected. An
+`--atomic` push reports the limit instead.
+
 ## Verify publication
 
 Check the ref and repository closure after a successful push:
@@ -74,12 +80,11 @@ another job will hydrate the result.
   chunks are skipped. Eligible file-backed S3 and GCS uploads also reuse
   journaled provider parts; completion is accepted only after the canonical
   object passes size and Blake3 read-back verification.
-- One push proves which objects each of its refs can read, and that proof is
-  capped at 128 MiB. When a push of several refs exceeds it, Crab publishes the
-  refs in smaller batches, each committed on its own. If a later batch fails,
-  the refs earlier batches published stay published. An `--atomic` push
-  reports `shared Git visibility exceeds its 134217728-byte limit` instead;
-  push its refs in smaller batches.
+- If a push fails because `shared Git visibility exceeds its 134217728-byte
+  limit`, push its refs in smaller batches. One push proves which objects each
+  of its refs can read, and that proof is capped at 128 MiB. Kubernetes with
+  all 1,262 tags exceeds it in one push; its default branch followed by tags in
+  batches of 250 does not.
 - If a teammate cannot hydrate a file, run `crab fsck` locally and confirm the
   producing machine completed `crab push`.
 - Use `crab logs` for detailed diagnostics when a push fails in CI.
