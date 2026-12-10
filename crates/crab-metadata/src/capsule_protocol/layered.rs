@@ -34,7 +34,10 @@ pub(super) const MAX_CHECKPOINT_FOOTER_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LAYER_FOOTER_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PHYSICAL_SOURCES: usize = 64;
 const MAX_SOURCE_MEMBERS: usize = 512;
-const MAX_LAYERED_VISIBILITY_BYTES: usize = 128 * 1024 * 1024;
+// Checkpoint visibility is the same shared encoding over every ref, so it
+// shares the transaction proof's ceiling.
+const MAX_LAYERED_VISIBILITY_BYTES: usize =
+    crate::git_visibility::MAX_GIT_VISIBILITY_INDEX_BYTES as usize;
 pub(super) const MAX_CHECKPOINT_BYTES: u64 =
     (MAX_LAYERED_VISIBILITY_BYTES + MAX_CACHE_BYTES + MAX_CHECKPOINT_FOOTER_BYTES + TRAILER_BYTES)
         as u64;

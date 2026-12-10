@@ -295,7 +295,7 @@ use direct sets; large repeated memberships use a shared dictionary, interned
 bitmap chunks and sparse sets with 4 KiB leaves and 32 KiB directories. Each
 ref has its own authenticated root; dictionary retention grants no ref access.
 Source/member ordinal chunks require exact coverage and final-chunk length.
-Complete decoding reconstructs the canonical layout, with the same 128 MiB
+Complete decoding reconstructs the canonical layout, with the same 512 MiB
 proof ceiling, source/member bindings and checkpoint CAS.
 In-memory snapshots retain sparse closures or bitmaps through ordinal remapping
 and restoration, instead of expanding every membership into a separate u32.
@@ -1042,12 +1042,13 @@ Ordinary readers, inspection, GC and checkpoint builders
 retain complete capture. Root replacement uses the same identity/epoch checks
 and bounded recapture; this adds no persisted format or compatibility path.
 
-Checkpoint visibility shares heavily overlapping ref memberships before the
-128 MiB format ceiling becomes a concern. More than four memberships per retained
-OID, spanning at least two ordinary page bodies, selects shared dictionary/bitmap
-encoding. All checkpoint visibility descriptors use version 1. Shared leaves
-use 4 KiB pages and 32 KiB directories; sparse checkpoints use ordinary object
-sets. Complete validation rebuilds the canonical layout selected by the data.
+Checkpoint visibility shares heavily overlapping ref memberships long before
+the 512 MiB format ceiling becomes a concern. More than four memberships per
+retained OID, spanning at least two ordinary page bodies, or direct sets past
+64 MiB select shared dictionary/bitmap encoding. All checkpoint visibility
+descriptors use version 1. Shared leaves use 4 KiB pages and 32 KiB
+directories; sparse checkpoints use ordinary object sets. Complete validation
+rebuilds the canonical layout selected by the data.
 
 Nested recipes retain authenticated page references into their original catalog
 sections and must match the aggregate's logical-value commitment.
