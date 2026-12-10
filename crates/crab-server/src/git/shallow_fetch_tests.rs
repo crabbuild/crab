@@ -1,4 +1,5 @@
 use std::io::Write as _;
+use std::path::Path;
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
@@ -9,40 +10,13 @@ use crate::tests::server as fixtures;
 
 /// Git cuts a shallow client's walk only at its own boundaries, so a merge of
 /// a branch that forked behind the boundary carries that branch's history.
-/// The side history outruns the native producer's 1,024-commit walk budget.
 #[tokio::test(flavor = "multi_thread")]
 async fn shallow_clone_fetch_follows_merges_past_its_boundary() {
     let server = fixtures::fixture().await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let stop = CancellationToken::new();
-    let stopped = stop.clone();
-    let app = router(Arc::clone(&server));
-    let http = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(stopped.cancelled_owned())
-            .await
-            .unwrap();
-    });
-    let url = format!("http://127.0.0.1:{port}/git/team/repo.git");
+    let (url, stop, http) = serve(&server).await;
     let source = tempfile::tempdir().unwrap();
     let path = source.path();
-    success(
-        path,
-        &["init", "--initial-branch=main", "--object-format=sha1", "."],
-    )
-    .await;
-    let mut commits = Vec::new();
-    for generation in 1..=3 {
-        std::fs::write(
-            path.join("history.txt"),
-            format!("generation {generation}\n"),
-        )
-        .unwrap();
-        success(path, &["add", "history.txt"]).await;
-        success(path, &["commit", "-m", &format!("generation {generation}")]).await;
-        commits.push(success(path, &["rev-parse", "HEAD"]).await);
-    }
+    let commits = linear_history(path).await;
     success(path, &["push", &url, "main"]).await;
     let client = tempfile::tempdir().unwrap();
     success(
@@ -60,25 +34,7 @@ async fn shallow_clone_fetch_follows_merges_past_its_boundary() {
     )
     .await;
 
-    let commit = "commit refs/heads/side\ncommitter Crab Test <crab@example.invalid> 1 +0000\ndata 4\nside\n";
-    let mut side_history = format!(
-        "{commit}from {}\nM 100644 inline side.txt\ndata 5\nside\n\n",
-        commits[0]
-    );
-    side_history.push_str(&format!("{commit}\n").repeat(1_100));
-    let mut import = std::process::Command::new("git")
-        .args(["fast-import", "--quiet"])
-        .current_dir(path)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    import
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(side_history.as_bytes())
-        .unwrap();
-    assert!(import.wait().unwrap().success());
+    import_long_side_history(path, &commits[0]);
     let side = success(path, &["rev-parse", "side"]).await;
     success(path, &["merge", "--no-ff", "-m", "merge side", "side"]).await;
     let merge = success(path, &["rev-parse", "HEAD"]).await;
@@ -111,4 +67,125 @@ async fn shallow_clone_fetch_follows_merges_past_its_boundary() {
     http.await.unwrap();
     server.cancellation.cancel();
     server.shutdown_runtimes().await.unwrap();
+}
+
+/// Depth and filtered clones whose walk outruns the native producer's budget
+/// get exactly the boundary and objects of Git's own clone. The depth
+/// boundary is known only once the pack is generated.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_depth_and_filter_clones_match_git() {
+    let server = fixtures::fixture().await;
+    let (url, stop, http) = serve(&server).await;
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    let commits = linear_history(path).await;
+    success(path, &["config", "uploadpack.allowFilter", "true"]).await;
+    import_long_side_history(path, &commits[0]);
+    success(path, &["merge", "--no-ff", "-m", "merge side", "side"]).await;
+    success(path, &["push", &url, "main"]).await;
+    let source_url = format!("file://{}", path.display());
+
+    for options in [
+        &["--depth=1050"][..],
+        &["--filter=blob:none"],
+        &["--depth=1050", "--filter=blob:none"],
+    ] {
+        let mut clones = Vec::new();
+        for remote in [&url, &source_url] {
+            let clone = tempfile::tempdir().unwrap();
+            let mut args = vec![
+                "-c",
+                "protocol.version=2",
+                "clone",
+                "--bare",
+                "--no-tags",
+                "--single-branch",
+                "--branch=main",
+            ];
+            args.extend(options);
+            args.extend([remote.as_str(), "."]);
+            success(clone.path(), &args).await;
+            let shallow = std::fs::read_to_string(clone.path().join("shallow")).unwrap_or_default();
+            let objects = success(
+                clone.path(),
+                &[
+                    "cat-file",
+                    "--batch-all-objects",
+                    "--batch-check=%(objectname)",
+                ],
+            )
+            .await;
+            clones.push((shallow, objects));
+        }
+        assert_eq!(clones[0], clones[1], "{options:?}");
+    }
+
+    stop.cancel();
+    http.await.unwrap();
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
+async fn serve(
+    server: &Arc<crate::server::Server>,
+) -> (String, CancellationToken, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = CancellationToken::new();
+    let stopped = stop.clone();
+    let app = router(Arc::clone(server));
+    let http = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(stopped.cancelled_owned())
+            .await
+            .unwrap();
+    });
+    (
+        format!("http://127.0.0.1:{port}/git/team/repo.git"),
+        stop,
+        http,
+    )
+}
+
+/// Commit three generations of one file on `main`.
+async fn linear_history(path: &Path) -> Vec<String> {
+    success(
+        path,
+        &["init", "--initial-branch=main", "--object-format=sha1", "."],
+    )
+    .await;
+    let mut commits = Vec::new();
+    for generation in 1..=3 {
+        std::fs::write(
+            path.join("history.txt"),
+            format!("generation {generation}\n"),
+        )
+        .unwrap();
+        success(path, &["add", "history.txt"]).await;
+        success(path, &["commit", "-m", &format!("generation {generation}")]).await;
+        commits.push(success(path, &["rev-parse", "HEAD"]).await);
+    }
+    commits
+}
+
+/// Fork `side` at `from` with 1,101 commits, more than the native producer's
+/// 1,024-commit walk budget.
+fn import_long_side_history(path: &Path, from: &str) {
+    let commit = "commit refs/heads/side\ncommitter Crab Test <crab@example.invalid> 1 +0000\ndata 4\nside\n";
+    let mut side_history =
+        format!("{commit}from {from}\nM 100644 inline side.txt\ndata 5\nside\n\n");
+    side_history.push_str(&format!("{commit}\n").repeat(1_100));
+    let mut import = std::process::Command::new("git")
+        .args(["fast-import", "--quiet"])
+        .current_dir(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    import
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(side_history.as_bytes())
+        .unwrap();
+    assert!(import.wait().unwrap().success());
 }

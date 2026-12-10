@@ -183,7 +183,9 @@ fn preplanned_pack_request_digest_binds_shallow_incremental_negotiation() {
         thin_pack: true,
         ..FetchRequest::default()
     };
-    assert!(request_pack_preplanning_cache_eligible(&request, true));
+    assert!(request_pack_preplanning_cache_eligible(
+        &request, true, false
+    ));
 
     let digest = preplanned_pack_request_digest(&request);
     let mut changed = request.clone();
@@ -197,10 +199,14 @@ fn preplanned_pack_request_digest_binds_shallow_incremental_negotiation() {
     assert_ne!(digest, preplanned_pack_request_digest(&changed));
     changed = request.clone();
     changed.deepen = Some(1);
-    assert!(!request_pack_preplanning_cache_eligible(&changed, true));
+    assert!(!request_pack_preplanning_cache_eligible(
+        &changed, true, false
+    ));
     changed = request;
     changed.filter = UploadPackFilter::BlobNone;
-    assert!(!request_pack_preplanning_cache_eligible(&changed, true));
+    assert!(!request_pack_preplanning_cache_eligible(
+        &changed, true, false
+    ));
     let changed = FetchRequest {
         wants: vec![second],
         haves: vec![first],
@@ -208,18 +214,39 @@ fn preplanned_pack_request_digest_binds_shallow_incremental_negotiation() {
         include_tags: true,
         ..FetchRequest::default()
     };
-    assert!(request_pack_preplanning_cache_eligible(&changed, true));
+    assert!(request_pack_preplanning_cache_eligible(
+        &changed, true, false
+    ));
 }
 
 #[test]
-fn only_fresh_unconstrained_depth_clones_share_a_request_plan() {
+fn only_fresh_depth_and_filtered_clones_share_a_request_plan() {
     let tip = ObjectId::from_hex(b"2222222222222222222222222222222222222222").expect("object ID");
     let clone = FetchRequest {
         wants: vec![tip],
         deepen: Some(1),
         ..FetchRequest::default()
     };
-    assert!(request_pack_preplanning_cache_eligible(&clone, true));
+    let filtered = FetchRequest {
+        deepen: None,
+        filter: UploadPackFilter::BlobNone,
+        ..clone.clone()
+    };
+    for shared in [
+        &clone,
+        &filtered,
+        &FetchRequest {
+            deepen: Some(1),
+            ..filtered.clone()
+        },
+    ] {
+        assert!(request_pack_preplanning_cache_eligible(shared, true, false));
+        // A partial clone's lazy fetch, or a snapshot too small to share.
+        assert!(!request_pack_preplanning_cache_eligible(shared, true, true));
+        assert!(!request_pack_preplanning_cache_eligible(
+            shared, false, false
+        ));
+    }
 
     for changed in [
         FetchRequest {
@@ -235,13 +262,14 @@ fn only_fresh_unconstrained_depth_clones_share_a_request_plan() {
             ..clone.clone()
         },
         FetchRequest {
-            filter: UploadPackFilter::BlobNone,
+            deepen: None,
             ..clone.clone()
         },
     ] {
-        assert!(!request_pack_preplanning_cache_eligible(&changed, true));
+        assert!(!request_pack_preplanning_cache_eligible(
+            &changed, true, false
+        ));
     }
-    assert!(!request_pack_preplanning_cache_eligible(&clone, false));
 }
 
 #[test]

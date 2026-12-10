@@ -56,13 +56,30 @@ pub struct RepackDeltaBase {
     pub data: Vec<u8>,
 }
 
-/// One authorized annotated tag considered for shallow fetch inclusion.
+/// One authorized annotated tag that `include-tag` may add to a native fetch.
 #[derive(Debug, Clone, Copy)]
-pub struct ShallowFetchTag {
+pub struct IncludedTag {
     /// Annotated tag object referenced by the visible tag ref.
     pub target: gix_hash::ObjectId,
     /// Final object referenced by the annotated tag chain.
     pub peeled: gix_hash::ObjectId,
+}
+
+/// Negotiated inputs that [`repack_native_fetch`] lets Git evaluate.
+#[derive(Debug, Clone, Default)]
+pub struct NativeFetch {
+    /// Authorized wants.
+    pub wants: Vec<gix_hash::ObjectId>,
+    /// Visible haves whose closures the client already holds.
+    pub common_haves: Vec<gix_hash::ObjectId>,
+    /// The client's existing shallow boundary.
+    pub shallow: Vec<gix_hash::ObjectId>,
+    /// A fresh clone's depth; the response declares the boundary Git derives.
+    pub deepen: Option<u32>,
+    /// A Git filter-spec that reads no object outside the walk.
+    pub filter: Option<String>,
+    /// Visible annotated tags that `include-tag` may add.
+    pub included_tags: Vec<IncludedTag>,
 }
 
 /// A verified pack produced by geometric consolidation.
@@ -1319,33 +1336,37 @@ fn install_delta_bases(source_git: &Path, bases: &[RepackDeltaBase]) -> Result<(
     Ok(())
 }
 
-/// Generate the exact self-contained pack for an existing shallow client's negotiation.
+/// Generate the exact self-contained pack Git's upload-pack sends for one negotiation.
 ///
-/// The source packs are one immutable repository inventory. Git evaluates the
-/// requested wants and common haves with the client's shallow boundaries
-/// installed, then the generated index is compared with that exact revision
-/// selection so reused deltas cannot add an unauthorized object. Source packs
-/// must have passed object validation before entering the committed inventory;
-/// the generated transfer pack revalidates its pack, index, reverse-index, and
-/// exact object-set checksums without inflating every object a second time.
-pub fn repack_shallow_fetch(
+/// The source packs are one immutable repository inventory. Git walks the
+/// wants and common haves with the client's shallow boundary installed, or
+/// with the boundary a fresh clone's depth sets, and applies the filter; the
+/// generated index is then compared with that exact revision selection so
+/// reused deltas cannot add an unauthorized object. Returns the pack and the
+/// boundary a depth clone's response declares, empty without a depth. Source
+/// packs must have passed object validation before entering the committed
+/// inventory; the generated transfer pack revalidates its pack, index,
+/// reverse-index, and exact object-set checksums without inflating every
+/// object a second time.
+pub fn repack_native_fetch(
     sources: &[RepackSource],
-    wants: &[gix_hash::ObjectId],
-    common_haves: &[gix_hash::ObjectId],
-    shallow: &[gix_hash::ObjectId],
-    included_tags: &[ShallowFetchTag],
+    fetch: &NativeFetch,
     maximum_objects: usize,
-) -> Result<GeometricRepackedRepository, RepackError> {
-    if sources.is_empty() || wants.is_empty() || common_haves.is_empty() || shallow.is_empty() {
+) -> Result<(GeometricRepackedRepository, Vec<gix_hash::ObjectId>), RepackError> {
+    let fresh = fetch.common_haves.is_empty() && fetch.shallow.is_empty();
+    if sources.is_empty()
+        || fetch.wants.is_empty()
+        || fetch.deepen.is_some_and(|depth| depth == 0 || !fresh)
+    {
         return Err(RepackError::SelectedObjectSet {
-            pack_id: "shallow-fetch".to_owned(),
-            reason: "shallow fetch requires source packs, wants, common haves, and boundaries"
+            pack_id: "native-fetch".to_owned(),
+            reason: "native fetch requires source packs and wants, and deepens only fresh clones"
                 .to_owned(),
         });
     }
 
     let workspace =
-        tempfile::tempdir().map_err(|source| io_error("create shallow-fetch workspace", source))?;
+        tempfile::tempdir().map_err(|source| io_error("create native-fetch workspace", source))?;
     let source_git = workspace.path().join("source.git");
     initialize_bare_repository(&source_git)?;
     let pack_dir = source_git.join("objects/pack");
@@ -1355,47 +1376,59 @@ pub fn repack_shallow_fetch(
         });
     let _ = install_source_packs(&pack_dir, sources, concurrency, false)?;
 
-    let shallow_path = source_git.join("shallow");
-    let mut shallow_file = File::create(&shallow_path)
-        .map_err(|source| io_error(format!("create {}", shallow_path.display()), source))?;
-    for oid in shallow {
-        writeln!(shallow_file, "{oid}")
-            .map_err(|source| io_error(format!("write {}", shallow_path.display()), source))?;
+    let depth_boundary = match fetch.deepen {
+        Some(depth) => deepen_boundary(&source_git, workspace.path(), &fetch.wants, depth)?,
+        None => Vec::new(),
+    };
+    // Git walks no parent of a boundary commit, whether the client already
+    // holds that boundary or the requested depth sets it.
+    if !fetch.shallow.is_empty() || !depth_boundary.is_empty() {
+        let shallow_path = source_git.join("shallow");
+        let mut shallow_file = File::create(&shallow_path)
+            .map_err(|source| io_error(format!("create {}", shallow_path.display()), source))?;
+        for oid in fetch.shallow.iter().chain(&depth_boundary) {
+            writeln!(shallow_file, "{oid}")
+                .map_err(|source| io_error(format!("write {}", shallow_path.display()), source))?;
+        }
     }
-    drop(shallow_file);
 
-    let revisions_path = workspace.path().join("shallow-fetch-revisions.txt");
+    let revisions_path = workspace.path().join("native-fetch-revisions.txt");
     let mut revisions = File::create(&revisions_path)
         .map_err(|source| io_error(format!("create {}", revisions_path.display()), source))?;
-    for oid in wants {
+    for oid in &fetch.wants {
         writeln!(revisions, "{oid}")
             .map_err(|source| io_error(format!("write {}", revisions_path.display()), source))?;
     }
-    for oid in common_haves {
+    for oid in &fetch.common_haves {
         writeln!(revisions, "^{oid}")
             .map_err(|source| io_error(format!("write {}", revisions_path.display()), source))?;
     }
     drop(revisions);
 
-    let object_list = workspace.path().join("shallow-fetch-objects.txt");
+    let object_list = workspace.path().join("native-fetch-objects.txt");
     let revision_input = File::open(&revisions_path)
         .map_err(|source| io_error(format!("open {}", revisions_path.display()), source))?;
     let object_output = File::create(&object_list)
         .map_err(|source| io_error(format!("create {}", object_list.display()), source))?;
+    let mut rev_list = Command::new("git");
+    rev_list
+        .arg(format!("--git-dir={}", source_git.display()))
+        .args(["rev-list", "--stdin", "--objects", "--no-object-names"]);
+    if let Some(filter) = &fetch.filter {
+        rev_list.arg(format!("--filter={filter}"));
+    }
     run_git(
-        Command::new("git")
-            .arg(format!("--git-dir={}", source_git.display()))
-            .args(["rev-list", "--stdin", "--objects", "--no-object-names"])
+        rev_list
             .stdin(Stdio::from(revision_input))
             .stdout(Stdio::from(object_output)),
-        "enumerate shallow fetch objects",
+        "enumerate native fetch objects",
     )?;
-    let selected = read_selected_oids(&object_list, maximum_objects, "shallow-fetch")?;
+    let selected = read_selected_oids(&object_list, maximum_objects, "native-fetch")?;
     let selected = include_reachable_tag_objects(
         &source_git,
         &object_list,
         selected,
-        included_tags,
+        &fetch.included_tags,
         maximum_objects,
     )?;
     let generated = pack_selected_objects(
@@ -1403,12 +1436,132 @@ pub fn repack_shallow_fetch(
         &pack_dir,
         &object_list,
         &selected,
-        "pack-crab-shallow",
+        "pack-crab-native",
         GeneratedPackValidation::Structural,
     )?;
-    Ok(GeometricRepackedRepository {
-        _workspace: workspace,
-        packs: vec![generated],
+    Ok((
+        GeometricRepackedRepository {
+            _workspace: workspace,
+            packs: vec![generated],
+        },
+        depth_boundary,
+    ))
+}
+
+/// The commits Git's upload-pack marks shallow for a fresh clone at `depth`.
+///
+/// Git measures depth from each wanted commit, peeling tags and skipping other
+/// objects, and gives every commit its shortest distance. The commits at
+/// distance `depth - 1` form the boundary, roots included.
+fn deepen_boundary(
+    source_git: &Path,
+    workspace: &Path,
+    wants: &[gix_hash::ObjectId],
+    depth: u32,
+) -> Result<Vec<gix_hash::ObjectId>, RepackError> {
+    let peel_path = workspace.join("deepen-wants.txt");
+    let mut peel = File::create(&peel_path)
+        .map_err(|source| io_error(format!("create {}", peel_path.display()), source))?;
+    for oid in wants {
+        writeln!(peel, "{oid}^{{commit}}")
+            .map_err(|source| io_error(format!("write {}", peel_path.display()), source))?;
+    }
+    drop(peel);
+    let peeled_path = workspace.join("deepen-tips.txt");
+    run_git(
+        Command::new("git")
+            .arg(format!("--git-dir={}", source_git.display()))
+            .args(["cat-file", "--batch-check=%(objectname)"])
+            .stdin(Stdio::from(File::open(&peel_path).map_err(|source| {
+                io_error(format!("open {}", peel_path.display()), source)
+            })?))
+            .stdout(Stdio::from(File::create(&peeled_path).map_err(
+                |source| io_error(format!("create {}", peeled_path.display()), source),
+            )?)),
+        "peel native fetch wants",
+    )?;
+    let peeled = std::fs::read_to_string(&peeled_path)
+        .map_err(|source| io_error(format!("read {}", peeled_path.display()), source))?;
+    // A want that peels to no commit prints "<input> missing" and has no depth.
+    let tips = peeled
+        .lines()
+        .filter(|line| !line.ends_with(" missing"))
+        .map(|line| parse_git_oid(line, "native-fetch"))
+        .collect::<Result<Vec<_>, _>>()?;
+    if tips.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let tips_path = workspace.join("deepen-commits.txt");
+    std::fs::write(
+        &tips_path,
+        tips.iter()
+            .map(|oid| format!("{oid}\n"))
+            .collect::<String>(),
+    )
+    .map_err(|source| io_error(format!("write {}", tips_path.display()), source))?;
+    let graph_path = workspace.join("deepen-graph.txt");
+    run_git(
+        Command::new("git")
+            .arg(format!("--git-dir={}", source_git.display()))
+            .args(["rev-list", "--parents", "--stdin"])
+            .stdin(Stdio::from(File::open(&tips_path).map_err(|source| {
+                io_error(format!("open {}", tips_path.display()), source)
+            })?))
+            .stdout(Stdio::from(File::create(&graph_path).map_err(
+                |source| io_error(format!("create {}", graph_path.display()), source),
+            )?)),
+        "list native fetch commit parents",
+    )?;
+    let graph = std::fs::read_to_string(&graph_path)
+        .map_err(|source| io_error(format!("read {}", graph_path.display()), source))?;
+    let mut parents = std::collections::HashMap::new();
+    for line in graph.lines() {
+        let mut oids = line
+            .split(' ')
+            .map(|oid| parse_git_oid(oid, "native-fetch"));
+        if let Some(commit) = oids.next() {
+            parents.insert(commit?, oids.collect::<Result<Vec<_>, _>>()?);
+        }
+    }
+
+    let mut seen = tips
+        .iter()
+        .copied()
+        .collect::<std::collections::HashSet<_>>();
+    let mut level = tips;
+    for _ in 1..depth {
+        let mut next = Vec::new();
+        for commit in &level {
+            let commit_parents =
+                parents
+                    .get(commit)
+                    .ok_or_else(|| RepackError::SelectedObjectSet {
+                        pack_id: "native-fetch".to_owned(),
+                        reason: format!("Git listed no parents for commit {commit}"),
+                    })?;
+            next.extend(
+                commit_parents
+                    .iter()
+                    .copied()
+                    .filter(|parent| seen.insert(*parent)),
+            );
+        }
+        if next.is_empty() {
+            // The whole history lies within the depth.
+            return Ok(Vec::new());
+        }
+        level = next;
+    }
+    level.sort_unstable();
+    level.dedup();
+    Ok(level)
+}
+
+fn parse_git_oid(value: &str, pack_id: &str) -> Result<gix_hash::ObjectId, RepackError> {
+    gix_hash::ObjectId::from_hex(value.as_bytes()).map_err(|error| RepackError::SelectedObjectSet {
+        pack_id: pack_id.to_owned(),
+        reason: format!("Git returned an invalid object ID: {error}"),
     })
 }
 
@@ -1416,7 +1569,7 @@ fn include_reachable_tag_objects(
     source_git: &Path,
     object_list: &Path,
     mut selected: Vec<gix_hash::ObjectId>,
-    included_tags: &[ShallowFetchTag],
+    included_tags: &[IncludedTag],
     maximum_objects: usize,
 ) -> Result<Vec<gix_hash::ObjectId>, RepackError> {
     let selected_set = selected.iter().copied().collect::<BTreeSet<_>>();
@@ -1431,10 +1584,10 @@ fn include_reachable_tag_objects(
     let workspace = object_list
         .parent()
         .ok_or_else(|| RepackError::SelectedObjectSet {
-            pack_id: "shallow-fetch".to_owned(),
-            reason: "shallow fetch object list has no parent directory".to_owned(),
+            pack_id: "native-fetch".to_owned(),
+            reason: "native fetch object list has no parent directory".to_owned(),
         })?;
-    let revisions_path = workspace.join("shallow-fetch-tag-revisions.txt");
+    let revisions_path = workspace.join("native-fetch-tag-revisions.txt");
     let mut revisions = File::create(&revisions_path)
         .map_err(|source| io_error(format!("create {}", revisions_path.display()), source))?;
     for tag in included_tags {
@@ -1443,7 +1596,7 @@ fn include_reachable_tag_objects(
     }
     drop(revisions);
 
-    let tag_objects_path = workspace.join("shallow-fetch-tag-objects.txt");
+    let tag_objects_path = workspace.join("native-fetch-tag-objects.txt");
     let revision_input = File::open(&revisions_path)
         .map_err(|source| io_error(format!("open {}", revisions_path.display()), source))?;
     let object_output = File::create(&tag_objects_path)
@@ -1454,23 +1607,23 @@ fn include_reachable_tag_objects(
             .args(["rev-list", "--stdin", "--objects", "--no-object-names"])
             .stdin(Stdio::from(revision_input))
             .stdout(Stdio::from(object_output)),
-        "enumerate shallow fetch tag objects",
+        "enumerate native fetch tag objects",
     )?;
     let remaining = maximum_objects.saturating_sub(selected.len());
-    let tag_objects = read_selected_oids(&tag_objects_path, remaining, "shallow-fetch-tags")?;
+    let tag_objects = read_selected_oids(&tag_objects_path, remaining, "native-fetch-tags")?;
     let mut selected_set = selected_set;
     let mut object_list = std::fs::OpenOptions::new()
         .append(true)
         .open(object_list)
-        .map_err(|source| io_error("open shallow fetch object list for tags", source))?;
+        .map_err(|source| io_error("open native fetch object list for tags", source))?;
     for oid in tag_objects {
         if selected_set.insert(oid) {
             writeln!(object_list, "{oid}")
-                .map_err(|source| io_error("append shallow fetch tag object", source))?;
+                .map_err(|source| io_error("append native fetch tag object", source))?;
             selected.push(oid);
         }
     }
-    normalize_selected_oids(&selected, "shallow-fetch")
+    normalize_selected_oids(&selected, "native-fetch")
 }
 
 fn normalize_selected_oids(
@@ -2120,23 +2273,30 @@ mod tests {
                 )
             })
         };
-        let generated = repack_shallow_fetch(
+        let (generated, boundary) = repack_native_fetch(
             &[source],
-            &[oid(&want)?],
-            &[oid(&shallow_tip)?],
-            &[oid(&shallow_tip)?],
-            &[
-                ShallowFetchTag {
-                    target: oid(&included_tag)?,
-                    peeled: oid(&side_commit)?,
-                },
-                ShallowFetchTag {
-                    target: oid(&excluded_tag)?,
-                    peeled: oid(&shallow_parent)?,
-                },
-            ],
+            &NativeFetch {
+                wants: vec![oid(&want)?],
+                common_haves: vec![oid(&shallow_tip)?],
+                shallow: vec![oid(&shallow_tip)?],
+                included_tags: vec![
+                    IncludedTag {
+                        target: oid(&included_tag)?,
+                        peeled: oid(&side_commit)?,
+                    },
+                    IncludedTag {
+                        target: oid(&excluded_tag)?,
+                        peeled: oid(&shallow_parent)?,
+                    },
+                ],
+                ..NativeFetch::default()
+            },
             100,
         )?;
+        assert!(
+            boundary.is_empty(),
+            "a shallow fetch keeps the client's boundary"
+        );
         let pack = generated
             .packs()
             .first()
@@ -2156,6 +2316,154 @@ mod tests {
         assert!(objects.contains(&oid(&included_tag)?));
         assert!(!objects.contains(&oid(&shallow_parent)?));
         assert!(!objects.contains(&oid(&excluded_tag)?));
+        Ok(())
+    }
+
+    #[test]
+    fn native_fetch_matches_git_for_fresh_depth_and_filter_clones() -> Result<(), RepackError> {
+        let root = tempfile::tempdir().map_err(|source| io_error("create test root", source))?;
+        let repository = root.path().join("repository");
+        let git = |args: &[&str]| {
+            let mut command = Command::new("git");
+            command.arg("-C").arg(&repository).args(args);
+            command
+        };
+        run_git(
+            Command::new("git")
+                .args(["init", "--quiet"])
+                .arg(&repository),
+            "initialize native-fetch test repository",
+        )?;
+        for (key, value) in [
+            ("user.name", "Crab Test"),
+            ("user.email", "crab@example.invalid"),
+            ("uploadpack.allowFilter", "true"),
+        ] {
+            run_git(
+                &mut git(&["config", key, value]),
+                "configure native-fetch test repository",
+            )?;
+        }
+        let commit = |name: &str| {
+            std::fs::write(repository.join(format!("{name}.txt")), format!("{name}\n"))
+                .map_err(|source| io_error("write native-fetch test file", source))?;
+            commit_all(&repository, name)?;
+            git_output(
+                &mut git(&["rev-parse", "HEAD"]),
+                "resolve native-fetch commit",
+            )
+        };
+        // c, m, then b and s2, a and s1, and the root at distances 0 to 4: the
+        // merge reaches the root along two paths of equal length.
+        let root_commit = commit("r")?;
+        let main_branch = git_output(
+            &mut git(&["branch", "--show-current"]),
+            "resolve main branch",
+        )?;
+        commit("a")?;
+        commit("b")?;
+        run_git(
+            &mut git(&["checkout", "--quiet", "-b", "side", &root_commit]),
+            "create native-fetch side branch",
+        )?;
+        commit("s1")?;
+        commit("s2")?;
+        run_git(
+            &mut git(&["checkout", "--quiet", &main_branch]),
+            "restore native-fetch main branch",
+        )?;
+        run_git(
+            &mut git(&["merge", "--quiet", "--no-ff", "-m", "m", "side"]),
+            "merge native-fetch side branch",
+        )?;
+        let tip = commit("c")?;
+        let tip = parse_git_oid(&tip, "native-fetch-test")?;
+        let source = source_descriptor(snapshot_pack(
+            &repository,
+            root.path(),
+            "native-fetch-source",
+        )?)?;
+        let url = format!("file://{}", repository.display());
+
+        for (index, (depth, filter)) in [
+            (Some(1), None),
+            (Some(2), None),
+            (Some(3), None),
+            (Some(4), None),
+            (Some(5), None),
+            (Some(6), None),
+            (None, Some("blob:none")),
+            (Some(3), Some("blob:none")),
+            (None, Some("tree:0")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Git's own answer: a bare clone through upload-pack over file://.
+            let clone = root.path().join(format!("clone-{index}"));
+            let mut clone_command = Command::new("git");
+            clone_command.args(["clone", "--quiet", "--bare", "--no-tags", "--single-branch"]);
+            if let Some(depth) = depth {
+                clone_command.arg(format!("--depth={depth}"));
+            }
+            if let Some(filter) = filter {
+                clone_command.arg(format!("--filter={filter}"));
+            }
+            run_git(
+                clone_command.arg(&url).arg(&clone),
+                "clone native-fetch test repository",
+            )?;
+            let expected_shallow = match std::fs::read_to_string(clone.join("shallow")) {
+                Ok(shallow) => shallow.lines().map(str::to_owned).collect::<BTreeSet<_>>(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeSet::new(),
+                Err(error) => return Err(io_error("read cloned shallow file", error)),
+            };
+            let expected_objects = git_output(
+                Command::new("git").arg("-C").arg(&clone).args([
+                    "cat-file",
+                    "--batch-all-objects",
+                    "--batch-check=%(objectname)",
+                ]),
+                "list cloned objects",
+            )?
+            .lines()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+
+            let (generated, boundary) = repack_native_fetch(
+                std::slice::from_ref(&source),
+                &NativeFetch {
+                    wants: vec![tip],
+                    deepen: depth,
+                    filter: filter.map(str::to_owned),
+                    ..NativeFetch::default()
+                },
+                1_000,
+            )?;
+            let pack = generated
+                .packs()
+                .first()
+                .ok_or_else(|| RepackError::SelectedObjectSet {
+                    pack_id: "native-fetch-test".to_owned(),
+                    reason: "test generated no pack".to_owned(),
+                })?;
+            let objects = PackLocationIter::open(
+                pack.index_path(),
+                pack.reverse_index_path(),
+                pack.pack_size,
+            )?
+            .map(|location| location.map(|location| location.oid.to_string()))
+            .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+            let boundary = boundary
+                .iter()
+                .map(ToString::to_string)
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                (boundary, objects),
+                (expected_shallow, expected_objects),
+                "depth {depth:?}, filter {filter:?}"
+            );
+        }
         Ok(())
     }
 

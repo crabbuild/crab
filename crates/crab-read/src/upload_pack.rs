@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use bstr::ByteSlice;
+use crab_git::repack::{IncludedTag, NativeFetch};
 use crab_metadata::git_object_locator::{GitObjectMetadata, GitObjectOrdinal};
 use crab_metadata::git_visibility::GitVisibilityIndex;
 use crab_remote_git::{
@@ -2059,45 +2060,32 @@ fn shallow_closure_tags_are_complete(
         })
 }
 
-/// Commits Git's shallow walk may visit before local Git selection is cheaper.
+/// Commits Git's walk may visit before local Git selection is cheaper.
 ///
 /// The planner reads each response object from storage, while the native
 /// producer downloads the pinned inventory once. A walk that ends within this
-/// budget sends a small response; one that runs past it has usually escaped the
-/// client's boundaries through a merge of older history, and Git then sends
-/// history approaching the whole repository.
-const NATIVE_SHALLOW_FETCH_COMMITS: usize = 1_024;
+/// budget sends a small response. A longer one sends history approaching the
+/// whole repository: a shallow client's walk has escaped its boundaries through
+/// a merge of older history, or a deep or filtered clone spans much of it.
+const NATIVE_FETCH_COMMITS: usize = 1_024;
 
-/// Negotiated inputs for an existing shallow client's non-deepening fetch.
+/// Select Git's native negotiation when the response's commit walk is long.
 ///
-/// Git walks every parent of the wanted history except at the client's
-/// boundaries, so merges of older branches reach history behind them.
-/// Callers generate the response with
-/// `RemoteGitRepository::generate_shallow_fetch_pack`.
-#[derive(Debug, Clone)]
-pub struct ShallowFetchSelection {
-    /// Visible haves, deduplicated in request order; their closures are excluded.
-    pub common_haves: Vec<ObjectId>,
-    /// The client's visible shallow boundaries.
-    pub shallow: Vec<ObjectId>,
-    /// Visible annotated tags that `include-tag` may add.
-    pub included_tags: Vec<crab_git::repack::ShallowFetchTag>,
-}
-
-/// Select Git's native shallow negotiation when its walk escapes the client.
-///
-/// Applies only to an unfiltered, non-deepening fetch with visible wants, a
-/// visible have and a visible shallow boundary. Returns `None`, keeping the
-/// object planner and its authorization errors, for other requests and when
-/// Git's commit walk ends within [`NATIVE_SHALLOW_FETCH_COMMITS`] commits.
-pub async fn native_shallow_fetch(
+/// Applies, with visible wants, to an existing shallow client's unfiltered,
+/// non-deepening fetch with a visible have and boundary, and to a fresh clone
+/// with a depth, a filter Git applies without reading other objects, or both.
+/// Returns `None`, keeping the object planner and its authorization errors,
+/// for other requests and when the walk ends within `NATIVE_FETCH_COMMITS`
+/// commits. Callers generate the response with
+/// `RemoteGitRepository::generate_native_fetch_pack`.
+pub async fn native_fetch(
     repository: &RemoteGitRepository,
     visibility: &GitVisibilityIndex,
     visible_ref_names: &[String],
     request: &UploadPackRequest,
     cancellation: &CancellationToken,
-) -> Result<Option<ShallowFetchSelection>> {
-    let Some(selection) = shallow_fetch_selection(
+) -> Result<Option<NativeFetch>> {
+    let Some(selection) = native_fetch_selection(
         &repository.refs().entries,
         visibility,
         visible_ref_names,
@@ -2108,93 +2096,105 @@ pub async fn native_shallow_fetch(
     let operation = repository
         .operation(OperationKind::UploadPack, cancellation)
         .await?;
-    let escapes = shallow_walk_escapes(&operation, &request.wants, &selection, cancellation).await;
-    let escapes = operation.finish(escapes).await?;
-    tracing::debug!(escapes, "classified shallow fetch commit walk");
-    Ok(escapes.then_some(selection))
+    let long = commit_walk_is_long(&operation, &selection, cancellation).await;
+    let long = operation.finish(long).await?;
+    tracing::debug!(long, "classified native fetch commit walk");
+    Ok(long.then_some(selection))
 }
 
-/// Walk commits from `wants` the way Git's shallow walk would, until the
-/// budget runs out. The walk stops at haves and boundaries but not at their
-/// ancestors, so commits a deeper shallow client already holds may count.
-async fn shallow_walk_escapes(
+/// Walk commits from the wants the way Git would, until the budget runs out.
+///
+/// The walk stops at haves and boundaries but not at their ancestors, so
+/// commits a deeper shallow client already holds may count. Under a depth it
+/// stops at the commits that depth makes shallow.
+async fn commit_walk_is_long(
     operation: &OperationContext,
-    wants: &[ObjectId],
-    selection: &ShallowFetchSelection,
+    fetch: &NativeFetch,
     cancellation: &CancellationToken,
 ) -> crab_remote_git::Result<bool> {
-    let haves = selection
-        .common_haves
-        .iter()
-        .copied()
-        .collect::<HashSet<_>>();
-    let boundaries = selection.shallow.iter().copied().collect::<HashSet<_>>();
-    let mut seen = wants.iter().copied().collect::<HashSet<_>>();
-    let mut queue = wants
+    let haves = fetch.common_haves.iter().copied().collect::<HashSet<_>>();
+    let boundaries = fetch.shallow.iter().copied().collect::<HashSet<_>>();
+    let last_distance = fetch.deepen.map(|depth| depth.saturating_sub(1));
+    let mut seen = fetch.wants.iter().copied().collect::<HashSet<_>>();
+    let mut level = fetch
+        .wants
         .iter()
         .copied()
         .filter(|oid| !haves.contains(oid))
-        .collect::<VecDeque<_>>();
+        .collect::<Vec<_>>();
+    let mut distance = 0_u32;
     let mut commits = 0_usize;
-    while !queue.is_empty() {
-        if cancellation.is_cancelled() {
-            return Err(RemoteGitError::Cancelled);
-        }
-        let batch = queue
-            .drain(..queue.len().min(OBJECT_BATCH_SIZE))
-            .collect::<Vec<_>>();
-        for object in operation.read_objects(&batch).await? {
-            let next = match object.kind {
-                gix_object::Kind::Commit => {
-                    commits += 1;
-                    if commits > NATIVE_SHALLOW_FETCH_COMMITS {
-                        return Ok(true);
+    // Level by level, so every commit is reached at its shortest distance.
+    while !level.is_empty() {
+        let mut next = Vec::new();
+        let mut start = 0;
+        while start < level.len() {
+            if cancellation.is_cancelled() {
+                return Err(RemoteGitError::Cancelled);
+            }
+            let end = level.len().min(start + OBJECT_BATCH_SIZE);
+            let batch = level[start..end].to_vec();
+            start = end;
+            for object in operation.read_objects(&batch).await? {
+                match object.kind {
+                    gix_object::Kind::Commit => {
+                        commits += 1;
+                        if commits > NATIVE_FETCH_COMMITS {
+                            return Ok(true);
+                        }
+                        if boundaries.contains(&object.oid)
+                            || last_distance.is_some_and(|last| distance >= last)
+                        {
+                            continue;
+                        }
+                        let commit =
+                            gix_object::CommitRef::from_bytes(&object.data, gix_hash::Kind::Sha1)
+                                .map_err(|_| RemoteGitError::Corrupt {
+                                stage: CorruptionStage::Commit,
+                            })?;
+                        next.extend(
+                            commit
+                                .parents()
+                                .filter(|oid| !haves.contains(oid) && seen.insert(*oid)),
+                        );
                     }
-                    if boundaries.contains(&object.oid) {
-                        continue;
+                    // A tag sits at its target's distance.
+                    gix_object::Kind::Tag => {
+                        let target =
+                            gix_object::TagRef::from_bytes(&object.data, gix_hash::Kind::Sha1)
+                                .map_err(|_| RemoteGitError::Corrupt {
+                                    stage: CorruptionStage::Tag,
+                                })?
+                                .target();
+                        if !haves.contains(&target) && seen.insert(target) {
+                            level.push(target);
+                        }
                     }
-                    gix_object::CommitRef::from_bytes(&object.data, gix_hash::Kind::Sha1)
-                        .map_err(|_| RemoteGitError::Corrupt {
-                            stage: CorruptionStage::Commit,
-                        })?
-                        .parents()
-                        .collect()
+                    _ => {}
                 }
-                gix_object::Kind::Tag => {
-                    let tag = gix_object::TagRef::from_bytes(&object.data, gix_hash::Kind::Sha1)
-                        .map_err(|_| RemoteGitError::Corrupt {
-                            stage: CorruptionStage::Tag,
-                        })?;
-                    vec![tag.target()]
-                }
-                _ => Vec::new(),
-            };
-            queue.extend(
-                next.into_iter()
-                    .filter(|oid| !haves.contains(oid) && seen.insert(*oid)),
-            );
+            }
         }
+        level = next;
+        distance += 1;
     }
     Ok(false)
 }
 
-fn shallow_fetch_selection(
+fn native_fetch_selection(
     references: &[RepositoryRef],
     visibility: &GitVisibilityIndex,
     visible_ref_names: &[String],
     request: &UploadPackRequest,
-) -> Option<ShallowFetchSelection> {
+) -> Option<NativeFetch> {
     if request.wants.is_empty()
-        || request.haves.is_empty()
-        || request.shallow.is_empty()
-        || request.deepen.is_some()
+        || request.deepen == Some(0)
         || request.deepen_since.is_some()
         || !request.deepen_not.is_empty()
         || request.deepen_relative
-        || !matches!(request.filter, UploadPackFilter::None)
     {
         return None;
     }
+    let filter = native_filter(&request.filter)?;
     let visible = |oid: &ObjectId| {
         <[u8; 20]>::try_from(oid.as_bytes()).is_ok_and(|oid| {
             visibility.contains_for_refs(visible_ref_names.iter().map(String::as_str), &oid)
@@ -2203,24 +2203,38 @@ fn shallow_fetch_selection(
     if !request.wants.iter().all(visible) {
         return None;
     }
-    let mut seen = HashSet::new();
-    let common_haves = request
-        .haves
-        .iter()
-        .copied()
-        .filter(|oid| visible(oid) && seen.insert(*oid))
-        .collect::<Vec<_>>();
-    // Visible wants reach only visible commits, so a boundary outside every
-    // visible closure cannot cut Git's walk.
-    let shallow = request
-        .shallow
-        .iter()
-        .copied()
-        .filter(visible)
-        .collect::<Vec<_>>();
-    if common_haves.is_empty() || shallow.is_empty() {
-        return None;
-    }
+    let (common_haves, shallow) = if request.haves.is_empty() && request.shallow.is_empty() {
+        // A clone without depth or filter takes the complete-closure paths.
+        if request.deepen.is_none() && filter.is_none() {
+            return None;
+        }
+        (Vec::new(), Vec::new())
+    } else {
+        // An existing shallow client's ordinary fetch, whose walk merges of
+        // older history take past its boundaries.
+        if request.deepen.is_some() || filter.is_some() {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        let common_haves = request
+            .haves
+            .iter()
+            .copied()
+            .filter(|oid| visible(oid) && seen.insert(*oid))
+            .collect::<Vec<_>>();
+        // Visible wants reach only visible commits, so a boundary outside every
+        // visible closure cannot cut Git's walk.
+        let shallow = request
+            .shallow
+            .iter()
+            .copied()
+            .filter(visible)
+            .collect::<Vec<_>>();
+        if common_haves.is_empty() || shallow.is_empty() {
+            return None;
+        }
+        (common_haves, shallow)
+    };
     let visible_refs = visible_ref_names
         .iter()
         .map(String::as_str)
@@ -2233,22 +2247,42 @@ fn shallow_fetch_selection(
                     && visible_refs.contains(reference.name.as_str())
             })
             .filter_map(|reference| {
-                reference
-                    .peeled
-                    .map(|peeled| crab_git::repack::ShallowFetchTag {
-                        target: reference.target,
-                        peeled,
-                    })
+                reference.peeled.map(|peeled| IncludedTag {
+                    target: reference.target,
+                    peeled,
+                })
             })
             .collect()
     } else {
         Vec::new()
     };
-    Some(ShallowFetchSelection {
+    Some(NativeFetch {
+        wants: request.wants.clone(),
         common_haves,
         shallow,
+        deepen: request.deepen,
+        filter,
         included_tags,
     })
+}
+
+/// The filter-spec Git applies to a native fetch, or `None` when Crab must
+/// apply the filter itself.
+///
+/// A sparse filter reads its specification from a blob, which Git would take
+/// from the pinned inventory without Crab's generation authorization.
+fn native_filter(filter: &UploadPackFilter) -> Option<Option<String>> {
+    fn native(filter: &UploadPackFilter) -> bool {
+        match filter {
+            UploadPackFilter::Sparse { .. } => false,
+            UploadPackFilter::Combine(filters) => filters.iter().all(native),
+            _ => true,
+        }
+    }
+    match filter {
+        UploadPackFilter::None => Some(None),
+        filter => native(filter).then(|| Some(filter.canonical_spec())),
+    }
 }
 
 async fn plan_from_visibility_source(
@@ -3523,12 +3557,92 @@ mod tests {
         references: &[RepositoryRef],
         visible_ref_names: &[&str],
         request: &UploadPackRequest,
-    ) -> Option<ShallowFetchSelection> {
+    ) -> Option<NativeFetch> {
         let names = visible_ref_names
             .iter()
             .map(|name| (*name).to_owned())
             .collect::<Vec<_>>();
-        shallow_fetch_selection(references, &visibility(), &names, request)
+        native_fetch_selection(references, &visibility(), &names, request)
+    }
+
+    #[test]
+    fn native_fetch_selection_takes_fresh_depth_and_filter_clones() {
+        let clone = UploadPackRequest {
+            wants: vec![oid('1')],
+            ..UploadPackRequest::default()
+        };
+        let selected = |request: UploadPackRequest| {
+            shallow_fetch(&references(), &["refs/heads/main"], &request)
+                .map(|fetch| (fetch.deepen, fetch.filter))
+        };
+        assert_eq!(
+            selected(UploadPackRequest {
+                deepen: Some(100),
+                ..clone.clone()
+            }),
+            Some((Some(100), None))
+        );
+        assert_eq!(
+            selected(UploadPackRequest {
+                filter: UploadPackFilter::BlobNone,
+                ..clone.clone()
+            }),
+            Some((None, Some("blob:none".to_owned())))
+        );
+        assert_eq!(
+            selected(UploadPackRequest {
+                deepen: Some(2),
+                filter: UploadPackFilter::Combine(vec![
+                    UploadPackFilter::BlobNone,
+                    UploadPackFilter::TreeDepth(1),
+                ]),
+                ..clone.clone()
+            }),
+            Some((Some(2), Some("combine:blob:none+tree:1".to_owned())))
+        );
+
+        let sparse = UploadPackFilter::Sparse { oid: oid('1') };
+        for (case, request) in [
+            ("unconstrained clone", clone.clone()),
+            (
+                "zero depth",
+                UploadPackRequest {
+                    deepen: Some(0),
+                    ..clone.clone()
+                },
+            ),
+            (
+                "sparse filter",
+                UploadPackRequest {
+                    filter: sparse.clone(),
+                    ..clone.clone()
+                },
+            ),
+            (
+                "combined sparse filter",
+                UploadPackRequest {
+                    filter: UploadPackFilter::Combine(vec![UploadPackFilter::BlobNone, sparse]),
+                    ..clone.clone()
+                },
+            ),
+            (
+                "hidden want",
+                UploadPackRequest {
+                    wants: vec![oid('2')],
+                    deepen: Some(1),
+                    ..clone.clone()
+                },
+            ),
+            (
+                "deepen-since",
+                UploadPackRequest {
+                    deepen_since: Some(1),
+                    ..clone.clone()
+                },
+            ),
+        ] {
+            assert_eq!(selected(request), None, "{case}");
+        }
     }
 
     #[test]

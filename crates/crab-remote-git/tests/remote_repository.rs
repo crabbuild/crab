@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use crab_git::{PackLocationIter, write_pack_reverse_index};
+use crab_git::{PackLocationIter, repack::NativeFetch, write_pack_reverse_index};
 use crab_metadata::git_object_locator::{
     GitLocatorCoverage, GitObjectLocation, GitObjectLocatorEntry, GitObjectLocatorWriter,
     GitPackLocatorRecord,
@@ -1586,22 +1586,58 @@ async fn shallow_fetch_pack_uses_pinned_inventory_and_exact_boundary() {
     fixture.backend.reset_pack_gets();
     let generated = fixture
         .repository
-        .generate_shallow_fetch_pack(
-            &[want],
-            &[fixture.root_commit],
-            &[fixture.root_commit],
-            &[],
+        .generate_native_fetch_pack(
+            &NativeFetch {
+                wants: vec![want],
+                common_haves: vec![fixture.root_commit],
+                shallow: vec![fixture.root_commit],
+                ..NativeFetch::default()
+            },
             &CancellationToken::new(),
         )
         .await
         .expect("generate shallow fetch pack");
 
     assert_eq!(fixture.backend.pack_gets(), 1);
+    assert!(generated.shallow_boundary().is_empty());
     let (packed_objects, _) = strict_pack_objects(generated.path(), &fixture.source_git_dir);
     assert!(packed_objects.contains(&want.to_string()));
     assert!(packed_objects.contains(&fixture.side_commit.to_string()));
     assert!(!packed_objects.contains(&fixture.root_commit.to_string()));
     assert!(!packed_objects.contains(&fixture.unreachable.to_string()));
+    fixture.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn depth_clone_pack_declares_the_boundary_git_derives() {
+    let fixture = publish(DeltaKind::Ofs, false, RepositoryOptions::default()).await;
+    let want = fixture
+        .repository
+        .refs()
+        .entries
+        .iter()
+        .find(|reference| reference.name == "refs/heads/main")
+        .expect("main reference")
+        .target;
+
+    let generated = fixture
+        .repository
+        .generate_native_fetch_pack(
+            &NativeFetch {
+                wants: vec![want],
+                deepen: Some(1),
+                ..NativeFetch::default()
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("generate depth clone pack");
+
+    assert_eq!(generated.shallow_boundary(), [want]);
+    let (packed_objects, _) = strict_pack_objects(generated.path(), &fixture.source_git_dir);
+    assert!(packed_objects.contains(&want.to_string()));
+    assert!(!packed_objects.contains(&fixture.side_commit.to_string()));
+    assert!(!packed_objects.contains(&fixture.root_commit.to_string()));
     fixture.runtime.shutdown().await;
 }
 

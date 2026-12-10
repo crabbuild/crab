@@ -39,7 +39,8 @@ uses upward discovery. Linked-worktree `commondir` parsing remains separate.
 `raw_object_command` reads physical objects and actual parent links. It ignores
 local replacement refs, grafts and shallow markers so packing, visibility and
 ancestry checks agree on the stored graph. Callers retain transport, lazy-fetch
-and process-lifetime policy. Shallow fetch repacking keeps its explicit frontier.
+and process-lifetime policy. Native fetch repacking keeps its explicit frontier:
+the client's shallow boundary or the one a clone's depth derives.
 
 The main surfaces are:
 
