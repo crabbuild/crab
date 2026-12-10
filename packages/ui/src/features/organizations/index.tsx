@@ -2,6 +2,7 @@ import { useState } from "react";
 import {
   GearIcon,
   HomeIcon,
+  PackageIcon,
   PeopleIcon,
   PersonIcon,
   RepoIcon,
@@ -9,6 +10,7 @@ import {
 } from "@primer/octicons-react";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
+import { OrganizationPackages } from "@/features/packages";
 import type { Loaded } from "@/lib/api";
 import type { OrganizationView } from "@/lib/contracts";
 import { organizationHref } from "@/lib/organization-route";
@@ -58,6 +60,7 @@ export function OrganizationPage({
         const tabs = [
           { key: "overview", label: "Overview", Icon: HomeIcon, href: "" },
           { key: "repositories", label: "Repositories", Icon: RepoIcon },
+          { key: "packages", label: "Packages", Icon: PackageIcon },
           {
             key: "projects",
             label: "Projects",
@@ -118,6 +121,13 @@ export function OrganizationPage({
                   name={organization.name}
                   actor={actor}
                   canCreate={owner || can_create}
+                  owner={owner}
+                  url={url}
+                  csrf={csrf}
+                />
+              ) : tab === "packages" ? (
+                <OrganizationPackages
+                  organization={organization}
                   owner={owner}
                   url={url}
                   csrf={csrf}

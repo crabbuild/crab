@@ -3242,6 +3242,7 @@ dependencies = [
  "crab-storage",
  "crab-workflow",
  "crab-write",
+ "crab-xet",
  "csv",
  "ed25519-dalek",
  "flate2",

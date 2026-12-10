@@ -89,6 +89,8 @@ pub(crate) struct Server {
     pub(crate) auth: Option<Authentication>,
     /// The S3 listener's settings, when this server serves S3.
     pub(crate) s3: Option<crate::S3Config>,
+    pub(crate) package_storage: Option<crate::packages::PackageStorageRoot>,
+    pub(crate) oci_token_key: [u8; 32],
     pub(crate) github_actions: Option<crate::api::GitHubActions>,
     pub(crate) webhook_sender: Option<webhooks::Sender>,
     pub(crate) email: Option<email::Sender>,
@@ -109,6 +111,10 @@ impl Server {
     ) -> Self {
         let metrics = crate::metrics::Metrics::new().unwrap();
         let runtime = RemoteGitRuntime::new(Default::default(), Arc::new(metrics.clone())).unwrap();
+        let package_storage = Some(crate::packages::PackageStorageRoot::new(
+            transfer_admission.store().clone(),
+            "test".into(),
+        ));
         let local_staging = crate::local_disk::LocalStaging::for_test();
         #[cfg(feature = "provider-cdn")]
         let lfs_read_cache = lfs_read_cache(local_staging.test_cache_root(), 16 * 1024 * 1024);
@@ -143,6 +149,8 @@ impl Server {
             receives: tokio_util::task::TaskTracker::new(),
             auth: None,
             s3: None,
+            package_storage,
+            oci_token_key: *blake3::hash(b"crab/test-oci-token-key/v1").as_bytes(),
             github_actions: None,
             webhook_sender: None,
             email: None,
@@ -501,6 +509,16 @@ pub async fn serve(config: Config) -> Result<()> {
         config.cells.data_dir.join("lfs-read-cache"),
         budget.lfs_cache_bytes(),
     );
+    let package_storage = Some(crate::packages::PackageStorageRoot::new(
+        catalog.root().store.clone(),
+        catalog.root().prefix.clone(),
+    ));
+    let oci_token_key = auth
+        .as_ref()
+        .and_then(Authentication::credential_key)
+        .or(webhook_signing_key)
+        .map(|secret| blake3::derive_key("crab/oci-bearer-token/v1", &secret))
+        .unwrap_or_else(rand::random);
     let transfer_admission = storage::transfer_admission(&catalog);
     let dataset_projections =
         transfer_admission.dataset_projections(capacity.dataset_projection_slots());
@@ -544,6 +562,8 @@ pub async fn serve(config: Config) -> Result<()> {
         receives: tokio_util::task::TaskTracker::new(),
         auth,
         s3: config.s3.clone(),
+        package_storage,
+        oci_token_key,
         github_actions,
         webhook_sender,
         email,

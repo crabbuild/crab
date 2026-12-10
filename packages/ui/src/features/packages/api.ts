@@ -1,0 +1,954 @@
+import type { Organization } from "@/lib/contracts";
+import { organizationHref } from "@/lib/organization-route";
+
+export type RegistryVisibility = "private" | "internal" | "public";
+
+export interface RegistryRoute {
+  owner: string;
+  slug: string;
+  registry_id: string;
+  ecosystem: string;
+  state: "staging" | "active" | "retiring";
+  updated_at_ms: number;
+}
+
+export interface RegistryRecord {
+  id: string;
+  owner: string;
+  slug: string;
+  ecosystem: string;
+  display_name: string;
+  description: string;
+  visibility: RegistryVisibility;
+  storage_generation: number;
+  policy_revision: number;
+  retired: boolean;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface RegistrySampleItem {
+  name: string;
+  reference: string | null;
+  size_bytes: number;
+  updated_at_ms: number;
+}
+
+export interface RegistryUsageSummary {
+  package_count: number;
+  version_count: number;
+  asset_count: number;
+  total_size_bytes: number;
+  latest_updated_at_ms: number | null;
+  sample_items: RegistrySampleItem[];
+}
+
+export interface RegistriesResponse {
+  items: RegistryRoute[];
+  next_slug: string | null;
+  registries: RegistryRecord[];
+  stats?: Record<string, RegistryUsageSummary>;
+}
+
+export interface TagAliasView {
+  tag: string;
+  revision: number;
+  updated_at_ms: number;
+}
+
+export interface ManifestRecord {
+  image: string;
+  digest: string;
+  publication_id: string;
+  media_type: string;
+  artifact_type: string | null;
+  subject_digest: string | null;
+  size: number;
+  locator_id: string;
+  storage_generation: number;
+  config_digest: string | null;
+  annotations_json: string | null;
+  deleted_at_ms: number | null;
+  created_at_ms: number;
+}
+
+export interface ImageSummary {
+  image: string;
+  manifest_count: number;
+  tag_count: number;
+  tags: TagAliasView[];
+  latest_manifest: ManifestRecord | null;
+  total_size_bytes: number;
+  platforms: string[];
+  updated_at_ms: number;
+}
+
+export interface ImagesResponse {
+  images: string[];
+  summaries: ImageSummary[];
+}
+
+export interface ManifestEdgeInput {
+  child_kind: "config" | "layer" | "manifest";
+  child_digest: string;
+  media_type: string;
+  size: number;
+  platform_json: string | null;
+}
+
+export interface VersionSummary {
+  manifest: ManifestRecord;
+  tags: TagAliasView[];
+  edges: ManifestEdgeInput[];
+}
+
+export interface VersionsResponse {
+  items: VersionSummary[];
+  next_digest: string | null;
+}
+
+export type BlobStorageKind = "whole" | "xet";
+
+export interface XetRecipeSummary {
+  version: number;
+  total_bytes: number;
+  chunk_count: number;
+  term_count: number;
+  unique_xorbs: number;
+  packed_bytes: number;
+}
+
+export interface InspectPlatformEntry {
+  digest: string;
+  media_type: string;
+  size: number;
+  os: string | null;
+  architecture: string | null;
+  variant: string | null;
+  annotations: Record<string, string>;
+  present: boolean;
+}
+
+export interface InspectHistoryEntry {
+  index: number;
+  created: string | null;
+  created_by: string | null;
+  comment: string | null;
+  empty_layer: boolean;
+  matched_layer_digest: string | null;
+}
+
+export interface InspectImageConfig {
+  digest: string;
+  size: number;
+  media_type: string | null;
+  architecture: string | null;
+  os: string | null;
+  variant: string | null;
+  author: string | null;
+  created: string | null;
+  env: string[];
+  entrypoint: string[];
+  cmd: string[];
+  working_dir: string | null;
+  user: string | null;
+  exposed_ports: string[];
+  volumes: string[];
+  labels: Record<string, string>;
+  history: InspectHistoryEntry[];
+  rootfs_diff_ids: string[];
+}
+
+export interface InspectLayerView {
+  index: number;
+  digest: string;
+  diff_id: string | null;
+  media_type: string;
+  size: number;
+  annotations: Record<string, string>;
+  storage_kind: BlobStorageKind;
+  xet_recipe: XetRecipeSummary | null;
+  created_by: string | null;
+  comment: string | null;
+  created: string | null;
+}
+
+export interface TagHistoryEntry {
+  id: number;
+  tag: string;
+  previous_digest: string | null;
+  new_digest: string | null;
+  actor: string;
+  created_at_ms: number;
+}
+
+export interface InspectResponse {
+  registry: RegistryRecord;
+  manifest: ManifestRecord;
+  resolved_tag: string | null;
+  tags: TagAliasView[];
+  raw_manifest: unknown;
+  is_index: boolean;
+  platforms: InspectPlatformEntry[];
+  target_manifest: ManifestRecord;
+  raw_target_manifest: unknown;
+  config: InspectImageConfig | null;
+  layers: InspectLayerView[];
+  referrers: ManifestRecord[];
+  tag_history: TagHistoryEntry[];
+}
+
+export type TokenScope = "read" | "write" | "admin";
+
+export interface TokenSummary {
+  token_id: string;
+  name: string;
+  scope: TokenScope;
+  created_by: string;
+  created_at_ms: number;
+  expires_at_ms: number | null;
+  revoked_at_ms: number | null;
+}
+
+export type PackageEcosystem =
+  | "oci"
+  | "npm"
+  | "pypi"
+  | "cargo"
+  | "maven"
+  | "generic";
+
+export interface EcosystemInfo {
+  id: PackageEcosystem;
+  label: string;
+  shortLabel: string;
+  defaultSlug: string;
+  description: string;
+}
+
+export const ECOSYSTEM_LIST: EcosystemInfo[] = [
+  {
+    id: "oci",
+    label: "OCI / Docker Containers",
+    shortLabel: "OCI",
+    defaultSlug: "containers",
+    description: "Docker, Buildx multi-arch images, Helm OCI & ORAS referrers",
+  },
+  {
+    id: "pypi",
+    label: "Python / PyPI",
+    shortLabel: "PyPI",
+    defaultSlug: "python",
+    description: "Twine / uv publish, PEP 503 HTML & PEP 691 JSON Simple API",
+  },
+  {
+    id: "npm",
+    label: "JavaScript / npm",
+    shortLabel: "npm",
+    defaultSlug: "npm",
+    description:
+      "Scoped @org/pkg & unscoped tarballs, dist-tags & SRI integrity",
+  },
+  {
+    id: "cargo",
+    label: "Rust / Cargo",
+    shortLabel: "Cargo",
+    defaultSlug: "crates",
+    description:
+      "Cargo sparse index (v2), crate publish, download & yank/unyank",
+  },
+  {
+    id: "maven",
+    label: "Java / Maven & Gradle",
+    shortLabel: "Maven",
+    defaultSlug: "maven",
+    description:
+      "POM/JAR artifacts, auto-generated checksums & maven-metadata.xml",
+  },
+  {
+    id: "generic",
+    label: "Generic Artifacts",
+    shortLabel: "Generic",
+    defaultSlug: "releases",
+    description: "Versioned tarballs, models & release binaries via HTTP/curl",
+  },
+];
+
+export function isPackageEcosystem(value: string): value is PackageEcosystem {
+  return ECOSYSTEM_LIST.some((item) => item.id === value);
+}
+
+export function ecosystemInfo(ecosystem: string): EcosystemInfo {
+  return (
+    ECOSYSTEM_LIST.find((item) => item.id === ecosystem) ?? {
+      id: "generic",
+      label: ecosystem.toUpperCase(),
+      shortLabel: ecosystem.toUpperCase(),
+      defaultSlug: ecosystem,
+      description: "Organization package registry",
+    }
+  );
+}
+
+export interface PackageTagView {
+  tag: string;
+  version: string;
+  revision: number;
+  updated_by: string;
+  updated_at_ms: number;
+}
+
+export interface PackageTagHistoryEntry {
+  id: number;
+  tag: string;
+  previous_version: string | null;
+  new_version: string | null;
+  actor: string;
+  created_at_ms: number;
+}
+
+export interface PackageSummary {
+  package: string;
+  display_name: string;
+  latest_version: string | null;
+  version_count: number;
+  asset_count: number;
+  total_size_bytes: number;
+  summary: string;
+  license: string | null;
+  tags: PackageTagView[];
+  updated_at_ms: number;
+}
+
+export interface PackagesListResponse {
+  packages: PackageSummary[];
+}
+
+export interface PackageVersionRecord {
+  package: string;
+  version: string;
+  display_name: string;
+  publication_id: string;
+  summary: string;
+  description: string;
+  license: string | null;
+  author: string | null;
+  homepage: string | null;
+  metadata_json: string | null;
+  yanked: boolean;
+  yank_reason: string | null;
+  deleted_at_ms: number | null;
+  published_by: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface PackageAssetView {
+  package: string;
+  version: string;
+  filename: string;
+  digest: string;
+  sha1: string | null;
+  sha512_sri: string | null;
+  md5: string | null;
+  media_type: string;
+  size: number;
+  asset_metadata_json: string | null;
+  created_at_ms: number;
+  storage_kind: BlobStorageKind;
+  xet_recipe: XetRecipeSummary | null;
+  download_path: string;
+}
+
+export interface PackageVersionDetailView {
+  record: PackageVersionRecord;
+  assets: PackageAssetView[];
+  tags: PackageTagView[];
+}
+
+export interface PackageDetailResponse {
+  registry: RegistryRecord;
+  package: string;
+  display_name: string;
+  versions: PackageVersionDetailView[];
+  tags: PackageTagView[];
+  tag_history: PackageTagHistoryEntry[];
+}
+
+export interface TokensResponse {
+  tokens: TokenSummary[];
+}
+
+export interface CreatedRegistryToken {
+  summary: TokenSummary;
+  secret: string;
+}
+
+export interface PackagesRouteParams {
+  ecosystem?: PackageEcosystem;
+  registry?: string;
+  image?: string;
+  ref?: string;
+  pkg?: string;
+  ver?: string;
+  view?: "catalog" | "tokens" | "settings";
+  subtab?: string;
+}
+
+export function packagesHref(
+  organization: Organization,
+  params: PackagesRouteParams = {},
+) {
+  const query = new URLSearchParams();
+  query.set("tab", "packages");
+  if (params.ecosystem) query.set("ecosystem", params.ecosystem);
+  if (params.registry) query.set("registry", params.registry);
+  if (params.image) query.set("image", params.image);
+  if (params.ref) query.set("ref", params.ref);
+  if (params.pkg) query.set("pkg", params.pkg);
+  if (params.ver) query.set("ver", params.ver);
+  if (params.view && params.view !== "catalog") query.set("view", params.view);
+  if (params.subtab) query.set("subtab", params.subtab);
+  return organizationHref(organization, `?${query.toString()}`);
+}
+
+export function parsePackagesRouteState(url: URL): PackagesRouteParams {
+  const rawEco = url.searchParams.get("ecosystem");
+  const ecosystem = rawEco && isPackageEcosystem(rawEco) ? rawEco : undefined;
+  const registry = url.searchParams.get("registry") ?? undefined;
+  const image = url.searchParams.get("image") ?? undefined;
+  const ref = url.searchParams.get("ref") ?? undefined;
+  const pkg = url.searchParams.get("pkg") ?? undefined;
+  const ver = url.searchParams.get("ver") ?? undefined;
+  const rawView = url.searchParams.get("view");
+  const view =
+    rawView === "settings"
+      ? "settings"
+      : rawView === "tokens"
+        ? "tokens"
+        : "catalog";
+  const subtab = url.searchParams.get("subtab") ?? undefined;
+  return { ecosystem, registry, image, ref, pkg, ver, view, subtab };
+}
+
+export function ecosystemEndpointDisplay(
+  ecosystem: string,
+  host: string,
+  owner: string,
+  slug: string,
+) {
+  const origin =
+    host.startsWith("localhost") || host.startsWith("127.0.0.1")
+      ? `http://${host}`
+      : `https://${host}`;
+  if (ecosystem === "oci") return `${host}/${owner}/${slug}`;
+  const base = `${origin}/pkg/${owner}/${slug}/${ecosystem}`;
+  if (ecosystem === "cargo") return `sparse+${base}/index/`;
+  if (ecosystem === "pypi") return `${base}/simple/`;
+  return base;
+}
+
+export function shortDigest(digest: string, chars = 12) {
+  if (digest.startsWith("sha256:")) {
+    return `sha256:${digest.slice(7, 7 + chars)}`;
+  }
+  return digest.slice(0, chars);
+}
+
+export function normalizeDockerInstruction(raw?: string | null) {
+  if (!raw) return { kind: "LAYER", command: "Filesystem tar layer" };
+  let cleaned = raw.trim();
+  if (cleaned.startsWith("/bin/sh -c #(nop)")) {
+    cleaned = cleaned.slice("/bin/sh -c #(nop)".length).trim();
+  } else if (cleaned.startsWith("/bin/sh -c ")) {
+    cleaned = `RUN ${cleaned.slice("/bin/sh -c ".length).trim()}`;
+  }
+  const match = /^([A-Z]+)\s+([\s\S]*)$/.exec(cleaned);
+  if (match) {
+    return { kind: match[1], command: cleaned };
+  }
+  if (cleaned.startsWith("buildkit.")) {
+    return { kind: "META", command: cleaned };
+  }
+  return { kind: "RUN", command: cleaned };
+}
+
+export interface XetLayerAggregate {
+  totalBytes: number;
+  xetLayers: number;
+  wholeLayers: number;
+  totalChunks: number;
+  uniqueXorbs: number;
+  totalPackedBytes: number;
+  dedupRatioLabel: string;
+}
+
+export function summarizeXetLayers(
+  layers: InspectLayerView[],
+): XetLayerAggregate {
+  let totalBytes = 0;
+  let xetLayers = 0;
+  let wholeLayers = 0;
+  let totalChunks = 0;
+  let uniqueXorbs = 0;
+  let totalPackedBytes = 0;
+
+  for (const layer of layers) {
+    totalBytes += layer.size;
+    if (layer.storage_kind === "xet") {
+      xetLayers += 1;
+      if (layer.xet_recipe) {
+        totalChunks += layer.xet_recipe.chunk_count;
+        uniqueXorbs += layer.xet_recipe.unique_xorbs;
+        totalPackedBytes += layer.xet_recipe.packed_bytes;
+      }
+    } else {
+      wholeLayers += 1;
+    }
+  }
+
+  let dedupRatioLabel = "Whole blob storage";
+  if (xetLayers > 0 && totalPackedBytes > 0) {
+    const xetLogicalBytes = layers
+      .filter((layer) => layer.storage_kind === "xet")
+      .reduce((sum, layer) => sum + layer.size, 0);
+    const pct = Math.round((1 - totalPackedBytes / xetLogicalBytes) * 100);
+    dedupRatioLabel =
+      pct > 0
+        ? `${pct}% compressed via Xet XORBs`
+        : `${totalChunks.toLocaleString()} CDC chunks`;
+  } else if (xetLayers > 0) {
+    dedupRatioLabel = "Xet chunked storage";
+  }
+
+  return {
+    totalBytes,
+    xetLayers,
+    wholeLayers,
+    totalChunks,
+    uniqueXorbs,
+    totalPackedBytes,
+    dedupRatioLabel,
+  };
+}
+
+export function registryHostFromLocation() {
+  if (typeof window === "undefined") return "registry.crab.build";
+  return window.location.host || "localhost:8788";
+}
+
+export interface IntegrationSnippets {
+  repoPath: string;
+  imageRef: string;
+  dockerLogin: string;
+  dockerBuildPush: string;
+  dockerPull: string;
+  githubActions: string;
+  kubernetesSecret: string;
+  kubernetesPod: string;
+  skopeoInspect: string;
+  orasAttach: string;
+}
+
+export function buildIntegrationSnippets({
+  host,
+  owner,
+  registrySlug,
+  image,
+  reference = "latest",
+  tokenPlaceholder = "<CRAB_PKG_TOKEN>",
+}: {
+  host: string;
+  owner: string;
+  registrySlug: string;
+  image?: string;
+  reference?: string;
+  tokenPlaceholder?: string;
+}): IntegrationSnippets {
+  const targetImage = image || "service";
+  const repoPath = `${host}/${owner}/${registrySlug}/${targetImage}`;
+  const imageRef = reference.startsWith("sha256:")
+    ? `${repoPath}@${reference}`
+    : `${repoPath}:${reference}`;
+
+  return {
+    repoPath,
+    imageRef,
+    dockerLogin: `echo "${tokenPlaceholder}" | docker login ${host} -u crab --password-stdin`,
+    dockerBuildPush: [
+      `docker build -t ${repoPath}:${reference.startsWith("sha256:") ? "latest" : reference} .`,
+      `docker push ${repoPath}:${reference.startsWith("sha256:") ? "latest" : reference}`,
+    ].join("\n"),
+    dockerPull: `docker pull ${imageRef}`,
+    githubActions: [
+      "name: Publish Container Image",
+      "on:",
+      "  push:",
+      "    branches: [main]",
+      "jobs:",
+      "  docker:",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - uses: actions/checkout@v4",
+      "      - uses: docker/login-action@v3",
+      "        with:",
+      `          registry: ${host}`,
+      "          username: crab",
+      "          password: ${{ secrets.CRAB_REGISTRY_TOKEN }}",
+      "      - uses: docker/build-push-action@v6",
+      "        with:",
+      "          push: true",
+      "          tags: |",
+      `            ${repoPath}:latest`,
+      `            ${repoPath}:\${{ github.sha }}`,
+    ].join("\n"),
+    kubernetesSecret: [
+      `kubectl create secret docker-registry crab-${registrySlug}-pull \\`,
+      `  --docker-server=${host} \\`,
+      "  --docker-username=crab \\",
+      `  --docker-password='${tokenPlaceholder}'`,
+    ].join("\n"),
+    kubernetesPod: [
+      "apiVersion: apps/v1",
+      "kind: Deployment",
+      "metadata:",
+      `  name: ${targetImage.split("/").pop() || "app"}`,
+      "spec:",
+      "  template:",
+      "    spec:",
+      "      imagePullSecrets:",
+      `        - name: crab-${registrySlug}-pull`,
+      "      containers:",
+      `        - name: ${targetImage.split("/").pop() || "app"}`,
+      `          image: ${imageRef}`,
+    ].join("\n"),
+    skopeoInspect: `skopeo inspect --creds "crab:${tokenPlaceholder}" docker://${imageRef}`,
+    orasAttach: [
+      `oras attach \\`,
+      "  --artifact-type application/spdx+json \\",
+      `  ${imageRef} \\`,
+      "  ./sbom.spdx.json:application/spdx+json",
+    ].join("\n"),
+  };
+}
+
+export function formatPlatform(
+  os?: string | null,
+  architecture?: string | null,
+  variant?: string | null,
+) {
+  const o = os || "unknown";
+  const a = architecture || "unknown";
+  return variant ? `${o}/${a}/${variant}` : `${o}/${a}`;
+}
+
+export function visibilityLabel(visibility: RegistryVisibility) {
+  switch (visibility) {
+    case "public":
+      return "Public";
+    case "internal":
+      return "Internal";
+    case "private":
+      return "Private";
+  }
+}
+
+export function buildInstallCommand({
+  ecosystem,
+  host,
+  owner,
+  registrySlug,
+  packageName,
+  version,
+  filename,
+}: {
+  ecosystem: string;
+  host: string;
+  owner: string;
+  registrySlug: string;
+  packageName: string;
+  version?: string | null;
+  filename?: string | null;
+}) {
+  const origin =
+    host.startsWith("localhost") || host.startsWith("127.0.0.1")
+      ? `http://${host}`
+      : `https://${host}`;
+  const base = `${origin}/pkg/${owner}/${registrySlug}/${ecosystem}`;
+  switch (ecosystem) {
+    case "pypi":
+      return version
+        ? `pip install --index-url ${base}/simple/ ${packageName}==${version}`
+        : `pip install --index-url ${base}/simple/ ${packageName}`;
+    case "npm":
+      return version
+        ? `npm install ${packageName}@${version} --registry=${base}`
+        : `npm install ${packageName} --registry=${base}`;
+    case "cargo":
+      return version
+        ? `cargo add ${packageName}@${version} --registry crab-${registrySlug}`
+        : `cargo add ${packageName} --registry crab-${registrySlug}`;
+    case "maven": {
+      const [group = "com.example", artifact = packageName] =
+        packageName.split(":");
+      return `implementation("${group}:${artifact}:${version ?? "1.0.0"}")`;
+    }
+    default: {
+      const targetFile = filename || "artifact.tar.gz";
+      return `curl -fsSL -O ${base}/${packageName}/${version ?? "1.0.0"}/${targetFile}`;
+    }
+  }
+}
+
+export interface EcosystemSnippetTab {
+  key: string;
+  label: string;
+  blocks: { title: string; description?: string; code: string }[];
+}
+
+export function buildEcosystemSnippets({
+  ecosystem,
+  host,
+  owner,
+  registrySlug,
+  packageName,
+  version = "1.0.0",
+  tokenPlaceholder = "<CRAB_PKG_TOKEN>",
+}: {
+  ecosystem: string;
+  host: string;
+  owner: string;
+  registrySlug: string;
+  packageName?: string;
+  version?: string;
+  tokenPlaceholder?: string;
+}): { endpointUrl: string; tabs: EcosystemSnippetTab[] } {
+  const origin =
+    host.startsWith("localhost") || host.startsWith("127.0.0.1")
+      ? `http://${host}`
+      : `https://${host}`;
+  const base = `${origin}/pkg/${owner}/${registrySlug}/${ecosystem}`;
+
+  if (ecosystem === "pypi") {
+    const pkg = packageName || "acme-sdk";
+    return {
+      endpointUrl: `${base}/simple/`,
+      tabs: [
+        {
+          key: "pip",
+          label: "pip / uv",
+          blocks: [
+            {
+              title: "Install with pip",
+              description:
+                "Use a read-scoped token or anonymous access if public.",
+              code: `pip install --index-url https://crab:${tokenPlaceholder}@${host}/pkg/${owner}/${registrySlug}/pypi/simple/ ${pkg}==${version}`,
+            },
+            {
+              title: "Install with uv",
+              code: `uv pip install --default-index https://crab:${tokenPlaceholder}@${host}/pkg/${owner}/${registrySlug}/pypi/simple/ ${pkg}`,
+            },
+          ],
+        },
+        {
+          key: "publish",
+          label: "Twine / uv publish",
+          blocks: [
+            {
+              title: "Configure ~/.pypirc",
+              code: `[distutils]\nindex-servers =\n  crab-${registrySlug}\n\n[crab-${registrySlug}]\nrepository: ${base}/\nusername: crab\npassword: ${tokenPlaceholder}`,
+            },
+            {
+              title: "Build & Upload Wheels / Source Dist",
+              code: `python -m build\ntwine upload --repository-url ${base}/ -u crab -p "${tokenPlaceholder}" dist/*`,
+            },
+          ],
+        },
+        {
+          key: "gha",
+          label: "GitHub Actions",
+          blocks: [
+            {
+              title: "Publish Python Package in CI",
+              code: `name: Publish Python Package\non:\n  push:\n    tags: ["v*"]\njobs:\n  publish:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: actions/setup-python@v5\n        with: { python-version: "3.12" }\n      - run: pip install build twine && python -m build\n      - run: twine upload --repository-url ${base}/ -u crab -p "\${{ secrets.CRAB_PKG_TOKEN }}" dist/*`,
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  if (ecosystem === "npm") {
+    const pkg = packageName || `@${owner}/sdk`;
+    const scope = pkg.startsWith("@") ? pkg.split("/")[0] : `@${owner}`;
+    return {
+      endpointUrl: base,
+      tabs: [
+        {
+          key: "npm",
+          label: ".npmrc & CLI",
+          blocks: [
+            {
+              title: "Configure .npmrc",
+              code: `${scope}:registry=${base}/\n//${host}/pkg/${owner}/${registrySlug}/npm/:_authToken=${tokenPlaceholder}`,
+            },
+            {
+              title: "Install & Publish",
+              code: `npm install ${pkg}\nnpm publish --registry=${base}/`,
+            },
+          ],
+        },
+        {
+          key: "dist-tags",
+          label: "Dist-Tags",
+          blocks: [
+            {
+              title: "Promote or Inspect dist-tags",
+              code: `npm dist-tag ls ${pkg} --registry=${base}/\nnpm dist-tag add ${pkg}@${version} stable --registry=${base}/`,
+            },
+          ],
+        },
+        {
+          key: "gha",
+          label: "GitHub Actions",
+          blocks: [
+            {
+              title: "Publish npm Package in CI",
+              code: `name: Publish npm Package\non:\n  push:\n    tags: ["v*"]\njobs:\n  npm:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: actions/setup-node@v4\n        with:\n          node-version: "22"\n          registry-url: "${base}/"\n      - run: npm ci && npm publish\n        env:\n          NODE_AUTH_TOKEN: \${{ secrets.CRAB_PKG_TOKEN }}`,
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  if (ecosystem === "cargo") {
+    const crateName = packageName || "acme-core";
+    return {
+      endpointUrl: `sparse+${base}/index/`,
+      tabs: [
+        {
+          key: "cargo",
+          label: "Cargo Config & CLI",
+          blocks: [
+            {
+              title: "Add Registry to .cargo/config.toml",
+              code: `[registries.crab-${registrySlug}]\nindex = "sparse+${base}/index/"`,
+            },
+            {
+              title: "Login, Publish & Add Dependency",
+              code: `cargo login --registry crab-${registrySlug} "${tokenPlaceholder}"\ncargo publish --registry crab-${registrySlug}\ncargo add ${crateName} --registry crab-${registrySlug}`,
+            },
+          ],
+        },
+        {
+          key: "yank",
+          label: "Yank / Unyank",
+          blocks: [
+            {
+              title: "Yank or Unyank a Crate Version",
+              code: `cargo yank --registry crab-${registrySlug} --version ${version} ${crateName}\ncargo yank --registry crab-${registrySlug} --undo --version ${version} ${crateName}`,
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  if (ecosystem === "maven") {
+    const [group = `com.${owner}`, artifact = "sdk-core"] = (
+      packageName || `com.${owner}:sdk-core`
+    ).split(":");
+    return {
+      endpointUrl: base,
+      tabs: [
+        {
+          key: "gradle",
+          label: "Gradle (Kotlin DSL)",
+          blocks: [
+            {
+              title: "Repository & Dependency in build.gradle.kts",
+              code: `repositories {\n  maven {\n    url = uri("${base}")\n    credentials {\n      username = "crab"\n      password = System.getenv("CRAB_PKG_TOKEN")\n    }\n  }\n}\n\ndependencies {\n  implementation("${group}:${artifact}:${version}")\n}`,
+            },
+          ],
+        },
+        {
+          key: "maven",
+          label: "Maven settings.xml / pom.xml",
+          blocks: [
+            {
+              title: "settings.xml Server Credentials",
+              code: `<server>\n  <id>crab-${registrySlug}</id>\n  <username>crab</username>\n  <password>${tokenPlaceholder}</password>\n</server>`,
+            },
+            {
+              title: "pom.xml Distribution Management",
+              code: `<distributionManagement>\n  <repository>\n    <id>crab-${registrySlug}</id>\n    <url>${base}</url>\n  </repository>\n</distributionManagement>`,
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  const pkg = packageName || "release-bundle";
+  return {
+    endpointUrl: base,
+    tabs: [
+      {
+        key: "curl",
+        label: "curl Upload / Download",
+        blocks: [
+          {
+            title: "Upload Artifact",
+            description:
+              "Files >= 16 MiB are automatically chunk-deduplicated via Xet.",
+            code: `curl -fsSL -X PUT \\\n  -H "Authorization: Bearer ${tokenPlaceholder}" \\\n  --data-binary @./dist/${pkg}-${version}.tar.gz \\\n  "${base}/${pkg}/${version}/${pkg}-${version}.tar.gz?tag=latest"`,
+          },
+          {
+            title: "Download Artifact (supports Range resume)",
+            code: `curl -fsSL -C - \\\n  -H "Authorization: Bearer ${tokenPlaceholder}" \\\n  -o ${pkg}-${version}.tar.gz \\\n  "${base}/${pkg}/${version}/${pkg}-${version}.tar.gz"`,
+          },
+        ],
+      },
+    ],
+  };
+}
+
+export async function mutatePackage<T>(
+  csrf: string,
+  url: string,
+  method: "POST" | "PATCH" | "PUT" | "DELETE",
+  body?: unknown,
+): Promise<T | undefined> {
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "X-CSRF-Token": csrf,
+  };
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+  const response = await fetch(url, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(35_000),
+  });
+  const text = await response.text();
+  let parsed: unknown = null;
+  if (text.length > 0) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!response.ok) {
+    const failure = parsed as {
+      error?: { message?: string; code?: string };
+    } | null;
+    throw new Error(
+      failure?.error?.message ?? `Request failed (${response.status})`,
+    );
+  }
+  return (parsed ?? undefined) as T | undefined;
+}

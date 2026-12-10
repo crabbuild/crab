@@ -13,6 +13,8 @@ pub(crate) enum Address {
     Directory,
     Organization(Uuid),
     Catalog(super::catalog::Partition),
+    PackageRegistryCatalog,
+    PackageRegistry(Uuid),
 }
 
 impl Address {
@@ -22,6 +24,8 @@ impl Address {
             Self::Directory => "directory".into(),
             Self::Organization(id) => id.to_string(),
             Self::Catalog(partition) => partition.to_string(),
+            Self::PackageRegistryCatalog => "package-registry-catalog".into(),
+            Self::PackageRegistry(id) => id.to_string(),
         }
     }
 
@@ -31,6 +35,8 @@ impl Address {
             Self::Directory => super::directory::CLASS,
             Self::Organization(_) => super::organization::CLASS,
             Self::Catalog(_) => super::catalog::CLASS,
+            Self::PackageRegistryCatalog => super::package_registry_catalog::CLASS,
+            Self::PackageRegistry(_) => super::package_registry::CLASS,
         }
     }
 
@@ -40,6 +46,8 @@ impl Address {
             Self::Directory => super::directory::NAMESPACE,
             Self::Organization(_) => super::organization::NAMESPACE,
             Self::Catalog(_) => super::catalog::NAMESPACE,
+            Self::PackageRegistryCatalog => super::package_registry_catalog::NAMESPACE,
+            Self::PackageRegistry(_) => super::package_registry::NAMESPACE,
         }
     }
 
@@ -49,12 +57,17 @@ impl Address {
             Self::Directory => "/directory".into(),
             Self::Organization(id) => format!("/organizations/{id}"),
             Self::Catalog(partition) => format!("/catalog/{partition}"),
+            Self::PackageRegistryCatalog => "/package-registry-catalog".into(),
+            Self::PackageRegistry(id) => format!("/package-registries/{id}"),
         }
     }
 
     pub(crate) fn parse(path: &str) -> super::Result<Self> {
         if path == "/directory" {
             return Ok(Self::Directory);
+        }
+        if path == "/package-registry-catalog" {
+            return Ok(Self::PackageRegistryCatalog);
         }
         if let Some(partition) = path.strip_prefix("/catalog/") {
             return super::catalog::Partition::parse(partition).map(Self::Catalog);
@@ -64,6 +77,13 @@ impl Address {
                 .ok()
                 .filter(|id| !id.is_nil())
                 .map(Self::Organization)
+                .ok_or(super::Error::Invalid("Cell address is invalid"));
+        }
+        if let Some(id) = path.strip_prefix("/package-registries/") {
+            return Uuid::parse_str(id)
+                .ok()
+                .filter(|id| !id.is_nil())
+                .map(Self::PackageRegistry)
                 .ok_or(super::Error::Invalid("Cell address is invalid"));
         }
         let id = path
