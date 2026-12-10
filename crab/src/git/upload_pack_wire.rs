@@ -1503,6 +1503,39 @@ async fn write_preplanned_cached_fetch_response<W: AsyncWrite + Unpin>(
 
     let producer = |producer_cancellation: CancellationToken| async move {
         let cancellation = &producer_cancellation;
+        let native = match proof {
+            UploadPackVisibilityProof::Materialized(visibility) => crab_read::native_shallow_fetch(
+                repository,
+                visibility,
+                visible_ref_names,
+                semantic_request,
+                cancellation,
+            )
+            .await
+            .map_err(CrabError::from)?,
+            UploadPackVisibilityProof::TipBound { .. } => None,
+        };
+        if let Some(selection) = native {
+            tracing::info!(
+                protocol_version = 2,
+                request_class,
+                negotiation_rounds,
+                haves = request.haves.len(),
+                common_haves = selection.common_haves.len(),
+                shallow = selection.shallow.len(),
+                "protocol-v2 upload-pack native shallow producer selected"
+            );
+            return repository
+                .generate_shallow_fetch_pack(
+                    &request.wants,
+                    &selection.common_haves,
+                    &selection.shallow,
+                    &selection.included_tags,
+                    cancellation,
+                )
+                .await
+                .map_err(CrabError::from);
+        }
         let plan = match proof {
             UploadPackVisibilityProof::Materialized(visibility) => {
                 plan_upload_pack(
