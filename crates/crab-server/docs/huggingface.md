@@ -179,7 +179,8 @@ RUST_MIN_STACK=8388608 cargo test -p crab-server --locked --lib \
 Set `CRAB_HF_TEST_LARGE=1` to transfer a 2 GiB+ safetensors checkpoint and a
 2 GiB+ Parquet dataset concurrently. The test stops the replica that
 initialized both repositories once both uploads have stored Xet data and
-the owner is processing Hub writes. The clients finish through the
+the owner is processing Hub writes. The fixture retries interrupted
+uploads with their original Xet cache and verifies both files through the
 surviving replica. The test checks the
 downloaded SHA-256 and file format of each artifact and reports elapsed time,
 peak RSS, peak reserved Hub write memory, and the surviving node's ownership

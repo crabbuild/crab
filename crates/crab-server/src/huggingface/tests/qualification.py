@@ -137,7 +137,7 @@ def large(api, owner, work):
             try:
                 api.upload_file(repo_id=repo, repo_type=kind, path_in_repo=filename, path_or_fileobj=source)
                 break
-            except (httpx2.TransportError, HfHubHTTPError, RuntimeError) as error:
+            except (ConnectionError, httpx2.TransportError, HfHubHTTPError, RuntimeError) as error:
                 if isinstance(error, HfHubHTTPError) and error.response.status_code not in (408, 429, 500, 502, 503, 504):
                     raise
                 if isinstance(error, RuntimeError) and not any(
