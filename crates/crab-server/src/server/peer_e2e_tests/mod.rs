@@ -89,6 +89,7 @@ impl Host {
             outbound_webhooks: vec![],
             s3_gateway: None,
             s3: None,
+            huggingface: None,
         };
         let transport = crate::peer::PeerTransport::start(&tls).await.unwrap();
         let work = tokio_util::task::TaskTracker::new();
@@ -137,7 +138,7 @@ impl Host {
             let server = Arc::new(server);
             let app = super::http::router(server.clone());
             let received = owner_requests.clone();
-            let dispatch = super::http::owner::router(app.clone(), None).route_layer(
+            let dispatch = super::http::owner::router(app.clone(), None, None).route_layer(
                 axum::middleware::from_fn(move |request, next: axum::middleware::Next| {
                     let received = received.clone();
                     async move {

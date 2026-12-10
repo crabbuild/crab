@@ -1,0 +1,422 @@
+//! The Hugging Face Hub protocol surface for catalog repositories.
+//!
+//! Hub clients (`huggingface_hub`, the `hf` CLI, and `hf_xet`) use this
+//! listener as their endpoint. The Hub repository `{owner}/{name}` is the
+//! catalog repository at that address, whether a client calls it a model, a
+//! dataset, or a Space. Requests authenticate with an account's personal
+//! access token as a Bearer credential and pass the browser API's repository
+//! admission. Reads serve Git, Git LFS, and Crab files; Crab files also travel
+//! over the Xet CAS protocol, served per repository under `/xet/{id}`. Writes
+//! publish native commits. `crab/docs/architecture/crab-server-huggingface.md`
+//! records the design.
+
+use std::{convert::Infallible, sync::Arc};
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, FromRequestParts, Request},
+    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde_json::json;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use crate::{
+    app,
+    auth::Principal,
+    github,
+    repository::Repository,
+    server::{
+        Server,
+        http::owner::{self, Dispatch, Surface},
+    },
+};
+
+mod commit;
+mod hub;
+mod repos;
+mod staging;
+mod xet;
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) use staging::sweep;
+
+/// The repository kinds a Hub repository id can name. Every catalog
+/// repository answers to each of them.
+const KINDS: [&str; 3] = ["models", "datasets", "spaces"];
+
+/// The state Hub handlers share.
+#[derive(Clone)]
+struct Hub {
+    server: Arc<Server>,
+    /// The public routes behind the security boundary, for operations the
+    /// native API owns, such as creating repositories and branches.
+    native: github::Dispatch,
+    /// Verified Xet reads shared across CAS requests.
+    cas: Arc<xet::Cas>,
+}
+
+/// Builds the Hub router. `public` is the server's public router, which
+/// handles repository and branch creation in process.
+pub(crate) fn router(server: Arc<Server>, public: Router) -> Router {
+    let hub = Hub {
+        server: Arc::clone(&server),
+        native: github::Dispatch(public),
+        cas: Arc::default(),
+    };
+    let routes = Router::new()
+        .route("/api/whoami-v2", get(hub::whoami))
+        .route("/api/repos/create", post(repos::create_repository))
+        .route("/api/validate-yaml", post(repos::validate_yaml))
+        .route("/api/{kind}/{owner}/{name}", get(hub::repository))
+        .route(
+            "/api/{kind}/{owner}/{name}/revision/{*revision}",
+            get(hub::repository_at),
+        )
+        .route("/api/{kind}/{owner}/{name}/tree/{revision}", get(hub::tree))
+        .route(
+            "/api/{kind}/{owner}/{name}/tree/{revision}/{*path}",
+            get(hub::tree_at),
+        )
+        .route(
+            "/api/{kind}/{owner}/{name}/paths-info/{revision}",
+            post(hub::paths_info),
+        )
+        .route(
+            "/api/{kind}/{owner}/{name}/xet-read-token/{*revision}",
+            get(xet::read_token),
+        )
+        .route(
+            "/api/{kind}/{owner}/{name}/xet-write-token/{*revision}",
+            get(xet::write_token),
+        )
+        .route(
+            "/api/{kind}/{owner}/{name}/preupload/{revision}",
+            post(repos::preupload),
+        )
+        .route(
+            "/api/{kind}/{owner}/{name}/commit/{revision}",
+            post(commit::commit).layer(DefaultBodyLimit::max(commit::MAX_COMMIT_BYTES)),
+        )
+        .route(
+            "/api/{kind}/{owner}/{name}/branch/{branch}",
+            post(repos::create_branch),
+        )
+        .merge(xet::routes())
+        .merge(staging::routes())
+        .fallback(hub::resolve)
+        .with_state(hub);
+    Router::new().fallback_service(tower::service_fn(move |request: Request| {
+        let server = Arc::clone(&server);
+        let routes = routes.clone();
+        async move {
+            let repository = repository_of(&server, request.uri().path());
+            let request =
+                match owner::dispatch(&server, request, repository, Surface::HuggingFace).await {
+                    Dispatch::Local(request) => request,
+                    Dispatch::Response(response) => return Ok::<_, Infallible>(response),
+                };
+            Ok(routes
+                .oneshot(request)
+                .await
+                .unwrap_or_else(|never| match never {}))
+        }
+    }))
+}
+
+/// Serves Hub clients on `listener` until `shutdown`, then drains open requests.
+pub(crate) async fn serve(
+    app: Router,
+    listener: tokio::net::TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
+}
+
+/// The repository a request addresses, so its owner node serves it.
+fn repository_of(server: &Server, path: &str) -> Option<Uuid> {
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let address = match segments.as_slice() {
+        ["xet", id, ..] => {
+            return Uuid::try_parse(id)
+                .ok()
+                .and_then(|id| server.repositories.by_id(id))
+                .map(|repository| repository.id);
+        }
+        ["api", kind, owner, name, ..] if KINDS.contains(kind) => (*owner, *name),
+        [kind, owner, name, "resolve", ..] if KINDS[1..].contains(kind) => (*owner, *name),
+        [owner, name, "resolve", ..] => (*owner, *name),
+        _ => return None,
+    };
+    let owner = urlencoding::decode(address.0).ok()?;
+    let name = urlencoding::decode(address.1).ok()?;
+    server
+        .repositories
+        .get(&(owner.into_owned(), name.into_owned()))
+        .map(|repository| repository.id)
+}
+
+/// The principal a request's Bearer token names, bound to the repository
+/// owner admission dispatch granted. A request without credentials is
+/// anonymous and reads public repositories only.
+struct Caller(Principal);
+
+impl FromRequestParts<Hub> for Caller {
+    type Rejection = HubError;
+
+    async fn from_request_parts(parts: &mut Parts, hub: &Hub) -> Result<Self, HubError> {
+        let auth = hub.server.auth.as_ref().ok_or_else(HubError::unavailable)?;
+        let principal = auth.api_principal(&parts.headers).await.ok_or_else(|| {
+            HubError::new(
+                StatusCode::UNAUTHORIZED,
+                "Invalid credentials in Authorization header",
+            )
+        })?;
+        let admission = parts.extensions.get::<Arc<owner::Admission>>().cloned();
+        Ok(Self(principal.with_repository_owner(admission)))
+    }
+}
+
+impl Hub {
+    /// Admits a reader to one repository with its current grant. A
+    /// repository it cannot read is indistinguishable from a missing one.
+    async fn admit(
+        &self,
+        principal: &Principal,
+        kind: &str,
+        owner: &str,
+        name: &str,
+    ) -> Result<(Arc<Repository>, Principal), HubError> {
+        if !KINDS.contains(&kind) {
+            return Err(HubError::not_found());
+        }
+        let repository = self
+            .server
+            .repositories
+            .get(&(owner.to_owned(), name.to_owned()))
+            .ok_or_else(HubError::repository_not_found)?;
+        let mut reader = principal.clone();
+        reader.allow_public_reads();
+        match app::membership(&self.server, &reader, &repository).await {
+            Ok(membership) => Ok((repository, membership.principal)),
+            Err(app::Error::NotFound) => Err(HubError::repository_not_found()),
+            Err(error) => Err(HubError::from_response(&error.into_response())),
+        }
+    }
+
+    /// Admits a writer. A reader without write access is refused.
+    async fn writer(
+        &self,
+        principal: &Principal,
+        kind: &str,
+        owner: &str,
+        name: &str,
+    ) -> Result<(Arc<Repository>, Principal), HubError> {
+        let (repository, writer) = self.admit(principal, kind, owner, name).await?;
+        if !writer.can_write(repository.id) {
+            return Err(HubError::new(
+                StatusCode::FORBIDDEN,
+                "This token or account cannot write to this repository",
+            ));
+        }
+        Ok((repository, writer))
+    }
+
+    /// The root URL clients reach this listener at.
+    fn base(&self, headers: &HeaderMap) -> String {
+        if let Some(url) = self
+            .server
+            .huggingface
+            .as_ref()
+            .and_then(|hub| hub.url.as_ref())
+        {
+            return url.as_str().trim_end_matches('/').to_owned();
+        }
+        let host = headers
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("localhost");
+        format!("http://{host}")
+    }
+
+    /// The public origin's authority, which native dispatch presents as its
+    /// host so the security boundary accepts it.
+    fn native_host(&self) -> Option<HeaderValue> {
+        let origin = self.server.auth.as_ref()?.origin();
+        let (_, authority) = origin.split_once("://")?;
+        HeaderValue::from_str(authority).ok()
+    }
+
+    fn native(&self, principal: Principal) -> github::Native {
+        github::Native::new(&self.native, principal, self.native_host())
+    }
+}
+
+/// A Hub API error. `X-Error-Code` selects the client's exception type and
+/// `X-Error-Message` its message.
+#[derive(Debug)]
+struct HubError {
+    status: StatusCode,
+    code: Option<&'static str>,
+    message: String,
+}
+
+impl HubError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code: None,
+            message: message.into(),
+        }
+    }
+
+    fn not_found() -> Self {
+        Self::new(StatusCode::NOT_FOUND, "Not Found")
+    }
+
+    fn repository_not_found() -> Self {
+        Self {
+            code: Some("RepoNotFound"),
+            ..Self::new(StatusCode::NOT_FOUND, "Repository not found")
+        }
+    }
+
+    fn revision_not_found() -> Self {
+        Self {
+            code: Some("RevisionNotFound"),
+            ..Self::new(StatusCode::NOT_FOUND, "Revision not found")
+        }
+    }
+
+    fn entry_not_found() -> Self {
+        Self {
+            code: Some("EntryNotFound"),
+            ..Self::new(StatusCode::NOT_FOUND, "Entry not found")
+        }
+    }
+
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    fn unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The server is busy; retry shortly",
+        )
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+    }
+
+    /// The Hub answer for a failed native response, keeping its status.
+    fn from_response(response: &Response) -> Self {
+        let status = response.status();
+        match status {
+            StatusCode::NOT_FOUND => Self::not_found(),
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => Self::unavailable(),
+            status => Self::new(
+                status,
+                status.canonical_reason().unwrap_or("The request failed"),
+            ),
+        }
+    }
+
+    /// The Hub answer for a failed repository service call.
+    fn service(error: crate::Error) -> Self {
+        Self::from_response(&crate::api::ApiError::from(error).into_response())
+    }
+
+    /// The Hub answer for a failed repository read; missing paths and
+    /// revisions keep the codes clients map to their own exceptions.
+    fn read(error: crab_remote_git::Error) -> Self {
+        use crab_remote_git::Error as ReadError;
+        match crate::api::revalidation::shared_cause(&error) {
+            ReadError::PathNotFound
+            | ReadError::EntryNotBlob { .. }
+            | ReadError::PathComponentNotTree { .. }
+            | ReadError::InvalidPath { .. } => Self::entry_not_found(),
+            ReadError::EmptyRepository | ReadError::Revision { .. } => Self::revision_not_found(),
+            _ => Self::from_response(&crate::api::ApiError::from(error).into_response()),
+        }
+    }
+
+    fn native(failure: github::Failure) -> Self {
+        match failure.status {
+            StatusCode::NOT_FOUND => Self::not_found(),
+            status => Self::new(status, failure.message),
+        }
+    }
+
+    /// The Hub answer to a refused or failed publication, naming the policy.
+    fn publication(error: crate::git::receive::ReceiveError) -> Self {
+        use crate::{git::receive::ReceiveError, local_disk};
+        use crab_git::receive_plan::ReceivePlanError;
+        let forbidden = |message: &str| Self::new(StatusCode::FORBIDDEN, message);
+        match &error {
+            ReceiveError::Forbidden | ReceiveError::NotFound => {
+                forbidden("Write access is required")
+            }
+            ReceiveError::Protected => {
+                forbidden("This branch is protected; change it through a pull request")
+            }
+            ReceiveError::Archived => forbidden("This repository is archived and read-only"),
+            ReceiveError::Locked => forbidden("A path in this commit is locked by another user"),
+            ReceiveError::RefRule(message) => forbidden(message),
+            ReceiveError::Graph(ReceivePlanError::Namespace(_))
+            | ReceiveError::Write(crab_write::WriteError::Namespace(_)) => {
+                Self::bad_request("The branch name conflicts with another branch")
+            }
+            ReceiveError::Busy | ReceiveError::Staging(local_disk::Error::Busy(_)) => {
+                Self::unavailable()
+            }
+            ReceiveError::TooLarge => {
+                Self::new(StatusCode::PAYLOAD_TOO_LARGE, "The commit is too large")
+            }
+            error if error.branch_moved() => Self::new(
+                StatusCode::CONFLICT,
+                "Concurrent commits kept moving the branch; retry",
+            ),
+            _ => {
+                tracing::error!(error = ?error, "Hugging Face publication failed");
+                Self::internal("The commit could not be published")
+            }
+        }
+    }
+}
+
+impl IntoResponse for HubError {
+    fn into_response(self) -> Response {
+        // Header values carry visible ASCII only.
+        let header_message: String = self
+            .message
+            .chars()
+            .map(|character| {
+                if character.is_ascii_graphic() || character == ' ' {
+                    character
+                } else {
+                    '?'
+                }
+            })
+            .collect();
+        let mut response = (self.status, Json(json!({"error": self.message}))).into_response();
+        let headers = response.headers_mut();
+        if let Some(code) = self.code {
+            headers.insert("x-error-code", HeaderValue::from_static(code));
+        }
+        if let Ok(value) = HeaderValue::from_str(&header_message) {
+            headers.insert("x-error-message", value);
+        }
+        if self.status == StatusCode::SERVICE_UNAVAILABLE {
+            headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        }
+        response
+    }
+}

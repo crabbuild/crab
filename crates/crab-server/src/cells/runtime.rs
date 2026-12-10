@@ -420,6 +420,7 @@ pub(crate) async fn test_node_with_application(
         outbound_webhooks: vec![],
         s3_gateway: None,
         s3: None,
+        huggingface: None,
     };
     let bucket = Bucket::open_dev(&directory.join("objects.sqlite")).unwrap();
     let http = reqwest::Client::builder().no_proxy().build().unwrap();

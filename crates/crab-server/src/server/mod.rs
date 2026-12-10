@@ -89,6 +89,8 @@ pub(crate) struct Server {
     pub(crate) auth: Option<Authentication>,
     /// The S3 listener's settings, when this server serves S3.
     pub(crate) s3: Option<crate::S3Config>,
+    /// The Hugging Face listener's settings, when this server serves Hub clients.
+    pub(crate) huggingface: Option<crate::HuggingFaceConfig>,
     pub(crate) package_storage: Option<crate::packages::PackageStorageRoot>,
     pub(crate) oci_token_key: [u8; 32],
     pub(crate) github_actions: Option<crate::api::GitHubActions>,
@@ -149,6 +151,7 @@ impl Server {
             receives: tokio_util::task::TaskTracker::new(),
             auth: None,
             s3: None,
+            huggingface: None,
             package_storage,
             oci_token_key: *blake3::hash(b"crab/test-oci-token-key/v1").as_bytes(),
             github_actions: None,
@@ -453,6 +456,10 @@ pub async fn serve(config: Config) -> Result<()> {
         Some(s3) => Some(tokio::net::TcpListener::bind(s3.listen).await?),
         None => None,
     };
+    let mut huggingface_listener = match &config.huggingface {
+        Some(hub) => Some(tokio::net::TcpListener::bind(hub.listen).await?),
+        None => None,
+    };
     let internal_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let internal_address = internal_listener.local_addr()?;
     let peer_work = tokio_util::task::TaskTracker::new();
@@ -562,6 +569,7 @@ pub async fn serve(config: Config) -> Result<()> {
         receives: tokio_util::task::TaskTracker::new(),
         auth,
         s3: config.s3.clone(),
+        huggingface: config.huggingface.clone(),
         package_storage,
         oci_token_key,
         github_actions,
@@ -580,8 +588,15 @@ pub async fn serve(config: Config) -> Result<()> {
         .s3
         .as_ref()
         .map(|_| crate::s3::router(server.clone()));
-    let management = management::router(server.clone(), incoming)
-        .merge(http::owner::router(public_app.clone(), s3_app));
+    let huggingface_app = server
+        .huggingface
+        .as_ref()
+        .map(|_| crate::huggingface::router(server.clone(), public_app.clone()));
+    let management = management::router(server.clone(), incoming).merge(http::owner::router(
+        public_app.clone(),
+        s3_app,
+        huggingface_app.clone(),
+    ));
     let stopped = management_shutdown.clone();
     let mut management_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         axum::serve(
@@ -602,6 +617,8 @@ pub async fn serve(config: Config) -> Result<()> {
     let mut s3_gateway_ended = false;
     let mut s3: Option<tokio_util::task::AbortOnDropHandle<std::io::Result<()>>> = None;
     let mut s3_ended = false;
+    let mut huggingface: Option<tokio_util::task::AbortOnDropHandle<std::io::Result<()>>> = None;
+    let mut huggingface_ended = false;
     let mut background = tokio::task::JoinSet::new();
     let stop = cancellation.clone();
     let public = async move {
@@ -642,6 +659,16 @@ pub async fn serve(config: Config) -> Result<()> {
                   s3 = s3_listener.take().map(|listener| {
                       tokio_util::task::AbortOnDropHandle::new(tokio::spawn(crate::s3::serve(
                           server.clone(),
+                          listener,
+                          cancellation.clone().cancelled_owned(),
+                      )))
+                  });
+                  if server.huggingface.is_some() {
+                      background.spawn(crate::huggingface::sweep(server.clone()));
+                  }
+                  huggingface = huggingface_listener.take().zip(huggingface_app.clone()).map(|(listener, app)| {
+                      tokio_util::task::AbortOnDropHandle::new(tokio::spawn(crate::huggingface::serve(
+                          app,
                           listener,
                           cancellation.clone().cancelled_owned(),
                       )))
@@ -689,6 +716,15 @@ pub async fn serve(config: Config) -> Result<()> {
                   break match result {
                       Ok(Ok(())) if cancellation.is_cancelled() && server.graceful_shutdown.load(Ordering::Acquire) => Ok(()),
                       Ok(Ok(())) => Err(crate::Error::Config("S3 listener stopped unexpectedly")),
+                      Ok(Err(error)) => Err(error.into()),
+                      Err(error) => Err(error.into()),
+                  };
+              },
+              result = completion(&mut huggingface), if !huggingface_ended => {
+                  huggingface_ended = true;
+                  break match result {
+                      Ok(Ok(())) if cancellation.is_cancelled() && server.graceful_shutdown.load(Ordering::Acquire) => Ok(()),
+                      Ok(Ok(())) => Err(crate::Error::Config("Hugging Face listener stopped unexpectedly")),
                       Ok(Err(error)) => Err(error.into()),
                       Err(error) => Err(error.into()),
                   };
@@ -741,6 +777,14 @@ pub async fn serve(config: Config) -> Result<()> {
         // S3 writes publish through receives, so S3 drains before they close.
         let s3 = match s3 {
             Some(task) if !s3_ended => task
+                .await
+                .map_err(crate::Error::from)
+                .and_then(|result| result.map_err(Into::into)),
+            _ => Ok(()),
+        };
+        // Hub commits publish through receives too.
+        let huggingface = match huggingface {
+            Some(task) if !huggingface_ended => task
                 .await
                 .map_err(crate::Error::from)
                 .and_then(|result| result.map_err(Into::into)),
@@ -803,6 +847,7 @@ pub async fn serve(config: Config) -> Result<()> {
         let peers = transport.shutdown().await;
         public_result
             .and(s3)
+            .and(huggingface)
             .and(s3_gateway)
             .and(retention)
             .and(maintenance)

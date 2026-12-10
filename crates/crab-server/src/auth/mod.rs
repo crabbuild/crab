@@ -326,6 +326,8 @@ pub(crate) struct Authentication {
     webhook_key: Option<[u8; 32]>,
     mirror_key: Option<[u8; 32]>,
     s3_key: Option<[u8; 32]>,
+    /// Signs the Xet access tokens and fetch URLs of the Hugging Face listener.
+    xet_key: Option<[u8; 32]>,
     credential_key: Option<[u8; 32]>,
     scim_key: Option<blake3::Hash>,
     scim_admission: Semaphore,
@@ -382,7 +384,7 @@ impl Authentication {
                 Ok(ClientSecret::new(text.to_owned()))
             })
             .transpose()?;
-        let (cursor_key, webhook_key, mirror_key, s3_key, credential_key) =
+        let (cursor_key, webhook_key, mirror_key, s3_key, credential_key, xet_key) =
             match &config.state_key_file {
                 Some(path) => {
                     let secret = std::fs::read(path).map_err(AuthError::provider)?;
@@ -404,9 +406,13 @@ impl Authentication {
                             "crab account credential identifiers v2",
                             &secret,
                         )),
+                        Some(blake3::derive_key(
+                            "crab hugging face xet token v1",
+                            &secret,
+                        )),
                     )
                 }
-                None => (rand::random(), None, None, None, None),
+                None => (rand::random(), None, None, None, None, None),
             };
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -426,6 +432,7 @@ impl Authentication {
             mirror_key,
             s3_key,
             credential_key,
+            xet_key,
             scim_key,
             scim_admission: Semaphore::new(4),
             admission: Semaphore::new(8),
@@ -455,6 +462,11 @@ impl Authentication {
 
     pub(crate) async fn verify_oci_personal_token(&self, token: &str) -> Option<Principal> {
         self.verify_personal_token(token).await
+    }
+
+    /// The key of Hugging Face Xet tokens; present with a shared state key.
+    pub(crate) fn xet_key(&self) -> Option<&[u8; 32]> {
+        self.xet_key.as_ref()
     }
 
     pub(crate) fn webhook_key(&self) -> Option<&[u8; 32]> {

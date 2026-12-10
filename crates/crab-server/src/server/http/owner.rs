@@ -34,6 +34,7 @@ struct Binding {
 pub(crate) enum Surface {
     Public,
     S3,
+    HuggingFace,
 }
 
 #[derive(Clone)]
@@ -232,12 +233,17 @@ fn end_to_end(headers: &mut HeaderMap) {
 struct Surfaces {
     public: Router,
     s3: Option<Router>,
+    huggingface: Option<Router>,
 }
 
-pub(crate) fn router(public: Router, s3: Option<Router>) -> Router {
+pub(crate) fn router(public: Router, s3: Option<Router>, huggingface: Option<Router>) -> Router {
     Router::new()
         .route(PATH, any(receive))
-        .with_state(Surfaces { public, s3 })
+        .with_state(Surfaces {
+            public,
+            s3,
+            huggingface,
+        })
 }
 
 async fn receive(
@@ -261,11 +267,12 @@ async fn receive(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let router = match binding.surface {
-        Surface::Public => surfaces.public,
-        Surface::S3 => match surfaces.s3 {
-            Some(router) => router,
-            None => return StatusCode::NOT_FOUND.into_response(),
-        },
+        Surface::Public => Some(surfaces.public),
+        Surface::S3 => surfaces.s3,
+        Surface::HuggingFace => surfaces.huggingface,
+    };
+    let Some(router) = router else {
+        return StatusCode::NOT_FOUND.into_response();
     };
     *request.uri_mut() = target;
     request

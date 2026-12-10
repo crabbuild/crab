@@ -1,0 +1,455 @@
+//! Xet uploads waiting for the commit that adds their files.
+//!
+//! `hf_xet` uploads a file's xorbs and a shard naming its recipe before the
+//! commit that adds it. Staging keeps both in object storage, apart from every
+//! repository layout, and a commit rebuilds each file it adds from them and
+//! checks its SHA-256 before anything publishes.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, State},
+    http::{HeaderMap, StatusCode},
+    routing::post,
+};
+use crab_remote::prepare::{HydratedSource, NativeSource, PreparedContent};
+use crab_storage::{StorageError, Store};
+use crab_xet::{
+    hash::{MerkleHash, compute_data_hash},
+    shard::MDBFileInfo,
+    shard_parse,
+    xorb::{frames, parser::XorbParser},
+};
+use object_store::path::Path as ObjectPath;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use tokio::io::AsyncWriteExt as _;
+use uuid::Uuid;
+
+use super::{
+    Hub, HubError, hub,
+    xet::{Scope, authorize, file_hash, now, repository},
+};
+use crate::{local_disk, repository::Repository, server::Server};
+
+/// The largest xorb upload, in Xet frames.
+const MAX_XORB_UPLOAD: usize = 128 * 1024 * 1024;
+/// The largest shard upload.
+const MAX_SHARD_UPLOAD: usize = 64 * 1024 * 1024;
+/// Where uploads wait for their commit, under the server's storage root.
+const STAGING: &str = ".crab/http-server/v1/hugging-face-uploads";
+/// How long staged xorbs stay. `hf_xet` caches the shards it uploads for
+/// three weeks and references their xorbs from later uploads without
+/// sending them again.
+const XORB_STAGED_SECONDS: i64 = 22 * 24 * 60 * 60;
+/// How long staged shards and their file index wait for a commit.
+const SHARD_STAGED_SECONDS: i64 = 24 * 60 * 60;
+const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Local staging for Xet framing, shards, and the chunker's recipes.
+const XET_OVERHEAD_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(super) fn routes() -> Router<Hub> {
+    Router::new()
+        .route(
+            "/xet/{repository}/v1/xorbs/{prefix}/{hash}",
+            post(upload_xorb).layer(DefaultBodyLimit::max(MAX_XORB_UPLOAD)),
+        )
+        .route(
+            "/xet/{repository}/v1/shards",
+            post(upload_shard).layer(DefaultBodyLimit::max(MAX_SHARD_UPLOAD)),
+        )
+}
+
+/// Uploads waiting in object storage for the commit that names them. Each
+/// staged shard's files are indexed by SHA-256, the name a commit uses.
+struct Staging {
+    store: Store,
+    prefix: String,
+}
+
+impl Staging {
+    fn open(server: &Server, repository: Uuid) -> Result<Self, HubError> {
+        let root = server
+            .catalog()
+            .ok_or_else(HubError::unavailable)?
+            .root()
+            .clone();
+        Ok(Self {
+            prefix: root.path(&format!("{STAGING}/{repository}")).to_string(),
+            store: root.store,
+        })
+    }
+
+    fn path(&self, kind: &str, name: &str) -> ObjectPath {
+        ObjectPath::from(format!("{}/{kind}/{name}", self.prefix))
+    }
+
+    /// The recipe of the most recently staged file with this SHA-256.
+    async fn recipe(&self, sha256: &str) -> Result<Option<MDBFileInfo>, HubError> {
+        let mut records = self
+            .store
+            .list_prefix(&self.path("files", sha256))
+            .await
+            .map_err(HubError::storage)?;
+        records.sort_by_key(|record| std::cmp::Reverse(record.last_modified));
+        for record in records {
+            let Some(hash) = record
+                .location
+                .filename()
+                .and_then(|name| MerkleHash::from_hex(name).ok())
+            else {
+                continue;
+            };
+            let bytes = match self
+                .store
+                .get_with_etag_bounded(&self.path("shards", &hash.hex()), MAX_SHARD_UPLOAD as u64)
+                .await
+            {
+                Ok((bytes, _)) => bytes,
+                // The sweep removed the shard before its index entry.
+                Err(StorageError::NotFound { .. }) => continue,
+                Err(error) => return Err(HubError::storage(error)),
+            };
+            let sha256 = sha256.to_owned();
+            let recipe = tokio::task::spawn_blocking(move || {
+                shard_parse::extract_file_infos(&bytes)
+                    .ok()?
+                    .into_iter()
+                    .find(|file| {
+                        file.metadata_ext
+                            .as_ref()
+                            .is_some_and(|extension| extension.sha256.hex() == sha256)
+                    })
+            })
+            .await
+            .map_err(|_| HubError::internal("Reading a shard failed"))?;
+            if recipe.is_some() {
+                return Ok(recipe);
+            }
+        }
+        Ok(None)
+    }
+
+    /// A staged xorb in Crab's format, if this repository's uploads hold it.
+    async fn xorb(&self, hash: &MerkleHash) -> Result<Option<Bytes>, HubError> {
+        match self
+            .store
+            .get_with_etag_bounded(&self.path("xorbs", &hash.hex()), MAX_XORB_UPLOAD as u64)
+            .await
+        {
+            Ok((bytes, _)) => Ok(Some(bytes)),
+            Err(StorageError::NotFound { .. }) => Ok(None),
+            Err(error) => Err(HubError::storage(error)),
+        }
+    }
+}
+
+/// Stages an uploaded xorb after checking that its chunks hash to its name.
+async fn upload_xorb(
+    State(hub): State<Hub>,
+    Path((id, _prefix, hash)): Path<(Uuid, String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, HubError> {
+    authorize(&hub, &headers, id, Scope::Write)?;
+    let repository = repository(&hub, id)?;
+    let hash = file_hash(&hash)?;
+    let staging = Staging::open(&hub.server, repository.id)?;
+    let xorb = tokio::task::spawn_blocking(move || frames::crab_xorb_from_frames(&body, &hash))
+        .await
+        .map_err(|_| HubError::internal("Reading the xorb failed"))?
+        .map_err(|error| HubError::bad_request(format!("The xorb is invalid: {error}")))?;
+    let inserted = staging
+        .store
+        .put_if_absent(&staging.path("xorbs", &hash.hex()), Bytes::from(xorb))
+        .await
+        .map_err(HubError::storage)?;
+    Ok(Json(json!({"was_inserted": inserted})))
+}
+
+/// Stages an uploaded shard and indexes its files by SHA-256, so a commit
+/// finds the recipe of every file it adds. A commit rebuilds and verifies
+/// each file, so the shard itself is not trusted.
+async fn upload_shard(
+    State(hub): State<Hub>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, HubError> {
+    authorize(&hub, &headers, id, Scope::Write)?;
+    let repository = repository(&hub, id)?;
+    let staging = Staging::open(&hub.server, repository.id)?;
+    let hash = compute_data_hash(&body);
+    let parsed = body.clone();
+    let files = tokio::task::spawn_blocking(move || shard_parse::extract_file_infos(&parsed))
+        .await
+        .map_err(|_| HubError::internal("Reading the shard failed"))?
+        .map_err(|error| HubError::bad_request(format!("The shard is invalid: {error}")))?;
+    let name = hash.hex();
+    staging
+        .store
+        .put_if_absent(&staging.path("shards", &name), body)
+        .await
+        .map_err(HubError::storage)?;
+    for file in files {
+        // Only files the client hashed with SHA-256 can be committed.
+        let Some(extension) = &file.metadata_ext else {
+            continue;
+        };
+        let record = format!("{}/{name}", extension.sha256.hex());
+        staging
+            .store
+            .put_if_absent(&staging.path("files", &record), Bytes::new())
+            .await
+            .map_err(HubError::storage)?;
+    }
+    Ok(Json(json!({"result": 1})))
+}
+
+/// Removes staged uploads once no commit or later upload can use them.
+pub(crate) async fn sweep(server: Arc<Server>) -> crate::Result<()> {
+    loop {
+        tokio::select! {
+            () = server.cancellation.cancelled() => return Ok(()),
+            () = tokio::time::sleep(SWEEP_INTERVAL) => {}
+        }
+        if let Err(error) = sweep_once(&server).await {
+            tracing::warn!(error = %error, "Hugging Face upload sweep failed");
+        }
+    }
+}
+
+async fn sweep_once(server: &Server) -> Result<(), StorageError> {
+    let Some(catalog) = server.catalog() else {
+        return Ok(());
+    };
+    let root = catalog.root().clone();
+    let now = i64::try_from(now()).unwrap_or(i64::MAX);
+    for object in root.store.list_prefix(&root.path(STAGING)).await? {
+        let kept = if object.location.as_ref().contains("/xorbs/") {
+            XORB_STAGED_SECONDS
+        } else {
+            SHARD_STAGED_SECONDS
+        };
+        if object.last_modified.timestamp() > now - kept {
+            continue;
+        }
+        match root.store.delete(&object.location).await {
+            Ok(()) | Err(StorageError::NotFound { .. }) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// The files a commit adds from Xet uploads, rebuilt in local staging.
+pub(super) struct Uploads {
+    files: BTreeMap<[u8; 32], Rebuilt>,
+    staging: Option<local_disk::StagingDirectory>,
+}
+
+pub(super) struct Rebuilt {
+    pub(super) path: PathBuf,
+    pub(super) size: u64,
+    /// The Xet file hash the client computed.
+    pub(super) xet_hash: MerkleHash,
+}
+
+impl Uploads {
+    /// Rebuilds each uploaded file from the xorbs its upload staged and
+    /// checks it against the SHA-256 the commit names.
+    pub(super) async fn rebuild(
+        server: &Server,
+        repository: &Repository,
+        wanted: BTreeMap<[u8; 32], Option<u64>>,
+    ) -> Result<Self, HubError> {
+        if wanted.is_empty() {
+            return Ok(Self {
+                files: BTreeMap::new(),
+                staging: None,
+            });
+        }
+        let staged = Staging::open(server, repository.id)?;
+        let mut recipes = Vec::with_capacity(wanted.len());
+        for (sha256, size) in wanted {
+            let recipe = staged.recipe(&hub::hex(&sha256)).await?.ok_or_else(|| {
+                HubError::bad_request(format!(
+                    "No Xet upload holds the file with SHA-256 {}; upload it again",
+                    hub::hex(&sha256)
+                ))
+            })?;
+            if size.is_some_and(|size| size != recipe.file_size()) {
+                return Err(HubError::bad_request(
+                    "A large file's size does not match its upload",
+                ));
+            }
+            recipes.push((sha256, recipe));
+        }
+        // Rebuilt content, then the Crab artifacts that hold it again at most.
+        let total: u64 = recipes.iter().map(|(_, recipe)| recipe.file_size()).sum();
+        let budget = total.saturating_mul(3).saturating_add(XET_OVERHEAD_BYTES);
+        let staging = server
+            .local_staging
+            .create(budget, &server.cancellation)
+            .await
+            .map_err(staging_error)?;
+        let mut files = BTreeMap::new();
+        let mut xorb = None;
+        for (index, (sha256, recipe)) in recipes.into_iter().enumerate() {
+            let path = staging.path().join(format!("upload-{index}"));
+            rebuild(&staged, &recipe, &path, &sha256, &mut xorb).await?;
+            files.insert(
+                sha256,
+                Rebuilt {
+                    path,
+                    size: recipe.file_size(),
+                    xet_hash: recipe.metadata.file_hash,
+                },
+            );
+        }
+        Ok(Self {
+            files,
+            staging: Some(staging),
+        })
+    }
+
+    pub(super) fn file(&self, sha256: &[u8; 32]) -> Result<&Rebuilt, HubError> {
+        self.files
+            .get(sha256)
+            .ok_or_else(|| HubError::internal("An upload was not rebuilt"))
+    }
+
+    /// Chunks the files a commit stores as Crab files into native artifacts,
+    /// replacing any earlier preparation.
+    pub(super) async fn prepare(
+        &self,
+        server: &Server,
+        wanted: &BTreeSet<[u8; 32]>,
+    ) -> Result<Prepared, HubError> {
+        let staging = self
+            .staging
+            .as_ref()
+            .ok_or_else(|| HubError::internal("An upload was not rebuilt"))?;
+        let mut sources = Vec::with_capacity(wanted.len());
+        let mut total = 0_u64;
+        for sha256 in wanted {
+            let file = self.file(sha256)?;
+            total = total.saturating_add(file.size);
+            sources.push(NativeSource::Hydrated(HydratedSource {
+                path: file.path.clone(),
+                descriptor: None,
+                size: file.size,
+                expected_hash: None,
+            }));
+        }
+        let directory = staging.path().join("prepared");
+        match tokio::fs::remove_dir_all(&directory).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(io_error(error));
+            }
+            _ => {}
+        }
+        tokio::fs::create_dir(&directory).await.map_err(io_error)?;
+        let cancel = server.cancellation.child_token();
+        let budget = total.saturating_mul(2).saturating_add(XET_OVERHEAD_BYTES);
+        let (content, pointers) =
+            crab_remote::prepare::prepare_native_content(&sources, &directory, budget, &cancel)
+                .await
+                .map_err(|error| {
+                    tracing::error!(error = ?error, "Hugging Face Crab content preparation failed");
+                    HubError::internal("The content could not be prepared as a Crab file")
+                })?;
+        Ok(Prepared {
+            files: wanted.clone(),
+            content,
+            pointers: wanted.iter().copied().zip(pointers).collect(),
+        })
+    }
+}
+
+/// Writes one uploaded file from its recipe's xorb chunks and verifies it.
+async fn rebuild(
+    staged: &Staging,
+    recipe: &MDBFileInfo,
+    path: &std::path::Path,
+    sha256: &[u8; 32],
+    last: &mut Option<(MerkleHash, Arc<XorbParser>)>,
+) -> Result<(), HubError> {
+    let mismatch = || HubError::bad_request("An uploaded file does not match its recipe");
+    let mut file =
+        tokio::io::BufWriter::new(tokio::fs::File::create(path).await.map_err(io_error)?);
+    let mut digest = Sha256::new();
+    for segment in &recipe.segments {
+        let xorb = match last.as_ref() {
+            Some((hash, xorb)) if *hash == segment.xorb_hash => Arc::clone(xorb),
+            _ => {
+                // hf_xet reuses the xorbs it uploaded in the past three weeks
+                // without sending them again; staging keeps them that long.
+                let bytes = staged.xorb(&segment.xorb_hash).await?.ok_or_else(|| {
+                    HubError::bad_request(
+                        "An upload references content that is no longer staged; \
+                         clear the Xet cache and upload again",
+                    )
+                })?;
+                let xorb = tokio::task::spawn_blocking(move || XorbParser::parse(bytes))
+                    .await
+                    .map_err(|_| HubError::internal("Reading a xorb failed"))?
+                    .map_err(|_| HubError::internal("A staged xorb is malformed"))?;
+                let xorb = Arc::new(xorb);
+                *last = Some((segment.xorb_hash, Arc::clone(&xorb)));
+                xorb
+            }
+        };
+        let (start, end) = (segment.chunk_index_start, segment.chunk_index_end);
+        let (bytes, _) =
+            tokio::task::spawn_blocking(move || xorb.get_chunk_range_bytes(start, end))
+                .await
+                .map_err(|_| HubError::internal("Reading a xorb failed"))?
+                .map_err(|_| mismatch())?;
+        if bytes.len() as u64 != u64::from(segment.unpacked_segment_bytes) {
+            return Err(mismatch());
+        }
+        digest.update(&bytes);
+        file.write_all(&bytes).await.map_err(io_error)?;
+    }
+    file.flush().await.map_err(io_error)?;
+    if digest.finalize().as_slice() != sha256 {
+        return Err(HubError::bad_request(
+            "An uploaded file does not match its SHA-256",
+        ));
+    }
+    Ok(())
+}
+
+/// Native Crab artifacts for a set of uploaded files.
+pub(super) struct Prepared {
+    pub(super) files: BTreeSet<[u8; 32]>,
+    pub(super) content: PreparedContent,
+    pub(super) pointers: BTreeMap<[u8; 32], Vec<u8>>,
+}
+
+fn staging_error(error: local_disk::Error) -> HubError {
+    match error {
+        local_disk::Error::TooLarge => HubError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "The upload exceeds this server's staging capacity",
+        ),
+        local_disk::Error::Busy(_) => HubError::unavailable(),
+        error => {
+            tracing::error!(error = ?error, "Hugging Face upload staging failed");
+            HubError::internal("Upload staging is unavailable")
+        }
+    }
+}
+
+fn io_error(error: std::io::Error) -> HubError {
+    tracing::error!(%error, "Hugging Face upload staging failed");
+    HubError::internal("Upload staging failed")
+}
