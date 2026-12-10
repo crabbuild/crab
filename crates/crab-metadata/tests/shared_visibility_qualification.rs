@@ -158,7 +158,7 @@ fn retained_git_repository_shared_codec_round_trip() {
     }
     let output = root.join("shared-capsule-visibility.bin");
     std::fs::write(&output, &encoded).unwrap();
-    let evidence = serde_json::json!({"schema":"crab.shared-capsule-codec-qualification","status":"passed","refs":refs,"objects":count,"encoded_bytes":encoded.len(),"byte_limit":MAX_GIT_VISIBILITY_INDEX_BYTES,"encoded_blake3":blake3::hash(&encoded).to_hex().to_string(),"encode_ms":encode_ms,"decode_including_canonical_reencode_ms":decode_ms,"checks":["exact full fixture shape","every ref tip and object count","every original canonical OID in every ref closure","canonical decode and re-encode","unchanged128MiB encoded ceiling"],"scope":"Offline transaction codec qualification; not a successful Crab all-ref push or layered checkpoint qualification."});
+    let evidence = serde_json::json!({"schema":"crab.shared-capsule-codec-qualification","status":"passed","refs":refs,"objects":count,"encoded_bytes":encoded.len(),"byte_limit":MAX_GIT_VISIBILITY_INDEX_BYTES,"encoded_blake3":blake3::hash(&encoded).to_hex().to_string(),"encode_ms":encode_ms,"decode_including_canonical_reencode_ms":decode_ms,"checks":["exact full fixture shape","every ref tip and object count","every original canonical OID in every ref closure","canonical decode and re-encode","encoded size within the format ceiling"],"scope":"Offline transaction codec qualification; not a successful Crab all-ref push or layered checkpoint qualification."});
     std::fs::write(
         root.join("shared-capsule-codec-report.json"),
         serde_json::to_vec_pretty(&evidence).unwrap(),

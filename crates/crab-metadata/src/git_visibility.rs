@@ -22,7 +22,10 @@ pub use object_set::{GitVisibilityDictionary, GitVisibilityObjects, VISIBILITY_C
 pub const GIT_VISIBILITY_INDEX_VERSION: u32 = 1;
 
 /// Maximum serialized proof accepted from object storage.
-pub const MAX_GIT_VISIBILITY_INDEX_BYTES: u64 = 128 * 1024 * 1024;
+///
+/// A shared proof's two-way dictionary costs 48 bytes per object, so this
+/// fits the object limit below with room left for per-ref memberships.
+pub const MAX_GIT_VISIBILITY_INDEX_BYTES: u64 = 512 * 1024 * 1024;
 
 pub(crate) const MAX_GIT_VISIBILITY_REFS: usize = 100_000;
 /// Maximum number of distinct Git objects in one visibility proof dictionary.

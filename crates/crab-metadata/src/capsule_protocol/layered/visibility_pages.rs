@@ -579,8 +579,9 @@ fn shared_encoding(snapshot: &LayeredVisibilitySnapshot) -> bool {
     let bytes = memberships.saturating_mul(24);
     // Frequent small checkpoints must not repeat a shared repository history
     // for each ref. Require substantial overlap and at least two page bodies
-    // before paying for a dictionary and its reverse identity index.
-    bytes > (MAX_LAYERED_VISIBILITY_BYTES / 2) as u64
+    // before paying for a dictionary and its reverse identity index. Direct
+    // sets past 64 MiB always share, which keeps them far below the ceiling.
+    bytes > 64 * 1024 * 1024
         || (bytes > 2 * crate::pages::TARGET_BYTES as u64
             && memberships > (snapshot.objects.len() as u64).saturating_mul(4))
 }
