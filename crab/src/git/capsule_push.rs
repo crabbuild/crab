@@ -405,30 +405,34 @@ async fn run_inner(
     let (literals, admitted) = if candidates.as_ref().is_some_and(BTreeMap::is_empty) {
         (BTreeMap::new(), BTreeSet::new())
     } else {
-        // Selected ref heads cannot admit history. Retain literal evidence and
-        // complete current visibility from the very same reconciled controls.
         let capture = async {
+            // Candidates exist only without a shallow boundary, so they need no
+            // visibility. A probe miss proves that none was published as a
+            // literal without reconciling the captured controls.
+            if let Some(candidates) = &candidates {
+                let keys = candidates.keys().cloned().collect::<Vec<_>>();
+                let literals = crab_metadata::capsule_protocol::load_literal_evidence_from_root(
+                    &layout, &base, &keys,
+                )
+                .await?;
+                if literals
+                    .iter()
+                    .any(|(oid, size)| candidates.get(oid) != Some(size))
+                {
+                    return Err(CrabError::Protocol(
+                        "literal Git blob length differs from authenticated catalog".to_owned(),
+                    ));
+                }
+                return Ok((literals, BTreeSet::new()));
+            }
+            // Selected ref heads cannot admit history. Retain literal evidence and
+            // complete current visibility from the very same reconciled controls.
             let (lookup, visibility) =
                 crab_metadata::capsule_protocol::load_pointer_catalog_and_visibility_from_root(
                     &layout, &base,
                 )
                 .await?;
-            let literals = match &candidates {
-                Some(candidates) => {
-                    let keys = candidates.keys().cloned().collect::<Vec<_>>();
-                    let literals = lookup.literals(layout.store(), &keys).await?;
-                    if literals
-                        .iter()
-                        .any(|(oid, size)| candidates.get(oid) != Some(size))
-                    {
-                        return Err(CrabError::Protocol(
-                            "literal Git blob length differs from authenticated catalog".to_owned(),
-                        ));
-                    }
-                    literals
-                }
-                None => lookup.all_literals(layout.store()).await?,
-            };
+            let literals = lookup.all_literals(layout.store()).await?;
             let mut admitted = BTreeSet::new();
             if !literals.is_empty() && !shallow.is_empty() {
                 let keys = shallow

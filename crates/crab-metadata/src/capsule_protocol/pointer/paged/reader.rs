@@ -116,6 +116,24 @@ impl PointerCatalogLookup {
             .any(|rows| !rows.is_empty()))
     }
 
+    /// Report whether any captured source holds a literal row for these blobs.
+    pub(in crate::capsule_protocol) async fn has_literal_rows(
+        &self,
+        store: &Store,
+        oids: &[String],
+        work: &mut PageWork,
+    ) -> Result<bool> {
+        let keys = literal_keys(oids, work)?.into_values().collect::<Vec<_>>();
+        if keys.is_empty() {
+            return Ok(false);
+        }
+        Ok(self
+            .rows(store, Kind::CatalogLiterals, &keys, work)
+            .await?
+            .iter()
+            .any(|rows| !rows.is_empty()))
+    }
+
     pub(in crate::capsule_protocol) async fn query_with_work(
         &self,
         store: &Store,
@@ -459,11 +477,7 @@ impl PointerCatalogLookup {
         oids: &[String],
         work: &mut PageWork,
     ) -> Result<BTreeMap<String, u64>> {
-        work.admit_bytes((oids.len() as u64).saturating_mul(QUERY_KEY_BYTES))?;
-        let requested = oids
-            .iter()
-            .map(|oid| Ok((oid.clone(), blob_key(oid)?.to_vec())))
-            .collect::<Result<BTreeMap<_, _>>>()?;
+        let requested = literal_keys(oids, work)?;
         let keys = requested.values().cloned().collect::<Vec<_>>();
         let rows = self.rows(store, Kind::CatalogLiterals, &keys, work).await?;
         let mut output = BTreeMap::new();
@@ -557,6 +571,13 @@ fn keys(hashes: &BTreeSet<String>) -> Result<Vec<Vec<u8>>> {
     hashes
         .iter()
         .map(|value| hash(value).map(|key| key.to_vec()))
+        .collect()
+}
+
+fn literal_keys(oids: &[String], work: &mut PageWork) -> Result<BTreeMap<String, Vec<u8>>> {
+    work.admit_bytes((oids.len() as u64).saturating_mul(QUERY_KEY_BYTES))?;
+    oids.iter()
+        .map(|oid| Ok((oid.clone(), blob_key(oid)?.to_vec())))
         .collect()
 }
 
