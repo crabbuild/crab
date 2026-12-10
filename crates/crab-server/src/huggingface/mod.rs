@@ -39,6 +39,7 @@ mod admission;
 mod commit;
 mod hub;
 mod lfs;
+mod refs;
 mod repos;
 mod staging;
 mod xet;
@@ -71,6 +72,7 @@ struct Hub {
     native: github::Dispatch,
     /// Verified Xet reads shared across CAS requests.
     cas: Arc<xet::Cas>,
+    staging: Arc<staging::Queues>,
 }
 
 /// Builds the Hub router. `public` is the server's public router, which
@@ -80,12 +82,22 @@ pub(crate) fn router(server: Arc<Server>, public: Router) -> Router {
         server: Arc::clone(&server),
         native: github::Dispatch(public),
         cas: Arc::default(),
+        staging: Arc::default(),
     };
     let routes = Router::new()
         .route("/api/whoami-v2", get(hub::whoami))
         .route("/api/repos/create", post(repos::create_repository))
         .route("/api/validate-yaml", post(repos::validate_yaml))
         .route("/api/{kind}/{owner}/{name}", get(hub::repository))
+        .route("/api/{kind}/{owner}/{name}/refs", get(refs::list))
+        .route(
+            "/api/{kind}/{owner}/{name}/commits/{*revision}",
+            get(refs::commits),
+        )
+        .route(
+            "/api/{kind}/{owner}/{name}/tag/{*revision}",
+            post(refs::create_tag).delete(refs::delete_tag),
+        )
         .route(
             "/api/{kind}/{owner}/{name}/revision/{*revision}",
             get(hub::repository_at),
@@ -517,7 +529,7 @@ impl HubError {
             ReceiveError::RefRule(message) => forbidden(message),
             ReceiveError::Graph(ReceivePlanError::Namespace(_))
             | ReceiveError::Write(crab_write::WriteError::Namespace(_)) => {
-                Self::bad_request("The branch name conflicts with another branch")
+                Self::bad_request("The reference name conflicts with an existing reference")
             }
             ReceiveError::Busy
             | ReceiveError::Cancelled

@@ -70,8 +70,8 @@ pub(crate) use pulls::{
 };
 pub(crate) use query::comparison_blobs;
 use query::execute;
-use representation::{asset_response, commit_json, decode_cursor, decode_hex, encode_cursor};
-pub(crate) use representation::{display_path, encode_hex};
+use representation::{asset_response, commit_json, decode_hex};
+pub(crate) use representation::{decode_cursor, display_path, encode_cursor, encode_hex};
 
 use std::sync::Arc;
 use std::time::Instant;

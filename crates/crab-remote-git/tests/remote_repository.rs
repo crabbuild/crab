@@ -4337,6 +4337,49 @@ async fn warm_history_reuses_verified_parents_and_preserves_semantic_limits() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn commit_time_history_continuations_keep_their_order() {
+    let fixture = publish(DeltaKind::Ref, false, RepositoryOptions::default()).await;
+    let cancel = CancellationToken::new();
+    let operation = fixture
+        .repository
+        .operation(OperationKind::History, &cancel)
+        .await
+        .unwrap();
+    let result = async {
+        let snapshot = fixture
+            .repository
+            .snapshot(&Revision::Reference("main".into()), &operation)
+            .await?;
+        let first = snapshot
+            .history_by_commit_time(&PageRequest::new(1, None)?, &operation)
+            .await?;
+        assert_eq!(first.items[0].oid, snapshot.commit_oid());
+        let cursor = first.next.expect("commit-time continuation");
+        let cursor = PageCursor::from_bytes(Bytes::copy_from_slice(cursor.as_bytes()))?;
+        let next = snapshot
+            .history_by_commit_time(&PageRequest::new(1, Some(cursor.clone()))?, &operation)
+            .await?;
+        assert_eq!(next.items[0].oid, fixture.root_commit);
+        assert!(matches!(
+            snapshot
+                .history(
+                    HistoryTraversal::AllParents,
+                    &PageRequest::new(1, Some(cursor))?,
+                    &operation
+                )
+                .await,
+            Err(Error::InvalidCursor {
+                reason: CursorError::ContextMismatch
+            })
+        ));
+        Ok(())
+    }
+    .await;
+    operation.finish(result).await.unwrap();
+    fixture.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn history_seek_cursors_preserve_context_and_tagged_offset_cursors() {
     let fixture = publish(DeltaKind::Ref, false, RepositoryOptions::default()).await;
     let cancel = CancellationToken::new();

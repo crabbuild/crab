@@ -966,7 +966,7 @@ async fn create_reference(
     .await
 }
 
-pub(crate) async fn delete_branch(
+pub(crate) async fn delete_reference(
     server: Arc<Server>,
     principal: Principal,
     key: (String, String),

@@ -170,10 +170,27 @@ roughly hourly scan. A stopped replica leaves the scan eligible for retry.
 A commit that names a file whose xorbs expired answers `400` and asks for
 a fresh upload.
 
+Each repository UUID has a quota record in staging. A renewable lease
+serializes reservation and object writes for that repository. Its 20-second
+duration allows a replacement replica to recover after a writer stops. The
+listener uses a conditional write to reserve bytes and object count before
+writing new immutable objects. Abandoned writes can temporarily overcount.
+The sweep uses the same lease and reconciles exact provider inventory after
+the uncertain-write grace period. Applying the quota to an existing
+repository inventories its staged objects first.
+
+The Hub's history cursor signs the repository UUID and pins the starting Git
+commit. The shared Git reader traverses all reachable parents in commit-time
+priority order. Tags publish using the native receive path and its ref rules.
+For a copy that arrives as a size-less Git LFS operation, the listener resolves
+and verifies the SHA-256 only in the destination repository's LFS namespace.
+
 ## Known gaps
 
-- `CommitOperationCopy`, pull requests, ref and commit listings, tags,
-  repository and branch deletion, and settings are not served.
+- Pull requests, repository and branch deletion, and settings are not served.
+- The stock cross-repository LFS flow needs source Xet metadata and an
+  authorized duplication endpoint. Native Xet copies that exceed the
+  inline commit limit also need a separate transfer.
 - `.gitignore` never filters uploads, and literal `.gitattributes` rules
   accumulate as Crab files are added.
 - A reconstruction serves any file in the repository's pointer catalog,

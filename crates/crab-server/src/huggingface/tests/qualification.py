@@ -10,7 +10,7 @@ import time
 from importlib.metadata import version
 from pathlib import Path
 
-from huggingface_hub import HfApi, hf_hub_download
+from huggingface_hub import CommitOperationCopy, HfApi, hf_hub_download
 
 
 def digest(path):
@@ -32,6 +32,8 @@ def legacy(api, owner, work):
     [entry] = api.get_paths_info(repo, [source.name])
     assert entry.xet_hash, "1.19 negotiated Xet through Git LFS batch"
     assert digest(download(repo, source.name)) == digest(source)
+    [branch] = api.list_repo_refs(repo).branches
+    assert api.list_repo_commits(repo)[0].commit_id == branch.target_commit
 
 
 def proactive_refresh(repo, filename, work):
@@ -96,6 +98,25 @@ def applications(api, owner, work):
     assert entry.lfs.sha256 == hashlib.sha256(data).hexdigest()
     assert download(repo, "buffer.bin").read_bytes() == data
     api.upload_file(repo_id=repo, path_in_repo="buffer.bin", path_or_fileobj=io.BytesIO(data))
+
+    head = api.repo_info(repo).sha
+    tag = "qualify/https"
+    api.create_tag(repo, tag=tag, tag_message="Qualified checkpoint")
+    [tag_ref] = api.list_repo_refs(repo).tags
+    assert tag_ref.name == tag and tag_ref.target_commit == head
+    assert api.list_repo_commits(repo, revision=tag, formatted=True)[0].commit_id == head
+    api.delete_tag(repo, tag=tag)
+    assert not api.list_repo_refs(repo).tags
+
+    api.create_commit(repo, [CommitOperationCopy("buffer.bin", "copied.bin")],
+                      commit_message="Copy verified LFS object")
+    assert download(repo, "copied.bin").read_bytes() == data
+    target = f"{owner}/legacy"
+    api.create_commit(target, [CommitOperationCopy("config.json", "copied.json",
+                                                  src_repo_id=repo, src_repo_type="model")],
+                      commit_message="Copy regular file across repositories")
+    assert digest(download(target, "copied.json")) == digest(download(repo, "config.json"))
+    print("Pinned Hub refs, history, tag lifecycle and copies passed", flush=True)
 
 
 def large(api, owner, work):

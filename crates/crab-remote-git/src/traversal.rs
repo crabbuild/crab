@@ -8,6 +8,7 @@ use crate::{Commit, CursorError, EntryKind, EntryMode, Error, GitPath, Result, T
 const CURSOR_VERSION: u8 = 1;
 const PATH_HISTORY_CURSOR_VERSION: u8 = 2;
 const HISTORY_SEEK_CURSOR_VERSION: u8 = 2;
+const HISTORY_TIME_CURSOR_VERSION: u8 = 3;
 const AHEAD_HISTORY_PARENT_ORDER_VERSION: u8 = 2;
 const DIRECTORY_CURSOR_KIND: u8 = 1;
 const HISTORY_CURSOR_KIND: u8 = 2;
@@ -156,8 +157,21 @@ impl PageCursor {
     }
 
     pub(crate) fn history(start: ObjectId, mode: HistoryTraversal, skip: u64) -> Self {
+        Self::history_offset(CURSOR_VERSION, start, mode, skip)
+    }
+
+    pub(crate) fn history_by_commit_time(start: ObjectId, skip: u64) -> Self {
+        Self::history_offset(
+            HISTORY_TIME_CURSOR_VERSION,
+            start,
+            HistoryTraversal::AllParents,
+            skip,
+        )
+    }
+
+    fn history_offset(version: u8, start: ObjectId, mode: HistoryTraversal, skip: u64) -> Self {
         let mut bytes = Vec::with_capacity(HISTORY_CURSOR_BYTES);
-        bytes.extend_from_slice(&[CURSOR_VERSION, HISTORY_CURSOR_KIND]);
+        bytes.extend_from_slice(&[version, HISTORY_CURSOR_KIND]);
         bytes.extend_from_slice(start.as_bytes());
         bytes.push(mode as u8);
         bytes.extend_from_slice(&skip.to_be_bytes());
@@ -166,7 +180,7 @@ impl PageCursor {
 
     pub(crate) fn decode_history(&self) -> Result<HistoryCursor> {
         let expected = match self.0.first() {
-            Some(&CURSOR_VERSION) => HISTORY_CURSOR_BYTES,
+            Some(&CURSOR_VERSION) | Some(&HISTORY_TIME_CURSOR_VERSION) => HISTORY_CURSOR_BYTES,
             Some(&HISTORY_SEEK_CURSOR_VERSION) => HISTORY_SEEK_CURSOR_BYTES,
             _ => return Err(malformed_cursor()),
         };
@@ -175,13 +189,15 @@ impl PageCursor {
         }
         let start = object_id(&self.0[2..22])?;
         let mode = HistoryTraversal::try_from(self.0[22])?;
-        let position = if self.0[0] == CURSOR_VERSION {
-            HistoryPosition::Offset(u64::from_be_bytes(array(&self.0[23..31])?))
-        } else {
-            if mode != HistoryTraversal::FirstParent {
-                return Err(malformed_cursor());
+        let position = match self.0[0] {
+            CURSOR_VERSION => HistoryPosition::Offset(u64::from_be_bytes(array(&self.0[23..31])?)),
+            HISTORY_TIME_CURSOR_VERSION if mode == HistoryTraversal::AllParents => {
+                HistoryPosition::CommitTime(u64::from_be_bytes(array(&self.0[23..31])?))
             }
-            HistoryPosition::FirstParent(object_id(&self.0[23..43])?)
+            HISTORY_SEEK_CURSOR_VERSION if mode == HistoryTraversal::FirstParent => {
+                HistoryPosition::FirstParent(object_id(&self.0[23..43])?)
+            }
+            _ => return Err(malformed_cursor()),
         };
         Ok(HistoryCursor {
             start,
@@ -317,6 +333,7 @@ pub(crate) struct HistoryCursor {
 
 pub(crate) enum HistoryPosition {
     Offset(u64),
+    CommitTime(u64),
     FirstParent(ObjectId),
 }
 

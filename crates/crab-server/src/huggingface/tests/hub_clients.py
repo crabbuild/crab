@@ -16,6 +16,7 @@ from pathlib import Path
 import hf_xet  # noqa: F401  Uploads and downloads must take the Xet path.
 from huggingface_hub import (
     CommitOperationAdd,
+    CommitOperationCopy,
     CommitOperationDelete,
     HfApi,
     HfFileSystem,
@@ -220,6 +221,43 @@ def download(api: HfApi, work: Path) -> None:
     check(Path(local).read_bytes(), b"dev only\n", "branch download")
     check(api.file_exists(REPO, "dev.txt"), False, "main after a dev commit")
 
+    refs = api.list_repo_refs(REPO, include_pull_requests=True)
+    branch = next(ref for ref in refs.branches if ref.name == "dev")
+    check(branch.ref, "refs/heads/dev", "branch ref")
+    history = api.list_repo_commits(REPO, revision="dev", formatted=True)
+    check(history[0].commit_id, branch.target_commit, "history head")
+    check(history[0].title, "Dev file", "history title")
+    check(history[0].formatted_title, "Dev file", "formatted history title")
+
+    api.create_tag(REPO, tag="lightweight", revision="dev")
+    check(api.list_repo_refs(REPO, include_pull_requests=True).pull_requests, [], "pull request refs")
+    lightweight = next(tag for tag in api.list_repo_refs(REPO).tags if tag.name == "lightweight")
+    check(lightweight.target_commit, branch.target_commit, "lightweight tag")
+    api.delete_tag(REPO, tag="lightweight")
+
+    api.create_tag(REPO, tag="release/v1", revision="dev", tag_message="An annotated release")
+    api.create_tag(REPO, tag="release/v1", revision="dev", exist_ok=True)
+    tagged = next(tag for tag in api.list_repo_refs(REPO).tags if tag.name == "release/v1")
+    check(tagged.target_commit, branch.target_commit, "peeled annotated tag")
+    check(api.repo_info(REPO, revision="release/v1").sha, branch.target_commit, "tag resolves")
+    api.delete_tag(REPO, tag="release/v1")
+    check(api.list_repo_refs(REPO).tags, [], "tag was deleted")
+
+    api.create_commit(
+        REPO,
+        operations=[
+            CommitOperationCopy("dev.txt", "copied.txt", src_revision="dev"),
+            CommitOperationCopy("lfs/model.bin", "copied-lfs.bin"),
+            CommitOperationCopy("data/a.bin", "copied-xet.bin"),
+        ],
+        commit_message="Copy files",
+    )
+    check(Path(hf_hub_download(REPO, "copied.txt")).read_bytes(), b"dev only\n", "Git copy")
+    [copied_lfs] = api.get_paths_info(REPO, ["copied-lfs.bin"])
+    check(copied_lfs.lfs.sha256, hashlib.sha256(LFS_NEW).hexdigest(), "LFS copy identity")
+    check(Path(hf_hub_download(REPO, "copied-lfs.bin")).read_bytes(), LFS_NEW, "LFS copy download")
+    check(Path(hf_hub_download(REPO, "copied-xet.bin")).read_bytes(), SHARD, "inline Xet copy")
+
     buffered_repo = "alice/buffered"
     api.create_repo(buffered_repo, private=True)
     api.upload_file(
@@ -231,6 +269,23 @@ def download(api: HfApi, work: Path) -> None:
     check(entry.lfs and entry.lfs.sha256, hashlib.sha256(CLI_BLOB).hexdigest(), "basic upload LFS identity")
     local = hf_hub_download(buffered_repo, "large.bin", cache_dir=work / "cache")
     check(Path(local).read_bytes(), CLI_BLOB, "buffered LFS download")
+
+    api.create_commit(
+        buffered_repo,
+        operations=[CommitOperationCopy("config.json", "imported.json", src_repo_id=REPO, src_repo_type="model")],
+        commit_message="Copy a regular file across repositories",
+    )
+    check(Path(hf_hub_download(buffered_repo, "imported.json")).read_bytes(), SMALL, "cross-repo Git copy")
+    try:
+        api.create_commit(
+            buffered_repo,
+            operations=[CommitOperationCopy("lfs/model.bin", "unavailable.bin", src_repo_id=REPO, src_repo_type="model")],
+            commit_message="Copy an LFS payload missing from the destination",
+        )
+    except ValueError as error:
+        check("has no xet hash" in str(error), True, "cross-repo LFS client requires Xet metadata")
+    else:
+        raise AssertionError("expected the pinned client to reject a cross-repo classic LFS copy")
 
 
 if __name__ == "__main__":

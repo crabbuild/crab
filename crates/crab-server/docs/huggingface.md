@@ -121,14 +121,36 @@ surplus scans by other replicas. The sweep logs objects scanned, objects
 removed, and bytes removed. A commit that names an expired upload fails with `400` and asks the client to upload again; clearing the client's
 Xet cache (`HF_HOME/xet`) makes it resend every chunk.
 
+Each repository can hold up to 1 TiB of staged Xet data and 262,144
+staged objects, including shard index entries. Duplicate uploads of existing
+content do not consume additional quota. When new staging would exceed a
+limit, the listener returns HTTP 413. Replicas share the accounting record in
+object storage. The sweep reclaims expired capacity and reconciles uploads
+whose storage result was uncertain. The quota covers Xet staging. Native Git
+LFS objects and published repository content use their existing stores.
+
+## Inspect history, tag revisions, and copy files
+
+Use `list_repo_refs` and `list_repo_commits` for branches, tags and
+commit history. Commit listing follows every parent in commit-time priority
+order and paginates from the starting commit. `create_tag` and `delete_tag`
+publish native Git ref edits, so repository write rules still apply. Supplying
+`tag_message` creates an annotated tag.
+
+`CommitOperationCopy` can copy regular files and Git LFS objects already
+verified in the destination repository. The pinned client sends regular
+file bytes in the commit. Native Xet files also use this inline copy path
+and its commit-body size limit. A same-repository Git LFS copy sends only
+the SHA-256 and reuses the verified object. For cross-repository LFS copies,
+the pinned client requires Xet metadata and a separate duplication API.
+That path is currently unavailable.
+
 ## Know what is not served
 
 Crab answers these with `404` or `400`:
 
 - Pull requests: `create_pr=True` and `create_discussion`.
-- `CommitOperationCopy`.
-- Listing refs or commits (`list_repo_refs`, `list_repo_commits`), tags,
-  deleting repositories or branches, and repository settings.
+- Deleting repositories or branches and repository settings.
 - Discussions, likes, Spaces runtime, inference, and collections.
 - Xet global deduplication and version 2 reconstructions; clients fall back
   to version 1 and upload every new chunk.

@@ -6,9 +6,9 @@
 //! checks its SHA-256 before anything publishes.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use axum::{
@@ -34,13 +34,25 @@ use uuid::Uuid;
 
 use super::{
     Hub, HubError, hub,
-    xet::{Scope, authorize, file_hash},
+    xet::{Scope, authorize, file_hash, now},
 };
-use crate::{local_disk, repository::Repository, server::Server};
+use crate::{local_disk, repository::Repository, server::Server, storage_root::StorageRoot};
 
+mod quota;
 mod sweep;
 
 pub(crate) use sweep::sweep;
+
+/// Queue uploads on this process before competing for the durable lease.
+#[derive(Default)]
+pub(super) struct Queues(Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>);
+
+impl Queues {
+    fn repository(&self, id: Uuid) -> Result<Arc<tokio::sync::Mutex<()>>, HubError> {
+        let mut queues = self.0.lock().map_err(|_| HubError::unavailable())?;
+        Ok(Arc::clone(queues.entry(id).or_default()))
+    }
+}
 
 /// The largest xorb upload, in Xet frames.
 const MAX_XORB_UPLOAD: usize = 128 * 1024 * 1024;
@@ -48,6 +60,7 @@ const MAX_XORB_UPLOAD: usize = 128 * 1024 * 1024;
 const MAX_SHARD_UPLOAD: usize = 64 * 1024 * 1024;
 /// Where uploads wait for their commit, under the server's storage root.
 const STAGING: &str = ".crab/http-server/v1/hugging-face-uploads";
+const STAGING_LOCKS: &str = ".crab/http-server/v1/hugging-face-upload-locks";
 /// Local staging for Xet framing, shards, and the chunker's recipes.
 const XET_OVERHEAD_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -81,6 +94,7 @@ pub(crate) async fn has_staged_xorb(
 struct Staging {
     store: Store,
     prefix: String,
+    lock_prefix: String,
 }
 
 impl Staging {
@@ -90,14 +104,26 @@ impl Staging {
             .ok_or_else(HubError::unavailable)?
             .root()
             .clone();
-        Ok(Self {
+        Ok(Self::for_repository(&root, repository))
+    }
+
+    fn for_repository(root: &StorageRoot, repository: Uuid) -> Self {
+        Self {
             prefix: root.path(&format!("{STAGING}/{repository}")).to_string(),
-            store: root.store,
-        })
+            lock_prefix: root
+                .path(&format!("{STAGING_LOCKS}/{repository}"))
+                .to_string(),
+            store: root.store.clone(),
+        }
     }
 
     fn path(&self, kind: &str, name: &str) -> ObjectPath {
         ObjectPath::from(format!("{}/{kind}/{name}", self.prefix))
+    }
+
+    fn retention(&self, path: &ObjectPath) -> Option<i64> {
+        let prefix = ObjectPath::from(self.prefix.as_str());
+        sweep::retention(path.prefix_match(&prefix)?.next()?.as_ref())
     }
 
     /// The recipe of the most recently staged file with this SHA-256.
@@ -187,12 +213,29 @@ async fn upload_xorb(
     .await
     .map_err(|_| HubError::internal("Reading the xorb failed"))?
     .map_err(|error| HubError::bad_request(format!("The xorb is invalid: {error}")))?;
-    authorize(&hub, &headers, id, owner, Scope::Write).await?;
-    let inserted = staging
-        .store
-        .put_if_absent(&staging.path("xorbs", &hash.hex()), Bytes::from(xorb))
+    let path = staging.path("xorbs", &hash.hex());
+    let cancel = hub.server.cancellation.clone();
+    let authority = hub.clone();
+    let queue = hub.staging.repository(id)?;
+    let inserted = hub
+        .server
+        .receives
+        .spawn(async move {
+            let _permit = permit;
+            let _turn = tokio::select! {
+                () = cancel.cancelled() => return Err(HubError::unavailable()),
+                turn = queue.lock() => turn,
+            };
+            staging
+                .put_staged(vec![(path, Bytes::from(xorb))], &cancel, async move {
+                    authorize(&authority, &headers, id, owner, Scope::Write)
+                        .await
+                        .map(|_| ())
+                })
+                .await
+        })
         .await
-        .map_err(HubError::storage)?;
+        .map_err(|_| HubError::unavailable())??;
     Ok(Json(json!({"was_inserted": inserted})))
 }
 
@@ -226,25 +269,38 @@ async fn upload_shard(
     .await
     .map_err(|_| HubError::internal("Reading the shard failed"))?
     .map_err(|error| HubError::bad_request(format!("The shard is invalid: {error}")))?;
-    authorize(&hub, &headers, id, owner, Scope::Write).await?;
     let name = hash.hex();
-    staging
-        .store
-        .put_if_absent(&staging.path("shards", &name), body)
+    // Only files the client hashed with SHA-256 can be committed.
+    let index: BTreeSet<_> = files
+        .into_iter()
+        .filter_map(|file| {
+            let extension = file.metadata_ext?;
+            Some(staging.path("files", &format!("{}/{name}", extension.sha256.hex())))
+        })
+        .collect();
+    let mut objects = vec![(staging.path("shards", &name), body)];
+    objects.extend(index.into_iter().map(|path| (path, Bytes::new())));
+    let cancel = hub.server.cancellation.clone();
+    let authority = hub.clone();
+    let queue = hub.staging.repository(id)?;
+    hub.server
+        .receives
+        .spawn(async move {
+            let _permit = permit;
+            let _turn = tokio::select! {
+                () = cancel.cancelled() => return Err(HubError::unavailable()),
+                turn = queue.lock() => turn,
+            };
+            staging
+                .put_staged(objects, &cancel, async move {
+                    authorize(&authority, &headers, id, owner, Scope::Write)
+                        .await
+                        .map(|_| ())
+                })
+                .await
+        })
         .await
-        .map_err(HubError::storage)?;
-    for file in files {
-        // Only files the client hashed with SHA-256 can be committed.
-        let Some(extension) = &file.metadata_ext else {
-            continue;
-        };
-        let record = format!("{}/{name}", extension.sha256.hex());
-        staging
-            .store
-            .put_if_absent(&staging.path("files", &record), Bytes::new())
-            .await
-            .map_err(HubError::storage)?;
-    }
+        .map_err(|_| HubError::unavailable())??;
     Ok(Json(json!({"result": 1})))
 }
 
@@ -285,7 +341,32 @@ impl Uploads {
         let mut files = BTreeMap::new();
         for (sha256, size) in wanted {
             let hex = hub::hex(&sha256);
-            if let Some(recipe) = staged.recipe(&hex).await? {
+            let missing = || {
+                HubError::bad_request(format!(
+                    "No verified upload holds the file with SHA-256 {hex}; upload it again"
+                ))
+            };
+            // The stock copy operation sends only the object's SHA-256.
+            // Prefer a verified destination object over an older Xet recipe.
+            let copied_size = if size.is_none() {
+                match lfs.head(&sha256).await {
+                    Ok(object) => Some(object.size),
+                    Err(crab_lfs::LfsError::Storage {
+                        source: StorageError::NotFound { .. },
+                    }) => None,
+                    Err(error) => {
+                        tracing::error!(%error, "Hugging Face LFS lookup failed");
+                        return Err(HubError::internal(
+                            "The uploaded file could not be verified",
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            if copied_size.is_none()
+                && let Some(recipe) = staged.recipe(&hex).await?
+            {
                 if size.is_some_and(|size| size != recipe.file_size()) {
                     return Err(HubError::bad_request(
                         "A large file's size does not match its upload",
@@ -294,12 +375,7 @@ impl Uploads {
                 recipes.push((sha256, recipe));
                 continue;
             }
-            let missing = || {
-                HubError::bad_request(format!(
-                    "No verified upload holds the file with SHA-256 {hex}; upload it again"
-                ))
-            };
-            let size = size.ok_or_else(missing)?;
+            let size = copied_size.or(size).ok_or_else(missing)?;
             match lfs.verify_size(&sha256, size).await {
                 Ok(()) => {
                     files.insert(sha256, Upload::Lfs(size));

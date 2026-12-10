@@ -205,6 +205,7 @@ async fn hub_clients_upload_download_and_deduplicate_through_crab() {
     assert_eq!(
         log.lines().collect::<Vec<_>>(),
         [
+            "Copy files",
             "Replace LFS weights",
             "Copy weights",
             "Seed LFS",

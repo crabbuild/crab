@@ -561,3 +561,102 @@ async fn hub_recovers_native_empty_datasets_and_accepts_the_client_batch_limit()
     }
     h.close().await;
 }
+
+#[tokio::test]
+async fn hub_commit_history_continues_from_the_original_head_after_a_branch_moves() {
+    let h = Harness::with_ci_key("huggingface").await;
+    let token = alice(&h).await;
+    let listener = serve(&h).await;
+    let hub = Client {
+        h: &h,
+        endpoint: &listener.endpoint,
+        token: &token,
+    };
+    assert_eq!(
+        hub.json(
+            Method::POST,
+            "/api/repos/create",
+            json!({"name": "history"})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let history = crate::tests::git::history(102);
+    let tip = history.oids.last().unwrap();
+    let command = format!(
+        "{} {tip} refs/heads/walk\0report-status atomic\n",
+        "0".repeat(40)
+    );
+    let mut body = format!("{:04x}{command}0000", command.len() + 4).into_bytes();
+    body.extend_from_slice(history.pack.pack_bytes());
+    let pushed = h
+        .http
+        .post(format!("{}/alice/history.git/git-receive-pack", h.origin))
+        .basic_auth("alice", Some(&token))
+        .header(
+            header::CONTENT_TYPE,
+            "application/x-git-receive-pack-request",
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(pushed.contains("ok refs/heads/walk"), "{pushed}");
+
+    let page = hub
+        .request(
+            Method::GET,
+            "/api/models/alice/history/commits/walk?expand%5B%5D=formatted",
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let link = page.headers()[header::LINK].to_str().unwrap();
+    let (url, _) = link.strip_prefix('<').unwrap().split_once('>').unwrap();
+    assert!(url.starts_with(&listener.endpoint));
+    let next = url.to_owned();
+    let first: Vec<Value> = page.json().await.unwrap();
+    assert_eq!(first.len(), 100);
+    assert_eq!(first[0]["id"], history.oids[101]);
+    assert_eq!(first[99]["id"], history.oids[2]);
+
+    let response = hub
+        .request(Method::POST, "/api/models/alice/history/commit/walk")
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .body(format!(
+            "{}\n{}\n",
+            header("Advance history"),
+            file("new.txt", b"advance")
+        ))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let moved: Value = response.json().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert_ne!(moved["commitOid"], first[0]["id"]);
+    let page = h
+        .http
+        .get(next)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(page.headers().get(header::LINK).is_none());
+    let final_items: Vec<Value> = page.json().await.unwrap();
+    assert_eq!(final_items.len(), 2);
+    assert_eq!(final_items[0]["id"], history.oids[1]);
+    assert_eq!(final_items[1]["id"], history.oids[0]);
+    assert_eq!(final_items[1]["formatted"]["title"], "commit 0");
+    h.close().await;
+}

@@ -427,7 +427,7 @@ async fn info(
 }
 
 /// A commit time as the Hub writes dates.
-fn timestamp(seconds: i64) -> Option<String> {
+pub(super) fn timestamp(seconds: i64) -> Option<String> {
     let time = time::OffsetDateTime::from_unix_timestamp(seconds).ok()?;
     time.format(&time::format_description::well_known::Rfc3339)
         .ok()
