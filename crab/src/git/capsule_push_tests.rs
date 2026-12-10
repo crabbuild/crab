@@ -894,9 +894,12 @@ async fn exact_pack_lfs_absence_matches_range_discovery() {
             let replacement = git(source.path(), &["rev-parse", "HEAD:tracked.txt"]);
             git(source.path(), &["replace", &original, &replacement]);
         }
+        let remote_refs = BTreeMap::from([("refs/heads/main".to_owned(), old.clone())]);
+        let excluded = pack_exclusions(&git_dir, &remote_refs, false).unwrap();
         let prepared = prepare_git_packs(
             &git_dir,
-            &BTreeMap::from([("refs/heads/main".to_owned(), old.clone())]),
+            &remote_refs,
+            excluded.as_deref(),
             &[RefUpdate {
                 ref_name: "refs/heads/main".to_owned(),
                 old_sha: Some(old.clone()),
@@ -904,7 +907,6 @@ async fn exact_pack_lfs_absence_matches_range_discovery() {
                 force: false,
             }],
             16 * 1024 * 1024,
-            false,
             &BTreeMap::new(),
         )
         .await
@@ -951,12 +953,13 @@ async fn fast_forward_visibility_reuses_proven_ancestry_for_empty_removals() {
         new_sha: new_oid.clone(),
         force: false,
     }];
+    let excluded = pack_exclusions(&git_dir, &remote_refs, false).unwrap();
     let prepared = prepare_git_packs(
         &git_dir,
         &remote_refs,
+        excluded.as_deref(),
         &updates,
         16 * 1024 * 1024,
-        false,
         &BTreeMap::new(),
     )
     .await
@@ -973,12 +976,13 @@ async fn fast_forward_visibility_reuses_proven_ancestry_for_empty_removals() {
         (multi.as_slice(), false),
         (updates.as_slice(), true),
     ] {
+        let excluded = pack_exclusions(&git_dir, &remote_refs, full_graph).unwrap();
         let unproven = prepare_git_packs(
             &git_dir,
             &remote_refs,
+            excluded.as_deref(),
             scope,
             16 * 1024 * 1024,
-            full_graph,
             &BTreeMap::new(),
         )
         .await
@@ -1062,12 +1066,13 @@ async fn sibling_ref_objects_are_not_used_as_a_fast_forward_visibility_delta() {
         force: false,
     }];
 
+    let excluded = pack_exclusions(&git_dir, &remote_refs, false).unwrap();
     let prepared = prepare_git_packs(
         &git_dir,
         &remote_refs,
+        excluded.as_deref(),
         &updates,
         16 * 1024 * 1024,
-        false,
         &BTreeMap::new(),
     )
     .await
@@ -1238,12 +1243,13 @@ async fn full_graph_pack_contains_more_history_than_incremental_pack() {
         force: false,
     }];
 
+    let excluded = pack_exclusions(&git_dir, &remote_refs, false).unwrap();
     let incremental = prepare_git_packs(
         &git_dir,
         &remote_refs,
+        excluded.as_deref(),
         &updates,
         16 * 1024 * 1024,
-        false,
         &BTreeMap::new(),
     )
     .await
@@ -1251,9 +1257,9 @@ async fn full_graph_pack_contains_more_history_than_incremental_pack() {
     let full = prepare_git_packs(
         &git_dir,
         &remote_refs,
+        None,
         &updates,
         16 * 1024 * 1024,
-        true,
         &BTreeMap::new(),
     )
     .await
