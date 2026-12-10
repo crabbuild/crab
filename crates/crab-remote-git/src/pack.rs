@@ -361,7 +361,7 @@ impl std::fmt::Debug for GeneratedPack {
 }
 
 impl GeneratedPack {
-    /// Attach the shallow boundary that a request-cached shallow clone response declares.
+    /// Attach the shallow boundary that a depth clone's response declares.
     ///
     /// The request cache publishes the boundary with the pack, so every caller
     /// sharing the response writes the same `shallow` lines.
@@ -655,18 +655,16 @@ impl RemoteGitRepository {
             .await
     }
 
-    /// Generate one exact pack for an existing shallow client's negotiation.
+    /// Generate one exact pack for a negotiation that Git evaluates natively.
     ///
     /// The pinned immutable pack inventory is materialized locally so Git can
-    /// apply its shallow-boundary graph semantics without object-store reads
-    /// per traversed object. The generated object index is checked against
-    /// Git's exact revision selection before the pack is returned.
-    pub async fn generate_shallow_fetch_pack(
+    /// apply its shallow-boundary, depth and filter semantics without
+    /// object-store reads per traversed object. The generated object index is
+    /// checked against Git's exact revision selection before the pack is
+    /// returned, carrying the boundary a depth clone's response declares.
+    pub async fn generate_native_fetch_pack(
         &self,
-        wants: &[ObjectId],
-        common_haves: &[ObjectId],
-        shallow: &[ObjectId],
-        included_tags: &[crab_git::repack::ShallowFetchTag],
+        fetch: &crab_git::repack::NativeFetch,
         cancellation: &CancellationToken,
     ) -> Result<GeneratedPack> {
         let operation = self
@@ -680,7 +678,7 @@ impl RemoteGitRepository {
             let source_artifact_bytes = repack_source_artifact_bytes(&inventory)?;
             if source_artifact_bytes > operation.max_fetched_bytes() {
                 return Err(Error::LimitExceeded {
-                    limit: "native shallow source bytes",
+                    limit: "native fetch source bytes",
                     actual: source_artifact_bytes,
                     maximum: operation.max_fetched_bytes(),
                 });
@@ -695,37 +693,32 @@ impl RemoteGitRepository {
             let sources =
                 download_repack_sources(&operation, inventory, &download_dir, None).await?;
             let source_download_ms = source_download_started.elapsed().as_millis() as u64;
-            let wants = wants.to_vec();
-            let common_haves = common_haves.to_vec();
-            let shallow = shallow.to_vec();
-            let included_tags = included_tags.to_vec();
+            let native = fetch.clone();
             let maximum_objects =
                 usize::try_from(operation.max_logical_objects()).unwrap_or(usize::MAX);
-            let repacked = tokio::task::spawn_blocking(move || {
-                crab_git::repack::repack_shallow_fetch(
-                    &sources,
-                    &wants,
-                    &common_haves,
-                    &shallow,
-                    &included_tags,
-                    maximum_objects,
-                )
+            let (repacked, boundary) = tokio::task::spawn_blocking(move || {
+                crab_git::repack::repack_native_fetch(&sources, &native, maximum_objects)
             })
             .await
             .map_err(|source| Error::DecodeTask { source })?
             .map_err(|source| Error::ResponsePackConsolidation { source })?;
-            let pack = adopt_repacked_pack(&operation, repacked, cancellation).await?;
+            let pack = adopt_repacked_pack(&operation, repacked, cancellation)
+                .await?
+                .with_shallow_boundary(boundary);
             tracing::info!(
                 target: "crab_remote_git::telemetry",
                 telemetry_event = "pack_generation",
-                strategy = "native_shallow_negotiation",
+                strategy = "native_negotiation",
                 source_pack_count,
                 object_count = pack.object_count,
+                deepen = fetch.deepen,
+                filter = fetch.filter.as_deref(),
+                shallow = pack.shallow_boundary.len(),
                 source_bytes = inventory_bytes,
                 source_download_ms,
                 response_bytes = pack.size,
                 pack_generation_ms = started.elapsed().as_millis() as u64,
-                "remote Git shallow response pack generated from pinned packs"
+                "remote Git response pack generated natively from pinned packs"
             );
             Ok(pack)
         }

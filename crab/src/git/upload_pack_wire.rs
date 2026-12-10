@@ -1510,7 +1510,7 @@ async fn write_preplanned_cached_fetch_response<W: AsyncWrite + Unpin>(
     let producer = |producer_cancellation: CancellationToken| async move {
         let cancellation = &producer_cancellation;
         let native = match proof {
-            UploadPackVisibilityProof::Materialized(visibility) => crab_read::native_shallow_fetch(
+            UploadPackVisibilityProof::Materialized(visibility) => crab_read::native_fetch(
                 repository,
                 visibility,
                 visible_ref_names,
@@ -1529,16 +1529,11 @@ async fn write_preplanned_cached_fetch_response<W: AsyncWrite + Unpin>(
                 haves = request.haves.len(),
                 common_haves = selection.common_haves.len(),
                 shallow = selection.shallow.len(),
-                "protocol-v2 upload-pack native shallow producer selected"
+                deepen = selection.deepen,
+                "protocol-v2 upload-pack native producer selected"
             );
             return repository
-                .generate_shallow_fetch_pack(
-                    &request.wants,
-                    &selection.common_haves,
-                    &selection.shallow,
-                    &selection.included_tags,
-                    cancellation,
-                )
+                .generate_native_fetch_pack(&selection, cancellation)
                 .await
                 .map_err(CrabError::from);
         }
@@ -1661,11 +1656,8 @@ async fn write_fetch_response<W: AsyncWrite + Unpin>(
     cancellation: &CancellationToken,
 ) -> Result<()> {
     let started = std::time::Instant::now();
-    let request_class = if is_likely_lazy_fetch(repository, request) {
-        "lazy"
-    } else {
-        "fetch"
-    };
+    let lazy = is_likely_lazy_fetch(repository, request);
+    let request_class = if lazy { "lazy" } else { "fetch" };
     let semantic_request = UploadPackRequest {
         wants: request.wants.clone(),
         haves: request.haves.clone(),
@@ -1677,7 +1669,11 @@ async fn write_fetch_response<W: AsyncWrite + Unpin>(
         include_tags: request.include_tags,
         filter: request.filter.clone(),
     };
-    if request_pack_preplanning_cache_eligible(request, repository.shares_generated_responses()) {
+    if request_pack_preplanning_cache_eligible(
+        request,
+        repository.shares_generated_responses(),
+        lazy,
+    ) {
         return write_preplanned_cached_fetch_response(
             writer,
             repository,
@@ -1855,20 +1851,29 @@ async fn write_fetch_response<W: AsyncWrite + Unpin>(
         .map_err(CrabError::from)
 }
 
-fn request_pack_preplanning_cache_eligible(request: &FetchRequest, shares_responses: bool) -> bool {
-    // A shallow client's ordinary fetch, or a fresh depth clone whose new
-    // boundary travels with the cached pack.
-    let shallow_fetch =
-        !request.haves.is_empty() && !request.shallow.is_empty() && request.deepen.is_none();
-    let shallow_clone = shares_responses
+fn request_pack_preplanning_cache_eligible(
+    request: &FetchRequest,
+    shares_responses: bool,
+    lazy: bool,
+) -> bool {
+    // A shallow client's ordinary fetch, or a fresh depth or filtered clone
+    // whose boundary travels with the cached pack. A partial clone's lazy
+    // fetch stays out: its one-object response costs less to rebuild than to
+    // publish.
+    let unfiltered = matches!(request.filter, UploadPackFilter::None);
+    let shallow_fetch = !request.haves.is_empty()
+        && !request.shallow.is_empty()
+        && request.deepen.is_none()
+        && unfiltered;
+    let constrained_clone = shares_responses
+        && !lazy
         && request.haves.is_empty()
         && request.shallow.is_empty()
-        && request.deepen.is_some();
-    (shallow_fetch || shallow_clone)
+        && (request.deepen.is_some() || !unfiltered);
+    (shallow_fetch || constrained_clone)
         && request.deepen_since.is_none()
         && request.deepen_not.is_empty()
         && !request.deepen_relative
-        && matches!(request.filter, UploadPackFilter::None)
 }
 
 fn external_thin_pack_eligible(request: &FetchRequest, plan: &crab_read::PackPlan) -> bool {

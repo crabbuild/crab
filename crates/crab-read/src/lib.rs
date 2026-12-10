@@ -74,9 +74,9 @@ pub use store_client::{ReadMetrics, StoreClient, XorbAvailability};
 pub use term_resolver::TermResolver;
 #[cfg(feature = "hydration")]
 pub use upload_pack::{
-    PackPlan, ShallowFetchSelection, UPLOAD_PACK_MAX_DURATION, UploadPackFilter,
-    UploadPackFilterError, UploadPackObjectType, UploadPackRequest, combine_upload_pack_filters,
-    native_shallow_fetch, parse_upload_pack_filter, plan_upload_pack, plan_upload_pack_catalog,
+    PackPlan, UPLOAD_PACK_MAX_DURATION, UploadPackFilter, UploadPackFilterError,
+    UploadPackObjectType, UploadPackRequest, combine_upload_pack_filters, native_fetch,
+    parse_upload_pack_filter, plan_upload_pack, plan_upload_pack_catalog,
     plan_upload_pack_tip_bound, plan_upload_pack_tip_bound_with_transitions,
     tip_bound_requested_refs, tip_bound_transitions_cover_wants, upload_pack_repository_options,
 };

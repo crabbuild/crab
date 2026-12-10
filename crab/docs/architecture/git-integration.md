@@ -423,7 +423,19 @@ The `shallow` module handles shallow clone semantics, ensuring that
 shallow-cloned repositories work correctly with crab's push and fetch
 pipelines.
 
-Source: `crab/src/git/shallow.rs`
+The object planner reads every response object from storage. When a
+response's commit walk runs past 1,024 commits, Crab lets Git select it
+instead: a shallow client's fetch that a merge carries past its boundary, and
+a fresh clone with a depth, a filter, or both. Crab downloads the pinned pack
+inventory once, installs the client's shallow file or the boundary the depth
+derives, and runs `git rev-list` with the filter and `git pack-objects`. The
+generated index must match that exact selection before the pack is sent.
+In the remote helper, identical fresh depth and filtered clones share one
+generated response across processes. `sparse:oid` filters stay with the
+planner, which authorizes their specification blob.
+
+Source: `crab/src/git/shallow.rs`, `crates/crab-read/src/upload_pack.rs`,
+`crates/crab-git/src/repack.rs`
 
 ## Partial Clone Status
 

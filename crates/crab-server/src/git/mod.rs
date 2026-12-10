@@ -14,8 +14,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use crab_read::{
-    PackPlan, ShallowFetchSelection, UploadPackRequest, native_shallow_fetch, plan_upload_pack,
-    upload_pack_repository_options, upload_pack_wire as wire,
+    PackPlan, UploadPackRequest, native_fetch, plan_upload_pack, upload_pack_repository_options,
+    upload_pack_wire as wire,
 };
 use crab_remote_git::RepositoryRefs;
 use futures_util::StreamExt;
@@ -355,16 +355,14 @@ pub(crate) async fn upload_pack_read(
                 include_tags: request.include_tags,
                 filter: request.filter.clone(),
             };
-            let source =
-                match native_shallow_fetch(&repository, &visibility, &refs, &semantic, &cancel)
-                    .await?
-                {
-                    Some(selection) => FetchSource::NativeShallow(selection),
-                    None => FetchSource::Planned(
-                        plan_upload_pack(&repository, &visibility, &refs, &semantic, &cancel)
-                            .await?,
-                    ),
-                };
+            let source = match native_fetch(&repository, &visibility, &refs, &semantic, &cancel)
+                .await?
+            {
+                Some(selection) => FetchSource::Native(selection),
+                None => FetchSource::Planned(
+                    plan_upload_pack(&repository, &visibility, &refs, &semantic, &cancel).await?,
+                ),
+            };
             if !request.done {
                 wire::write_packet(&mut response, b"acknowledgments\n", None, &cancel).await?;
                 if source.common_haves().is_empty() {
@@ -405,11 +403,17 @@ pub(crate) async fn upload_pack_read(
                 }
                 wire::write_delimiter(&mut response, &cancel).await?;
             }
-            wire::write_packet(&mut response, b"packfile\n", None, &cancel).await?;
+            // Git derives a native response's boundary while generating it, so
+            // its shallow-info and packfile lines follow generation.
+            let planned = matches!(source, FetchSource::Planned(_));
+            if planned {
+                wire::write_packet(&mut response, b"packfile\n", None, &cancel).await?;
+            }
             let (mut writer, reader) = tokio::io::duplex(128 * 1024);
             let transfer_cancel = cancel.clone();
             tokio::spawn(async move {
                 let _permit = permit;
+                let mut packfile_started = planned;
                 let result = async {
                     wire::write_all_cancellable(&mut writer, &response, &transfer_cancel).await?;
                     let pack = match &source {
@@ -423,16 +427,36 @@ pub(crate) async fn upload_pack_read(
                                 .generate_pack_with_bases(&plan.object_ids, bases, &transfer_cancel)
                                 .await?
                         }
-                        FetchSource::NativeShallow(selection) => {
-                            repository
-                                .generate_shallow_fetch_pack(
-                                    &request.wants,
-                                    &selection.common_haves,
-                                    &selection.shallow,
-                                    &selection.included_tags,
+                        FetchSource::Native(selection) => {
+                            let pack = repository
+                                .generate_native_fetch_pack(selection, &transfer_cancel)
+                                .await?;
+                            let mut lines = Vec::new();
+                            if !pack.shallow_boundary().is_empty() {
+                                wire::write_packet(
+                                    &mut lines,
+                                    b"shallow-info\n",
+                                    None,
                                     &transfer_cancel,
                                 )
-                                .await?
+                                .await?;
+                                for oid in pack.shallow_boundary() {
+                                    wire::write_packet(
+                                        &mut lines,
+                                        format!("shallow {oid}\n").as_bytes(),
+                                        None,
+                                        &transfer_cancel,
+                                    )
+                                    .await?;
+                                }
+                                wire::write_delimiter(&mut lines, &transfer_cancel).await?;
+                            }
+                            wire::write_packet(&mut lines, b"packfile\n", None, &transfer_cancel)
+                                .await?;
+                            wire::write_all_cancellable(&mut writer, &lines, &transfer_cancel)
+                                .await?;
+                            packfile_started = true;
+                            pack
                         }
                     };
                     pack.write_sideband(&mut writer, &transfer_cancel).await?;
@@ -441,6 +465,12 @@ pub(crate) async fn upload_pack_read(
                 }
                 .await;
                 if result.is_err() && !transfer_cancel.is_cancelled() {
+                    // The failure sideband belongs to the packfile section.
+                    if !packfile_started {
+                        let _ =
+                            wire::write_packet(&mut writer, b"packfile\n", None, &transfer_cancel)
+                                .await;
+                    }
                     let _ = wire::write_packet(
                         &mut writer,
                         b"Repository transfer failed; retry or check storage/index health\n",
@@ -471,15 +501,15 @@ pub(crate) async fn upload_pack_read(
 /// How a fetch response's pack is produced.
 enum FetchSource {
     Planned(PackPlan),
-    /// Git applies an existing shallow client's boundaries to local pinned packs.
-    NativeShallow(ShallowFetchSelection),
+    /// Git negotiates the response over local pinned packs.
+    Native(crab_git::repack::NativeFetch),
 }
 
 impl FetchSource {
     fn common_haves(&self) -> &[gix_hash::ObjectId] {
         match self {
             Self::Planned(plan) => &plan.common_haves,
-            Self::NativeShallow(selection) => &selection.common_haves,
+            Self::Native(selection) => &selection.common_haves,
         }
     }
 }
