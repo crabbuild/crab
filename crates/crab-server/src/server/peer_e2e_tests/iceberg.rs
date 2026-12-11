@@ -656,25 +656,22 @@ async fn rustfs_iceberg_release_gate() {
         .unwrap()
         .error_for_status()
         .unwrap();
-    // The other HTTP replica observes the status of whichever worker leased the job.
+    // The peer serves the same public origin on a different fixture port.
+    let public_host = a.strip_prefix("http://").unwrap();
     let maintained = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
-            let response: Value = request(
-                &fixture.client,
-                b,
-                &cookie,
-                &session,
-                Method::GET,
-                &maintenance,
-            )
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            let response = fixture
+                .client
+                .get(format!("{b}{maintenance}"))
+                .header(header::HOST, public_host)
+                .header(header::COOKIE, &cookie)
+                .header("x-crab-repository-id", repository)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let response: Value = response.json().await.unwrap();
+            assert!(status.is_success(), "{status}: {response}");
             if let Some(run) = response["history"]
                 .as_array()
                 .and_then(|history| history.first())
