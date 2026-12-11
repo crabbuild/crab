@@ -1,3 +1,5 @@
+pub(super) mod compact;
+
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -79,6 +81,8 @@ async fn status(
 #[serde(deny_unknown_fields)]
 struct Configuration {
     retention: Option<IcebergRetention>,
+    #[serde(default)]
+    compact: bool,
     reference: Option<String>,
 }
 
@@ -106,7 +110,7 @@ async fn configure(
         ));
     }
     if let Some(reference) = &request.reference
-        && (request.retention.is_none()
+        && ((request.retention.is_none() && !request.compact)
             || crab_s3_gateway::namespace::resolve_reference(reference)
                 .ok()
                 .and_then(|(_, branch)| branch)
@@ -119,7 +123,7 @@ async fn configure(
                 .is_none())
     {
         return Err(CatalogError::BadRequest(
-            "Choose an existing branch for the snapshot schedule".into(),
+            "Choose an existing branch for table maintenance".into(),
         ));
     }
     let cell = app::repository_cell(&server, &repository).map_err(super::app_failure)?;
@@ -132,6 +136,7 @@ async fn configure(
                     scope: scope(&repository),
                     actor,
                     retention: request.retention,
+                    compact: request.compact,
                     reference: request.reference,
                 },
             )
@@ -229,7 +234,7 @@ async fn execute(
     server: &Arc<Server>,
     repository: &Arc<Repository>,
     run: &jobs::Run,
-) -> Result<u64, CatalogError> {
+) -> Result<jobs::Counts, CatalogError> {
     let principal = Principal::table_maintenance(repository.id, run.actor.clone());
     let principal = super::admit(server, &principal, repository).await?;
     if principal.write_role(repository.id) != Some(crate::RepositoryAccess::Admin) {
@@ -245,17 +250,22 @@ async fn execute(
     };
     let outcome = catalog
         .publish(
-            Change::ExpireSnapshots {
-                policy: run.retention,
+            Change::Maintain {
+                retention: run.retention,
+                compact: run.compact,
                 as_of_ms: run.started_ms,
             },
             Some(Key::maintenance(run.id)),
         )
         .await?;
     match outcome {
-        Outcome::Expired(count) => Ok(count),
+        Outcome::Expired(count) => Ok(jobs::Counts {
+            expired_snapshots: Some(count),
+            compacted_files: None,
+        }),
+        Outcome::Maintained(counts) => Ok(counts),
         _ => Err(CatalogError::Internal(
-            "Invalid snapshot expiration receipt".into(),
+            "Invalid table maintenance receipt".into(),
         )),
     }
 }
@@ -267,7 +277,7 @@ pub(super) async fn tables(reader: &Reader) -> Result<Vec<TableName>, Failure> {
     while next < namespaces.len() {
         if namespaces.len() > MAX_NAMESPACES {
             return Err(CatalogError::BadRequest(format!(
-                "Snapshot expiration supports at most {MAX_NAMESPACES} namespaces per repository"
+                "Table maintenance supports at most {MAX_NAMESPACES} namespaces per repository"
             ))
             .into());
         }
@@ -275,7 +285,7 @@ pub(super) async fn tables(reader: &Reader) -> Result<Vec<TableName>, Failure> {
         tables.extend(reader.tables(namespace).await?);
         if tables.len() > MAX_TABLES {
             return Err(CatalogError::BadRequest(format!(
-                "Snapshot expiration supports at most {MAX_TABLES} tables per repository"
+                "Table maintenance supports at most {MAX_TABLES} tables per repository"
             ))
             .into());
         }

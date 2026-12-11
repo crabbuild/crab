@@ -15,6 +15,7 @@
 pub mod bucket;
 pub mod class_aware;
 pub mod closure;
+mod iceberg;
 pub mod inventory;
 pub mod journal;
 pub mod marks;
@@ -155,6 +156,7 @@ pub struct ObjectMeta {
 pub struct GcOutcome {
     pub packs_deleted: u64,
     pub derived_index_objects_deleted: u64,
+    pub table_objects_deleted: u64,
     pub xorbs_deleted: u64,
     pub shards_deleted: u64,
     pub bytes_reclaimed: u64,
@@ -184,6 +186,7 @@ impl GcOutcome {
             info!(
                 packs = self.packs_deleted,
                 derived_index_objects = self.derived_index_objects_deleted,
+                table_objects = self.table_objects_deleted,
                 xorbs = self.xorbs_deleted,
                 shards = self.shards_deleted,
                 bytes = self.bytes_reclaimed,
@@ -196,6 +199,7 @@ impl GcOutcome {
             warn!(
                 packs = self.packs_deleted,
                 derived_index_objects = self.derived_index_objects_deleted,
+                table_objects = self.table_objects_deleted,
                 xorbs = self.xorbs_deleted,
                 shards = self.shards_deleted,
                 bytes = self.bytes_reclaimed,
@@ -208,6 +212,7 @@ impl GcOutcome {
             info!(
                 packs = self.packs_deleted,
                 derived_index_objects = self.derived_index_objects_deleted,
+                table_objects = self.table_objects_deleted,
                 xorbs = self.xorbs_deleted,
                 shards = self.shards_deleted,
                 bytes = self.bytes_reclaimed,
@@ -224,6 +229,7 @@ impl GcOutcome {
         GcSummary {
             packs_deleted: self.packs_deleted,
             derived_index_objects_deleted: self.derived_index_objects_deleted,
+            table_objects_deleted: self.table_objects_deleted,
             xorbs_deleted: self.xorbs_deleted,
             shards_deleted: self.shards_deleted,
             file_index_entries_deleted: 0,
@@ -265,6 +271,8 @@ pub struct GcSummary {
     /// Number of unreachable v2 browse-index objects deleted or planned.
     #[serde(default)]
     pub derived_index_objects_deleted: u64,
+    /// Number of unreachable managed Iceberg objects deleted or planned.
+    pub table_objects_deleted: u64,
     /// Number of xorb objects deleted.
     pub xorbs_deleted: u64,
     /// Number of shard objects deleted.
@@ -3169,6 +3177,17 @@ async fn run_capsule_gc(
             )
             .await?;
             let snapshot = view.git_snapshot()?;
+            let table_time = retirement_time
+                .and_then(|time| u64::try_from(time).ok())
+                .and_then(|seconds| {
+                    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+                })
+                .unwrap_or(snapshot_at);
+            let table_objects =
+                iceberg::candidates(&layout, &view, table_time, grace_period, cancel).await?;
+            if let Some(lease) = &sweep_lease {
+                lease.read_retention_time().await?;
+            }
             sweep_capsule_objects(
                 args,
                 store,
@@ -3182,6 +3201,7 @@ async fn run_capsule_gc(
                 grace_period,
                 started,
                 retirement_time,
+                table_objects,
             )
             .await
         }
@@ -3224,6 +3244,7 @@ async fn sweep_capsule_objects(
     grace_period: Duration,
     started: Instant,
     retirement_time: Option<i64>,
+    mut table_objects: Vec<object_store::ObjectMeta>,
 ) -> Result<GcOutcome> {
     let mut reachable = HashSet::new();
     let mut verified_catalogs = HashSet::new();
@@ -3288,6 +3309,11 @@ async fn sweep_capsule_objects(
 
     let readers = store.list_prefix(&layout.read_retention_prefix()).await?;
     let claims = read_retention::claims(layout, &readers, retirement_time).await?;
+    // A reader may have captured a dropped ref before this root was fenced.
+    // Until those captures retire, keep their table files even if no live ref names them.
+    if !claims.is_empty() {
+        table_objects.clear();
+    }
     let reader_owners = claims.keys().cloned().collect::<HashSet<_>>();
     let reader_prefix = format!("{}/", layout.read_retention_prefix());
     for (owner, claim) in claims {
@@ -3436,6 +3462,10 @@ async fn sweep_capsule_objects(
         };
         *bytes = bytes.saturating_add(object.size);
     }
+    let table_keys = table_objects
+        .iter()
+        .map(|object| object.location.to_string())
+        .collect::<HashSet<_>>();
     let candidates = capsules
         .into_iter()
         .chain(checkpoints)
@@ -3444,6 +3474,7 @@ async fn sweep_capsule_objects(
         .chain(history)
         .chain(derived_index_objects)
         .chain(readers)
+        .chain(table_objects)
         .filter(|object| !reachable.contains(object.location.as_ref()))
         // Per-ref publications do not register in one shared writer object.
         // Snapshot readers may still hold an older head, so even forced GC
@@ -3455,8 +3486,13 @@ async fn sweep_capsule_objects(
             .iter()
             .filter(|object| derived_index_keys.contains(object.location.as_ref()))
             .count() as u64;
-        accounting.packs_deleted =
-            candidates.len() as u64 - accounting.derived_index_objects_deleted;
+        accounting.table_objects_deleted = candidates
+            .iter()
+            .filter(|object| table_keys.contains(object.location.as_ref()))
+            .count() as u64;
+        accounting.packs_deleted = candidates.len() as u64
+            - accounting.derived_index_objects_deleted
+            - accounting.table_objects_deleted;
         accounting.bytes_reclaimed = candidates
             .iter()
             .fold(0u64, |bytes, object| bytes.saturating_add(object.size));
@@ -3505,7 +3541,14 @@ async fn sweep_capsule_objects(
             .iter()
             .filter(|key| derived_index_keys.contains(key.as_str()))
             .count() as u64;
-        accounting.packs_deleted = result.deleted_count - accounting.derived_index_objects_deleted;
+        accounting.table_objects_deleted = result
+            .deleted_keys
+            .iter()
+            .filter(|key| table_keys.contains(key.as_str()))
+            .count() as u64;
+        accounting.packs_deleted = result.deleted_count
+            - accounting.derived_index_objects_deleted
+            - accounting.table_objects_deleted;
         // HEAD can retain objects whose identity or freshness changed after LIST.
         // Their planned bytes never enter the executor's reclaimed-byte count.
         accounting.bytes_reclaimed = deleted.bytes_reclaimed;
@@ -5819,6 +5862,7 @@ mod tests {
                 Duration::from_secs(3600),
                 Instant::now(),
                 None,
+                Vec::new(),
             )
             .await
             .unwrap();
@@ -5847,6 +5891,7 @@ mod tests {
             Duration::from_secs(3600),
             Instant::now(),
             None,
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -6269,6 +6314,7 @@ mod tests {
             Duration::from_secs(3600),
             Instant::now(),
             None,
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -6287,6 +6333,7 @@ mod tests {
             Duration::from_secs(3600),
             Instant::now(),
             None,
+            Vec::new(),
         )
         .await
         .unwrap();

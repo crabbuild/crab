@@ -2558,6 +2558,7 @@ dependencies = [
 name = "crab"
 version = "2.0.0-alpha.1"
 dependencies = [
+ "apache-avro",
  "async-trait",
  "aws-config",
  "aws-credential-types",
@@ -3042,6 +3043,7 @@ dependencies = [
 name = "crab-metadata"
 version = "0.1.0"
 dependencies = [
+ "apache-avro",
  "async-trait",
  "base64 0.22.1",
  "blake3",
@@ -3059,6 +3061,7 @@ dependencies = [
  "serde",
  "serde_json",
  "slatedb",
+ "snap",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",

@@ -36,7 +36,7 @@ gix-merge = { workspace = true }
 gix-object = { workspace = true }
 tempfile = { workspace = true }
 crab-coordination = { workspace = true, features = ["object-store-lock"] }
-crab-metadata = { workspace = true, features = ["storage"] }
+crab-metadata = { workspace = true, features = ["iceberg-avro", "storage"] }
 crab-write = { workspace = true }
 crab-remote = { workspace = true, features = ["publication"] }
 base64 = "0.22"

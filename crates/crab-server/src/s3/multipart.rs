@@ -314,6 +314,9 @@ impl Tenants {
         let (repository, writer) = self
             .upload_writer(&principal, &input.bucket, &input.key)
             .await?;
+        if super::tables::repository(&input.bucket).is_some() {
+            super::tables::refresh_table_write(&repository, &input.key).await?;
+        }
         let identity = writer.identity().ok_or_else(|| s3_error!(AccessDenied))?;
         let upload = Upload {
             format: FORMAT,
@@ -507,9 +510,13 @@ impl Tenants {
         if !(1..=MAX_PARTS).contains(&number) {
             return Err(s3_error!(InvalidArgument, "Part numbers are 1 to 10,000"));
         }
-        let (uploads, upload, _, _) = self.open_upload(principal, bucket, key, upload_id).await?;
+        let (uploads, upload, repository, _) =
+            self.open_upload(principal, bucket, key, upload_id).await?;
         if upload.completed.is_some() {
             return Err(s3_error!(NoSuchUpload));
+        }
+        if super::tables::repository(bucket).is_some() {
+            super::tables::refresh_table_write(&repository, key).await?;
         }
         Ok((uploads, upload))
     }
@@ -535,7 +542,14 @@ impl Tenants {
                 ..Default::default()
             })
         };
+        let table = super::tables::repository(&input.bucket).is_some();
+        if table {
+            super::tables::refresh_table_write(&repository, &input.key).await?;
+        }
         if let Some(etag) = &upload.completed {
+            if table {
+                super::tables::verify_completed_table(&repository, &input.key, etag).await?;
+            }
             return Ok(output(etag.clone()));
         }
         let requested = input
@@ -544,7 +558,6 @@ impl Tenants {
             .filter(|parts| !parts.is_empty())
             .ok_or_else(|| s3_error!(InvalidPart))?;
         let stored = uploads.parts(upload.id).await?;
-        let table = super::tables::repository(&input.bucket).is_some();
         let max = if table {
             super::tables::MAX_FILE_BYTES
         } else {

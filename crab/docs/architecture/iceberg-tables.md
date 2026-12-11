@@ -706,75 +706,51 @@ delete. Engines delete files when they clean up a failed write. Those deletes
 are refused, the files stay until cleanup, and Milestone 2 confirms that each
 engine tolerates the refusal.
 
-Table objects remain immutable. Snapshot expiration updates the Git catalog,
-and all table files stay in storage while object collection is unqualified.
+Administrators configure scheduled work in **Tables → Table maintenance**.
+Compaction and snapshot expiration can run together or independently. The
+schedule runs daily on the selected branch, using the repository default when
+no branch is selected. The scheduling account must retain its administrator
+grant, and branch rules apply at publication. A Repository Cell lease captures
+the policy, branch, and actor. A replacement worker reconciles the same native
+publication receipt before finishing the run. The repository shows the latest
+20 results. Settings bind to the repository's ownership and storage placement.
 
-Crab owns maintenance:
+- **Snapshot expiration** uses `remove-snapshots` to publish a new table pointer.
+  It preserves the head snapshot, every named Iceberg ref, and any longer
+  ref-specific retention window. Older Git commits still name their earlier
+  metadata and keep their snapshots.
+- **Compaction** publishes an Iceberg v2 `replace` snapshot. Each run can combine
+  up to 128 Parquet files totaling up to 128 MiB in one unpartitioned table.
+  The data files must have matching Parquet schemas and metadata. Tables with
+  active delete files, a non-default sort order, encryption, or other file
+  formats are skipped. The rewrite preserves Parquet row groups and field IDs.
+  The previous snapshot and Git tag still read their original files.
+- **Orphan files** are collected by repository-scoped `crab gc`. The collector
+  uses the exact fenced Git capture and walks every ref, including internal refs
+  and annotated tags, historical checkpoint refs available to restore, and
+  all commits reachable from them. It follows table
+  pointers, metadata logs, every retained Iceberg snapshot's manifest closure,
+  statistics, and delete files. It verifies each immutable path once per sweep.
+  A traversal or read failure prevents file collection. An active retained Git
+  reader defers table deletion for that sweep.
+- **Uploads** share the repository GC writer fence at promotion. Each PUT,
+  multipart request that writes or completes content, and catalog metadata
+  write extends a durable, provider-timestamped table protection window. This
+  keeps files protected after the upload response and through publication.
+  Identical retries refresh the marker even when the object did not change.
+  A table must be inactive for at least three days before a sweep considers
+  its objects, and each candidate must also be at least that old. The sweep
+  holds exclusive admission through the deletion executor, and `--force`
+  preserves these rules. Use `crab gc --scope repo --dry-run` to see the
+  eligible table object count before a destructive sweep.
 
-- **Snapshot expiration** is an opt-in daily server job on a selected branch.
-  The repository default applies when no branch is selected. Administrators
-  configure the minimum snapshots and maximum age in **Tables → Snapshot
-  maintenance**. The scheduling account must retain
-  its administrator grant. A Repository Cell lease records the admitted
-  policy, Git branch, and scheduling account. A replacement worker recovers
-  its publication with the native receipt. The job publishes one Git commit
-  using `remove-snapshots`. It preserves the current snapshot, every named
-  Iceberg ref, and any longer branch-specific retention. The repository shows
-  the latest 20 results, including policy and branch refusals. A run covers
-  up to 256 tables and namespaces. Repositories above either limit receive an
-  explicit failure. Git history still names the previous metadata, so reads
-  through an older revision keep their snapshots. Scheduled settings bind to
-  the repository's ownership and storage placement generation.
-- **File removal** deletes a table storage object only when it is older than a
-  safety window and unreachable from every retained root. The window is three
-  days by default, the default of S3 Tables' `unreferencedDays` and lakeFS's
-  `safety_age_seconds`. The retained roots are the pointers in:
-  - the tip of every ref, including server-owned refs such as pull request
-    heads and merge-queue candidates;
-  - every commit reachable from a ref inside the repository's table history
-    retention.
-
-  Reachability walks metadata files, manifest lists, manifests, statistics
-  files, and delete files. The walk is incremental. Files are immutable, so
-  each metadata file and manifest is read once and its references are kept as
-  derived GC metadata. A full walk on every run would not fit the GC engine's
-  resource budgets.
-- **Retention.** By default every commit reachable from a ref is retained, so
-  removal frees only uploads that no commit published, metadata from failed
-  attempts, and files that only a deleted branch reached. A repository can opt
-  in to a table history window. Commits older than the window that no ref tip
-  names may then lose their table files, and loading their tables answers that
-  the data was removed. This follows lakeFS's retention rules. Milestone 4
-  defines the window's clock. The time at which the server published a commit
-  is safer than the commit's own date, which a pusher controls.
-- **Erasure.** An administrator purge removes one table's storage and is
-  audited. It is the only way to erase data that history still reaches. Every
-  pointer to that table, on every ref and in history, then reports that the
-  data was removed. Deleting a repository does not purge its storage today
-  (`crates/crab-server/docs/repository-apis.md:601`), and table storage
-  follows that rule.
-- **Compaction** rewrites small files in an engine job that commits like any
-  other writer. Managed compaction is part of Milestone 5.
-
-The canonical GC engine owns file removal
-([GC roadmap](../../../plans/gc/README.md)). Table reachability adds roots, and
-table storage listings add candidates. A sweep must keep files protected by
-an active write, including uploads finished before the catalog commit. The
-write needs durable, renewable admission across both requests. Before each
-bounded deletion batch, the collector must take exclusive admission and
-recheck the retained roots and active writes. The safety window also protects
-recent abandoned uploads.
-
-Today the S3 gateway admits each upload independently, and the catalog commit
-carries no write session spanning those uploads. Physical table deletion
-remains disabled until that boundary and the retained-history sweep are
-qualified together.
-
-Every tool that enumerates a repository's storage namespaces must learn
-`tables/`. `crab gc` lists its namespaces explicitly
-(`crab/src/cmd/gc/mod.rs:55`), so it leaves `tables/` alone, which is
-correct. Replication, tiering, placement upgrades, and backup must copy it, or
-a moved repository loses its tables. Milestone 4 qualifies each.
+Cleanup applies to table storage bound to a Crab Server repository identity.
+Operators need to upgrade every writer replica before running table-aware GC.
+Unmarked tables remain protected until a participating writer records table
+activity. Future qualification covers a persistent traversal index, larger
+compaction groups, partitioned tables, delete-bearing and v3 rewrites, and
+provider-specific safety under replica loss. History windows and administrative
+purge remain design work. Deleting a repository does not purge its storage.
 
 ## Authorization and credentials
 

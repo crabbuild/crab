@@ -5,12 +5,13 @@
 //! storage, and catalog commits point at them (`src/iceberg/`). Requests are
 //! admitted as catalog requests are. A key is written once, by one request
 //! or one multipart upload, and never replaced or deleted here, so no ref's
-//! history loses a file it names. Nothing removes unreferenced files yet.
+//! history loses a file it names. Canonical Crab GC owns orphan removal.
 //! Larger files flow through bounded multipart staging before conditional promotion.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::body::Body;
+use crab_coordination::{GcFenceHeartbeat, GcFenceLease};
 use crab_s3_gateway::protocol::{self, ConditionContext, RequestChecksums};
 use crab_storage::StorageError;
 use futures_util::StreamExt;
@@ -134,6 +135,60 @@ pub(super) fn no_copies() -> S3Error {
     )
 }
 
+/// Protect ongoing multipart writes, including the interval between requests.
+pub(super) async fn refresh_table_write(repository: &Repository, key: &str) -> S3Result<()> {
+    let lease = table_write_admission(repository).await?;
+    let result = mark_table_write(repository, key).await;
+    let release = lease.release().await.map_err(table_fence_error);
+    result.and(release)
+}
+
+/// Reject a stale completion receipt if canonical GC collected its orphan.
+pub(super) async fn verify_completed_table(
+    repository: &Repository,
+    key: &str,
+    etag: &str,
+) -> S3Result<()> {
+    let meta = match repository
+        .store
+        .head(&repository.layout.table_path(key))
+        .await
+    {
+        Ok(meta) => meta,
+        Err(StorageError::NotFound { .. }) => return Err(s3_error!(NoSuchUpload)),
+        Err(error) => return Err(storage_error(error)),
+    };
+    if attributes(&meta)?.0 != etag {
+        return Err(s3_error!(NoSuchUpload));
+    }
+    Ok(())
+}
+
+async fn table_write_admission(repository: &Repository) -> S3Result<GcFenceLease> {
+    GcFenceLease::acquire_writer(
+        repository.store.inner(),
+        repository.layout.repo_prefix(),
+        Duration::from_secs(90),
+    )
+    .await
+    .map_err(table_fence_error)
+}
+
+fn table_fence_error(error: crab_coordination::CoordinationError) -> S3Error {
+    tracing::debug!(%error, "Table write admission deferred");
+    busy()
+}
+
+async fn mark_table_write(repository: &Repository, key: &str) -> S3Result<()> {
+    let (table, _) = key
+        .split_once('/')
+        .ok_or_else(|| s3_error!(InvalidArgument))?;
+    repository
+        .mark_iceberg_write(table)
+        .await
+        .map_err(storage_error)
+}
+
 /// Writes `content` as table file `key` unless the key holds other content,
 /// and returns the stored file's ETag, which reads report too.
 async fn store_once(
@@ -143,10 +198,26 @@ async fn store_once(
     content: Content,
     hash: [u8; 32],
 ) -> S3Result<String> {
-    let path = repository.layout.table_path(key);
-    content.store_table(server, repository, &path, hash).await?;
-    let meta = repository.store.head(&path).await.map_err(storage_error)?;
-    Ok(attributes(&meta)?.0)
+    let lease = table_write_admission(repository).await?;
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    let heartbeat = GcFenceHeartbeat::spawn(&lease, cancelled.clone(), Duration::from_secs(30));
+    let result = tokio::select! {
+        biased;
+        () = cancelled.cancelled() => Err(busy()),
+        result = async {
+            mark_table_write(repository, key).await?;
+            let path = repository.layout.table_path(key);
+            content.store_table(server, repository, &path, hash).await?;
+            let meta = repository.store.head(&path).await.map_err(storage_error)?;
+            mark_table_write(repository, key).await?;
+            Ok(attributes(&meta)?.0)
+        } => result,
+    };
+    heartbeat.stop().await;
+    let release = lease.release().await.map_err(table_fence_error);
+    let etag = result?;
+    release?;
+    Ok(etag)
 }
 
 impl Tenants {
@@ -334,6 +405,7 @@ impl Tenants {
         let _write = Arc::clone(&self.server.iceberg.table_writes)
             .try_acquire_owned()
             .map_err(|_| busy())?;
+        refresh_table_write(&repository, &input.key).await?;
         let mut checksums = RequestChecksums::from(&input);
         let (content, digests) = Content::receive(
             &self.server,

@@ -30,6 +30,7 @@ use super::{GcArgs, sweep_capsule_objects};
 use crate::storage::store::Store;
 
 mod cancellation;
+mod iceberg_tables;
 mod scoped_hints;
 
 const LIMIT: u64 = 8 * 1024 * 1024;
@@ -321,6 +322,7 @@ async fn cold_capture_after_gc(replace_readiness: bool) -> crab_metadata::error:
         Duration::from_secs(3600),
         Instant::now(),
         None,
+        Vec::new(),
     )
     .await
     .unwrap();
@@ -474,6 +476,7 @@ async fn gc_preserves_cold_catalog_sessions_without_browse_indexes() {
         Duration::from_secs(3600),
         Instant::now(),
         None,
+        Vec::new(),
     )
     .await
     .unwrap();
@@ -517,6 +520,7 @@ async fn capsule_gc_lists_each_candidate_namespace_once() {
         Duration::from_secs(3600),
         Instant::now(),
         None,
+        Vec::new(),
     )
     .await
     .unwrap();
@@ -586,6 +590,7 @@ async fn capsule_gc_preserves_metadata_outside_owned_index_directories() {
         Duration::from_secs(3600),
         Instant::now(),
         None,
+        Vec::new(),
     )
     .await
     .unwrap();
@@ -734,6 +739,7 @@ async fn checkpoint_catalog_gc_preserves_roots_and_grace_period() {
         Duration::from_secs(3600),
         Instant::now(),
         None,
+        Vec::new(),
     )
     .await
     .unwrap();

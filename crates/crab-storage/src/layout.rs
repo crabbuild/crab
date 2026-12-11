@@ -550,6 +550,18 @@ impl<S> StoreLayout<S> {
         self.repo_path(&format!("tables/{key}"))
     }
 
+    /// Root identity for the repository's managed table storage.
+    #[must_use]
+    pub fn table_gc_identity_path(&self) -> ObjectPath {
+        self.repo_path("table-maintenance/v1/repository")
+    }
+
+    /// Provider-timestamped marker that protects an in-progress table write.
+    #[must_use]
+    pub fn table_write_marker(&self, table: &str) -> ObjectPath {
+        self.repo_path(&format!("table-maintenance/v1/writes/{table}"))
+    }
+
     /// Prefix for private Iceberg multipart objects awaiting conditional promotion.
     #[must_use]
     pub fn table_upload_prefix(&self) -> ObjectPath {

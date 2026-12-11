@@ -11,9 +11,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use crab_coordination::{GcFenceHeartbeat, GcFenceLease};
 use crab_remote::objects::{TreeEdits, object_id};
 use crab_remote_git::{OperationKind, Revision};
 use gix_hash::ObjectId;
@@ -64,8 +65,9 @@ pub(super) enum Change {
     /// Table commits that land together: one, or a transaction's.
     Commit(Vec<TableCommit>),
     Transaction(Vec<TableCommit>),
-    ExpireSnapshots {
-        policy: crate::cells::repository::iceberg_maintenance::IcebergRetention,
+    Maintain {
+        retention: Option<crate::cells::repository::iceberg_maintenance::IcebergRetention>,
+        compact: bool,
         as_of_ms: i64,
     },
     DropTable(TableName),
@@ -101,6 +103,7 @@ pub(super) enum Outcome {
     Tables(Vec<Loaded>),
     Staged(TableMetadata),
     Expired(u64),
+    Maintained(crate::cells::repository::iceberg_maintenance::Counts),
     View(views::Loaded),
     Done,
 }
@@ -197,6 +200,40 @@ impl Catalog {
             .iceberg
             .turn(self.repository.id, &branch)
             .await?;
+        let lease = GcFenceLease::acquire_writer(
+            self.repository.store.inner(),
+            self.repository.layout.repo_prefix(),
+            Duration::from_secs(90),
+        )
+        .await
+        .map_err(|error| {
+            tracing::debug!(%error, "Table publication admission deferred");
+            CatalogError::Unavailable("Table storage is busy".into())
+        })?;
+        let cancelled = self.server.cancellation.child_token();
+        let heartbeat = GcFenceHeartbeat::spawn(&lease, cancelled.clone(), Duration::from_secs(30));
+        let result = tokio::select! {
+            biased;
+            () = cancelled.cancelled() => Err(CatalogError::StateUnknown(
+                "Table publication admission ended; check the branch before retrying".into(),
+            )),
+            result = self.publish_admitted(&change, replay, expected, branch, &actor) => result,
+        };
+        heartbeat.stop().await;
+        if let Err(error) = lease.release().await {
+            tracing::warn!(%error, "Table publication admission release failed");
+        }
+        result
+    }
+
+    async fn publish_admitted(
+        &self,
+        change: &Change,
+        replay: Option<super::replay::Key>,
+        expected: Option<ObjectId>,
+        branch: String,
+        actor: &Identity,
+    ) -> Result<Outcome, CatalogError> {
         let key = (
             self.repository.config.owner.clone(),
             self.repository.config.name.clone(),
@@ -207,8 +244,8 @@ impl Catalog {
                 .publish_replayable(
                     replay,
                     &branch,
-                    &actor,
-                    self.build(&branch, expected, &change, &actor, &mut written),
+                    actor,
+                    self.build(&branch, expected, change, actor, &mut written),
                 )
                 .await;
         }
@@ -216,7 +253,7 @@ impl Catalog {
         loop {
             attempt += 1;
             let built = self
-                .build(&branch, expected, &change, &actor, &mut written)
+                .build(&branch, expected, change, actor, &mut written)
                 .await
                 .map_err(unpublished)?;
             let Some(NewCommit { head, id, objects }) = built.commit else {
@@ -456,22 +493,49 @@ impl Catalog {
                 };
                 Ok((edit, outcome, commit_message(&actions)))
             }
-            Change::ExpireSnapshots { policy, as_of_ms } => {
-                let mut count = 0_u64;
+            Change::Maintain {
+                retention,
+                compact,
+                as_of_ms,
+            } => {
+                let mut expired = 0_u64;
+                let mut compacted = 0_u64;
                 for table in super::maintenance::tables(reader).await? {
+                    if retention.is_none() && compacted > 0 {
+                        break;
+                    }
                     let pointer = reader.table(&table).await?;
                     let metadata = self.metadata(&pointer).await?;
-                    let snapshot_ids = super::maintenance::expire(&metadata, *policy, *as_of_ms)?;
-                    if snapshot_ids.is_empty() {
+                    let mut updates = Vec::new();
+                    if let Some(retention) = retention {
+                        let snapshot_ids =
+                            super::maintenance::expire(&metadata, *retention, *as_of_ms)?;
+                        expired += snapshot_ids.len() as u64;
+                        if !snapshot_ids.is_empty() {
+                            updates.push(Update::RemoveSnapshots { snapshot_ids });
+                        }
+                    }
+                    if *compact
+                        && compacted == 0
+                        && let Some((rewrite, count)) = super::maintenance::compact::updates(
+                            &self.repository,
+                            &metadata,
+                            now_ms,
+                        )
+                        .await?
+                    {
+                        updates.extend(rewrite);
+                        compacted = count;
+                    }
+                    if updates.is_empty() {
                         continue;
                     }
-                    count += snapshot_ids.len() as u64;
                     self.commit_table(
                         reader,
                         &TableCommit {
                             table,
                             requirements: Vec::new(),
-                            updates: vec![Update::RemoveSnapshots { snapshot_ids }],
+                            updates,
                         },
                         written,
                         now_ms,
@@ -479,11 +543,17 @@ impl Catalog {
                     )
                     .await?;
                 }
-                Ok((
-                    edit,
-                    Outcome::Expired(count),
-                    "Expire Iceberg snapshots".into(),
-                ))
+                let outcome =
+                    Outcome::Maintained(crate::cells::repository::iceberg_maintenance::Counts {
+                        expired_snapshots: retention.map(|_| expired),
+                        compacted_files: compact.then_some(compacted),
+                    });
+                let message = if *compact {
+                    "Maintain Iceberg tables"
+                } else {
+                    "Expire Iceberg snapshots"
+                };
+                Ok((edit, outcome, message.into()))
             }
             Change::DropTable(table) => {
                 let path = tree::pointer_path(table);

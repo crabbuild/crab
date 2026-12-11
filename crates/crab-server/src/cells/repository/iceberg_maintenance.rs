@@ -44,7 +44,9 @@ impl IcebergRetention {
 #[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 struct Settings {
     actor: Identity,
-    retention: IcebergRetention,
+    retention: Option<IcebergRetention>,
+    #[serde(default)]
+    compact: bool,
     reference: Option<String>,
 }
 
@@ -56,7 +58,9 @@ pub(crate) struct Run {
     pub until_ms: i64,
     pub reference: String,
     pub actor: Identity,
-    pub retention: IcebergRetention,
+    pub retention: Option<IcebergRetention>,
+    #[serde(default)]
+    pub compact: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -67,6 +71,8 @@ pub(crate) struct IcebergMaintenanceResult {
     finished_ms: i64,
     reference: String,
     pub expired_snapshots: Option<u64>,
+    #[serde(default)]
+    pub compacted_files: Option<u64>,
     pub error: Option<String>,
 }
 
@@ -74,6 +80,8 @@ pub(crate) struct IcebergMaintenanceResult {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct IcebergMaintenanceView {
     retention: Option<IcebergRetention>,
+    #[serde(default)]
+    compact: bool,
     reference: Option<String>,
     pub due_ms: Option<i64>,
     running_since_ms: Option<i64>,
@@ -96,7 +104,14 @@ impl State {
             .map(|run| run.until_ms)
             .or_else(|| self.settings.as_ref().map(|_| self.next_ms));
         IcebergMaintenanceView {
-            retention: self.settings.as_ref().map(|settings| settings.retention),
+            retention: self
+                .settings
+                .as_ref()
+                .and_then(|settings| settings.retention),
+            compact: self
+                .settings
+                .as_ref()
+                .is_some_and(|settings| settings.compact),
             reference: self.settings.and_then(|settings| settings.reference),
             due_ms,
             running_since_ms: self.run.map(|run| run.started_ms),
@@ -122,6 +137,8 @@ pub(crate) struct ConfigureInput {
     pub scope: Scope,
     pub actor: Identity,
     pub retention: Option<IcebergRetention>,
+    #[serde(default)]
+    pub compact: bool,
     pub reference: Option<String>,
 }
 
@@ -140,8 +157,9 @@ impl Mutation for Configure {
             return Err(Error::Invalid("Use 1–10,000 snapshots and 1–87,600 hours"));
         }
         let mut state = input.scope.state(cx)?;
-        let settings = input.retention.map(|retention| Settings {
-            retention,
+        let settings = (input.retention.is_some() || input.compact).then_some(Settings {
+            retention: input.retention,
+            compact: input.compact,
             actor: input.actor,
             reference: input.reference,
         });
@@ -197,6 +215,7 @@ impl Mutation for Claim {
                 reference: settings.reference.clone().unwrap_or(input.reference),
                 actor: settings.actor.clone(),
                 retention: settings.retention,
+                compact: settings.compact,
             }
         };
         state.run = Some(run.clone());
@@ -206,10 +225,16 @@ impl Mutation for Claim {
 }
 
 #[derive(Deserialize, Serialize)]
+pub(crate) struct Counts {
+    pub expired_snapshots: Option<u64>,
+    pub compacted_files: Option<u64>,
+}
+
+#[derive(Deserialize, Serialize)]
 pub(crate) struct FinishInput {
     pub scope: Scope,
     pub lease: Uuid,
-    pub result: std::result::Result<u64, String>,
+    pub result: std::result::Result<Counts, String>,
 }
 
 pub(crate) struct Finish;
@@ -228,9 +253,9 @@ impl Mutation for Finish {
             return Ok(MutationResult::Rejected(()));
         };
         let now = cx.now_ms();
-        let (expired_snapshots, error) = match input.result {
-            Ok(count) => (Some(count), None),
-            Err(error) => (None, Some(error.chars().take(512).collect())),
+        let (expired_snapshots, compacted_files, error) = match input.result {
+            Ok(counts) => (counts.expired_snapshots, counts.compacted_files, None),
+            Err(error) => (None, None, Some(error.chars().take(512).collect())),
         };
         state.history.insert(
             0,
@@ -240,6 +265,7 @@ impl Mutation for Finish {
                 finished_ms: now,
                 reference: run.reference,
                 expired_snapshots,
+                compacted_files,
                 error,
             },
         );

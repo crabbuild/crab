@@ -791,6 +791,13 @@ async fn write_metadata_bytes(
             "Iceberg metadata exceeds 50 MiB".into(),
         ));
     }
+    let (table, _) = key
+        .split_once('/')
+        .ok_or_else(|| CatalogError::Internal("A metadata key is missing its table UUID".into()))?;
+    repository
+        .mark_iceberg_write(table)
+        .await
+        .map_err(storage_failure)?;
     repository
         .store
         .put_if_absent(&repository.layout.table_path(&key), Bytes::from(bytes))

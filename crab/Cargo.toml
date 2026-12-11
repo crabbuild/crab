@@ -151,6 +151,7 @@ gix-all = [
 ]
 
 [dependencies]
+apache-avro = "0.21"
 # Shared cross-crate contracts.
 crab-auth = { workspace = true, features = ["aws-oidc-client", "azure-entra-client", "crab-auth-client", "gcp-workload-identity-client"] }
 crab-auth-store = { workspace = true, features = ["azure-cdn-placement", "managed-service", "view-retention"] }
@@ -160,7 +161,7 @@ crab-coordination = { workspace = true, features = ["object-store-lock"] }
 crab-diff = { workspace = true }
 crab-git = { workspace = true, features = ["process", "facade"] }
 crab-lfs = { workspace = true }
-crab-metadata = { workspace = true, features = ["storage", "file-index-reader", "local-index", "remote-index"] }
+crab-metadata = { workspace = true, features = ["iceberg-avro", "storage", "file-index-reader", "local-index", "remote-index"] }
 crab-read = { workspace = true, features = ["local-staging"] }
 crab-write = { workspace = true }
 crab-remote = { workspace = true, features = ["local", "publication"] }
