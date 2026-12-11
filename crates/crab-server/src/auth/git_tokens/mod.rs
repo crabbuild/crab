@@ -277,30 +277,37 @@ pub(crate) async fn issue_git_token(
     Json(request): Json<TokenRequest>,
 ) -> Result<Json<serde_json::Value>, AuthError> {
     let auth = server.auth.as_ref().ok_or(AuthError::Invalid)?;
-    let repository = server
-        .repositories
-        .get(&(request.owner.clone(), request.repository.clone()))
-        .ok_or(AuthError::Forbidden)?;
     let Some(session) = principal.user_session() else {
         return Err(AuthError::Invalid);
     };
     if !session.active() {
         return Err(AuthError::Invalid);
     }
-    let current = crate::app::membership(&server, &principal, &repository)
+    // A peer can publish readiness before this replica refreshes its serving
+    // index. Read the repository identity and its current grants from Cellar.
+    let catalog = server.catalog().ok_or(AuthError::Forbidden)?;
+    let (config, snapshot) = catalog
+        .ready_repository_access(&request.owner, &request.repository)
+        .await
+        .map_err(|error| match error {
+            crate::catalog::CatalogError::NotFound => AuthError::Forbidden,
+            error => AuthError::Authority(Box::new(crate::app::Error::Membership(Box::new(error)))),
+        })?;
+    let repository = snapshot.repository_id;
+    let current = crate::app::membership_for_config(&server, &principal, &config, snapshot)
         .await
         .map_err(|error| match error {
             crate::app::Error::NotFound => AuthError::Forbidden,
             error => AuthError::Authority(Box::new(error)),
         })?;
     let allowed = match request.access {
-        GitTokenAccess::Read => current.principal.can_read(repository.id),
-        GitTokenAccess::Write => current.principal.can_write(repository.id),
+        GitTokenAccess::Read => current.principal.can_read(repository),
+        GitTokenAccess::Write => current.principal.can_write(repository),
     };
     if !allowed
         || (request.close_related_issues
             && (!matches!(request.access, GitTokenAccess::Write)
-                || repository.organization.is_none()))
+                || (current.organization.is_none() && current.fork_destination.is_none())))
     {
         return Err(AuthError::Forbidden);
     }
@@ -309,10 +316,10 @@ pub(crate) async fn issue_git_token(
     auth.store_git_token(
         key(&token),
         Arc::new(GitToken {
-            repository_id: repository.id,
+            repository_id: repository,
             session: Arc::clone(session),
-            owner: repository.config.owner.clone(),
-            repository: repository.config.name.clone(),
+            owner: config.owner,
+            repository: config.name,
             access: match request.access {
                 GitTokenAccess::Read => RepositoryAccess::Read,
                 GitTokenAccess::Write => RepositoryAccess::Write,

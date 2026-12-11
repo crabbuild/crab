@@ -113,6 +113,7 @@ async fn push_decision_pins_through_the_receive_gc_admission() {
             Store::new(requests.clone()),
             "fence-requests",
         )),
+        None,
     )
     .await;
     let server = host.server.as_ref().unwrap();

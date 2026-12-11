@@ -23,6 +23,7 @@ async fn public_http_uses_the_cellar_catalog_and_executes_on_the_current_owner()
         buckets.clone(),
         durability,
         Some(root.clone()),
+        None,
     )
     .await;
     let first_server = first.server.as_ref().unwrap();
@@ -67,6 +68,7 @@ async fn public_http_uses_the_cellar_catalog_and_executes_on_the_current_owner()
         buckets,
         durability,
         Some(root),
+        None,
     )
     .await;
     assert_eq!(

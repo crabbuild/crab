@@ -42,6 +42,7 @@ async fn git_publication_decisions_survive_handoff_and_reject_displaced_epoch() 
         buckets.clone(),
         durability,
         Some(root.clone()),
+        None,
     )
     .await;
     let server = first.server.as_ref().unwrap();
@@ -187,6 +188,7 @@ async fn git_publication_decisions_survive_handoff_and_reject_displaced_epoch() 
         buckets,
         durability,
         Some(root),
+        None,
     )
     .await;
     let replica = second.server.as_ref().unwrap();

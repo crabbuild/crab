@@ -555,13 +555,14 @@ impl CatalogStore {
         Err(CatalogError::Conflict)
     }
 
-    pub(super) async fn cellar_membership(
+    pub(super) async fn cellar_repository_access<T>(
         &self,
         client: &CellClient,
         repository: Uuid,
         owner: &str,
         name: &str,
-    ) -> Result<MembershipSnapshot, CatalogError> {
+        select: impl Fn(&CatalogRecord) -> Result<T, CatalogError>,
+    ) -> Result<(T, MembershipSnapshot), CatalogError> {
         let partition = Partition::rows(repository);
         for _ in 0..super::MAX_CAS_ATTEMPTS {
             let head = read_head(client, partition).await?;
@@ -569,6 +570,7 @@ impl CatalogStore {
                 continue;
             };
             let record = bound_record(&row.repositories, repository, owner, name)?;
+            let selected = select(record)?;
             let source = record
                 .forked_from
                 .map(Partition::rows)
@@ -583,9 +585,9 @@ impl CatalogStore {
                 {
                     continue;
                 }
-                return access(record, &rows, head.changes);
+                return Ok((selected, access(record, &rows, head.changes)?));
             }
-            return access(record, &row, head.changes);
+            return Ok((selected, access(record, &row, head.changes)?));
         }
         Err(CatalogError::Conflict)
     }

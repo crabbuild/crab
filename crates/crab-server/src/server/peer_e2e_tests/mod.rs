@@ -15,6 +15,7 @@ mod fence_requests;
 mod file_recovery;
 mod flow_audit;
 mod git_publication;
+mod git_tokens;
 mod huggingface;
 mod pending_credentials;
 mod process;
@@ -51,7 +52,7 @@ impl Host {
         buckets: (Bucket, Bucket),
         durability: crate::CellDurabilityMode,
     ) -> Self {
-        Self::start_with_catalog(directory, name, files, buckets, durability, None).await
+        Self::start_with_catalog(directory, name, files, buckets, durability, None, None).await
     }
 
     async fn start_with_catalog(
@@ -61,6 +62,7 @@ impl Host {
         buckets: (Bucket, Bucket),
         durability: crate::CellDurabilityMode,
         root: Option<crate::storage_root::StorageRoot>,
+        oidc_issuer: Option<&str>,
     ) -> Self {
         let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let management = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -120,6 +122,22 @@ impl Host {
         let owner_requests = Arc::new(AtomicUsize::new(0));
         let mut peers = peers;
         let (server, public, reserved) = if let Some(root) = root {
+            let auth = oidc_issuer.map(|issuer| {
+                crate::auth::Authentication::new(
+                    crate::OidcConfig {
+                        provider: crate::AuthProvider::Oidc,
+                        issuer: openidconnect::IssuerUrl::new(issuer.into()).unwrap(),
+                        public_url: url::Url::parse(&origin).unwrap(),
+                        client_id: "crab-browser".into(),
+                        client_secret_file: None,
+                        state_key_file: None,
+                        scim_token_file: None,
+                        github: None,
+                    },
+                    &root,
+                )
+                .unwrap()
+            });
             let catalog = crate::catalog::CatalogStore::with_cells(root, cells.client.clone());
             let (document, _) = catalog.load().await.unwrap();
             let repositories = crate::repository::catalog::materialize(&catalog, document)
@@ -131,6 +149,7 @@ impl Host {
             );
             server.catalog = Some(catalog);
             server.cells = Some(cells.client.clone());
+            server.auth = auth;
             server.catalog_healthy.store(true, Ordering::Release);
             server.owner_routing = Some(super::http::owner::Routing::new(
                 cells.owner.clone(),

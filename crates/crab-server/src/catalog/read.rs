@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use crab_storage::ETag;
 
-use super::{CatalogBackend, CatalogDocument, CatalogError, CatalogStore, MembershipSnapshot};
+use super::{
+    CatalogBackend, CatalogDocument, CatalogError, CatalogRecord, CatalogStore, MembershipSnapshot,
+    RepositoryApplicationState,
+};
 
 #[cfg(test)]
 #[derive(serde::Deserialize)]
@@ -133,13 +136,46 @@ impl CatalogStore {
         owner: &str,
         name: &str,
     ) -> Result<MembershipSnapshot, CatalogError> {
+        let ((), snapshot) = self.repository_access(id, owner, name, |_| Ok(())).await?;
+        Ok(snapshot)
+    }
+
+    pub(crate) async fn ready_repository_access(
+        &self,
+        owner: &str,
+        name: &str,
+    ) -> Result<(crate::RepositoryConfig, MembershipSnapshot), CatalogError> {
+        let Some((id, true)) = self.named_binding(owner, name).await? else {
+            return Err(CatalogError::NotFound);
+        };
+        // Check readiness and the exact name on the same repository row that
+        // supplies the grants. A name binding alone can outlive that row.
+        self.repository_access(id, owner, name, |record| {
+            if record.application != RepositoryApplicationState::CellReady {
+                return Err(CatalogError::NotFound);
+            }
+            record.runtime_config(self.root(), crate::config::DEFAULT_REPOSITORY_BRANCH)
+        })
+        .await
+    }
+
+    async fn repository_access<T>(
+        &self,
+        id: uuid::Uuid,
+        owner: &str,
+        name: &str,
+        select: impl Fn(&CatalogRecord) -> Result<T, CatalogError>,
+    ) -> Result<(T, MembershipSnapshot), CatalogError> {
         match &self.backend {
-            CatalogBackend::Cellar(client) => self.cellar_membership(client, id, owner, name).await,
+            CatalogBackend::Cellar(client) => {
+                self.cellar_repository_access(client, id, owner, name, select)
+                    .await
+            }
             #[cfg(test)]
             CatalogBackend::Fixture => {
                 let (document, _) = self.load_snapshot().await?;
                 let record = super::cellar::bound_record(&document.repositories, id, owner, name)?;
-                document.membership_snapshot(record)
+                Ok((select(record)?, document.membership_snapshot(record)?))
             }
         }
     }
