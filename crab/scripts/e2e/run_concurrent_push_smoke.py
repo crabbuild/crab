@@ -1582,64 +1582,43 @@ class ConcurrentPushSmoke:
             {"ref": remote_ref, "unexpected_lines": advertised_lines},
         )
 
-        immediate = self.run_push_job(
-            "pre-marker-recovery-001",
-            remote_ref,
-            self.pre_marker_agent,
-            refspec,
-            lock_wait_secs=0,
-            rebase_on_non_fast_forward=False,
-        )
-        self.check(
-            "pre-marker-crash-holder-remains-fenced",
-            immediate.status == "lock-contention"
-            and immediate.command.exit_code != 0
-            and immediate.retryable is True
-            and immediate.retry_after_secs is not None
-            and 0 < immediate.retry_after_secs <= self.args.crash_lock_ttl_secs,
-            {
-                "status": immediate.status,
-                "exit_code": immediate.command.exit_code,
-                "retryable": immediate.retryable,
-                "retry_after_secs": immediate.retry_after_secs,
-            },
-        )
-        attempts = [immediate]
-        deadline = killed_at + self.args.crash_lock_ttl_secs + 30
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise SmokeError(
-                    "pre-marker recovery did not replace abandoned state within the RTO bound"
-                )
-            delay = max(1, attempts[-1].retry_after_secs or 1)
-            time.sleep(min(delay, remaining))
-            attempt = self.run_push_job(
-                f"pre-marker-recovery-{len(attempts) + 1:03d}",
+        lock_ttl = self.args.crash_lock_ttl_secs
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as recovery:
+            push = recovery.submit(
+                self.run_push_job,
+                "pre-marker-recovery",
                 remote_ref,
                 self.pre_marker_agent,
                 refspec,
                 lock_wait_secs=0,
                 rebase_on_non_fast_forward=False,
             )
-            attempts.append(attempt)
-            if attempt.status == "ok" and attempt.command.exit_code == 0:
-                break
-            if attempt.status != "lock-contention" or attempt.retryable is not True:
-                raise SmokeError(
-                    "pre-marker recovery returned unexpected status "
-                    f"{attempt.status}; stderr log: {attempt.command.stderr_log}"
-                )
+            # Creating a ref waits for the namespace lease independently of
+            # the per-ref wait budget. Observe the ref while that lease is live.
+            observation = killed_at + lock_ttl / 2
+            finished, _ = concurrent.futures.wait(
+                [push], timeout=max(0, observation - time.monotonic())
+            )
+            advertised = self.run_git(
+                self.seed,
+                ["ls-remote", self.remote_url, remote_ref],
+                name="git ls-remote while namespace recovery waits",
+            )
+            advertised_lines = Path(advertised.stdout_log).read_text(encoding="utf-8").splitlines()
+            self.check(
+                "pre-marker-crash-holder-remains-fenced",
+                not finished and not advertised_lines,
+                {"push_finished": bool(finished), "unexpected_lines": advertised_lines},
+            )
+            attempt = push.result()
 
         recovery_ms = int((time.monotonic() - killed_at) * 1000)
         self.check(
             "pre-marker-crash-recovers-after-lease-expiry",
-            recovery_ms >= (self.args.crash_lock_ttl_secs - 2) * 1000,
-            {
-                "recovery_ms": recovery_ms,
-                "lock_ttl_ms": self.args.crash_lock_ttl_secs * 1000,
-                "attempts": len(attempts),
-            },
+            attempt.status == "ok"
+            and attempt.command.exit_code == 0
+            and (lock_ttl - 2) * 1000 <= recovery_ms < (lock_ttl + 30) * 1000,
+            {"status": attempt.status, "recovery_ms": recovery_ms, "lock_ttl_ms": lock_ttl * 1000},
         )
         visible = self.run_git(
             self.seed,
@@ -1671,19 +1650,19 @@ class ConcurrentPushSmoke:
                 "tip": tip,
                 "lock_ttl_secs": self.args.crash_lock_ttl_secs,
                 "recovery_ms": recovery_ms,
-                "attempts": [asdict(attempt) for attempt in attempts],
+                "attempts": [asdict(attempt)],
                 "clone": clone,
             }
             self.write_report()
         self.request_snapshot(
             "pre-marker-crash",
             request_before,
-            attempted_pushes=1 + len(attempts),
+            attempted_pushes=2,
             successful_pushes=1,
         )
         self.store_snapshot(
             "pre-marker-crash",
-            attempted_pushes=1 + len(attempts),
+            attempted_pushes=2,
             successful_pushes=1,
         )
 
