@@ -87,9 +87,10 @@ Organization membership.
   durability checks.
 - Transport requests and replies use bounded JSON.
 - Named public repository requests confirm the Repository Cell owner before
-  dispatch. Private forwarding carries the expected UUID and owner epoch,
-  while the receiving router repeats authorization and streams the public
-  request and response bodies.
+  dispatch. Ingress validates the public Host. Private mTLS forwarding carries
+  the checked request, expected UUID, and owner epoch. The receiving router
+  repeats authorization, checks browser Origin against the ingress authority,
+  and streams the public request and response bodies.
 
 ### Receipts and retries
 

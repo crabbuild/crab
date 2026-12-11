@@ -233,10 +233,12 @@ async fn rustfs_automation_revocation_blocks_admitted_push_and_survives_restart(
         )
         .body(Body::wrap_stream(body));
     let push = AbortOnDropHandle::new(tokio::spawn(async move { request.send().await }));
-    wait_for_receive(&second.data, &prefix).await;
+    // The repository was opened by the first replica. The second accepts the
+    // public request and forwards it to that owner for staging.
+    wait_for_receive(&first.data, &prefix).await;
 
     change(
-        &first.origin,
+        &second.origin,
         3,
         json!({"kind":"revoke","identity":identity,"token":listed_token["id"]}),
     )
