@@ -343,6 +343,8 @@ jobs:
         run: cargo test -p crab-staging --lib segment::tests --locked
 
       - name: Run native mirror and subprocess contracts
+        env:
+          RUST_MIN_STACK: "8388608"
         run: >-
           cargo test -p crab --lib cmd::mirror --locked --no-default-features
           --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport,testing
