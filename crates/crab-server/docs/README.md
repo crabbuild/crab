@@ -13,6 +13,7 @@ limitations. Only native Cellar application storage is supported.
 | Build and operate the container | [Run the container](container.md) |
 | Read and write catalog repositories with S3 clients | [Serve S3 to accounts](s3.md#serve-s3-to-accounts) |
 | Serve gateway buckets from the same process | [Host the S3 gateway](s3.md#host-the-s3-gateway) |
+| Download and upload with Hugging Face Hub clients | [Hugging Face Hub clients](huggingface.md) |
 | Understand the process, storage boundaries, and source layout | [Architecture and ownership](architecture.md) |
 | See how Cellar models repositories, issues, and cross-Cell workflows | [Cellar entity architecture](cellar-architecture.md) |
 | Understand browse indexing, navigation, and stars | [Repository browser behavior](browser.md) |

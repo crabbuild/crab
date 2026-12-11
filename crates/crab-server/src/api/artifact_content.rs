@@ -16,6 +16,7 @@ use crate::{app, auth::Principal, git::lfs, server::Server};
 mod delivery;
 mod native;
 pub(crate) use delivery::serve;
+pub(crate) use native::Capture;
 pub(super) use native::{ProjectedRead, ProjectionOpenError, ProjectionReuse};
 
 /// Which pointer format a stored file uses.

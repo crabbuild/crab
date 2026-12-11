@@ -25,7 +25,10 @@ crab-read = { workspace = true, features = ["hydration"] }
 cellar = { workspace = true }
 crab-lfs = { workspace = true }
 crab-git = { workspace = true }
+crab-types = { workspace = true }
 crab-xet = { workspace = true, features = ["chunker"] }
+gix-attributes = { workspace = true }
+gix-glob = { workspace = true }
 gix-hash = { workspace = true }
 gix-diff = { workspace = true, features = ["blob"] }
 gix-merge = { workspace = true }
@@ -38,6 +41,7 @@ crab-remote = { workspace = true, features = ["publication"] }
 base64 = "0.22"
 chacha20poly1305 = "0.10.1"
 futures-util = { workspace = true }
+http-body-util = "0.1"
 fs4 = "0.13.1"
 jsonwebtoken.workspace = true
 flate2 = { workspace = true }
@@ -103,4 +107,3 @@ sha2 = "0.10"
 crab-storage = { workspace = true, features = ["test-support"] }
 ts-rs = { version = "=12.0.1", features = ["uuid-impl"] }
 async-trait = { workspace = true }
-http-body-util = "0.1"

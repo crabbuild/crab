@@ -35,8 +35,9 @@ A token acts as its account, but carries no identity-provider group claims:
 only individual, organization, and team grants apply. Issuance pins the
 account's lifecycle revision, so suspension or a SCIM deactivation revokes
 the token for good, like browser sessions. Tokens authenticate only the
-`Authorization` header of GitHub API requests (`token`, `Bearer`, or Basic)
-and the Basic password of Git transport with any username. Cookies never
+`Authorization` header of GitHub API requests (`token`, `Bearer`, or Basic),
+the Basic password of Git transport with any username, and `Bearer` requests
+to the [Hugging Face listener](huggingface.md). Cookies never
 authenticate the GitHub API, so it needs no CSRF proof.
 
 ## Sign in with the GitHub CLI

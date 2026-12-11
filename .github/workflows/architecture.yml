@@ -87,6 +87,11 @@ on:
       - "packages/ui/scripts/contracts.mjs"
       - "packages/ui/package.json"
   workflow_dispatch:
+    inputs:
+      hub_large:
+        description: "Run concurrent 2 GiB Hub transfers through owner loss with per-replica memory limits"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -196,7 +201,7 @@ jobs:
     name: Server Cell RustFS recovery
     runs-on: ubuntu-latest
     # Cold builds and the full server suite precede the process restart proof.
-    timeout-minutes: 60
+    timeout-minutes: ${{ inputs.hub_large && 90 || 60 }}
     env:
       AWS_ACCESS_KEY_ID: crab
       AWS_SECRET_ACCESS_KEY: crab
@@ -237,10 +242,10 @@ jobs:
       - name: Verify server and browser contracts
         run: npm run contracts:check --prefix packages/ui
 
-      - name: Install AWS CLI
+      - name: Install AWS CLI and TLS proxy
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y pipx
+          sudo apt-get install -y pipx caddy
           pipx install awscli
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
@@ -323,6 +328,67 @@ jobs:
               "server::peer_e2e_tests::$test" -- --ignored --exact --nocapture
           done
 
+      - name: Set up Hub client Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify pinned Hugging Face clients through two replicas and TLS
+        env:
+          AWS_ALLOW_HTTP: "true"
+          AWS_VIRTUAL_HOSTED_STYLE_REQUEST: "false"
+          QUALIFY_HUB_LARGE: ${{ inputs.hub_large }}
+        run: |
+          set -euo pipefail
+          legacy="${RUNNER_TEMP}/hub-legacy"
+          apps="${RUNNER_TEMP}/hub-apps"
+          python3 -m venv "$legacy"
+          python3 -m venv "$apps"
+          "$legacy/bin/pip" install --no-cache-dir huggingface_hub==1.19.0 hf_xet==1.8.2
+          "$apps/bin/pip" install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.15.0
+          "$apps/bin/pip" install --no-cache-dir huggingface_hub==2.6.0 hf_xet==1.8.2 datasets==5.2.0 transformers==5.27.0
+          export CRAB_HF_PYTHON="$apps/bin/python" CRAB_HF_LEGACY_PYTHON="$legacy/bin/python"
+          export CRAB_HTTP_CELL_TEST_BINARY="$CARGO_TARGET_DIR/debug/crab-server"
+          export AWS_ENDPOINT_URL_S3="$CRAB_HTTP_CELL_TEST_ENDPOINT"
+          if [[ "$QUALIFY_HUB_LARGE" == true ]]; then
+            export CRAB_HF_TEST_LARGE=1
+            export HUB_CGROUP_ROOT="/sys/fs/cgroup/crab-hub-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            export HUB_SERVER_BINARY="$CRAB_HTTP_CELL_TEST_BINARY"
+            # Move the launcher before exec so the fixture can signal the real server PID.
+            # Keep RustFS and the Python client outside the per-server memory limit.
+            sudo mkdir "$HUB_CGROUP_ROOT"
+            echo +memory | sudo tee "$HUB_CGROUP_ROOT/cgroup.subtree_control" >/dev/null
+            trap 'sudo rmdir "$HUB_CGROUP_ROOT"/*/ "$HUB_CGROUP_ROOT"' EXIT
+            launcher="${RUNNER_TEMP}/crab-hub-capped"
+            cat > "$launcher" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          case "${3:-}" in
+            serve)
+              group="$HUB_CGROUP_ROOT/$$"
+              sudo mkdir "$group"
+              echo 4294967296 | sudo tee "$group/memory.max" >/dev/null
+              echo $$ | sudo tee "$group/cgroup.procs" >/dev/null
+              ;;
+          esac
+          exec "$HUB_SERVER_BINARY" "$@"
+          SH
+            chmod +x "$launcher"
+            export CRAB_HTTP_CELL_TEST_BINARY="$launcher"
+          fi
+          evidence="${RUNNER_TEMP}/crab-huggingface-https.log"
+          cargo test -p crab-server --locked --lib \
+            server::peer_e2e_tests::huggingface::rustfs_hub_clients_operate_through_https_and_repository_handoff \
+            -- --ignored --exact --nocapture 2>&1 | tee "$evidence"
+          grep -Eq '^test result: ok[.] 1 passed; 0 failed;' "$evidence"
+          if [[ "$QUALIFY_HUB_LARGE" == true ]]; then
+            grep -Fq 'Hub write capacity bytes=1431306240 (owner) 1431306240 (survivor)' "$evidence"
+            for group in "$HUB_CGROUP_ROOT"/*/; do
+              printf 'Linux cgroup peak bytes: %s\n' "$(cat "${group}memory.peak")" | tee -a "$evidence"
+              grep -qx 'oom_kill 0' "${group}memory.events"
+            done
+          fi
+
       - name: Qualify repository creation, Git push, and real process restart
         run: |
           python3 crates/crab-server/tests/qualify_cellar_process.py \
@@ -333,7 +399,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cellar-process-proof-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/crab-cellar-process-proof/**/receipt.json
+          path: |
+            ${{ runner.temp }}/crab-cellar-process-proof/**/receipt.json
+            ${{ runner.temp }}/crab-huggingface-https.log
           if-no-files-found: warn
 
   binary-contracts:

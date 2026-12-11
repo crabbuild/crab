@@ -509,45 +509,56 @@ fn parse_xorb_metadata(
     Ok((chunks, xorb_hash(&hash_pairs)))
 }
 
-fn decompress_chunk_data<'a>(
-    meta: &ChunkMeta,
-    compressed: &'a [u8],
-) -> Result<std::borrow::Cow<'a, [u8]>> {
-    validate_chunk_size(meta.uncompressed_len)?;
-    let decompressed = if meta.scheme == CompressionScheme::None {
+/// Decode one compressed chunk within its declared length, without checking
+/// its hash.
+pub(crate) fn decode_chunk(
+    scheme: CompressionScheme,
+    uncompressed_len: u32,
+    compressed: &[u8],
+) -> Result<std::borrow::Cow<'_, [u8]>> {
+    validate_chunk_size(uncompressed_len)?;
+    let decompressed = if scheme == CompressionScheme::None {
         std::borrow::Cow::Borrowed(compressed)
     } else {
         let mut output = DecodedChunkBuffer {
             bytes: Vec::new(),
-            limit: meta.uncompressed_len as usize,
+            limit: uncompressed_len as usize,
         };
         // BG4's upstream reader buffers before writing. Decode its LZ4 frame
         // through the same bound first, then regroup the accepted bytes.
-        let frame_scheme = if meta.scheme == CompressionScheme::ByteGrouping4LZ4 {
+        let frame_scheme = if scheme == CompressionScheme::ByteGrouping4LZ4 {
             CompressionScheme::LZ4
         } else {
-            meta.scheme
+            scheme
         };
         frame_scheme
             .decompress_from_reader(&mut std::io::Cursor::new(compressed), &mut output)
             .map_err(|source| XetError::Decompress {
-                scheme: meta.scheme.into(),
+                scheme: scheme.into(),
                 source,
             })?;
-        let bytes = if meta.scheme == CompressionScheme::ByteGrouping4LZ4 {
+        let bytes = if scheme == CompressionScheme::ByteGrouping4LZ4 {
             xet_core_structures::xorb_object::byte_grouping::bg4::bg4_regroup(&output.bytes)
         } else {
             output.bytes
         };
         std::borrow::Cow::Owned(bytes)
     };
-    if decompressed.len() != meta.uncompressed_len as usize {
+    if decompressed.len() != uncompressed_len as usize {
         return Err(corrupt(format!(
             "decompressed chunk length {} does not match metadata length {}",
             decompressed.len(),
-            meta.uncompressed_len,
+            uncompressed_len,
         )));
     }
+    Ok(decompressed)
+}
+
+fn decompress_chunk_data<'a>(
+    meta: &ChunkMeta,
+    compressed: &'a [u8],
+) -> Result<std::borrow::Cow<'a, [u8]>> {
+    let decompressed = decode_chunk(meta.scheme, meta.uncompressed_len, compressed)?;
     let hash = compute_data_hash(&decompressed);
     if hash != meta.hash {
         return Err(XetError::CorruptObject {

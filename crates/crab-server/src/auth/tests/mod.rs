@@ -117,6 +117,7 @@ pub(in crate::auth) fn unprepared_auth(store: Store) -> Authentication {
         webhook_key: None,
         mirror_key: None,
         s3_key: None,
+        xet_key: None,
         credential_key: None,
         scim_key: None,
         scim_admission: Semaphore::new(4),

@@ -91,3 +91,28 @@ pub const CHUNK_META_ENTRY_SIZE: usize = 32 + 4 + 4 + 4 + 1;
 ///
 /// Layout: `num_chunks`(4) + `meta_offset`(8) + `payload_digest`(32) + `magic`(4).
 pub const FOOTER_SIZE: usize = 4 + 8 + 32 + 4;
+
+/// Appends the chunk metadata and footer to a xorb's compressed payload,
+/// returning the xorb and the payload's BLAKE3 digest.
+///
+/// `chunks` describe the payload in order, each at its byte offset within it.
+/// The footer binds the exact payload bytes through that digest.
+pub(crate) fn seal(mut payload: Vec<u8>, chunks: &[ChunkMeta]) -> (Vec<u8>, [u8; 32]) {
+    let payload_digest = *blake3::hash(&payload).as_bytes();
+    let meta_offset = payload.len() as u64;
+    payload.reserve(chunks.len() * CHUNK_META_ENTRY_SIZE + FOOTER_SIZE);
+    for chunk in chunks {
+        let hash: [u8; 32] = chunk.hash.into();
+        payload.extend_from_slice(&hash);
+        payload.extend_from_slice(&chunk.offset.to_le_bytes());
+        payload.extend_from_slice(&chunk.compressed_len.to_le_bytes());
+        payload.extend_from_slice(&chunk.uncompressed_len.to_le_bytes());
+        payload.push(chunk.scheme as u8);
+    }
+    // Callers bound the chunk count by MAX_XORB_CHUNKS, far below u32::MAX.
+    payload.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&meta_offset.to_le_bytes());
+    payload.extend_from_slice(&payload_digest);
+    payload.extend_from_slice(XORB_MAGIC);
+    (payload, payload_digest)
+}

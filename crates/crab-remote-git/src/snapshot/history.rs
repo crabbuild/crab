@@ -1,4 +1,8 @@
-use std::{collections::HashSet, mem};
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, HashSet},
+    mem,
+};
 
 use crate::traversal::HistoryPosition;
 use crate::{
@@ -46,12 +50,98 @@ impl RemoteGitSnapshot {
             Some(HistoryPosition::FirstParent(next)) => {
                 self.first_parent_history(next, page, operation).await
             }
+            Some(HistoryPosition::CommitTime(_)) => Err(Error::InvalidCursor {
+                reason: CursorError::ContextMismatch,
+            }),
             None if traversal == HistoryTraversal::FirstParent => {
                 self.first_parent_history(self.commit_oid, page, operation)
                     .await
             }
             None => self.offset_history(traversal, page, operation, 0).await,
         }
+    }
+
+    /// Walk every parent in Git's default commit-time priority order.
+    ///
+    /// Each page replays the verified frontier from the same commit. An offset
+    /// is valid only for this ordering and this snapshot.
+    pub async fn history_by_commit_time(
+        &self,
+        page: &PageRequest,
+        operation: &OperationContext,
+    ) -> Result<Page<Commit>> {
+        self.ensure_operation(operation)?;
+        let skip = match page.after().map(PageCursor::decode_history).transpose()? {
+            None => 0,
+            Some(cursor) if cursor.start == self.commit_oid => match cursor.position {
+                HistoryPosition::CommitTime(skip) => skip,
+                _ => {
+                    return Err(Error::InvalidCursor {
+                        reason: CursorError::ContextMismatch,
+                    });
+                }
+            },
+            Some(_) => {
+                return Err(Error::InvalidCursor {
+                    reason: CursorError::ContextMismatch,
+                });
+            }
+        };
+
+        let mut pending = BinaryHeap::from([(i64::MAX, Reverse(0), self.commit_oid)]);
+        let mut discovered = HashSet::from([self.commit_oid]);
+        let mut items = Vec::with_capacity(page.limit().min(100));
+        let mut traversed = 0;
+        while items.len() < page.limit()
+            && let Some((_, _, oid)) = pending.pop()
+        {
+            operation.ensure_active()?;
+            operation.charge(BudgetDimension::HistoryCommits, 1).await?;
+            let commit = operation.read_commit(oid).await?;
+            pending
+                .try_reserve(commit.parents.len())
+                .map_err(|source| Error::Allocation {
+                    requested: commit.parents.len().saturating_mul(mem::size_of::<(
+                        i64,
+                        usize,
+                        ObjectId,
+                    )>()),
+                    source,
+                })?;
+            discovered
+                .try_reserve(commit.parents.len())
+                .map_err(|source| Error::Allocation {
+                    requested: commit
+                        .parents
+                        .len()
+                        .saturating_mul(mem::size_of::<ObjectId>()),
+                    source,
+                })?;
+            for parent in &commit.parents {
+                if discovered.insert(*parent) {
+                    let time = operation.read_commit(*parent).await?.committer.seconds;
+                    // Git breaks equal-date ties in discovery order.
+                    pending.push((time, Reverse(discovered.len()), *parent));
+                }
+            }
+            if traversed >= skip {
+                operation
+                    .charge(
+                        BudgetDimension::ResponseBytes,
+                        commit_response_bytes(&commit),
+                    )
+                    .await?;
+                items.try_reserve(1).map_err(|source| Error::Allocation {
+                    requested: mem::size_of::<Commit>(),
+                    source,
+                })?;
+                items.push(commit);
+            }
+            traversed += 1;
+        }
+        let next = (!pending.is_empty())
+            .then(|| PageCursor::history_by_commit_time(self.commit_oid, traversed));
+        Ok(Page { items, next })
     }
 
     async fn first_parent_history(

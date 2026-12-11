@@ -5,6 +5,7 @@ pub(crate) mod asset_transfer;
 mod assignees;
 mod branches;
 pub(crate) mod catalog;
+pub(crate) use catalog::{HubInitialAttributes, initialize_hub_repository};
 mod catalog_browse;
 mod checks;
 mod comment_visibility;
@@ -59,6 +60,7 @@ pub(crate) mod read_admission;
 mod representation;
 mod response_json;
 pub(crate) mod revalidation;
+pub(crate) use branches::branch_ref;
 pub(crate) use integrations::{GitHubActions, ci_git_path, webhook_path};
 pub(crate) use pulls::authorize_merge_publication;
 pub(crate) use pulls::authorize_suggestion_publication;
@@ -68,8 +70,8 @@ pub(crate) use pulls::{
 };
 pub(crate) use query::comparison_blobs;
 use query::execute;
-use representation::{asset_response, commit_json, decode_cursor, decode_hex, encode_cursor};
-pub(crate) use representation::{display_path, encode_hex};
+use representation::{asset_response, commit_json, decode_hex};
+pub(crate) use representation::{decode_cursor, display_path, encode_cursor, encode_hex};
 
 use std::sync::Arc;
 use std::time::Instant;
