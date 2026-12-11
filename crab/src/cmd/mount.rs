@@ -557,10 +557,12 @@ pub async fn run_mount_with_new_cli(mut opts: NewMountOpts) -> Result<()> {
     if !opts.foreground && backend == ResolvedMountBackend::Fuse {
         use crate::vfs::ipc_client::try_ipc_mount;
 
+        let crab_binary = crate::cmd::init::crab_binary_path();
         let mountpoint_str = mountpoint.display().to_string();
         let ref_str = opts.git_ref.as_deref().unwrap_or("HEAD");
 
         return Ok(try_ipc_mount(
+            Path::new(&crab_binary),
             &opts.repo,
             &mountpoint_str,
             ref_str,
@@ -2618,10 +2620,19 @@ async fn run_daemon_mode(
         let repo = read_remote_url_from_crab_dir(crab_dir)
             .unwrap_or_else(|_| mountpoint.display().to_string());
 
+        let crab_binary = crate::cmd::init::crab_binary_path();
         let mountpoint_str = mountpoint.display().to_string();
         let ref_str = git_ref.unwrap_or("HEAD");
 
-        Ok(try_ipc_mount(&repo, &mountpoint_str, ref_str, false, false).await?)
+        Ok(try_ipc_mount(
+            Path::new(&crab_binary),
+            &repo,
+            &mountpoint_str,
+            ref_str,
+            false,
+            false,
+        )
+        .await?)
     }
 
     #[cfg(not(unix))]

@@ -134,12 +134,15 @@ impl IpcClient {
 
     /// Connect to the coordinator, spawning it if not already running.
     ///
-    /// A missing or refused socket connection starts the coordinator and retries
-    /// with exponential backoff. Other connection errors return immediately.
+    /// A missing or refused socket connection starts the caller's Crab executable
+    /// and retries with exponential backoff. Other connection errors return immediately.
     /// The coordinator owns stale socket cleanup under its daemon lock.
     /// The five-second retry budget does not bound individual connection attempts.
     #[cfg(feature = "fuse")]
-    pub async fn connect_or_spawn(socket_path: &Path) -> std::result::Result<Self, IpcClientError> {
+    pub async fn connect_or_spawn(
+        socket_path: &Path,
+        coordinator_executable: &Path,
+    ) -> std::result::Result<Self, IpcClientError> {
         // First attempt: try to connect directly.
         match Self::connect(socket_path).await {
             Ok(client) => return Ok(client),
@@ -151,7 +154,7 @@ impl IpcClient {
 
         // Only the coordinator holding the daemon lock may remove a stale
         // socket. Unlinking here can disconnect a coordinator that just bound.
-        spawn_coordinator()?;
+        spawn_coordinator(coordinator_executable)?;
 
         // Retry with exponential backoff.
         let mut delay = INITIAL_BACKOFF;
@@ -262,12 +265,10 @@ impl IpcClient {
 /// as a detached child process. The coordinator will bind the Unix socket
 /// once it's ready.
 #[cfg(feature = "fuse")]
-fn spawn_coordinator() -> std::result::Result<(), IpcClientError> {
+fn spawn_coordinator(crab_bin: &Path) -> std::result::Result<(), IpcClientError> {
     use std::process::Command;
 
-    let crab_bin = crate::executable::crab_binary_path();
-
-    debug!(bin = %crab_bin, "spawning coordinator process");
+    debug!(bin = %crab_bin.display(), "spawning coordinator process");
 
     // Spawn the coordinator as a detached background process.
     // The coordinator will:
@@ -275,14 +276,17 @@ fn spawn_coordinator() -> std::result::Result<(), IpcClientError> {
     // 2. Bind the Unix socket
     // 3. Write its PID file
     // 4. Enter the accept loop
-    let child = Command::new(&crab_bin)
+    let child = Command::new(crab_bin)
         .args(["coordinator", "start"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| {
-            IpcClientError::SpawnFailed(format!("failed to spawn coordinator at {crab_bin}: {e}"))
+            IpcClientError::SpawnFailed(format!(
+                "failed to spawn coordinator at {}: {e}",
+                crab_bin.display()
+            ))
         })?;
 
     info!(pid = child.id(), "spawned coordinator process");
@@ -317,6 +321,7 @@ pub fn default_socket_path() -> Result<PathBuf> {
 /// (spawning it if needed), sends the mount request, and prints the result.
 #[cfg(feature = "fuse")]
 pub async fn try_ipc_mount(
+    coordinator_executable: &Path,
     repo: &str,
     mountpoint: &str,
     git_ref: &str,
@@ -326,7 +331,7 @@ pub async fn try_ipc_mount(
     // Resolve client-relative paths before the coordinator interprets the request.
     let source = crate::source::MountSource::canonical_input(repo)?;
     let socket_path = default_socket_path()?;
-    let mut client = IpcClient::connect_or_spawn(&socket_path)
+    let mut client = IpcClient::connect_or_spawn(&socket_path, coordinator_executable)
         .await
         .map_err(CrabError::from)?;
 
@@ -764,7 +769,7 @@ mod tests {
                 IpcClientError::ConnectionFailed { source, .. } => source.kind(),
                 error => panic!("unexpected connect error: {error}"),
             };
-            let result = IpcClient::connect_or_spawn(&path).await;
+            let result = IpcClient::connect_or_spawn(&path, &file).await;
             assert!(
                 matches!(result, Err(IpcClientError::ConnectionFailed { source, .. })
                 if source.kind() == expected)
@@ -783,8 +788,9 @@ mod tests {
             } else {
                 std::fs::write(&path, "").unwrap();
             }
-            let result = IpcClient::connect_or_spawn(&path).await;
-            assert!(result.is_err());
+            let executable = directory.path().join("missing-coordinator");
+            let result = IpcClient::connect_or_spawn(&path, &executable).await;
+            assert!(matches!(result, Err(IpcClientError::SpawnFailed(_))));
             assert!(
                 path.exists(),
                 "a client without the daemon lock must not unlink the path"
@@ -939,7 +945,8 @@ mod tests {
 
         // connect_or_spawn should refuse to remove a regular file with content
         // and preserve it.
-        let result = IpcClient::connect_or_spawn(&socket_path).await;
+        let executable = tmp.path().join("missing-coordinator");
+        let result = IpcClient::connect_or_spawn(&socket_path, &executable).await;
         assert!(result.is_err());
 
         // The regular file should still exist.

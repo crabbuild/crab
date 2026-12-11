@@ -41,8 +41,6 @@
 pub mod chunk_cache;
 pub mod data_plane;
 pub mod error;
-#[cfg(feature = "fuse")]
-mod executable;
 pub mod fuse_prereq;
 pub mod integration;
 
