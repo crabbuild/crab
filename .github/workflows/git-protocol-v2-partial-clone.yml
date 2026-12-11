@@ -484,7 +484,7 @@ jobs:
       AWS_SECRET_ACCESS_KEY: crab
       AWS_REGION: us-east-1
       AWS_ENDPOINT_URL: http://127.0.0.1:9000
-      RUSTFS_IMAGE: rustfs/rustfs:1.0.0-beta.8-glibc
+      RUSTFS_IMAGE: ghcr.io/rustfs/rustfs:1.0.0-glibc@sha256:bffcab0c9d647aab0055d1c69d340b202d0909966b385932d4ead1aeb7602858
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -650,7 +650,7 @@ jobs:
       AWS_SECRET_ACCESS_KEY: crab
       AWS_REGION: us-east-1
       AWS_ENDPOINT_URL: http://127.0.0.1:9000
-      RUSTFS_IMAGE: rustfs/rustfs:1.0.0-beta.8-glibc
+      RUSTFS_IMAGE: ghcr.io/rustfs/rustfs:1.0.0-glibc@sha256:bffcab0c9d647aab0055d1c69d340b202d0909966b385932d4ead1aeb7602858
 
     steps:
       - name: Checkout
@@ -793,7 +793,7 @@ jobs:
       AWS_SECRET_ACCESS_KEY: crab
       AWS_REGION: us-east-1
       AWS_ENDPOINT_URL: http://127.0.0.1:9000
-      RUSTFS_IMAGE: rustfs/rustfs:1.0.0-beta.8-glibc
+      RUSTFS_IMAGE: ghcr.io/rustfs/rustfs:1.0.0-glibc@sha256:bffcab0c9d647aab0055d1c69d340b202d0909966b385932d4ead1aeb7602858
     steps:
       - name: Checkout
         uses: actions/checkout@v4
