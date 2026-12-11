@@ -124,21 +124,47 @@ test("table creation pins the displayed branch and retries the same request", as
   await expect(page.getByRole("button", { name: "Drop table" })).toHaveCount(0);
 });
 
-// Two small PyArrow files with Iceberg field IDs. The second predates a
-// metadata-only rename and an int-to-long promotion.
+// PyArrow files with Iceberg field IDs. The first has a dropped column,
+// the second uses an older name and type, and the third has stored nulls.
 const previewFiles = [
-  "UEFSMRUEFRAVFEwVAhUAEgAACBwBAAAAAAAgABUAFQYVCiwVAhUQFQYVBhwYCAEAAAAAACAAGAgBAAAAAAAgABYAKAgBAAAAAAAgABgIAQAAAAAAIAAREQAAAAMIAQIAFQQVFhUaTBUCFQASAAALKAcAAAB0YWctcm93FQAVEhUWLBUCFRAVBhUGHDYAKAd0YWctcm93GAd0YWctcm93EREAAAAJIAIAAAACAQECABUEGTw1ABgGc2NoZW1hFQQAFQQlABgIZXZlbnRfaWRVAgAVDCUCGAdwYXlsb2FkJQA1BBwcAAAAFgIZHBksJgAcFQQZNQAGEBkYCGV2ZW50X2lkFQIWAhawARa4ASY4JggcGAgBAAAAAAAgABgIAQAAAAAAIAAWACgIAQAAAAAAIAAYCAEAAAAAACAAEREAGSwVBBUAFQIAFQAVEBUCAAAAJgAcFQwZNQAGEBkYB3BheWxvYWQVAhYCFpYBFp4BJvYBJsABHDYAKAd0YWctcm93GAd0YWctcm93EREAGSwVBBUAFQIAFQAVEBUCADwWDhkGGSYAAgAAABbGAhYCJggW1gIAKCBwYXJxdWV0LWNwcC1hcnJvdyB2ZXJzaW9uIDI2LjAuMRksHAAAHAAAAC8BAABQQVIx",
-  "UEFSMRUEFQgVDEwVAhUAEgAABAwHAAAAFQAVBhUKLBUCFRAVBhUGHBgEBwAAABgEBwAAABYAKAQHAAAAGAQHAAAAEREAAAADCAECABUEFRwVIEwVAhUAEgAADjQKAAAAYnJhbmNoLXJvdxUAFRIVFiwVAhUQFQYVBhw2ACgKYnJhbmNoLXJvdxgKYnJhbmNoLXJvdxERAAAACSACAAAAAgEBAgAVBBk8NQAYBnNjaGVtYRUEABUCJQAYCGV2ZW50X2lkVQIAFQwlAhgJb2xkX2xhYmVsJQA1BBwcAAAAFgIZHBksJgAcFQIZNQAGEBkYCGV2ZW50X2lkFQIWAhaIARaQASYwJggcGAQHAAAAGAQHAAAAFgAoBAcAAAAYBAcAAAAREQAZLBUEFQAVAgAVABUQFQIAAAAmABwVDBk1AAYQGRgJb2xkX2xhYmVsFQIWAhaoARawASbUASaYARw2ACgKYnJhbmNoLXJvdxgKYnJhbmNoLXJvdxERABksFQQVABUCABUAFRAVAgA8FhQZBhkmAAIAAAAWsAIWAiYIFsACACggcGFycXVldC1jcHAtYXJyb3cgdmVyc2lvbiAyNi4wLjEZLBwAABwAAAApAQAAUEFSMQ==",
+  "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",
 ].map((encoded) => Buffer.from(encoded, "base64"));
 
-function frame(files: Buffer[]) {
-  return Buffer.concat(
-    files.flatMap((file) => {
-      const length = Buffer.alloc(4);
-      length.writeUInt32LE(file.length);
-      return [length, file];
+const previewSchema = {
+  fields: [
+    { id: 1, name: "event_id", type: "long", required: true },
+    { id: 2, name: "payload", type: "string", required: false },
+    {
+      id: 3,
+      name: "quota",
+      type: "long",
+      required: false,
+      "initial-default": "9007199254740997",
+      "write-default": 55,
+    },
+  ],
+};
+
+function frame() {
+  const schema = Buffer.from(JSON.stringify(previewSchema));
+  const header = Buffer.alloc(4);
+  header.writeUInt32LE(schema.length);
+  return Buffer.concat([
+    header,
+    schema,
+    ...previewFiles.flatMap((file, index) => {
+      const deleted = index === 2 ? [0] : [];
+      const frame = Buffer.alloc(8 + deleted.length * 4);
+      frame.writeUInt32LE(file.length);
+      frame.writeUInt32LE(deleted.length, 4);
+      deleted.forEach((position, index) =>
+        frame.writeUInt32LE(position, 8 + index * 4),
+      );
+      return [frame, file];
     }),
-  );
+  ]);
 }
 
 test("queries the complete pinned Iceberg snapshot in the browser", async ({
@@ -163,12 +189,7 @@ test("queries the complete pinned Iceberg snapshot in the browser", async ({
           table: {
             name: "analytics.events",
             location: "s3://fixture--tables/events",
-            schema: {
-              fields: [
-                { id: 1, name: "event_id", type: "long", required: true },
-                { id: 2, name: "payload", type: "string", required: false },
-              ],
-            },
+            schema: previewSchema,
             current_snapshot: "712",
             snapshot_count: 1,
             snapshots: [],
@@ -200,7 +221,7 @@ test("queries the complete pinned Iceberg snapshot in the browser", async ({
       }
       return route.fulfill({
         contentType: "application/octet-stream",
-        body: frame(previewFiles),
+        body: frame(),
       });
     },
   );
@@ -226,7 +247,26 @@ test("queries the complete pinned Iceberg snapshot in the browser", async ({
     .fill("SELECT sum(event_id) AS total FROM data");
   await workbench.getByRole("button", { name: "Run query" }).click();
   await expect(
-    workbench.getByRole("cell", { name: "9007199254741000", exact: true }),
+    workbench.getByRole("cell", { name: "9007199254741008", exact: true }),
   ).toBeVisible();
+  await workbench
+    .getByRole("textbox", { name: "SQL query" })
+    .fill(
+      "SELECT count(*) AS old_rows FROM data WHERE quota = 9007199254740997",
+    );
+  await workbench.getByRole("button", { name: "Run query" }).click();
+  await expect(
+    workbench.getByRole("cell", { name: "2", exact: true }),
+  ).toBeVisible();
+  await workbench
+    .getByRole("textbox", { name: "SQL query" })
+    .fill("SELECT payload FROM data WHERE quota IS NULL");
+  await workbench.getByRole("button", { name: "Run query" }).click();
+  await expect(
+    workbench.getByRole("cell", { name: "explicit-null" }),
+  ).toBeVisible();
+  await expect(
+    workbench.getByRole("cell", { name: "deleted-row" }),
+  ).toHaveCount(0);
   expect(attempts).toBe(2);
 });

@@ -122,7 +122,6 @@ export default function RepositoryTables({
                       commit={commit}
                       namespace={namespace}
                       table={table}
-                      schema={detail.schema}
                     />
                   )}
                 </TableDetails>

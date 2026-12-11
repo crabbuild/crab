@@ -1,4 +1,3 @@
-import type { IcebergColumn } from "./iceberg";
 import { extension, previewDescriptor, type TableData } from "../model";
 
 export const MAX_QUERY_ROWS = 1_000;
@@ -31,7 +30,6 @@ export function queryFormat(name: string): QueryFormat | undefined {
 
 export type QuerySource = {
   bytes?: Uint8Array;
-  iceberg?: readonly IcebergColumn[];
   format: QueryFormat;
   name: string;
   size: number;

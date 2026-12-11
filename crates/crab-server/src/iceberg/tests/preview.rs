@@ -80,20 +80,24 @@ async fn browser_rows_follow_the_pinned_manifest_and_refuse_delete_files() {
         .error_for_status()
         .unwrap();
     assert_eq!(old.headers()[reqwest::header::CACHE_CONTROL], "no-store");
+    let body = old.bytes().await.unwrap();
+    let schema_len = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+    let schema: Value = serde_json::from_slice(&body[4..4 + schema_len]).unwrap();
+    assert_eq!(schema["fields"][0]["name"], "id");
     let mut expected = (data.len() as u32).to_le_bytes().to_vec();
+    expected.extend_from_slice(&0_u32.to_le_bytes());
     expected.extend_from_slice(data);
-    assert_eq!(old.bytes().await.unwrap().as_ref(), expected);
-    assert!(
-        response(rows_at(&empty))
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(&body[4 + schema_len..], expected);
+    let empty = response(rows_at(&empty))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let schema_len = u32::from_le_bytes(empty[..4].try_into().unwrap()) as usize;
+    assert_eq!(empty.len(), 4 + schema_len);
     let anonymous = h.http.get(pinned).send().await.unwrap();
     assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
     h.close().await;

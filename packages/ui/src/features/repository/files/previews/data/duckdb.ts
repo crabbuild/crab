@@ -152,12 +152,11 @@ export async function createDuckDbQuerySession(
       },
     });
     const connection = await database.connect();
-    if (source.format === "iceberg" && source.iceberg) {
+    if (source.format === "iceberg") {
       await loadIcebergSource(
         database,
         connection,
         await sourceBytes(source, lifetime.signal),
-        source.iceberg,
       );
     } else if (source.format === "arrow") {
       await loadArrowSource(connection, source, lifetime.signal);

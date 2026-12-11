@@ -6,6 +6,8 @@ import { sqlIdentifier, sqlString } from "./query";
 
 const MAX_FILES = 64;
 const MAX_ROWS = 100_000n;
+const MAX_SCHEMA_BYTES = 512 * 1024;
+const MAX_STORED_BYTES = 16 * 1024 * 1024;
 const MAX_EXPANDED_BYTES = 32n * 1024n * 1024n;
 
 const sqlTypes = new Map([
@@ -17,9 +19,14 @@ const sqlTypes = new Map([
   ["string", "VARCHAR"],
 ]);
 
-export type IcebergColumn = { id: number; name: string; type: string };
+type IcebergColumn = {
+  id: number;
+  name: string;
+  type: string;
+  missing: string | null;
+};
 
-export function icebergColumns(schema: unknown): IcebergColumn[] {
+function icebergColumns(schema: unknown): IcebergColumn[] {
   const fields = (schema as { fields?: unknown[] } | null)?.fields;
   const error = () =>
     new Error(
@@ -34,6 +41,8 @@ export function icebergColumns(schema: unknown): IcebergColumn[] {
       id?: unknown;
       name?: unknown;
       type?: unknown;
+      required?: unknown;
+      "initial-default"?: unknown;
     } | null;
     const type =
       typeof field?.type === "string" ? sqlTypes.get(field.type) : undefined;
@@ -46,7 +55,8 @@ export function icebergColumns(schema: unknown): IcebergColumn[] {
       typeof field.name !== "string" ||
       !field.name ||
       /[\u0000-\u001f\u007f]/u.test(field.name) ||
-      !type
+      !type ||
+      typeof field.required !== "boolean"
     )
       throw error();
     const folded = field.name.replace(/[A-Z]/g, (letter) =>
@@ -55,48 +65,90 @@ export function icebergColumns(schema: unknown): IcebergColumn[] {
     if (names.has(folded)) throw error();
     ids.add(field.id);
     names.add(folded);
-    return { id: field.id, name: field.name, type };
+    const initial = field["initial-default"];
+    const missing =
+      initial == null
+        ? field.required
+          ? null
+          : `NULL::${type}`
+        : defaultExpression(type, initial);
+    return { id: field.id, name: field.name, type, missing };
   });
+}
+
+function defaultExpression(type: string, value: unknown): string {
+  // Metadata represents primitive defaults as typed values. Numeric lexemes
+  // arrive as strings to preserve every bit of an Iceberg long.
+  if (type === "BOOLEAN" && typeof value === "boolean")
+    return value ? "TRUE" : "FALSE";
+  if (typeof value === "string") {
+    if (type === "VARCHAR") return sqlString(value);
+    if ((type === "BIGINT" || type === "INTEGER") && /^-?\d+$/.test(value))
+      return `CAST(${sqlString(value)} AS ${type})`;
+    if (
+      (type === "FLOAT" || type === "DOUBLE") &&
+      (/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(value) ||
+        ["NaN", "Infinity", "-Infinity"].includes(value))
+    )
+      return `CAST(${sqlString(value)} AS ${type})`;
+  }
+  throw incompatibleSchema();
 }
 
 export async function loadIcebergSource(
   database: AsyncDuckDB,
   connection: AsyncDuckDBConnection,
   bytes: Uint8Array,
-  columns: readonly IcebergColumn[],
 ) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const malformed = () => new Error("The Iceberg data response is incomplete.");
+  const limit = () =>
+    new Error(
+      "This snapshot exceeds the browser row or byte limit. Use the catalog connection to query it in your Iceberg engine.",
+    );
+  const take = (length: number) => {
+    if (length > bytes.byteLength - offset) throw malformed();
+    const content = bytes.subarray(offset, offset + length);
+    offset += length;
+    return content;
+  };
+  const readInt = () => {
+    take(4);
+    return view.getUint32(offset - 4, true);
+  };
+  let offset = 0;
+  const schemaLength = readInt();
+  if (schemaLength === 0 || schemaLength > MAX_SCHEMA_BYTES) throw malformed();
+  const schema: unknown = JSON.parse(
+    new TextDecoder("utf-8", { fatal: true }).decode(take(schemaLength)),
+  );
+  const columns = icebergColumns(schema);
+  const identityIds = new Set(
+    (schema as { "identity-ids"?: number[] })["identity-ids"],
+  );
+
   await connection.query("SET memory_limit = '256MiB'");
   const definitions = columns.map(
     ({ name, type }) => `${sqlIdentifier(name)} ${type}`,
   );
   await connection.query(`CREATE TABLE data (${definitions.join(", ")})`);
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const malformed = () => new Error("The Iceberg data response is incomplete.");
-  const limit = () =>
-    new Error(
-      "This snapshot exceeds the browser row or decompressed byte limit. Use the catalog connection to query it in your Iceberg engine.",
-    );
-  const types = new Map(columns.map(({ id, type }) => [id, type]));
-  const schema = columns.map(
-    ({ id, name, type }) =>
-      `${id}: {name: ${sqlString(name)}, type: ${sqlString(type)}, default_value: NULL}`,
-  );
   let rows = 0n;
   let expanded = 0n;
+  let stored = 0;
   let count = 0;
-  for (let offset = 0; offset < bytes.byteLength; ) {
-    if (count >= MAX_FILES || bytes.byteLength - offset < 4) throw malformed();
-    const length = view.getUint32(offset, true);
-    offset += 4;
-    if (length === 0 || length > bytes.byteLength - offset) throw malformed();
+  for (; offset < bytes.byteLength; ) {
+    if (count >= MAX_FILES) throw limit();
+    const length = readInt();
+    const deletedCount = readInt();
+    stored += length;
+    if (!length || deletedCount > Number(MAX_ROWS)) throw malformed();
+    if (stored > MAX_STORED_BYTES) throw limit();
+    const deleted = take(deletedCount * 4);
     const file = `iceberg-${count++}.parquet`;
     const input = sqlString(file);
     // Registration transfers ownership of the file buffer to the worker.
-    await database.registerFileBuffer(
-      file,
-      bytes.slice(offset, offset + length),
-    );
-    offset += length;
+    await database.registerFileBuffer(file, take(length).slice());
+
     const totals = (
       await connection.query(`
       SELECT num_rows AS rows,
@@ -114,28 +166,67 @@ export async function loadIcebergSource(
     if (rows > MAX_ROWS || expanded > MAX_EXPANDED_BYTES) throw limit();
 
     const fields = (
-      await connection.query(`SELECT field_id, type, converted_type, repetition_type
+      await connection.query(`SELECT name, field_id, type, converted_type, repetition_type
       FROM parquet_schema(${input})`)
     ).toArray();
-    if (fields.length !== columns.length + 1 || fields[0]?.type !== null)
+    if (fields.length < 2 || fields[0]?.type !== null)
       throw incompatibleSchema();
-    const seen = new Set<number>();
+    const physical = new Map<number, (typeof fields)[number]>();
+    const names = new Set<string>();
     for (const field of fields.slice(1)) {
       const id = Number(field.field_id);
-      const type = types.get(id);
+      const name = String(field.name).replace(/[A-Z]/g, (letter) =>
+        letter.toLowerCase(),
+      );
       if (
-        !type ||
-        seen.has(id) ||
-        field.repetition_type === "REPEATED" ||
-        !compatibleType(type, field.type, field.converted_type)
+        id <= 0 ||
+        !Number.isSafeInteger(id) ||
+        physical.has(id) ||
+        names.has(name) ||
+        !field.type ||
+        field.repetition_type === "REPEATED"
       )
         throw incompatibleSchema();
-      seen.add(id);
+      physical.set(id, field);
+      names.add(name);
     }
-    // Field IDs preserve logical column names across metadata-only renames.
-    await connection.query(
-      `INSERT INTO data SELECT * FROM read_parquet(${input}, schema=MAP {${schema.join(", ")}})`,
+    // A dropped field can remain in older files. Project by ID and use the
+    // initial default only if the physical field is absent altogether.
+    const projection = columns.map(({ id, type, missing }) => {
+      const field = physical.get(id);
+      if (!field && missing && !identityIds.has(id)) return missing;
+      if (!field || !compatibleType(type, field.type, field.converted_type))
+        throw incompatibleSchema();
+      return `CAST(source.${sqlIdentifier(String(field.name))} AS ${type})`;
+    });
+    const positions = new DataView(
+      deleted.buffer,
+      deleted.byteOffset,
+      deleted.byteLength,
     );
+    const deletes = `iceberg-${count}.csv`;
+    const deleteInput = sqlString(deletes);
+    let scan = `read_parquet(${input}) AS source`;
+    if (deletedCount > 0) {
+      if (names.has("file_row_number")) throw incompatibleSchema();
+      const entries: number[] = [];
+      let previous = -1;
+      for (let index = 0; index < deletedCount; index++) {
+        const position = positions.getUint32(index * 4, true);
+        if (position <= previous || position >= Number(fileRows))
+          throw malformed();
+        entries.push(position);
+        previous = position;
+      }
+      await database.registerFileText(deletes, entries.join("\n") + "\n");
+      scan = `read_parquet(${input}, file_row_number=true) AS source
+        ANTI JOIN read_csv(${deleteInput}, delim=',', header=false, columns={'position':'BIGINT'}) AS deleted
+        ON source.file_row_number = deleted.position`;
+    }
+    await connection.query(
+      `INSERT INTO data SELECT ${projection.join(", ")} FROM ${scan}`,
+    );
+    if (deletedCount) await database.dropFile(deletes);
     await database.dropFile(file);
   }
   // User SQL only sees the materialized snapshot, including after retries.

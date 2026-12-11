@@ -539,6 +539,87 @@ async fn rustfs_iceberg_release_gate() {
     stop(first).await;
     first = fixture.start(&fixture.first).await;
     engine_phase(&fixture, &key, a, &s3_a, &s3_b, "engines").await;
+    // Exercise the browser data boundary with the deletion vector written
+    // by Spark, using the browser session instead of the catalog credential.
+    let preview_params = [
+        ("rev", "dev"),
+        ("namespace", "qualification"),
+        ("table", "v3_events"),
+    ];
+    let view: Value = fixture
+        .client
+        .get(format!("{a}{REPOSITORY}/tables"))
+        .header(header::COOKIE, &cookie)
+        .query(&preview_params)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let commit = view["commit"].as_str().unwrap();
+    let response = fixture
+        .client
+        .get(format!("{a}{REPOSITORY}/tables/rows"))
+        .header(header::COOKIE, &cookie)
+        .query(&[
+            ("rev", commit),
+            ("namespace", "qualification"),
+            ("table", "v3_events"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.bytes().await.unwrap();
+    assert!(
+        status.is_success(),
+        "{status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let mut reader = body.as_ref();
+    let schema_len = u32::from_le_bytes(reader[..4].try_into().unwrap()) as usize;
+    let schema: Value = serde_json::from_slice(&reader[4..4 + schema_len]).unwrap();
+    assert_eq!(schema["fields"][1]["initial-default"], "previous");
+    assert_eq!(schema["fields"][1]["write-default"], "new");
+    reader = &reader[4 + schema_len..];
+    let mut live_ids = Vec::new();
+    let mut deleted_ids = Vec::new();
+    while !reader.is_empty() {
+        let size = u32::from_le_bytes(reader[..4].try_into().unwrap()) as usize;
+        let deletes = u32::from_le_bytes(reader[4..8].try_into().unwrap()) as usize;
+        let (positions, content) = reader[8..].split_at(deletes * 4);
+        let (data, rest) = content.split_at(size);
+        let data =
+            parquet::file::reader::SerializedFileReader::new(bytes::Bytes::copy_from_slice(data))
+                .unwrap();
+        use parquet::{file::reader::FileReader, record::Field};
+        let positions: std::collections::BTreeSet<_> = positions
+            .chunks_exact(4)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()) as usize)
+            .collect();
+        for (position, row) in data.get_row_iter(None).unwrap().enumerate() {
+            let row = row.unwrap();
+            let id = row
+                .get_column_iter()
+                .find_map(|(name, field)| match (name.as_str(), field) {
+                    ("id", Field::Long(id)) => Some(*id),
+                    _ => None,
+                })
+                .unwrap();
+            if positions.contains(&position) {
+                deleted_ids.push(id);
+            } else {
+                live_ids.push(id);
+            }
+        }
+        reader = rest;
+    }
+    live_ids.sort_unstable();
+    assert_eq!(live_ids, [0, 2, 3, 4, 5]);
+    assert_eq!(deleted_ids, [1]);
     run(git_authenticated(token)
         .current_dir(&dev)
         .args(["fetch", &remote(a), "refs/heads/dev"]))

@@ -1,8 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { endpoint, type Repository } from "@/lib/api";
-import { icebergColumns } from "./files/previews/data/iceberg";
-import type { IcebergColumn } from "./files/previews/data/iceberg";
 
 const Workbench = lazy(() =>
   import("./files/previews/data/workbench").then(({ DataWorkbench }) => ({
@@ -15,14 +13,11 @@ type Props = {
   commit: string;
   namespace: string;
   table: string;
-  schema: unknown;
 };
 
-type State =
-  | { bytes: Uint8Array; columns: IcebergColumn[] }
-  | { error: string };
+type State = { bytes: Uint8Array } | { error: string };
 
-export function TableRows({ repo, commit, namespace, table, schema }: Props) {
+export function TableRows({ repo, commit, namespace, table }: Props) {
   const [attempt, setAttempt] = useState(0);
   const [result, setResult] = useState<State>();
   const url = endpoint(repo, "tables/rows", { rev: commit, namespace, table });
@@ -32,7 +27,6 @@ export function TableRows({ repo, commit, namespace, table, schema }: Props) {
     const abort = new AbortController();
     void (async () => {
       try {
-        const columns = icebergColumns(schema);
         const response = await fetch(url, {
           headers: { "X-Crab-Repository-Id": repo.id },
           signal: abort.signal,
@@ -47,7 +41,7 @@ export function TableRows({ repo, commit, namespace, table, schema }: Props) {
           );
         }
         const bytes = new Uint8Array(await response.arrayBuffer());
-        if (!abort.signal.aborted) setResult({ bytes, columns });
+        if (!abort.signal.aborted) setResult({ bytes });
       } catch (error) {
         if (!abort.signal.aborted)
           setResult({
@@ -59,7 +53,7 @@ export function TableRows({ repo, commit, namespace, table, schema }: Props) {
       }
     })();
     return () => abort.abort();
-  }, [attempt, repo.id, schema, url]);
+  }, [attempt, repo.id, url]);
 
   const start = () => {
     setResult(undefined);
@@ -116,7 +110,6 @@ export function TableRows({ repo, commit, namespace, table, schema }: Props) {
           <Workbench
             bytes={result.bytes}
             format="iceberg"
-            iceberg={result.columns}
             name={`${namespace}.${table}`}
             size={result.bytes.byteLength}
             url={url}

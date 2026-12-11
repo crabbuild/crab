@@ -60,11 +60,14 @@ What runs:
   **Rows and SQL** opens the current snapshot at the displayed Git commit.
   The server resolves that snapshot's live files and the browser runs read-only
   DuckDB SQL against them, without exposing object credentials. The browser
-  supports flat v2 Parquet schemas with boolean, integer, long, float, double,
-  and string columns. It binds columns by Iceberg field ID, including
-  metadata-only renames and compatible integer or float promotions. It requires
-  all current fields in each file. Snapshots with delete files or incompatible
-  schemas use an external Iceberg engine. The complete snapshot must fit
+  supports flat v2 and v3 Parquet schemas with boolean, integer, long, float,
+  double, and string columns. It projects by Iceberg field ID across adds,
+  drops, reorders, renames, and compatible integer or float promotions. A
+  field missing from an older file uses its initial default. A stored null
+  stays null. V3 Puffin deletion vectors remove file-local row positions
+  before any SQL runs. Snapshots with legacy position or equality delete
+  files, encrypted manifests, or incompatible schemas use an external
+  Iceberg engine. The complete snapshot must fit
   within 64 manifests, 64 data files, 16 MiB of stored data, 32 MiB of
   uncompressed Parquet data, 128 columns, and 100,000 rows. The server also
   bounds manifest decoding. SQL results are
