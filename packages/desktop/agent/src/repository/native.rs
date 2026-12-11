@@ -183,7 +183,13 @@ impl NativeReads {
             }
             .await
             .map_err(Arc::new);
-            let failure = result.as_ref().err().cloned();
+            // A cancelled classification still reports cancellation to its
+            // caller. With a successful drain it owns no repository-close error.
+            let failure = result
+                .as_ref()
+                .err()
+                .filter(|error| !matches!(error.as_ref(), AgentError::OpCancelled { .. }))
+                .cloned();
             let _ = reply.send(result.map_err(AgentError::Shared));
             let _ = finished.send(Completion::Finished(failure.clone().map_or(Ok(()), Err)));
             failure.map_or(Ok(()), |error| Err(AgentError::Shared(error)))
