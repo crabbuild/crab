@@ -24,7 +24,7 @@ use bytes::Bytes;
 use tracing::warn;
 use xet_core_structures::CoreError;
 use xet_core_structures::metadata_shard::MDBShardFileHeader;
-use xet_core_structures::metadata_shard::file_structs::FileDataSequenceEntry;
+use xet_core_structures::metadata_shard::file_structs::{FileDataSequenceEntry, MDBFileInfo};
 
 mod records;
 use records::{process_shard_file_info_section, process_shard_xorb_info_section};
@@ -553,6 +553,31 @@ pub fn extract_file_recipes(data: &Bytes) -> Result<Vec<ExtractedFileRecipe>> {
     extract_file_recipes_from_reader(&mut cursor)
 }
 
+/// Extract every file entry of a shard as Xet clients upload it, keeping
+/// each entry's verification and SHA-256 extension.
+///
+/// Uploaded shards carry no footer, so the sections are read in order. The
+/// xorb-info section is still walked so a malformed shard fails.
+pub fn extract_file_infos(data: &[u8]) -> Result<Vec<MDBFileInfo>> {
+    let mut reader = std::io::Cursor::new(data);
+    MDBShardFileHeader::deserialize(&mut reader)
+        .map_err(|error| map_parse_error("shard header", error))?;
+    let mut files = Vec::new();
+    process_shard_file_info_section(&mut reader, |file_view| {
+        if files.len() == MAX_SHARD_FILE_ENTRIES {
+            return Err(CoreError::InvalidShard(format!(
+                "file entry count exceeds safety limit {MAX_SHARD_FILE_ENTRIES}"
+            )));
+        }
+        files.push(MDBFileInfo::from(&file_view));
+        Ok(())
+    })
+    .map_err(|error| map_parse_error("shard file-info", error))?;
+    process_shard_xorb_info_section(&mut reader, |_| Ok(()))
+        .map_err(|error| map_parse_error("shard xorb-info", error))?;
+    Ok(files)
+}
+
 /// Extract recipes only for requested file hashes from raw shard bytes.
 ///
 /// Limits apply to the selected recipes and their referenced xorbs, rather
@@ -792,8 +817,9 @@ mod tests {
 
     use bytes::Bytes;
     use xet_core_structures::metadata_shard::file_structs::{
-        FileDataSequenceEntry, FileDataSequenceHeader, MDBFileInfo,
+        FileDataSequenceEntry, FileDataSequenceHeader, FileMetadataExt, MDBFileInfo,
     };
+    use xet_core_structures::metadata_shard::shard_format::MDBShardInfo;
     use xet_core_structures::metadata_shard::xorb_structs::{
         MDBXorbInfo, XorbChunkSequenceEntry, XorbChunkSequenceHeader,
     };
@@ -984,6 +1010,21 @@ mod tests {
         assert_eq!(visited_chunks.len(), 5);
         assert_eq!(visited_chunks[0].1, 0);
         assert_eq!(visited_chunks[0].3, 1024);
+    }
+
+    /// Xet clients upload a shard cut before its lookup tables and footer.
+    #[test]
+    fn uploaded_shards_without_a_footer_keep_their_sha256() {
+        let mut file = make_file(100, 1);
+        file.metadata = FileDataSequenceHeader::new(file.metadata.file_hash, 1u32, false, true);
+        file.metadata_ext = Some(FileMetadataExt::new(MerkleHash::from([7u64; 4])));
+        let mut writer = ShardWriter::new();
+        writer.add_xorb(make_xorb(1, 1)).unwrap();
+        writer.add_file(file.clone()).unwrap();
+        let (bytes, _) = writer.finalize().unwrap();
+        let shard = MDBShardInfo::load_from_reader(&mut std::io::Cursor::new(&bytes)).unwrap();
+        let uploaded = &bytes[..shard.metadata.file_lookup_offset as usize];
+        assert_eq!(extract_file_infos(uploaded).unwrap(), vec![file]);
     }
 
     #[test]

@@ -47,6 +47,7 @@ pub(crate) struct Native {
     router: Router,
     principal: Principal,
     host: Option<HeaderValue>,
+    hub_initial_attributes: bool,
 }
 
 impl Native {
@@ -59,7 +60,13 @@ impl Native {
             router: dispatch.0.clone(),
             principal,
             host,
+            hub_initial_attributes: false,
         }
+    }
+
+    pub(crate) fn with_hub_initial_attributes(mut self) -> Self {
+        self.hub_initial_attributes = true;
+        self
     }
 
     pub(crate) fn principal(&self) -> &Principal {
@@ -130,6 +137,11 @@ impl Native {
         request
             .extensions_mut()
             .insert(Delegated(self.principal.clone()));
+        if self.hub_initial_attributes {
+            request
+                .extensions_mut()
+                .insert(crate::api::HubInitialAttributes);
+        }
         let response = self
             .router
             .clone()

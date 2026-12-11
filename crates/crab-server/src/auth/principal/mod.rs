@@ -254,6 +254,12 @@ impl Principal {
         self
     }
 
+    /// Whether the repository is public to a principal that allowed public
+    /// reads before its membership was resolved.
+    pub(crate) fn reads_public(&self, repository: Uuid) -> bool {
+        self.public_read == Some(repository)
+    }
+
     pub(crate) fn is_public_reader(&self, repository: Uuid) -> bool {
         self.public_read == Some(repository) && self.grant.is_none()
     }

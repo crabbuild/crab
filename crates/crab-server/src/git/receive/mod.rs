@@ -122,22 +122,6 @@ pub(crate) enum ReceiveError {
     },
 }
 
-impl ReceiveError {
-    /// Whether a generated commit lost a race to another writer of its
-    /// branch, so its publisher may rebuild it on the new head.
-    pub(crate) fn branch_moved(&self) -> bool {
-        use crab_git::receive_plan::ReceivePlanError;
-        matches!(
-            self,
-            Self::BranchChanged
-                | Self::Graph(
-                    ReceivePlanError::Stale { .. } | ReceivePlanError::NonFastForward { .. }
-                )
-                | Self::Write(crab_write::WriteError::RefChanged { .. })
-        )
-    }
-}
-
 impl From<crate::app::Error> for ReceiveError {
     fn from(error: crate::app::Error) -> Self {
         match error {
@@ -164,6 +148,20 @@ impl From<crate::local_disk::Error> for ReceiveError {
 }
 
 impl ReceiveError {
+    /// Whether publication lost a race to another writer of the branch, so a
+    /// writer that rebuilds its commit on the new head may retry.
+    pub(crate) fn branch_moved(&self) -> bool {
+        use crab_git::receive_plan::ReceivePlanError;
+        matches!(
+            self,
+            Self::BranchChanged
+                | Self::Graph(
+                    ReceivePlanError::Stale { .. } | ReceivePlanError::NonFastForward { .. }
+                )
+                | Self::Write(crab_write::WriteError::RefChanged { .. })
+        )
+    }
+
     pub(crate) fn staging_status(&self) -> Option<(StatusCode, &'static str)> {
         // Git mechanics preserve admission failures through I/O wrappers. Inspect
         // typed causes here so disk pressure cannot become "invalid pack" or a
@@ -968,7 +966,7 @@ async fn create_reference(
     .await
 }
 
-pub(crate) async fn delete_branch(
+pub(crate) async fn delete_reference(
     server: Arc<Server>,
     principal: Principal,
     key: (String, String),

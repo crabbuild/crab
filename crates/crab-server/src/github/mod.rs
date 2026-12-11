@@ -29,8 +29,8 @@ use axum::{
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-pub(crate) use native::Dispatch;
-use native::{Failure, Native, Outcome};
+use native::Outcome;
+pub(crate) use native::{Dispatch, Failure, Native};
 
 use crate::{
     auth::Principal,

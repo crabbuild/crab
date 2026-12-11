@@ -127,6 +127,7 @@ async fn independent_edits_can_commit_from_the_same_catalog_capture() {
                     },
                     actor(),
                     vec![admin()],
+                    false,
                 )
                 .await
                 .unwrap();
@@ -785,6 +786,7 @@ async fn reserve_personal(
             },
             actor(),
             Vec::new(),
+            false,
         )
         .await
 }

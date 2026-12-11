@@ -404,6 +404,18 @@ submissions before HTTP effects.
 | `auth/s3_keys/sigv4/` | SigV4 verification of catalog requests with S3 access keys, under any signing name. |
 | `app::Membership::s3_access` | How admission reads an organization's `s3_access` repository policy. An organization turns S3 off with it. |
 
+### Hugging Face Hub
+
+| Owner path | Owns |
+| --- | --- |
+| `src/huggingface/mod.rs` | With `[huggingface]`, `serve` runs this Hub listener. Owner dispatch, the Bearer `Caller`, admission, and Hub error codes. |
+| `src/huggingface/hub.rs` | Repository info, trees, paths-info, and resolve. Git, LFS, and Crab files map to Hub file metadata. |
+| `src/huggingface/xet.rs` | Xet CAS tokens and reconstructions with signed chunk URLs. |
+| `src/huggingface/staging.rs` | Xet xorb and shard staging, the staging sweep, and rebuilding and preparing the files a commit adds. |
+| `src/huggingface/repos.rs` | Repository and branch creation through the native API, and upload modes. |
+| `src/huggingface/commit.rs` | NDJSON commits, published natively. |
+| `.crab/http-server/v1/hugging-face-uploads` | Staged xorbs, shards, and the SHA-256 file index, in the storage root. |
+
 ## Invariants
 
 These are the cross-path rules. Read them before changing any owner above.
@@ -426,7 +438,8 @@ These are the cross-path rules. Read them before changing any owner above.
 
 - Personal access tokens are issued, listed, and revoked from a browser session only. Verification uses the account revision pinned at issuance.
 - Personal access tokens carry no OIDC group evidence. Without `repo` scope they hold no member grant.
-- The boundary accepts personal access tokens only in the `Authorization` header of GitHub API requests and as the Basic password on Git transport.
+- The boundary accepts personal access tokens only in the `Authorization` header of GitHub API requests and as the Basic password on Git transport. The Hugging Face listener accepts them as Bearer credentials on its own port.
+- Xet access tokens and chunk URLs are keyed by a derivation of the state key. They bind one repository UUID and the issuing PAT or anonymous access, expire within five minutes, and recheck current repository access and the issuing credential on each request. Only the Hugging Face listener issues and verifies them.
 - S3 key secrets derive from the state key and a per-key salt. Only the S3 listener resolves them.
 - Deploy tokens: the Repository Cell stores versioned digests and expiry. Authentication verifies each transport request before binding the principal to that repository UUID.
 - Automation credentials hold an independent grant. It stays out of human membership and ruleset bypass. The Organization Cell owns issuance, token ceilings, revocation, and audit.
@@ -636,7 +649,7 @@ These are the cross-path rules. Read them before changing any owner above.
 - State format-2 records remain unchanged by the submissions extraction.
 - Ready format-14 indexes copy the lock records through bounded format-15 preparation frames.
 
-### Process, S3, and GitHub
+### Process, S3, Hugging Face, and GitHub
 
 - Repository operations and maintenance share long-lived runtime ownership. Preserve explicit shutdown/draining when changing listener lifecycle. Source: `crates/crab-server/src/server/mod.rs`.
 - Never route `s3_gateway` traffic through the server's boundary. Never add gateway policy here.
@@ -646,6 +659,10 @@ These are the cross-path rules. Read them before changing any owner above.
 - Catalog requests authenticate only by SigV4 in `server/http/boundary.rs`: no cookies, so no browser CSRF check. Their prefix names the repository for owner dispatch.
 - S3 content over the gateway's Git blob limit uploads to the repository's LFS store before its pointer publishes.
 - S3 content replacing a Crab file is prepared as Xet artifacts. `receive::publish_objects` attaches them to the capsule.
+- `src/huggingface/` admits through `app::membership`, creates repositories and branches through native dispatch, and writes only through `receive::publish_objects`. Keep Hub policy out of it.
+- Buffered Hub writes reserve process capacity before reading the request body. The tracked commit owns that reservation and its scratch files through publication, including after disconnect.
+- A Hub commit never trusts uploaded shards: it rebuilds each file from staged xorbs, checks its SHA-256, and prepares Crab artifacts with `prepare_native_content`.
+- A Xet reconstruction retains what its chunk URLs name until they expire. Chunk URLs serve only xorbs a signed reconstruction named.
 - `github/native.rs` keeps repository admission, grants, archive checks, and Cell transactions with their native owners. Never add repository policy in `github/`.
 - A field missing from `schema.graphql` fails with GitHub's own validation message. gh uses that message for feature detection.
 - The `provider-cdn` composition feature is operator-owned and bound to an exact native catalog placement. Attach it to verified browse and upload-pack readers. Catalog records, Cellar, receive, and maintenance use origin layouts. Source: `crates/crab-server/src/app.rs`.

@@ -626,18 +626,41 @@ async fn create_organization(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path(organization): Path<Uuid>,
+    hub: Option<Extension<HubInitialAttributes>>,
     Json(mut input): Json<BrowserCreation>,
 ) -> app::Result<(StatusCode, Json<CreatedRepository>)> {
     let actor = super::organizations::actor(&server, &principal).await?;
     input.normalize_templates();
     input.validate()?;
-    app::account(&principal)?;
-    let initial = InitialFiles::from_creation(&input);
+    let identity = app::account(&principal)?;
+    let hub = hub.is_some();
+    let initial = InitialFiles::from_creation(&input, hub);
     let worker = Arc::clone(&server);
     let account = principal.clone();
     let prepare = move |cancel: tokio_util::sync::CancellationToken| async move {
         let cells = worker.cells().ok_or(app::Error::CellUnavailable)?;
         let address = Address::Organization(organization);
+        let owner = organization_owner_name(&worker, organization, actor).await?;
+        // Resume the original policy ticket before authorizing again. The
+        // ticket fixes the branch and creator grant across owner handoffs.
+        if hub
+            && let Some(request_id) = worker
+                .catalog()
+                .ok_or(app::Error::CellUnavailable)?
+                .pending_organization_hub_creation(
+                    organization,
+                    &owner,
+                    &input,
+                    &MembershipActor {
+                        issuer: identity.issuer,
+                        subject: identity.subject,
+                    },
+                )
+                .await
+                .map_err(|source| app::Error::RepositorySetup(Box::new(source.into())))?
+        {
+            input.request_id = request_id;
+        }
         let intent = Creation {
             actor,
             request_id: input.request_id,
@@ -670,7 +693,6 @@ async fn create_organization(
         if cancel.is_cancelled() {
             return Err(app::Error::MergeBusy);
         }
-        let owner = organization_owner_name(&worker, organization, actor).await?;
         let record = reserve(
             &worker,
             &account,
@@ -680,6 +702,7 @@ async fn create_organization(
             },
             grant_creator,
             input,
+            hub,
         )
         .await?;
         if record.application == RepositoryApplicationState::EmptyCellPending
@@ -709,9 +732,14 @@ async fn create_organization(
     Ok(response)
 }
 
+/// In-process marker for the Hub's initial large-file attributes.
+#[derive(Clone)]
+pub(crate) struct HubInitialAttributes;
+
 #[derive(Clone)]
 struct InitialFiles {
     add_readme: bool,
+    hub_attributes: bool,
     gitignore_template: Option<String>,
     license_template: Option<String>,
     repo_name: String,
@@ -719,9 +747,10 @@ struct InitialFiles {
 }
 
 impl InitialFiles {
-    fn from_creation(input: &BrowserCreation) -> Self {
+    fn from_creation(input: &BrowserCreation, hub_attributes: bool) -> Self {
         Self {
             add_readme: input.add_readme,
+            hub_attributes,
             gitignore_template: input.gitignore_template.clone(),
             license_template: input.license_template.clone(),
             repo_name: input.name.clone(),
@@ -730,7 +759,10 @@ impl InitialFiles {
     }
 
     fn is_empty(&self) -> bool {
-        !self.add_readme && self.gitignore_template.is_none() && self.license_template.is_none()
+        !self.add_readme
+            && !self.hub_attributes
+            && self.gitignore_template.is_none()
+            && self.license_template.is_none()
     }
 }
 
@@ -781,6 +813,7 @@ impl BrowserCreation {
 async fn create(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
+    hub: Option<Extension<HubInitialAttributes>>,
     Json(mut input): Json<BrowserCreation>,
 ) -> app::Result<(StatusCode, Json<CreatedRepository>)> {
     let identity = app::account(&principal)?;
@@ -797,7 +830,8 @@ async fn create(
             "Choose a visibility available for this account",
         ));
     }
-    let initial = InitialFiles::from_creation(&input);
+    let hub = hub.is_some();
+    let initial = InitialFiles::from_creation(&input, hub);
     let destination = if principal.is_local() {
         BrowserNamespace::Personal(owner)
     } else {
@@ -809,7 +843,7 @@ async fn create(
             },
         }
     };
-    let record = reserve(&server, &principal, destination, true, input).await?;
+    let record = reserve(&server, &principal, destination, true, input, hub).await?;
     publish(
         &server,
         &principal,
@@ -826,6 +860,7 @@ async fn reserve(
     namespace: BrowserNamespace,
     grant_creator: bool,
     input: BrowserCreation,
+    hub: bool,
 ) -> app::Result<CatalogRecord> {
     let actor = app::actor(principal)?;
     let catalog = server.catalog().ok_or(app::Error::CellUnavailable)?;
@@ -847,6 +882,7 @@ async fn reserve(
                 subject: actor.subject,
             },
             members,
+            hub,
         )
         .await
         .map_err(|error| match error {
@@ -855,12 +891,36 @@ async fn reserve(
         })
 }
 
+/// Completes an authorized Hub creation against the current repository UUID.
+pub(crate) async fn initialize_hub_repository(
+    server: &Arc<Server>,
+    principal: &Principal,
+    repository: &crate::repository::Repository,
+) -> app::Result<()> {
+    let initial = InitialFiles {
+        hub_attributes: true,
+        add_readme: false,
+        gitignore_template: None,
+        license_template: None,
+        repo_name: repository.config.name.clone(),
+        description: String::new(),
+    };
+    publish_initial_commit(
+        server,
+        principal,
+        principal,
+        repository,
+        &repository.config.default_branch,
+        &initial,
+    )
+    .await
+}
+
 async fn publish_initial_commit(
     server: &Arc<Server>,
     principal: &Principal,
     authorized: &Principal,
     repository: &crate::repository::Repository,
-    record: &CatalogRecord,
     default_branch: &str,
     initial: &InitialFiles,
 ) -> app::Result<()> {
@@ -884,18 +944,24 @@ async fn publish_initial_commit(
         .unwrap_or_default()
         .as_secs();
     let year = crate::git::templates::utc_year(seconds);
-    let holder = if record.organization.is_some() {
-        record.owner.clone()
+    let holder = if repository.organization.is_some() {
+        repository.config.owner.clone()
     } else {
         let name = actor.name.trim();
         if name.is_empty() {
-            record.owner.clone()
+            repository.config.owner.clone()
         } else {
             name.to_owned()
         }
     };
 
     let mut owned_files = Vec::new();
+    if initial.hub_attributes {
+        owned_files.push((
+            ".gitattributes",
+            crate::huggingface::INITIAL_ATTRIBUTES.as_bytes().to_vec(),
+        ));
+    }
     if initial.add_readme {
         owned_files.push((
             "README.md",
@@ -922,7 +988,10 @@ async fn publish_initial_commit(
     crate::git::receive::publish_objects(
         Arc::clone(server),
         principal.clone(),
-        (record.owner.clone(), record.name.clone()),
+        (
+            repository.config.owner.clone(),
+            repository.config.name.clone(),
+        ),
         crab_git::receive_plan::RefUpdate {
             name: format!("refs/heads/{default_branch}"),
             old: None,
@@ -981,7 +1050,6 @@ async fn publish(
         principal,
         &current.principal,
         &repository,
-        &result,
         &default_branch,
         &initial,
     )
@@ -1055,6 +1123,7 @@ mod tests {
                     name: "Alice".into(),
                     access: RepositoryAccess::Admin,
                 }],
+                false,
             )
             .await
             .unwrap();
