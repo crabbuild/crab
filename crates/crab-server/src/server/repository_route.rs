@@ -84,7 +84,13 @@ pub(crate) async fn renamed(
         server
             .install_catalog(document.as_ref().clone())
             .await
-            .map_err(|error| Error::RepositorySetup(Box::new(error)))?;
+            .map_err(|error| match error {
+                crate::Error::CellVerification {
+                    repository,
+                    source: crate::cells::Error::NotInitialized,
+                } if repository == destination.id => Error::NotFound,
+                error => Error::RepositorySetup(Box::new(error)),
+            })?;
         let Some(active) = server.repositories.by_id(destination.id) else {
             return Ok(None);
         };

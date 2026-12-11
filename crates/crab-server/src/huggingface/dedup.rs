@@ -161,11 +161,10 @@ impl Dedup {
                 .ok()?
                 .ok()?;
         }
-        let found = match &*slot.borrow() {
+        match &*slot.borrow() {
             Build::Ready(index) => Some(Arc::clone(index)),
             Build::Pending | Build::Unavailable => None,
-        };
-        found
+        }
     }
 }
 

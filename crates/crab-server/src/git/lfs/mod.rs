@@ -685,7 +685,7 @@ pub(crate) async fn upload_object(
                 .filter(|current| current.id == entry.id)
                 .ok_or(Error::NotFound)?;
             if let Some(token) = principal.personal_token() {
-                let auth = worker_server.auth.as_ref().ok_or(Error::Forbidden)?;
+                let auth = worker_server.auth.as_ref().ok_or(Error::NotFound)?;
                 let (id, _) = token.grant_identity();
                 if auth
                     .personal_token_grant(id)
@@ -695,7 +695,7 @@ pub(crate) async fn upload_object(
                     })?
                     .is_none()
                 {
-                    return Err(Error::Forbidden);
+                    return Err(Error::NotFound);
                 }
             }
             ensure_active(&worker_server, &principal, &entry).await?;

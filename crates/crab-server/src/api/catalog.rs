@@ -638,6 +638,7 @@ async fn create_organization(
     let worker = Arc::clone(&server);
     let account = principal.clone();
     let prepare = move |cancel: tokio_util::sync::CancellationToken| async move {
+        ensure_can_create(&worker, organization, actor).await?;
         let cells = worker.cells().ok_or(app::Error::CellUnavailable)?;
         let address = Address::Organization(organization);
         let owner = organization_owner_name(&worker, organization, actor).await?;
