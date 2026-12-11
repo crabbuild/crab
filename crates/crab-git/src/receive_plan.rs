@@ -63,6 +63,21 @@ pub trait GraphSource {
     fn inspect_visible_tip(&self, _oid: &ObjectId) -> bool {
         false
     }
+
+    /// Optional caller-owned policy for a rooted tree in newly published commits.
+    fn subtree(&mut self) -> Option<&mut SubtreeObserver> {
+        None
+    }
+}
+
+type VisitSubtreeFile =
+    dyn FnMut(&[u8], ObjectId, &[u8]) -> std::result::Result<(), SourceError> + Send;
+
+/// Inspects bounded regular files under one root entry before Git publication.
+pub struct SubtreeObserver {
+    pub root: &'static [u8],
+    pub max_file_bytes: usize,
+    pub visit: Box<VisitSubtreeFile>,
 }
 
 /// A recognized pointer whose backing content needs separate publication proof.
@@ -161,6 +176,11 @@ pub enum ReceivePlanError {
     #[error("repository object lookup failed for {oid}")]
     Source {
         oid: ObjectId,
+        #[source]
+        source: SourceError,
+    },
+    #[error("repository subtree validation failed: {source}")]
+    Subtree {
         #[source]
         source: SourceError,
     },
@@ -313,6 +333,7 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
     let mut peeled = BTreeMap::new();
     let mut linear_history = BTreeMap::new();
     let mut rewritten_refs = BTreeSet::new();
+    let mut inspected_trees = HashSet::new();
     for update in updates {
         let Some(new) = update.new else { continue };
         let rule = policy(&update.name);
@@ -352,6 +373,10 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
         if current != new {
             peeled.insert(update.name.clone(), current);
         }
+        if validator.source.subtree().is_some() && validator.load(current)?.kind == Kind::Commit {
+            let tree = validator.commit_tree(current)?;
+            validator.inspect_subtree(tree, &mut inspected_trees)?;
+        }
         if rule.inspect_linear_history {
             linear_history.insert(
                 update.name.clone(),
@@ -359,7 +384,8 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
             );
         }
     }
-    let changed_path_hashes = validator.changed_path_hashes(updates, &rewritten_refs)?;
+    let changed_path_hashes =
+        validator.changed_path_hashes(updates, &rewritten_refs, &mut inspected_trees)?;
     Ok(ValidatedRefUpdates {
         refs,
         peeled,

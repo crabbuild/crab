@@ -10,15 +10,17 @@
 //! sign with an account's S3 access key, so the catalog serves only with
 //! `[s3]`. `crab/docs/architecture/iceberg-tables.md` records the design.
 //!
-//! This is a preview. Commits carry no idempotency keys, one server process
-//! serializes a branch's catalog commits, nothing removes unreferenced table
-//! files, and table storage accepts single-request uploads only.
+//! Keyed commits recover through the Repository Cell and the native publication
+//! receipt. The S3 listener supports single-request and multipart uploads.
+//! Table files remain immutable and the preview does not collect orphans.
 
 mod commit;
+mod dependencies;
 mod error;
 mod handlers;
 mod metadata;
 mod names;
+mod replay;
 pub(crate) mod tree;
 
 use std::{
@@ -38,6 +40,7 @@ use crab_remote_git::{
     EntryKind, Error as ReadError, GitPath, OperationContext, OperationKind, RemoteGitRepository,
     RemoteGitSnapshot, Revision, TreeEntry,
 };
+use crab_storage::{Store, StoreLayout};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -208,6 +211,9 @@ pub(crate) async fn authenticate(
             }
             error => CatalogError::NotAuthorized(error.to_string()),
         })?;
+    if let Some(key) = replay::Key::read(request, &bytes)? {
+        request.extensions_mut().insert(key);
+    }
     *request.body_mut() = axum::body::Body::from(bytes);
     Ok(principal)
 }
@@ -401,7 +407,7 @@ impl Catalog {
     }
 
     async fn metadata(&self, pointer: &Pointer) -> Result<TableMetadata, CatalogError> {
-        read_metadata(&self.repository, pointer).await
+        read_metadata(self.repository.id, &self.repository.layout, pointer).await
     }
 }
 
@@ -616,7 +622,8 @@ fn file_name(entry: &TreeEntry) -> &str {
 
 /// Reads and checks the metadata file a pointer names.
 async fn read_metadata(
-    repository: &Repository,
+    repository: Uuid,
+    layout: &StoreLayout<Store>,
     pointer: &Pointer,
 ) -> Result<TableMetadata, CatalogError> {
     let unavailable = |reason: &str| {
@@ -626,11 +633,11 @@ async fn read_metadata(
         ))
     };
     let key = pointer
-        .metadata_key(repository.id)
+        .metadata_key(repository)
         .ok_or_else(|| unavailable("it is outside this repository's table storage"))?;
-    let (bytes, _) = repository
-        .store
-        .get_with_etag_bounded(&repository.layout.table_path(&key), MAX_METADATA_BYTES)
+    let (bytes, _) = layout
+        .store()
+        .get_with_etag_bounded(&layout.table_path(&key), MAX_METADATA_BYTES)
         .await
         .map_err(|error| match error {
             crab_storage::StorageError::NotFound { .. } => unavailable("it does not exist"),
@@ -643,6 +650,43 @@ async fn read_metadata(
     Ok(metadata)
 }
 
+/// Verifies the reserved catalog tree before a native ref mutation becomes visible.
+pub(crate) fn publication_observer(
+    repository: &Repository,
+) -> crab_git::receive_plan::SubtreeObserver {
+    let runtime = tokio::runtime::Handle::current();
+    let layout = repository.layout.clone();
+    let repository_id = repository.id;
+    let mut verified = std::collections::HashSet::new();
+    crab_git::receive_plan::SubtreeObserver {
+        root: tree::ROOT.as_bytes(),
+        max_file_bytes: MAX_BODY_BYTES,
+        visit: Box::new(move |path, oid, data| {
+            let path = std::str::from_utf8(path)?;
+            let (namespace, file) = path
+                .strip_prefix(".iceberg/")
+                .and_then(|path| path.rsplit_once('/'))
+                .ok_or_else(|| CatalogError::BadRequest("Missing Iceberg namespace".into()))?;
+            let namespace = Namespace::new(namespace.split('/').map(str::to_owned).collect())?;
+            if file == tree::MARKER {
+                Marker::parse(path, data)?;
+                return Ok(());
+            }
+            let table = tree::table_file_name(file)
+                .ok_or_else(|| CatalogError::BadRequest("Invalid Iceberg pointer file".into()))?;
+            TableName::new(namespace, table)?;
+            if verified.insert(oid) {
+                let pointer = Pointer::parse(repository_id, path, data)?;
+                runtime.block_on(async {
+                    let metadata = read_metadata(repository_id, &layout, &pointer).await?;
+                    dependencies::verify(repository_id, &layout, &metadata).await
+                })?;
+            }
+            Ok(())
+        }),
+    }
+}
+
 /// Writes a new metadata file. Its name is new to every commit, so the write
 /// is create-only; a retry of the same bytes succeeds.
 async fn write_metadata(
@@ -653,12 +697,15 @@ async fn write_metadata(
     let key = tree::storage_key(repository.id, location).ok_or_else(|| {
         CatalogError::Internal("A metadata location is outside table storage".to_owned())
     })?;
+    let bytes = metadata.to_bytes()?;
+    if bytes.len() as u64 > MAX_METADATA_BYTES {
+        return Err(CatalogError::BadRequest(
+            "Iceberg metadata exceeds 50 MiB".into(),
+        ));
+    }
     repository
         .store
-        .put_if_absent(
-            &repository.layout.table_path(&key),
-            Bytes::from(metadata.to_bytes()?),
-        )
+        .put_if_absent(&repository.layout.table_path(&key), Bytes::from(bytes))
         .await
         .map_err(storage_failure)?;
     Ok(())

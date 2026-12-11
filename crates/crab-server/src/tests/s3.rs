@@ -103,7 +103,7 @@ pub(crate) fn signed_with(
     key: &Key,
     headers: &[(&str, &str)],
 ) -> reqwest::RequestBuilder {
-    sign(h, "s3", method, url, body, key, headers)
+    signed_client(&h.http, "s3", method, url, body, key, headers)
 }
 
 /// A request signed for another service, such as `execute-api`, as the
@@ -116,11 +116,11 @@ pub(crate) fn signed_for(
     body: &[u8],
     key: &Key,
 ) -> reqwest::RequestBuilder {
-    sign(h, service, method, url, body, key, &[])
+    signed_client(&h.http, service, method, url, body, key, &[])
 }
 
-fn sign(
-    h: &Harness,
+pub(crate) fn signed_client(
+    client: &reqwest::Client,
     service: &str,
     method: Method,
     url: &str,
@@ -187,8 +187,7 @@ fn sign(
         |key, part| hmac(&key, part),
     );
     let signature = hex(&hmac(&signing_key, &string_to_sign));
-    let mut request = h
-        .http
+    let mut request = client
         .request(method, url.as_str())
         .header("x-amz-date", amz_date)
         .header("x-amz-content-sha256", payload);

@@ -798,6 +798,21 @@ async fn sweep_once(server: &Server) -> S3Result<()> {
             uploads.delete(&upload).await?;
         }
     }
+    for repository in server.repositories.values() {
+        let prefix = repository.layout.table_upload_prefix();
+        if let Some(objects) = repository
+            .store
+            .list_prefix_bounded(&prefix, 10_000)
+            .await
+            .map_err(storage_error)?
+        {
+            for object in objects {
+                if object.last_modified.timestamp() < cutoff as i64 {
+                    remove(&repository.store, &object.location).await?;
+                }
+            }
+        }
+    }
     Ok(())
 }
 

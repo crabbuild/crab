@@ -34,6 +34,7 @@ impl<R: Received, S: GraphSource, C: Fn() -> bool> Validator<'_, R, S, C> {
         &mut self,
         updates: &[RefUpdate],
         rewritten_refs: &BTreeSet<String>,
+        inspected_trees: &mut HashSet<ObjectId>,
     ) -> Result<BTreeSet<[u8; 32]>> {
         let mut paths = BTreeSet::new();
         let mut pending = Vec::new();
@@ -104,6 +105,7 @@ impl<R: Received, S: GraphSource, C: Fn() -> bool> Validator<'_, R, S, C> {
                     reason: "commit has no tree",
                 })?
                 .0;
+            self.inspect_subtree(tree, inspected_trees)?;
             let parents = node
                 .links
                 .iter()
@@ -127,7 +129,7 @@ impl<R: Received, S: GraphSource, C: Fn() -> bool> Validator<'_, R, S, C> {
         Ok(paths)
     }
 
-    fn commit_tree(&mut self, oid: ObjectId) -> Result<ObjectId> {
+    pub(super) fn commit_tree(&mut self, oid: ObjectId) -> Result<ObjectId> {
         let node = self.load(oid)?;
         if node.kind != Kind::Commit {
             return Err(ReceivePlanError::Kind {
@@ -143,6 +145,76 @@ impl<R: Received, S: GraphSource, C: Fn() -> bool> Validator<'_, R, S, C> {
                 oid,
                 reason: "commit has no tree",
             })
+    }
+
+    pub(super) fn inspect_subtree(
+        &mut self,
+        tree: ObjectId,
+        seen: &mut HashSet<ObjectId>,
+    ) -> Result<()> {
+        let Some(observer) = self.source.subtree() else {
+            return Ok(());
+        };
+        let root = observer.root;
+        let maximum = observer.max_file_bytes;
+        let Some(root_entry) = self
+            .load(tree)?
+            .tree
+            .into_iter()
+            .find(|entry| entry.name == root)
+        else {
+            return Ok(());
+        };
+        let invalid = |oid| ReceivePlanError::Invalid {
+            oid,
+            reason: "reserved subtree must contain regular blobs",
+        };
+        if !is_tree(&root_entry) {
+            return Err(invalid(root_entry.oid));
+        }
+        if !seen.insert(root_entry.oid) {
+            return Ok(());
+        }
+        let mut pending = vec![(root_entry.oid, root.to_vec())];
+        while let Some((tree, prefix)) = pending.pop() {
+            self.step()?;
+            for entry in self.tree_entries(Some(tree))?.into_values() {
+                self.step()?;
+                let mut path = prefix.clone();
+                path.push(b'/');
+                path.extend_from_slice(&entry.name);
+                if is_tree(&entry) {
+                    pending.push((entry.oid, path));
+                    continue;
+                }
+                let oid = entry.oid;
+                if entry.mode != 0o100644
+                    || self.incoming.size(&oid).is_some_and(|size| size > maximum)
+                {
+                    return Err(invalid(oid));
+                }
+                let object = match self.incoming.load(&oid)?.map(ReceivedObject::into_inner) {
+                    Some(received::Inner::Bytes(object)) => object,
+                    Some(received::Inner::Verified { .. }) | None => self
+                        .source
+                        .read(&oid)
+                        .map_err(|source| ReceivePlanError::Source { oid, source })?
+                        .ok_or(ReceivePlanError::Invalid {
+                            oid,
+                            reason: "reserved subtree blob requires content for validation",
+                        })?,
+                };
+                if object.kind != Kind::Blob || object.data.len() > maximum {
+                    return Err(invalid(oid));
+                }
+                let Some(observer) = self.source.subtree() else {
+                    return Err(ReceivePlanError::Cancelled);
+                };
+                (observer.visit)(&path, oid, &object.data)
+                    .map_err(|source| ReceivePlanError::Subtree { source })?;
+            }
+        }
+        Ok(())
     }
 
     fn collect_tree_changes(

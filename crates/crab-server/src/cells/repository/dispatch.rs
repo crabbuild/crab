@@ -35,6 +35,7 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == file_commands::Prepare::ID
         || id == file_commands::Reserve::ID
         || id == file_commands::Freeze::ID
+        || id == file_commands::FreezeIceberg::ID
         || id == git_publication::Decide::ID
         || id == git_publication::Finish::ID;
     // Check reports and Git push attribution have independent storage. They
@@ -328,6 +329,9 @@ pub(in crate::cells) fn dispatch_mutation(
         file_commands::Prepare::ID => invoke_mutation::<file_commands::Prepare>(context, input),
         file_commands::Reserve::ID => invoke_mutation::<file_commands::Reserve>(context, input),
         file_commands::Freeze::ID => invoke_mutation::<file_commands::Freeze>(context, input),
+        file_commands::FreezeIceberg::ID => {
+            invoke_mutation::<file_commands::FreezeIceberg>(context, input)
+        }
         deploy_tokens::PrepareAudit::ID => {
             invoke_mutation::<deploy_tokens::PrepareAudit>(context, input)
         }

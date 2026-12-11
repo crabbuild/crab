@@ -72,6 +72,7 @@ pub(in crate::cells) fn initialize(
             | (file_commands::Prepare::ID, true)
             | (file_commands::Reserve::ID, true)
             | (file_commands::Freeze::ID, true)
+            | (file_commands::FreezeIceberg::ID, true)
             | (dataset_jobs::Get::ID, false)
             | (dataset_jobs::Due::ID, false)
             | (dataset_jobs::Checkpoints::ID, false)

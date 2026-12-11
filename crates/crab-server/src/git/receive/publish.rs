@@ -31,6 +31,7 @@ use crate::{
 };
 
 pub(super) const TTL: Duration = Duration::from_secs(300);
+const ICEBERG_LEASE_TTL: Duration = Duration::from_secs(30);
 const MAX_ACTIVE_LFS_LOCKS: usize = 10_000;
 const MAX_IMPORT_REF_UPDATES: usize = 100_000;
 const MAX_IMPORT_COMMAND_BYTES: usize = 32 * 1024 * 1024;
@@ -92,6 +93,19 @@ pub(super) enum Publication {
 }
 
 impl Publication {
+    fn lease_ttl(&self) -> Duration {
+        match self {
+            // Keyed catalog clients replay after owner loss. Live publishers
+            // renew these leases, so recovery can use a shorter expiry.
+            Self::FileCommand(file)
+                if file.binding.kind == crate::cells::repository::file_commands::Kind::Iceberg =>
+            {
+                ICEBERG_LEASE_TTL
+            }
+            _ => TTL,
+        }
+    }
+
     fn plan_id(&self) -> Option<String> {
         match self {
             Self::NativePush => None,
@@ -651,12 +665,13 @@ async fn run_request(
     };
     let entry = entry.as_ref();
     let request = &request;
+    let lease_ttl = input.publication.lease_ttl();
     let publish_destination = |cancel: CancellationToken| async move {
         crab_remote::publication::with_leases(
             &entry.store,
             &entry.layout,
             names,
-            TTL,
+            lease_ttl,
             &cancel,
             move |writers, cancel| async move {
                 let run = |cancel| async move {
@@ -726,7 +741,7 @@ async fn run_request(
                 &entry.store,
                 &entry.layout,
                 &plan_id,
-                TTL,
+                lease_ttl,
                 cancel,
                 publish,
             )
@@ -1203,7 +1218,7 @@ async fn publish_attempt(
         ) => [update.name.clone()].into(),
         _ => Default::default(),
     };
-    let options = validate::options(
+    let mut options = validate::options(
         entry.layout.clone(),
         default_branch,
         max_ref_updates,
@@ -1211,6 +1226,7 @@ async fn publish_attempt(
         inspect_visible_tip,
         linear_refs,
     );
+    options.subtree = Some(crate::iceberg::publication_observer(entry));
     let closing_issues = Arc::new(Mutex::new((BTreeMap::new(), BTreeMap::new())));
     let observe_qualified = entry.organization.is_some()
         && current
@@ -1272,6 +1288,13 @@ async fn publish_attempt(
             let mut bytes = Vec::new();
             let unpack = matches!(error, ReceiveError::Pack(_)).then_some("incoming pack rejected");
             let reason = match &error {
+                ReceiveError::Graph(crab_git::receive_plan::ReceivePlanError::Subtree {
+                    source,
+                }) => {
+                    let message = source.to_string();
+                    receive_wire::report(&mut bytes, &request.updates, unpack, Some(&message))?;
+                    return Ok(bytes);
+                }
                 ReceiveError::Graph(crab_git::receive_plan::ReceivePlanError::Ref {
                     reason,
                     ..
@@ -1368,7 +1391,7 @@ async fn publish_attempt(
             &entry.store,
             &entry.layout,
             LFS_LOCKS_RESOURCE,
-            TTL,
+            input.publication.lease_ttl(),
             cancel,
             move |lease_cancel| async move {
                 check_cancelled(&lease_cancel)?;
@@ -1687,6 +1710,7 @@ async fn commit_prepared(
     };
     // The policy and LFS leases nest this callback. Boxing it leaves room
     // for object-store I/O on a default debug worker stack.
+    let lease_ttl = mutation.publication.lease_ttl();
     let commit = |cancel| {
         Box::pin(async move {
             commit_authorized(
@@ -1702,14 +1726,16 @@ async fn commit_prepared(
             server,
             settings::RulesetScope::Repository(entry),
             settings::RulesetScope::Repository(related),
+            lease_ttl,
             cancel,
             commit,
         )
         .await
     } else if checks_ruleset_policy {
-        settings::with_ruleset_lease(
+        settings::with_ruleset_lease_for(
             server,
             settings::RulesetScope::Repository(entry),
+            lease_ttl,
             cancel,
             commit,
         )
@@ -1963,10 +1989,11 @@ async fn commit_authorized(
         // cannot use an unproven publication to meet a review requirement.
         tracing::warn!(repository = %entry.id, ?error, "Git push attribution was not recorded");
     }
+    let lease_ttl = mutation.publication.lease_ttl();
     let outcome = if let Some(fence) = mutation.fence {
         let decide = fence.authorizer(server, entry, mutation.writers);
         let outcome = artifacts
-            .commit_authorized(plan_id, TTL, cancel, Some(decide.as_ref()))
+            .commit_authorized(plan_id, lease_ttl, cancel, Some(decide.as_ref()))
             .await;
         if matches!(
             &outcome,
@@ -1976,7 +2003,7 @@ async fn commit_authorized(
         }
         outcome
     } else {
-        artifacts.commit(plan_id, TTL, cancel).await
+        artifacts.commit(plan_id, lease_ttl, cancel).await
     }
     .map_err(validate::map_error)?;
     if let crab_remote::prepare::CapsuleCommitOutcome::Committed { transaction_id } = &outcome {

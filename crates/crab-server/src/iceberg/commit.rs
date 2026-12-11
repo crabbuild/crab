@@ -59,6 +59,7 @@ pub(super) enum Change {
     },
     /// Table commits that land together: one, or a transaction's.
     Commit(Vec<TableCommit>),
+    Transaction(Vec<TableCommit>),
     DropTable(TableName),
     Rename {
         source: TableName,
@@ -73,13 +74,14 @@ pub(super) struct TableCommit {
 }
 
 /// A table at one metadata file.
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub(super) struct Loaded {
     pub(super) location: String,
     pub(super) metadata: TableMetadata,
 }
 
 /// What a published change produced.
+#[derive(serde::Deserialize, serde::Serialize)]
 pub(super) enum Outcome {
     Namespace(BTreeMap<String, String>),
     Properties {
@@ -88,6 +90,7 @@ pub(super) enum Outcome {
         missing: Vec<String>,
     },
     Tables(Vec<Loaded>),
+    Staged(TableMetadata),
     Done,
 }
 
@@ -135,21 +138,25 @@ impl Edit {
 }
 
 /// A commit on `head` and the objects it adds.
-struct NewCommit {
-    head: ObjectId,
-    id: ObjectId,
-    objects: Vec<(Kind, Vec<u8>)>,
+pub(super) struct NewCommit {
+    pub(super) head: ObjectId,
+    pub(super) id: ObjectId,
+    pub(super) objects: Vec<(Kind, Vec<u8>)>,
 }
 
 /// A change's outcome, and its commit unless the change edits nothing.
-struct Built {
-    commit: Option<NewCommit>,
-    outcome: Outcome,
+pub(super) struct Built {
+    pub(super) commit: Option<NewCommit>,
+    pub(super) outcome: Outcome,
 }
 
 impl Catalog {
     /// Publishes `change` as one commit on the catalog's branch.
-    pub(super) async fn publish(&self, change: Change) -> Result<Outcome, CatalogError> {
+    pub(super) async fn publish(
+        &self,
+        change: Change,
+        replay: Option<super::replay::Key>,
+    ) -> Result<Outcome, CatalogError> {
         let branch = self.branch()?.to_owned();
         super::writable(&self.server, &self.principal, &self.repository).await?;
         let actor = crate::app::actor(&self.principal).map_err(|_| {
@@ -165,6 +172,16 @@ impl Catalog {
             self.repository.config.name.clone(),
         );
         let mut written = Written::default();
+        if let Some(replay) = replay {
+            return self
+                .publish_replayable(
+                    replay,
+                    &branch,
+                    &actor,
+                    self.build(&branch, &change, &actor, &mut written),
+                )
+                .await;
+        }
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -366,7 +383,7 @@ impl Catalog {
                     format!("Create Iceberg table {table}"),
                 ))
             }
-            Change::Commit(commits) => {
+            Change::Commit(commits) | Change::Transaction(commits) => {
                 let mut seen = BTreeSet::new();
                 let mut tables = Vec::with_capacity(commits.len());
                 let mut actions = Vec::with_capacity(commits.len());
@@ -384,7 +401,12 @@ impl Catalog {
                     tables.push(loaded);
                     actions.push((&commit.table, action));
                 }
-                Ok((edit, Outcome::Tables(tables), commit_message(&actions)))
+                let outcome = if matches!(change, Change::Transaction(_)) {
+                    Outcome::Done
+                } else {
+                    Outcome::Tables(tables)
+                };
+                Ok((edit, outcome, commit_message(&actions)))
             }
             Change::DropTable(table) => {
                 let path = tree::pointer_path(table);
@@ -516,11 +538,6 @@ impl Catalog {
             }
             None => tree::next_metadata_location(repository, metadata.table_uuid, None),
         };
-        // A snapshot's manifest list must be in table storage before
-        // metadata that names it publishes.
-        for snapshot in &built.added {
-            self.require_stored(&snapshot.manifest_list).await?;
-        }
         write_metadata(&self.repository, &location, &metadata).await?;
         let action = match (&previous, built.added.as_slice()) {
             (None, _) => Action::Created,
@@ -539,25 +556,6 @@ impl Catalog {
             Pointer::new(loaded.metadata.table_uuid, loaded.location.clone()).to_bytes()?,
         )?;
         Ok((loaded, action))
-    }
-
-    async fn require_stored(&self, location: &str) -> Result<(), CatalogError> {
-        let missing = || {
-            CatalogError::BadRequest(format!(
-                "{location} is not in this repository's table storage; upload it first"
-            ))
-        };
-        let key = tree::storage_key(self.repository.id, location).ok_or_else(missing)?;
-        match self
-            .repository
-            .store
-            .head(&self.repository.layout.table_path(&key))
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(crab_storage::StorageError::NotFound { .. }) => Err(missing()),
-            Err(error) => Err(super::storage_failure(error)),
-        }
     }
 }
 
@@ -626,7 +624,7 @@ fn unpublished(error: CatalogError) -> CatalogError {
 
 /// The catalog's answer to a refused or failed publication. Refusals
 /// published nothing; any other failure leaves the commit's state unknown.
-fn publication_failure(error: &ReceiveError) -> CatalogError {
+pub(super) fn publication_failure(error: &ReceiveError) -> CatalogError {
     use crab_git::receive_plan::ReceivePlanError;
     let refused = |message: &str| CatalogError::Forbidden(message.to_owned());
     match error {
@@ -637,14 +635,26 @@ fn publication_failure(error: &ReceiveError) -> CatalogError {
         ReceiveError::Archived => refused("This repository is archived and read-only"),
         ReceiveError::Locked => refused("A path in this commit is locked by another user"),
         ReceiveError::RefRule(message) => refused(message),
+        ReceiveError::Graph(ReceivePlanError::Subtree { source }) => {
+            match source.downcast_ref::<CatalogError>() {
+                Some(error) if !error.replayable() => {
+                    CatalogError::Unavailable("Table storage is temporarily unavailable".into())
+                }
+                _ => CatalogError::BadRequest(source.to_string()),
+            }
+        }
         ReceiveError::Graph(ReceivePlanError::Namespace(_))
         | ReceiveError::Write(crab_write::WriteError::Namespace(_)) => {
             CatalogError::BadRequest("The branch name conflicts with another branch".to_owned())
         }
         ReceiveError::TooLarge => CatalogError::BadRequest("The commit is too large".to_owned()),
         ReceiveError::Busy | ReceiveError::Staging(crate::local_disk::Error::Busy(_)) => {
-            CatalogError::CommitFailed("Git writes are busy; retry shortly".to_owned())
+            CatalogError::Unavailable("Git writes are busy; retry shortly".to_owned())
         }
+        ReceiveError::Coordination(
+            crab_coordination::CoordinationError::PushLockHeld { .. }
+            | crab_coordination::CoordinationError::GcFenceHeld { .. },
+        ) => CatalogError::Unavailable("Git publication is recovering; retry shortly".into()),
         error if error.branch_moved() => CatalogError::CommitFailed(
             "Concurrent writes kept moving the branch; reload the table and retry".to_owned(),
         ),

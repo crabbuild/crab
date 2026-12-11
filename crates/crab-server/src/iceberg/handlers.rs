@@ -26,6 +26,7 @@ use super::{
     commit::{Change, Loaded, Outcome, TableCommit},
     metadata::{CreateTable, Requirement, TableMetadata, Update},
     names::{self, Namespace, TableName},
+    replay::{Key, LIFETIME},
     tree,
 };
 use crate::{auth::Principal, server::Server};
@@ -152,6 +153,7 @@ pub(super) async fn config(
         "defaults": defaults,
         "overrides": {"prefix": names::prefix(repository.id, &reference)},
         "endpoints": ENDPOINTS,
+        "idempotency-key-lifetime": LIFETIME,
     }))
     .into_response())
 }
@@ -197,6 +199,7 @@ struct CreateNamespaceRequest {
 pub(super) async fn create_namespace(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
+    key: Option<Extension<Key>>,
     Path(prefix): Path<String>,
     body: Bytes,
 ) -> Answer {
@@ -205,10 +208,13 @@ pub(super) async fn create_namespace(
     let namespace = Namespace::new(request.namespace)?;
     let catalog = Catalog::open(server, &principal, &prefix).await?;
     let outcome = catalog
-        .publish(Change::CreateNamespace {
-            namespace: namespace.clone(),
-            properties: request.properties,
-        })
+        .publish(
+            Change::CreateNamespace {
+                namespace: namespace.clone(),
+                properties: request.properties,
+            },
+            key.map(|Extension(key)| key),
+        )
         .await?;
     let Outcome::Namespace(properties) = outcome else {
         return Err(unexpected());
@@ -254,12 +260,18 @@ pub(super) async fn namespace_exists(
 pub(super) async fn drop_namespace(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
+    key: Option<Extension<Key>>,
     Path((prefix, namespace)): Path<(String, String)>,
 ) -> Answer {
     let _permit = server.iceberg.admit()?;
     let namespace = Namespace::from_path(&namespace)?;
     let catalog = Catalog::open(server, &principal, &prefix).await?;
-    catalog.publish(Change::DropNamespace(namespace)).await?;
+    catalog
+        .publish(
+            Change::DropNamespace(namespace),
+            key.map(|Extension(key)| key),
+        )
+        .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -274,6 +286,7 @@ struct UpdateNamespaceRequest {
 pub(super) async fn update_namespace(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
+    key: Option<Extension<Key>>,
     Path((prefix, namespace)): Path<(String, String)>,
     body: Bytes,
 ) -> Answer {
@@ -282,11 +295,14 @@ pub(super) async fn update_namespace(
     let namespace = Namespace::from_path(&namespace)?;
     let catalog = Catalog::open(server, &principal, &prefix).await?;
     let outcome = catalog
-        .publish(Change::UpdateNamespace {
-            namespace,
-            removals: request.removals,
-            updates: request.updates,
-        })
+        .publish(
+            Change::UpdateNamespace {
+                namespace,
+                removals: request.removals,
+                updates: request.updates,
+            },
+            key.map(|Extension(key)| key),
+        )
         .await?;
     let Outcome::Properties {
         updated,
@@ -324,6 +340,7 @@ pub(super) async fn list_tables(
 pub(super) async fn create_table(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
+    key: Option<Extension<Key>>,
     Path((prefix, namespace)): Path<(String, String)>,
     body: Bytes,
 ) -> Answer {
@@ -332,13 +349,36 @@ pub(super) async fn create_table(
     let table = TableName::new(Namespace::from_path(&namespace)?, &request.name)?;
     let catalog = Catalog::open(server, &principal, &prefix).await?;
     if request.stage_create {
-        return stage_create(&catalog, &table, &request).await;
+        let metadata = if let Some(Extension(key)) = key {
+            let branch = catalog.branch()?.to_owned();
+            super::writable(&catalog.server, &catalog.principal, &catalog.repository).await?;
+            let actor = crate::app::actor(&catalog.principal).map_err(super::app_failure)?;
+            let outcome = catalog
+                .publish_replayable(key, &branch, &actor, async {
+                    let metadata = stage_create(&catalog, &table, &request).await?;
+                    Ok(super::commit::Built {
+                        commit: None,
+                        outcome: Outcome::Staged(metadata),
+                    })
+                })
+                .await?;
+            let Outcome::Staged(metadata) = outcome else {
+                return Err(unexpected());
+            };
+            metadata
+        } else {
+            stage_create(&catalog, &table, &request).await?
+        };
+        return Ok(table_result(None, &metadata, true));
     }
     let outcome = catalog
-        .publish(Change::CreateTable {
-            table,
-            request: Box::new(request),
-        })
+        .publish(
+            Change::CreateTable {
+                table,
+                request: Box::new(request),
+            },
+            key.map(|Extension(key)| key),
+        )
         .await?;
     let loaded = single(outcome)?;
     Ok(table_result(Some(&loaded.location), &loaded.metadata, true))
@@ -347,7 +387,11 @@ pub(super) async fn create_table(
 /// A staged create stores nothing. It returns the metadata of a table at a
 /// new location; the engine writes its files there and lands the table with
 /// an `assert-create` commit.
-async fn stage_create(catalog: &Catalog, table: &TableName, request: &CreateTable) -> Answer {
+async fn stage_create(
+    catalog: &Catalog,
+    table: &TableName,
+    request: &CreateTable,
+) -> Result<TableMetadata, CatalogError> {
     catalog.branch()?;
     super::writable(&catalog.server, &catalog.principal, &catalog.repository).await?;
     let reader = catalog.read().await?;
@@ -362,9 +406,7 @@ async fn stage_create(catalog: &Catalog, table: &TableName, request: &CreateTabl
     }
     .await;
     reader.finish(checked).await?;
-    let metadata =
-        TableMetadata::create(catalog.repository.id, Uuid::now_v7(), request, now_ms()?)?;
-    Ok(table_result(None, &metadata, true))
+    TableMetadata::create(catalog.repository.id, Uuid::now_v7(), request, now_ms()?)
 }
 
 async fn table_pointer(
@@ -421,6 +463,7 @@ struct CommitTableRequest {
 pub(super) async fn commit_table(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
+    key: Option<Extension<Key>>,
     Path((prefix, namespace, name)): Path<(String, String, String)>,
     body: Bytes,
 ) -> Answer {
@@ -436,11 +479,14 @@ pub(super) async fn commit_table(
     }
     let catalog = Catalog::open(server, &principal, &prefix).await?;
     let outcome = catalog
-        .publish(Change::Commit(vec![TableCommit {
-            table,
-            requirements: request.requirements,
-            updates: request.updates,
-        }]))
+        .publish(
+            Change::Commit(vec![TableCommit {
+                table,
+                requirements: request.requirements,
+                updates: request.updates,
+            }]),
+            key.map(|Extension(key)| key),
+        )
         .await?;
     let loaded = single(outcome)?;
     Ok(table_result(
@@ -456,12 +502,15 @@ pub(super) async fn commit_table(
 pub(super) async fn drop_table(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
+    key: Option<Extension<Key>>,
     Path((prefix, namespace, name)): Path<(String, String, String)>,
 ) -> Answer {
     let _permit = server.iceberg.admit()?;
     let table = TableName::new(Namespace::from_path(&namespace)?, &name)?;
     let catalog = Catalog::open(server, &principal, &prefix).await?;
-    catalog.publish(Change::DropTable(table)).await?;
+    catalog
+        .publish(Change::DropTable(table), key.map(|Extension(key)| key))
+        .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -474,6 +523,7 @@ struct RenameRequest {
 pub(super) async fn rename_table(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
+    key: Option<Extension<Key>>,
     Path(prefix): Path<String>,
     body: Bytes,
 ) -> Answer {
@@ -484,7 +534,9 @@ pub(super) async fn rename_table(
         destination: request.destination.table()?,
     };
     let catalog = Catalog::open(server, &principal, &prefix).await?;
-    catalog.publish(change).await?;
+    catalog
+        .publish(change, key.map(|Extension(key)| key))
+        .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -498,6 +550,7 @@ struct TransactionRequest {
 pub(super) async fn commit_transaction(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
+    key: Option<Extension<Key>>,
     Path(prefix): Path<String>,
     body: Bytes,
 ) -> Answer {
@@ -523,6 +576,8 @@ pub(super) async fn commit_transaction(
         ));
     }
     let catalog = Catalog::open(server, &principal, &prefix).await?;
-    catalog.publish(Change::Commit(commits)).await?;
+    catalog
+        .publish(Change::Transaction(commits), key.map(|Extension(key)| key))
+        .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

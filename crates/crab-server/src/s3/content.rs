@@ -12,7 +12,7 @@ use std::{path::PathBuf, time::Duration};
 
 use bytes::Bytes;
 use crab_s3_gateway::protocol::{DEFAULT_GIT_BLOB_MAX_BYTES, Digester, Digests};
-use crab_storage::Store;
+use crab_storage::{StorageError, Store};
 use futures_util::{StreamExt, TryStreamExt};
 use object_store::path::Path as ObjectPath;
 use s3s::{S3Error, S3Result, dto::StreamingBlob, s3_error};
@@ -282,26 +282,98 @@ impl Content {
         self.xet.as_ref().map(|xet| xet.content.clone())
     }
 
-    /// The received bytes, read back from local staging or stored parts.
-    /// Callers bound the size, since this holds all of it in memory.
-    pub(super) async fn into_bytes(self) -> S3Result<Bytes> {
-        match self.source {
-            Source::Memory(bytes) => Ok(bytes),
-            Source::File { path, _staging } => tokio::fs::read(&path)
-                .await
-                .map(Bytes::from)
-                .map_err(io_error),
+    pub(super) async fn store_table(
+        self,
+        server: &Server,
+        repository: &Repository,
+        path: &ObjectPath,
+        hash: [u8; 32],
+    ) -> S3Result<()> {
+        let store = &repository.store;
+        let source = match self.source {
+            Source::Memory(bytes) => {
+                let existing = match store.create_strict(path, bytes).await {
+                    Ok(()) => false,
+                    Err(StorageError::StateConflict { .. }) => true,
+                    Err(error) => return Err(super::tables::storage_error(error)),
+                };
+                // A competing multipart object may be much larger than this PUT.
+                let verified = store.verify_bounded(path, &hash, self.size).await;
+                return match verified {
+                    Err(StorageError::CorruptObject { .. }) if existing => Err(s3_error!(
+                        PreconditionFailed,
+                        "Table files cannot be replaced"
+                    )),
+                    result => result.map(|_| ()).map_err(super::tables::storage_error),
+                };
+            }
             Source::Parts { store, paths } => {
-                let mut bytes = Vec::with_capacity(usize::try_from(self.size).unwrap_or(0));
+                let mut spool = Spool::create(server, self.size).await?;
                 let mut stream = std::pin::pin!(part_stream(*store, paths));
                 while let Some(chunk) = stream.next().await {
-                    let chunk =
-                        chunk.map_err(|_| s3_error!(InternalError, "A part could not be read"))?;
-                    bytes.extend_from_slice(&chunk);
+                    spool
+                        .write(&chunk.map_err(super::tables::storage_error)?)
+                        .await?;
                 }
-                Ok(Bytes::from(bytes))
+                spool.finish().await?
+            }
+            file @ Source::File { .. } => file,
+        };
+        let Source::File {
+            path: file,
+            _staging,
+        } = source
+        else {
+            return Err(s3_error!(InternalError));
+        };
+
+        // The verified multipart upload lands outside the public keyspace.
+        // Conditional promotion keeps readers and competing writers off partial bytes.
+        let staged = repository
+            .layout
+            .table_upload_prefix()
+            .join(uuid::Uuid::now_v7().simple().to_string());
+        let result = async {
+            store
+                .put_multipart_file_retry(
+                    &staged,
+                    &file,
+                    self.size,
+                    hash,
+                    16 * 1024 * 1024,
+                    &server.cancellation,
+                    None,
+                )
+                .await?;
+            store
+                .verify_size_and_hash(&staged, self.size, &hash)
+                .await?;
+            let exists = match store.copy_if_not_exists(&staged, path).await {
+                Ok(()) => false,
+                Err(StorageError::StateConflict { .. }) => true,
+                Err(error) => return Err(error),
+            };
+            if exists && store.head(path).await?.size != self.size {
+                return Err(StorageError::StateConflict {
+                    path: path.to_string(),
+                });
+            }
+            match store.verify_size_and_hash(path, self.size, &hash).await {
+                Err(StorageError::CorruptObject { .. }) if exists => {
+                    Err(StorageError::StateConflict {
+                        path: path.to_string(),
+                    })
+                }
+                result => result,
             }
         }
+        .await;
+        if let Err(error) = store.delete(&staged).await
+            && !matches!(error, StorageError::NotFound { .. })
+        {
+            tracing::warn!(?error, "Table upload staging cleanup failed");
+        }
+        result.map_err(super::tables::storage_error)
     }
 
     /// The Git LFS pointer naming this content.

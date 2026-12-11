@@ -22,9 +22,10 @@ What runs:
 
 - **Table storage** (`crates/crab-server/src/s3/tables.rs`). The bucket
   `<repository id>--tables` on the S3 listener holds keys
-  `<table uuid>/<path>`, stored at `StoreLayout::table_path`. Writes are
-  create-only, in one request or a multipart upload, and a file is at most
-  64 MiB: an identical retry succeeds and other bytes answer 412. Reads
+  `<table uuid>/<path>`, stored at `StoreLayout::table_path`. Writes of up to
+  5 GiB are create-only, in one request or a multipart upload. Large files
+  stream through bounded disk staging and are verified before conditional
+  promotion. An identical retry succeeds and different bytes answer 412. Reads
   support ranges and conditions, and `ListObjectsV2` lists keys. Deletes and
   copies are refused. Writes need a write-scoped key with write access to a
   repository that is neither archived nor a mirror.
@@ -36,8 +37,15 @@ What runs:
 - **Commits.** Each change publishes one Git commit on the warehouse branch
   through native publication, so a protected branch refuses it as it refuses
   a push. Tags and commit IDs are read-only warehouses. A requirement that
-  fails answers 409. A commit that loses a race to another writer of the
-  branch is rebuilt on the new head, up to four times.
+  fails answers 409. A commit without an idempotency key can rebuild on a new
+  head, up to four times. With an `Idempotency-Key`, a Repository Cell records
+  the exact attempt and the native publication receipt settles its outcome
+  across replica restarts. Keyed catalog publications renew 30-second leases
+  so another replica can recover when an owner stops renewing.
+- **Publication validation.** Git pushes, pull request merges, and catalog
+  changes share a guard over `.iceberg` pointers. It verifies that metadata,
+  manifest lists, manifests, live data and delete files, and statistics belong
+  to the target table and exist at the declared sizes where available.
 - **Metadata rules** (`crates/crab-server/src/iceberg/metadata/`). Format
   version 2 requirements and 21 update actions, in Crab code rather than
   `iceberg` 0.11; the [metadata engine decision](#decisions) stays open.
@@ -45,23 +53,18 @@ What runs:
 
 Not yet:
 
-- Idempotency keys. A retried commit whose response was lost is a new commit,
-  and it fails with 409 when the first one landed.
 - Branch turns hold within the owning server process only.
 - Cleanup. Unreferenced table files and superseded metadata stay in storage.
-- Files over 64 MiB. Completing a multipart upload reads its parts into
-  memory; the multipart path Milestone 1 compares is not chosen. Writers keep
-  `write.target-file-size-bytes` at or below 67108864.
-- Pull request table diffs, the merge check for pointers into another
-  repository's table storage, metrics, and audit events. A pointer into
-  another repository's storage, such as a fork's, makes its table unavailable
-  rather than readable.
+- Pull request table diffs, metrics, and audit events.
 - Format version 3, views, encryption keys, OAuth2, credential vending, and
   the S3 Tables control plane.
 
 `crates/crab-server/src/iceberg/tests.rs` covers the catalog through real
 listeners. `crates/crab-server/tests/demo_iceberg.py` runs the workflow with
-PyIceberg against a running server.
+PyIceberg against a running server. The architecture CI job runs the pinned
+Spark, PyIceberg, DuckDB, and Trino suite against two Crab processes backed by
+RustFS. GCS and Azure each need their own provider run before they can be
+qualified for tables.
 
 ## Decisions
 
@@ -73,7 +76,7 @@ path, the metadata engine dependency, and the rule changes listed under
 | --- | --- | --- |
 | Published state | The repository's Git ref is the only record of a published table version. One catalog commit publishes one Git commit. | Rulesets, protected branches, archive state, attribution, and webhooks apply as they do to a push. A tag pins code and tables together. |
 | Table files | Immutable objects in per-repository table storage, outside Git trees. Git holds one small pointer file per table. | Iceberg metadata stores absolute file locations, so a file's address must survive branches, renames, and transfers. Iceberg manifests already index data files, so Git trees need not grow with them. |
-| Data path | Engines read and write table files through Crab's S3 listener at a virtual address. Crab issues no credentials or signed URLs for the backing object store. | One address works over S3, GCS, and Azure backing stores and survives storage moves, and any engine that speaks S3 works with one key. The cost is that every table byte passes through a Crab server. The address is written into every manifest, so this choice is hard to reverse. Milestone 1 measures it before the catalog is built. |
+| Data path | Engines read and write table files through Crab's S3 listener at a virtual address. Crab issues no credentials or signed URLs for the backing object store. | The address can survive storage moves and lets an engine use one S3 key for tables. Each backing provider needs its own qualification. Every table byte passes through Crab Server, and every manifest records the virtual address. |
 | Catalog API | The Iceberg REST catalog at `/api/iceberg` on the server's public listener. | Spark, Trino, PyIceberg, and DuckDB all use it. S3 Tables and lakeFS both expose it. |
 | Credentials | One S3 access key signs catalog requests with SigV4 and signs table file requests. | Engines need an S3 key for table files anyway, and S3 keys have read and write scopes. S3 Tables and lakeFS also authenticate their catalogs with the storage key. Personal access tokens are refused outside Git transport and the GitHub API, and they have no read-only scope. |
 | Addressing | `warehouse = <owner>/<repository>/<ref>`, with the ref written as in Git. Tags and commit IDs are read-only warehouses. | One catalog names one version of the repository, as a checkout does. |
@@ -471,9 +474,10 @@ so Trino lists tables without view support.
   `write.metadata.delete-after-commit.enabled` has no effect: the catalog never
   deletes a metadata file when it commits, because earlier Git commits name
   it.
-- **Snapshots.** Each snapshot that a commit adds must name a manifest list
-  that exists inside the repository's table storage. The catalog does not
-  open manifests, so it does not check the data file paths inside them.
+- **Snapshots.** Publication reads each retained snapshot's manifest list and
+  manifests. Live data files, position and equality delete files, and
+  statistics must resolve inside that table's storage with matching sizes.
+  Deleted manifest entries do not add files to a snapshot's reachability.
 - **`remove-snapshots`** from a client is accepted. It edits metadata and
   deletes no file.
 - **Formats.** Format version 2 is supported first. Version 3 follows
@@ -528,13 +532,14 @@ and `transactions/commit` share one path:
    digest. A key reused with a different request answers 400. The reservation
    holds metadata only, as browser file reservations do
    ([browser file command persistence](../../../crates/crab-server/CELLAR.md#browser-file-command-persistence)):
-   the binding, then either the frozen publication plan or a recorded
-   rejection. It never stores a response.
+   the binding, the frozen publication plan, and the digest of an immutable
+   replay object in repository storage. The replay object carries the exact
+   commit objects and result, or the terminal rejection.
    - A recorded rejection is replayed.
    - A frozen plan is resolved from the publication receipt
      (`crates/crab-server/src/git/receive/publish.rs:1605`). If the plan
-     committed, the answer is rebuilt from the commit it published. If it did
-     not, the attempt continues.
+     committed, the replay object supplies the original answer. Otherwise
+     native receive retries the frozen attempt.
 3. **Take a turn.** The owning replica runs catalog commits to one branch one
    at a time, in arrival order. A commit that waits longer than a bound
    answers 409. The turn is an in-memory queue that is taken before any
@@ -562,16 +567,15 @@ and `transactions/commit` share one path:
    publication carries the plan ID so that its receipt can answer a retry,
    which `publish_objects` does not do today; browser file commands use the
    same mechanism. Policy refusals answer 403.
-9. **Rebuild on a moved branch.** A Git push, a merge, or an S3 write can move
+9. **Rebuild an unkeyed request on a moved branch.** A Git push, a merge, or an S3 write can move
    the branch between steps 4 and 8 (`branch_moved`,
    `crates/crab-server/src/s3/writes.rs:872`). Reread the affected pointers
    and markers at the new head and repeat the name checks. A table whose
    pointer is unchanged keeps its new metadata file, and only the Git commit
    is rebuilt. A table whose pointer changed repeats step 5 against the new
    metadata. Stop after four attempts, as S3 writes do
-   (`crates/crab-server/src/s3/writes.rs:48`), and answer 409. A rebuilt
-   attempt freezes a new plan only after native receive refused the previous
-   one.
+   (`crates/crab-server/src/s3/writes.rs:48`), and answer 409. A keyed request
+   returns 409 for the frozen attempt that lost the race.
 10. **Answer.** Return the new `metadata-location` and metadata. Nothing more
     is recorded, because the receipt already proves the publication.
 
@@ -580,17 +584,18 @@ and cleanup removes it. `transactions/commit` runs steps 4-6 for every table
 and publishes all pointer changes in one Git commit, so the tables move
 together or not at all.
 
-A rejection that depends only on the request and published state, such as a
-failed requirement or a policy refusal, is recorded and replayed for its key.
-Branch contention records nothing, so the same key can run again.
+A rejection that depends on the request and published state, such as a failed
+requirement or a policy refusal, is recorded and replayed for its key. If a
+frozen attempt loses the branch compare-and-swap, the client refreshes its
+requirements and submits its new request with a new key.
 
 A client that sends no idempotency key gets standard Iceberg behavior. A lost
 response surfaces as an unknown commit state, and a second attempt fails its
 requirements if the first one landed.
 
-A key is honored for the advertised 30 minutes. Reservations for expired keys
-are removed in bounded sweeps, because a streaming writer creates one per
-commit. The publication receipt, not the reservation, is the durable proof.
+A key is honored for the advertised 30 minutes. The publication receipt is
+the durable proof. Reservations and replay artifacts currently stay in
+storage. Expiry and bounded cleanup remain production operations work.
 Idempotency reservations are a new Repository Cell feature. Existing
 repositories need explicit preparation before serving them, as other Cell
 features do.
@@ -622,15 +627,11 @@ features do.
 - **Iceberg branches and tags** inside one table work as in any catalog, for
   example for write-audit-publish within a single Git branch. Isolation across
   tables uses Git branches.
-- **Forks.** A fork has its own storage, and the pointers it inherits name the
-  source repository's table storage. The catalog reports those tables as
-  unavailable in the fork. A table created in the fork lives in the fork's
-  storage, so a fork's pull request cannot promote it. Milestone 3 refuses a
-  merge that would leave a pointer outside the target repository's table
-  storage. Until then such a merge lands, and the table is unavailable on the
-  target until the pointer is reverted. Teams that share tables work on
-  branches of one repository. Sharing table storage across a fork network
-  would need cleanup that sees every fork's refs, and it is not designed.
+- **Forks.** Each fork has its own storage. Git publication refuses pointers
+  into another repository, including when a pull request would promote a fork
+  table into the target. Teams that share tables work on branches of one
+  repository. Sharing table storage across a fork network would need cleanup
+  that sees every fork's refs.
 - **Mirrors and other servers.** A read-only mirror, and a repository pushed
   to another server, carry pointers that name storage the destination does not
   have. Those tables are unavailable there for the same reason.
@@ -703,10 +704,10 @@ the safety window instead, as in S3 Tables and lakeFS. This is an exception to
 the roadmap's rule and needs approval. Catalog commits take shared admission,
 and a removal batch takes exclusive admission and re-marks before it deletes.
 
-A job that publishes files more than the safety window after writing them
-loses those files, as with Iceberg's own orphan file removal. The commit is
-not refused, because the catalog does not open manifests. The loss appears
-when the table is read.
+A job that publishes files more than the proposed safety window after writing
+them may race with orphan removal. Publication refuses a commit if a referenced
+file has already been removed. The collector must recheck retained roots under
+exclusive admission before deleting files.
 
 Every tool that enumerates a repository's storage namespaces must learn
 `tables/`. `crab gc` lists its namespaces explicitly
@@ -876,15 +877,13 @@ semantics only. Milestone 1 repeats it against table storage.
   UUID. Forks, mirrors, and a push to another server therefore carry unusable
   pointers, and moving a table between repositories means rewriting its paths,
   for example with Iceberg's `rewrite_table_path`.
-- **Imports and external files.** Register and `add_files` can reference files
-  outside table storage, and commit validation does not see paths inside
-  manifests. Cleanup neither deletes nor protects such files, so imports
-  should copy into table storage.
+- **Imports and external files.** Pointers that resolve to external files fail
+  publication validation. Register and `add_files` workflows must first copy
+  their data into the target table's storage.
 - **Pipeline identity.** Pipelines sign in with an account's S3 key. An
   organization-owned key or a service identity is not designed.
-- **Engines without SigV4.** Until Milestone 5, an engine whose REST catalog
-  client cannot sign with static keys cannot use the catalog. DuckDB's SigV4
-  mode is unverified against a self-hosted address.
+- **Engines without SigV4.** The catalog requires a REST client that signs with
+  static keys. The release gate uses DuckDB's SigV4 mode against Crab Server.
 - **Views.** dbt's default materialization is a view, so dbt projects need
   table or incremental materializations until views exist.
 - **Table-aware merge.** Replaying snapshots across branches is safe only for

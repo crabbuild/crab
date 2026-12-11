@@ -19,6 +19,7 @@ pub(super) fn options(
 ) -> crab_remote::prepare::Options<impl Fn(&str) -> RefPolicy + Send + 'static> {
     crab_remote::prepare::Options {
         inspect_visible_tip,
+        subtree: None,
         layout,
         graph: GraphLimits {
             max_ref_updates,

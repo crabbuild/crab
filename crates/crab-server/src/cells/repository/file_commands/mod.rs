@@ -38,6 +38,7 @@ pub(crate) enum Kind {
     Update,
     Delete,
     Upload,
+    Iceberg,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -134,6 +135,10 @@ pub(crate) struct Record {
     pub author: Author,
     pub seconds: u64,
     pub intended: Option<Intended>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iceberg_artifact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iceberg_rejection: Option<String>,
 }
 impl Record {
     fn validate(&self, context: &Transaction<'_>) -> crate::cells::Result<()> {
@@ -144,6 +149,14 @@ impl Record {
             || self.seconds > i64::MAX as u64
             || self.intended.as_ref().is_some_and(|i| {
                 !i.valid() || plan != i.plan_id || i.reference != self.binding.reference
+            })
+            || self.iceberg_artifact.as_ref().is_some_and(|artifact| {
+                self.binding.kind != Kind::Iceberg || blake3::Hash::from_hex(artifact).is_err()
+            })
+            || self.iceberg_rejection.as_ref().is_some_and(|rejection| {
+                self.iceberg_artifact.is_none()
+                    || self.intended.is_none()
+                    || blake3::Hash::from_hex(rejection).is_err()
             })
         {
             return Err(crate::cells::Error::Invalid("Invalid file-command record"));
@@ -262,6 +275,8 @@ impl Mutation for Reserve {
                 .map_err(|_| crate::cells::Error::Invalid("Invalid file-command clock"))?
                 / 1000,
             intended: None,
+            iceberg_artifact: None,
+            iceberg_rejection: None,
         };
         record.validate(context)?;
         let mut maximum = record.clone();
@@ -303,6 +318,55 @@ impl Mutation for Freeze {
             }));
         }
         record.intended = Some(input.intended);
+        record.validate(context)?;
+        context.put_document(&key(record.binding.id), &record)?;
+        Ok(MutationResult::Success(Outcome::Saved(record)))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct FreezeIcebergInput {
+    pub binding: Binding,
+    pub intended: Option<Intended>,
+    pub artifact: String,
+    pub rejects_publication: bool,
+}
+
+pub(crate) struct FreezeIceberg;
+impl Mutation for FreezeIceberg {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 704;
+    type Input = FreezeIcebergInput;
+    type Output = Outcome;
+
+    fn execute(
+        context: &mut Transaction<'_>,
+        input: Self::Input,
+    ) -> crate::cells::Result<MutationResult<Outcome>> {
+        if input.binding.kind != Kind::Iceberg {
+            return Err(crate::cells::Error::Invalid(
+                "Expected an Iceberg catalog command",
+            ));
+        }
+        let mut record = match Get::execute(context, input.binding)? {
+            Outcome::Saved(record) => record,
+            outcome => return Ok(MutationResult::Rejected(outcome)),
+        };
+        if input.rejects_publication {
+            if record.intended.is_none()
+                || record.iceberg_rejection.is_some()
+                || input.intended != record.intended
+            {
+                return Ok(MutationResult::Rejected(Outcome::Saved(record)));
+            }
+            record.iceberg_rejection = Some(input.artifact);
+        } else {
+            if record.iceberg_artifact.is_some() {
+                return Ok(MutationResult::Rejected(Outcome::Saved(record)));
+            }
+            record.intended = input.intended;
+            record.iceberg_artifact = Some(input.artifact);
+        }
         record.validate(context)?;
         context.put_document(&key(record.binding.id), &record)?;
         Ok(MutationResult::Success(Outcome::Saved(record)))

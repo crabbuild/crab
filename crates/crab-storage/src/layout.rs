@@ -550,6 +550,18 @@ impl<S> StoreLayout<S> {
         self.repo_path(&format!("tables/{key}"))
     }
 
+    /// Prefix for private Iceberg multipart objects awaiting conditional promotion.
+    #[must_use]
+    pub fn table_upload_prefix(&self) -> ObjectPath {
+        self.repo_path("table-uploads")
+    }
+
+    /// Path to a repository's immutable Iceberg catalog replay artifact.
+    #[must_use]
+    pub fn table_replay_path(&self, digest: &str) -> ObjectPath {
+        self.repo_path(&format!("table-catalog-replay/{digest}"))
+    }
+
     /// Path to a bulk manifest object: `{repo}/manifests/{prefix}-{hash}`.
     ///
     /// Bulk objects are immutable and content-addressed. `prefix` is one of

@@ -28,7 +28,7 @@ pub(super) struct Replica {
 
 pub(super) struct ProcessFixture {
     binary: PathBuf,
-    storage_endpoint: String,
+    pub(super) storage_endpoint: String,
     pub(super) local: tempfile::TempDir,
     pub(super) provider: Arc<Provider>,
     pub(super) client: Client,
@@ -251,6 +251,14 @@ async fn start(
     origin: &str,
     storage_endpoint: &str,
 ) -> Child {
+    let document: toml::Value = std::fs::read_to_string(config).unwrap().parse().unwrap();
+    let public_url: url::Url = document
+        .get("auth")
+        .and_then(|auth| auth.get("public_url"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or(origin)
+        .parse()
+        .unwrap();
     let log_path = config.with_extension("log");
     let log = std::fs::File::create(&log_path).unwrap();
     let mut process = server_command(binary, config)
@@ -267,6 +275,7 @@ async fn start(
             }
             if client
                 .get(format!("{origin}/api/session"))
+                .header(header::HOST, public_url.authority())
                 .send()
                 .await
                 .is_ok_and(|r| r.status().is_success())

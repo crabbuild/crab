@@ -67,6 +67,13 @@ fn current_ref(repository: &crab_remote_git::RemoteGitRepository, name: &str) ->
 
 pub(super) fn map_receive(error: ReceiveError) -> Error {
     match &error {
+        ReceiveError::Graph(crab_git::receive_plan::ReceivePlanError::Subtree { source })
+            if source
+                .downcast_ref::<crate::iceberg::CatalogError>()
+                .is_none_or(crate::iceberg::CatalogError::replayable) =>
+        {
+            Error::TablePublication(source.to_string())
+        }
         ReceiveError::Archived => Error::Archived,
         ReceiveError::Settings(error) if matches!(**error, Error::MergeBypassUnavailable) => {
             Error::MergeBypassUnavailable

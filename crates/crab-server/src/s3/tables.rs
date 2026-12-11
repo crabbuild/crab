@@ -6,8 +6,7 @@
 //! admitted as catalog requests are. A key is written once, by one request
 //! or one multipart upload, and never replaced or deleted here, so no ref's
 //! history loses a file it names. Nothing removes unreferenced files yet.
-//! Each file is written whole from memory, which bounds it to
-//! [`MAX_FILE_BYTES`].
+//! Larger files flow through bounded multipart staging before conditional promotion.
 
 use std::sync::Arc;
 
@@ -40,9 +39,8 @@ use crate::{
     repository::Repository,
 };
 
-/// The largest table file, whether one request or a multipart upload
-/// writes it.
-pub(super) const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// A conditional S3 copy uses one UploadPartCopy, which is limited to 5 GiB.
+pub(super) const MAX_FILE_BYTES: u64 = super::content::MAX_PUT_BYTES;
 const MAX_KEY_BYTES: usize = 1024;
 /// The most files one listing reads before it asks for a narrower prefix.
 const MAX_LISTED: usize = 10_000;
@@ -105,7 +103,7 @@ fn table_error(error: CatalogError) -> S3Error {
     S3Error::with_message(code, error.to_string())
 }
 
-fn storage_error(error: StorageError) -> S3Error {
+pub(super) fn storage_error(error: StorageError) -> S3Error {
     match error {
         StorageError::NotFound { .. } => s3_error!(NoSuchKey),
         StorageError::StateConflict { .. } => S3Error::with_message(
@@ -138,13 +136,15 @@ pub(super) fn no_copies() -> S3Error {
 
 /// Writes `content` as table file `key` unless the key holds other content,
 /// and returns the stored file's ETag, which reads report too.
-async fn store_once(repository: &Repository, key: &str, content: Content) -> S3Result<String> {
+async fn store_once(
+    server: &crate::server::Server,
+    repository: &Repository,
+    key: &str,
+    content: Content,
+    hash: [u8; 32],
+) -> S3Result<String> {
     let path = repository.layout.table_path(key);
-    repository
-        .store
-        .put_if_absent(&path, content.into_bytes().await?)
-        .await
-        .map_err(storage_error)?;
+    content.store_table(server, repository, &path, hash).await?;
     let meta = repository.store.head(&path).await.map_err(storage_error)?;
     Ok(attributes(&meta)?.0)
 }
@@ -344,7 +344,14 @@ impl Tenants {
         .await?;
         checksums.merge_trailers(trailers.as_ref())?;
         verify_digests(&digests, input.content_md5.as_deref(), &checksums)?;
-        let etag = store_once(&repository, &input.key, content).await?;
+        let etag = store_once(
+            &self.server,
+            &repository,
+            &input.key,
+            content,
+            digests.blake3,
+        )
+        .await?;
         Ok(S3Response::new(PutObjectOutput {
             e_tag: Some(ETag::Strong(etag)),
             ..Default::default()
@@ -367,7 +374,7 @@ impl Tenants {
             .map_err(|_| busy())?;
         let (content, digests) = Content::parts(store, parts, size).await?;
         checksums.verify(&digests)?;
-        store_once(repository, key, content).await
+        store_once(&self.server, repository, key, content, digests.blake3).await
     }
 
     /// One page of table storage keys in key order. Object storage lists

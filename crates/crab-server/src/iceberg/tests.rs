@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::http::StatusCode;
 use reqwest::Method;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::tests::{
     http::Harness,
@@ -88,7 +89,20 @@ async fn upload_manifests(h: &Harness, s3: &Listener, key: &Key, commit: &Value)
             continue;
         };
         let url = list.replacen("s3://", &format!("{}/", s3.endpoint), 1);
-        let (status, body) = text(signed(h, Method::PUT, &url, b"manifest list", key)).await;
+        let schema = apache_avro::Schema::parse_str(
+            r#"{
+            "type": "record", "name": "manifest_file", "fields": [
+                {"name": "manifest_path", "type": "string"},
+                {"name": "manifest_length", "type": "long"}
+            ]
+        }"#,
+        )
+        .unwrap();
+        let mut writer = apache_avro::Writer::new(&schema, Vec::new());
+        // An empty snapshot has a valid Avro list with no referenced manifests.
+        writer.flush().unwrap();
+        let content = writer.into_inner().unwrap();
+        let (status, body) = text(signed(h, Method::PUT, &url, &content, key)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 }
@@ -107,6 +121,54 @@ async fn history(h: &Harness, cookie: &str, branch: &str) -> Vec<String> {
         .iter()
         .map(|item| item["message"].as_str().unwrap().trim_end().to_owned())
         .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idempotency_replays_the_published_response_after_the_branch_advances() {
+    let h = Harness::with_ci_key("iceberg").await;
+    let alice = h.login().await;
+    let key = create_key(&h, &alice, "write").await;
+    let s3 = serve(&h).await;
+    let prefix = catalog(&h, &s3, &key, "dev").await;
+    let url = format!("{}/api/iceberg/v1/{prefix}/namespaces", h.origin);
+    let request_id = Uuid::now_v7().to_string();
+    let request = |body: &[u8]| {
+        crate::tests::s3::signed_client(
+            &h.http,
+            "execute-api",
+            Method::POST,
+            &url,
+            body,
+            &key,
+            &[("idempotency-key", &request_id)],
+        )
+    };
+    let body = br#"{"namespace":["initial"]}"#;
+    let first = text(request(body)).await;
+    assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+    let (status, next) = call(
+        &h,
+        &key,
+        Method::POST,
+        &format!("{prefix}/namespaces"),
+        Some(json!({"namespace":["next"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    assert_eq!(text(request(body)).await, first);
+    assert_eq!(
+        text(request(br#"{"namespace":["changed"]}"#)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        history(&h, &alice, "dev").await[..3],
+        [
+            "Create Iceberg namespace next",
+            "Create Iceberg namespace initial",
+            "Put README.md",
+        ]
+    );
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

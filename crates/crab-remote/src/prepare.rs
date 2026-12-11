@@ -93,6 +93,7 @@ pub struct Options<P> {
     pub policy: P,
     /// Inspect this tip's changed paths even if it already has a visibility proof.
     pub inspect_visible_tip: Option<ObjectId>,
+    pub subtree: Option<receive_plan::SubtreeObserver>,
 }
 
 /// Validated ref edits and immutable pack/visibility preparation.
@@ -946,6 +947,7 @@ struct Source<'a> {
     refs: Vec<String>,
     prior: Option<(String, ObjectId)>,
     inspect_visible_tip: Option<ObjectId>,
+    subtree: Option<receive_plan::SubtreeObserver>,
     handle: tokio::runtime::Handle,
 }
 
@@ -989,6 +991,10 @@ impl Source<'_> {
 impl GraphSource for Source<'_> {
     fn inspect_visible_tip(&self, oid: &ObjectId) -> bool {
         self.inspect_visible_tip.as_ref() == Some(oid)
+    }
+
+    fn subtree(&mut self) -> Option<&mut receive_plan::SubtreeObserver> {
+        self.subtree.as_mut()
     }
 
     fn trusted_kind(&mut self, oid: &ObjectId) -> SourceResult<Option<Kind>> {
@@ -1100,6 +1106,7 @@ pub async fn prepare_capsule_with_commit_observer(
         inspect_visible_tip,
         cancel,
         move |source, base, flag, cancel| {
+            source.subtree = options.subtree;
             let incoming = match input {
                 None => IncomingPack::empty(&space)?,
                 Some(mut input) => {
@@ -1224,6 +1231,7 @@ pub async fn plan_verified(
         options.inspect_visible_tip,
         cancel,
         move |source, base, _, cancel| {
+            source.subtree = options.subtree;
             plan_refs(
                 &received,
                 base,
@@ -1293,6 +1301,7 @@ async fn with_source<T: Send + 'static>(
             refs: base.keys().cloned().collect(),
             prior: None,
             inspect_visible_tip,
+            subtree: None,
             handle: handle.clone(),
         };
         let result = if cancel.is_cancelled() {

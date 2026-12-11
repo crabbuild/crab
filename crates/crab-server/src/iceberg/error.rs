@@ -12,7 +12,7 @@ use axum::{
 };
 use serde_json::json;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, serde::Deserialize, serde::Serialize, thiserror::Error)]
 pub(crate) enum CatalogError {
     #[error("{0}")]
     BadRequest(String),
@@ -45,6 +45,10 @@ pub(crate) enum CatalogError {
 }
 
 impl CatalogError {
+    pub(crate) fn replayable(&self) -> bool {
+        self.status().0.is_client_error()
+    }
+
     fn status(&self) -> (StatusCode, &'static str) {
         match self {
             Self::BadRequest(_) => (StatusCode::BAD_REQUEST, "BadRequestException"),

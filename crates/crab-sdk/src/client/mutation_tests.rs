@@ -132,6 +132,7 @@ async fn fixture(
                     &cancel,
                     crab_remote::prepare::Options {
                         inspect_visible_tip: None,
+                        subtree: None,
                         layout: layout.clone(),
                         graph: crab_git::receive_plan::GraphLimits {
                             max_ref_updates: 16,

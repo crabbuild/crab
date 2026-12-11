@@ -946,6 +946,7 @@ pub(super) async fn publish_updates(
                         inspect_linear_history: linear.contains(name),
                     },
                     inspect_visible_tip: None,
+                    subtree: Some(crate::iceberg::publication_observer(repository)),
                 },
             )
             .await
