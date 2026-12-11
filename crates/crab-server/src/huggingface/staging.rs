@@ -18,8 +18,10 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::post,
 };
+use crab_coordination::read_retention_runtime::RetainedRead;
+use crab_metadata::capsule_protocol::{MAX_CATALOG_BYTES, PointerCatalogLookup, XorbCatalogEntry};
 use crab_remote::prepare::{HydratedSource, NativeSource, PreparedContent};
-use crab_storage::{StorageError, Store};
+use crab_storage::{StorageError, Store, StoreLayout};
 use crab_xet::{
     hash::{MerkleHash, compute_data_hash},
     shard::MDBFileInfo,
@@ -33,10 +35,13 @@ use tokio::io::AsyncWriteExt as _;
 use uuid::Uuid;
 
 use super::{
-    Hub, HubError, hub,
+    Hub, HubError, copies, hub,
     xet::{Scope, authorize, file_hash, now},
 };
-use crate::{local_disk, repository::Repository, server::Server, storage_root::StorageRoot};
+use crate::{
+    api::artifact_content::Capture, local_disk, repository::Repository, server::Server,
+    storage_root::StorageRoot,
+};
 
 mod quota;
 mod sweep;
@@ -55,7 +60,7 @@ impl Queues {
 }
 
 /// The largest xorb upload, in Xet frames.
-const MAX_XORB_UPLOAD: usize = 128 * 1024 * 1024;
+pub(super) const MAX_XORB_UPLOAD: usize = 128 * 1024 * 1024;
 /// The largest shard upload.
 const MAX_SHARD_UPLOAD: usize = 64 * 1024 * 1024;
 /// Where uploads wait for their commit, under the server's storage root.
@@ -87,6 +92,16 @@ pub(crate) async fn has_staged_xorb(
         .transpose()
         .unwrap()
         .is_some()
+}
+
+#[cfg(all(test, unix))]
+pub(crate) async fn staged_xorb_bytes(root: &StorageRoot, repository: Uuid) -> u64 {
+    use futures_util::TryStreamExt as _;
+    root.store
+        .list_stream(&root.path(&format!("{STAGING}/{repository}/xorbs")))
+        .try_fold(0, |total, object| async move { Ok(total + object.size) })
+        .await
+        .unwrap()
 }
 
 /// Uploads waiting in object storage for the commit that names them. Each
@@ -308,23 +323,33 @@ async fn upload_shard(
 pub(super) struct Uploads {
     files: BTreeMap<[u8; 32], Upload>,
     staging: Option<local_disk::StagingDirectory>,
+    pub(super) copies: copies::Resolved,
 }
 
 pub(super) struct Rebuilt {
     pub(super) path: PathBuf,
     pub(super) size: u64,
+    expected_hash: Option<[u8; 32]>,
 }
 
 pub(super) enum Upload {
     Xet(Rebuilt),
     Lfs(u64),
+    Published(crab_types::pointer::Pointer),
 }
 
 impl Uploads {
+    pub(super) fn has_native_content(&self) -> bool {
+        self.files
+            .values()
+            .any(|file| matches!(file, Upload::Xet(_) | Upload::Published(_)))
+    }
+
     /// Rebuilds and hashes Xet files, or verifies the native LFS payload of
     /// files transferred through the LFS batch protocol.
     pub(super) async fn rebuild(
-        server: &Server,
+        hub: &Hub,
+        principal: &crate::auth::Principal,
         repository: &Repository,
         wanted: BTreeMap<[u8; 32], Option<u64>>,
     ) -> Result<Self, HubError> {
@@ -332,14 +357,33 @@ impl Uploads {
             return Ok(Self {
                 files: BTreeMap::new(),
                 staging: None,
+                copies: copies::Resolved::default(),
             });
         }
+        let server = &hub.server;
+        let mut copies = copies::resolve(
+            hub,
+            principal,
+            repository,
+            wanted
+                .iter()
+                .filter_map(|(sha256, size)| size.is_none().then_some(*sha256))
+                .collect(),
+        )
+        .await?;
         let staged = Staging::open(server, repository.id)?;
         let lfs =
             crab_lfs::LfsObjectStore::new(repository.store.clone(), &repository.config.prefix);
         let mut recipes = Vec::new();
         let mut files = BTreeMap::new();
         for (sha256, size) in wanted {
+            if let Some(pointer) = copies.pointers.get(&sha256) {
+                files.insert(sha256, Upload::Published(pointer.clone()));
+                continue;
+            }
+            if copies.mixed.contains_key(&sha256) {
+                continue;
+            }
             let hex = hub::hex(&sha256);
             let missing = || {
                 HubError::bad_request(format!(
@@ -392,16 +436,19 @@ impl Uploads {
                 }
             }
         }
-        if recipes.is_empty() {
+        if recipes.is_empty() && copies.mixed.is_empty() {
             return Ok(Self {
                 files,
                 staging: None,
+                copies,
             });
         }
         // Rebuilt content, then the Crab artifacts that hold it again at most.
-        let total = recipes.iter().fold(0_u64, |total, (_, recipe)| {
-            total.saturating_add(recipe.file_size())
-        });
+        let total = recipes
+            .iter()
+            .map(|(_, recipe)| recipe.file_size())
+            .chain(copies.mixed.values().map(|copy| copy.recipe.file_size()))
+            .fold(0_u64, u64::saturating_add);
         let budget = total.saturating_mul(3).saturating_add(XET_OVERHEAD_BYTES);
         let staging = server
             .local_staging
@@ -409,20 +456,57 @@ impl Uploads {
             .await
             .map_err(staging_error)?;
         let mut xorb = None;
+        let mut origin = None;
+        let mut foreign = HashMap::new();
         for (index, (sha256, recipe)) in recipes.into_iter().enumerate() {
             let path = staging.path().join(format!("upload-{index}"));
-            rebuild(&staged, &recipe, &path, &sha256, &mut xorb).await?;
+            rebuild(
+                ReconstructionSource::Upload {
+                    staged: &staged,
+                    origin: &mut origin,
+                    foreign: &mut foreign,
+                    hub,
+                    principal,
+                    repository,
+                },
+                &recipe,
+                &path,
+                &sha256,
+                &mut xorb,
+            )
+            .await?;
             files.insert(
                 sha256,
                 Upload::Xet(Rebuilt {
                     path,
                     size: recipe.file_size(),
+                    expected_hash: None,
+                }),
+            );
+        }
+        for (index, (sha256, copy)) in std::mem::take(&mut copies.mixed).into_iter().enumerate() {
+            let path = staging.path().join(format!("copy-{index}"));
+            rebuild(
+                ReconstructionSource::Copy(&copy),
+                &copy.recipe,
+                &path,
+                &sha256,
+                &mut None,
+            )
+            .await?;
+            files.insert(
+                sha256,
+                Upload::Xet(Rebuilt {
+                    path,
+                    size: copy.recipe.file_size(),
+                    expected_hash: Some(copy.file_hash),
                 }),
             );
         }
         Ok(Self {
             files,
             staging: Some(staging),
+            copies,
         })
     }
 
@@ -454,7 +538,7 @@ impl Uploads {
                 path: file.path.clone(),
                 descriptor: None,
                 size: file.size,
-                expected_hash: None,
+                expected_hash: file.expected_hash,
             }));
         }
         let directory = staging.path().join("prepared");
@@ -482,9 +566,158 @@ impl Uploads {
     }
 }
 
+/// The repository's current committed recipes, held through reconstruction.
+struct PublishedXorbs {
+    lookup: PointerCatalogLookup,
+    retained: RetainedRead,
+}
+
+impl PublishedXorbs {
+    async fn capture(server: &Server, repository: &Repository) -> Result<Self, HubError> {
+        let capture = Capture::observe(server, &repository.layout)
+            .await
+            .map_err(HubError::content)?;
+        let view = repository
+            .open_git_view()
+            .await
+            .map_err(HubError::service)?;
+        let lookup = view
+            .pointer_catalog_lookup(&repository.layout, MAX_CATALOG_BYTES)
+            .map_err(HubError::content)?;
+        let retained = capture
+            .retain(&repository.layout, &view, &lookup)
+            .await
+            .map_err(HubError::content)?;
+        Ok(Self { lookup, retained })
+    }
+
+    async fn xorb(
+        &self,
+        repository: &Repository,
+        hash: MerkleHash,
+    ) -> Result<Option<Bytes>, HubError> {
+        let hash = hash.hex();
+        let store = repository.layout.store();
+        let _pin = self.retained.pin().map_err(|_| HubError::unavailable())?;
+        let catalog = self
+            .lookup
+            .xorbs(store, std::slice::from_ref(&hash))
+            .await
+            .map_err(|error| {
+                tracing::debug!(%error, "Hugging Face published xorb lookup failed");
+                HubError::unavailable()
+            })?;
+        let Some(entry) = catalog.xorbs().get(&hash) else {
+            return Ok(None);
+        };
+        read_published_xorb(&repository.layout, &hash, entry)
+            .await
+            .map(Some)
+    }
+}
+
+async fn read_published_xorb(
+    layout: &StoreLayout<Store>,
+    hash: &str,
+    entry: &XorbCatalogEntry,
+) -> Result<Bytes, HubError> {
+    let (bytes, _) = layout
+        .store()
+        .get_with_etag_bounded(
+            &layout.xorb_path(hash),
+            entry.encoded_size().min(MAX_XORB_UPLOAD as u64),
+        )
+        .await
+        .map_err(HubError::storage)?;
+    let expected_size = entry.encoded_size();
+    let expected_digest = entry.body_digest().to_owned();
+    tokio::task::spawn_blocking(move || {
+        if bytes.len() as u64 != expected_size
+            || blake3::hash(&bytes).to_hex().as_str() != expected_digest
+        {
+            return Err(HubError::internal(
+                "A published xorb failed integrity verification",
+            ));
+        }
+        Ok(bytes)
+    })
+    .await
+    .map_err(|_| HubError::internal("Verifying a published xorb failed"))?
+}
+
+enum ReconstructionSource<'a> {
+    Upload {
+        staged: &'a Staging,
+        origin: &'a mut Option<PublishedXorbs>,
+        foreign: &'a mut HashMap<Uuid, PublishedXorbs>,
+        hub: &'a Hub,
+        principal: &'a crate::auth::Principal,
+        repository: &'a Repository,
+    },
+    Copy(&'a copies::MixedCopy),
+}
+
+impl ReconstructionSource<'_> {
+    async fn xorb(&mut self, hash: MerkleHash) -> Result<Bytes, HubError> {
+        match self {
+            Self::Upload {
+                staged,
+                origin,
+                foreign,
+                hub,
+                principal,
+                repository,
+            } => {
+                // hf_xet can reuse an uploaded xorb for three weeks.
+                if let Some(bytes) = staged.xorb(&hash).await? {
+                    return Ok(bytes);
+                }
+                if origin.is_none() {
+                    **origin = Some(PublishedXorbs::capture(&hub.server, repository).await?);
+                }
+                if let Some(bytes) = origin
+                    .as_ref()
+                    .ok_or_else(HubError::unavailable)?
+                    .xorb(repository, hash)
+                    .await?
+                {
+                    return Ok(bytes);
+                }
+                let missing = || {
+                    HubError::bad_request(
+                        "An upload references a xorb without current repository access; upload it again",
+                    )
+                };
+                let source = super::dedup::source_for_offer(hub, principal, repository, hash)
+                    .await?
+                    .ok_or_else(missing)?;
+                let capture = match foreign.entry(source.id) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(PublishedXorbs::capture(&hub.server, &source).await?)
+                    }
+                };
+                capture.xorb(&source, hash).await?.ok_or_else(missing)
+            }
+            Self::Copy(copy) => {
+                let hash = hash.hex();
+                copy.pin.ensure_valid().map_err(super::dedup::index_error)?;
+                let entry = copy
+                    .catalog
+                    .xorbs()
+                    .get(&hash)
+                    .ok_or_else(|| HubError::internal("The copy recipe's xorb is missing"))?;
+                let bytes = read_published_xorb(&copy.layout, &hash, entry).await?;
+                copy.pin.ensure_valid().map_err(super::dedup::index_error)?;
+                Ok(bytes)
+            }
+        }
+    }
+}
+
 /// Writes one uploaded file from its recipe's xorb chunks and verifies it.
 async fn rebuild(
-    staged: &Staging,
+    mut source: ReconstructionSource<'_>,
     recipe: &MDBFileInfo,
     path: &std::path::Path,
     sha256: &[u8; 32],
@@ -499,15 +732,8 @@ async fn rebuild(
         let xorb = match last.as_ref() {
             Some((hash, xorb)) if *hash == segment.xorb_hash => Arc::clone(xorb),
             _ => {
-                // hf_xet reuses the xorbs it uploaded in the past three weeks
-                // without sending them again; staging keeps them that long.
                 *last = None;
-                let bytes = staged.xorb(&segment.xorb_hash).await?.ok_or_else(|| {
-                    HubError::bad_request(
-                        "An upload references content that is no longer staged; \
-                         clear the Xet cache and upload again",
-                    )
-                })?;
+                let bytes = source.xorb(segment.xorb_hash).await?;
                 let xorb = tokio::task::spawn_blocking(move || XorbParser::parse(bytes))
                     .await
                     .map_err(|_| HubError::internal("Reading a xorb failed"))?

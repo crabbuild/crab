@@ -52,6 +52,7 @@ The compiled application binds these Cell classes:
 | `DIRECTORY` | One shared native `Directory` Cell | Private qualified account keys and chosen public actor profiles |
 | `ORGANIZATIONS` | Independent native `Organization` Cells | Explicit membership, invitation and team authority |
 | `CATALOG_PARTITIONS` | Name, UUID, prefix, decision, and audit partitions | Repository placement, lifecycle, grants and audit state |
+| `XET_INDEXES` | Directory and four-bit hash-prefix Cells per repository, plus six-bit shared candidate Cells | Derived Xet placements, xorb descriptors, verified file identities, and reuse metadata. Each Cell has a 5 GB occupied SQLite page budget. |
 
 Repository grants remain in the catalog. Team grants resolve against current
 Organization membership.

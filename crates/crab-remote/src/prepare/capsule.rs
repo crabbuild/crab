@@ -105,6 +105,23 @@ impl Prepared {
             base_catalog.insert_literal(oid, length)?;
         }
         let mut shared_catalog = PointerCatalog::new();
+        if let Some(content) = &self.content
+            && !content.reused.is_empty()
+        {
+            if self.layout.store().staging_write_prefix().is_some() {
+                return Err(Error::Request("Shared files require direct publication"));
+            }
+            shared_catalog = select_shared_files(&content.reused, &base_catalog, &hashes)?;
+            verify_shared_objects(
+                &self.layout,
+                &shared_catalog,
+                limits,
+                tokio::time::Instant::now() + limits.max_duration,
+                cancel,
+            )
+            .await?;
+            base_catalog.apply(&shared_catalog)?;
+        }
         if let Some((source_prefix, source_view)) = source {
             let missing: Vec<_> = hashes
                 .into_iter()
@@ -242,15 +259,17 @@ impl Prepared {
         .await
         .map_err(|error| Error::Dependency(Box::new(error)))?;
 
-        let (pointer_delta, origins) = match &self.content {
+        let (local_delta, origins) = match &self.content {
             Some(content) => {
                 upload_capsule_content(&self.layout, &lookup, base_catalog, content, cancel).await?
             }
-            None => (shared_catalog, HashMap::new()),
+            None => (PointerCatalog::new(), HashMap::new()),
         };
         // Reused shard/xorb dependencies belong to the captured base, not this
         // publication delta. Merge literal evidence without requiring them twice.
-        let mut delta = crab_metadata::capsule_protocol::PointerCatalogAssembly::new(pointer_delta);
+        let mut delta =
+            crab_metadata::capsule_protocol::PointerCatalogAssembly::new(shared_catalog);
+        delta.apply(&local_delta)?;
         delta.apply(&self.literal_intent)?;
         let pointer_delta = delta.finish_delta()?;
         let mut packs = Vec::new();
@@ -329,6 +348,37 @@ impl Prepared {
     }
 }
 
+fn select_shared_files(
+    available: &PointerCatalog,
+    base: &PointerCatalog,
+    hashes: &[String],
+) -> Result<PointerCatalog> {
+    let mut selected = PointerCatalog::new();
+    for hash in hashes
+        .iter()
+        .filter(|hash| !base.files().contains_key(*hash))
+    {
+        let Some(file) = available.files().get(hash) else {
+            continue;
+        };
+        let shard_hash = file.shard_hash();
+        let shard = available
+            .shards()
+            .get(shard_hash)
+            .ok_or_else(|| Error::Content("shared file shard is missing".into()))?;
+        selected.insert_file(hash, file.clone())?;
+        selected.insert_shard(shard_hash, shard.clone())?;
+        for hash in shard.xorb_hashes() {
+            let xorb = available
+                .xorbs()
+                .get(hash)
+                .ok_or_else(|| Error::Content("shared shard xorb is missing".into()))?;
+            selected.insert_xorb(hash, xorb.clone())?;
+        }
+    }
+    Ok(selected)
+}
+
 async fn load_shared_catalog(
     destination: &crab_storage::StoreLayout<crab_storage::Store>,
     source_prefix: &str,
@@ -384,6 +434,19 @@ async fn load_shared_catalog(
         return Err(Error::Cancelled);
     }
     let (catalog, literals, visibility) = captured?;
+    verify_shared_objects(destination, &catalog, limits, deadline, cancel).await?;
+    Ok((catalog, literals, visibility))
+}
+
+async fn verify_shared_objects(
+    destination: &crab_storage::StoreLayout<crab_storage::Store>,
+    catalog: &PointerCatalog,
+    limits: crab_read::dependency_proof::DependencyProofLimits,
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    use crab_read::dependency_proof::DependencyProofError;
+
     if catalog
         .shards()
         .values()
@@ -399,13 +462,13 @@ async fn load_shared_catalog(
     }
     // A shard can reference xorbs beyond a selected file recipe. Verify
     // every descriptor that the destination will retain as a GC root.
-    let verify = crab_read::verify_capsule_pointer_catalog_objects(destination, &catalog);
+    let verify = crab_read::verify_capsule_pointer_catalog_objects(destination, catalog);
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(Error::Cancelled),
         result = tokio::time::timeout_at(deadline, verify) => {
             result.map_err(|_| Error::Dependency(Box::new(DependencyProofError::Deadline)))??;
-            Ok((catalog, literals, visibility))
+            Ok(())
         },
     }
 }

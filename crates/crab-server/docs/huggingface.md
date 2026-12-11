@@ -129,6 +129,25 @@ object storage. The sweep reclaims expired capacity and reconciles uploads
 whose storage result was uncertain. The quota covers Xet staging. Native Git
 LFS objects and published repository content use their existing stores.
 
+The Hub reuses published Xet chunks. A directory Cell seals each verified
+catalog position after recording its Xet placements. The directory, each of
+the 16 data partitions per repository, and each of the 64 shared candidate
+partitions have a 5 GB (5,000,000,000-byte) budget per Cell. The budget
+covers occupied SQLite pages across all tables and indexes in the Cell.
+Chunk locations, xorb descriptors, verified file identities, and copy and
+reuse records draw from the same budget in a data partition.
+Preupload uses verified file identities to recognize an unchanged native file
+by SHA-256. A full Cell skips new placements while previously indexed chunks
+and other prefixes remain available. The uploaded shard files and their
+temporary SHA-256 index stay in object storage under the separate staging quota.
+
+A replacement owner can use the durable index as soon as it retains the
+matching catalog position. The Hub checks the destination repository first.
+On a miss it can offer chunks from an indexed repository in the same content
+store if the uploading credential can read that repository. At commit, Crab
+rechecks access to any source and verifies the bytes. An unavailable or
+unindexed chunk uses the normal Xet upload path.
+
 ## Inspect history, tag revisions, and copy files
 
 Use `list_repo_refs` and `list_repo_commits` for branches, tags and
@@ -137,13 +156,19 @@ order and paginates from the starting commit. `create_tag` and `delete_tag`
 publish native Git ref edits, so repository write rules still apply. Supplying
 `tag_message` creates an annotated tag.
 
-`CommitOperationCopy` can copy regular files and Git LFS objects already
-verified in the destination repository. The pinned client sends regular
-file bytes in the commit. Native Xet files also use this inline copy path
-and its commit-body size limit. A same-repository Git LFS copy sends only
-the SHA-256 and reuses the verified object. For cross-repository LFS copies,
-the pinned client requires Xet metadata and a separate duplication API.
-That path is currently unavailable.
+`CommitOperationCopy` sends regular file bytes in the commit. It can also
+copy a native Xet file with a verified Hub identity using only its SHA-256
+and Xet hash. For a cross-repository copy the source and destination must
+share a content store. The caller needs source read access and destination
+write access. The server records the copy for the issuing credential and
+checks source access again at commit. Native publication verifies the
+existing objects and publishes the destination pointer. Crab rebuilds just
+the selected file when its source shard includes data from another file.
+
+A same-repository Git LFS copy reuses its verified local LFS object.
+Classic Git LFS objects lack the Xet identity required by the pinned
+client for cross-repository copies. Native files without a recorded SHA-256
+still use the inline copy path and its commit-body limit.
 
 ## Know what is not served
 
@@ -152,8 +177,7 @@ Crab answers these with `404` or `400`:
 - Pull requests: `create_pr=True` and `create_discussion`.
 - Deleting repositories or branches and repository settings.
 - Discussions, likes, Spaces runtime, inference, and collections.
-- Xet global deduplication and version 2 reconstructions; clients fall back
-  to version 1 and upload every new chunk.
+- Cross-repository Xet deduplication.
 
 `.gitignore` files do not filter uploads.
 
@@ -165,8 +189,12 @@ exceeds the node's available per-request limit receives HTTP 413. A busy
 node returns HTTP 503 and `Retry-After`. Commits hold their reservation and
 staging through publication, including after the client disconnects.
 
-Xet reads stream verified frame ranges, and rebuilding limits each decode
-batch. An Xet grant and its signed chunk URLs recheck the PAT and repository
+Xet reads stream verified frame ranges. The v2 reconstruction response groups
+disjoint ranges from one xorb and supports single-range and multipart fetches.
+The v1 response serves older clients. Batch reconstruction accepts the v1
+JSON POST and the released clients' GET with repeated file IDs. Files in one
+batch share a single catalog capture and signed fetch table. Upload
+reconstruction limits each decode batch. An Xet grant and its signed chunk URLs recheck the PAT and repository
 access on each new request. Anonymous grants require the repository to
 remain public. Revocation rejects new requests using existing grants.
 Requests already admitted can finish with data they already read.
@@ -198,16 +226,86 @@ RUST_MIN_STACK=8388608 cargo test -p crab-server --locked --lib \
   -- --ignored --exact --nocapture
 ```
 
-Set `CRAB_HF_TEST_LARGE=1` to transfer a 2 GiB+ safetensors checkpoint and a
-2 GiB+ Parquet dataset concurrently. The test stops the replica that
+Use `CRAB_HF_TEST_LARGE=warm` for the steady-state baseline and
+`CRAB_HF_TEST_LARGE=1` for a separate run with owner failure. Both modes
+transfer a 2 GiB+ safetensors checkpoint and a 2 GiB+ Parquet dataset
+concurrently. In the failure run, the test stops the replica that
 initialized both repositories once both uploads have stored Xet data and
 the owner is processing Hub writes. The fixture retries interrupted
 uploads with their original Xet cache and verifies both files through the
 surviving replica. The test checks the
 downloaded SHA-256 and file format of each artifact and reports elapsed time,
 peak RSS, peak reserved Hub write memory, and the surviving node's ownership
-confirmation.
+confirmation. Four concurrent authenticated dedup clients report probes per
+second, hit latency percentiles, and return statuses for each upload, commit,
+and download interval. The failure run also reports the first successful
+probe after the stop and counts unavailable metrics samples.
 
-Run the Architecture Gates workflow with `hub_large` enabled to repeat the
-test under a 4 GiB Linux cgroup limit for each server process. Keep enough
-scratch and object storage for both transfers and native preparation.
+A local two-replica RustFS run of the Cellar index qualified same-repository
+reuse over HTTPS with a 16 MiB seed and a revised file. The run preceded the
+cross-repository candidate index and used no concurrent multi-GiB transfers.
+
+| Probe target | First successful probe | p50 | p95 | Warm samples |
+| --- | ---: | ---: | ---: | ---: |
+| Original owner | 1.05 s | 15.24 ms | 16.42 ms | 32 |
+| Replacement after graceful handoff | 212 ms | 13.61 ms | 15.21 ms | 32 |
+
+A fresh uploader staged 1,073,486 bytes for the revised file after handoff.
+The seed staged 16,788,514 bytes, giving a 93.6% reduction. This run measured
+handoff latency and upload savings. Sustained throughput and p99 under
+concurrent transfers require the separate large-transfer runs below.
+
+A separate stock-client run with `huggingface_hub==2.6.0` and
+`hf_xet==1.8.2` transferred a revised file between two private repositories
+the uploading credential could access. The destination started with a fresh
+client cache. It staged 1,073,675 bytes against a source upload of 16,788,829
+bytes, a 93.6% reduction, and the downloaded bytes matched the revised file.
+The same test verified that a destination writer could not discover chunks
+from a private source they could not read. A second stock-client test
+verified native copy, including repacking a file from a shard shared with
+another file. Its downloads used 11 v2 reconstruction requests and 11
+chunk fetches. These were single-listener client tests.
+
+The Cellar warm load run transferred and verified both 2 GiB+ artifacts
+through the local two-replica HTTPS fixture. Four workers measured these
+intervals while both artifacts were in the same phase.
+
+| Concurrent phase | Interval | Probes/s | Hit p99 | Probes | Misses | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Upload | 321.0 s | 126.3 | 128.33 ms | 40,556 | 0 | 0 |
+| Rebuild | 751.0 s | 128.1 | 96.34 ms | 96,234 | 0 | 0 |
+| Download | 66.0 s | 123.0 | 123.24 ms | 8,121 | 6 | 0 |
+
+Both downloads passed SHA-256 and file-format verification. The workload
+took 25 min 21 s. The owner's sampled peak RSS was 1.35 GiB. These results
+describe the local RustFS fixture with an active owner throughout the workload.
+
+In the Cellar abrupt-stop rerun, the fixture killed the first replica
+after both uploads reached durable staging. The first successful probe
+after SIGKILL arrived in 13.1 seconds. The four probe workers recorded
+the following intervals through the same public HTTPS ingress. The upload
+interval includes owner recovery.
+
+| Concurrent phase on replacement | Interval | Probes/s | Hit p99 | Probes | Misses | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Upload | 317.3 s | 12.4 | 1.58 s | 3,947 | 0 | 87 |
+| Rebuild | 811.8 s | 13.5 | 1.39 s | 10,969 | 0 | 0 |
+| Download | 48.7 s | 13.9 | 1.02 s | 677 | 0 | 0 |
+
+Both downloads passed SHA-256 and file-format verification. The workload
+took 26 min 27 s. The replacement's sampled peak RSS was 2.21 GiB, and
+all 8,144 post-stop ownership samples were confirmed. The measurements
+include TLS, owner routing, and ingress retries. The fixture kept the
+stopped replica in the ingress upstream list during the workload.
+
+In the first Cellar abrupt-stop attempt, both uploads resumed on the
+replacement. During commit reconstruction the replacement lost its node
+lease and fenced itself. RustFS logged metadata writes taking about 11
+seconds during the same interval. The clients exhausted their retries,
+ending that run before download verification and sustained replacement
+measurements.
+
+Run the Architecture Gates workflow with `hub_large` enabled for both the
+warm and abrupt-stop runs under a 4 GiB Linux cgroup limit per server.
+The workflow saves the stock-client and HTTPS results as separate logs
+alongside its native process evidence.

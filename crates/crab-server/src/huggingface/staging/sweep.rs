@@ -21,7 +21,7 @@ use crate::{server::Server, storage_root::StorageRoot};
 /// How long staged xorbs stay. `hf_xet` caches the shards it uploads for
 /// three weeks and references their xorbs from later uploads without
 /// sending them again.
-const XORB_STAGED_SECONDS: i64 = 22 * 24 * 60 * 60;
+const XORB_STAGED_SECONDS: i64 = crate::cells::xet_index::XORB_REUSE_SECONDS;
 /// How long staged shards and their file index wait for a commit.
 const SHARD_STAGED_SECONDS: i64 = 24 * 60 * 60;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);

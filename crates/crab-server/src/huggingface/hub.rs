@@ -48,7 +48,7 @@ const DIRECTORY_PAGE: usize = 5000;
 pub(super) enum Stored {
     Git,
     Lfs { sha256: [u8; 32], pointer_size: u64 },
-    Crab { hash: [u8; 32] },
+    Crab { hash: [u8; 32], pointer_size: u64 },
 }
 
 /// What a Hub client learns about one file.
@@ -66,7 +66,7 @@ impl File {
         match &self.stored {
             Stored::Git => self.oid.to_string(),
             Stored::Lfs { sha256, .. } => hex(sha256),
-            Stored::Crab { hash } => xet_hash(hash),
+            Stored::Crab { hash, .. } => xet_hash(hash),
         }
     }
 
@@ -100,7 +100,7 @@ impl File {
                     "pointerSize": pointer_size,
                 });
             }
-            Stored::Crab { hash } => value["xetHash"] = json!(xet_hash(hash)),
+            Stored::Crab { hash, .. } => value["xetHash"] = json!(xet_hash(hash)),
         }
         value
     }
@@ -170,6 +170,7 @@ pub(super) async fn describe(
                 },
                 PointerKind::Crab(pointer) => Stored::Crab {
                     hash: pointer.file_hash,
+                    pointer_size: metadata.git_size,
                 },
                 PointerKind::NotAPointer => Stored::Git,
             }
@@ -640,12 +641,18 @@ pub(super) async fn paths_info(
                 Err(error) => return Err(error),
             };
             match entry.kind {
-                EntryKind::Tree => items.extend(directory_json(&entry)),
-                EntryKind::Blob => items.extend(
-                    describe(&snapshot, &path, &pinned.operation)
-                        .await?
-                        .map(|file| file.json()),
-                ),
+                EntryKind::Tree => items.extend(directory_json(&entry).map(|value| (value, None))),
+                EntryKind::Blob => {
+                    if let Some(file) = describe(&snapshot, &path, &pinned.operation).await? {
+                        let copy = match file.stored {
+                            Stored::Crab { hash, pointer_size } => {
+                                Some((hash, file.size, pointer_size))
+                            }
+                            _ => None,
+                        };
+                        items.push((file.json(), copy));
+                    }
+                }
                 EntryKind::Symlink | EntryKind::Submodule => {}
             }
         }
@@ -657,6 +664,19 @@ pub(super) async fn paths_info(
         .finish(read)
         .await
         .map_err(HubError::read)?;
+    let hashes = items
+        .iter()
+        .filter_map(|(_, copy)| copy.map(|(hash, _, _)| hash))
+        .collect();
+    let identities = super::dedup::file_identities(&hub.server, repository.id, hashes).await;
+    let items = items.into_iter().map(|(mut item, copy)| {
+        if let Some((hash, size, pointer_size)) = copy
+            && let Some(verified) = identities.get(&hash).filter(|item| item.size == size)
+        {
+            item["lfs"] = json!({"oid": hex(&verified.sha256), "size": size, "pointerSize": pointer_size});
+        }
+        item
+    }).collect();
     Ok(Json(Value::Array(items)))
 }
 
@@ -795,7 +815,7 @@ pub(super) async fn resolve(
         ),
         (header::ACCEPT_RANGES, "bytes".to_owned()),
     ];
-    if let Stored::Crab { hash } = &file.stored {
+    if let Stored::Crab { hash, .. } = &file.stored {
         let refresh = format!(
             "{}/api/{}/{}/{}/xet-read-token/{commit}",
             hub.base(&headers),
