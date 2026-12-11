@@ -32,6 +32,7 @@ import type {
   InlineDiffThread,
 } from "./model";
 import { RepositoryMarkdown } from "../files/markdown";
+import { TableFileDiff } from "./table-file-diff";
 import { commentedLinesCss } from "./highlights";
 import { diffIgnoringWhitespace } from "./whitespace";
 
@@ -430,6 +431,9 @@ export function DiffView({
           {review?.renderFileActions?.(change)}
         </div>
       </div>
+      {!isCollapsed && state.data && (
+        <TableFileDiff repo={repo} file={state.data} />
+      )}
       {isCollapsed ? null : load ? (
         <Result state={state}>
           {() =>

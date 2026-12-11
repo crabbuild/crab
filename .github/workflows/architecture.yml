@@ -371,6 +371,10 @@ jobs:
             server::peer_e2e_tests::iceberg::rustfs_iceberg_release_gate \
             -- --ignored --exact --nocapture 2>&1 | tee "$evidence"
           grep -Eq '^test result: ok[.] 1 passed; 0 failed;' "$evidence"
+          cargo test -p crab-server --locked --lib \
+            iceberg::tests::lifecycle::rustfs_table_lifecycle_preserves_file_access \
+            -- --ignored --exact --nocapture 2>&1 | tee -a "$evidence"
+          test "$(grep -Ec '^test result: ok[.] 1 passed; 0 failed;' "$evidence")" -eq 2
 
       - name: Verify pinned Hugging Face clients through two replicas and TLS
         env:

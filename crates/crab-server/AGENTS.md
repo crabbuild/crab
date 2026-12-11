@@ -656,6 +656,7 @@ These are the cross-path rules. Read them before changing any owner above.
 - `src/s3/` admits through `app::membership` and writes only through `receive::publish_objects`. Keep S3 policy out of it.
 - `src/iceberg/` admits like `src/s3/` and publishes each catalog change as one commit through `receive::publish_objects`, so branch policy applies. Table file writes publish nothing; `iceberg::writable` is their only write check.
 - Table storage never replaces or deletes a key. Pointers anywhere in history may name it, and nothing yet proves a file unreferenced.
+- `src/iceberg/browser.rs` serves browser metadata reads through ordinary repository access. `src/iceberg/maintenance/` expires snapshots through native Git publication. The Repository Cell snapshots settings when it leases a run so a new owner recovers the same publication.
 - Catalog requests authenticate only by SigV4 in `server/http/boundary.rs`: no cookies, so no browser CSRF check. Their prefix names the repository for owner dispatch.
 - S3 content over the gateway's Git blob limit uploads to the repository's LFS store before its pointer publishes.
 - S3 content replacing a Crab file is prepared as Xet artifacts. `receive::publish_objects` attaches them to the capsule.

@@ -653,16 +653,24 @@ delete. Engines delete files when they clean up a failed write. Those deletes
 are refused, the files stay until cleanup, and Milestone 2 confirms that each
 engine tolerates the refusal.
 
-Nothing is expired or removed before Milestone 4. Until then every commit's
-metadata file and every uploaded file stays, including uploads that no commit
-published.
+Table objects remain immutable. Snapshot expiration updates the Git catalog,
+and all table files stay in storage while object collection is unqualified.
 
 Crab owns maintenance:
 
-- **Snapshot expiration** is a server job that commits `remove-snapshots`
-  through the commit protocol, so it is an ordinary, reviewable Git commit. It
-  never expires the current snapshot or a snapshot that an Iceberg ref names.
-  Its settings mirror S3 Tables' `minSnapshotsToKeep` and `maxSnapshotAgeHours`.
+- **Snapshot expiration** is an opt-in daily server job on the repository's
+  default branch. Administrators configure the minimum snapshots and maximum
+  age in **Tables → Snapshot maintenance**. The scheduling account must retain
+  its administrator grant. A Repository Cell lease records the admitted
+  policy, Git branch, and scheduling account. A replacement worker recovers
+  its publication with the native receipt. The job publishes one Git commit
+  using `remove-snapshots`. It preserves the current snapshot, every named
+  Iceberg ref, and any longer branch-specific retention. The repository shows
+  the latest 20 results, including policy and branch refusals. A run covers
+  up to 256 tables and namespaces. Repositories above either limit receive an
+  explicit failure. Git history still names the previous metadata, so reads
+  through an older revision keep their snapshots. Scheduled settings bind to
+  the repository's ownership and storage placement generation.
 - **File removal** deletes a table storage object only when it is older than a
   safety window and unreachable from every retained root. The window is three
   days by default, the default of S3 Tables' `unreferencedDays` and lakeFS's

@@ -1,0 +1,250 @@
+import { Link } from "@/components/navigation/link";
+import { Result } from "@/components/request/result";
+import { Badge } from "@/components/ui/badge";
+import {
+  endpoint,
+  navigate,
+  useRequest,
+  type Refs,
+  type Repository,
+} from "@/lib/api";
+import type { IcebergBrowserView, IcebergTableView } from "@/lib/contracts";
+import { short } from "@/lib/format";
+import { repoHref, revisionAddress } from "@/lib/repository-route";
+import { TableMaintenance } from "./tables-maintenance";
+import { RevisionPicker } from "./refs/picker";
+
+type Props = {
+  repo: Repository;
+  refs: Refs;
+  revision?: string;
+  url: URL;
+  account: boolean;
+  csrf: string;
+};
+
+export default function RepositoryTables({
+  repo,
+  refs,
+  revision,
+  url,
+  account,
+  csrf,
+}: Props) {
+  const namespace = url.searchParams.get("namespace") ?? undefined;
+  const table = url.searchParams.get("table") ?? undefined;
+  const params = { view: "tables", rev: revision };
+  const state = useRequest<IcebergBrowserView>(
+    endpoint(repo, "tables", { rev: revision, namespace, table }),
+    repo.id,
+  );
+  return (
+    <section className="mx-auto w-full max-w-5xl min-w-0 space-y-5 p-4 md:p-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-lg font-semibold">Tables</h1>
+        {revision && (
+          <RevisionPicker
+            refs={refs}
+            revision={revision}
+            onSelect={(name) =>
+              navigate(
+                repoHref(repo, {
+                  view: "tables",
+                  rev: revisionAddress(refs, name),
+                }),
+              )
+            }
+          />
+        )}
+      </div>
+      <Result state={state} timingLabel="Iceberg tables">
+        {({ connection, commit, namespaces, tables, table: detail }) =>
+          connection ? (
+            <div className="space-y-5">
+              <nav
+                aria-label="Table namespace"
+                className="flex flex-wrap items-center gap-2 text-sm"
+              >
+                <Link className="hover:underline" href={repoHref(repo, params)}>
+                  Namespaces
+                </Link>
+                {namespace?.split(".").map((level, index, levels) => {
+                  const path = levels.slice(0, index + 1).join(".");
+                  return (
+                    <span key={path} className="flex gap-2">
+                      <span aria-hidden="true">/</span>
+                      <Link
+                        className="hover:underline"
+                        href={repoHref(repo, { ...params, namespace: path })}
+                      >
+                        {level}
+                      </Link>
+                    </span>
+                  );
+                })}
+                {table && <span aria-current="page">/ {table}</span>}
+              </nav>
+              {detail ? (
+                <TableDetails table={detail} />
+              ) : (
+                <>
+                  {namespaces.length + tables.length === 0 && (
+                    <p className="rounded-md border px-4 py-6 text-sm text-muted-foreground">
+                      {namespace
+                        ? "This namespace is empty."
+                        : "This revision has no Iceberg namespaces."}
+                    </p>
+                  )}
+                  {namespaces.length + tables.length > 0 && (
+                    <ul className="divide-y rounded-md border">
+                      {namespaces.map((name) => (
+                        <li key={name}>
+                          <Link
+                            className="flex items-center justify-between gap-3 px-4 py-2 hover:bg-muted"
+                            href={repoHref(repo, {
+                              ...params,
+                              namespace: name,
+                            })}
+                          >
+                            <span>{name.split(".").at(-1)}</span>
+                            <Badge variant="outline">Namespace</Badge>
+                          </Link>
+                        </li>
+                      ))}
+                      {tables.map((name) => (
+                        <li key={name}>
+                          <Link
+                            className="flex items-center justify-between gap-3 px-4 py-2 hover:bg-muted"
+                            href={repoHref(repo, {
+                              ...params,
+                              namespace,
+                              table: name,
+                            })}
+                          >
+                            <span>{name}</span>
+                            <Badge variant="outline">Table</Badge>
+                          </Link>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </>
+              )}
+              <details className="rounded-md border px-4 py-3">
+                <summary className="cursor-pointer font-medium">
+                  Connection settings
+                </summary>
+                <dl className="mt-3 grid gap-2 text-sm sm:grid-cols-[10rem_minmax(0,1fr)]">
+                  <dt>REST catalog URI</dt>
+                  <dd className="break-all font-mono">
+                    {url.origin}/api/iceberg
+                  </dd>
+                  <dt>Warehouse</dt>
+                  <dd className="break-all font-mono">
+                    {connection.warehouse}
+                  </dd>
+                  <dt>S3 endpoint</dt>
+                  <dd className="break-all font-mono">
+                    {connection.s3_endpoint ??
+                      "Use the S3 endpoint provided by your server operator"}
+                  </dd>
+                  <dt>Signing region</dt>
+                  <dd className="font-mono">{connection.region}</dd>
+                  <dt>Signing service</dt>
+                  <dd className="font-mono">execute-api</dd>
+                  <dt>S3 addressing</dt>
+                  <dd>Path style</dd>
+                  {commit && (
+                    <>
+                      <dt>Displayed commit</dt>
+                      <dd>
+                        <Link
+                          className="font-mono hover:underline"
+                          href={repoHref(repo, { view: "commit", rev: commit })}
+                        >
+                          {short(commit)}
+                        </Link>
+                      </dd>
+                    </>
+                  )}
+                </dl>
+                {account && (
+                  <Link
+                    className="mt-3 inline-block text-sm underline"
+                    href="/-/settings/s3-keys"
+                  >
+                    Manage S3 access keys
+                  </Link>
+                )}
+              </details>
+              <TableMaintenance repo={repo} csrf={csrf} />
+            </div>
+          ) : (
+            <p className="rounded-md border px-4 py-6 text-sm text-muted-foreground">
+              Iceberg is unavailable for this repository.
+            </p>
+          )
+        }
+      </Result>
+    </section>
+  );
+}
+
+function TableDetails({ table }: { table: IcebergTableView }) {
+  const recent = table.snapshots.length;
+  return (
+    <article className="min-w-0 space-y-4">
+      <div>
+        <h2 className="break-all text-base font-medium">{table.name}</h2>
+        <code className="break-all text-xs text-muted-foreground">
+          {table.location}
+        </code>
+      </div>
+      <section className="space-y-2">
+        <h3 className="text-sm font-semibold">Current schema</h3>
+        {table.schema ? (
+          <pre className="max-h-80 overflow-auto rounded-md border p-3 text-xs">
+            {JSON.stringify(table.schema, null, 2)}
+          </pre>
+        ) : (
+          <p className="text-sm text-muted-foreground">
+            Schema exceeds the preview limit.
+          </p>
+        )}
+      </section>
+      <section className="space-y-2">
+        <h3 className="text-sm font-semibold">Snapshots</h3>
+        {recent === 0 ? (
+          <p className="text-sm text-muted-foreground">
+            No snapshots have been committed.
+          </p>
+        ) : (
+          <>
+            {recent < table.snapshot_count && (
+              <p className="text-sm text-muted-foreground">
+                Showing the {recent} latest snapshots of {table.snapshot_count}.
+              </p>
+            )}
+            <ul className="divide-y rounded-md border">
+              {table.snapshots.map((snapshot) => (
+                <li
+                  className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-2 text-sm"
+                  key={snapshot.id}
+                >
+                  <code>{snapshot.id}</code>
+                  <span>{snapshot.operation}</span>
+                  <span>
+                    {new Date(snapshot.timestamp_ms).toLocaleString()}
+                  </span>
+                  {table.current_snapshot === snapshot.id && (
+                    <Badge variant="outline">Current</Badge>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+      </section>
+    </article>
+  );
+}

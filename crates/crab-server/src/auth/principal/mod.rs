@@ -27,6 +27,7 @@ enum Credential {
     Deploy { expires_at: u64 },
     Import(Arc<crate::git_import::ReceiveGrant>),
     AutoMerge(Identity),
+    TableMaintenance(Identity),
 }
 
 #[derive(Clone, Copy)]
@@ -228,6 +229,20 @@ impl Principal {
             repository_owner: None,
         }
     }
+    pub(crate) fn table_maintenance(repository: Uuid, actor: Identity) -> Self {
+        Self {
+            credential: Credential::TableMaintenance(actor),
+            ..Self::anonymous().scoped_to_repository(Some(repository))
+        }
+    }
+
+    pub(crate) fn is_persisted_actor(&self) -> bool {
+        matches!(
+            self.credential,
+            Credential::AutoMerge(_) | Credential::TableMaintenance(_)
+        )
+    }
+
     pub(crate) fn is_auto_merge(&self) -> bool {
         matches!(self.credential, Credential::AutoMerge(_))
     }
@@ -358,7 +373,10 @@ impl Principal {
     pub(crate) fn authenticated(&self) -> bool {
         match &self.credential {
             Credential::Anonymous => false,
-            Credential::Local | Credential::Import(_) | Credential::AutoMerge(_) => true,
+            Credential::Local
+            | Credential::Import(_)
+            | Credential::AutoMerge(_)
+            | Credential::TableMaintenance(_) => true,
             Credential::User(session) => session.active(),
             Credential::Token(token) => token.active(),
             Credential::S3(key) => key.active(),
@@ -378,7 +396,9 @@ impl Principal {
             Credential::Automation(credential) if credential.active() => {
                 Some(credential.identity())
             }
-            Credential::AutoMerge(actor) => Some(actor.clone()),
+            Credential::AutoMerge(actor) | Credential::TableMaintenance(actor) => {
+                Some(actor.clone())
+            }
             Credential::Import(_) => Some(Identity {
                 issuer: "urn:crab:git-import".into(),
                 subject: "import-worker".into(),
@@ -445,9 +465,11 @@ impl Principal {
                     token.access,
                 ))
             }
-            // A stored auto-merge can outlive the scheduling session. Only
+            // A background job can outlive the scheduling session. Only
             // current durable repository and organization grants qualify it.
-            Credential::AutoMerge(actor) => Some((actor, &[][..], RepositoryAccess::Write)),
+            Credential::AutoMerge(actor) | Credential::TableMaintenance(actor) => {
+                Some((actor, &[][..], RepositoryAccess::Write))
+            }
             _ => None,
         };
         let grant = account.and_then(|(identity, groups, ceiling)| {
@@ -468,6 +490,12 @@ impl Principal {
                 .chain(group)
                 .chain(organization_access)
                 .max()
+                // Every publication revalidation must preserve the durable
+                // administrator grant that authorized the schedule.
+                .filter(|role| {
+                    !matches!(self.credential, Credential::TableMaintenance(_))
+                        || *role == RepositoryAccess::Admin
+                })
                 .map(|role| {
                     // The fork owner needs upstream access before getting
                     // write access to their own copy. Keep Git token ceilings.

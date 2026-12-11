@@ -60,6 +60,10 @@ pub(super) enum Change {
     /// Table commits that land together: one, or a transaction's.
     Commit(Vec<TableCommit>),
     Transaction(Vec<TableCommit>),
+    ExpireSnapshots {
+        policy: crate::cells::repository::iceberg_maintenance::IcebergRetention,
+        as_of_ms: i64,
+    },
     DropTable(TableName),
     Rename {
         source: TableName,
@@ -91,6 +95,7 @@ pub(super) enum Outcome {
     },
     Tables(Vec<Loaded>),
     Staged(TableMetadata),
+    Expired(u64),
     Done,
 }
 
@@ -407,6 +412,35 @@ impl Catalog {
                     Outcome::Tables(tables)
                 };
                 Ok((edit, outcome, commit_message(&actions)))
+            }
+            Change::ExpireSnapshots { policy, as_of_ms } => {
+                let mut count = 0_u64;
+                for table in super::maintenance::tables(reader).await? {
+                    let pointer = reader.table(&table).await?;
+                    let metadata = self.metadata(&pointer).await?;
+                    let snapshot_ids = super::maintenance::expire(&metadata, *policy, *as_of_ms)?;
+                    if snapshot_ids.is_empty() {
+                        continue;
+                    }
+                    count += snapshot_ids.len() as u64;
+                    self.commit_table(
+                        reader,
+                        &TableCommit {
+                            table,
+                            requirements: Vec::new(),
+                            updates: vec![Update::RemoveSnapshots { snapshot_ids }],
+                        },
+                        written,
+                        now_ms,
+                        &mut edit,
+                    )
+                    .await?;
+                }
+                Ok((
+                    edit,
+                    Outcome::Expired(count),
+                    "Expire Iceberg snapshots".into(),
+                ))
             }
             Change::DropTable(table) => {
                 let path = tree::pointer_path(table);

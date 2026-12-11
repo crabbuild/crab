@@ -8,6 +8,8 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+mod lifecycle;
+
 use crate::tests::{
     http::Harness,
     s3::{Key, Listener, create_key, serve, signed, signed_for, text, xml_value},

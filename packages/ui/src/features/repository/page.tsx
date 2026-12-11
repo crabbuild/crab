@@ -43,6 +43,7 @@ import {
   LinkIcon,
   SidebarCollapseIcon,
   TagIcon,
+  TableIcon,
   ProjectIcon,
   RepoForkedIcon,
   RepoIcon,
@@ -125,6 +126,7 @@ const Settings = lazy(() =>
 );
 const RepositoryCodeSearch = lazy(() => import("./code-search"));
 const RepositoryDatasets = lazy(() => import("./datasets"));
+const RepositoryTables = lazy(() => import("./tables"));
 const ForkComparison = lazy(() => import("./fork-compare"));
 const BrowseRepositories = lazy(() =>
   import("./catalog-browse").then((module) => ({
@@ -175,6 +177,7 @@ export function RepositoryPage({
       "tags",
       "code-search",
       "datasets",
+      "tables",
       "forks",
       "labels",
       "milestones",
@@ -497,6 +500,7 @@ export function RepositoryPage({
                 view !== "pulls" &&
                 view !== "settings" &&
                 view !== "datasets" &&
+                view !== "tables" &&
                 view !== "projects",
             },
             {
@@ -523,6 +527,12 @@ export function RepositoryPage({
               icon: DatabaseIcon,
               active: view === "datasets",
             },
+            {
+              view: "tables",
+              label: "Tables",
+              icon: TableIcon,
+              active: view === "tables",
+            },
             ...(!publicReader || repo.can_admin || repo.can_maintain
               ? [
                   {
@@ -537,7 +547,9 @@ export function RepositoryPage({
             .filter(
               (tab) =>
                 !publicReader ||
-                ["code", "datasets", "issues", "pulls"].includes(tab.view),
+                ["code", "datasets", "tables", "issues", "pulls"].includes(
+                  tab.view,
+                ),
             )
             .map(({ view: tab, label, icon: Icon, active }) => (
               <Link
@@ -546,7 +558,10 @@ export function RepositoryPage({
                 aria-current={active ? "page" : undefined}
                 href={repoHref(repo, {
                   view: tab,
-                  rev: tab === "datasets" ? navigationRevision : undefined,
+                  rev:
+                    tab === "datasets" || tab === "tables"
+                      ? navigationRevision
+                      : undefined,
                   section:
                     tab === "settings" && !repo.can_admin && !repo.can_maintain
                       ? "security"
@@ -957,7 +972,20 @@ export function RepositoryPage({
         ) : (
           <Result state={visibleRefState} timingLabel="Repository references">
             {(data) =>
-              view === "datasets" ? (
+              view === "tables" ? (
+                <Suspense
+                  fallback={<div className="notice">Loading tables…</div>}
+                >
+                  <RepositoryTables
+                    repo={repo}
+                    refs={data}
+                    revision={selected?.name ?? revision}
+                    url={url}
+                    account={Boolean(account)}
+                    csrf={csrf}
+                  />
+                </Suspense>
+              ) : view === "datasets" ? (
                 <Suspense
                   fallback={<div className="notice">Loading Data Studio…</div>}
                 >

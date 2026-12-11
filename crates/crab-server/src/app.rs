@@ -1253,7 +1253,7 @@ pub(crate) async fn membership(
     principal: &Principal,
     repo: &Repository,
 ) -> Result<Membership> {
-    if principal.is_auto_merge() {
+    if principal.is_persisted_actor() {
         // A persisted automation actor has no live session to enforce suspension.
         let auth = server.auth.as_ref().ok_or(Error::NotFound)?;
         let actor = principal.identity().ok_or(Error::NotFound)?;

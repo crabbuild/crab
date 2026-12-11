@@ -32,6 +32,7 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == deploy_tokens::PrepareAudit::ID
         || id == deploy_tokens::Acknowledge::ID
         || matches!(id, dataset_jobs::Admit::ID | dataset_jobs::Claim::ID | dataset_jobs::Advance::ID | dataset_jobs::Control::ID | dataset_jobs::FenceTicket::ID)
+        || matches!(id, iceberg_maintenance::Configure::ID | iceberg_maintenance::Claim::ID | iceberg_maintenance::Finish::ID)
         || id == file_commands::Prepare::ID
         || id == file_commands::Reserve::ID
         || id == file_commands::Freeze::ID
@@ -314,6 +315,15 @@ pub(in crate::cells) fn dispatch_mutation(
         #[cfg(test)]
         file_commands::tests::Unprepare::ID => {
             invoke_mutation::<file_commands::tests::Unprepare>(context, input)
+        }
+        iceberg_maintenance::Configure::ID => {
+            invoke_mutation::<iceberg_maintenance::Configure>(context, input)
+        }
+        iceberg_maintenance::Claim::ID => {
+            invoke_mutation::<iceberg_maintenance::Claim>(context, input)
+        }
+        iceberg_maintenance::Finish::ID => {
+            invoke_mutation::<iceberg_maintenance::Finish>(context, input)
         }
         dataset_jobs::Admit::ID => invoke_mutation::<dataset_jobs::Admit>(context, input),
         dataset_jobs::Claim::ID => invoke_mutation::<dataset_jobs::Claim>(context, input),
@@ -664,6 +674,9 @@ pub(in crate::cells) fn dispatch_read(
         }
         viewed::GetViewedFiles::ID => invoke_read::<viewed::GetViewedFiles>(context, input),
         pending_reviews::Get::ID => invoke_read::<pending_reviews::Get>(context, input),
+        iceberg_maintenance::Status::ID => {
+            invoke_read::<iceberg_maintenance::Status>(context, input)
+        }
         dataset_jobs::Get::ID => invoke_read::<dataset_jobs::Get>(context, input),
         dataset_jobs::Due::ID => invoke_read::<dataset_jobs::Due>(context, input),
         dataset_jobs::Checkpoints::ID => invoke_read::<dataset_jobs::Checkpoints>(context, input),

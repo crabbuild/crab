@@ -664,6 +664,7 @@ pub async fn serve(config: Config) -> Result<()> {
                   server.node_healthy.store(true, Ordering::Release);
                   if server.s3.is_some() {
                       background.spawn(crate::s3::multipart::sweep(server.clone()));
+                      background.spawn(crate::iceberg::maintenance::run(server.clone()));
                   }
                   s3 = s3_listener.take().map(|listener| {
                       tokio_util::task::AbortOnDropHandle::new(tokio::spawn(crate::s3::serve(

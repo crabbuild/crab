@@ -149,6 +149,20 @@ def spark_gate(root):
         assert spark.sql("SELECT id FROM crab.qualification.equality ORDER BY id").collect() == [
             (0,), (2,), (3,),
         ]
+        compacted = "crab.qualification.compacted"
+        spark.sql(f"CREATE TABLE {compacted} (id BIGINT) USING iceberg TBLPROPERTIES ('format-version'='2')")
+        for value in range(4):
+            spark.sql(f"INSERT INTO {compacted} VALUES ({value})")
+        before = catalog("dev").load_table("qualification.compacted").current_snapshot().snapshot_id
+        rewrite = spark.sql("CALL crab.system.rewrite_data_files("
+                            "table => 'qualification.compacted', "
+                            "options => map('min-input-files', '2'))").first()
+        assert rewrite.rewritten_data_files_count == 4
+        assert 0 < rewrite.added_data_files_count < rewrite.rewritten_data_files_count
+        assert spark.sql(f"SELECT id FROM {compacted} ORDER BY id").collect() == [(0,), (1,), (2,), (3,)]
+        assert spark.sql(f"SELECT count(*) FROM {compacted} VERSION AS OF {before}").first()[0] == 4
+        assert_ids(catalog("dev").load_table("qualification.compacted"), range(4))
+        print("Spark compacted four Iceberg data files and preserved the pre-compaction snapshot", flush=True)
     finally:
         spark.stop()
     print("Spark staged create, all v2 DELETE types, time travel, evolution, MERGE and overwrite passed", flush=True)

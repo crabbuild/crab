@@ -630,6 +630,8 @@ pub(crate) fn routes(server: Arc<Server>) -> axum::Router<Arc<Server>> {
         .merge(crate::auth::deploy_tokens::routes(Arc::clone(&server)))
         .merge(conversation::routes(Arc::clone(&server)))
         .merge(datasets::routes())
+        .merge(crate::iceberg::browser::routes())
+        .merge(crate::iceberg::maintenance::routes())
         .merge(discussion_lock::routes(Arc::clone(&server)))
         .merge(edit_history::routes(Arc::clone(&server)))
         .merge(duplicates::routes(Arc::clone(&server)))

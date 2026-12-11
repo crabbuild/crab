@@ -29,6 +29,16 @@ pub(super) struct Key {
 }
 
 impl Key {
+    pub(super) fn maintenance(id: Uuid) -> Self {
+        let digest = blake3::derive_key("Crab Iceberg snapshot expiration job v1", id.as_bytes());
+        let mut key = [0; 16];
+        key.copy_from_slice(&digest[..16]);
+        Self {
+            id: Uuid::from_bytes(key),
+            digest,
+        }
+    }
+
     pub(super) fn read(request: &Request, bytes: &[u8]) -> Result<Option<Self>, CatalogError> {
         if request.method().is_safe() {
             return Ok(None);

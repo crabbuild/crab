@@ -14,10 +14,12 @@
 //! receipt. The S3 listener supports single-request and multipart uploads.
 //! Table files remain immutable and the preview does not collect orphans.
 
+pub(crate) mod browser;
 mod commit;
 mod dependencies;
 mod error;
 mod handlers;
+pub(crate) mod maintenance;
 mod metadata;
 mod names;
 mod replay;

@@ -3,6 +3,7 @@ use std::{
     future::pending,
     io::Write as _,
     net::TcpListener,
+    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering},
@@ -17,7 +18,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
-use tokio::{process::Command, sync::Notify};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+    sync::Notify,
+};
 use uuid::Uuid;
 
 use super::process::{
@@ -251,6 +256,68 @@ async fn engine_phase(
         .replace(&key.secret, "[secret]");
     assert!(output.status.success(), "Iceberg {phase} failed: {details}");
     eprintln!("{details}");
+}
+
+async fn qualify_restore(fixture: &ProcessFixture, key: &Key, s3: &str) {
+    let raw = std::fs::read_to_string(&fixture.first.config).unwrap();
+    let mut config: toml::Value = toml::from_str(&raw).unwrap();
+    let source = config["storage"]["url"].as_str().unwrap();
+    let artifacts = fixture.local.path().join("table-backup");
+    std::fs::create_dir(&artifacts).unwrap();
+    // Reuse the full-root copy proof with provider credentials. Keep its
+    // isolated destination alive until a fresh server has scanned the rows.
+    let mut backup = Command::new(std::env::var_os("CRAB_ICEBERG_PYTHON").unwrap())
+        .args(["-u", "-B", "-c"])
+        .arg(
+            r#"
+import json, os, sys
+from pathlib import Path
+from project_root_backup import copy_root
+artifacts = Path(sys.argv[2])
+restored, _, cleanup = copy_root(sys.argv[1], artifacts, os.environ)
+try:
+    inventory = json.loads((artifacts / "source-inventory.json").read_text())
+    assert any("/tables/" in key and key.endswith(".parquet") for key in inventory)
+    assert any("/tables/" in key and key.endswith(".avro") for key in inventory)
+    assert any("/tables/" in key and key.endswith(".metadata.json") for key in inventory)
+    print(f"RESTORED {restored}", flush=True)
+    sys.stdin.readline()
+finally:
+    cleanup()
+"#,
+        )
+        .arg(source)
+        .arg(&artifacts)
+        .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests"))
+        .env("AWS_ENDPOINT_URL_S3", &fixture.storage_endpoint)
+        .stdout(Stdio::piped())
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(backup.stdout.take().unwrap()).lines();
+    let restored = tokio::time::timeout(Duration::from_secs(480), async {
+        while let Some(line) = stdout.next_line().await.unwrap() {
+            if let Some(url) = line.strip_prefix("RESTORED ") {
+                return url.to_owned();
+            }
+            eprintln!("{line}");
+        }
+        panic!("The Iceberg backup exited before producing its restore URL");
+    })
+    .await
+    .unwrap();
+    let fresh_cache = fixture.local.path().join("restored-without-cache");
+    assert!(!fresh_cache.exists());
+    config["storage"]["url"] = toml::Value::String(restored);
+    config["cells"]["data_dir"] = toml::Value::String(fresh_cache.to_str().unwrap().to_owned());
+    std::fs::write(&fixture.first.config, toml::to_string(&config).unwrap()).unwrap();
+    let server = fixture.start(&fixture.first).await;
+    engine_phase(fixture, key, &fixture.first.origin, s3, s3, "merged").await;
+    stop(server).await;
+    drop(backup.stdin.take());
+    assert!(backup.wait().await.unwrap().success());
+    eprintln!("Iceberg tables read through a fresh server after full-root backup and restore");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -511,7 +578,7 @@ async fn rustfs_iceberg_release_gate() {
     engine_phase(&fixture, &key, a, &s3_a, &s3_b, "advance").await;
     let cookie = login(&fixture.client, a, "/team/private").await;
     let session = get_session(&fixture.client, a, &cookie).await;
-    let write = |method, path| {
+    let write = |method, path: &str| {
         request(&fixture.client, a, &cookie, &session, method, path)
             .header("x-crab-repository-id", repository)
     };
@@ -581,6 +648,46 @@ async fn rustfs_iceberg_release_gate() {
         .error_for_status()
         .unwrap();
     engine_phase(&fixture, &key, b, &s3_b, &s3_a, "merged").await;
+    let maintenance = format!("{REPOSITORY}/tables/maintenance");
+    write(Method::PUT, &maintenance)
+        .json(&json!({"retention":{"min_snapshots":1,"max_snapshot_age_hours":1}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    // The other HTTP replica observes the status of whichever worker leased the job.
+    let maintained = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let response: Value = request(
+                &fixture.client,
+                b,
+                &cookie,
+                &session,
+                Method::GET,
+                &maintenance,
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+            if let Some(run) = response["history"]
+                .as_array()
+                .and_then(|history| history.first())
+            {
+                return run.clone();
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(maintained["expired_snapshots"], 0, "{maintained}");
     stop(first).await;
     stop(second).await;
+    qualify_restore(&fixture, &key, &s3_a).await;
 }
