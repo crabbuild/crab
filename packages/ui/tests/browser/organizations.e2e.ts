@@ -103,7 +103,8 @@ async function fixture(page: Page) {
       return route.fulfill({ json: { repositories: [] } });
     if (
       method === "GET" &&
-      path === `/api/owners/${encodeURIComponent(state.organization.handle)}/package-registries`
+      path ===
+        `/api/owners/${encodeURIComponent(state.organization.handle)}/package-registries`
     )
       return route.fulfill({
         json: { items: [], next_slug: null, registries: [], stats: {} },
