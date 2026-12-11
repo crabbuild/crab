@@ -76,10 +76,11 @@ pub(crate) async fn serve(request: Request) -> Response {
                             | "projects"
                             | "rulesets"
                             | "datasets"
+                            | "tables"
                     ))
                 || matches!(
                     components.as_slice(),
-                    [_, _, "fork-compare" | "datasets", _]
+                    [_, _, "fork-compare" | "datasets" | "tables", _]
                 )
                 || matches!(components.as_slice(), [_, _, "projects", id]
                     if uuid::Uuid::parse_str(id).is_ok_and(|id| !id.is_nil()))
@@ -178,6 +179,13 @@ mod tests {
             ("/team/repo.name/code-search", StatusCode::OK),
             ("/team/repo.name/datasets", StatusCode::OK),
             ("/team/repo.name/datasets/feature%2Fx", StatusCode::OK),
+            ("/team/repo.name/tables", StatusCode::OK),
+            (
+                "/team/repo.name/tables/main?namespace=analytics&table=orders",
+                StatusCode::OK,
+            ),
+            ("/team/repo.name/tables/refs%2Ftags%2Fv1", StatusCode::OK),
+            ("/team/repo.name/tables/main/unknown", StatusCode::NOT_FOUND),
             (
                 "/team/repo.name/datasets/main/unknown",
                 StatusCode::NOT_FOUND,
