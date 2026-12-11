@@ -126,7 +126,10 @@ test("organization owners can search teams and reconcile a stale grant edit", as
   );
 
   await page.goto("/team/project/settings");
-  await page.getByRole("link", { name: "Team access", exact: true }).click();
+  const sectionPicker = page.getByRole("combobox", {
+    name: "Repository settings section",
+  });
+  await chooseSelectOption(sectionPicker, { label: "Team access" });
   const save = page.getByRole("button", { name: "Save team access" });
   const add = page.getByRole("button", { name: "Add team", exact: true });
   const removeDeleted = page.getByRole("button", {
@@ -216,8 +219,10 @@ test("organization owners can search teams and reconcile a stale grant edit", as
   await expect(page.getByRole("alert")).toContainText(
     "Unable to load this view",
   );
+  await sectionPicker.click();
   await expect(
-    page.getByRole("link", { name: "Team access", exact: true }),
+    page.getByRole("option", { name: "Team access", exact: true }),
   ).toHaveCount(0);
+  await page.keyboard.press("Escape");
   await expect(add).toHaveCount(0);
 });

@@ -148,7 +148,7 @@ impl Read for List {
         let search = SqlValue::Text(input.search.to_lowercase());
         let repository = input.repository.map(blob).unwrap_or(SqlValue::Null);
         let linked = SqlValue::Integer(i64::from(!input.linkable));
-        let mut after = input.after.unwrap_or(Uuid::nil());
+        let mut after = input.after.unwrap_or_default();
         let mut items = Vec::new();
         // Scan bounded batches so inaccessible projects do not consume visible page slots.
         while items.len() <= 30 {
@@ -465,7 +465,7 @@ impl Read for Items {
         };
         predicate.push_str(" AND (? IS NULL OR status=?)");
         bindings.extend([status.clone(), status]);
-        bindings.push(blob(input.after.unwrap_or(Uuid::nil())));
+        bindings.push(blob(input.after.unwrap_or_default()));
         let rows = context.query(
             &format!("SELECT data {predicate} AND id>? ORDER BY id LIMIT 51"),
             &bindings,

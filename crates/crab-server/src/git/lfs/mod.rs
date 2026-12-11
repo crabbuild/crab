@@ -247,13 +247,13 @@ async fn ensure_active(
     principal: &Principal,
     repository: &Repository,
 ) -> Result<()> {
-    principal.identity().ok_or(Error::Forbidden)?;
     let current = crate::app::membership(server, principal, repository)
         .await
         .map_err(|error| match error {
             crate::app::Error::NotFound => Error::NotFound,
             error => Error::Settings(Box::new(error)),
         })?;
+    current.principal.identity().ok_or(Error::Forbidden)?;
     if !current.principal.can_write(repository.id) {
         return Err(Error::Forbidden);
     }

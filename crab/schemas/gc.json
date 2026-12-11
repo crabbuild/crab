@@ -87,6 +87,12 @@
       "minimum": 0.0,
       "type": "integer"
     },
+    "table_objects_deleted": {
+      "description": "Number of unreachable managed Iceberg objects deleted or planned.",
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    },
     "xorbs_deleted": {
       "description": "Number of xorb objects deleted.",
       "format": "uint64",
@@ -100,6 +106,7 @@
     "dry_run",
     "packs_deleted",
     "shards_deleted",
+    "table_objects_deleted",
     "xorbs_deleted"
   ],
   "title": "GcSummary",

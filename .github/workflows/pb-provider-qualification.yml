@@ -385,6 +385,7 @@ jobs:
 
       - name: Exercise CDN delivery through both service interfaces
         env:
+          RUST_MIN_STACK: "8388608"
           CARGO_TARGET_DIR: ${{ runner.temp }}/provider-cdn-features
           GIT_SHA: ${{ github.sha }}
         run: |

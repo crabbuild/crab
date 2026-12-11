@@ -409,14 +409,14 @@ pub(super) async fn create_table(
                     let metadata = stage_create(&catalog, &table, &request).await?;
                     Ok(super::commit::Built {
                         commit: None,
-                        outcome: Outcome::Staged(metadata),
+                        outcome: Outcome::Staged(Box::new(metadata)),
                     })
                 })
                 .await?;
             let Outcome::Staged(metadata) = outcome else {
                 return Err(unexpected());
             };
-            metadata
+            *metadata
         } else {
             stage_create(&catalog, &table, &request).await?
         };

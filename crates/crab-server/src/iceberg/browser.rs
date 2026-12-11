@@ -117,56 +117,66 @@ impl TableChange {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum BrowserError {
+    #[error(transparent)]
+    App(#[from] app::Error),
+    #[error(transparent)]
+    Catalog(#[from] CatalogError),
+}
+
+impl IntoResponse for BrowserError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::App(error) => error.into_response(),
+            Self::Catalog(error) => error.into_response(),
+        }
+    }
+}
+
 async fn apply(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path(address): Path<(String, String)>,
     body: Bytes,
-) -> Result<Json<serde_json::Value>, Response> {
-    let repository =
-        app::repository(&server, &principal, &address).map_err(IntoResponse::into_response)?;
-    let result = async {
-        let _permit = server.iceberg.admit()?;
-        if server.s3.is_none() {
-            return Err(CatalogError::NotFound(
-                "Iceberg is unavailable for this repository".into(),
-            ));
-        }
-        let principal = super::admit(&server, &principal, &repository).await?;
-        let request: TableCommand = parse(&body)?;
-        if request.request_id.is_nil() {
-            return Err(CatalogError::BadRequest("Use a unique request ID".into()));
-        }
-        let expected = ObjectId::from_hex(request.expected_head.as_bytes())
-            .ok()
-            .filter(|oid| oid.kind() == gix_hash::Kind::Sha1 && !oid.is_null())
-            .ok_or_else(|| {
-                CatalogError::BadRequest("Choose a branch at a full Git commit ID".into())
-            })?;
-        let (reference, _) = crab_s3_gateway::namespace::resolve_reference(&request.reference)
-            .map_err(|_| CatalogError::BadRequest("Choose a Git branch".into()))?;
-        if reference != request.reference {
-            return Err(CatalogError::BadRequest(
-                "Use the full Git branch name".into(),
-            ));
-        }
-        let catalog = Catalog {
-            server: Arc::clone(&server),
-            repository,
-            principal,
-            reference,
-        };
-        catalog
-            .publish_at(
-                request.change.into_change()?,
-                Key::browser(request.request_id, &body),
-                expected,
-            )
-            .await?;
-        Ok(Json(serde_json::json!({"committed": true})))
+) -> Result<Json<Value>, BrowserError> {
+    let repository = app::repository(&server, &principal, &address)?;
+    let _permit = server.iceberg.admit()?;
+    if server.s3.is_none() {
+        return Err(
+            CatalogError::NotFound("Iceberg is unavailable for this repository".into()).into(),
+        );
     }
-    .await;
-    result.map_err(IntoResponse::into_response)
+    let principal = super::admit(&server, &principal, &repository).await?;
+    let request: TableCommand = parse(&body)?;
+    if request.request_id.is_nil() {
+        return Err(CatalogError::BadRequest("Use a unique request ID".into()).into());
+    }
+    let expected = ObjectId::from_hex(request.expected_head.as_bytes())
+        .ok()
+        .filter(|oid| oid.kind() == gix_hash::Kind::Sha1 && !oid.is_null())
+        .ok_or_else(|| {
+            CatalogError::BadRequest("Choose a branch at a full Git commit ID".into())
+        })?;
+    let (reference, _) = crab_s3_gateway::namespace::resolve_reference(&request.reference)
+        .map_err(|_| CatalogError::BadRequest("Choose a Git branch".into()))?;
+    if reference != request.reference {
+        return Err(CatalogError::BadRequest("Use the full Git branch name".into()).into());
+    }
+    let catalog = Catalog {
+        server: Arc::clone(&server),
+        repository,
+        principal,
+        reference,
+    };
+    catalog
+        .publish_at(
+            request.change.into_change()?,
+            Key::browser(request.request_id, &body),
+            expected,
+        )
+        .await?;
+    Ok(Json(serde_json::json!({"committed": true})))
 }
 
 #[derive(Deserialize)]
@@ -260,7 +270,7 @@ async fn browse(
             Json(view),
         )
             .into_response(),
-        Err(error) => error,
+        Err(error) => error.into_response(),
     }
 }
 
@@ -269,26 +279,17 @@ async fn browse_view(
     principal: Principal,
     address: (String, String),
     selection: Selection,
-) -> Result<IcebergBrowserView, Response> {
-    let repository =
-        app::repository(&server, &principal, &address).map_err(IntoResponse::into_response)?;
-    let membership = app::membership(&server, &principal, &repository)
-        .await
-        .map_err(IntoResponse::into_response)?;
+) -> Result<IcebergBrowserView, BrowserError> {
+    let repository = app::repository(&server, &principal, &address)?;
+    let membership = app::membership(&server, &principal, &repository).await?;
     let Some(s3) = server.s3.as_ref().filter(|_| membership.s3_access) else {
         return Ok(IcebergBrowserView::default());
     };
-    let _permit = server
-        .iceberg
-        .admit()
-        .map_err(IntoResponse::into_response)?;
+    let _permit = server.iceberg.admit()?;
     let resolve = |reference: &str| {
         crab_s3_gateway::namespace::resolve_reference(reference)
             .map(|(reference, _)| reference)
-            .map_err(|_| {
-                CatalogError::BadRequest("Choose a Git branch, tag, or commit".into())
-                    .into_response()
-            })
+            .map_err(|_| CatalogError::BadRequest("Choose a Git branch, tag, or commit".into()))
     };
     // Resolve the selected revision with the same grammar as engine configuration.
     let connection_ref = match selection.rev.as_deref() {
@@ -296,8 +297,7 @@ async fn browse_view(
         None => repository
             .default_ref()
             .await
-            .map_err(super::service_failure)
-            .map_err(IntoResponse::into_response)?,
+            .map_err(super::service_failure)?,
     };
     let mut view = IcebergBrowserView {
         connection: Some(IcebergConnection {
@@ -318,8 +318,7 @@ async fn browse_view(
         && repository
             .ref_oid(&connection_ref)
             .await
-            .map_err(super::service_failure)
-            .map_err(IntoResponse::into_response)?
+            .map_err(super::service_failure)?
             .is_none()
     {
         return Ok(view);
@@ -328,15 +327,14 @@ async fn browse_view(
         .namespace
         .as_ref()
         .map(|name| namespace(name))
-        .transpose()
-        .map_err(IntoResponse::into_response)?;
+        .transpose()?;
     let catalog = Catalog {
         server: Arc::clone(&server),
         repository: Arc::clone(&repository),
         principal: membership.principal,
         reference: connection_ref,
     };
-    let reader = catalog.read().await.map_err(IntoResponse::into_response)?;
+    let reader = catalog.read().await?;
     view.commit = Some(reader.snapshot.commit_oid().to_string());
     let result = async {
         if let Some(namespace) = namespace.as_ref() {
@@ -365,15 +363,10 @@ async fn browse_view(
         Ok(view)
     }
     .await;
-    let view = reader
-        .finish(result)
-        .await
-        .map_err(IntoResponse::into_response)?;
-    let current = app::membership(&server, &principal, &repository)
-        .await
-        .map_err(IntoResponse::into_response)?;
+    let view = reader.finish(result).await?;
+    let current = app::membership(&server, &principal, &repository).await?;
     if !current.s3_access || !current.principal.can_read(repository.id) {
-        return Err(app::Error::NotFound.into_response());
+        return Err(app::Error::NotFound.into());
     }
     Ok(view)
 }

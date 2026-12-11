@@ -364,13 +364,15 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                     && authorization_error.is_none()
                     && let Some(kind) = redirect_kind
                 {
+                    // A denied read can follow a rename of the same repository.
+                    // Switching identities at a reused address would admit a new request.
                     match moved::response(
                         &server,
                         &principal,
                         request.uri(),
                         kind,
                         (owner, name),
-                        requested_repository,
+                        requested_repository.or(Some(repository.id)),
                     )
                     .await
                     {

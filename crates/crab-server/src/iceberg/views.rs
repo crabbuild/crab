@@ -481,7 +481,7 @@ impl Catalog {
                 };
                 return Ok((
                     edit,
-                    Outcome::View(loaded),
+                    Outcome::View(Box::new(loaded)),
                     format!("Register Iceberg view {name}"),
                 ));
             }
@@ -541,10 +541,10 @@ impl Catalog {
         edit.put(&tree::view_path(name), tree::canonical(&pointer)?)?;
         Ok((
             edit,
-            Outcome::View(Loaded {
+            Outcome::View(Box::new(Loaded {
                 metadata_location: location,
                 metadata,
-            }),
+            })),
             format!("{action} Iceberg view {name}"),
         ))
     }

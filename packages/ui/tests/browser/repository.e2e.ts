@@ -869,6 +869,7 @@ test("GitHub paths retain file context, pin permalinks, and restore browser hist
     "Pull requests",
     "Projects",
     "Datasets",
+    "Tables",
     "Settings",
   ]);
   await expect(

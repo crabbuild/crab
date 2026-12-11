@@ -101,10 +101,10 @@ pub(super) enum Outcome {
         missing: Vec<String>,
     },
     Tables(Vec<Loaded>),
-    Staged(TableMetadata),
+    Staged(Box<TableMetadata>),
     Expired(u64),
     Maintained(crate::cells::repository::iceberg_maintenance::Counts),
-    View(views::Loaded),
+    View(Box<views::Loaded>),
     Done,
 }
 

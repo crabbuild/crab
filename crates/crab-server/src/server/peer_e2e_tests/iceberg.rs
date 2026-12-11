@@ -596,9 +596,11 @@ async fn rustfs_iceberg_release_gate() {
             parquet::file::reader::SerializedFileReader::new(bytes::Bytes::copy_from_slice(data))
                 .unwrap();
         use parquet::{file::reader::FileReader, record::Field};
+        let (positions, remainder) = positions.as_chunks::<4>();
+        assert!(remainder.is_empty());
         let positions: std::collections::BTreeSet<_> = positions
-            .chunks_exact(4)
-            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()) as usize)
+            .iter()
+            .map(|bytes| u32::from_le_bytes(*bytes) as usize)
             .collect();
         for (position, row) in data.get_row_iter(None).unwrap().enumerate() {
             let row = row.unwrap();
