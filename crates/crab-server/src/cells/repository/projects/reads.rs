@@ -164,7 +164,7 @@ impl Read for ListProjects {
     type Output = ProjectPage;
     fn execute(context: &mut Transaction<'_>, input: ProjectQuery) -> Result<Self::Output> {
         preparation::ensure_ready(context)?;
-        let rows=context.query("SELECT data FROM repository_projects WHERE archived=? AND (?=0 OR is_template=1) AND id>? ORDER BY id LIMIT 21",&[SqlValue::Integer(i64::from(input.archived)),SqlValue::Integer(i64::from(input.templates)),id(input.after.unwrap_or(Uuid::nil()))])?;
+        let rows=context.query("SELECT data FROM repository_projects WHERE archived=? AND (?=0 OR is_template=1) AND id>? ORDER BY id LIMIT 21",&[SqlValue::Integer(i64::from(input.archived)),SqlValue::Integer(i64::from(input.templates)),id(input.after.unwrap_or_default())])?;
         let mut items = rows
             .rows
             .iter()
@@ -339,7 +339,7 @@ impl Read for Items {
                 Ok((issue_type::group(has_type_field, issue_type), result_u64_from_row(row, 2)?))
             }).collect::<Result<BTreeMap<_,_>>>()
         }).transpose()?;
-        args.push(id(input.after.unwrap_or(Uuid::nil())));
+        args.push(id(input.after.unwrap_or_default()));
         let rows = context.query(
             &format!("SELECT p.data,COALESCE(i.assignees,r.assignees) {predicate} AND p.id>? ORDER BY p.id LIMIT 51"),
             &args,
