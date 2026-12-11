@@ -545,15 +545,16 @@ async fn organization_owner_name(
     actor: Uuid,
 ) -> app::Result<String> {
     let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
-    if let Some(view) = app::query_output(
-        cells
-            .query::<crate::cells::organization::GetOrganization>(
-                Address::Organization(organization),
-                None,
-                Caller { actor },
-            )
-            .await,
-    )? {
+    let view = cells
+        .query::<crate::cells::organization::GetOrganization>(
+            Address::Organization(organization),
+            None,
+            Caller { actor },
+        )
+        .await
+        .map_err(super::organizations::read_error)?
+        .output;
+    if let Some(view) = view {
         return Ok(view.organization.handle);
     }
     Ok(crate::catalog::organization_namespace(organization))
@@ -638,7 +639,6 @@ async fn create_organization(
     let worker = Arc::clone(&server);
     let account = principal.clone();
     let prepare = move |cancel: tokio_util::sync::CancellationToken| async move {
-        ensure_can_create(&worker, organization, actor).await?;
         let cells = worker.cells().ok_or(app::Error::CellUnavailable)?;
         let address = Address::Organization(organization);
         let owner = organization_owner_name(&worker, organization, actor).await?;
