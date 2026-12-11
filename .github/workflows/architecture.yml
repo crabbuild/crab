@@ -89,7 +89,7 @@ on:
   workflow_dispatch:
     inputs:
       hub_large:
-        description: "Run concurrent 2 GiB Hub transfers through owner loss with per-replica memory limits"
+        description: "Measure concurrent 2 GiB Hub transfers before and after owner loss with per-replica memory limits"
         type: boolean
         default: false
 
@@ -201,7 +201,7 @@ jobs:
     name: Server Cell RustFS recovery
     runs-on: ubuntu-latest
     # Cold builds and the full server suite precede the process restart proof.
-    timeout-minutes: ${{ inputs.hub_large && 90 || 60 }}
+    timeout-minutes: ${{ inputs.hub_large && 150 || 60 }}
     env:
       AWS_ACCESS_KEY_ID: crab
       AWS_SECRET_ACCESS_KEY: crab
@@ -350,8 +350,9 @@ jobs:
           export CRAB_HF_PYTHON="$apps/bin/python" CRAB_HF_LEGACY_PYTHON="$legacy/bin/python"
           export CRAB_HTTP_CELL_TEST_BINARY="$CARGO_TARGET_DIR/debug/crab-server"
           export AWS_ENDPOINT_URL_S3="$CRAB_HTTP_CELL_TEST_ENDPOINT"
+          modes=(default)
           if [[ "$QUALIFY_HUB_LARGE" == true ]]; then
-            export CRAB_HF_TEST_LARGE=1
+            modes=(warm 1)
             export HUB_CGROUP_ROOT="/sys/fs/cgroup/crab-hub-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
             export HUB_SERVER_BINARY="$CRAB_HTTP_CELL_TEST_BINARY"
             # Move the launcher before exec so the fixture can signal the real server PID.
@@ -365,7 +366,7 @@ jobs:
           set -euo pipefail
           case "${3:-}" in
             serve)
-              group="$HUB_CGROUP_ROOT/$$"
+              group="$HUB_CGROUP_ROOT/$CRAB_HF_TEST_LARGE-$$"
               sudo mkdir "$group"
               echo 4294967296 | sudo tee "$group/memory.max" >/dev/null
               echo $$ | sudo tee "$group/cgroup.procs" >/dev/null
@@ -376,24 +377,76 @@ jobs:
             chmod +x "$launcher"
             export CRAB_HTTP_CELL_TEST_BINARY="$launcher"
           fi
-          evidence="${RUNNER_TEMP}/crab-huggingface-https.log"
-          cargo test -p crab-server --locked --lib \
-            server::peer_e2e_tests::huggingface::rustfs_hub_clients_operate_through_https_and_repository_handoff \
-            -- --ignored --exact --nocapture 2>&1 | tee "$evidence"
-          grep -Eq '^test result: ok[.] 1 passed; 0 failed;' "$evidence"
-          if [[ "$QUALIFY_HUB_LARGE" == true ]]; then
-            grep -Fq 'Hub write capacity bytes=1431306240 (owner) 1431306240 (survivor)' "$evidence"
-            for group in "$HUB_CGROUP_ROOT"/*/; do
-              printf 'Linux cgroup peak bytes: %s\n' "$(cat "${group}memory.peak")" | tee -a "$evidence"
-              grep -qx 'oom_kill 0' "${group}memory.events"
-            done
-          fi
+          run_hub_test() {
+            local evidence=$1 test=$2
+            cargo test -p crab-server --locked --lib "$test" \
+              -- --ignored --exact --nocapture 2>&1 | tee "$evidence" || return
+            grep -Eq '^test result: ok[.] 1 passed; 0 failed;' "$evidence"
+          }
+
+          PATH="$apps/bin:$PATH" run_hub_test \
+            "${RUNNER_TEMP}/crab-huggingface-stock-copy.log" \
+            huggingface::tests::hub_clients::hub_clients_upload_download_and_deduplicate_through_crab
+          PATH="$apps/bin:$PATH" run_hub_test \
+            "${RUNNER_TEMP}/crab-huggingface-stock-reuse.log" \
+            huggingface::tests::hub_clients::stock_xet_upload_reuses_authorized_chunks_across_private_repositories
+
+          load_status=0
+          for mode in "${modes[@]}"; do
+            evidence="${RUNNER_TEMP}/crab-huggingface-https-$mode.log"
+            prefix="$CRAB_HTTP_CELL_TEST_PREFIX/hub-$mode"
+            CRAB_HTTP_CELL_TEST_PREFIX="$prefix" CRAB_HF_TEST_LARGE="$mode" run_hub_test \
+              "$evidence" \
+              server::peer_e2e_tests::huggingface::rustfs_hub_clients_operate_through_https_and_repository_handoff || load_status=1
+            if [[ "$mode" == warm ]]; then
+              grep -Eq 'Hub dedup load .*replacement=false .*hit_p99_us=Some' "$evidence" || load_status=1
+              # The next run needs disk for fresh multi-GiB payloads and native preparation.
+              aws --endpoint-url "$CRAB_HTTP_CELL_TEST_ENDPOINT" s3 rm \
+                "s3://$CRAB_HTTP_CELL_TEST_BUCKET/$prefix/" --recursive --only-show-errors || load_status=1
+            elif [[ "$mode" == 1 ]]; then
+              grep -Fq 'Hub write capacity bytes=1431306240 (owner) 1431306240 (survivor)' "$evidence" || load_status=1
+              grep -Fq 'Hub dedup SIGKILL recovery first_hit_after_ms=' "$evidence" || load_status=1
+              grep -Eq 'Hub dedup load .*replacement=true .*hit_p99_us=Some' "$evidence" || load_status=1
+            fi
+            if [[ "$QUALIFY_HUB_LARGE" == true ]]; then
+              for group in "$HUB_CGROUP_ROOT/$mode"-*/; do
+                printf 'Linux cgroup peak bytes: %s\n' "$(cat "${group}memory.peak")" | tee -a "$evidence" || load_status=1
+                grep -qx 'oom_kill 0' "${group}memory.events" || load_status=1
+              done
+            fi
+          done
+          exit "$load_status"
 
       - name: Qualify repository creation, Git push, and real process restart
         run: |
           python3 crates/crab-server/tests/qualify_cellar_process.py \
             --binary "$CARGO_TARGET_DIR/debug/crab-server" \
             --artifacts "${RUNNER_TEMP}/crab-cellar-process-proof"
+      - name: Retain RustFS storage timing
+        if: always()
+        run: |
+          set -euo pipefail
+          if docker container inspect cell-runtime-rustfs >/dev/null 2>&1; then
+            docker logs cell-runtime-rustfs 2>&1 | python3 -c '
+          import json
+          import sys
+
+          events = {
+              "http_request_inflight_slow",
+              "put_object_store_inflight_slow",
+              "set_disk_commit_tail_slow",
+          }
+          fields = ("timestamp", "event", "method", "duration_ms", "object_size", "stage")
+          for line in sys.stdin:
+              try:
+                  record = json.loads(line)
+              except json.JSONDecodeError:
+                  continue
+              if isinstance(record, dict) and record.get("event") in events:
+                  print(json.dumps({key: record[key] for key in fields if key in record}))
+          ' > "${RUNNER_TEMP}/crab-rustfs-storage-timing.jsonl"
+          fi
+
       - name: Retain native process evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -401,7 +454,8 @@ jobs:
           name: cellar-process-proof-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/crab-cellar-process-proof/**/receipt.json
-            ${{ runner.temp }}/crab-huggingface-https.log
+            ${{ runner.temp }}/crab-huggingface-*.log
+            ${{ runner.temp }}/crab-rustfs-storage-timing.jsonl
           if-no-files-found: warn
 
   binary-contracts:
