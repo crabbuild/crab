@@ -339,7 +339,7 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Qualify Iceberg v2 engines, owner recovery, and PR promotion
+      - name: Qualify Iceberg engines, owner recovery, and PR promotion
         env:
           CRAB_ICEBERG_TRINO_IMAGE: trinodb/trino:484@sha256:0d22d9d4333a49dbb3194118d9a14e6726ed90f7eb76afdfe883df90a8b6ece1
         run: |
@@ -366,7 +366,7 @@ jobs:
           export CRAB_HTTP_CELL_TEST_BINARY="$CARGO_TARGET_DIR/debug/crab-server"
           export AWS_ENDPOINT_URL_S3="$CRAB_HTTP_CELL_TEST_ENDPOINT"
           export AWS_ALLOW_HTTP=true AWS_VIRTUAL_HOSTED_STYLE_REQUEST=false
-          evidence="${RUNNER_TEMP}/crab-iceberg-v2.log"
+          evidence="${RUNNER_TEMP}/crab-iceberg.log"
           cargo test -p crab-server --locked --lib \
             server::peer_e2e_tests::iceberg::rustfs_iceberg_release_gate \
             -- --ignored --exact --nocapture 2>&1 | tee "$evidence"
@@ -445,7 +445,7 @@ jobs:
           path: |
             ${{ runner.temp }}/crab-cellar-process-proof/**/receipt.json
             ${{ runner.temp }}/crab-huggingface-https.log
-            ${{ runner.temp }}/crab-iceberg-v2.log
+            ${{ runner.temp }}/crab-iceberg.log
           if-no-files-found: warn
 
   binary-contracts:

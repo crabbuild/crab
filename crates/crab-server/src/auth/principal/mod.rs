@@ -119,6 +119,13 @@ impl Principal {
         }
     }
 
+    pub(crate) fn account_s3_key(&self) -> Option<&super::s3_keys::S3Key> {
+        match &self.credential {
+            Credential::S3(key) if key.active() => Some(key),
+            _ => None,
+        }
+    }
+
     /// The personal access token that authenticated this request, if any.
     pub(crate) fn personal_token(&self) -> Option<&super::personal_tokens::PersonalToken> {
         match &self.credential {

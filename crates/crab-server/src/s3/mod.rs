@@ -48,6 +48,7 @@ use crate::server::http::owner::{self, Dispatch, Surface};
 use crate::{app, auth::Principal, repository::Repository, server::Server};
 
 mod content;
+pub(crate) mod delegation;
 mod listing;
 pub(crate) mod multipart;
 mod objects;
@@ -224,6 +225,11 @@ impl S3Auth for SharedKeys {
             .auth
             .as_ref()
             .ok_or_else(|| s3_error!(InvalidAccessKeyId))?;
+        if delegation::is_vended(access_key) {
+            return delegation::secret(auth, access_key)
+                .map(SecretKey::from)
+                .ok_or_else(|| s3_error!(InvalidAccessKeyId));
+        }
         let (secret, principal) = auth
             .s3_credential(access_key)
             .await
@@ -254,14 +260,17 @@ impl S3Access for SharedKeys {
                 "Sign requests with an S3 access key from your account settings"
             ));
         };
-        let principal = self
-            .0
-            .verified
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&credentials.access_key)
-            .map(|(_, principal)| principal.clone())
-            .ok_or_else(|| s3_error!(AccessDenied))?;
+        let principal = if delegation::is_vended(&credentials.access_key) {
+            delegation::authorize(&self.0.server, cx, &credentials.access_key).await?
+        } else {
+            self.0
+                .verified
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&credentials.access_key)
+                .map(|(_, principal)| principal.clone())
+                .ok_or_else(|| s3_error!(AccessDenied))?
+        };
         let admission = cx.extensions_mut().get::<Arc<owner::Admission>>().cloned();
         cx.extensions_mut()
             .insert(principal.with_repository_owner(admission));

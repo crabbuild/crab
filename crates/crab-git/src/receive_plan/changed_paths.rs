@@ -157,6 +157,7 @@ impl<R: Received, S: GraphSource, C: Fn() -> bool> Validator<'_, R, S, C> {
         };
         let root = observer.root;
         let maximum = observer.max_file_bytes;
+        let visit_directory = observer.visit_directory;
         let Some(root_entry) = self
             .load(tree)?
             .tree
@@ -178,7 +179,14 @@ impl<R: Received, S: GraphSource, C: Fn() -> bool> Validator<'_, R, S, C> {
         let mut pending = vec![(root_entry.oid, root.to_vec())];
         while let Some((tree, prefix)) = pending.pop() {
             self.step()?;
-            for entry in self.tree_entries(Some(tree))?.into_values() {
+            let entries = self.tree_entries(Some(tree))?;
+            let files: Vec<_> = entries
+                .values()
+                .filter(|entry| !is_tree(entry))
+                .map(|entry| entry.name.as_slice())
+                .collect();
+            visit_directory(&files).map_err(|source| ReceivePlanError::Subtree { source })?;
+            for entry in entries.into_values() {
                 self.step()?;
                 let mut path = prefix.clone();
                 path.push(b'/');

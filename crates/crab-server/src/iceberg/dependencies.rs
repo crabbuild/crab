@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, io::Read};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read,
+};
 
 use apache_avro::{Schema, from_avro_datum, types::Value};
 use bytes::Bytes;
@@ -14,31 +17,59 @@ const HEAD_CONCURRENCY: usize = 16;
 
 type Files = BTreeMap<String, u64>;
 
+#[derive(Default)]
+struct References {
+    files: Files,
+    data_files: BTreeSet<String>,
+    vector_targets: BTreeSet<String>,
+}
+
 pub(super) async fn verify(
     repository: Uuid,
     layout: &StoreLayout<Store>,
     metadata: &TableMetadata,
 ) -> Result<(), CatalogError> {
     let root = tree::table_location(repository, metadata.table_uuid);
-    if metadata.location != root {
-        return Err(invalid(&metadata.location, "Unexpected table location"));
-    }
     let mut manifests = Files::new();
-    let mut lists = std::collections::BTreeSet::new();
+    let mut lists = BTreeSet::new();
     for snapshot in &metadata.snapshots {
         if lists.insert(&snapshot.manifest_list) {
             let content = read(repository, layout, &root, &snapshot.manifest_list, None).await?;
-            for (path, size) in records(content, Record::Manifest).await? {
+            for (path, size) in records(content, Record::Manifest).await?.files {
                 insert(&mut manifests, path, size)?;
             }
         }
     }
 
     let mut files = Files::new();
+    let mut data_files = BTreeSet::new();
+    let mut vector_targets = BTreeSet::new();
     for (path, size) in manifests {
         let content = read(repository, layout, &root, &path, Some(size)).await?;
-        for (path, size) in records(content, Record::File).await? {
+        let references = records(
+            content,
+            Record::File {
+                vectors: metadata.format_version == 3,
+            },
+        )
+        .await?;
+        for (path, size) in references.files {
             insert(&mut files, path, size)?;
+        }
+        data_files.extend(references.data_files);
+        vector_targets.extend(references.vector_targets);
+        if vector_targets.len() > MAX_REFERENCES {
+            return Err(CatalogError::BadRequest(
+                "Too many deletion vector targets in one table".into(),
+            ));
+        }
+    }
+    for target in vector_targets {
+        if !data_files.contains(&target) {
+            return Err(invalid(
+                &target,
+                "Deletion vector target is missing from the table manifests",
+            ));
         }
     }
     for statistics in metadata
@@ -168,10 +199,10 @@ fn load_error(location: &str, error: StorageError) -> CatalogError {
 #[derive(Clone, Copy)]
 enum Record {
     Manifest,
-    File,
+    File { vectors: bool },
 }
 
-async fn records(bytes: Bytes, record: Record) -> Result<Files, CatalogError> {
+async fn records(bytes: Bytes, record: Record) -> Result<References, CatalogError> {
     tokio::task::spawn_blocking(move || parse_container(&bytes, record))
         .await
         .map_err(|error| {
@@ -187,7 +218,7 @@ type ParseResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 // Read the container framing here so file, record, and expanded block limits
 // apply before handing engine-supplied records to Avro's value decoder.
-fn parse_container(mut bytes: &[u8], record: Record) -> ParseResult<Files> {
+fn parse_container(mut bytes: &[u8], record: Record) -> ParseResult<References> {
     bytes = bytes
         .strip_prefix(b"Obj\x01")
         .ok_or("Missing Avro container header")?;
@@ -206,7 +237,7 @@ fn parse_container(mut bytes: &[u8], record: Record) -> ParseResult<Files> {
     };
     let mut sync = [0; 16];
     bytes.read_exact(&mut sync)?;
-    let mut files = Files::new();
+    let mut references = References::default();
     let mut records = 0;
     let mut expanded = 0;
     while !bytes.is_empty() {
@@ -224,8 +255,9 @@ fn parse_container(mut bytes: &[u8], record: Record) -> ParseResult<Files> {
         let mut remaining = block.as_slice();
         for _ in 0..count {
             let value = from_avro_datum(&schema, &mut remaining, None)?;
-            if let Some((path, size)) = reference(value, record)?
-                && files
+            if let Some((path, size)) = reference(value, record, &mut references)?
+                && references
+                    .files
                     .insert(path, size)
                     .is_some_and(|existing| existing != size)
             {
@@ -237,7 +269,7 @@ fn parse_container(mut bytes: &[u8], record: Record) -> ParseResult<Files> {
         }
         records += count;
     }
-    Ok(files)
+    Ok(references)
 }
 
 fn long(bytes: &mut &[u8]) -> ParseResult<usize> {
@@ -284,7 +316,11 @@ fn decode_block(codec: &[u8], input: &[u8], limit: usize) -> ParseResult<Vec<u8>
     Ok(output)
 }
 
-fn reference(value: Value, record: Record) -> ParseResult<Option<(String, u64)>> {
+fn reference(
+    value: Value,
+    record: Record,
+    references: &mut References,
+) -> ParseResult<Option<(String, u64)>> {
     fn fields(value: Value) -> ParseResult<BTreeMap<String, Value>> {
         match value {
             Value::Record(fields) => Ok(fields.into_iter().collect()),
@@ -295,7 +331,7 @@ fn reference(value: Value, record: Record) -> ParseResult<Option<(String, u64)>>
     let mut fields_value = fields(value)?;
     let (path, size) = match record {
         Record::Manifest => ("manifest_path", "manifest_length"),
-        Record::File => {
+        Record::File { vectors } => {
             match fields_value.remove("status") {
                 Some(Value::Int(2)) => return Ok(None), // Deleted entries do not contribute files to this snapshot.
                 Some(Value::Int(0 | 1)) => (),
@@ -306,6 +342,24 @@ fn reference(value: Value, record: Record) -> ParseResult<Option<(String, u64)>>
                     .remove("data_file")
                     .ok_or("Missing data_file")?,
             )?;
+            if matches!(fields_value.get("file_format"), Some(Value::String(format)) if format.eq_ignore_ascii_case("puffin"))
+            {
+                if !vectors {
+                    return Err("Deletion vectors require Iceberg format version 3".into());
+                }
+                let target = deletion_vector(&fields_value)?;
+                if !references.vector_targets.insert(target.to_owned()) {
+                    return Err(
+                        "Two deletion vectors in a manifest target the same data file".into(),
+                    );
+                }
+            }
+            if vectors
+                && matches!(fields_value.get("content"), Some(Value::Int(0)))
+                && let Some(Value::String(path)) = fields_value.get("file_path")
+            {
+                references.data_files.insert(path.to_owned());
+            }
             ("file_path", "file_size_in_bytes")
         }
     };
@@ -315,4 +369,34 @@ fn reference(value: Value, record: Record) -> ParseResult<Option<(String, u64)>>
         }
         _ => Err("Missing Iceberg file path or size".into()),
     }
+}
+
+fn deletion_vector(fields: &BTreeMap<String, Value>) -> ParseResult<&str> {
+    fn optional(value: Option<&Value>) -> Option<&Value> {
+        match value? {
+            Value::Union(_, value) => Some(value.as_ref()),
+            value => Some(value),
+        }
+    }
+
+    let (
+        Some(Value::String(target)),
+        Some(Value::Long(offset)),
+        Some(Value::Long(length)),
+        Some(Value::Long(size)),
+        Some(Value::Int(1)),
+    ) = (
+        optional(fields.get("referenced_data_file")),
+        optional(fields.get("content_offset")),
+        optional(fields.get("content_size_in_bytes")),
+        fields.get("file_size_in_bytes"),
+        fields.get("content"),
+    )
+    else {
+        return Err("A deletion vector needs a target data file and byte range".into());
+    };
+    if *offset < 4 || *length <= 0 || !offset.checked_add(*length).is_some_and(|end| end <= *size) {
+        return Err("Deletion vector range exceeds its Puffin file".into());
+    }
+    Ok(target)
 }

@@ -72,11 +72,13 @@ pub trait GraphSource {
 
 type VisitSubtreeFile =
     dyn FnMut(&[u8], ObjectId, &[u8]) -> std::result::Result<(), SourceError> + Send;
+type VisitSubtreeDirectory = fn(&[&[u8]]) -> std::result::Result<(), SourceError>;
 
 /// Inspects bounded regular files under one root entry before Git publication.
 pub struct SubtreeObserver {
     pub root: &'static [u8],
     pub max_file_bytes: usize,
+    pub visit_directory: VisitSubtreeDirectory,
     pub visit: Box<VisitSubtreeFile>,
 }
 

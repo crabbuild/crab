@@ -1,7 +1,8 @@
-"""Pinned real-engine qualification for the Crab Server Iceberg v2 catalog."""
+"""Pinned real-engine qualification for the Crab Server Iceberg catalog."""
 
 import concurrent.futures
 import hashlib
+import json
 import os
 import socket
 import subprocess
@@ -111,7 +112,7 @@ def spark_gate(root):
         "client.region": "us-east-1", "s3.endpoint": S3, "s3.path-style-access": "true",
     }
     builder = (
-        SparkSession.builder.master("local[2]").appName("Crab Iceberg v2 qualification")
+        SparkSession.builder.master("local[2]").appName("Crab Iceberg qualification")
         .config("spark.ui.enabled", "false")
         .config("spark.driver.host", "127.0.0.1")
         .config("spark.driver.bindAddress", "127.0.0.1")
@@ -121,6 +122,9 @@ def spark_gate(root):
         .config("spark.jars", os.environ["CRAB_ICEBERG_JARS"])
         .config("spark.sql.extensions", "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions")
         .config("spark.sql.catalog.crab", "org.apache.iceberg.spark.SparkCatalog")
+        .config("spark.sql.catalog.source", "org.apache.iceberg.spark.SparkCatalog")
+        .config("spark.sql.catalog.source.type", "hadoop")
+        .config("spark.sql.catalog.source.warehouse", str(root / "source"))
     )
     for name, value in options.items():
         builder = builder.config(f"spark.sql.catalog.crab.{name}", value)
@@ -163,9 +167,106 @@ def spark_gate(root):
         assert spark.sql(f"SELECT count(*) FROM {compacted} VERSION AS OF {before}").first()[0] == 4
         assert_ids(catalog("dev").load_table("qualification.compacted"), range(4))
         print("Spark compacted four Iceberg data files and preserved the pre-compaction snapshot", flush=True)
+        spark_v3(spark)
     finally:
         spark.stop()
     print("Spark staged create, all v2 DELETE types, time travel, evolution, MERGE and overwrite passed", flush=True)
+
+
+def spark_v3(spark):
+    spark.sql("CREATE NAMESPACE source.qualification")
+    spark.sql("CREATE TABLE source.qualification.events USING iceberg "
+              "TBLPROPERTIES ('format-version'='2') AS SELECT id FROM range(4)")
+    table = "crab.qualification.v3_events"
+    spark.sql(f"CREATE TABLE {table} USING iceberg TBLPROPERTIES "
+              "('format-version'='2','write.delete.mode'='merge-on-read') "
+              "AS SELECT * FROM source.qualification.events")
+    original = spark.sql(f"SELECT snapshot_id FROM {table}.snapshots").first()[0]
+    spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('format-version'='3')")
+    spark.sql(f"INSERT INTO {table} VALUES (4), (5)")
+    lineage = spark.sql(
+        f"SELECT id, _row_id, _last_updated_sequence_number FROM {table} ORDER BY id"
+    ).collect()
+    assert len(lineage) == 6 and len({row[1] for row in lineage}) == 6
+    assert all(row[1] is not None and row[2] is not None for row in lineage)
+    spark.sql(f"DELETE FROM {table} WHERE id = 1")
+    vectors = spark.sql(
+        f"SELECT file_format, referenced_data_file, content_offset, content_size_in_bytes "
+        f"FROM {table}.files WHERE content = 1"
+    ).collect()
+    assert len(vectors) == 1 and vectors[0].file_format == "PUFFIN"
+    assert vectors[0].referenced_data_file.endswith(".parquet")
+    assert vectors[0].content_offset >= 4 and vectors[0].content_size_in_bytes > 0
+    assert spark.sql(f"SELECT count(*) FROM {table} VERSION AS OF {original}").first()[0] == 4
+    loaded = catalog("dev").load_table("qualification.v3_events")
+    assert loaded.metadata.format_version == 3 and loaded.metadata.next_row_id >= 6
+    assert loaded.current_snapshot().first_row_id is not None
+
+    # Spark's SQL ALTER TABLE rejects DEFAULT. Apply the valid Iceberg REST
+    # schema update and exercise actual Spark reads of rows written earlier.
+    schema = loaded.schema().model_dump(mode="json", by_alias=True)
+    schema["schema-id"] += 1
+    schema["fields"].append({
+        "id": loaded.metadata.last_column_id + 1, "name": "event", "type": "string",
+        "required": False, "initial-default": "previous", "write-default": "new",
+    })
+    updated = commit_http("namespaces/qualification/tables/v3_events", {"updates": [
+        {"action": "add-schema", "schema": schema},
+        {"action": "set-current-schema", "schema-id": -1},
+    ]})
+    assert updated.ok, updated.text
+    spark.catalog.refreshTable(table)
+    assert [tuple(row) for row in spark.sql(f"SELECT id, event FROM {table} ORDER BY id").collect()] == [
+        (id, "previous") for id in (0, 2, 3, 4, 5)
+    ]
+    assert updated.json()["metadata"]["schemas"][-1]["fields"][-1]["write-default"] == "new"
+    route = "namespaces/qualification/tables/v3_events"
+    wrapped = commit_http(route, {"updates": [{
+        "action": "add-encryption-key",
+        "encryption-key": {"key-id": "qualification-key", "encrypted-key-metadata": "Zml4dHVyZQ=="},
+    }]})
+    assert wrapped.ok, wrapped.text
+    metadata = spark._jvm.org.apache.iceberg.TableMetadataParser.fromJson(
+        json.dumps(wrapped.json()["metadata"])
+    )
+    assert metadata.encryptionKeys().get(0).keyId() == "qualification-key"
+    spark.catalog.refreshTable(table)
+    assert spark.sql(f"SELECT count(*) FROM {table}").first()[0] == 5
+    removed = commit_http(route, {"updates": [{
+        "action": "remove-encryption-key", "key-id": "qualification-key",
+    }]})
+    assert removed.ok and not removed.json()["metadata"].get("encryption-keys"), removed.text
+    types = ("timestamp_ns", "timestamptz_ns", "unknown", "geometry", "geography")
+    created = commit_http("namespaces/qualification/tables", {
+        "name": "v3_types", "properties": {"format-version": "3"},
+        "schema": {"type": "struct", "schema-id": 0, "fields": [
+            {"id": index, "name": f"field_{index}", "type": data_type, "required": False}
+            for index, data_type in enumerate(types, 1)
+        ]},
+    })
+    assert created.ok, created.text
+    java_schema = spark._jvm.org.apache.iceberg.TableMetadataParser.fromJson(
+        json.dumps(created.json()["metadata"])
+    ).schema()
+    assert tuple(java_schema.findType(f"field_{index}").toString()
+                 for index in range(1, len(types) + 1)) == types
+    assert tuple(str(field.field_type) for field in
+                 catalog("dev").load_table("qualification.v3_types").schema().columns) == types
+    variant = "crab.qualification.v3_variant"
+    spark.sql(f"CREATE TABLE {variant} (id BIGINT, payload VARIANT) USING iceberg "
+              "TBLPROPERTIES ('format-version'='3')")
+    spark.sql(f"""INSERT INTO {variant} SELECT 1L, parse_json('{{"score":4}}')""")
+    assert spark.sql(f"SELECT variant_get(payload, '$.score', 'INT') FROM {variant}").first()[0] == 4
+    view = "crab.qualification.current_events"
+    spark.sql(f"CREATE VIEW {view} AS SELECT id FROM {table} WHERE id >= 3")
+    assert [tuple(row) for row in spark.sql(f"SELECT * FROM {view} ORDER BY id").collect()] == [
+        (3,), (4,), (5,),
+    ]
+    spark.sql(f"CREATE OR REPLACE VIEW {view} AS SELECT id FROM {table} WHERE id = 5")
+    assert [tuple(row) for row in spark.sql(f"SELECT * FROM {view}").collect()] == [(5,)]
+    print("Spark external Iceberg import, v3 upgrade, row lineage, deletion vectors, defaults, variant, "
+          "encryption metadata and views passed",
+          flush=True)
 
 
 def equality_fixture(tables):
@@ -255,8 +356,6 @@ def commit_http(path, payload):
     from botocore.auth import SigV4Auth
     from botocore.awsrequest import AWSRequest
     from botocore.credentials import Credentials
-    import json
-
     def signed(method, url, body=None):
         request = AWSRequest(method=method, url=url, data=body, headers={"Content-Type": "application/json"})
         SigV4Auth(Credentials(KEY, SECRET), "execute-api", "us-east-1").add_auth(request)
@@ -307,7 +406,28 @@ def duckdb_gate():
         assert db.execute("SELECT id FROM crab.qualification.events ORDER BY id").fetchall() == [
             (0,), (1,), (2,), (3,),
         ]
-    print("DuckDB REST catalog scan passed", flush=True)
+        assert db.execute("SELECT id, event FROM crab.qualification.v3_events ORDER BY id").fetchall() == [
+            (id, "previous") for id in (0, 2, 3, 4, 5)
+        ]
+        db.execute("""
+            CREATE TABLE crab.qualification.duckdb_v3_writes WITH ('format-version' = 3) AS
+            SELECT TIMESTAMP_NS '2026-05-20 12:00:00.123456789' AS recorded
+        """)
+        assert db.execute("""
+            SELECT epoch_ns(recorded) = epoch_ns(TIMESTAMP_NS '2026-05-20 12:00:00.123456789')
+            FROM crab.qualification.duckdb_v3_writes
+        """).fetchall() == [(True,)]
+        db.execute("ALTER TABLE crab.qualification.duckdb_v3_writes ADD COLUMN marker VARCHAR")
+        db.execute("ALTER TABLE crab.qualification.duckdb_v3_writes ALTER COLUMN marker SET DEFAULT 'assigned'")
+        db.execute("""
+            INSERT INTO crab.qualification.duckdb_v3_writes (recorded)
+            VALUES (TIMESTAMP_NS '2026-05-20 12:00:00.987654321')
+        """)
+        assert db.execute("""
+            SELECT marker FROM crab.qualification.duckdb_v3_writes
+            WHERE recorded = TIMESTAMP_NS '2026-05-20 12:00:00.987654321'
+        """).fetchall() == [("assigned",)]
+    print("DuckDB REST v2 and v3 scans, staged create, nanosecond values and defaults passed", flush=True)
 
 
 def trino_gate(root):
@@ -364,12 +484,22 @@ s3.aws-secret-key={SECRET}
         assert cursor.fetchall() == [[0], [1], [2], [3]]
         cursor.execute("SELECT id FROM equality ORDER BY id")
         assert cursor.fetchall() == [[0], [2], [3]]
+        cursor.execute("SELECT id, event FROM v3_events ORDER BY id")
+        assert cursor.fetchall() == [[id, "previous"] for id in (0, 2, 3, 4, 5)]
+        cursor.execute("""
+            CREATE TABLE v3_nanoseconds WITH (format_version = 3) AS
+            SELECT TIMESTAMP '2026-05-20 12:00:00.123456789' AS recorded
+        """)
+        cursor.execute("""
+            SELECT recorded = TIMESTAMP '2026-05-20 12:00:00.123456789' FROM v3_nanoseconds
+        """)
+        assert cursor.fetchall() == [[True]]
     except Exception:
         subprocess.run(["docker", "logs", "--tail", "80", name], check=False)
         raise
     finally:
         subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    print("Trino REST catalog and equality delete scan passed", flush=True)
+    print("Trino REST v2 and v3 scans, defaults and nanosecond write passed", flush=True)
 
 
 def main():

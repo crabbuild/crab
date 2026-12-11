@@ -32,8 +32,9 @@ What runs:
 - **Catalog** (`crates/crab-server/src/iceberg/`). The REST routes under
   `/api/iceberg/v1` on the public listener, signed with SigV4 and an S3 access
   key (`crates/crab-server/src/auth/s3_keys/sigv4/`): configuration,
-  namespaces and their properties, tables (create, staged create, load,
-  commit, drop, rename), and multi-table transactions.
+  paginated namespace, table, and view listings, namespace properties, table
+  creation and registration, SQL views, multi-table transactions, and
+  table-scoped S3 credential vending.
 - **Commits.** Each change publishes one Git commit on the warehouse branch
   through native publication, so a protected branch refuses it as it refuses
   a push. Tags and commit IDs are read-only warehouses. A requirement that
@@ -46,10 +47,10 @@ What runs:
   changes share a guard over `.iceberg` pointers. It verifies that metadata,
   manifest lists, manifests, live data and delete files, and statistics belong
   to the target table and exist at the declared sizes where available.
-- **Metadata rules** (`crates/crab-server/src/iceberg/metadata/`). Format
-  version 2 requirements and 21 update actions, in Crab code rather than
-  `iceberg` 0.11; the [metadata engine decision](#decisions) stays open.
-  Tables are created with `gc.enabled=false`.
+- **Metadata rules** (`crates/crab-server/src/iceberg/metadata/`). The default
+  table format is v2. V3 accepts row lineage, deletion vector references,
+  schema defaults, and wrapped encryption key metadata. Managed tables
+  require `gc.enabled=false`.
 - **Repository UI.** The Tables tab lists tables at the selected Git revision
   and shows catalog connection settings. A table pointer in a pull request
   shows the schema and snapshot changes between its two revisions.
@@ -63,7 +64,7 @@ Not yet:
 - Physical cleanup and managed compaction. Unreferenced table files and
   superseded metadata stay in storage.
 - Maintenance metrics and audit events.
-- Format version 3, views, encryption keys, OAuth2, credential vending, and
+- Full v3 engine qualification, encrypted manifest publication, OAuth2, and
   the S3 Tables control plane.
 
 `crates/crab-server/src/iceberg/tests.rs` covers the catalog through real
@@ -85,13 +86,13 @@ path, the metadata engine dependency, and the rule changes listed under
 | Table files | Immutable objects in per-repository table storage, outside Git trees. Git holds one small pointer file per table. | Iceberg metadata stores absolute file locations, so a file's address must survive branches, renames, and transfers. Iceberg manifests already index data files, so Git trees need not grow with them. |
 | Data path | Engines read and write table files through Crab's S3 listener at a virtual address. Crab issues no credentials or signed URLs for the backing object store. | The address can survive storage moves and lets an engine use one S3 key for tables. Each backing provider needs its own qualification. Every table byte passes through Crab Server, and every manifest records the virtual address. |
 | Catalog API | The Iceberg REST catalog at `/api/iceberg` on the server's public listener. | Spark, Trino, PyIceberg, and DuckDB all use it. S3 Tables and lakeFS both expose it. |
-| Credentials | One S3 access key signs catalog requests with SigV4 and signs table file requests. | Engines need an S3 key for table files anyway, and S3 keys have read and write scopes. S3 Tables and lakeFS also authenticate their catalogs with the storage key. Personal access tokens are refused outside Git transport and the GitHub API, and they have no read-only scope. |
+| Credentials | An account S3 access key signs catalog requests. Engines can request temporary credentials for one table on Crab's S3 listener. | Each delegated request still uses the account's current membership, S3 policy, and key scope. |
 | Addressing | `warehouse = <owner>/<repository>/<ref>`, with the ref written as in Git. Tags and commit IDs are read-only warehouses. | One catalog names one version of the repository, as a checkout does. |
 | Concurrency | Iceberg requirements are checked per table. The owning replica runs catalog commits to one branch in order, and the branch moves by compare-and-swap. | Writers to different tables on one branch neither conflict nor starve each other. A stale commit to the same table fails with 409, and the client retries. |
 | Recovery | The Iceberg `Idempotency-Key` header, backed by a Repository Cell reservation and the publication receipt. | A retried commit whose response was lost returns the published result and never publishes twice. |
 | Cleanup | Table storage refuses client deletes and overwrites, and tables carry `gc.enabled=false`. Crab expires snapshots and removes a file only after proving that no retained ref or commit reaches it. | A file can be shared by every branch and tag that descends from the commit that wrote it. Engine-side expiration sees only one branch. The storage refusal is the guarantee. The property makes engines stop before they try. |
 | Forks | A fork cannot use the tables it inherits, and a fork's pull request cannot promote a table. | Inherited pointers name the source repository's storage. The fork cannot write there, and the source's cleanup cannot see the fork's refs. |
-| Metadata engine | `iceberg` (iceberg-rust) 0.11 applies requirements and updates, inside a new `crates/crab-iceberg`. | It handles all 23 update types without a second implementation of the table specification. Its cost is described under [Dependency](#dependency). |
+| Metadata engine | Crab applies updates and validates a bounded immutable file closure. | The [upstream comparison](#dependency) identifies reusable format logic and the publication checks that Crab must own. |
 
 ## Goals and non-goals
 
@@ -112,7 +113,7 @@ Goals:
 
 Non-goals for the first release:
 
-- Iceberg views and functions, server-side scan planning, query execution,
+- Iceberg functions, server-side scan planning, query execution,
   Delta Lake, and Hudi.
 - Credentials or signed URLs for the backing object store.
 - Tables that reference files in another repository, and tables shared across
@@ -447,13 +448,39 @@ works against a self-hosted catalog address. Milestone 2 qualifies it.
 | `GET, HEAD, POST, DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}` | 2 |
 | `POST /v1/{prefix}/tables/rename` | 2 |
 | `POST /v1/{prefix}/transactions/commit` | 2 |
-| `POST /v1/{prefix}/namespaces/{namespace}/register` | 4, for imports |
+| `POST /v1/{prefix}/namespaces/{namespace}/register` | Register a managed table |
+| `GET /v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials` | Refresh table-scoped S3 credentials |
+| `GET, POST /v1/{prefix}/namespaces/{namespace}/views` | List and create views |
+| `GET, HEAD, POST, DELETE /v1/{prefix}/namespaces/{namespace}/views/{view}` | Load, check, replace, and drop views |
+| `POST /v1/{prefix}/views/rename` and `POST /v1/{prefix}/namespaces/{namespace}/register-view` | Rename and register views |
 
-Views, functions, scan planning, remote signing, credential vending, metrics,
-and unregister are not advertised. Clients built on Iceberg Java answer view
-lookups locally when the view routes are not advertised
-([source](https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/rest/RESTSessionCatalog.java)),
-so Trino lists tables without view support.
+Start a paginated list with `pageToken=`. The continuation pins the Git
+commit and is bound to the warehouse, listing kind, and namespace. The final
+page returns a null `next-page-token`. Without a page token, the catalog
+returns a single list within its existing catalog size limit. Functions, scan
+planning, remote signing, metrics, and unregister remain outside this surface.
+
+### Registration and import
+
+Register a table at an unused identifier with its immutable
+`s3://<repository-id>--tables/<table-uuid>/metadata/<version>-<uuid>.metadata.json`
+location. The server checks that the table owns the metadata file, requires
+`gc.enabled=false`, and verifies referenced files through native publication.
+Registration has create semantics and rejects requests to overwrite a table.
+For a table in another catalog, use an engine that can read the source and
+write a new Crab table. Spark CTAS copies a selected snapshot into managed
+storage and commits it to the chosen Crab branch. The imported table starts
+its own snapshot history.
+
+```sql
+CREATE TABLE crab.analytics.events USING iceberg AS
+SELECT * FROM source.analytics.events VERSION AS OF 123456789;
+```
+
+SQL views store versioned schema and dialect representations. Their pointers
+follow the same Git publication rules as table pointers. A table and a view
+cannot share an identifier. The query engine evaluates the stored SQL and
+supplies access to referenced tables.
 
 ### Table rules
 
@@ -761,6 +788,13 @@ a moved repository loses its tables. Milestone 4 qualifies each.
   (`crates/crab-server/src/auth/s3_keys/mod.rs`). Access that is granted only
   through an identity-provider group therefore does not reach tables. This is
   the S3 listener's rule today.
+- A client can request `vended-credentials` through
+  `X-Iceberg-Access-Delegation` or refresh via the table's credentials route.
+  The credentials expire after at most 15 minutes and work only under that
+  table's UUID in Crab's S3 gateway. Reads use current repository access.
+  A write credential also requires a writable branch at issuance and current
+  write authority at use. Revoking the account key invalidates its delegated
+  credentials. The catalog and other S3 buckets require account credentials.
 - S3 keys belong to accounts. A pipeline therefore runs with an account's key,
   because Crab has no organization-owned S3 key, and deploy and automation
   tokens work only on Git transport.
@@ -827,7 +861,7 @@ snapshot logs and assign sequence numbers, and for format 3 row IDs.
 `TableMetadataBuilder::build`, plus the Avro readers that cleanup needs
 ([documentation](https://docs.rs/iceberg/0.11.0/iceberg/)).
 
-The cost is real. The crate has no feature flags. It requires arrow `^58.4`,
+The crate requires arrow `^58.4`,
 parquet `^58.4`, apache-avro `^0.21`, reqwest, and tokio; storage backends
 live in a separate crate that Crab does not need. The workspace already
 builds arrow 55 and 60 and parquet 55 and 59 (`Cargo.lock`), so the server
@@ -835,6 +869,26 @@ would build a third arrow and parquet line. Isolating the dependency in
 `crab-iceberg` keeps it out of every other crate. The alternative is a Crab
 implementation of the table metadata rules. It avoids the dependency but makes
 Crab responsible for specification conformance across format versions.
+
+The Iceberg Java 1.11 reference, through Spark 4.0.3, wrote an upgraded v3
+table with legacy and lineage snapshots and a Puffin deletion vector.
+Iceberg Rust 0.11 reproduced Java's v2-to-v3 metadata upgrade and parsed
+the same Avro files with matching row ranges and vector location, offset,
+and length. Its metadata builder also implements encryption key updates.
+The Rust parser accepted nanosecond timestamps and variant, and refused
+`unknown`, `geometry`, and `geography` in Java-compatible v3 schemas. Crab
+retains the schema JSON for those types.
+The Rust manifest reader materializes decoded entries and its file reader reads
+whole files. Crab's publication boundary needs independent limits on Avro
+blocks, expanded bytes, records, and referenced object ranges, even if the
+metadata builder is adopted later. The server keeps its bounded Avro reader
+and managed-storage policy. Spark covers v3 publication, variant values,
+and historical reads. DuckDB and Trino query Spark's v3 table with initial
+defaults and deletion vectors, and both engines round-trip a nanosecond
+timestamp. DuckDB applies the write default on insert. Spark 4.0.3 reads the
+initial default for older rows and rejects inserts that omit the defaulted
+column. Encrypted manifest lists require a key manager and bounded decryption
+before dependency validation.
 
 SigV4 verification needs no new dependency. `crab-server` already depends on
 `sha2` and `hmac`.
@@ -846,8 +900,8 @@ SigV4 verification needs no new dependency. `crab-server` already depends on
 | **1. Table storage** | `<repository-id>--tables` buckets on the S3 listener: create-only writes with identical-retry success, ranged reads, listing, multipart uploads, refused deletes, write admission (key scope, S3 policy, archive, and mirror), separate admission pools, and the reserved owner shape. Decide the multipart path and which replicas serve table reads. | PyIceberg with a SQL catalog creates a table in table storage and appends twice, and DuckDB reads both snapshots by metadata location. Overwrites and deletes fail, and a retried identical upload succeeds. An archived repository refuses uploads. The table stays readable after the repository is renamed and transferred. A scan and a write at the target concurrency (proposed: 64 concurrent range reads and 16 concurrent uploads) finish with no throttled request, and throughput per replica is recorded. |
 | **2. Native catalog** | `crab-iceberg`, SigV4 verification with S3 keys, the routes under [Endpoints](#endpoints), the table rules, the commit protocol with branch turns, idempotency, multi-table transactions, and limits. | PyIceberg and Spark create and append on `dev` with one S3 key each, and `main` does not see the table. Trino reads it. Spark CTAS lands through a staged create. A read-scoped key loads tables and is refused commits. Two writers race on one table: one gets 409 and succeeds after refreshing. Eight writers to eight tables on one branch all land. A server killed after publication answers the retried key with the published result, and the branch has one Git commit. A protected `main` refuses direct commits. A two-table transaction lands as one Git commit. A killed Spark write and a failed insert leave the table readable although their file deletes are refused. DuckDB attaches the catalog with SigV4, or the gap is recorded for Milestone 5. Commits per second per branch and the metadata bytes written per commit are measured. |
 | **3. Branch workflows** | Pull request table diffs, table conflicts in merges, the merge check for pointers outside the target's table storage, and repository-level warehouses with the ref as a namespace level. | A pull request shows a schema change and record counts, then merges code and table together. A tag reproduces the earlier rows after more commits. Trino reads two branches through one catalog. A fork's pull request that changes a pointer is refused with a reason. |
-| **4. Production operation** | Snapshot expiration, file removal in the GC engine with incremental reachability, history retention, table purge, register-based import, metrics and audit events, and qualification of multiple replicas, replication, and backup. Benchmarks. | After expiration and removal on `main`, the old tag still reads its rows. Unpublished uploads and failed metadata disappear after the safety window. A purged table is gone from storage and says so on every ref. A restored backup and a replicated repository read their tables. Commit latency, scan throughput, and object-store request cost are measured against lakeFS and S3 Tables on one workload. |
-| **5. Reach** | Each item needs its own design: OAuth2 sign-in with S3 keys; Iceberg views; managed compaction; a Data Studio table view; and the S3 Tables control-plane subset (namespaces, tables, `GetTableMetadataLocation`, and `UpdateTableMetadataLocation` with the pointer's blob ID as `versionToken`). | Set by each design. |
+| **4. Production operation** | Snapshot expiration, file removal in the GC engine with incremental reachability, history retention, table purge, history-preserving external imports, metrics and audit events, and replication and backup qualification. Benchmarks. | After expiration and removal on `main`, the old tag still reads its rows. Unpublished uploads and failed metadata disappear after the safety window. A purged table is gone from storage and says so on every ref. A restored backup and a replicated repository read their tables. Commit latency, scan throughput, and object-store request cost are measured against lakeFS and S3 Tables on one workload. |
+| **5. Reach** | OAuth2 sign-in with S3 keys, managed compaction, a Data Studio table view, and an S3 Tables control-plane adapter if AWS client compatibility becomes a product requirement. | Set by each design. |
 
 The preview supports writing an Iceberg table on a branch, querying it
 with Trino, reviewing its schema and snapshots in a pull request, and
@@ -897,13 +951,14 @@ semantics only. Milestone 1 repeats it against table storage.
   organization-owned key or a service identity is not designed.
 - **Engines without SigV4.** The catalog requires a REST client that signs with
   static keys. The release gate uses DuckDB's SigV4 mode against Crab Server.
-- **Views.** dbt's default materialization is a view, so dbt projects need
-  table or incremental materializations until views exist.
+- **Views.** Each engine needs a stored SQL representation in a dialect it
+  understands. dbt view materializations still need qualification.
 - **Table-aware merge.** Replaying snapshots across branches is safe only for
   appends with the same schema and partition spec. Field IDs assigned
   independently on two branches cannot be merged.
-- **Format 3.** Row lineage and deletion vectors depend on the metadata
-  engine's qualification.
+- **Format 3.** Engine support varies by type and operation. The v3 gate
+  covers selected Spark, DuckDB, and Trino workloads on RustFS. The cloud
+  providers and geospatial data still need their own data-path qualification.
 - **Retention default.** Keeping all history is safe but never frees data
   that history reaches. The opt-in window is a per-repository product
   decision.

@@ -49,12 +49,21 @@ pub(crate) enum Scope {
 
 /// A verified S3 access key acting for one account.
 pub(crate) struct S3Key {
+    access_key_id: String,
     identity: Identity,
     scope: Scope,
     expires_at: u64,
 }
 
 impl S3Key {
+    pub(crate) fn access_key_id(&self) -> &str {
+        &self.access_key_id
+    }
+
+    pub(crate) fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+
     pub(super) fn active(&self) -> bool {
         now_epoch().is_ok_and(|now| now < self.expires_at)
     }
@@ -202,6 +211,7 @@ impl Authentication {
         Ok(Some((
             secret(derivation, id, &salt),
             Principal::s3_key(Arc::new(S3Key {
+                access_key_id: access_key_id.to_owned(),
                 identity: record.identity,
                 scope,
                 expires_at: record.expires_at,

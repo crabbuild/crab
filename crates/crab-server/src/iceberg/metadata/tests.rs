@@ -218,9 +218,11 @@ fn updates_cannot_move_files_out_of_table_storage_or_enable_gc() {
         json!({"action": "set-properties", "updates": {"write.data.path": "s3://elsewhere"}}),
         json!({"action": "set-location", "location": "s3://elsewhere/table"}),
         json!({"action": "assign-uuid", "uuid": Uuid::now_v7()}),
-        json!({"action": "upgrade-format-version", "format-version": 3}),
+        json!({"action": "upgrade-format-version", "format-version": 4}),
         json!({"action": "add-snapshot", "snapshot": outside}),
-        json!({"action": "add-encryption-key", "encryption-key": {"key-id": "k"}}),
+        json!({"action": "add-encryption-key", "encryption-key": {
+            "key-id": "k", "encrypted-key-metadata": "ZmFrZQ=="
+        }}),
     ];
     for update in refused {
         assert!(
@@ -366,4 +368,73 @@ fn creation_refuses_other_format_versions_and_locations() {
     let mut request = create_request();
     request.location = Some("s3://elsewhere/events".to_owned());
     assert!(TableMetadata::create(repository, Uuid::now_v7(), &request, 0).is_err());
+}
+
+#[test]
+fn v3_upgrade_preserves_old_snapshots_and_checks_new_row_ranges() {
+    let table = table();
+    let old = snapshot(&table, 1, None, 1, "append");
+    let metadata = commit(
+        &table,
+        &table.metadata,
+        json!([
+            {"action": "add-snapshot", "snapshot": old},
+            {"action": "upgrade-format-version", "format-version": 3},
+        ]),
+    )
+    .unwrap()
+    .unwrap()
+    .metadata;
+    assert_eq!(metadata.format_version, 3);
+    assert_eq!(metadata.next_row_id, Some(0));
+    assert_eq!(metadata.snapshots[0].first_row_id, None);
+    let mut new = snapshot(&table, 2, Some(1), 2, "append");
+    new["first-row-id"] = json!(0);
+    new["added-rows"] = json!(5);
+    let metadata = commit(
+        &table,
+        &metadata,
+        json!([{"action": "add-snapshot", "snapshot": new}]),
+    )
+    .unwrap()
+    .unwrap()
+    .metadata;
+    assert_eq!(metadata.next_row_id, Some(5));
+    let mut stale = snapshot(&table, 3, Some(2), 3, "append");
+    stale["first-row-id"] = json!(0);
+    stale["added-rows"] = json!(1);
+    assert!(matches!(
+        commit(
+            &table,
+            &metadata,
+            json!([{"action": "add-snapshot", "snapshot": stale}])
+        ),
+        Err(CatalogError::CommitFailed(_))
+    ));
+}
+
+#[test]
+fn staged_create_can_add_an_unpartitioned_spec_before_selecting_schema() {
+    let table = table();
+    let mut builder = Builder::empty(
+        table.repository,
+        table.table,
+        table.metadata.location.clone(),
+        0,
+    );
+    for update in serde_json::from_value::<Vec<Update>>(json!([
+        {"action": "upgrade-format-version", "format-version": 3},
+        {"action": "add-schema", "schema": table.metadata.schemas[0]},
+        {"action": "add-spec", "spec": {"spec-id": 0, "fields": []}},
+        {"action": "set-default-spec", "spec-id": -1},
+        {"action": "add-sort-order", "sort-order": {"order-id": 0, "fields": []}},
+        {"action": "set-default-sort-order", "sort-order-id": -1},
+        {"action": "set-current-schema", "schema-id": -1}
+    ]))
+    .unwrap()
+    {
+        builder.apply(update).unwrap();
+    }
+    let metadata = builder.finish().unwrap().unwrap().metadata;
+    assert_eq!(metadata.default_spec_id, 0);
 }

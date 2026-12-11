@@ -11,6 +11,7 @@ mod builder;
 
 use std::collections::BTreeMap;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -19,6 +20,7 @@ use super::{error::CatalogError, tree};
 pub(super) use builder::Builder;
 
 const FORMAT_VERSION: u8 = 2;
+const ROW_LINEAGE_VERSION: u8 = 3;
 /// Tells engines not to delete files. Other refs, tags, and history may
 /// still read a file that one branch's metadata drops.
 const GC_ENABLED: &str = "gc.enabled";
@@ -46,7 +48,7 @@ fn requirement_failed(message: impl std::fmt::Display) -> CatalogError {
     CatalogError::CommitFailed(format!("Requirement failed: {message}"))
 }
 
-/// Format version 2 table metadata.
+/// Managed table metadata.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(super) struct TableMetadata {
@@ -79,6 +81,12 @@ pub(super) struct TableMetadata {
     pub(super) snapshot_log: Vec<SnapshotLogEntry>,
     #[serde(default)]
     pub(super) metadata_log: Vec<MetadataLogEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) next_row_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    encryption_keys: Vec<EncryptedKey>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
 }
 
 /// Format version 2 writes `-1` for "no current snapshot", which every
@@ -113,6 +121,12 @@ pub(super) struct Snapshot {
     pub(super) summary: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) schema_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) first_row_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) added_rows: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_id: Option<String>,
     /// Fields this catalog does not interpret, kept as the engine wrote them.
     #[serde(flatten)]
     extra: Map<String, Value>,
@@ -159,6 +173,31 @@ pub(super) struct SnapshotLogEntry {
 pub(super) struct MetadataLogEntry {
     pub(super) timestamp_ms: i64,
     pub(super) metadata_file: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(in crate::iceberg) struct EncryptedKey {
+    key_id: String,
+    encrypted_key_metadata: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    encrypted_by_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    properties: BTreeMap<String, String>,
+}
+
+impl EncryptedKey {
+    fn validate(&self) -> Result<(), CatalogError> {
+        if self.key_id.is_empty()
+            || self.encrypted_key_metadata.is_empty()
+            || STANDARD.decode(&self.encrypted_key_metadata).is_err()
+        {
+            return Err(invalid(
+                "An Iceberg encryption key needs an ID and base64-encoded wrapped metadata",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A `CreateTableRequest`.
@@ -302,7 +341,13 @@ pub(super) enum Update {
     RemoveSchemas {
         schema_ids: Vec<i32>,
     },
-    /// Encryption keys and any action this catalog does not know.
+    AddEncryptionKey {
+        encryption_key: EncryptedKey,
+    },
+    RemoveEncryptionKey {
+        key_id: String,
+    },
+    /// Any action this catalog does not know.
     #[serde(other)]
     Unsupported,
 }
@@ -312,8 +357,11 @@ impl TableMetadata {
         let metadata: Self = serde_json::from_slice(bytes).map_err(|error| {
             CatalogError::Internal(format!("The table metadata file is invalid: {error}"))
         })?;
-        if metadata.format_version != FORMAT_VERSION {
-            return Err(CatalogError::Internal(format!(
+        if !matches!(
+            metadata.format_version,
+            FORMAT_VERSION | ROW_LINEAGE_VERSION
+        ) {
+            return Err(invalid(format!(
                 "Table format version {} is not supported",
                 metadata.format_version
             )));
@@ -324,6 +372,94 @@ impl TableMetadata {
     pub(super) fn to_bytes(&self) -> Result<Vec<u8>, CatalogError> {
         serde_json::to_vec(self)
             .map_err(|error| CatalogError::Internal(format!("Encoding failed: {error}")))
+    }
+
+    pub(super) fn validate_managed_storage(&self, repository: Uuid) -> Result<(), CatalogError> {
+        builder::validate_defaults(self)?;
+        let snapshots: std::collections::HashSet<_> = self
+            .snapshots
+            .iter()
+            .map(|snapshot| snapshot.snapshot_id)
+            .collect();
+        if snapshots.len() != self.snapshots.len()
+            || self
+                .current_snapshot_id
+                .is_some_and(|id| !snapshots.contains(&id))
+            || self
+                .refs
+                .values()
+                .any(|reference| !snapshots.contains(&reference.snapshot_id))
+        {
+            return Err(invalid(
+                "Table metadata contains duplicate or missing snapshots",
+            ));
+        }
+        if self.location != tree::table_location(repository, self.table_uuid) {
+            return Err(invalid(
+                "Iceberg metadata names an unexpected table location",
+            ));
+        }
+        if self.properties.get(GC_ENABLED).map(String::as_str) != Some("false") {
+            return Err(invalid("Managed table metadata requires gc.enabled=false"));
+        }
+        for (key, value) in &self.properties {
+            builder::check_property(key, Some(value))?;
+        }
+        for previous in &self.metadata_log {
+            if !tree::Pointer::from_location(repository, &previous.metadata_file)
+                .is_some_and(|pointer| pointer.table_uuid == self.table_uuid)
+            {
+                return Err(invalid("The metadata log names a file outside this table"));
+            }
+        }
+        if self
+            .snapshots
+            .iter()
+            .any(|snapshot| snapshot.key_id.is_some())
+        {
+            return Err(invalid(
+                "Encrypted Iceberg manifests require a configured Iceberg key manager",
+            ));
+        }
+        if self.format_version == ROW_LINEAGE_VERSION {
+            self.validate_row_lineage()?;
+            let mut ids = std::collections::BTreeSet::new();
+            for key in &self.encryption_keys {
+                key.validate()?;
+                if !ids.insert(&key.key_id) {
+                    return Err(invalid("Duplicate Iceberg encryption key ID"));
+                }
+            }
+        } else if !self.encryption_keys.is_empty() {
+            return Err(invalid(
+                "Iceberg encryption key metadata requires format version 3",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_row_lineage(&self) -> Result<(), CatalogError> {
+        let next = self
+            .next_row_id
+            .filter(|next| *next >= 0)
+            .ok_or_else(|| invalid("Iceberg v3 metadata needs a nonnegative next-row-id"))?;
+        let mut snapshots: Vec<_> = self.snapshots.iter().collect();
+        snapshots.sort_unstable_by_key(|snapshot| snapshot.sequence_number);
+        let mut end = None;
+        for snapshot in snapshots {
+            match (snapshot.first_row_id, snapshot.added_rows) {
+                (None, None) if end.is_none() => {}
+                (Some(first), Some(added))
+                    if first >= end.unwrap_or(0)
+                        && added >= 0
+                        && first.checked_add(added).is_some_and(|last| last <= next) =>
+                {
+                    end = first.checked_add(added);
+                }
+                _ => return Err(invalid("Invalid Iceberg v3 snapshot row range")),
+            }
+        }
+        Ok(())
     }
 
     /// The metadata of a new table as `request` describes it, at the
@@ -346,19 +482,21 @@ impl TableMetadata {
             )));
         }
         let mut properties = request.properties.clone();
-        match properties.remove(FORMAT_VERSION_PROPERTY).as_deref() {
-            None | Some("2") => {}
+        let format_version = match properties.remove(FORMAT_VERSION_PROPERTY).as_deref() {
+            None | Some("2") => FORMAT_VERSION,
+            Some("3") => ROW_LINEAGE_VERSION,
             Some(version) => {
                 return Err(invalid(format!(
-                    "Table format version {version} is not supported; use 2"
+                    "Table format version {version} is not supported; use 2 or 3"
                 )));
             }
-        }
+        };
         properties
             .entry(GC_ENABLED.to_owned())
             .or_insert_with(|| "false".to_owned());
         let unsorted = serde_json::json!({"order-id": 0, "fields": []});
         let updates = [
+            Update::UpgradeFormatVersion { format_version },
             Update::AddSchema {
                 schema: request.schema.clone(),
                 last_column_id: None,

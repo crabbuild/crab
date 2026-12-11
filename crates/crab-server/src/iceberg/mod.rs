@@ -10,9 +10,9 @@
 //! sign with an account's S3 access key, so the catalog serves only with
 //! `[s3]`. `crab/docs/architecture/iceberg-tables.md` records the design.
 //!
-//! Keyed commits recover through the Repository Cell and the native publication
-//! receipt. The S3 listener supports single-request and multipart uploads.
-//! Table files remain immutable and the preview does not collect orphans.
+//! Keyed mutations recover through the Repository Cell and Git publication
+//! receipt. Table storage accepts create-only writes, including multipart.
+//! Snapshot expiration retains immutable files for earlier Git revisions.
 
 pub(crate) mod browser;
 mod commit;
@@ -22,8 +22,10 @@ mod handlers;
 pub(crate) mod maintenance;
 mod metadata;
 mod names;
+mod pagination;
 mod replay;
 pub(crate) mod tree;
+mod views;
 
 use std::{
     collections::HashMap,
@@ -39,8 +41,8 @@ use axum::{
 };
 use bytes::Bytes;
 use crab_remote_git::{
-    EntryKind, Error as ReadError, GitPath, OperationContext, OperationKind, RemoteGitRepository,
-    RemoteGitSnapshot, Revision, TreeEntry,
+    EntryKind, Error as ReadError, GitPath, OperationContext, OperationKind, Page, PageCursor,
+    RemoteGitRepository, RemoteGitSnapshot, Revision, TreeEntry,
 };
 use crab_storage::{Store, StoreLayout};
 use tokio::sync::Semaphore;
@@ -152,13 +154,37 @@ pub(crate) fn routes() -> Router<Arc<Server>> {
             get(list_tables).post(create_table),
         )
         .route(
+            "/api/iceberg/v1/{prefix}/namespaces/{namespace}/register",
+            post(register_table),
+        )
+        .route(
             "/api/iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table}",
             get(load_table)
                 .head(table_exists)
                 .post(commit_table)
                 .delete(drop_table),
         )
+        .route(
+            "/api/iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials",
+            get(load_credentials),
+        )
         .route("/api/iceberg/v1/{prefix}/tables/rename", post(rename_table))
+        .route(
+            "/api/iceberg/v1/{prefix}/namespaces/{namespace}/views",
+            get(views::list).post(views::create),
+        )
+        .route(
+            "/api/iceberg/v1/{prefix}/namespaces/{namespace}/views/{view}",
+            get(views::load)
+                .head(views::exists)
+                .post(views::update)
+                .delete(views::drop_view),
+        )
+        .route(
+            "/api/iceberg/v1/{prefix}/namespaces/{namespace}/register-view",
+            post(views::register),
+        )
+        .route("/api/iceberg/v1/{prefix}/views/rename", post(views::rename))
         .route(
             "/api/iceberg/v1/{prefix}/transactions/commit",
             post(commit_transaction),
@@ -389,6 +415,10 @@ impl Catalog {
     /// Pins the catalog's ref for reading.
     async fn read(&self) -> Result<Reader, CatalogError> {
         let revision = Revision::parse(&self.reference).map_err(read_failure)?;
+        self.read_revision(&revision).await
+    }
+
+    async fn read_revision(&self, revision: &Revision) -> Result<Reader, CatalogError> {
         let cancellation = self.server.cancellation.child_token();
         // Revalidation observes the latest publication, so a read follows
         // every commit that completed before it.
@@ -401,7 +431,7 @@ impl Catalog {
         Reader::open(
             git,
             OperationKind::Content,
-            &revision,
+            revision,
             self.repository.id,
             cancellation,
         )
@@ -552,18 +582,7 @@ impl Reader {
         let mut entries = Vec::new();
         let mut after = None;
         loop {
-            let page = crab_remote_git::PageRequest::new(LIST_PAGE, after)?;
-            let page = match self
-                .snapshot
-                .list_directory(&path, &page, &self.operation)
-                .await
-            {
-                Ok(page) => page,
-                Err(ReadError::PathNotFound | ReadError::PathComponentNotTree { .. }) => {
-                    return Ok(entries);
-                }
-                Err(error) => return Err(error.into()),
-            };
+            let page = self.entry_page(&path, after).await?;
             entries.extend(page.items);
             if entries.len() > MAX_LISTED {
                 return Err(CatalogError::BadRequest(format!(
@@ -578,43 +597,76 @@ impl Reader {
         }
     }
 
-    /// The namespaces directly below `parent`, or the top-level ones.
     async fn namespaces(&self, parent: Option<&Namespace>) -> Result<Vec<Namespace>, Failure> {
         let folder = parent.map_or_else(|| tree::ROOT.to_owned(), tree::namespace_folder);
         let mut namespaces = Vec::new();
         for entry in self.entries(&folder).await? {
-            if entry.kind != EntryKind::Tree {
-                continue;
-            }
-            let name = file_name(&entry);
-            let namespace = match parent {
-                Some(parent) => parent.child(name),
-                None => Namespace::top(name),
-            };
-            // Git keeps no empty folders, so a namespace is a folder with a
-            // marker; other folders are not the catalog's.
-            if let Some(namespace) = namespace
-                && self.marker(&namespace).await?.is_some()
-            {
-                namespaces.push(namespace);
-            }
+            namespaces.extend(self.namespace_child(parent, &entry).await?);
         }
         Ok(namespaces)
     }
 
+    async fn namespace_child(
+        &self,
+        parent: Option<&Namespace>,
+        entry: &TreeEntry,
+    ) -> Result<Option<Namespace>, Failure> {
+        if entry.kind != EntryKind::Tree {
+            return Ok(None);
+        }
+        let name = file_name(entry);
+        let namespace = match parent {
+            Some(parent) => parent.child(name),
+            None => Namespace::top(name),
+        };
+        // A directory becomes a namespace only when its marker exists.
+        if let Some(namespace) = namespace
+            && self.marker(&namespace).await?.is_some()
+        {
+            return Ok(Some(namespace));
+        }
+        Ok(None)
+    }
+
     async fn tables(&self, namespace: &Namespace) -> Result<Vec<TableName>, Failure> {
-        let entries = self.entries(&tree::namespace_folder(namespace)).await?;
-        Ok(entries
+        Ok(self
+            .entries(&tree::namespace_folder(namespace))
+            .await?
             .iter()
-            .filter(|entry| entry.kind == EntryKind::Blob)
-            .filter_map(|entry| tree::table_file_name(file_name(entry)))
-            .filter_map(|name| TableName::new(namespace.clone(), name).ok())
+            .filter_map(|entry| table_entry(namespace, entry))
             .collect())
+    }
+
+    async fn entry_page(
+        &self,
+        path: &GitPath,
+        after: Option<PageCursor>,
+    ) -> Result<Page<TreeEntry>, Failure> {
+        let page = crab_remote_git::PageRequest::new(LIST_PAGE, after)?;
+        match self
+            .snapshot
+            .list_directory(path, &page, &self.operation)
+            .await
+        {
+            Ok(page) => Ok(page),
+            Err(ReadError::PathNotFound | ReadError::PathComponentNotTree { .. }) => Ok(Page {
+                items: Vec::new(),
+                next: None,
+            }),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
 fn git_path(path: &str) -> Result<GitPath, Failure> {
     Ok(GitPath::new(path.to_owned())?)
+}
+
+fn table_entry(namespace: &Namespace, entry: &TreeEntry) -> Option<TableName> {
+    if entry.kind != EntryKind::Blob {
+        return None;
+    }
+    TableName::new(namespace.clone(), tree::table_file_name(file_name(entry))?).ok()
 }
 
 fn file_name(entry: &TreeEntry) -> &str {
@@ -649,6 +701,7 @@ async fn read_metadata(
     if metadata.table_uuid != pointer.table_uuid {
         return Err(unavailable("it belongs to another table"));
     }
+    metadata.validate_managed_storage(repository)?;
     Ok(metadata)
 }
 
@@ -663,6 +716,21 @@ pub(crate) fn publication_observer(
     crab_git::receive_plan::SubtreeObserver {
         root: tree::ROOT.as_bytes(),
         max_file_bytes: MAX_BODY_BYTES,
+        visit_directory: |files| {
+            let files: std::collections::HashSet<_> = files
+                .iter()
+                .map(|file| std::str::from_utf8(file))
+                .collect::<Result<_, _>>()?;
+            for view in files.iter().filter_map(|file| tree::view_file_name(file)) {
+                if files.contains(format!("{view}.json").as_str()) {
+                    return Err(CatalogError::AlreadyExists(format!(
+                        "A table and a view share the name {view}"
+                    ))
+                    .into());
+                }
+            }
+            Ok(())
+        },
         visit: Box::new(move |path, oid, data| {
             let path = std::str::from_utf8(path)?;
             let (namespace, file) = path
@@ -674,10 +742,18 @@ pub(crate) fn publication_observer(
                 Marker::parse(path, data)?;
                 return Ok(());
             }
+            if let Some(view) = tree::view_file_name(file) {
+                TableName::new(namespace, view)?;
+                if verified.insert((oid, true)) {
+                    let pointer = views::Pointer::parse(repository_id, data)?;
+                    runtime.block_on(views::read_metadata(repository_id, &layout, &pointer))?;
+                }
+                return Ok(());
+            }
             let table = tree::table_file_name(file)
                 .ok_or_else(|| CatalogError::BadRequest("Invalid Iceberg pointer file".into()))?;
             TableName::new(namespace, table)?;
-            if verified.insert(oid) {
+            if verified.insert((oid, false)) {
                 let pointer = Pointer::parse(repository_id, path, data)?;
                 runtime.block_on(async {
                     let metadata = read_metadata(repository_id, &layout, &pointer).await?;
@@ -696,10 +772,17 @@ async fn write_metadata(
     location: &str,
     metadata: &TableMetadata,
 ) -> Result<(), CatalogError> {
+    write_metadata_bytes(repository, location, metadata.to_bytes()?).await
+}
+
+async fn write_metadata_bytes(
+    repository: &Repository,
+    location: &str,
+    bytes: Vec<u8>,
+) -> Result<(), CatalogError> {
     let key = tree::storage_key(repository.id, location).ok_or_else(|| {
         CatalogError::Internal("A metadata location is outside table storage".to_owned())
     })?;
-    let bytes = metadata.to_bytes()?;
     if bytes.len() as u64 > MAX_METADATA_BYTES {
         return Err(CatalogError::BadRequest(
             "Iceberg metadata exceeds 50 MiB".into(),

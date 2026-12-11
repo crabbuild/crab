@@ -44,6 +44,287 @@ async fn catalog(h: &Harness, s3: &Listener, key: &Key, branch: &str) -> String 
     config["overrides"]["prefix"].as_str().unwrap().to_owned()
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn catalog_pages_keep_the_first_commit_and_reject_other_scopes() {
+    let h = Harness::with_ci_key("iceberg").await;
+    let alice = h.login().await;
+    let key = create_key(&h, &alice, "write").await;
+    let s3 = serve(&h).await;
+    let prefix = catalog(&h, &s3, &key, "dev").await;
+    let path = format!("{prefix}/namespaces");
+    for name in ["a", "c"] {
+        let (status, answer) = call(
+            &h,
+            &key,
+            Method::POST,
+            &path,
+            Some(json!({"namespace": [name]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+    let (status, first) = call(
+        &h,
+        &key,
+        Method::GET,
+        &format!("{path}?pageToken=&pageSize=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["namespaces"], json!([["a"]]));
+    let token = first["next-page-token"].as_str().unwrap();
+    let (status, answer) = call(
+        &h,
+        &key,
+        Method::POST,
+        &path,
+        Some(json!({"namespace": ["b"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (status, answer) = call(
+        &h,
+        &key,
+        Method::GET,
+        &format!("{path}/a/tables?pageToken={token}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    let (status, last) = call(
+        &h,
+        &key,
+        Method::GET,
+        &format!("{path}?pageToken={token}&pageSize=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{last}");
+    assert_eq!(
+        last,
+        json!({"namespaces": [["c"]], "next-page-token": null})
+    );
+    let (status, all) = call(&h, &key, Method::GET, &format!("{path}?pageSize=1"), None).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert_eq!(
+        all,
+        json!({"namespaces": [["a"], ["b"], ["c"]], "next-page-token": null})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn registration_adopts_only_verified_managed_metadata() {
+    let h = Harness::with_ci_key("iceberg").await;
+    let alice = h.login().await;
+    let key = create_key(&h, &alice, "write").await;
+    let s3 = serve(&h).await;
+    let prefix = catalog(&h, &s3, &key, "dev").await;
+    let namespaces = format!("{prefix}/namespaces");
+    let (status, answer) = call(
+        &h,
+        &key,
+        Method::POST,
+        &namespaces,
+        Some(json!({"namespace": ["data"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let tables = format!("{namespaces}/data/tables");
+    let mut request = create("imported");
+    request["stage-create"] = json!(true);
+    let (status, staged) = call(&h, &key, Method::POST, &tables, Some(request)).await;
+    assert_eq!(status, StatusCode::OK, "{staged}");
+    let root = staged["metadata"]["location"].as_str().unwrap();
+    let register = format!("{namespaces}/data/register");
+    let location = format!("{root}/metadata/00000-{}.metadata.json", Uuid::now_v7());
+    let input = json!({"name": "imported", "metadata-location": location});
+    let foreign = json!({
+        "name": "imported",
+        "metadata-location": format!("s3://external/{}/metadata/00000-{}.metadata.json", Uuid::now_v7(), Uuid::now_v7()),
+    });
+    let (status, answer) = call(&h, &key, Method::POST, &register, Some(foreign)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    let url = location.replacen("s3://", &format!("{}/", s3.endpoint), 1);
+    let bytes = serde_json::to_vec(&staged["metadata"]).unwrap();
+    let (status, answer) = text(signed(&h, Method::PUT, &url, &bytes, &key)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (status, answer) = call(&h, &key, Method::POST, &register, Some(input.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["metadata-location"], location);
+    let (status, loaded) = call(&h, &key, Method::GET, &format!("{tables}/imported"), None).await;
+    assert_eq!(status, StatusCode::OK, "{loaded}");
+    assert_eq!(loaded, answer);
+    let (status, answer) = call(&h, &key, Method::POST, &register, Some(input)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vended_credentials_scope_reads_and_writes_to_one_table() {
+    use crate::tests::s3::signed_with;
+
+    let h = Harness::with_ci_key("iceberg").await;
+    let alice = h.login().await;
+    let parent = create_key(&h, &alice, "write").await;
+    let reader = create_key(&h, &alice, "read").await;
+    let s3 = serve(&h).await;
+    let prefix = catalog(&h, &s3, &parent, "dev").await;
+    let namespaces = format!("{prefix}/namespaces");
+    let (status, body) = call(
+        &h,
+        &parent,
+        Method::POST,
+        &namespaces,
+        Some(json!({"namespace": ["data"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let tables = format!("{namespaces}/data/tables");
+    let mut files = Vec::new();
+    for name in ["events", "other"] {
+        let (status, created) = call(&h, &parent, Method::POST, &tables, Some(create(name))).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let location = created["metadata"]["location"].as_str().unwrap();
+        let root = location.replacen("s3://", &format!("{}/", s3.endpoint), 1);
+        files.push(format!("{root}/data/part.parquet"));
+    }
+    let credential_path = format!("{tables}/events/credentials");
+    for (parent_key, write_status) in [(&reader, StatusCode::FORBIDDEN), (&parent, StatusCode::OK)]
+    {
+        let (status, answer) = call(&h, parent_key, Method::GET, &credential_path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let config = &answer["storage-credentials"][0]["config"];
+        let vended = Key {
+            id: config["s3.access-key-id"].as_str().unwrap().to_owned(),
+            secret: config["s3.secret-access-key"].as_str().unwrap().to_owned(),
+        };
+        let token = config["s3.session-token"].as_str().unwrap();
+        let headers = [("x-amz-security-token", token)];
+        let (status, _) = text(signed_with(
+            &h,
+            Method::PUT,
+            &files[0],
+            b"data",
+            &vended,
+            &headers,
+        ))
+        .await;
+        assert_eq!(status, write_status);
+        let (status, _) = text(signed_with(
+            &h,
+            Method::GET,
+            &files[1],
+            b"",
+            &vended,
+            &headers,
+        ))
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = text(signed(&h, Method::GET, &files[0], b"", &vended)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = call(&h, &vended, Method::GET, &format!("{tables}/events"), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        if parent_key.id == parent.id {
+            let (status, body) = text(signed_with(
+                &h,
+                Method::GET,
+                &files[0],
+                b"",
+                &vended,
+                &headers,
+            ))
+            .await;
+            assert_eq!((status, body.as_str()), (StatusCode::OK, "data"));
+            let revoked = h
+                .write(
+                    Method::DELETE,
+                    &format!("/api/s3-access-keys/{}", parent.id),
+                    &alice,
+                    Value::Null,
+                )
+                .await;
+            assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+            let (status, _) = text(signed_with(
+                &h,
+                Method::GET,
+                &files[0],
+                b"",
+                &vended,
+                &headers,
+            ))
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn views_keep_version_history_and_share_the_table_name_slot() {
+    let h = Harness::with_ci_key("iceberg").await;
+    let alice = h.login().await;
+    let key = create_key(&h, &alice, "write").await;
+    let s3 = serve(&h).await;
+    let prefix = catalog(&h, &s3, &key, "dev").await;
+    let namespaces = format!("{prefix}/namespaces");
+    let (status, body) = call(
+        &h,
+        &key,
+        Method::POST,
+        &namespaces,
+        Some(json!({"namespace": ["data"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let views = format!("{namespaces}/data/views");
+    let version = |sql| {
+        json!({
+            "version-id": 1, "timestamp-ms": 1000, "schema-id": -1, "summary": {},
+            "representations": [{"type": "sql", "sql": sql, "dialect": "spark"}],
+            "default-namespace": ["data"],
+        })
+    };
+    let request = json!({
+        "name": "events", "schema": create("events")["schema"], "properties": {},
+        "view-version": version("SELECT 1 AS id"),
+    });
+    let (status, created) = call(&h, &key, Method::POST, &views, Some(request)).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let tables = format!("{namespaces}/data/tables");
+    let (status, body) = call(&h, &key, Method::POST, &tables, Some(create("events"))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, listed) = call(
+        &h,
+        &key,
+        Method::GET,
+        &format!("{views}?pageToken=&pageSize=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(
+        listed["identifiers"],
+        json!([{"namespace": ["data"], "name": "events"}])
+    );
+    let (status, updated) = call(
+        &h, &key, Method::POST, &format!("{views}/events"),
+        Some(json!({
+            "requirements": [{"type": "assert-view-uuid", "uuid": created["metadata"]["view-uuid"]}],
+            "updates": [
+                {"action": "add-schema", "schema": create("events")["schema"]},
+                {"action": "add-view-version", "view-version": version("SELECT 2 AS id")},
+                {"action": "set-current-view-version", "view-version-id": -1}
+            ]
+        })),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["metadata"]["current-version-id"], 2);
+    assert_eq!(updated["metadata"]["versions"].as_array().unwrap().len(), 2);
+    assert_ne!(updated["metadata-location"], created["metadata-location"]);
+    let (status, loaded) = call(&h, &key, Method::GET, &format!("{views}/events"), None).await;
+    assert_eq!(status, StatusCode::OK, "{loaded}");
+    assert_eq!(loaded, updated);
+}
+
 fn create(name: &str) -> Value {
     json!({
         "name": name,

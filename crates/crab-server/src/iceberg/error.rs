@@ -25,6 +25,8 @@ pub(crate) enum CatalogError {
     #[error("{0}")]
     NoSuchTable(String),
     #[error("{0}")]
+    NoSuchView(String),
+    #[error("{0}")]
     NotFound(String),
     #[error("{0}")]
     AlreadyExists(String),
@@ -56,6 +58,7 @@ impl CatalogError {
             Self::Forbidden(_) => (StatusCode::FORBIDDEN, "ForbiddenException"),
             Self::NoSuchNamespace(_) => (StatusCode::NOT_FOUND, "NoSuchNamespaceException"),
             Self::NoSuchTable(_) => (StatusCode::NOT_FOUND, "NoSuchTableException"),
+            Self::NoSuchView(_) => (StatusCode::NOT_FOUND, "NoSuchViewException"),
             Self::NotFound(_) => (StatusCode::NOT_FOUND, "NotFoundException"),
             Self::AlreadyExists(_) => (StatusCode::CONFLICT, "AlreadyExistsException"),
             Self::NamespaceNotEmpty(_) => (StatusCode::CONFLICT, "NamespaceNotEmptyException"),

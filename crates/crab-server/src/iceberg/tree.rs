@@ -3,6 +3,7 @@
 //! ```text
 //! .iceberg/<namespace>/.namespace.json   namespace marker and properties
 //! .iceberg/<namespace>/<table>.json      table pointer
+//! .iceberg/<namespace>/<view>.view       view pointer
 //! ```
 //!
 //! Pointers in history are never rewritten, so the pointer and marker
@@ -26,6 +27,7 @@ pub(super) const ROOT: &str = ".iceberg";
 /// The file that makes a folder below [`ROOT`] a namespace.
 pub(super) const MARKER: &str = ".namespace.json";
 const TABLE_SUFFIX: &str = ".json";
+const VIEW_SUFFIX: &str = ".view";
 const POINTER_FORMAT: &str = "iceberg";
 const MARKER_FORMAT: &str = "iceberg-namespace";
 /// Table storage buckets end with this; account and organization handles
@@ -52,6 +54,18 @@ pub(super) fn pointer_path(table: &TableName) -> String {
 /// The table name a file in a namespace folder points for, if it is one.
 pub(super) fn table_file_name(file: &str) -> Option<&str> {
     (file != MARKER).then(|| file.strip_suffix(TABLE_SUFFIX))?
+}
+
+pub(super) fn view_path(view: &TableName) -> String {
+    format!(
+        "{}/{}{VIEW_SUFFIX}",
+        namespace_folder(&view.namespace),
+        view.name
+    )
+}
+
+pub(super) fn view_file_name(file: &str) -> Option<&str> {
+    file.strip_suffix(VIEW_SUFFIX)
 }
 
 /// The table storage bucket of a repository: `<repository id>--tables`.
@@ -102,6 +116,19 @@ impl Pointer {
         canonical(self)
     }
 
+    pub(super) fn from_location(repository: Uuid, location: &str) -> Option<Self> {
+        let key = storage_key(repository, location)?;
+        let (id, file) = key.split_once("/metadata/")?;
+        let table = Uuid::try_parse(id).ok()?;
+        if table.hyphenated().to_string() != id
+            || metadata_version(file).is_none()
+            || file.contains('/')
+        {
+            return None;
+        }
+        Some(Self::new(table, location.to_owned()))
+    }
+
     /// Reads and validates the pointer at `path` for `repository`. A pointer
     /// that fails makes its table unavailable, with an error naming the path.
     pub(super) fn parse(repository: Uuid, path: &str, bytes: &[u8]) -> Result<Self, CatalogError> {
@@ -115,13 +142,13 @@ impl Pointer {
         if pointer.format != POINTER_FORMAT {
             return Err(unavailable("its format is unknown"));
         }
-        let key = storage_key(repository, &pointer.metadata_location)
-            .ok_or_else(|| unavailable("it names another repository's table storage"))?;
-        let file = key
-            .strip_prefix(&format!("{}/metadata/", pointer.table_uuid))
-            .ok_or_else(|| unavailable("its metadata file belongs to another table"))?;
-        if !metadata_file_name(file) {
-            return Err(unavailable("its metadata file name is invalid"));
+        if storage_key(repository, &pointer.metadata_location).is_none() {
+            return Err(unavailable("it names another repository's table storage"));
+        }
+        if Self::from_location(repository, &pointer.metadata_location).as_ref() != Some(&pointer) {
+            return Err(unavailable(
+                "it does not name a metadata file in this table's storage",
+            ));
         }
         Ok(pointer)
     }
@@ -203,7 +230,7 @@ impl Marker {
 }
 
 /// Pretty JSON with a final newline: one field per line, in field order.
-fn canonical(value: &impl Serialize) -> Result<Vec<u8>, CatalogError> {
+pub(super) fn canonical(value: &impl Serialize) -> Result<Vec<u8>, CatalogError> {
     let mut bytes = serde_json::to_vec_pretty(value)
         .map_err(|error| CatalogError::Internal(format!("Encoding failed: {error}")))?;
     bytes.push(b'\n');
@@ -252,7 +279,12 @@ mod tests {
             )
         );
         assert_eq!(Pointer::parse(repository, "p", &bytes).unwrap(), pointer);
-        assert!(Pointer::parse(Uuid::now_v7(), "p", &bytes).is_err());
+        let foreign = Pointer::parse(Uuid::now_v7(), "p", &bytes).unwrap_err();
+        assert!(
+            foreign
+                .to_string()
+                .contains("another repository's table storage")
+        );
         let other_table = Pointer::new(Uuid::now_v7(), location).to_bytes().unwrap();
         assert!(Pointer::parse(repository, "p", &other_table).is_err());
         assert!(Pointer::parse(repository, "p", b"{}").is_err());

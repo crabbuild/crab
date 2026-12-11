@@ -14,7 +14,7 @@ use axum::{
     Extension, Json,
     body::Bytes,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -26,16 +26,21 @@ use super::{
     commit::{Change, Loaded, Outcome, TableCommit},
     metadata::{CreateTable, Requirement, TableMetadata, Update},
     names::{self, Namespace, TableName},
+    pagination::{self, List},
     replay::{Key, LIFETIME},
     tree,
 };
-use crate::{auth::Principal, server::Server};
+use crate::{
+    auth::Principal,
+    s3::delegation::{self, StorageCredential},
+    server::Server,
+};
 
 type Answer = Result<Response, CatalogError>;
 
 /// The routes this catalog serves, as the configuration response lists
 /// them for clients that check before calling.
-const ENDPOINTS: [&str; 14] = [
+const ENDPOINTS: [&str; 16] = [
     "GET /v1/{prefix}/namespaces",
     "POST /v1/{prefix}/namespaces",
     "GET /v1/{prefix}/namespaces/{namespace}",
@@ -44,7 +49,9 @@ const ENDPOINTS: [&str; 14] = [
     "POST /v1/{prefix}/namespaces/{namespace}/properties",
     "GET /v1/{prefix}/namespaces/{namespace}/tables",
     "POST /v1/{prefix}/namespaces/{namespace}/tables",
+    "POST /v1/{prefix}/namespaces/{namespace}/register",
     "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+    "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials",
     "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}",
     "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}",
     "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}",
@@ -52,7 +59,7 @@ const ENDPOINTS: [&str; 14] = [
     "POST /v1/{prefix}/transactions/commit",
 ];
 
-fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, CatalogError> {
+pub(super) fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, CatalogError> {
     serde_json::from_slice(body)
         .map_err(|error| CatalogError::BadRequest(format!("Invalid request body: {error}")))
 }
@@ -77,7 +84,7 @@ pub(super) struct Identifier {
 }
 
 impl Identifier {
-    fn table(&self) -> Result<TableName, CatalogError> {
+    pub(super) fn table(&self) -> Result<TableName, CatalogError> {
         TableName::new(Namespace::new(self.namespace.clone())?, &self.name)
     }
 }
@@ -91,15 +98,75 @@ struct TableResult<'a> {
     metadata: &'a TableMetadata,
     #[serde(skip_serializing_if = "Option::is_none")]
     config: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    storage_credentials: Option<[StorageCredential; 1]>,
 }
 
-fn table_result(location: Option<&str>, metadata: &TableMetadata, load: bool) -> Response {
-    Json(TableResult {
+fn private_response(json: impl Serialize) -> Response {
+    ([(header::CACHE_CONTROL, "private, no-store")], Json(json)).into_response()
+}
+
+async fn credentials(
+    catalog: &Catalog,
+    metadata: &TableMetadata,
+) -> Result<StorageCredential, CatalogError> {
+    let write = if catalog.branch().is_ok() {
+        match super::writable(&catalog.server, &catalog.principal, &catalog.repository).await {
+            Ok(()) => true,
+            Err(CatalogError::Forbidden(_)) => false,
+            Err(error) => return Err(error),
+        }
+    } else {
+        false
+    };
+    delegation::issue(
+        &catalog.server,
+        &catalog.principal,
+        catalog.repository.id,
+        metadata.table_uuid,
+        &metadata.location,
+        write,
+    )
+}
+
+async fn load_result(
+    catalog: &Catalog,
+    headers: &HeaderMap,
+    location: Option<&str>,
+    metadata: &TableMetadata,
+) -> Answer {
+    let vended = headers
+        .get_all("x-iceberg-access-delegation")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|value| value.trim() == "vended-credentials");
+    let mut config = BTreeMap::new();
+    let storage_credentials = if vended {
+        let credential = credentials(catalog, metadata).await?;
+        if location.is_none() {
+            // A staged create has no metadata file from which to match a storage prefix.
+            config.clone_from(&credential.config);
+        }
+        Some([credential])
+    } else {
+        None
+    };
+    Ok(private_response(TableResult {
         metadata_location: location,
         metadata,
-        config: load.then(BTreeMap::new),
-    })
-    .into_response()
+        config: Some(config),
+        storage_credentials,
+    }))
+}
+
+fn saved_table(loaded: &Loaded) -> Answer {
+    Ok(private_response(TableResult {
+        metadata_location: Some(&loaded.location),
+        metadata: &loaded.metadata,
+        config: Some(BTreeMap::new()),
+        storage_credentials: None,
+    }))
 }
 
 fn single(outcome: Outcome) -> Result<Loaded, CatalogError> {
@@ -149,25 +216,24 @@ pub(super) async fn config(
     if let Some(url) = server.s3.as_ref().and_then(|s3| s3.url.as_ref()) {
         defaults.insert("s3.endpoint", url.as_str().trim_end_matches('/').to_owned());
     }
+    let endpoints: Vec<_> = ENDPOINTS
+        .into_iter()
+        .chain(super::views::ENDPOINTS)
+        .collect();
     Ok(Json(json!({
         "defaults": defaults,
         "overrides": {"prefix": names::prefix(repository.id, &reference)},
-        "endpoints": ENDPOINTS,
+        "endpoints": endpoints,
         "idempotency-key-lifetime": LIFETIME,
     }))
     .into_response())
-}
-
-#[derive(Deserialize)]
-pub(super) struct ParentQuery {
-    parent: Option<String>,
 }
 
 pub(super) async fn list_namespaces(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path(prefix): Path<String>,
-    Query(query): Query<ParentQuery>,
+    Query(query): Query<pagination::Query>,
 ) -> Answer {
     let _permit = server.iceberg.admit()?;
     let parent = query
@@ -176,17 +242,10 @@ pub(super) async fn list_namespaces(
         .map(Namespace::from_path)
         .transpose()?;
     let catalog = Catalog::open(server, &principal, &prefix).await?;
-    let reader = catalog.read().await?;
-    let listed = async {
-        if let Some(parent) = &parent {
-            reader.namespace(parent).await?;
-        }
-        reader.namespaces(parent.as_ref()).await
-    }
-    .await;
-    let namespaces = reader.finish(listed).await?;
-    let namespaces: Vec<_> = namespaces.iter().map(Namespace::levels).collect();
-    Ok(Json(json!({ "namespaces": namespaces })).into_response())
+    let response = catalog
+        .list(List::Namespaces(parent.as_ref()), query)
+        .await?;
+    Ok(Json(response).into_response())
 }
 
 #[derive(Deserialize)]
@@ -319,22 +378,13 @@ pub(super) async fn list_tables(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path((prefix, namespace)): Path<(String, String)>,
+    Query(query): Query<pagination::Query>,
 ) -> Answer {
     let _permit = server.iceberg.admit()?;
     let namespace = Namespace::from_path(&namespace)?;
     let catalog = Catalog::open(server, &principal, &prefix).await?;
-    let reader = catalog.read().await?;
-    let listed = async {
-        reader.namespace(&namespace).await?;
-        reader.tables(&namespace).await
-    }
-    .await;
-    let tables = reader.finish(listed).await?;
-    let identifiers: Vec<_> = tables
-        .iter()
-        .map(|table| json!({"namespace": table.namespace.levels(), "name": table.name}))
-        .collect();
-    Ok(Json(json!({ "identifiers": identifiers })).into_response())
+    let response = catalog.list(List::Tables(&namespace), query).await?;
+    Ok(Json(response).into_response())
 }
 
 pub(super) async fn create_table(
@@ -342,6 +392,7 @@ pub(super) async fn create_table(
     Extension(principal): Extension<Principal>,
     key: Option<Extension<Key>>,
     Path((prefix, namespace)): Path<(String, String)>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Answer {
     let _permit = server.iceberg.admit()?;
@@ -369,7 +420,7 @@ pub(super) async fn create_table(
         } else {
             stage_create(&catalog, &table, &request).await?
         };
-        return Ok(table_result(None, &metadata, true));
+        return load_result(&catalog, &headers, None, &metadata).await;
     }
     let outcome = catalog
         .publish(
@@ -381,7 +432,48 @@ pub(super) async fn create_table(
         )
         .await?;
     let loaded = single(outcome)?;
-    Ok(table_result(Some(&loaded.location), &loaded.metadata, true))
+    saved_table(&loaded)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct RegisterTable {
+    name: String,
+    metadata_location: String,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+pub(super) async fn register_table(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    key: Option<Extension<Key>>,
+    Path((prefix, namespace)): Path<(String, String)>,
+    body: Bytes,
+) -> Answer {
+    let _permit = server.iceberg.admit()?;
+    let request: RegisterTable = parse(&body)?;
+    let table = TableName::new(Namespace::from_path(&namespace)?, &request.name)?;
+    let catalog = Catalog::open(server, &principal, &prefix).await?;
+    if request.overwrite {
+        return Err(CatalogError::BadRequest(
+            "Registration requires a new table name".into(),
+        ));
+    }
+    let pointer = tree::Pointer::from_location(catalog.repository.id, &request.metadata_location)
+        .ok_or_else(|| {
+        CatalogError::BadRequest(
+            "Register a canonical metadata file in this repository's table bucket".into(),
+        )
+    })?;
+    let outcome = catalog
+        .publish(
+            Change::Register { table, pointer },
+            key.map(|Extension(key)| key),
+        )
+        .await?;
+    let loaded = single(outcome)?;
+    saved_table(&loaded)
 }
 
 /// A staged create stores nothing. It returns the metadata of a table at a
@@ -395,16 +487,7 @@ async fn stage_create(
     catalog.branch()?;
     super::writable(&catalog.server, &catalog.principal, &catalog.repository).await?;
     let reader = catalog.read().await?;
-    let checked = async {
-        reader.namespace(&table.namespace).await?;
-        if reader.file(&tree::pointer_path(table)).await?.is_some() {
-            return Err(
-                CatalogError::AlreadyExists(format!("Table {table} already exists")).into(),
-            );
-        }
-        Ok(())
-    }
-    .await;
+    let checked = reader.vacant_name(table).await;
     reader.finish(checked).await?;
     TableMetadata::create(catalog.repository.id, Uuid::now_v7(), request, now_ms()?)
 }
@@ -428,14 +511,30 @@ pub(super) async fn load_table(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path((prefix, namespace, name)): Path<(String, String, String)>,
+    headers: HeaderMap,
 ) -> Answer {
     let _permit = server.iceberg.admit()?;
     let (catalog, pointer) = table_pointer(server, &principal, &prefix, &namespace, &name).await?;
     let metadata = catalog.metadata(&pointer).await?;
-    Ok(table_result(
+    load_result(
+        &catalog,
+        &headers,
         Some(&pointer.metadata_location),
         &metadata,
-        true,
+    )
+    .await
+}
+
+pub(super) async fn load_credentials(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((prefix, namespace, name)): Path<(String, String, String)>,
+) -> Answer {
+    let _permit = server.iceberg.admit()?;
+    let (catalog, pointer) = table_pointer(server, &principal, &prefix, &namespace, &name).await?;
+    let metadata = catalog.metadata(&pointer).await?;
+    Ok(private_response(
+        json!({"storage-credentials": [credentials(&catalog, &metadata).await?]}),
     ))
 }
 
@@ -489,11 +588,13 @@ pub(super) async fn commit_table(
         )
         .await?;
     let loaded = single(outcome)?;
-    Ok(table_result(
-        Some(&loaded.location),
-        &loaded.metadata,
-        false,
-    ))
+    Ok(Json(TableResult {
+        metadata_location: Some(&loaded.location),
+        metadata: &loaded.metadata,
+        config: None,
+        storage_credentials: None,
+    })
+    .into_response())
 }
 
 /// Drops the table's pointer from the branch. Its files stay in table

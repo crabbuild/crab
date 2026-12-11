@@ -79,6 +79,9 @@ impl Builder {
                 partition_statistics: Vec::new(),
                 snapshot_log: Vec::new(),
                 metadata_log: Vec::new(),
+                next_row_id: None,
+                encryption_keys: Vec::new(),
+                extra: Default::default(),
             },
             repository,
             now_ms,
@@ -98,6 +101,12 @@ impl Builder {
                     std::cmp::Ordering::Equal => Ok(()),
                     std::cmp::Ordering::Less => {
                         Err(invalid("Table format versions cannot be downgraded"))
+                    }
+                    std::cmp::Ordering::Greater if format_version == super::ROW_LINEAGE_VERSION => {
+                        self.metadata.format_version = format_version;
+                        self.metadata.next_row_id = Some(0);
+                        self.changed = true;
+                        Ok(())
                     }
                     std::cmp::Ordering::Greater => Err(invalid(format!(
                         "Table format version {format_version} is not supported yet"
@@ -243,37 +252,38 @@ impl Builder {
                 self.changed |= remove_ids(&mut self.metadata.schemas, "schema-id", &schema_ids);
                 Ok(())
             }
-            Update::Unsupported => Err(invalid(
-                "This catalog does not support that table update; encryption keys and \
-                 format version 3 are not available yet",
-            )),
+            Update::AddEncryptionKey { encryption_key } => {
+                if self.metadata.format_version != super::ROW_LINEAGE_VERSION {
+                    return Err(invalid(
+                        "Iceberg encryption key metadata requires format version 3",
+                    ));
+                }
+                encryption_key.validate()?;
+                if !self
+                    .metadata
+                    .encryption_keys
+                    .iter()
+                    .any(|key| key.key_id == encryption_key.key_id)
+                {
+                    self.metadata.encryption_keys.push(encryption_key);
+                    self.changed = true;
+                }
+                Ok(())
+            }
+            Update::RemoveEncryptionKey { key_id } => {
+                let keys = &mut self.metadata.encryption_keys;
+                let previous = keys.len();
+                keys.retain(|key| key.key_id != key_id);
+                self.changed |= keys.len() != previous;
+                Ok(())
+            }
+            Update::Unsupported => Err(invalid("This catalog does not support that table update")),
         }
     }
 
     /// The changed metadata, or `None` when the updates changed nothing.
     pub(in crate::iceberg) fn finish(mut self) -> Result<Option<Built>, CatalogError> {
-        let metadata = &self.metadata;
-        if find(&metadata.schemas, "schema-id", metadata.current_schema_id).is_none() {
-            return Err(invalid("The table needs a current schema"));
-        }
-        if find(
-            &metadata.partition_specs,
-            "spec-id",
-            metadata.default_spec_id,
-        )
-        .is_none()
-        {
-            return Err(invalid("The table needs a default partition spec"));
-        }
-        if find(
-            &metadata.sort_orders,
-            "order-id",
-            metadata.default_sort_order_id,
-        )
-        .is_none()
-        {
-            return Err(invalid("The table needs a default sort order"));
-        }
+        validate_defaults(&self.metadata)?;
         if self.metadata.properties.get(GC_ENABLED).map(String::as_str) != Some("false") {
             self.metadata
                 .properties
@@ -320,11 +330,18 @@ impl Builder {
     }
 
     fn add_spec(&mut self, spec: Value) -> Result<(), CatalogError> {
-        let columns = self.current_columns()?;
+        let spec_fields = fields(&spec)?;
+        // An unpartitioned spec has nothing to bind, so staged creates can
+        // add it before selecting their current schema.
+        let columns = if spec_fields.is_empty() {
+            Vec::new()
+        } else {
+            self.current_columns()?
+        };
         let mut next = self.metadata.last_partition_id + 1;
         let mut highest = PARTITION_DATA_ID_START - 1;
         let mut assigned = Vec::new();
-        for field in fields(&spec)? {
+        for field in spec_fields {
             let mut field = field
                 .as_object()
                 .cloned()
@@ -429,7 +446,7 @@ impl Builder {
                 snapshot.snapshot_id
             )));
         }
-        if snapshot.parent_snapshot_id.is_some()
+        if (self.metadata.next_row_id.is_some() || snapshot.parent_snapshot_id.is_some())
             && snapshot.sequence_number <= self.metadata.last_sequence_number
         {
             return Err(invalid(format!(
@@ -447,6 +464,21 @@ impl Builder {
             return Err(invalid(
                 "A snapshot's manifest list must be in this repository's table storage",
             ));
+        }
+        if let Some(next) = self.metadata.next_row_id {
+            if snapshot.first_row_id != Some(next) {
+                return Err(super::requirement_failed(format!(
+                    "the snapshot's first-row-id must be the table's current next-row-id ({next})"
+                )));
+            }
+            let added = snapshot
+                .added_rows
+                .filter(|rows| *rows >= 0)
+                .ok_or_else(|| invalid("An Iceberg v3 snapshot requires nonnegative added-rows"))?;
+            self.metadata.next_row_id =
+                Some(next.checked_add(added).ok_or_else(|| {
+                    invalid("The snapshot's row range exceeds the maximum row ID")
+                })?);
         }
         self.metadata.last_sequence_number = snapshot.sequence_number;
         self.last_updated = Some(snapshot.timestamp_ms);
@@ -582,6 +614,27 @@ impl Builder {
     }
 }
 
+pub(super) fn validate_defaults(metadata: &TableMetadata) -> Result<(), CatalogError> {
+    require(
+        &metadata.schemas,
+        "schema-id",
+        metadata.current_schema_id,
+        "Current schema",
+    )?;
+    require(
+        &metadata.partition_specs,
+        "spec-id",
+        metadata.default_spec_id,
+        "Default partition spec",
+    )?;
+    require(
+        &metadata.sort_orders,
+        "order-id",
+        metadata.default_sort_order_id,
+        "Default sort order",
+    )
+}
+
 /// Resolves `-1` to the item this commit added last.
 fn last_added(id: i32, added: Option<i32>, kind: &str) -> Result<i32, CatalogError> {
     if id != -1 {
@@ -590,7 +643,7 @@ fn last_added(id: i32, added: Option<i32>, kind: &str) -> Result<i32, CatalogErr
     added.ok_or_else(|| invalid(format!("No {kind} was added, so -1 names nothing")))
 }
 
-fn check_property(key: &str, value: Option<&str>) -> Result<(), CatalogError> {
+pub(super) fn check_property(key: &str, value: Option<&str>) -> Result<(), CatalogError> {
     if key == GC_ENABLED && value != Some("false") {
         return Err(invalid(
             "gc.enabled stays false: other refs and history may still read files that \
@@ -601,6 +654,11 @@ fn check_property(key: &str, value: Option<&str>) -> Result<(), CatalogError> {
         return Err(invalid(format!(
             "{key} would move files out of the table's location"
         )));
+    }
+    if key == "encryption.key-id" && value.is_some() {
+        return Err(invalid(
+            "Encrypted Iceberg manifests require a configured Iceberg key manager",
+        ));
     }
     if key == FORMAT_VERSION_PROPERTY && value.is_some() {
         return Err(invalid(

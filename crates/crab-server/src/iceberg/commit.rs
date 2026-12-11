@@ -28,7 +28,7 @@ use super::{
     names::{Namespace, TableName},
     service_failure,
     tree::{self, Marker, Pointer},
-    write_metadata,
+    views, write_metadata,
 };
 use crate::{
     auth::Identity,
@@ -57,6 +57,10 @@ pub(super) enum Change {
         table: TableName,
         request: Box<CreateTable>,
     },
+    Register {
+        table: TableName,
+        pointer: Pointer,
+    },
     /// Table commits that land together: one, or a transaction's.
     Commit(Vec<TableCommit>),
     Transaction(Vec<TableCommit>),
@@ -69,6 +73,7 @@ pub(super) enum Change {
         source: TableName,
         destination: TableName,
     },
+    View(views::Change),
 }
 
 pub(super) struct TableCommit {
@@ -96,6 +101,7 @@ pub(super) enum Outcome {
     Tables(Vec<Loaded>),
     Staged(TableMetadata),
     Expired(u64),
+    View(views::Loaded),
     Done,
 }
 
@@ -117,14 +123,14 @@ struct Written(HashMap<(TableName, Option<String>), (Loaded, Action)>);
 
 /// A change's edits to the head's tree.
 #[derive(Default)]
-struct Edit {
+pub(super) struct Edit {
     edits: TreeEdits,
     objects: Vec<(Kind, Vec<u8>)>,
     changed: bool,
 }
 
 impl Edit {
-    fn put(&mut self, path: &str, bytes: Vec<u8>) -> Result<(), Failure> {
+    pub(super) fn put(&mut self, path: &str, bytes: Vec<u8>) -> Result<(), Failure> {
         let oid = object_id(Kind::Blob, &bytes).map_err(crab_remote::objects::Error::from)?;
         self.edits.insert(
             &git_path(path)?,
@@ -135,7 +141,7 @@ impl Edit {
         Ok(())
     }
 
-    fn remove(&mut self, path: &str) -> Result<(), Failure> {
+    pub(super) fn remove(&mut self, path: &str) -> Result<(), Failure> {
         self.edits.insert(&git_path(path)?, None)?;
         self.changed = true;
         Ok(())
@@ -279,6 +285,7 @@ impl Catalog {
     ) -> Result<(Edit, Outcome, String), Failure> {
         let mut edit = Edit::default();
         match change {
+            Change::View(change) => self.edit_view(reader, change, now_ms).await,
             Change::CreateNamespace {
                 namespace,
                 properties,
@@ -344,7 +351,7 @@ impl Catalog {
                 let entries = reader.entries(&tree::namespace_folder(namespace)).await?;
                 if entries.iter().any(|entry| file_name(entry) != tree::MARKER) {
                     return Err(CatalogError::NamespaceNotEmpty(format!(
-                        "Namespace {namespace} still holds tables or namespaces"
+                        "Namespace {namespace} still holds tables, views, or namespaces"
                     ))
                     .into());
                 }
@@ -356,14 +363,8 @@ impl Catalog {
                 ))
             }
             Change::CreateTable { table, request } => {
-                reader.namespace(&table.namespace).await?;
+                reader.vacant_name(table).await?;
                 let path = tree::pointer_path(table);
-                if reader.file(&path).await?.is_some() {
-                    return Err(CatalogError::AlreadyExists(format!(
-                        "Table {table} already exists"
-                    ))
-                    .into());
-                }
                 let key = (table.clone(), None);
                 let loaded = match written.0.get(&key) {
                     Some((loaded, _)) => loaded.clone(),
@@ -386,6 +387,22 @@ impl Catalog {
                     edit,
                     Outcome::Tables(vec![loaded]),
                     format!("Create Iceberg table {table}"),
+                ))
+            }
+            Change::Register { table, pointer } => {
+                reader.vacant_name(table).await?;
+                let path = tree::pointer_path(table);
+                let metadata = self.metadata(pointer).await?;
+                // Native receive checks the full immutable file closure before publishing.
+                edit.put(&path, pointer.to_bytes()?)?;
+                let loaded = Loaded {
+                    location: pointer.metadata_location.clone(),
+                    metadata,
+                };
+                Ok((
+                    edit,
+                    Outcome::Tables(vec![loaded]),
+                    format!("Register Iceberg table {table}"),
                 ))
             }
             Change::Commit(commits) | Change::Transaction(commits) => {
@@ -460,14 +477,8 @@ impl Catalog {
                 let pointer = reader.file(&source_path).await?.ok_or_else(|| {
                     CatalogError::NoSuchTable(format!("Table {source} does not exist"))
                 })?;
-                reader.namespace(&destination.namespace).await?;
+                reader.vacant_name(destination).await?;
                 let destination_path = tree::pointer_path(destination);
-                if reader.file(&destination_path).await?.is_some() {
-                    return Err(CatalogError::AlreadyExists(format!(
-                        "Table {destination} already exists"
-                    ))
-                    .into());
-                }
                 edit.remove(&source_path)?;
                 edit.put(&destination_path, pointer.to_vec())?;
                 Ok((
@@ -521,7 +532,7 @@ impl Catalog {
                 for requirement in &commit.requirements {
                     metadata::check(None, requirement)?;
                 }
-                reader.namespace(&table.namespace).await?;
+                reader.vacant_name(table).await?;
                 let id = commit
                     .updates
                     .iter()
