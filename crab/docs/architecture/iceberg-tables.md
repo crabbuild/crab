@@ -702,20 +702,19 @@ Crab owns maintenance:
 - **Compaction** rewrites small files in an engine job that commits like any
   other writer. Managed compaction is part of Milestone 5.
 
-File removal joins the canonical GC engine
-([GC roadmap](../../../plans/gc/README.md)): table reachability adds roots, and
-table storage listings are a candidate source. It must not become a separate
-collector with its own deletion path. The engine requires writers to hold
-shared admission from upload through publication. An engine job cannot hold
-admission while it writes files for hours, so unpublished table files rely on
-the safety window instead, as in S3 Tables and lakeFS. This is an exception to
-the roadmap's rule and needs approval. Catalog commits take shared admission,
-and a removal batch takes exclusive admission and re-marks before it deletes.
+The canonical GC engine owns file removal
+([GC roadmap](../../../plans/gc/README.md)). Table reachability adds roots, and
+table storage listings add candidates. A sweep must keep files protected by
+an active write, including uploads finished before the catalog commit. The
+write needs durable, renewable admission across both requests. Before each
+bounded deletion batch, the collector must take exclusive admission and
+recheck the retained roots and active writes. The safety window also protects
+recent abandoned uploads.
 
-A job that publishes files more than the proposed safety window after writing
-them may race with orphan removal. Publication refuses a commit if a referenced
-file has already been removed. The collector must recheck retained roots under
-exclusive admission before deleting files.
+Today the S3 gateway admits each upload independently, and the catalog commit
+carries no write session spanning those uploads. Physical table deletion
+remains disabled until that boundary and the retained-history sweep are
+qualified together.
 
 Every tool that enumerates a repository's storage namespaces must learn
 `tables/`. `crab gc` lists its namespaces explicitly
