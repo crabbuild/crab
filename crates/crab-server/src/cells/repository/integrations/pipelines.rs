@@ -252,11 +252,12 @@ impl Mutation for Save {
             validate_number(number)?;
         }
         run.build = input.build;
-        if run
-            .check
-            .as_ref()
-            .is_none_or(|check| check.status < input.report.status)
-        {
+        // Recovery can discover the provider link while both reports are queued.
+        if run.check.as_ref().is_none_or(|check| {
+            check.status < input.report.status
+                || (check.status == input.report.status
+                    && check.details_url != input.report.details_url)
+        }) {
             let check = save_check(
                 context,
                 connection.pipeline.provider.author(connection.id),

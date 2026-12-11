@@ -52,7 +52,7 @@ impl Buildkite {
         {
             return Err(ProviderError::Rejected);
         }
-        let (status, conclusion) = state(&build.state);
+        let (status, conclusion) = state(&build.state, build.blocked);
         Ok(Observed {
             number: build.number,
             url: format!(
@@ -153,6 +153,7 @@ struct Build {
     branch: String,
     source: String,
     state: String,
+    blocked: bool,
     pipeline: Pipeline,
     meta_data: serde_json::Map<String, Value>,
 }
@@ -162,9 +163,14 @@ struct Pipeline {
     id: Uuid,
 }
 
-fn state(value: &str) -> (CheckStatus, Option<CheckConclusion>) {
+fn state(value: &str, blocked: bool) -> (CheckStatus, Option<CheckConclusion>) {
     use CheckConclusion::*;
     use CheckStatus::*;
+    // The REST API can report the previous state (including passed) while a
+    // block step still prevents the pipeline from finishing.
+    if blocked {
+        return (InProgress, None);
+    }
     match value {
         "creating" | "scheduled" => (Queued, None),
         "running" | "failing" | "blocked" | "canceling" => (InProgress, None),
@@ -183,13 +189,13 @@ mod tests {
     #[test]
     fn buildkite_skips_are_distinct_from_success() {
         assert_eq!(
-            state("passed"),
+            state("passed", false),
             (CheckStatus::Completed, Some(CheckConclusion::Success))
         );
         assert_eq!(
-            state("skipped"),
+            state("skipped", false),
             (CheckStatus::Completed, Some(CheckConclusion::Skipped))
         );
-        assert_eq!(state("blocked"), (CheckStatus::InProgress, None));
+        assert_eq!(state("blocked", true), (CheckStatus::InProgress, None));
     }
 }

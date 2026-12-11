@@ -5,11 +5,15 @@ use crate::tests::{
     git,
     http::{Harness, browser::Browser},
 };
-use axum::{extract::State, routing::post};
+use axum::{
+    extract::{Query, State},
+    response::IntoResponse,
+    routing::post,
+};
 use reqwest::Method;
 use tokio::sync::Mutex;
 
-const SETTINGS: &str = "/api/repos/team/private/settings/integrations";
+pub(super) const SETTINGS: &str = "/api/repos/team/private/settings/integrations";
 const ROOT: &str = "/api/repos/team/private";
 const PULL: &str = "/api/repos/team/private/pulls/1";
 const CONTROL_SHA: &str = "013daa72080c3ab4c97781608257c9055ebf78f1";
@@ -23,11 +27,17 @@ const PIPELINE: Uuid = Uuid::from_u128(0x200);
 struct Fake {
     requests: Arc<Mutex<Vec<Value>>>,
     token: Arc<Mutex<Option<String>>>,
-    states: Arc<Mutex<VecDeque<&'static str>>>,
+    states: Arc<Mutex<VecDeque<(&'static str, bool)>>>,
+    lose_create_reply: bool,
 }
 
-async fn create(State(fake): State<Fake>, Json(request): Json<Value>) -> Json<Value> {
-    let state = fake.states.lock().await.pop_front().unwrap_or("passed");
+async fn create(State(fake): State<Fake>, Json(request): Json<Value>) -> impl IntoResponse {
+    let (state, blocked) = fake
+        .states
+        .lock()
+        .await
+        .pop_front()
+        .unwrap_or(("passed", false));
     let token = fake.token.lock().await.clone();
     if let Some(token) = token.filter(|_| state == "passed") {
         let run = request["env"]["CRAB_RUN_URL"].as_str().unwrap();
@@ -40,14 +50,38 @@ async fn create(State(fake): State<Fake>, Json(request): Json<Value>) -> Json<Va
             .unwrap();
         assert_eq!(confirmed.status(), StatusCode::NO_CONTENT);
     }
-    let dispatch = request["meta_data"]["crab-dispatch"].clone();
     let mut requests = fake.requests.lock().await;
     let number = requests.len() + 1;
+    let build = build(number, &request, state, blocked);
     requests.push(request);
-    Json(json!({
-        "number":number,"source":"api","state":state,"pipeline":{"id":PIPELINE},
-        "commit":CONTROL_SHA,"branch":"main","meta_data":{"crab-dispatch":dispatch},
-    }))
+    if fake.lose_create_reply {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    Json(build).into_response()
+}
+
+async fn find(
+    State(fake): State<Fake>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Json<Vec<Value>> {
+    let dispatch = &query["meta_data[crab-dispatch]"];
+    Json(
+        fake.requests
+            .lock()
+            .await
+            .iter()
+            .enumerate()
+            .filter(|(_, request)| request["meta_data"]["crab-dispatch"] == dispatch.as_str())
+            .map(|(index, request)| build(index + 1, request, "scheduled", false))
+            .collect(),
+    )
+}
+
+fn build(number: usize, request: &Value, state: &str, blocked: bool) -> Value {
+    json!({
+        "number":number,"source":"api","state":state,"blocked":blocked,"pipeline":{"id":PIPELINE},
+        "commit":CONTROL_SHA,"branch":"main","meta_data":request["meta_data"],
+    })
 }
 
 impl Fake {
@@ -61,7 +95,7 @@ impl Fake {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let builds = format!("http://{}/builds", listener.local_addr().unwrap());
         let router = Router::new()
-            .route("/builds", post(create))
+            .route("/builds", post(create).get(find))
             .with_state(self.clone());
         let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let h = Harness::with_pipelines(Box::new(move |fixture| {
@@ -113,7 +147,10 @@ async fn connect(h: &Harness, session: &str, id: Uuid, reviewer: Option<&str>) -
 
 /// Pushes `main` and `feature` and opens pull 1. Returns the source checkout,
 /// a write token, and the head and base commits.
-async fn open_pull(h: &Harness, session: &str) -> (tempfile::TempDir, String, String, String) {
+pub(super) async fn open_pull(
+    h: &Harness,
+    session: &str,
+) -> (tempfile::TempDir, String, String, String) {
     let write: Value = h
         .write(
             Method::POST,
@@ -141,7 +178,7 @@ async fn open_pull(h: &Harness, session: &str) -> (tempfile::TempDir, String, St
 }
 
 /// Requires the connection for merges into `main`.
-async fn require(h: &Harness, session: &str, id: Uuid, queue: bool) {
+pub(super) async fn require(h: &Harness, session: &str, id: Uuid, queue: bool) {
     h.write(
         Method::PUT,
         &format!("{ROOT}/settings/branch-protections"),
@@ -155,7 +192,7 @@ async fn require(h: &Harness, session: &str, id: Uuid, queue: bool) {
 }
 
 /// Fetches `commit` through a run's checkout with the CI token.
-async fn fetch(run_url: &str, token: &str, commit: &str) -> String {
+pub(super) async fn fetch(run_url: &str, token: &str, commit: &str) -> String {
     let checkout = tempfile::tempdir().unwrap();
     git::success(checkout.path(), &["init"]).await;
     let mut url = url::Url::parse(&format!("{run_url}/head.git")).unwrap();
@@ -169,7 +206,7 @@ async fn fetch(run_url: &str, token: &str, commit: &str) -> String {
     git::success(checkout.path(), &["rev-parse", "FETCH_HEAD"]).await
 }
 
-async fn required_check(h: &Harness, session: &str) -> Value {
+pub(super) async fn required_check(h: &Harness, session: &str) -> Value {
     h.json(PULL, session).await["merge_requirements"]["checks"][0].clone()
 }
 
@@ -354,9 +391,64 @@ async fn buildkite_runs_the_crab_head_and_reports_an_advisory_review() {
 }
 
 #[tokio::test]
+async fn a_confirmed_buildkite_run_waiting_at_a_block_step_cannot_pass() {
+    let fake = Fake::default();
+    fake.states.lock().await.push_back(("passed", true));
+    let (h, provider) = fake.serve().await;
+    let alice = h.login().await;
+    let id = Uuid::now_v7();
+    let connected = connect(&h, &alice, id, None).await;
+    *fake.token.lock().await = Some(connected["ci_token"].as_str().unwrap().into());
+    let (_source, _write, _head, _base) = open_pull(&h, &alice).await;
+    require(&h, &alice, id, false).await;
+
+    sweep(&h.server, &h.server.repositories.values()[0], None)
+        .await
+        .unwrap();
+
+    assert_eq!(required_check(&h, &alice).await["state"], "pending");
+    h.close().await;
+    provider.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recovery_links_the_queued_build_without_dispatching_twice() {
+    let fake = Fake {
+        lose_create_reply: true,
+        ..Default::default()
+    };
+    let (h, provider) = fake.serve().await;
+    let alice = h.login().await;
+    let id = Uuid::now_v7();
+    connect(&h, &alice, id, None).await;
+    let (_source, _write, _head, _base) = open_pull(&h, &alice).await;
+    require(&h, &alice, id, false).await;
+    let repo = &h.server.repositories.values()[0];
+    let history = format!("{SETTINGS}/{id}/runs");
+    sweep(&h.server, repo, None).await.unwrap();
+    let unknown = h.json(&history, &alice).await;
+    assert_eq!(unknown[0]["status"], "queued");
+    assert!(unknown[0]["details_url"].is_null());
+
+    tokio::time::sleep(Duration::from_millis(cell::LEASE_MS)).await;
+    sweep(&h.server, repo, None).await.unwrap();
+
+    let recovered = h.json(&history, &alice).await;
+    assert_eq!(recovered[0]["id"], unknown[0]["id"]);
+    assert_eq!(recovered[0]["status"], "queued");
+    assert_eq!(
+        recovered[0]["details_url"],
+        "https://buildkite.com/org/ci/builds/1"
+    );
+    assert_eq!(fake.requests.lock().await.len(), 1);
+    h.close().await;
+    provider.abort();
+}
+
+#[tokio::test]
 async fn connections_retry_rotate_and_disconnect_without_trusting_names() {
     let fake = Fake::default();
-    fake.states.lock().await.push_back("failed");
+    fake.states.lock().await.push_back(("failed", false));
     let (h, provider) = fake.serve().await;
     let alice = h.login().await;
     let id = Uuid::now_v7();

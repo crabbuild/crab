@@ -372,6 +372,15 @@ Integrations → Recent runs** shows dispatch IDs and results. Buildkite and
 GitHub Actions are the supported pipeline providers, and CodeRabbit is the
 supported advisory reviewer. A repository can have up to 16 CI connections.
 
+CI platforms that already schedule their own jobs can subscribe to signed
+[`pull_request` webhooks](#send-repository-webhooks), fetch the reported head
+through ordinary Git with repository-scoped read credentials, and use the
+[status](#report-a-commit-status) or [check run](#create-and-update-a-check-run)
+API to report the exact SHA. Configure a required check by name for this path.
+Use an operator pipeline adapter for **Required CI connections** and automatic
+testing of merge candidates. To report a fork head, pass `?pull={number}` and
+use the current fork-head SHA.
+
 The operator binds each pipeline to one Crab repository. Add the same
 `[[pipelines]]` entries to every serving replica and configure the same shared
 `auth.state_key_file` used for the other integrations. Each entry names its
@@ -380,6 +389,10 @@ pinned `commit`, and the provider settings shown below. Changing the pipeline
 identity or control revision requires reconnecting it before new results can
 satisfy policy. When using it as a required check, update the branch rule to
 select the new connection.
+
+If you used the earlier `[github_actions]` configuration, replace it with a
+`[[pipelines]]` entry, reconnect it in **Settings → Integrations**, and select
+the new connection in each branch rule that required the old check.
 
 In **Settings → Integrations**, select the pipeline, name the check, and
 optionally choose an **Advisory review**. Save the displayed CI token as
@@ -391,7 +404,7 @@ variables:
 | --- | --- |
 | `CRAB_RUN_URL` | The build's Crab run under `https://git.example.com/ci/runs/` |
 | `CRAB_HEAD_SHA` | The PR head or merge candidate to test |
-| `CRAB_BASE_SHA` | The PR comparison base. Empty for a candidate |
+| `CRAB_BASE_SHA` | The PR's base branch tip. Empty for a candidate |
 | `CRAB_REVIEW` | `1` when the connection has a reviewer and the build tests a PR head. Otherwise empty |
 
 The run accepts only the connection's current tokens, for 24 hours after Crab
@@ -445,13 +458,15 @@ token_file = "/run/secrets/crab-buildkite-token"
 
 Crab passes the run variables as build environment and records the dispatch ID
 in the build's `crab-dispatch` meta-data. It accepts only API builds of the
-pinned pipeline, branch, and commit that carry it. Use the following in the
-trusted test step:
+pinned pipeline, branch, and commit that carry it. Builds waiting at an approval
+step stay pending even when Buildkite reports a passed state. In the trusted
+test step, replace `./test-in-isolation` with your runner for project tests.
+It must keep the CI token and agent credentials outside the test environment.
 
 ```sh
+set -eu
 python3 crab_ci.py checkout crab-source
-# Run the tests against crab-source in an isolated environment without
-# CRAB_CI_TOKEN or the agent's credentials. A failure must end the step here.
+./test-in-isolation crab-source
 python3 crab_ci.py confirm
 ```
 
@@ -459,7 +474,7 @@ python3 crab_ci.py confirm
 
 ### GitHub Actions
 
-Use a private GitHub repository as the control repository, and let only trusted
+Use a private GitHub.com repository as the control repository, and let only trusted
 maintainers push to it. Register a private GitHub App with the **Actions: Read
 and write** repository permission and no webhook. Install it only on the
 control repository, and mount its private key on each replica:
@@ -500,9 +515,9 @@ secret of the control repository. Commit `crab_ci.py` and a workflow like the
 following. Keep its `run-name` and declare exactly these inputs, because GitHub
 rejects a dispatch with undeclared inputs. Any step can read every secret its
 job receives, so project code runs in a job without Crab secrets. Replace
-`make test` with your tests, and pin each action to a full commit SHA. Anyone
-who can read the control repository can download the source artifact until it
-expires after one day.
+`make test` with your tests. The example pins each action to a full commit SHA.
+Anyone who can read the control repository can download the source artifact
+until it expires after one day.
 
 ```yaml
 name: Crab CI
@@ -527,7 +542,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {contents: read}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with: {path: control, persist-credentials: false}
       # The archive keeps Git metadata and file modes for the test job.
       - run: |
@@ -535,13 +550,13 @@ jobs:
           tar -cf crab-source.tar crab-source
         env:
           CRAB_CI_TOKEN: ${{ secrets.CRAB_CI_TOKEN }}
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: {name: crab-source, path: crab-source.tar, retention-days: 1}
   test:
     needs: checkout
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: {name: crab-source}
       - run: tar -xf crab-source.tar
       - run: make test
@@ -551,7 +566,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {contents: read}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with: {path: control, persist-credentials: false}
       - run: python3 control/crab_ci.py confirm
         env:
@@ -562,7 +577,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {contents: read}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with: {path: control, persist-credentials: false}
       # Install the CodeRabbit CLI here.
       - run: python3 control/crab_ci.py review
@@ -606,6 +621,26 @@ Rotating the connection credentials revokes older checkout and reporting access
 and starts fresh checks on the current targets. Disconnecting stops new runs
 and leaves branch rules that require the connection blocked until they are
 edited.
+
+### Qualify a provider adapter
+
+Keep dispatch, run lookup, and status translation in the adapter. The server
+supplies the same run inputs and owns Git scope, confirmation, and branch
+policy. The current adapter contract uses positive, JSON-safe integer build
+IDs. Verify these cases before making the connection required:
+
+- One ready PR starts one build of the pinned control revision. The trusted
+  step fetches the reported SHA and confirms after the tests pass.
+- A build from the wrong control revision or dispatch cannot satisfy a check.
+  A provider-reported pass without confirmation requires attention.
+- A lost create reply can recover a uniquely matching build by dispatch ID.
+  No second build starts, and a recovered queued build appears in **Recent runs**.
+- A protected merge publishes the exact tested candidate. Repeat with a
+  private fork if the repository accepts fork contributions.
+
+The server integration tests cover the Crab side with real Git and provider
+API doubles. Run the same flow against the actual provider before enabling it
+for a protected branch.
 
 ## Evaluate required checks
 

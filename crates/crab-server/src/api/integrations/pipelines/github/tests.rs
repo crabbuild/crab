@@ -4,6 +4,7 @@ use axum::{extract::State, response::IntoResponse};
 use jsonwebtoken::{DecodingKey, Validation, decode};
 
 use super::*;
+use crate::tests::http::Harness;
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const RUN: u64 = 9001;
@@ -128,6 +129,80 @@ fn run(dispatch: Uuid, status: &str, conclusion: Option<&str>) -> Value {
     json!({"id":RUN,"workflow_id":456,"display_title":title(dispatch),"event":"workflow_dispatch",
         "head_branch":"main","head_sha":COMMIT,"status":status,"conclusion":conclusion,
         "actor":{"login":"crab-ci[bot]"},"repository":{"id":123}})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn github_actions_runs_and_confirms_a_required_crab_checkout() {
+    use super::super::tests::{SETTINGS, fetch, open_pull, require, required_check};
+
+    let (adapter, github, task, _key) = fixture().await;
+    let binding = adapter.config.id;
+    let h = Harness::with_pipelines(Box::new(move |repository| Pipelines {
+        bindings: vec![Binding {
+            id: binding,
+            repository,
+            revision: adapter.revision(),
+            adapter: Box::new(adapter),
+        }],
+    }))
+    .await;
+    let alice = h.login().await;
+    let connection = Uuid::now_v7();
+    let connected: Value = h
+        .write(
+            reqwest::Method::POST,
+            SETTINGS,
+            &alice,
+            json!({
+                "kind":"connect", "id":connection, "name":"GitHub CI",
+                "pipeline":{"provider":"github_actions", "binding":binding, "reviewer":null},
+            }),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = connected["ci_token"].as_str().unwrap();
+    let (_source, _write, head, base) = open_pull(&h, &alice).await;
+    require(&h, &alice, connection, false).await;
+    let repo = &h.server.repositories.values()[0];
+    sweep(&h.server, repo, None).await.unwrap();
+    assert_eq!(required_check(&h, &alice).await["state"], "pending");
+
+    let inputs = github
+        .requests
+        .lock()
+        .await
+        .iter()
+        .find(|(route, _)| route.ends_with("/dispatches"))
+        .unwrap()
+        .1["inputs"]
+        .clone();
+    assert_eq!(inputs["crab_base_sha"], base);
+    assert_eq!(inputs["crab_head_sha"], head);
+    let run_url = inputs["crab_run_url"].as_str().unwrap();
+    let dispatch = Uuid::parse_str(inputs["crab_dispatch"].as_str().unwrap()).unwrap();
+    assert_eq!(fetch(run_url, token, &head).await, head);
+    let confirmation = h
+        .http
+        .post(format!("{run_url}/confirm"))
+        .bearer_auth(token)
+        .json(&json!({"sha":head}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(confirmation.status(), StatusCode::NO_CONTENT);
+
+    *github.runs.lock().await = vec![run(dispatch, "completed", Some("success"))];
+    tokio::time::sleep(Duration::from_millis(cell::LEASE_MS)).await;
+    sweep(&h.server, repo, None).await.unwrap();
+    let check = required_check(&h, &alice).await;
+    assert_eq!(check["provider"], "github_actions");
+    assert_eq!(check["state"], "success");
+    h.close().await;
+    task.abort();
 }
 
 #[tokio::test]
