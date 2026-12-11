@@ -126,7 +126,10 @@ test("organization owners can search teams and reconcile a stale grant edit", as
   );
 
   await page.goto("/team/project/settings");
-  await page.getByRole("link", { name: "Team access", exact: true }).click();
+  await chooseSelectOption(
+    page.getByRole("combobox", { name: "Repository settings section" }),
+    { label: "Team access" },
+  );
   const save = page.getByRole("button", { name: "Save team access" });
   const add = page.getByRole("button", { name: "Add team", exact: true });
   const removeDeleted = page.getByRole("button", {

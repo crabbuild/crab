@@ -3846,6 +3846,13 @@ test("Data Studio runs Python on the pinned split in a stoppable browser worker"
     .getByRole("tab", { name: "analysis.py", exact: true })
     .click();
 
+  // Reload starts a new worker. Confirm the saved workspace runs before
+  // testing error reporting in the initialized Python session.
+  await editor.fill("from metrics.summary import sum_scores\nsum_scores(rows)");
+  await workbench.getByRole("button", { name: "Run Python" }).click();
+  await expect(workbench.getByText("24", { exact: true })).toBeVisible({
+    timeout: 45_000,
+  });
   await editor.fill('raise ValueError("Check the sample")');
   await workbench.getByRole("button", { name: "Run Python" }).click();
   await expect(workbench.getByRole("alert")).toContainText("Check the sample");
