@@ -297,7 +297,7 @@ gix-discover = { workspace = true }
 gix-ref = { workspace = true, features = ["sha1"] }
 gix-tempfile = { workspace = true, features = ["signals"] }
 gix-odb = { workspace = true, features = ["sha1"] }
-gix-pack = { workspace = true, features = ["streaming-input", "generate", "sha1"] }
+gix-pack = { workspace = true, features = ["streaming-input", "generate", "sha1", "pack-cache-lru-dynamic"] }
 gix-features = { workspace = true, features = ["progress", "zlib", "crc32", "parallel"] }
 gix-diff = { workspace = true }
 gix-index = { workspace = true, features = ["sha1"] }

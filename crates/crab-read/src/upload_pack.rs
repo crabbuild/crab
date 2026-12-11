@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use bstr::ByteSlice;
+use crab_git::repack::{IncludedTag, NativeFetch};
 use crab_metadata::git_object_locator::{GitObjectMetadata, GitObjectOrdinal};
 use crab_metadata::git_visibility::GitVisibilityIndex;
 use crab_remote_git::{
@@ -1110,7 +1111,7 @@ async fn plan_with_operation(
         cancellation,
     )
     .await?;
-    let deduplicate_by_oid = should_deduplicate_by_oid(request);
+    let queue_context = QueueContext::for_request(request);
     let sparse_matchers =
         prepare_sparse_matchers(operation, visibility, visible_ref_names, &request.filter).await?;
     let mut queue = VecDeque::new();
@@ -1134,7 +1135,7 @@ async fn plan_with_operation(
             &mut queue,
             &mut queued,
             maximum_objects,
-            deduplicate_by_oid,
+            queue_context,
         )?;
     }
 
@@ -1307,7 +1308,7 @@ async fn plan_with_operation(
                     &mut shallow,
                     &mut unshallow,
                     cancellation,
-                    deduplicate_by_oid,
+                    queue_context,
                 )
                 .await?;
             }
@@ -2059,6 +2060,231 @@ fn shallow_closure_tags_are_complete(
         })
 }
 
+/// Commits Git's walk may visit before local Git selection is cheaper.
+///
+/// The planner reads each response object from storage, while the native
+/// producer downloads the pinned inventory once. A walk that ends within this
+/// budget sends a small response. A longer one sends history approaching the
+/// whole repository: a shallow client's walk has escaped its boundaries through
+/// a merge of older history, or a deep or filtered clone spans much of it.
+const NATIVE_FETCH_COMMITS: usize = 1_024;
+
+/// Select Git's native negotiation when the response's commit walk is long.
+///
+/// Applies, with visible wants, to an existing shallow client's unfiltered,
+/// non-deepening fetch with a visible have and boundary, and to a fresh clone
+/// with a depth, a filter Git applies without reading other objects, or both.
+/// Returns `None`, keeping the object planner and its authorization errors,
+/// for other requests and when the walk ends within `NATIVE_FETCH_COMMITS`
+/// commits. Callers generate the response with
+/// `RemoteGitRepository::generate_native_fetch_pack`.
+pub async fn native_fetch(
+    repository: &RemoteGitRepository,
+    visibility: &GitVisibilityIndex,
+    visible_ref_names: &[String],
+    request: &UploadPackRequest,
+    cancellation: &CancellationToken,
+) -> Result<Option<NativeFetch>> {
+    let Some(selection) = native_fetch_selection(
+        &repository.refs().entries,
+        visibility,
+        visible_ref_names,
+        request,
+    ) else {
+        return Ok(None);
+    };
+    let operation = repository
+        .operation(OperationKind::UploadPack, cancellation)
+        .await?;
+    let long = commit_walk_is_long(&operation, &selection, cancellation).await;
+    let long = operation.finish(long).await?;
+    tracing::debug!(long, "classified native fetch commit walk");
+    Ok(long.then_some(selection))
+}
+
+/// Walk commits from the wants the way Git would, until the budget runs out.
+///
+/// The walk stops at haves and boundaries but not at their ancestors, so
+/// commits a deeper shallow client already holds may count. Under a depth it
+/// stops at the commits that depth makes shallow.
+async fn commit_walk_is_long(
+    operation: &OperationContext,
+    fetch: &NativeFetch,
+    cancellation: &CancellationToken,
+) -> crab_remote_git::Result<bool> {
+    let haves = fetch.common_haves.iter().copied().collect::<HashSet<_>>();
+    let boundaries = fetch.shallow.iter().copied().collect::<HashSet<_>>();
+    let last_distance = fetch.deepen.map(|depth| depth.saturating_sub(1));
+    let mut seen = fetch.wants.iter().copied().collect::<HashSet<_>>();
+    let mut level = fetch
+        .wants
+        .iter()
+        .copied()
+        .filter(|oid| !haves.contains(oid))
+        .collect::<Vec<_>>();
+    let mut distance = 0_u32;
+    let mut commits = 0_usize;
+    // Level by level, so every commit is reached at its shortest distance.
+    while !level.is_empty() {
+        let mut next = Vec::new();
+        let mut start = 0;
+        while start < level.len() {
+            if cancellation.is_cancelled() {
+                return Err(RemoteGitError::Cancelled);
+            }
+            let end = level.len().min(start + OBJECT_BATCH_SIZE);
+            let batch = level[start..end].to_vec();
+            start = end;
+            for object in operation.read_objects(&batch).await? {
+                match object.kind {
+                    gix_object::Kind::Commit => {
+                        commits += 1;
+                        if commits > NATIVE_FETCH_COMMITS {
+                            return Ok(true);
+                        }
+                        if boundaries.contains(&object.oid)
+                            || last_distance.is_some_and(|last| distance >= last)
+                        {
+                            continue;
+                        }
+                        let commit =
+                            gix_object::CommitRef::from_bytes(&object.data, gix_hash::Kind::Sha1)
+                                .map_err(|_| RemoteGitError::Corrupt {
+                                stage: CorruptionStage::Commit,
+                            })?;
+                        next.extend(
+                            commit
+                                .parents()
+                                .filter(|oid| !haves.contains(oid) && seen.insert(*oid)),
+                        );
+                    }
+                    // A tag sits at its target's distance.
+                    gix_object::Kind::Tag => {
+                        let target =
+                            gix_object::TagRef::from_bytes(&object.data, gix_hash::Kind::Sha1)
+                                .map_err(|_| RemoteGitError::Corrupt {
+                                    stage: CorruptionStage::Tag,
+                                })?
+                                .target();
+                        if !haves.contains(&target) && seen.insert(target) {
+                            level.push(target);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        level = next;
+        distance += 1;
+    }
+    Ok(false)
+}
+
+fn native_fetch_selection(
+    references: &[RepositoryRef],
+    visibility: &GitVisibilityIndex,
+    visible_ref_names: &[String],
+    request: &UploadPackRequest,
+) -> Option<NativeFetch> {
+    if request.wants.is_empty()
+        || request.deepen == Some(0)
+        || request.deepen_since.is_some()
+        || !request.deepen_not.is_empty()
+        || request.deepen_relative
+    {
+        return None;
+    }
+    let filter = native_filter(&request.filter)?;
+    let visible = |oid: &ObjectId| {
+        <[u8; 20]>::try_from(oid.as_bytes()).is_ok_and(|oid| {
+            visibility.contains_for_refs(visible_ref_names.iter().map(String::as_str), &oid)
+        })
+    };
+    if !request.wants.iter().all(visible) {
+        return None;
+    }
+    let (common_haves, shallow) = if request.haves.is_empty() && request.shallow.is_empty() {
+        // A clone without depth or filter takes the complete-closure paths.
+        if request.deepen.is_none() && filter.is_none() {
+            return None;
+        }
+        (Vec::new(), Vec::new())
+    } else {
+        // An existing shallow client's ordinary fetch, whose walk merges of
+        // older history take past its boundaries.
+        if request.deepen.is_some() || filter.is_some() {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        let common_haves = request
+            .haves
+            .iter()
+            .copied()
+            .filter(|oid| visible(oid) && seen.insert(*oid))
+            .collect::<Vec<_>>();
+        // Visible wants reach only visible commits, so a boundary outside every
+        // visible closure cannot cut Git's walk.
+        let shallow = request
+            .shallow
+            .iter()
+            .copied()
+            .filter(visible)
+            .collect::<Vec<_>>();
+        if common_haves.is_empty() || shallow.is_empty() {
+            return None;
+        }
+        (common_haves, shallow)
+    };
+    let visible_refs = visible_ref_names
+        .iter()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
+    let included_tags = if request.include_tags {
+        references
+            .iter()
+            .filter(|reference| {
+                reference.name.starts_with("refs/tags/")
+                    && visible_refs.contains(reference.name.as_str())
+            })
+            .filter_map(|reference| {
+                reference.peeled.map(|peeled| IncludedTag {
+                    target: reference.target,
+                    peeled,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Some(NativeFetch {
+        wants: request.wants.clone(),
+        common_haves,
+        shallow,
+        deepen: request.deepen,
+        filter,
+        included_tags,
+    })
+}
+
+/// The filter-spec Git applies to a native fetch, or `None` when Crab must
+/// apply the filter itself.
+///
+/// A sparse filter reads its specification from a blob, which Git would take
+/// from the pinned inventory without Crab's generation authorization.
+fn native_filter(filter: &UploadPackFilter) -> Option<Option<String>> {
+    fn native(filter: &UploadPackFilter) -> bool {
+        match filter {
+            UploadPackFilter::Sparse { .. } => false,
+            UploadPackFilter::Combine(filters) => filters.iter().all(native),
+            _ => true,
+        }
+    }
+    match filter {
+        UploadPackFilter::None => Some(None),
+        filter => native(filter).then(|| Some(filter.canonical_spec())),
+    }
+}
+
 async fn plan_from_visibility_source(
     references: &[RepositoryRef],
     visible_ref_names: &[String],
@@ -2113,12 +2339,58 @@ enum QueueKey {
     Object(ObjectId),
     Context {
         oid: ObjectId,
-        depth: TraversalDepth,
-        tree_depth: u32,
-        path: Vec<u8>,
+        depth: Option<TraversalDepth>,
+        tree_depth: Option<u32>,
+        path: Option<Vec<u8>>,
         follow_children: bool,
         known_kind: Option<gix_object::Kind>,
     },
+}
+
+/// Traversal context that can change what a queued object selects. The queue
+/// key drops every other field: keeping commit distances without a shallow
+/// selector walks each merge path of a history separately.
+#[derive(Debug, Clone, Copy, Default)]
+struct QueueContext {
+    commit_depth: bool,
+    tree_depth: bool,
+    path: bool,
+}
+
+impl QueueContext {
+    fn for_request(request: &UploadPackRequest) -> Self {
+        Self {
+            // A shallow boundary without a depth update is OID-defined, and
+            // breadth-first order reaches every commit at its least distance.
+            commit_depth: request.deepen_relative
+                || (!request.shallow.is_empty() && request.deepen.is_some()),
+            tree_depth: filter_any(&request.filter, |filter| {
+                matches!(filter, UploadPackFilter::TreeDepth(_))
+            }),
+            path: filter_any(&request.filter, |filter| {
+                matches!(filter, UploadPackFilter::Sparse { .. })
+            }),
+        }
+    }
+
+    fn key(self, item: &QueueItem) -> QueueKey {
+        if !(self.commit_depth || self.tree_depth || self.path) {
+            return QueueKey::Object(item.oid);
+        }
+        // Trees and blobs pass commit distances on to their entries unread.
+        let tree_or_blob = matches!(
+            item.known_kind,
+            Some(gix_object::Kind::Tree | gix_object::Kind::Blob)
+        );
+        QueueKey::Context {
+            oid: item.oid,
+            depth: (self.commit_depth && !tree_or_blob).then_some(item.depth),
+            tree_depth: self.tree_depth.then_some(item.tree_depth),
+            path: self.path.then(|| item.path.clone()),
+            follow_children: item.follow_children,
+            known_kind: item.known_kind,
+        }
+    }
 }
 
 struct SparseMatchers {
@@ -2234,20 +2506,13 @@ fn filter_rejects_known_blob_without_size(
     }
 }
 
-fn filter_requires_traversal_context(filter: &UploadPackFilter) -> bool {
+fn filter_any(filter: &UploadPackFilter, matches: fn(&UploadPackFilter) -> bool) -> bool {
     match filter {
-        UploadPackFilter::TreeDepth(_) | UploadPackFilter::Sparse { .. } => true,
-        UploadPackFilter::Combine(filters) => filters.iter().any(filter_requires_traversal_context),
-        _ => false,
+        UploadPackFilter::Combine(filters) => {
+            filters.iter().any(|filter| filter_any(filter, matches))
+        }
+        filter => matches(filter),
     }
-}
-
-fn should_deduplicate_by_oid(request: &UploadPackRequest) -> bool {
-    // A shallow boundary without a depth update is OID-defined, so revisiting an unchanged
-    // tree cannot change selection unless the filter depends on its traversal context.
-    !request.deepen_relative
-        && !filter_requires_traversal_context(&request.filter)
-        && (request.shallow.is_empty() || request.deepen.is_none())
 }
 
 async fn ensure_visible_objects(
@@ -2408,7 +2673,7 @@ async fn enqueue_children(
     shallow: &mut HashSet<ObjectId>,
     unshallow: &mut HashSet<ObjectId>,
     cancellation: &CancellationToken,
-    deduplicate_by_oid: bool,
+    queue_context: QueueContext,
 ) -> crab_remote_git::Result<()> {
     if cancellation.is_cancelled() {
         return Err(RemoteGitError::Cancelled);
@@ -2434,7 +2699,7 @@ async fn enqueue_children(
                 queue,
                 queued,
                 maximum_objects,
-                deduplicate_by_oid,
+                queue_context,
             )?;
             match item.depth {
                 TraversalDepth::RelativeBoundary => {
@@ -2465,7 +2730,7 @@ async fn enqueue_children(
                                 queue,
                                 queued,
                                 maximum_objects,
-                                deduplicate_by_oid,
+                                queue_context,
                             )?;
                         }
                     } else {
@@ -2494,7 +2759,7 @@ async fn enqueue_children(
                                 queue,
                                 queued,
                                 maximum_objects,
-                                deduplicate_by_oid,
+                                queue_context,
                             )?;
                         }
                     }
@@ -2543,7 +2808,7 @@ async fn enqueue_children(
                             queue,
                             queued,
                             maximum_objects,
-                            deduplicate_by_oid,
+                            queue_context,
                         )?;
                     }
                     if selector_crossed_boundary && !shallow.contains(&item.oid) {
@@ -2582,7 +2847,7 @@ async fn enqueue_children(
                             queue,
                             queued,
                             maximum_objects,
-                            deduplicate_by_oid,
+                            queue_context,
                         )?;
                     }
                 }
@@ -2643,7 +2908,7 @@ async fn enqueue_children(
                         queue,
                         queued,
                         maximum_objects,
-                        deduplicate_by_oid,
+                        queue_context,
                     )?;
                 }
             }
@@ -2667,7 +2932,7 @@ async fn enqueue_children(
                     queue,
                     queued,
                     maximum_objects,
-                    deduplicate_by_oid,
+                    queue_context,
                 )?;
             }
         }
@@ -2741,20 +3006,9 @@ fn enqueue(
     queue: &mut VecDeque<QueueItem>,
     queued: &mut HashSet<QueueKey>,
     maximum_objects: u64,
-    deduplicate_by_oid: bool,
+    queue_context: QueueContext,
 ) -> crab_remote_git::Result<()> {
-    let key = if deduplicate_by_oid {
-        QueueKey::Object(item.oid)
-    } else {
-        QueueKey::Context {
-            oid: item.oid,
-            depth: item.depth,
-            tree_depth: item.tree_depth,
-            path: item.path.clone(),
-            follow_children: item.follow_children,
-            known_kind: item.known_kind,
-        }
-    };
+    let key = queue_context.key(&item);
     if queued.contains(&key) {
         return Ok(());
     }
@@ -3172,34 +3426,91 @@ mod tests {
     }
 
     #[test]
-    fn traversal_deduplicates_only_when_depth_and_filter_context_cannot_change_semantics() {
-        let mut request = UploadPackRequest {
+    fn traversal_queue_keeps_only_context_that_changes_selection() {
+        use gix_object::Kind::{Commit, Tree};
+        fn item(kind: gix_object::Kind, depth: u32, tree_depth: u32, path: &[u8]) -> QueueItem {
+            QueueItem {
+                oid: oid('1'),
+                depth: TraversalDepth::Absolute(depth),
+                tree_depth,
+                path: path.to_vec(),
+                follow_children: true,
+                known_kind: Some(kind),
+            }
+        }
+        let unfiltered = UploadPackRequest::default();
+        let shallow_update = UploadPackRequest {
+            shallow: vec![oid('9')],
             deepen: Some(100),
             ..UploadPackRequest::default()
         };
-        assert!(should_deduplicate_by_oid(&request));
-
-        request.shallow.push(oid('1'));
-        assert!(!should_deduplicate_by_oid(&request));
-
-        request.shallow.clear();
-        request.deepen_relative = true;
-        assert!(!should_deduplicate_by_oid(&request));
-
-        request.deepen_relative = false;
-        request.deepen = None;
-        request.shallow.push(oid('1'));
-        assert!(should_deduplicate_by_oid(&request));
-
-        request.filter = UploadPackFilter::TreeDepth(1);
-        assert!(!should_deduplicate_by_oid(&request));
-
-        request.shallow.clear();
-        assert!(!should_deduplicate_by_oid(&request));
-
-        request.filter = UploadPackFilter::BlobNone;
-        request.shallow.push(oid('1'));
-        assert!(should_deduplicate_by_oid(&request));
+        let tree_depth = UploadPackRequest {
+            filter: UploadPackFilter::TreeDepth(2),
+            ..UploadPackRequest::default()
+        };
+        let sparse = UploadPackRequest {
+            filter: UploadPackFilter::Combine(vec![
+                UploadPackFilter::BlobNone,
+                UploadPackFilter::Sparse { oid: oid('8') },
+            ]),
+            ..UploadPackRequest::default()
+        };
+        // Each case queues one object twice in different contexts and counts
+        // the entries the traversal walks.
+        let cases = [
+            // A commit reached along two merge paths is walked once unless a
+            // shallow update reads its distance.
+            (
+                &unfiltered,
+                item(Commit, 1, 0, b""),
+                item(Commit, 2, 0, b""),
+                1,
+            ),
+            (
+                &tree_depth,
+                item(Commit, 1, 0, b""),
+                item(Commit, 2, 0, b""),
+                1,
+            ),
+            (&sparse, item(Commit, 1, 0, b""), item(Commit, 2, 0, b""), 1),
+            (
+                &shallow_update,
+                item(Commit, 1, 0, b""),
+                item(Commit, 2, 0, b""),
+                2,
+            ),
+            // Trees never read commit distances.
+            (
+                &shallow_update,
+                item(Tree, 1, 0, b""),
+                item(Tree, 2, 0, b""),
+                1,
+            ),
+            // Tree depth matters only to tree:<depth>, and paths only to sparse.
+            (
+                &tree_depth,
+                item(Tree, 0, 1, b"a"),
+                item(Tree, 0, 2, b"a"),
+                2,
+            ),
+            (
+                &tree_depth,
+                item(Tree, 0, 1, b"a"),
+                item(Tree, 0, 1, b"b"),
+                1,
+            ),
+            (&sparse, item(Tree, 0, 1, b"a"), item(Tree, 0, 1, b"b"), 2),
+            (&sparse, item(Tree, 0, 1, b"a"), item(Tree, 0, 2, b"a"), 1),
+        ];
+        for (case, (request, first, second, entries)) in cases.into_iter().enumerate() {
+            let context = QueueContext::for_request(request);
+            let mut queue = VecDeque::new();
+            let mut queued = HashSet::new();
+            for item in [first, second] {
+                enqueue(item, &mut queue, &mut queued, 10, context).expect("queue bound");
+            }
+            assert_eq!(queue.len(), entries, "case {case}");
+        }
     }
 
     #[test]
@@ -3240,6 +3551,239 @@ mod tests {
         ] {
             assert!(!shallow_closure_request_supported(&request));
         }
+    }
+
+    fn shallow_fetch(
+        references: &[RepositoryRef],
+        visible_ref_names: &[&str],
+        request: &UploadPackRequest,
+    ) -> Option<NativeFetch> {
+        let names = visible_ref_names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>();
+        native_fetch_selection(references, &visibility(), &names, request)
+    }
+
+    #[test]
+    fn native_fetch_selection_takes_fresh_depth_and_filter_clones() {
+        let clone = UploadPackRequest {
+            wants: vec![oid('1')],
+            ..UploadPackRequest::default()
+        };
+        let selected = |request: UploadPackRequest| {
+            shallow_fetch(&references(), &["refs/heads/main"], &request)
+                .map(|fetch| (fetch.deepen, fetch.filter))
+        };
+        assert_eq!(
+            selected(UploadPackRequest {
+                deepen: Some(100),
+                ..clone.clone()
+            }),
+            Some((Some(100), None))
+        );
+        assert_eq!(
+            selected(UploadPackRequest {
+                filter: UploadPackFilter::BlobNone,
+                ..clone.clone()
+            }),
+            Some((None, Some("blob:none".to_owned())))
+        );
+        assert_eq!(
+            selected(UploadPackRequest {
+                deepen: Some(2),
+                filter: UploadPackFilter::Combine(vec![
+                    UploadPackFilter::BlobNone,
+                    UploadPackFilter::TreeDepth(1),
+                ]),
+                ..clone.clone()
+            }),
+            Some((Some(2), Some("combine:blob:none+tree:1".to_owned())))
+        );
+
+        let sparse = UploadPackFilter::Sparse { oid: oid('1') };
+        for (case, request) in [
+            ("unconstrained clone", clone.clone()),
+            (
+                "zero depth",
+                UploadPackRequest {
+                    deepen: Some(0),
+                    ..clone.clone()
+                },
+            ),
+            (
+                "sparse filter",
+                UploadPackRequest {
+                    filter: sparse.clone(),
+                    ..clone.clone()
+                },
+            ),
+            (
+                "combined sparse filter",
+                UploadPackRequest {
+                    filter: UploadPackFilter::Combine(vec![UploadPackFilter::BlobNone, sparse]),
+                    ..clone.clone()
+                },
+            ),
+            (
+                "hidden want",
+                UploadPackRequest {
+                    wants: vec![oid('2')],
+                    deepen: Some(1),
+                    ..clone.clone()
+                },
+            ),
+            (
+                "deepen-since",
+                UploadPackRequest {
+                    deepen_since: Some(1),
+                    ..clone.clone()
+                },
+            ),
+        ] {
+            assert_eq!(selected(request), None, "{case}");
+        }
+    }
+
+    #[test]
+    fn shallow_fetch_selection_keeps_only_visible_negotiation_inputs() {
+        let request = UploadPackRequest {
+            wants: vec![oid('1')],
+            haves: vec![oid('3'), oid('2'), oid('3')],
+            shallow: vec![oid('2'), oid('3')],
+            ..UploadPackRequest::default()
+        };
+
+        let selection = shallow_fetch(&references(), &["refs/heads/main"], &request)
+            .expect("visible shallow negotiation");
+
+        assert_eq!(
+            (selection.common_haves, selection.shallow),
+            (vec![oid('3')], vec![oid('3')])
+        );
+    }
+
+    #[test]
+    fn shallow_fetch_selection_includes_only_visible_annotated_tags() {
+        let mut references = references();
+        for (name, target) in [("refs/tags/v1", '4'), ("refs/tags/hidden", '5')] {
+            references.push(RepositoryRef {
+                name: name.to_owned(),
+                target: oid(target),
+                peeled: Some(oid('1')),
+            });
+        }
+        let request = UploadPackRequest {
+            wants: vec![oid('1')],
+            haves: vec![oid('3')],
+            shallow: vec![oid('3')],
+            include_tags: true,
+            ..UploadPackRequest::default()
+        };
+
+        let selection = shallow_fetch(&references, &["refs/heads/main", "refs/tags/v1"], &request)
+            .expect("visible shallow negotiation");
+
+        assert_eq!(
+            selection
+                .included_tags
+                .iter()
+                .map(|tag| (tag.target, tag.peeled))
+                .collect::<Vec<_>>(),
+            vec![(oid('4'), oid('1'))]
+        );
+    }
+
+    #[test]
+    fn shallow_fetch_selection_leaves_other_requests_to_the_planner() {
+        let shallow_fetch_request = UploadPackRequest {
+            wants: vec![oid('1')],
+            haves: vec![oid('3')],
+            shallow: vec![oid('3')],
+            ..UploadPackRequest::default()
+        };
+        let cases = [
+            (
+                "not shallow",
+                UploadPackRequest {
+                    shallow: Vec::new(),
+                    ..shallow_fetch_request.clone()
+                },
+            ),
+            (
+                "no haves",
+                UploadPackRequest {
+                    haves: Vec::new(),
+                    ..shallow_fetch_request.clone()
+                },
+            ),
+            (
+                "deepen",
+                UploadPackRequest {
+                    deepen: Some(1),
+                    ..shallow_fetch_request.clone()
+                },
+            ),
+            (
+                "deepen-since",
+                UploadPackRequest {
+                    deepen_since: Some(1),
+                    ..shallow_fetch_request.clone()
+                },
+            ),
+            (
+                "deepen-not",
+                UploadPackRequest {
+                    deepen_not: vec!["refs/heads/main".to_owned()],
+                    ..shallow_fetch_request.clone()
+                },
+            ),
+            (
+                "deepen-relative",
+                UploadPackRequest {
+                    deepen_relative: true,
+                    ..shallow_fetch_request.clone()
+                },
+            ),
+            (
+                "filter",
+                UploadPackRequest {
+                    filter: UploadPackFilter::BlobNone,
+                    ..shallow_fetch_request.clone()
+                },
+            ),
+            (
+                "hidden want",
+                UploadPackRequest {
+                    wants: vec![oid('1'), oid('2')],
+                    ..shallow_fetch_request.clone()
+                },
+            ),
+            (
+                "only hidden haves",
+                UploadPackRequest {
+                    haves: vec![oid('2')],
+                    ..shallow_fetch_request.clone()
+                },
+            ),
+            (
+                "only hidden boundaries",
+                UploadPackRequest {
+                    shallow: vec![oid('2')],
+                    ..shallow_fetch_request.clone()
+                },
+            ),
+        ];
+
+        let selected = cases
+            .iter()
+            .filter(|(_, request)| {
+                shallow_fetch(&references(), &["refs/heads/main"], request).is_some()
+            })
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>();
+
+        assert!(selected.is_empty(), "selected: {selected:?}");
     }
 
     #[test]
@@ -3640,7 +4184,7 @@ mod tests {
             &mut queue,
             &mut queued,
             1,
-            false,
+            QueueContext::default(),
         )
         .expect("first object fits the bound");
         let error = enqueue(
@@ -3655,7 +4199,7 @@ mod tests {
             &mut queue,
             &mut queued,
             1,
-            false,
+            QueueContext::default(),
         )
         .expect_err("second object must exceed the bound");
         assert!(matches!(error, RemoteGitError::LimitExceeded { .. }));
@@ -3678,29 +4222,12 @@ mod tests {
                 &mut queue,
                 &mut queued,
                 1,
-                true,
+                QueueContext::default(),
             )
             .expect("shared object should be queued once");
         }
         assert_eq!(queue.len(), 1);
         assert_eq!(queued.len(), 1);
-    }
-
-    #[test]
-    fn path_and_depth_filters_retain_traversal_context() {
-        assert!(!filter_requires_traversal_context(&UploadPackFilter::None));
-        assert!(!filter_requires_traversal_context(
-            &UploadPackFilter::BlobLimit(1)
-        ));
-        assert!(filter_requires_traversal_context(
-            &UploadPackFilter::TreeDepth(1)
-        ));
-        assert!(filter_requires_traversal_context(
-            &UploadPackFilter::Sparse { oid: oid('1') }
-        ));
-        assert!(filter_requires_traversal_context(
-            &UploadPackFilter::Combine(vec![UploadPackFilter::TreeDepth(1)])
-        ));
     }
 
     #[test]
@@ -3840,7 +4367,7 @@ mod tests {
             &mut shallow,
             &mut unshallow,
             &CancellationToken::new(),
-            false,
+            QueueContext::default(),
         )
         .await
         .expect("gitlink traversal should succeed without a submodule object");

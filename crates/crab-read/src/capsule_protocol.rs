@@ -18,7 +18,7 @@ use crab_metadata::capsule_protocol::{
 use crab_storage::{Store, StoreLayout};
 use futures_util::{StreamExt, TryStreamExt};
 use gix_hash::ObjectId;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -891,6 +891,23 @@ impl CapsuleRepositoryView {
         max_bytes: u64,
         cancel: &CancellationToken,
     ) -> Result<crab_metadata::git_object_locator::PagedGitObjectIndexWrite> {
+        self.build_object_index_with_commits(layout, max_bytes, cancel)
+            .await
+            .map(|(write, _)| write)
+    }
+
+    /// Construct physical lookup pages and return commit candidates in pack order.
+    ///
+    /// The caller holds generation/GC ownership and validates full readback before readiness.
+    pub async fn build_object_index_with_commits(
+        &self,
+        layout: &StoreLayout<Store>,
+        max_bytes: u64,
+        cancel: &CancellationToken,
+    ) -> Result<(
+        crab_metadata::git_object_locator::PagedGitObjectIndexWrite,
+        Vec<[u8; 20]>,
+    )> {
         let sources = self
             .layered_checkpoint()
             .into_iter()
@@ -933,17 +950,31 @@ impl CapsuleRepositoryView {
         let entries = physical_locators_for_members(&members, layout, max_bytes, cancel).await?;
         let snapshot = self.git_snapshot()?;
         let worker_cancel = cancel.clone();
-        let write = tokio::task::spawn_blocking(move || {
+        let (write, commits) = tokio::task::spawn_blocking(move || {
             if worker_cancel.is_cancelled() {
                 return Err(ReadError::Cancelled);
             }
-            crab_metadata::git_object_locator::PagedGitObjectIndexWrite::build(
+            let mut commits = entries
+                .iter()
+                .filter(|(_, locator)| {
+                    locator.metadata.kind
+                        == Some(crab_metadata::git_object_locator::GitObjectKind::Commit)
+                })
+                .map(|(oid, locator)| (locator.pack_id, locator.location.pack_offset, *oid))
+                .collect::<Vec<_>>();
+            commits.sort_unstable();
+            let mut seen = HashSet::new();
+            let commits = commits
+                .into_iter()
+                .filter_map(|(_, _, oid)| seen.insert(oid).then_some(oid))
+                .collect();
+            let write = crab_metadata::git_object_locator::PagedGitObjectIndexWrite::build(
                 &snapshot.manifest_etag,
                 &snapshot.manifest,
                 &inventory,
                 &entries,
-            )
-            .map_err(Into::into)
+            )?;
+            Ok((write, commits))
         })
         .await
         .map_err(|error| ReadError::Io(std::io::Error::other(error)))??;
@@ -956,7 +987,7 @@ impl CapsuleRepositoryView {
                 maximum: max_bytes,
             });
         }
-        Ok(write)
+        Ok((write, commits))
     }
 
     /// Capture the exact Git state for derived indexes without reading or writing v1 metadata.
@@ -7773,7 +7804,6 @@ mod tests {
             &pack_path,
             blake3::hash(&pack_bytes).to_hex().as_ref(),
             0,
-            true,
         )
         .unwrap();
         let mut locations = crab_git::pack_locator::PackLocationIter::open(

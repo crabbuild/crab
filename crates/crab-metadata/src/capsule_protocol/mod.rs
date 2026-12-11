@@ -13,6 +13,8 @@ mod catalog_capture;
 mod chunk_candidates;
 #[cfg(feature = "storage")]
 mod decode;
+#[cfg(feature = "storage")]
+mod first_page;
 mod history;
 mod layered;
 #[cfg(feature = "storage")]
@@ -56,7 +58,13 @@ pub use captured_visibility::{
 pub use catalog_capture::{
     PublicationCatalogLookup, inspect_pointer_catalog_from_root,
     load_current_pointer_catalog_lookup, load_current_publication_catalog,
-    load_pointer_catalog_and_visibility_from_root, load_pointer_catalog_lookup_from_root,
+    load_literal_evidence_from_root, load_pointer_catalog_and_visibility_from_root,
+    load_pointer_catalog_lookup_from_root,
+};
+#[cfg(feature = "storage")]
+pub use first_page::{
+    FirstPage, FirstPageCommit, FirstPageEntry, MAX_FIRST_PAGE_BYTES, load_first_page,
+    store_first_page,
 };
 pub use history::{
     HistorySegment, HistorySegmentPointer, HistorySegmentState, MAX_HISTORY_CHAIN_BYTES,

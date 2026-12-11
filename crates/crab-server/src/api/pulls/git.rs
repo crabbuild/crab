@@ -33,7 +33,7 @@ where
         refs,
         ttl,
         cancel,
-        |_holders, scoped| async move {
+        |_, scoped| async move {
             if let Some(fork) = fork {
                 crab_remote::publication::with_leases(
                     &fork.store,
@@ -41,7 +41,7 @@ where
                     [head_ref],
                     ttl,
                     &scoped,
-                    |_holders, scoped| work(scoped),
+                    |_, scoped| work(scoped),
                 )
                 .await
             } else {

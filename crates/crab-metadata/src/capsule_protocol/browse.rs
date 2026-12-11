@@ -18,6 +18,8 @@ pub struct BrowseIndexes {
     path_state_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     object_index_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_page_hash: Option<String>,
 }
 
 impl BrowseIndexes {
@@ -33,6 +35,7 @@ impl BrowseIndexes {
             commit_graph_hash,
             path_state_hash,
             object_index_hash: None,
+            first_page_hash: None,
         };
         value.validate()?;
         Ok(value)
@@ -65,6 +68,19 @@ impl BrowseIndexes {
     /// Attach a durable, completely verified physical index before publishing readiness.
     pub fn with_object_index(mut self, hash: String) -> Result<Self> {
         self.object_index_hash = Some(hash);
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Return the durable first root page that answers before complete path state.
+    #[must_use]
+    pub fn first_page_hash(&self) -> Option<&str> {
+        self.first_page_hash.as_deref()
+    }
+
+    /// Attach a durable first root page to a record without complete path state.
+    pub fn with_first_page(mut self, hash: String) -> Result<Self> {
+        self.first_page_hash = Some(hash);
         self.validate()?;
         Ok(self)
     }
@@ -110,6 +126,17 @@ impl BrowseIndexes {
         if let Some(hash) = &self.object_index_hash {
             validate_content_hash(hash, "object index", "browse indexes")?;
         }
+        if let Some(hash) = &self.first_page_hash {
+            validate_content_hash(hash, "first page", "browse indexes")?;
+            // Complete path state answers every page; a record naming both
+            // would retain an early page that no reader can use.
+            if self.path_state_hash.is_some() {
+                return Err(corrupt_object(
+                    "browse indexes",
+                    "first page accompanies complete path state",
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -152,6 +179,29 @@ mod tests {
     }
 
     #[test]
+    fn first_page_rides_only_on_records_without_path_state() {
+        let early = BrowseIndexes::new("1".repeat(64), "2".repeat(64), None)
+            .unwrap()
+            .with_object_index("4".repeat(64))
+            .unwrap()
+            .with_first_page("5".repeat(64))
+            .unwrap();
+        let mut complete = serde_json::to_value(&early).unwrap();
+        complete["path_state_hash"] = serde_json::json!("3".repeat(64));
+        assert_eq!(
+            (
+                BrowseIndexes::decode(&early.encode().unwrap()).unwrap() == early,
+                BrowseIndexes::decode(&serde_json::to_vec(&complete).unwrap()).is_err(),
+                BrowseIndexes::new("1".repeat(64), "2".repeat(64), Some("3".repeat(64)))
+                    .unwrap()
+                    .with_first_page("5".repeat(64))
+                    .is_err(),
+            ),
+            (true, true, true)
+        );
+    }
+
+    #[test]
     fn browse_indexes_round_trip_exact_state_and_complete_descriptors() {
         let record = BrowseIndexes::new("1".repeat(64), "2".repeat(64), Some("3".repeat(64)))
             .unwrap()
@@ -177,7 +227,7 @@ mod tests {
             malformed[field] = serde_json::json!("../invalid");
             assert!(BrowseIndexes::decode(&serde_json::to_vec(&malformed).unwrap()).is_err());
         }
-        for field in ["path_state_hash", "object_index_hash"] {
+        for field in ["path_state_hash", "object_index_hash", "first_page_hash"] {
             let mut malformed = valid.clone();
             malformed[field] = serde_json::json!("../invalid");
             assert!(BrowseIndexes::decode(&serde_json::to_vec(&malformed).unwrap()).is_err());

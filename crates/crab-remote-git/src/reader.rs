@@ -729,19 +729,16 @@ impl RemoteGitReader {
         // Resolve the captured physical mapping even on a cache hit. Raw cached
         // bytes are not a locator, visibility proof, or verified Git object.
         self.pack_path_range(pack_id, start, end)?;
-        let options = self.runtime.options();
-        let cache_enabled = self.runtime.pack_windows_enabled()
-            && options.max_object_cache_entries > 0
-            && options.max_object_cache_bytes >= crate::runtime::PACK_WINDOW_BYTES as usize;
-        let pack_size = self.inventory.get(pack_id).map(|pack| pack.pack_size);
+        let pack_size = self
+            .inventory
+            .get(pack_id)
+            .map(|pack| pack.pack_size)
+            .filter(|size| length > 0 && end <= *size && self.runtime.pack_windows_enabled());
         let mut window = None;
-        if cache_enabled
-            && length > 0
-            && let Some(pack_size) = pack_size.filter(|size| end <= *size)
-        {
+        if let Some(pack_size) = pack_size {
             if let Some(bytes) = self
                 .runtime
-                .cached_pack_window(&self.identity, *pack_id, start, end)
+                .cached_pack_range(&self.identity, *pack_id, start, end)
                 .await
             {
                 admission.bytes(length).await.map_err(|source| {
@@ -752,15 +749,17 @@ impl RemoteGitReader {
             }
             let window_start =
                 start / crate::runtime::PACK_WINDOW_BYTES * crate::runtime::PACK_WINDOW_BYTES;
-            let window_end = window_start
-                .saturating_add(crate::runtime::PACK_WINDOW_BYTES)
+            let window_end = end
+                .div_ceil(crate::runtime::PACK_WINDOW_BYTES)
+                .saturating_mul(crate::runtime::PACK_WINDOW_BYTES)
                 .min(pack_size);
             let window_bytes = window_end - window_start;
+            // Aligned edges let the next delta or batch read reuse neighbours.
             // Speculation must fit current I/O and memory admission. Failed
             // origin reads remain terminal; admission alone chooses the range.
-            if end <= window_end
-                && window_bytes <= maximum
-                && let Ok(reservation) = self.runtime.resident.reserve(window_bytes as usize)
+            if window_bytes <= maximum
+                && window_bytes <= self.runtime.pack_window_retention()
+                && let Ok(reservation) = self.runtime.resident.try_reserve(window_bytes as usize)
             {
                 window = Some((window_start, window_end, reservation));
             }
@@ -799,9 +798,9 @@ impl RemoteGitReader {
             });
         }
         let bytes = reservation.bind(bytes)?;
-        if fetch_start != start || fetch_end != end {
+        if let Some(pack_size) = pack_size {
             self.runtime
-                .cache_pack_window(&self.identity, *pack_id, fetch_start, bytes.clone())
+                .cache_pack_windows(&self.identity, *pack_id, pack_size, fetch_start, &bytes)
                 .await;
         }
         let start = usize_limit(start - fetch_start, "pack window offset")?;
@@ -1441,8 +1440,7 @@ impl RemoteGitReader {
                     let object_id = index.object_ids[index_position];
                     let location = index.location_at(index_position)?;
                     let delta_base_oid = index
-                        .external_delta_bases
-                        .get(&object_id)
+                        .external_delta_base(&object_id)
                         .map(|base| base.as_bytes().try_into())
                         .transpose()
                         .map_err(|_| Error::UnsupportedObjectFormat)?;
@@ -1571,30 +1569,6 @@ impl RemoteGitReader {
             completed.insert(object.oid, object);
         }
         order_completed_objects(requested, &completed)
-    }
-
-    pub(crate) async fn read_packed_many_with_session(
-        self: &Arc<Self>,
-        session: &GitObjectLocatorSession,
-        requested: &[gix_hash::ObjectId],
-        concurrency: usize,
-        budget: &OperationBudget,
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<RemoteGitPackedEntry>> {
-        if requested.is_empty() {
-            return Ok(Vec::new());
-        }
-        let locators = self
-            .lookup_packed_locators_with_session(session, requested, budget, cancellation)
-            .await?;
-        self.read_packed_many_with_session_and_locators(
-            requested,
-            &locators,
-            concurrency,
-            budget,
-            cancellation,
-        )
-        .await
     }
 
     pub(crate) async fn read_packed_many_with_session_and_locators(
@@ -2330,8 +2304,9 @@ impl RemoteGitReader {
         budget: &OperationBudget,
         cancellation: &CancellationToken,
     ) -> Result<Bytes> {
-        // The batch planner already chose useful gaps. Reuse cached windows,
-        // but a multi-entry miss should fetch that planned range exactly.
+        // The batch planner already chose useful gaps, and dense assembly sizes
+        // its byte budget to them. A multi-entry miss fetches exactly; cached
+        // windows can still serve it, and it retains its complete windows.
         let read_ahead = range.entries.len() == 1;
         match &range.source {
             CoalescedRangeSource::Pack(pack_id) => {
@@ -3097,7 +3072,10 @@ impl RemoteGitReader {
                             }
                         }
                         let memory = runtime
-                            .reserve_bytes(pack_index_allocation(inventory)?)
+                            .reserve_bytes(pack_index_allocation(
+                                inventory,
+                                kind_metadata.as_ref(),
+                            )?)
                             .await?;
                         let token = shared_cancellation.clone();
                         let index = runtime
@@ -3206,22 +3184,26 @@ impl RemoteGitReader {
                     .ok_or(Error::Corrupt {
                         stage: CorruptionStage::PackIndex,
                     })?;
-                    let kind_buffer = work_runtime
-                        .reserve_bytes(usize_limit(kind_maximum, "resident read bytes")?)
-                        .await?;
-                    let kind_metadata =
+                    let kind_metadata = {
+                        let mut buffer = work_runtime
+                            .reserve_bytes(usize_limit(kind_maximum, "resident read bytes")?)
+                            .await?;
                         match store.get_with_etag_bounded(&kind_path, kind_maximum).await {
                             Ok((bytes, _)) => {
                                 observe_storage_read("pack_kind_metadata", bytes.len() as u64);
-                                Some(kind_buffer.bind(bytes)?)
+                                // Admission had to cover every possible external base;
+                                // the parse holds only the sidecar actually stored.
+                                buffer.shrink_to(bytes.len());
+                                Some(buffer.bind(bytes)?)
                             }
                             Err(crab_storage::StorageError::NotFound { .. }) => None,
                             Err(error) => return Err(error.into()),
-                        };
+                        }
+                    };
                     drop(origin_permit);
                     check_cancelled(&shared_cancellation)?;
                     let memory = work_runtime
-                        .reserve_bytes(pack_index_allocation(inventory)?)
+                        .reserve_bytes(pack_index_allocation(inventory, kind_metadata.as_ref())?)
                         .await?;
                     let token = shared_cancellation.clone();
                     let index = work_runtime
@@ -3261,7 +3243,7 @@ impl RemoteGitReader {
         if !matches {
             return Ok(None);
         }
-        if index.external_delta_bases.values().any(|base| {
+        if index.external_delta_bases.iter().any(|(_, base)| {
             !object_ids.iter().any(|oid| oid == base)
                 && !allowed_external_bases.iter().any(|oid| oid == base)
         }) {
@@ -4472,11 +4454,23 @@ pub(crate) struct PackIndex {
     pub(crate) offset_order: Vec<u32>,
     pub(crate) pack_data_end: u64,
     pub(crate) pack_checksum: [u8; 20],
-    pub(crate) external_delta_bases: HashMap<gix_hash::ObjectId, gix_hash::ObjectId>,
+    /// Cross-pack delta bases keyed by object ID, sorted and unique. A sorted
+    /// table has an exact resident size, unlike a hash map's load factor.
+    pub(crate) external_delta_bases: Vec<(gix_hash::ObjectId, gix_hash::ObjectId)>,
     pub(crate) source_bytes: u64,
 }
 
 impl PackIndex {
+    fn external_delta_base(&self, oid: &gix_hash::ObjectId) -> Option<gix_hash::ObjectId> {
+        let position = self
+            .external_delta_bases
+            .binary_search_by_key(oid, |(object, _)| *object)
+            .ok()?;
+        self.external_delta_bases
+            .get(position)
+            .map(|(_, base)| *base)
+    }
+
     fn location_at(&self, position: usize) -> Result<GitObjectLocation> {
         let pack_offset = *self.pack_offsets.get(position).ok_or(Error::Corrupt {
             stage: CorruptionStage::PackIndex,
@@ -4647,6 +4641,40 @@ fn packed_entry_allocation_bytes(
     Ok(entry.decompressed_size)
 }
 
+/// Resident bytes needed to materialize one packed entry: the object and, for
+/// a delta, its immediate base.
+///
+/// Inflates only the delta size header. Materialization still verifies the
+/// complete instructions, delta chain and object hash.
+pub(crate) fn materialized_bytes(
+    entry: &RemoteGitPackedEntry,
+    inflate: &mut gix_features::zlib::Inflate,
+) -> Result<u64> {
+    if entry.header.as_kind().is_some() {
+        return Ok(entry.decompressed_size);
+    }
+    let compressed = entry
+        .bytes
+        .get(entry.header_size..)
+        .ok_or(Error::InvalidInflatedEntry {
+            oid: entry.oid,
+            reason: InflatedEntryError::HeaderExceedsRange,
+        })?;
+    // Two size varints occupy at most twenty instruction bytes.
+    let mut header = [0_u8; 20];
+    inflate.reset();
+    let (_, _, produced) =
+        inflate
+            .once(compressed, &mut header)
+            .map_err(|source| Error::Inflate {
+                oid: entry.oid,
+                source,
+            })?;
+    let delta = delta::parse(&header[..produced], usize::MAX)
+        .map_err(|error| map_delta_error(error, entry.oid))?;
+    Ok((delta.base_size as u64).saturating_add(delta.result_size as u64))
+}
+
 fn inspect_entry(
     oid: gix_hash::ObjectId,
     pack_offset: u64,
@@ -4687,13 +4715,27 @@ fn inspect_entry(
     })
 }
 
-fn pack_index_allocation(inventory: GitPackInventoryEntry) -> Result<usize> {
-    // Covers four arrays, decoded kind records and the external-base map at
-    // its allocation load factor, including temporary parsing ownership.
+/// Resident bytes needed to parse one pack index.
+///
+/// Covers the four retained arrays and the external-base table at their exact
+/// sizes, plus the decoded sidecar records held while that table is built.
+/// Source index and sidecar bytes carry their own reservations.
+fn pack_index_allocation(
+    inventory: GitPackInventoryEntry,
+    kind_metadata: Option<&Bytes>,
+) -> Result<usize> {
+    use std::mem::size_of;
+    let external_bases = kind_metadata.map_or(0, |bytes| {
+        crab_git::max_pack_kind_metadata_external_bases(bytes.len() as u64, inventory.object_count)
+    });
+    let per_object = size_of::<gix_hash::ObjectId>() + size_of::<u64>() + 2 * size_of::<u32>();
+    let per_external_base = size_of::<(gix_hash::ObjectId, gix_hash::ObjectId)>()
+        + size_of::<(u64, gix_hash::ObjectId)>();
     let bytes = inventory
         .object_count
-        .checked_mul(192)
-        .and_then(|bytes| bytes.checked_add(std::mem::size_of::<PackIndex>() as u64))
+        .checked_mul(per_object as u64)
+        .and_then(|bytes| bytes.checked_add(external_bases.checked_mul(per_external_base as u64)?))
+        .and_then(|bytes| bytes.checked_add(size_of::<PackIndex>() as u64))
         .ok_or(Error::Corrupt {
             stage: CorruptionStage::PackIndex,
         })?;
@@ -4706,7 +4748,7 @@ fn parse_pack_index(
     bytes: Bytes,
     kind_metadata: Option<Bytes>,
     cancellation: &CancellationToken,
-    reservation: crate::ReadReservation,
+    mut reservation: crate::ReadReservation,
 ) -> Result<PackIndex> {
     check_cancelled(cancellation)?;
     let source_bytes = bytes.len() as u64;
@@ -4799,6 +4841,8 @@ fn parse_pack_index(
             stage: CorruptionStage::PackIndex,
         })?);
     }
+    // Release the source index before the remaining parse allocations.
+    drop(index);
     let mut offset_order = Vec::new();
     offset_order
         .try_reserve_exact(capacity)
@@ -4836,9 +4880,9 @@ fn parse_pack_index(
             });
         }
     }
-    let mut external_delta_bases = HashMap::new();
+    let mut external_delta_bases = Vec::new();
     if let Some(kind_metadata) = kind_metadata {
-        let records = crab_git::decode_pack_kind_metadata_records(
+        let bases = crab_git::decode_pack_kind_metadata_external_bases(
             &kind_metadata,
             gix_hash::ObjectId::from(pack_checksum),
             inventory.object_count,
@@ -4846,21 +4890,36 @@ fn parse_pack_index(
         .map_err(|_| Error::Corrupt {
             stage: CorruptionStage::PackIndex,
         })?;
-        for (pack_position, (_, base)) in records.into_iter().enumerate() {
-            let Some(base) = base else {
-                continue;
-            };
-            let index_position = *offset_order.get(pack_position).ok_or(Error::Corrupt {
-                stage: CorruptionStage::PackIndex,
-            })? as usize;
-            let oid = *object_ids.get(index_position).ok_or(Error::Corrupt {
-                stage: CorruptionStage::PackIndex,
+        drop(kind_metadata);
+        external_delta_bases
+            .try_reserve_exact(bases.len())
+            .map_err(|source| Error::Allocation {
+                requested: bases
+                    .len()
+                    .saturating_mul(
+                        std::mem::size_of::<(gix_hash::ObjectId, gix_hash::ObjectId)>(),
+                    ),
+                source,
             })?;
-            external_delta_bases.insert(oid, base);
+        for (pack_position, base) in bases {
+            let index_position = usize::try_from(pack_position)
+                .ok()
+                .and_then(|position| offset_order.get(position))
+                .ok_or(Error::Corrupt {
+                    stage: CorruptionStage::PackIndex,
+                })?;
+            let oid = *object_ids
+                .get(*index_position as usize)
+                .ok_or(Error::Corrupt {
+                    stage: CorruptionStage::PackIndex,
+                })?;
+            external_delta_bases.push((oid, base));
         }
+        // Unique pack positions name distinct objects, so keys stay unique.
+        external_delta_bases.sort_unstable_by_key(|(oid, _)| *oid);
     }
-    Ok(PackIndex {
-        _reservation: Some(reservation),
+    let mut index = PackIndex {
+        _reservation: None,
         object_ids,
         pack_offsets,
         crc32,
@@ -4869,7 +4928,12 @@ fn parse_pack_index(
         pack_checksum,
         external_delta_bases,
         source_bytes,
-    })
+    };
+    // Decoded sidecar records are gone. A cached index must hold exactly the
+    // bytes its cache entry charges, or idle entries starve the envelope.
+    reservation.shrink_to(index.resident_bytes());
+    index._reservation = Some(reservation);
+    Ok(index)
 }
 
 fn push_metadata_delta(
@@ -4951,6 +5015,10 @@ mod object_index_tests;
 #[cfg(test)]
 #[path = "reader/duplicate_representation_tests.rs"]
 pub(crate) mod duplicate_representation_tests;
+
+#[cfg(test)]
+#[path = "reader/pack_index_memory_tests.rs"]
+mod pack_index_memory_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5040,6 +5108,90 @@ mod tests {
             ),
             (bytes.slice(12..20), bytes.slice(28..36), 1)
         );
+    }
+
+    #[tokio::test]
+    async fn exact_pack_reads_retain_only_their_complete_windows() {
+        let runtime = Arc::new(RemoteGitRuntime::default());
+        let (reader, pack_id, bytes) = stored_pack_reader(runtime.clone(), "repository").await;
+        let budget = OperationBudget::new(crate::OperationLimits::default(), runtime.clone());
+        let cancellation = CancellationToken::new();
+        reader
+            .read_pack_range(&pack_id, 100, 8300, &budget, &cancellation, false)
+            .await
+            .unwrap();
+        let mut reads = Vec::new();
+        for start in [5000, 50] {
+            reads.push(
+                reader
+                    .read_pack_range(&pack_id, start, start + 8, &budget, &cancellation, true)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let usage = budget.usage().await;
+        runtime.shutdown().await;
+        assert_eq!(
+            (reads, usage.amount(BudgetDimension::StorageRequests)),
+            (vec![bytes.slice(5000..5008), bytes.slice(50..58)], 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn pack_reads_across_windows_are_served_from_joined_windows() {
+        let runtime = Arc::new(RemoteGitRuntime::default());
+        let (reader, pack_id, bytes) = stored_pack_reader(runtime.clone(), "repository").await;
+        let budget = OperationBudget::new(crate::OperationLimits::default(), runtime.clone());
+        let cancellation = CancellationToken::new();
+        reader
+            .read_pack_range(&pack_id, 4090, 4110, &budget, &cancellation, true)
+            .await
+            .unwrap();
+        let joined = reader
+            .read_pack_range(&pack_id, 100, 8100, &budget, &cancellation, true)
+            .await
+            .unwrap();
+        let usage = budget.usage().await;
+        runtime.shutdown().await;
+        assert_eq!(
+            (
+                joined,
+                usage.amount(BudgetDimension::StorageRequests),
+                usage.amount(BudgetDimension::FetchedBytes)
+            ),
+            (bytes.slice(100..8100), 1, 8192 + 8000)
+        );
+    }
+
+    #[tokio::test]
+    async fn only_reads_within_the_retention_bound_keep_windows() {
+        // A 256-KiB object cache leaves 32 KiB of windows and an 8-KiB bound.
+        for (end, requests) in [(8 * 1024, 1), (12 * 1024, 2)] {
+            let options = crate::RuntimeOptions {
+                max_object_cache_bytes: 256 * 1024,
+                ..Default::default()
+            };
+            let runtime =
+                Arc::new(RemoteGitRuntime::new(options, Arc::new(crate::NoopMetrics)).unwrap());
+            let (reader, pack_id, _) = stored_pack_reader(runtime.clone(), "repository").await;
+            let budget = OperationBudget::new(crate::OperationLimits::default(), runtime.clone());
+            let cancellation = CancellationToken::new();
+            reader
+                .read_pack_range(&pack_id, 0, end, &budget, &cancellation, false)
+                .await
+                .unwrap();
+            reader
+                .read_pack_range(&pack_id, 100, 108, &budget, &cancellation, true)
+                .await
+                .unwrap();
+            let usage = budget.usage().await;
+            runtime.shutdown().await;
+            assert_eq!(
+                usage.amount(BudgetDimension::StorageRequests),
+                requests,
+                "{end}-byte read"
+            );
+        }
     }
 
     #[tokio::test]
@@ -5305,7 +5457,7 @@ mod tests {
             ]))
             .unwrap();
         runtime
-            .cache_pack_window(&reader.identity, pack_id, 0, corrupt)
+            .cache_pack_windows(&reader.identity, pack_id, bytes.len() as u64, 0, &corrupt)
             .await;
         let oid = gix_hash::ObjectId::from([4; 20]);
         let locator = GitObjectLocator {
@@ -6479,7 +6631,7 @@ mod tests {
             offset_order: vec![0, 2, 1],
             pack_data_end: 400,
             pack_checksum: [0; 20],
-            external_delta_bases: HashMap::new(),
+            external_delta_bases: Vec::new(),
             source_bytes: 1,
         };
 
@@ -6878,7 +7030,7 @@ mod tests {
                     offset_order: vec![0],
                     pack_data_end: 200,
                     pack_checksum: [0; 20],
-                    external_delta_bases: HashMap::new(),
+                    external_delta_bases: Vec::new(),
                     source_bytes: 1,
                 }),
             )
@@ -6936,7 +7088,7 @@ mod tests {
                     offset_order: vec![0],
                     pack_data_end: 200,
                     pack_checksum: [0; 20],
-                    external_delta_bases: HashMap::new(),
+                    external_delta_bases: Vec::new(),
                     source_bytes: 1,
                 }),
             )
@@ -6989,9 +7141,9 @@ mod tests {
         for (pack_id, external_delta_bases) in [
             (
                 external_pack,
-                HashMap::from([(oid, gix_hash::ObjectId::from([2; 20]))]),
+                vec![(oid, gix_hash::ObjectId::from([2; 20]))],
             ),
-            (full_pack, HashMap::new()),
+            (full_pack, Vec::new()),
         ] {
             runtime
                 .insert_pack_index(
@@ -7062,7 +7214,7 @@ mod tests {
                     offset_order: vec![0],
                     pack_data_end: 200,
                     pack_checksum: [7; 20],
-                    external_delta_bases: HashMap::from([(object, base)]),
+                    external_delta_bases: vec![(object, base)],
                     source_bytes: 1,
                 }),
             )
@@ -7174,7 +7326,7 @@ mod tests {
                     offset_order: vec![0],
                     pack_data_end: 200,
                     pack_checksum: [0; 20],
-                    external_delta_bases: HashMap::new(),
+                    external_delta_bases: Vec::new(),
                     source_bytes: 1,
                 }),
             )
@@ -7287,7 +7439,7 @@ mod tests {
                     offset_order: vec![0],
                     pack_data_end: 200,
                     pack_checksum: [0; 20],
-                    external_delta_bases: HashMap::new(),
+                    external_delta_bases: Vec::new(),
                     source_bytes: 1,
                 }),
             )

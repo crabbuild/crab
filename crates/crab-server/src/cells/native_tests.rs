@@ -35,6 +35,8 @@ fn lose_responses(remaining: Arc<AtomicUsize>) -> Arc<dyn cellar::sdk::Applicati
         directory::CLASS,
         organization::CLASS,
         catalog::CLASS,
+        package_registry_catalog::CLASS,
+        package_registry::CLASS,
     ] {
         let cells = cells.clone();
         registry = registry

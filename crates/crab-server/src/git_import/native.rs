@@ -143,6 +143,7 @@ pub(super) async fn discover(remote: &Remote) -> Result<Discovered, ImportError>
 pub(super) struct Staged {
     pub(super) table: Arc<PackTable>,
     pub(super) blake3: String,
+    resident: Option<Bytes>,
 }
 
 /// Fetch a pack for `wants` into `path`, verifying its frames as it streams.
@@ -157,7 +158,7 @@ pub(super) async fn stage(
     let mut response = std::pin::pin!(remote.fetch(wants, haves).await?);
     let (sender, receiver) = tokio::sync::mpsc::channel::<Bytes>(CHANNEL_CHUNKS);
     let scanner = tokio::task::spawn_blocking(move || scan(receiver));
-    let mut upload = store.create_multipart_upload(path).await?;
+    let mut upload = None;
     let result = async {
         let mut decoder = crab_git::fetch_wire::FetchResponse::new();
         let mut part = Vec::with_capacity(PART_BYTES);
@@ -187,13 +188,19 @@ pub(super) async fn stage(
                 // The scanner stopped early; its error is reported below.
                 break;
             }
-            while part.len() >= PART_BYTES {
-                let rest = part.split_off(PART_BYTES);
-                pending
-                    .push(upload.put_part(Bytes::from(std::mem::replace(&mut part, rest)).into()));
-                while pending.len() >= PARTS_IN_FLIGHT {
-                    if let Some(result) = pending.next().await {
-                        result.map_err(storage)?;
+            if part.len() >= PART_BYTES && upload.is_none() {
+                upload = Some(store.create_multipart_upload(path).await?);
+            }
+            if let Some(upload) = &mut upload {
+                while part.len() >= PART_BYTES {
+                    let rest = part.split_off(PART_BYTES);
+                    pending.push(
+                        upload.put_part(Bytes::from(std::mem::replace(&mut part, rest)).into()),
+                    );
+                    while pending.len() >= PARTS_IN_FLIGHT {
+                        if let Some(result) = pending.next().await {
+                            result.map_err(storage)?;
+                        }
                     }
                 }
             }
@@ -207,27 +214,41 @@ pub(super) async fn stage(
         if table.size() != size {
             return Err(ImportError::Git("The Git source pack was truncated".into()));
         }
-        if !part.is_empty() {
-            pending.push(upload.put_part(Bytes::from(part).into()));
-        }
-        while let Some(result) = pending.next().await {
-            result.map_err(storage)?;
-        }
-        Ok((table, size, *hasher.finalize().as_bytes()))
+        let resident = if let Some(upload) = &mut upload {
+            if !part.is_empty() {
+                pending.push(upload.put_part(Bytes::from(part).into()));
+            }
+            while let Some(result) = pending.next().await {
+                result.map_err(storage)?;
+            }
+            None
+        } else {
+            Some(Bytes::from(part))
+        };
+        Ok((table, size, *hasher.finalize().as_bytes(), resident))
     }
     .await;
     match result {
-        Ok((table, size, hash)) => {
-            store
-                .complete_multipart_upload(&mut *upload, path, size, &hash)
-                .await?;
+        Ok((table, size, hash, resident)) => {
+            if let Some(bytes) = &resident {
+                // Retain the exact durable pack for both later passes. The
+                // existing multipart part size caps resident memory per job.
+                store.put_overwrite(path, bytes.clone()).await?;
+            } else if let Some(mut upload) = upload {
+                store
+                    .complete_multipart_upload(&mut *upload, path, size, &hash)
+                    .await?;
+            }
             Ok(Staged {
                 table: Arc::new(table),
                 blake3: blake3::Hash::from(hash).to_hex().to_string(),
+                resident,
             })
         }
         Err(error) => {
-            if let Err(abort) = upload.abort().await {
+            if let Some(mut upload) = upload
+                && let Err(abort) = upload.abort().await
+            {
                 tracing::warn!(error = %abort, "staged Git pack upload abort failed");
             }
             Err(error)
@@ -259,6 +280,7 @@ pub(super) async fn rescan(store: &Store, path: &Path) -> Result<Option<Staged>,
         Ok(table) => Ok(Some(Staged {
             table: Arc::new(table),
             blake3: hasher.finalize().to_hex().to_string(),
+            resident: None,
         })),
         // An incomplete or damaged leftover is refetched rather than trusted.
         Err(_) => Ok(None),
@@ -315,20 +337,24 @@ impl Admit for VerifiedObjects {
 pub(super) async fn index<G: Admit>(
     store: &Store,
     path: &Path,
-    table: Arc<PackTable>,
+    staged: &Staged,
     prefix: Bytes,
     graph: G,
     cancel: &CancellationToken,
 ) -> Result<Indexed<G>, ImportError> {
-    let (_, _, stream) = store.get_stream(path, None).await?;
-    index_stream(store, path, stream, table, prefix, graph, cancel).await
+    let stream = match &staged.resident {
+        Some(bytes) => Box::pin(futures_util::stream::iter([Ok(bytes.clone())]))
+            as crab_storage::store::StorageByteStream,
+        None => store.get_stream(path, None).await?.2,
+    };
+    index_stream(store, path, stream, staged, prefix, graph, cancel).await
 }
 
 async fn index_stream<G: Admit>(
     store: &Store,
     path: &Path,
     mut stream: crab_storage::store::StorageByteStream,
-    table: Arc<PackTable>,
+    staged: &Staged,
     prefix: Bytes,
     graph: G,
     cancel: &CancellationToken,
@@ -336,6 +362,8 @@ async fn index_stream<G: Admit>(
     let (sender, mut receiver) = tokio::sync::mpsc::channel::<Bytes>(CHANNEL_CHUNKS);
     let handle = tokio::runtime::Handle::current();
     let (reader, reader_path) = (store.clone(), path.clone());
+    let table = Arc::clone(&staged.table);
+    let resident = staged.resident.clone();
     let worker_cancel = cancel.child_token();
     let watched = worker_cancel.clone();
     let worker = tokio::task::spawn_blocking(move || {
@@ -343,6 +371,10 @@ async fn index_stream<G: Admit>(
         hasher.update(&prefix);
         let mut source = WindowedSource::new(
             |start, end| {
+                if let Some(bytes) = &resident {
+                    // WindowedSource checks each bound against the same pack table.
+                    return Ok(bytes[start as usize..end as usize].to_vec());
+                }
                 handle
                     .block_on(read_range(&reader, &reader_path, start, end))
                     .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
@@ -493,7 +525,6 @@ pub(super) fn visibility(
             added,
             removed: GitVisibilityObjects::default(),
         };
-        edit_evidence.validate()?;
         evidence.insert(edit.ref_name().to_owned(), edit_evidence);
     }
     Ok(CapsuleSection::new(
@@ -544,6 +575,7 @@ pub(super) struct RunBody {
     pub(super) prefix: Bytes,
     pub(super) pack_length: u64,
     pub(super) suffix: Bytes,
+    resident: Option<Bytes>,
 }
 
 #[async_trait::async_trait]
@@ -562,12 +594,14 @@ impl crab_storage::MultipartUploadSource for RunBody {
         }
         let (start, stop) = (offset.max(prefix), end.min(pack_end));
         if start < stop {
-            let (_, _, stream) = self
-                .store
-                .get_stream(&self.path, Some(start - prefix..stop - prefix))
-                .await?;
-            for chunk in stream.try_collect::<Vec<_>>().await? {
-                bytes.extend_from_slice(&chunk);
+            let (start, stop) = (start - prefix, stop - prefix);
+            if let Some(resident) = &self.resident {
+                bytes.extend_from_slice(&resident[start as usize..stop as usize]);
+            } else {
+                let (_, _, stream) = self.store.get_stream(&self.path, Some(start..stop)).await?;
+                for chunk in stream.try_collect::<Vec<_>>().await? {
+                    bytes.extend_from_slice(&chunk);
+                }
             }
         }
         if end > pack_end {
@@ -599,114 +633,150 @@ pub(super) async fn publish(
     cancel: &CancellationToken,
 ) -> Result<(), ImportError> {
     let names = discovered.refs.keys().cloned().collect::<Vec<_>>();
-    let store = repository.store.clone();
+    let store = &repository.store;
     let head = format!("refs/heads/{}", discovered.head);
-    crab_remote::publication::with_leases(
-        &repository.store,
-        &repository.layout,
-        names,
-        LEASE_TTL,
-        cancel,
-        move |_holders, cancel| async move {
-            // Retirement holds the same repository admission. A delayed worker
-            // must recheck the catalog after it admits, before any origin effects.
-            job.verify().await?;
-            let base = crab_write::capsule_protocol::open_root(&repository.layout).await?;
-            base.record().root().require_current_format()?;
-            // Peeled tag targets come from the advertisement and are verified
-            // against the reconstructed graph before the transaction is used.
-            let advertised = discovered
-                .refs
-                .iter()
-                .map(|(name, oid)| {
-                    CapsuleRefEdit::new(
-                        name.clone(),
-                        None,
-                        Some(oid.clone()),
-                        discovered.peeled.get(name).map(ToString::to_string),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let transaction = CapsuleTransaction::new(base.record().digest(), advertised)?;
-            let prefix = DetachedPackCapsule::prefix(&transaction)?;
-            let Indexed {
-                pack,
-                graph,
-                hasher,
-            } = index(
-                &store,
-                path,
-                Arc::clone(&staged.table),
-                prefix.clone(),
-                intent::SourceIntent::new(
-                    ImportGraph::new(GraphLimits {
-                        max_objects: LIMITS.max_objects as usize,
-                        max_links: crab_git::shared_visibility::Limits::default().max_links,
-                    }),
-                    discovered.tips()?,
-                    cancel.clone(),
-                ),
-                &cancel,
-            )
-            .await?;
-            let catalog = graph.catalog()?;
-            let graph = graph.graph.finish()?;
-            let verified = edits(&graph, &discovered.refs)?;
-            if verified != transaction.edits() {
-                return Err(ImportError::Git(
-                    "The Git source advertised tag targets that do not match its pack".into(),
-                ));
-            }
-            let creations = verified
-                .iter()
-                .map(|edit| creation(edit.ref_name(), edit.new_oid()))
-                .collect::<Result<Vec<_>, _>>()?;
-            rules.check(&creations, &head, &BTreeSet::new(), |reference| {
-                discovered
-                    .refs
-                    .get(reference)
-                    .and_then(|oid| object_id(oid).ok())
-                    .is_some_and(|tip| !graph.is_linear(tip).unwrap_or(false))
-            })?;
-            let pointers = graph
-                .pointers()
-                .iter()
-                .map(
-                    |(blob, pointer, git_size)| crab_git::receive_plan::PointerDependency {
-                        blob: *blob,
-                        git_size: *git_size,
-                        pointer: pointer.clone(),
-                    },
+    let cancel = cancel.child_token();
+    let source_intent = || {
+        Ok::<_, ImportError>(intent::SourceIntent::new(
+            ImportGraph::new(GraphLimits {
+                max_objects: LIMITS.max_objects as usize,
+                max_links: crab_git::shared_visibility::Limits::default().max_links,
+            }),
+            discovered.tips()?,
+            cancel.clone(),
+        ))
+    };
+    let admit = async {
+        let leases = crab_remote::publication::acquire_leases(
+            store,
+            &repository.layout,
+            names,
+            crab_remote::publication::LeaseOptions::renewing(LEASE_TTL),
+            &cancel,
+        )
+        .await;
+        if leases.is_err() {
+            cancel.cancel();
+        }
+        leases
+    };
+    let prepare = async {
+        let Some(bytes) = &staged.resident else {
+            return Ok(None);
+        };
+        // The resident verification phase only reads private, verified pack
+        // bytes. Ref updates, LFS writes, and source admission stay fenced.
+        index(store, path, staged, Bytes::new(), source_intent()?, &cancel)
+            .await
+            .map(|indexed| Some((indexed, bytes)))
+    };
+    let (prepared, leases) = tokio::join!(Box::pin(prepare), admit);
+    let leases = leases?;
+    let published: Result<(), ImportError> = async {
+        // Retirement holds the same repository admission. A delayed worker
+        // must recheck the catalog after it admits, before any origin effects.
+        job.verify().await?;
+        let base = crab_write::capsule_protocol::open_root(&repository.layout).await?;
+        base.record().root().require_current_format()?;
+        // Peeled tag targets come from the advertisement and are verified
+        // against the reconstructed graph before the transaction is used.
+        let advertised = discovered
+            .refs
+            .iter()
+            .map(|(name, oid)| {
+                CapsuleRefEdit::new(
+                    name.clone(),
+                    None,
+                    Some(oid.clone()),
+                    discovered.peeled.get(name).map(ToString::to_string),
                 )
-                .collect::<Vec<_>>();
-            let pointers = intent::dependencies(&pointers, &catalog);
-            super::lfs::copy(lfs.url, lfs.token, repository, &pointers, &cancel).await?;
-            let mut sections = vec![visibility(graph, &verified, &cancel)?];
-            sections.extend(intent::section(&catalog)?);
-            let run = run(&transaction, staged, pack, hasher, sections)?;
-            let body = Arc::new(RunBody {
-                store: store.clone(),
-                path: path.clone(),
-                prefix,
-                pack_length: run.pack_length(),
-                suffix: run.suffix().clone(),
-            });
-            if cancel.is_cancelled() {
-                return Err(ImportError::Cancelled);
+            })
+            .collect::<Vec<_>>();
+        let transaction = CapsuleTransaction::new(base.record().digest(), advertised)?;
+        let prefix = DetachedPackCapsule::prefix(&transaction)?;
+        let Indexed {
+            pack,
+            graph,
+            hasher,
+        } = match prepared? {
+            Some((mut verified, bytes)) => {
+                verified.hasher = blake3::Hasher::new();
+                verified.hasher.update(&prefix);
+                verified.hasher.update(bytes);
+                verified
             }
-            crab_write::capsule_protocol::publish_streamed(
-                &repository.layout,
-                base,
-                &transaction,
-                &run,
-                body,
-                &cancel,
+            None => {
+                index(
+                    store,
+                    path,
+                    staged,
+                    prefix.clone(),
+                    source_intent()?,
+                    &cancel,
+                )
+                .await?
+            }
+        };
+        let catalog = graph.catalog()?;
+        let graph = graph.graph.finish()?;
+        let verified = edits(&graph, &discovered.refs)?;
+        if verified != transaction.edits() {
+            return Err(ImportError::Git(
+                "The Git source advertised tag targets that do not match its pack".into(),
+            ));
+        }
+        let creations = verified
+            .iter()
+            .map(|edit| creation(edit.ref_name(), edit.new_oid()))
+            .collect::<Result<Vec<_>, _>>()?;
+        rules.check(&creations, &head, &BTreeSet::new(), |reference| {
+            discovered
+                .refs
+                .get(reference)
+                .and_then(|oid| object_id(oid).ok())
+                .is_some_and(|tip| !graph.is_linear(tip).unwrap_or(false))
+        })?;
+        let pointers = graph
+            .pointers()
+            .iter()
+            .map(
+                |(blob, pointer, git_size)| crab_git::receive_plan::PointerDependency {
+                    blob: *blob,
+                    git_size: *git_size,
+                    pointer: pointer.clone(),
+                },
             )
-            .await?;
-            Ok(())
-        },
-    )
-    .await?;
+            .collect::<Vec<_>>();
+        let pointers = intent::dependencies(&pointers, &catalog);
+        super::lfs::copy(lfs.url, lfs.token, repository, &pointers, &cancel).await?;
+        let mut sections = vec![visibility(graph, &verified, &cancel)?];
+        sections.extend(intent::section(&catalog)?);
+        let run = run(&transaction, staged, pack, hasher, sections)?;
+        let body = Arc::new(RunBody {
+            store: store.clone(),
+            path: path.clone(),
+            prefix,
+            pack_length: run.pack_length(),
+            suffix: run.suffix().clone(),
+            resident: staged.resident.clone(),
+        });
+        if cancel.is_cancelled() {
+            return Err(ImportError::Cancelled);
+        }
+        crab_write::capsule_protocol::publish_streamed(
+            &repository.layout,
+            base,
+            &transaction,
+            &run,
+            body,
+            &cancel,
+        )
+        .await?;
+        Ok(())
+    }
+    .await;
+    leases.release().await;
+    published?;
     repository.invalidate().await;
     Ok(())
 }
@@ -749,7 +819,7 @@ pub(super) async fn publish_updates(
         names,
         LEASE_TTL,
         cancel,
-        move |_holders, cancel| async move {
+        move |writers, cancel| async move {
             let options =
                 crate::git::receive::repository_options(server).map_err(ImportError::Setup)?;
             let (mut view, mut reader) = repository
@@ -821,15 +891,7 @@ pub(super) async fn publish_updates(
                         pack,
                         graph,
                         hasher,
-                    } = index(
-                        &store,
-                        path,
-                        Arc::clone(&staged.table),
-                        prefix.clone(),
-                        source_intent,
-                        &cancel,
-                    )
-                    .await?;
+                    } = index(&store, path, staged, prefix.clone(), source_intent, &cancel).await?;
                     let catalog = graph.catalog()?;
                     let delta = graph.delta_catalog()?;
                     (
@@ -917,7 +979,7 @@ pub(super) async fn publish_updates(
             if cancel.is_cancelled() {
                 return Err(ImportError::Cancelled);
             }
-            let authorize = fence.map(|fence| fence.authorizer(server, repository));
+            let authorize = fence.map(|fence| fence.authorizer(server, repository, &writers));
             match indexed {
                 Some((pack, hasher, prefix, staged, path)) => {
                     let run = run(&transaction, staged, pack, hasher, sections)?;
@@ -927,6 +989,7 @@ pub(super) async fn publish_updates(
                         prefix,
                         pack_length: run.pack_length(),
                         suffix: run.suffix().clone(),
+                        resident: staged.resident.clone(),
                     });
                     crab_write::capsule_protocol::publish_streamed_authorized(
                         &repository.layout,
@@ -991,7 +1054,7 @@ pub(super) async fn follow_head(
         [head.to_owned()],
         LEASE_TTL,
         cancel,
-        |_holders, cancel| async move {
+        |writers, cancel| async move {
             // Default-branch rulesets match HEAD; serialize with their edits.
             crate::repository::settings::with_ruleset_lease(
                 server,
@@ -1009,6 +1072,7 @@ pub(super) async fn follow_head(
                         server,
                         repository,
                         fence,
+                        &writers,
                         view.root_snapshot().clone(),
                         crate::cells::repository::git_publication::Head {
                             expected: view.head().to_owned(),

@@ -32,6 +32,7 @@ pub struct Config {
     /// keys, exactly as when it runs standalone.
     pub s3_gateway: Option<PathBuf>,
     pub s3: Option<S3Config>,
+    pub huggingface: Option<HuggingFaceConfig>,
 }
 
 /// Viewer origin for the CDN-fronted logical-file download service.
@@ -48,6 +49,17 @@ pub struct S3Config {
     pub listen: SocketAddr,
     /// The root URL S3 clients use. Hosts below it select a bucket with
     /// virtual-hosted addressing; every other host uses path-style addressing.
+    pub url: Option<Url>,
+}
+
+/// The Hugging Face Hub listener serving catalog repositories to Hub clients
+/// with accounts' personal access tokens.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HuggingFaceConfig {
+    pub listen: SocketAddr,
+    /// The root URL Hub clients use as their endpoint. URLs the listener
+    /// returns start with it; without it they follow the request's host.
     pub url: Option<Url>,
 }
 
@@ -354,6 +366,7 @@ impl Config {
             Some(self.listen),
             Some(self.management_listen),
             self.s3.as_ref().map(|s3| s3.listen),
+            self.huggingface.as_ref().map(|hub| hub.listen),
         ];
         if [gateway.listen, gateway.management_listen]
             .iter()
@@ -438,6 +451,9 @@ impl Config {
         }
         if let Some(s3) = &self.s3 {
             validate_s3(s3, self)?;
+        }
+        if let Some(hub) = &self.huggingface {
+            validate_huggingface(hub, self)?;
         }
         if let Some(downloads) = &self.downloads {
             validate_identity_url(&downloads.url, false)?;
@@ -606,20 +622,54 @@ fn validate_s3(s3: &S3Config, config: &Config) -> Result<()> {
             "S3 access requires browser authentication with a shared state key",
         ));
     }
-    if let Some(url) = &s3.url
-        && (!matches!(url.scheme(), "http" | "https")
-            || url.host_str().is_none()
-            || url.path() != "/"
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !url.username().is_empty()
-            || url.password().is_some())
-    {
+    if s3.url.as_ref().is_some_and(|url| !root_url(url)) {
         return Err(Error::Config(
             "s3.url must be an HTTP or HTTPS root URL without credentials",
         ));
     }
     Ok(())
+}
+
+fn validate_huggingface(hub: &HuggingFaceConfig, config: &Config) -> Result<()> {
+    if [
+        Some(config.listen),
+        Some(config.management_listen),
+        config.s3.as_ref().map(|s3| s3.listen),
+    ]
+    .contains(&Some(hub.listen))
+    {
+        return Err(Error::Config(
+            "huggingface.listen must differ from the server's other listeners",
+        ));
+    }
+    // Personal access tokens need sign-in, and Xet access tokens derive from
+    // the shared state key, so every replica verifies them.
+    if config
+        .auth
+        .as_ref()
+        .is_none_or(|auth| auth.state_key_file.is_none())
+    {
+        return Err(Error::Config(
+            "Hugging Face access requires browser authentication with a shared state key",
+        ));
+    }
+    if hub.url.as_ref().is_some_and(|url| !root_url(url)) {
+        return Err(Error::Config(
+            "huggingface.url must be an HTTP or HTTPS root URL without credentials",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `url` is an HTTP or HTTPS root URL without credentials.
+fn root_url(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
 }
 
 fn validate_cells(cells: &CellsConfig, management_listen: SocketAddr) -> Result<()> {

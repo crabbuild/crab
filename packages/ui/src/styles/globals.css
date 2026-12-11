@@ -537,6 +537,103 @@ main {
 .error {
   color: var(--destructive);
 }
+.notice.error {
+  border: 1px solid var(--destructive-border);
+  background: color-mix(in srgb, var(--destructive-muted) 65%, transparent);
+  color: var(--destructive-muted-foreground);
+  border-radius: var(--radius);
+  padding: --spacing(4) --spacing(5);
+  min-height: 0;
+  gap: --spacing(2.5);
+}
+p.notice.error {
+  padding: --spacing(2.5) --spacing(3.5);
+  text-align: left;
+  justify-content: flex-start;
+  font-size: var(--text-sm);
+}
+.request-error-shell {
+  container-type: inline-size;
+  width: 100%;
+}
+.request-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: --spacing(2.5);
+  padding: --spacing(3) --spacing(3.5);
+  border-radius: var(--radius);
+  border: 1px solid var(--destructive-border);
+  background: color-mix(in srgb, var(--destructive-muted) 65%, transparent);
+  color: var(--destructive-muted-foreground);
+  text-align: left;
+}
+.request-error-content {
+  display: flex;
+  align-items: flex-start;
+  gap: --spacing(2.5);
+  min-width: 0;
+}
+.request-error-icon {
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  flex-shrink: 0;
+  color: var(--destructive);
+}
+.request-error-body {
+  display: grid;
+  gap: --spacing(0.5);
+  min-width: 0;
+}
+.request-error-title {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--destructive-muted-foreground);
+}
+.request-error-message {
+  margin: 0;
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  color: color-mix(
+    in srgb,
+    var(--destructive-muted-foreground) 78%,
+    transparent
+  );
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+.request-error-retry {
+  flex-shrink: 0;
+  background: color-mix(in srgb, var(--background) 85%, transparent);
+}
+.request-error-retry:hover {
+  background: var(--background);
+}
+@container (min-width: 420px) {
+  .request-error {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: --spacing(4);
+    padding: --spacing(3.5) --spacing(4);
+  }
+}
+.metadata-section .request-error {
+  padding: --spacing(2.5) --spacing(3);
+}
+.metadata-section .request-error-title {
+  font-size: var(--text-xs);
+}
+.metadata-section .notice {
+  min-height: 0;
+  padding: --spacing(2.5);
+  justify-content: flex-start;
+  text-align: left;
+  font-size: var(--text-xs);
+  color: var(--muted-foreground);
+}
 .file-note {
   padding: --spacing(3) --spacing(4);
   background: color-mix(in srgb, var(--warning) 10%, transparent);
@@ -5042,7 +5139,8 @@ body:has([data-discussion-filter]) {
 .repo-overview > .timing-widget .repository-about {
   grid-row: 2 / span 2;
 }
-.repo-overview > .notice {
+.repo-overview > .notice,
+.repo-overview > .request-error-shell {
   grid-column: 1 / -1;
 }
 .repository-actions {
@@ -10268,6 +10366,14 @@ html:has(.mobile-file-tree[data-state="open"]) {
 }
 .project-sub-issues header {
   margin-bottom: --spacing(4);
+}
+.project-sub-issues .notice {
+  min-height: 0;
+  padding: --spacing(2) 0;
+  justify-content: flex-start;
+  text-align: left;
+  font-size: var(--text-sm);
+  color: var(--muted-foreground);
 }
 .project-sub-issues header h2 {
   margin: 0;

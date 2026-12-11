@@ -973,8 +973,14 @@ impl RetryablePushContext<'_> {
         specs: &[PushSpec],
         elapsed: Duration,
     ) -> Result<PushAttempt> {
-        let Some(result) = push_result_from_retryable_error(specs, &error, stage) else {
-            return Err(error);
+        // A batched push can fail after earlier batches committed. Report those
+        // refs as published instead of rejecting the whole refspec list.
+        let result = match error {
+            CrabError::PushPartialOutcome { outcomes, .. } => (*outcomes).with_failure_stage(stage),
+            error => match push_result_from_retryable_error(specs, &error, stage) {
+                Some(result) => result,
+                None => return Err(error),
+            },
         };
         if let Err(err) = record_push_audit_event(
             &self.repo_root.join(default_log_path()),

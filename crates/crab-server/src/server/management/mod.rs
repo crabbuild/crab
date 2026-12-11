@@ -171,6 +171,13 @@ async fn render_metrics(State(server): State<Arc<Server>>) -> Response {
             server.dataset_projections.local_capacity(),
         ],
     });
+    if server.huggingface.is_some() {
+        let (capacity, reserved) = server.hub_writes.bytes();
+        body.push_str(&format!(
+            "# TYPE crab_server_hub_write_memory_capacity_bytes gauge\ncrab_server_hub_write_memory_capacity_bytes {capacity}\n\
+             # TYPE crab_server_hub_write_memory_reserved_bytes gauge\ncrab_server_hub_write_memory_reserved_bytes {reserved}\n"
+        ));
+    }
     if let Some(services) = &server.native_services {
         body.push_str(&services.metrics());
     }

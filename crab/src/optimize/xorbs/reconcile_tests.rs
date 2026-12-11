@@ -497,7 +497,6 @@ fn git_pack_fixture() -> (String, crab_metadata::capsule_protocol::CapsuleGitPac
         &source_pack,
         &canonical_id,
         MAX_CAPSULE_BYTES,
-        true,
     )
     .unwrap();
     let mut locations = crab_git::pack_locator::PackLocationIter::open(

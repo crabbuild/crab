@@ -285,6 +285,15 @@ impl CatalogStore {
         repository: Uuid,
         prefix: &str,
     ) -> Result<(), CatalogError> {
+        // A retired import has a canonical prefix derived from its repository
+        // ID. Arbitrary prefixes still require the cross-repository check.
+        if let super::CatalogBackend::Cellar(client) = &self.backend
+            && prefix == format!("git-imports/{repository}")
+        {
+            return self
+                .cellar_require_import_unretired(client, repository)
+                .await;
+        }
         let (document, _) = self.load().await?;
         if document
             .retired_imports

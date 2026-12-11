@@ -65,19 +65,21 @@ pub async fn run(
     let result = async {
         validate_publication_plan_context(config)?;
         let Some(plan_id) = config.mirror_plan_id.as_deref() else {
-            return run_inner(
+            return push_in_batches(
                 config,
                 specs,
                 store,
                 router,
                 advertised,
+                &BTreeMap::new(),
                 hidden_ref_patterns,
                 staging,
                 caching_store,
                 metrics,
                 cancel,
             )
-            .await;
+            .await
+            .map(|(result, view, _)| (result, view));
         };
         let layout = crab_storage::StoreLayout::with_global_prefix(
             store.as_storage().clone(),
@@ -91,12 +93,13 @@ pub async fn run(
             config.lock_ttl,
             cancel,
             |cancel| async move {
-                run_inner(
+                push_in_batches(
                     config,
                     specs,
                     store,
                     router,
                     advertised,
+                    &BTreeMap::new(),
                     hidden_ref_patterns,
                     staging,
                     caching_store,
@@ -104,6 +107,7 @@ pub async fn run(
                     &cancel,
                 )
                 .await
+                .map(|(result, view, _)| (result, view))
             },
         )
         .await
@@ -135,6 +139,177 @@ fn validate_publication_plan_context(config: &PushConfig) -> Result<()> {
     Ok(())
 }
 
+/// One publication attempt over a set of refspecs.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one short-lived value per publication attempt"
+)]
+enum Attempt {
+    /// `published` maps every ref this attempt committed to its new tip.
+    Finished {
+        result: PushResult,
+        view: Option<crab_read::capsule_protocol::CapsuleRefView>,
+        published: BTreeMap<String, String>,
+    },
+    /// The refs' combined visibility proof exceeds its bound. Nothing was
+    /// uploaded, and the caller may publish the refs in smaller batches.
+    ProofTooLarge(crab_read::capsule_protocol::CapsuleRefView),
+}
+
+impl Attempt {
+    fn finished(
+        result: PushResult,
+        view: Option<crab_read::capsule_protocol::CapsuleRefView>,
+    ) -> Self {
+        Self::Finished {
+            result,
+            view,
+            published: BTreeMap::new(),
+        }
+    }
+}
+
+/// Publish `specs`, halving any non-atomic set whose visibility proof is too large.
+///
+/// Each batch commits its own capsule and returns the tips it published. Later
+/// batches exclude those tips, so their packs do not upload the objects again.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "push pipeline dependencies are explicit"
+)]
+async fn push_in_batches(
+    config: &PushConfig,
+    specs: &[PushSpec],
+    store: &crate::storage::store::Store,
+    router: &crate::storage::StoreLayout,
+    advertised: Option<crab_read::capsule_protocol::CapsuleRefView>,
+    known_refs: &BTreeMap<String, String>,
+    hidden_ref_patterns: &[String],
+    staging: Option<&Arc<StagingAreaReadOnly>>,
+    caching_store: Option<&crab_cache_store::CachingStore>,
+    metrics: Option<&Metrics>,
+    cancel: &CancellationToken,
+) -> Result<(
+    PushResult,
+    Option<crab_read::capsule_protocol::CapsuleRefView>,
+    BTreeMap<String, String>,
+)> {
+    let view = match Box::pin(run_inner(
+        config,
+        specs,
+        store,
+        router,
+        advertised,
+        known_refs,
+        hidden_ref_patterns,
+        staging,
+        caching_store,
+        metrics,
+        cancel,
+    ))
+    .await?
+    {
+        Attempt::Finished {
+            result,
+            view,
+            published,
+        } => return Ok((result, view, published)),
+        Attempt::ProofTooLarge(view) => view,
+    };
+    let (first, rest) = specs.split_at(specs.len() / 2);
+    tracing::info!(
+        refs = specs.len(),
+        first = first.len(),
+        "Git visibility proof exceeds its bound; publishing the refs in smaller batches"
+    );
+    // Advertised refs remain valid pack exclusions after the first batch
+    // replaces this view; the tips that batch publishes join them below.
+    let mut known = known_refs.clone();
+    known.extend(view.refs().clone());
+    let (first_result, _, mut published) = match Box::pin(push_in_batches(
+        config,
+        first,
+        store,
+        router,
+        Some(view),
+        &known,
+        hidden_ref_patterns,
+        staging,
+        caching_store,
+        metrics,
+        cancel,
+    ))
+    .await
+    {
+        Ok(done) => done,
+        Err(error @ CrabError::PushPartialOutcome { .. }) => {
+            return Err(with_unattempted(PushResult::empty(), rest, error));
+        }
+        Err(error) => return Err(error),
+    };
+    known.extend(published.clone());
+    match Box::pin(push_in_batches(
+        config,
+        rest,
+        store,
+        router,
+        None,
+        &known,
+        hidden_ref_patterns,
+        staging,
+        caching_store,
+        metrics,
+        cancel,
+    ))
+    .await
+    {
+        Ok((rest_result, view, rest_published)) => {
+            published.extend(rest_published);
+            Ok((merge_results(first_result, rest_result), view, published))
+        }
+        Err(error) => Err(with_unattempted(first_result, rest, error)),
+    }
+}
+
+/// Combine the per-ref results of two committed batches.
+fn merge_results(mut first: PushResult, rest: PushResult) -> PushResult {
+    first.outcomes.extend(rest.outcomes);
+    first.failure_stage = first.failure_stage.or(rest.failure_stage);
+    first.transfer_stats = match (first.transfer_stats, rest.transfer_stats) {
+        (Some(left), Some(right)) => Some(PushTransferStats {
+            xorbs_uploaded: left.xorbs_uploaded + right.xorbs_uploaded,
+            shards_uploaded: left.shards_uploaded + right.shards_uploaded,
+            xorb_bytes_uploaded: left.xorb_bytes_uploaded + right.xorb_bytes_uploaded,
+        }),
+        (left, right) => left.or(right),
+    };
+    first
+}
+
+/// Report a batch failure without hiding refs that earlier batches committed.
+///
+/// Refs the failing batches never settled are rejected with the failure's reason.
+fn with_unattempted(mut committed: PushResult, specs: &[PushSpec], error: CrabError) -> CrabError {
+    let source = match error {
+        CrabError::PushPartialOutcome { outcomes, source } => {
+            committed.outcomes.extend(outcomes.outcomes);
+            source
+        }
+        error => Box::new(error),
+    };
+    let reason = PushRejectReason::from_error(&source);
+    for spec in specs {
+        committed
+            .outcomes
+            .entry(spec.dst.clone())
+            .or_insert_with(|| RefPushOutcome::Rejected(reason.clone()));
+    }
+    CrabError::PushPartialOutcome {
+        outcomes: Box::new(committed),
+        source,
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "push pipeline dependencies are explicit"
@@ -145,17 +320,15 @@ async fn run_inner(
     store: &crate::storage::store::Store,
     router: &crate::storage::StoreLayout,
     advertised: Option<crab_read::capsule_protocol::CapsuleRefView>,
+    known_refs: &BTreeMap<String, String>,
     hidden_ref_patterns: &[String],
     staging: Option<&Arc<StagingAreaReadOnly>>,
     caching_store: Option<&crab_cache_store::CachingStore>,
     metrics: Option<&Metrics>,
     cancel: &CancellationToken,
-) -> Result<(
-    PushResult,
-    Option<crab_read::capsule_protocol::CapsuleRefView>,
-)> {
+) -> Result<Attempt> {
     if let Some(result) = duplicate_destination_result(specs) {
-        return Ok((result, advertised));
+        return Ok(Attempt::finished(result, advertised));
     }
     if cancel.is_cancelled() {
         return Err(CrabError::Cancelled);
@@ -163,7 +336,7 @@ async fn run_inner(
     // Reviewed plan admission encloses this operation, including no-op batches.
     // Returning earlier would let an attempted plan bypass its replay fence.
     if specs.is_empty() {
-        return Ok((PushResult::empty(), advertised));
+        return Ok(Attempt::finished(PushResult::empty(), advertised));
     }
 
     let layout = crab_storage::StoreLayout::with_global_prefix(
@@ -340,11 +513,11 @@ async fn run_inner(
                 })
             });
         }
-        return Ok((PushResult::new(outcomes), Some(view)));
+        return Ok(Attempt::finished(PushResult::new(outcomes), Some(view)));
     }
 
     if edits.is_empty() {
-        return Ok((PushResult::new(outcomes), Some(view)));
+        return Ok(Attempt::finished(PushResult::new(outcomes), Some(view)));
     }
     validate_candidate_namespace(remote_refs, &edits).map_err(|reason| {
         CrabError::Protocol(format!(
@@ -354,11 +527,27 @@ async fn run_inner(
     if cancel.is_cancelled() {
         return Err(CrabError::Cancelled);
     }
+    // A multi-ref proof does not depend on the pack, so size it first: an
+    // oversized non-atomic push then splits before generating a pack it
+    // could not publish. One ref keeps the pack-assisted fast-forward proof.
+    let early_visibility = if edits.len() > 1 {
+        match prepare_visibility_section(&common_git_dir, &edits, &fast_forward_refs, None, cancel)
+            .await?
+        {
+            Ok(section) => Some(section),
+            Err(_) if splittable(config, specs) => return Ok(Attempt::ProofTooLarge(view)),
+            Err(limit) => return Err(limit.into()),
+        }
+    } else {
+        None
+    };
 
     if let Some(progress) = &config.progress {
         progress.begin_git_pack();
     }
-    let mut pack_refs = remote_refs.clone();
+    // Remote refs replace stale known values for the same names.
+    let mut pack_refs = known_refs.clone();
+    pack_refs.extend(remote_refs.clone());
     if !config.force_full_graph
         && updates.iter().any(|update| update.old_sha.is_none())
         && !pack_refs.contains_key(root.head())
@@ -377,6 +566,9 @@ async fn run_inner(
         .await?;
         pack_refs.extend(published_base.refs().clone());
     }
+    // Candidate discovery and the pushed pack must share one boundary: blobs
+    // outside the probed history may otherwise enter the pack unclassified.
+    let excluded_tips = pack_exclusions(&common_git_dir, &pack_refs, config.force_full_graph)?;
     let shallow = gix_shallow::read(&common_git_dir.join("shallow"))
         .map_err(std::io::Error::other)?
         .map(|oids| oids.into_iter().collect::<Vec<_>>())
@@ -384,9 +576,15 @@ async fn run_inner(
     let candidates = if shallow.is_empty() {
         let candidate_git_dir = common_git_dir.clone();
         let candidate_updates = updates.clone();
+        let candidate_excluded = excluded_tips.clone().unwrap_or_default();
         let candidate_cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
-            incoming_native_candidates(&candidate_git_dir, &candidate_updates, &candidate_cancel)
+            incoming_native_candidates(
+                &candidate_git_dir,
+                &candidate_updates,
+                &candidate_excluded,
+                &candidate_cancel,
+            )
         })
         .await
         .map_err(std::io::Error::other)??
@@ -396,30 +594,34 @@ async fn run_inner(
     let (literals, admitted) = if candidates.as_ref().is_some_and(BTreeMap::is_empty) {
         (BTreeMap::new(), BTreeSet::new())
     } else {
-        // Selected ref heads cannot admit history. Retain literal evidence and
-        // complete current visibility from the very same reconciled controls.
         let capture = async {
+            // Candidates exist only without a shallow boundary, so they need no
+            // visibility. A probe miss proves that none was published as a
+            // literal without reconciling the captured controls.
+            if let Some(candidates) = &candidates {
+                let keys = candidates.keys().cloned().collect::<Vec<_>>();
+                let literals = crab_metadata::capsule_protocol::load_literal_evidence_from_root(
+                    &layout, &base, &keys,
+                )
+                .await?;
+                if literals
+                    .iter()
+                    .any(|(oid, size)| candidates.get(oid) != Some(size))
+                {
+                    return Err(CrabError::Protocol(
+                        "literal Git blob length differs from authenticated catalog".to_owned(),
+                    ));
+                }
+                return Ok((literals, BTreeSet::new()));
+            }
+            // Selected ref heads cannot admit history. Retain literal evidence and
+            // complete current visibility from the very same reconciled controls.
             let (lookup, visibility) =
                 crab_metadata::capsule_protocol::load_pointer_catalog_and_visibility_from_root(
                     &layout, &base,
                 )
                 .await?;
-            let literals = match &candidates {
-                Some(candidates) => {
-                    let keys = candidates.keys().cloned().collect::<Vec<_>>();
-                    let literals = lookup.literals(layout.store(), &keys).await?;
-                    if literals
-                        .iter()
-                        .any(|(oid, size)| candidates.get(oid) != Some(size))
-                    {
-                        return Err(CrabError::Protocol(
-                            "literal Git blob length differs from authenticated catalog".to_owned(),
-                        ));
-                    }
-                    literals
-                }
-                None => lookup.all_literals(layout.store()).await?,
-            };
+            let literals = lookup.all_literals(layout.store()).await?;
             let mut admitted = BTreeSet::new();
             if !literals.is_empty() && !shallow.is_empty() {
                 let keys = shallow
@@ -464,9 +666,9 @@ async fn run_inner(
     let prepared = prepare_git_packs(
         &common_git_dir,
         &pack_refs,
+        excluded_tips.as_deref(),
         &updates,
         config.receive_max_input_size,
-        config.force_full_graph,
         &literals,
     )
     .await?;
@@ -494,26 +696,18 @@ async fn run_inner(
     }
 
     let staging_snapshot = capture_staging_snapshot(staging, &prepared.pointers)?;
-    // A shared graph can inspect a large physical history. Keep that blocking
-    // work off the async runtime so cancellation and lease supervision can run.
-    let visibility_git_dir = common_git_dir.clone();
-    let visibility_edits = edits.clone();
-    let visibility_fast_forwards = fast_forward_refs.clone();
-    let visibility_pack_objects = prepared.visibility_objects.clone();
-    let visibility_cancel = cancel.clone();
-    let visibility_delta = tokio::task::spawn_blocking(move || {
-        prepare_visibility_delta(
-            &visibility_git_dir,
-            &visibility_edits,
-            &visibility_fast_forwards,
-            visibility_pack_objects.as_deref(),
-            &visibility_cancel,
+    let visibility_section = match early_visibility {
+        Some(section) => section,
+        None => prepare_visibility_section(
+            &common_git_dir,
+            &edits,
+            &fast_forward_refs,
+            prepared.visibility_objects.clone(),
+            cancel,
         )
-    })
-    .await
-    .map_err(|error| {
-        CrabError::Internal(format!("Git visibility preparation worker failed: {error}"))
-    })??;
+        .await?
+        .map_err(CrabError::from)?,
+    };
     tracing::debug!(
         git_packs = prepared.packs.len(),
         pointers = prepared.pointers.len(),
@@ -536,6 +730,10 @@ async fn run_inner(
         .iter()
         .map(|edit| edit.ref_name().to_owned())
         .collect::<Vec<_>>();
+    let published = edits
+        .iter()
+        .filter_map(|edit| Some((edit.ref_name().to_owned(), edit.new_oid()?.to_owned())))
+        .collect::<BTreeMap<_, _>>();
     let changes_namespace = edits
         .iter()
         .any(|edit| edit.expected_old().is_none() != edit.new_oid().is_none());
@@ -622,10 +820,10 @@ async fn run_inner(
                     pointer_delta.encode_delta()?,
                 ));
             }
-            if let Some(visibility_delta) = visibility_delta {
+            if let Some(visibility_section) = visibility_section {
                 sections.push(crab_metadata::capsule_protocol::CapsuleSection::new(
                     crab_metadata::capsule_protocol::CapsuleSectionKind::VisibilityDelta,
-                    visibility_delta.encode()?,
+                    visibility_section,
                 ));
             }
             let capsule = crab_metadata::capsule_protocol::Capsule::build(
@@ -682,12 +880,14 @@ async fn run_inner(
             let result = if changes_namespace {
                 let commit_layout = layout.clone();
                 let commit_push_ref_head_bases = push_ref_head_bases.clone();
-                crab_write::with_ref_namespaces_wait(
+                // Namespace contention is not a semantic conflict: sibling ref
+                // creations share the lease. Wait like every other publisher;
+                // `lock_wait` governs contested refs, not their namespaces.
+                crab_write::with_ref_namespaces(
                     layout.store(),
                     &layout,
                     &ref_names,
                     config.lock_ttl,
-                    config.lock_wait,
                     cancel,
                     |scoped| async move {
                         if scoped.is_cancelled() {
@@ -739,6 +939,9 @@ async fn run_inner(
         progress.inc_git_pack();
         progress.set_phase(super::progress::NativePushProgress::PHASE_FINALIZING);
     }
+    // A committed push roots every object it uploaded unless a post-commit
+    // write below fails and may leave objects that no root references yet.
+    let mut rooted = publication.as_ref().is_ok_and(Option::is_some);
     // Root visibility precedes advisory discovery, while global admission
     // still pins immutable hint pages until their own root becomes durable.
     let hint_indexed = if publication.as_ref().is_ok_and(Option::is_some)
@@ -755,6 +958,7 @@ async fn run_inner(
             Ok(()) => true,
             Err(error) => {
                 tracing::warn!(%error, "capsule committed; chunk candidate index needs repair");
+                rooted = false;
                 false
             }
         }
@@ -790,9 +994,13 @@ async fn run_inner(
         // exact root intact and must not turn that acknowledgement into rejection.
         if let Err(error) = Box::pin(maintenance).await {
             tracing::warn!(%error, "capsule committed; catalog checkpoint maintenance failed");
+            rooted = false;
         }
     }
     let release = match gc_writer {
+        // Only a fully rooted, uncancelled push may skip the probe that keeps
+        // an expired, uncommitted claim quarantined against in-flight writes.
+        Some(writer) if rooted && !cancel.is_cancelled() => writer.release_committed().await,
         Some(writer) => writer.release().await,
         None => Ok(()),
     };
@@ -855,14 +1063,15 @@ async fn run_inner(
             Some(outcome) => PushResult::new(outcomes).with_active_active_commit(outcome),
             None => PushResult::new(outcomes),
         };
-        return Ok((
-            result.with_transfer_stats(PushTransferStats {
+        return Ok(Attempt::Finished {
+            result: result.with_transfer_stats(PushTransferStats {
                 xorbs_uploaded: xet_stats.xorbs_uploaded,
                 shards_uploaded: xet_stats.shards_uploaded,
                 xorb_bytes_uploaded: xet_stats.xorb_bytes_uploaded,
             }),
-            None,
-        ));
+            view: None,
+            published,
+        });
     }
     for ref_name in ref_names {
         outcomes.insert(
@@ -870,7 +1079,7 @@ async fn run_inner(
             RefPushOutcome::Rejected(PushRejectReason::StaleInfo),
         );
     }
-    Ok((PushResult::new(outcomes), None))
+    Ok(Attempt::finished(PushResult::new(outcomes), None))
 }
 
 fn capture_staging_snapshot(
@@ -1129,6 +1338,59 @@ fn prepare_visibility_delta(
     }
 }
 
+/// Prove and encode the edits' visibility delta off the async runtime.
+///
+/// A shared graph can inspect a large physical history, so this blocking work
+/// must not stall cancellation or lease supervision. The inner error is a
+/// proof over its byte or object bound, which a non-atomic push may split.
+async fn prepare_visibility_section(
+    git_dir: &Path,
+    edits: &[crab_metadata::capsule_protocol::CapsuleRefEdit],
+    fast_forward_refs: &BTreeSet<String>,
+    fast_forward_pack_objects: Option<Vec<gix_hash::ObjectId>>,
+    cancel: &CancellationToken,
+) -> Result<std::result::Result<Option<Bytes>, crab_metadata::error::MetadataError>> {
+    let git_dir = git_dir.to_owned();
+    let edits = edits.to_vec();
+    let fast_forward_refs = fast_forward_refs.clone();
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        let Some(delta) = prepare_visibility_delta(
+            &git_dir,
+            &edits,
+            &fast_forward_refs,
+            fast_forward_pack_objects.as_deref(),
+            &cancel,
+        )?
+        else {
+            return Ok(Ok(None));
+        };
+        match delta.encode() {
+            Ok(section) => Ok(Ok(Some(section))),
+            Err(limit @ crab_metadata::error::MetadataError::VisibilityProofLimit { .. }) => {
+                Ok(Err(limit))
+            }
+            Err(error) => Err(error.into()),
+        }
+    })
+    .await
+    .map_err(|error| {
+        CrabError::Internal(format!("Git visibility preparation worker failed: {error}"))
+    })?
+}
+
+/// Whether an oversized proof may publish its refs in smaller batches.
+///
+/// Atomic pushes, reviewed plans, protected sessions and replicated commits
+/// each promise one transaction, so they report the limit instead.
+fn splittable(config: &PushConfig, specs: &[PushSpec]) -> bool {
+    specs.len() > 1
+        && !config.atomic
+        && config.mirror_plan_id.is_none()
+        && config.protected_push.is_none()
+        && config.active_active_replication.is_none()
+}
+
 fn visibility_limit_error(ref_name: &str) -> CrabError {
     CrabError::Protocol(format!(
         "Git visibility for {ref_name} exceeds the protocol-v2 object limit"
@@ -1243,32 +1505,25 @@ fn validate_candidate_namespace(
 async fn prepare_git_packs(
     git_dir: &Path,
     remote_refs: &BTreeMap<String, String>,
+    excluded_tips: Option<&[String]>,
     updates: &[RefUpdate],
     max_input_size: u64,
-    force_full_graph: bool,
     literals: &BTreeMap<String, u64>,
 ) -> Result<PreparedGitPush> {
     if updates.is_empty() {
         return Ok(PreparedGitPush::default());
     }
-    let excluded_tips = if force_full_graph {
-        None
-    } else {
-        Some(locally_available_remote_tips(git_dir, remote_refs)?)
-    };
-    let pack_is_exact_visibility_delta = if !force_full_graph
+    let pack_is_exact_visibility_delta = if let Some(tips) = excluded_tips
         && let [update] = updates
         && !update.force
         && let Some(old_sha) = update.old_sha.as_ref()
         && remote_refs.get(&update.ref_name) == Some(old_sha)
     {
-        excluded_tips
-            .as_ref()
-            .is_some_and(|tips| tips.contains(old_sha) && tips.iter().all(|tip| tip == old_sha))
+        tips.contains(old_sha) && tips.iter().all(|tip| tip == old_sha)
     } else {
         false
     };
-    let exclusions = excluded_tips.as_deref().map(RemotePackExclusions::RefTips);
+    let exclusions = excluded_tips.map(RemotePackExclusions::RefTips);
     let generated = generate_push_pack_files_with_exclusions(
         updates,
         exclusions,
@@ -1324,9 +1579,7 @@ async fn prepare_generated_git_packs(
         }
         let directory = Arc::clone(&evidence_dir);
         let installed =
-            install_generated_pack_file(directory, Arc::clone(&generated), max_input_size)
-                .await
-                .map_err(map_push_pack_error)?;
+            install_generated_pack_file(directory, Arc::clone(&generated), max_input_size).await?;
         let mut locations = crab_git::pack_locator::PackLocationIter::open(
             &installed.idx_path,
             &installed.rev_path,
@@ -1341,20 +1594,20 @@ async fn prepare_generated_git_packs(
                 reason: "generated pack identity disagrees with its verified locator".to_owned(),
             });
         }
-        let object_ids = locations
+        let entries = locations
             .by_ref()
-            .map(|location| location.map(|location| location.oid))
+            .map(|location| location.map(|location| (location.oid, location.pack_offset)))
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(crab_git::pack::PackError::from)?;
         if visibility_objects.as_ref().is_some_and(|objects| {
-            objects.len().saturating_add(object_ids.len()) > max_visibility_objects
+            objects.len().saturating_add(entries.len()) > max_visibility_objects
         }) {
             visibility_objects = None;
         }
         if let Some(objects) = &mut visibility_objects {
-            objects.extend(object_ids.iter().copied());
+            objects.extend(entries.iter().map(|(oid, _)| *oid));
         }
-        let inventory = inspect_generated_objects(git_dir, &object_ids, literals)?;
+        let inventory = inspect_generated_objects(&installed, &entries, literals)?;
         lfs_delta_empty &= !inventory.has_lfs_objects;
         pointers.extend(inventory.pointers);
         let checksum =
@@ -1384,82 +1637,151 @@ async fn prepare_generated_git_packs(
     })
 }
 
-fn locally_available_remote_tips(
+/// Remote tips bounding the pushed pack, or `None` when the full graph is sent.
+fn pack_exclusions(
     git_dir: &Path,
     remote_refs: &BTreeMap<String, String>,
-) -> Result<Vec<String>> {
+    force_full_graph: bool,
+) -> Result<Option<Vec<String>>> {
+    if force_full_graph {
+        return Ok(None);
+    }
     let objects = gix_odb::at(git_dir.join("objects")).map_err(|error| {
         CrabError::Internal(format!("failed to open local Git object database: {error}"))
     })?;
-    Ok(remote_refs
-        .values()
-        .filter_map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()).ok())
-        .filter(|oid| objects.exists(oid))
-        .map(|oid| oid.to_string())
-        .collect())
+    Ok(Some(
+        remote_refs
+            .values()
+            .filter_map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()).ok())
+            .filter(|oid| objects.exists(oid))
+            .map(|oid| oid.to_string())
+            .collect(),
+    ))
 }
 
+#[derive(Default)]
 struct GeneratedObjectInventory {
     kinds: Vec<gix_object::Kind>,
     pointers: Vec<crab_types::pointer::Pointer>,
     has_lfs_objects: bool,
 }
 
-// Native index-pack has already validated the generated pack. Inspect local
-// physical headers once for its ordered locator kinds and small pointer blobs.
+/// Decoding stops scaling past this many threads on large histories.
+const GENERATED_INSPECTION_THREADS: usize = 8;
+/// Offset-ordered decoding resolves most deltas from the objects decoded just
+/// before them, so a larger delta-base cache does not make inspection faster.
+const GENERATED_INSPECTION_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+// Native index-pack verified every object identity in the generated pack, so
+// decoding that pack checks exactly the bytes the push publishes without
+// hashing them again. Commits, trees and tags must pass the object rules
+// receive and import apply; small blobs may be pointers. Larger blobs have no
+// rule and are not read. `entries` is in pack-offset order, the locator order.
 fn inspect_generated_objects(
-    git_dir: &Path,
-    object_ids: &[gix_hash::ObjectId],
+    installed: &crab_git::pack::InstalledPack,
+    entries: &[(gix_hash::ObjectId, u64)],
     literals: &BTreeMap<String, u64>,
 ) -> Result<GeneratedObjectInventory> {
-    let objects = gix_odb::at_opts(
-        git_dir.join("objects"),
-        [],
-        gix_odb::store::init::Options {
-            alloc_limit_bytes: Some(LOCAL_OBJECT_ALLOCATION_BYTES),
-            ..Default::default()
-        },
-    )
-    .map_err(|error| CrabError::Internal(format!("failed to open local Git objects: {error}")))?;
+    let open_error = |error: &dyn std::fmt::Display| {
+        CrabError::Internal(format!("failed to open generated pack: {error}"))
+    };
+    let pack = gix_pack::Bundle {
+        pack: gix_pack::data::File::at(&installed.pack_path, gix_hash::Kind::Sha1)
+            .map_err(|error| open_error(&error))?
+            .with_alloc_limit_bytes(Some(LOCAL_OBJECT_ALLOCATION_BYTES)),
+        index: gix_pack::index::File::at(&installed.idx_path, gix_hash::Kind::Sha1)
+            .map_err(|error| open_error(&error))?,
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(GENERATED_INSPECTION_THREADS);
+    let parts = std::thread::scope(|scope| {
+        entries
+            .chunks(entries.len().div_ceil(threads).max(1))
+            .map(|part| scope.spawn(|| inspect_generated_part(&pack, part, literals)))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|part| {
+                part.join().map_err(|_| {
+                    CrabError::Internal("generated object inspection panicked".to_owned())
+                })?
+            })
+            .collect::<Result<Vec<_>>>()
+    })?;
+    let mut inventory = GeneratedObjectInventory {
+        kinds: Vec::with_capacity(entries.len()),
+        ..Default::default()
+    };
+    for part in parts {
+        inventory.kinds.extend(part.kinds);
+        inventory.pointers.extend(part.pointers);
+        inventory.has_lfs_objects |= part.has_lfs_objects;
+    }
+    Ok(inventory)
+}
+
+fn inspect_generated_part(
+    pack: &gix_pack::Bundle,
+    entries: &[(gix_hash::ObjectId, u64)],
+    literals: &BTreeMap<String, u64>,
+) -> Result<GeneratedObjectInventory> {
+    let pointer_limit = crab_types::pointer::MAX_POINTER_SIZE
+        .max(crab_git::lfs_pointer::MAX_LFS_POINTER_SIZE) as u64;
+    // Generated packs are not thin, so every delta base is in this pack.
+    let base = |oid: &gix_hash::oid| {
+        let index = pack.index.lookup(oid)?;
+        pack.pack.entry(pack.index.pack_offset_at_index(index)).ok()
+    };
+    let mut inflate = gix_features::zlib::Inflate::default();
+    let mut cache =
+        gix_pack::cache::lru::MemoryCappedHashmap::new(GENERATED_INSPECTION_CACHE_BYTES);
     let mut buffer = Vec::new();
-    let mut pointers = Vec::new();
-    let mut has_lfs_objects = false;
-    let mut kinds = Vec::with_capacity(object_ids.len());
-    for oid in object_ids {
-        let header = objects
-            .try_header(oid)
-            .map_err(|error| {
-                CrabError::Internal(format!("failed to inspect Git object {oid}: {error}"))
-            })?
-            .ok_or_else(|| CrabError::CorruptObject {
-                path: git_dir.display().to_string(),
-                reason: format!("generated pack object {oid} is missing locally"),
-            })?;
-        kinds.push(header.kind);
-        if header.kind != gix_object::Kind::Blob
-            || header.size
-                > crab_types::pointer::MAX_POINTER_SIZE
-                    .max(crab_git::lfs_pointer::MAX_LFS_POINTER_SIZE) as u64
-        {
+    let mut inventory = GeneratedObjectInventory {
+        kinds: Vec::with_capacity(entries.len()),
+        ..Default::default()
+    };
+    for (oid, offset) in entries {
+        let read_error = |error: &dyn std::fmt::Display| {
+            CrabError::Internal(format!(
+                "failed to read generated Git object {oid}: {error}"
+            ))
+        };
+        let entry = pack
+            .pack
+            .entry(*offset)
+            .map_err(|error| read_error(&error))?;
+        let header = pack
+            .pack
+            .decode_header(entry.clone(), &mut inflate, &|oid| {
+                base(oid).map(gix_pack::data::decode::header::ResolvedBase::InPack)
+            })
+            .map_err(|error| read_error(&error))?;
+        inventory.kinds.push(header.kind);
+        if header.kind == gix_object::Kind::Blob && header.object_size > pointer_limit {
             continue;
         }
-        let data = objects
-            .try_find(oid, &mut buffer)
-            .map_err(|error| {
-                CrabError::Internal(format!("failed to read Git blob {oid}: {error}"))
-            })?
-            .ok_or_else(|| CrabError::CorruptObject {
-                path: git_dir.display().to_string(),
-                reason: format!("generated pack object {oid} is missing locally"),
+        let kind = pack
+            .pack
+            .decode_entry(
+                entry,
+                &mut buffer,
+                &mut inflate,
+                &|oid, _| base(oid).map(gix_pack::data::decode::entry::ResolvedBase::InPack),
+                &mut cache,
+            )
+            .map_err(|error| read_error(&error))?
+            .kind;
+        let pointer =
+            crab_git::receive_plan::check_object(*oid, kind, &buffer).map_err(|error| {
+                CrabError::PushMalformedObject {
+                    oid: oid.to_string(),
+                    kind: kind.to_string(),
+                    detail: error_chain(&error),
+                }
             })?;
-        data.verify_checksum(oid)
-            .map_err(|error| CrabError::CorruptObject {
-                path: git_dir.display().to_string(),
-                reason: format!("Git blob {oid} failed checksum validation: {error}"),
-            })?;
-        match crab_git::classify(data.data) {
+        match pointer {
             crab_git::PointerKind::Crab(pointer) => match literals.get(&oid.to_string()) {
-                Some(length) if *length != data.data.len() as u64 => {
+                Some(length) if *length != buffer.len() as u64 => {
                     return Err(CrabError::CorruptObject {
                         path: oid.to_string(),
                         reason: "literal Git blob length differs from authenticated catalog"
@@ -1467,53 +1789,50 @@ fn inspect_generated_objects(
                     });
                 }
                 Some(_) => {}
-                None => pointers.push(pointer),
+                None => inventory.pointers.push(pointer),
             },
-            crab_git::PointerKind::Lfs(pointer) => has_lfs_objects |= pointer.size > 0,
+            crab_git::PointerKind::Lfs(pointer) => inventory.has_lfs_objects |= pointer.size > 0,
             crab_git::PointerKind::NotAPointer => {}
         }
     }
-    Ok(GeneratedObjectInventory {
-        kinds,
-        pointers,
-        has_lfs_objects,
-    })
+    Ok(inventory)
 }
 
-// Absence is a bounded local optimization; larger or incomplete histories still
-// use complete captured catalog authority instead of expanding push memory.
-// The caller excludes canonical shallow histories before starting this probe.
+#[derive(Debug, thiserror::Error)]
+#[error("local Git object exceeds the native candidate probe bound")]
+struct OversizedProbeObject;
+
+// Literal evidence classifies native-pointer-shaped blobs. A pack bounded by
+// `excluded` carries only blobs at occurrences its new commits introduce, so
+// their absence skips catalog capture. Larger or incomplete histories still use
+// complete captured catalog authority. The caller excludes canonical shallow
+// histories before starting this probe.
 fn incoming_native_candidates(
     git_dir: &Path,
     updates: &[RefUpdate],
+    excluded: &[String],
     cancel: &CancellationToken,
 ) -> Result<Option<BTreeMap<String, u64>>> {
+    if updates.is_empty() {
+        return Ok(Some(BTreeMap::new()));
+    }
     let maximum =
         usize::try_from(crab_metadata::git_visibility::MAX_SYNCHRONOUS_GIT_VISIBILITY_OBJECTS)
             .map_err(|_| {
                 CrabError::Internal("Git visibility limit does not fit usize".to_owned())
             })?;
-    let roots = updates
+    // A tag naming a tree or blob does not peel to a commit; Git's refusal
+    // sends that push to catalog capture, as it has no first parent to compare.
+    let revisions = updates
         .iter()
-        .map(|update| update.new_sha.as_str())
-        .collect::<BTreeSet<_>>();
-    let mut objects = BTreeSet::new();
-    let mut remaining_objects = maximum;
-    for root in roots {
-        check_cancelled(cancel)?;
-        if remaining_objects == 0 {
-            return Ok(None);
-        }
-        let Some(closure) =
-            super::push::enumerate_visibility_difference(git_dir, root, None, remaining_objects)?
-        else {
-            return Ok(None);
-        };
-        remaining_objects -= closure.len();
-        objects.extend(closure);
-    }
-    let objects = objects
-        .into_iter()
+        .map(|update| format!("{}^{{commit}}", update.new_sha))
+        .chain(excluded.iter().map(|tip| format!("^{tip}")))
+        .collect::<Vec<_>>();
+    let Some(commits) = super::push::list_revisions(git_dir, &[], &revisions, maximum)? else {
+        return Ok(None);
+    };
+    let commits = commits
+        .iter()
         .map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()).map_err(std::io::Error::other))
         .collect::<std::io::Result<Vec<_>>>()?;
     let database = gix_odb::at_opts(
@@ -1525,48 +1844,54 @@ fn incoming_native_candidates(
         },
     )
     .map_err(std::io::Error::other)?;
-    let mut candidates = BTreeMap::new();
-    let mut remaining = LOCAL_OBJECT_ALLOCATION_BYTES as u64;
     let mut buffer = Vec::new();
-    for oid in objects {
-        check_cancelled(cancel)?;
-        let missing = || CrabError::CorruptObject {
-            path: oid.to_string(),
-            reason: "incoming Git closure object is missing".to_owned(),
-        };
-        let header = database
-            .try_header(&oid)
-            .map_err(std::io::Error::other)?
-            .ok_or_else(missing)?;
-        if header.size > remaining {
-            return Ok(None);
-        }
-        let object = database
-            .try_find(&oid, &mut buffer)
-            .map_err(std::io::Error::other)?
-            .ok_or_else(missing)?;
-        if object.data.len() as u64 != header.size || object.kind != header.kind {
-            return Err(CrabError::CorruptObject {
-                path: oid.to_string(),
-                reason: "incoming Git object changed during inspection".to_owned(),
-            });
-        }
-        // A header alone cannot prove absence: corrupt excluded trees can hide
-        // a retained literal, and corrupt excluded blobs can fake a large size.
-        object
-            .verify_checksum(&oid)
-            .map_err(std::io::Error::other)?;
-        remaining -= header.size;
-        if object.kind == gix_object::Kind::Blob
-            && matches!(
-                crab_git::classify(object.data),
-                crab_git::PointerKind::Crab(_)
-            )
+    let introduced = crab_git::pointer_intent::introduced_pointer_blobs(
+        &commits,
+        crab_git::receive_plan::GraphLimits {
+            max_ref_updates: updates.len(),
+            max_graph_steps: maximum,
+            max_object_bytes: LOCAL_OBJECT_ALLOCATION_BYTES,
+            max_read_bytes: LOCAL_OBJECT_ALLOCATION_BYTES as u64,
+        },
+        &mut |oid| {
+            let Some(header) = database.try_header(oid)? else {
+                return Ok(None);
+            };
+            if header.size > LOCAL_OBJECT_ALLOCATION_BYTES as u64 {
+                return Err(Box::new(OversizedProbeObject));
+            }
+            let Some(object) = database.try_find(oid, &mut buffer)? else {
+                return Ok(None);
+            };
+            // A header alone cannot prove absence: corrupt trees can hide a
+            // retained literal, and corrupt blobs can fake a large size.
+            object.verify_checksum(oid)?;
+            Ok(Some(crab_git::incoming_pack::BaseObject {
+                kind: object.kind,
+                data: object.data.to_vec(),
+            }))
+        },
+        || cancel.is_cancelled(),
+    );
+    match introduced {
+        Ok(pointers) => Ok(Some(
+            pointers
+                .into_iter()
+                .map(|(oid, size)| (oid.to_string(), size))
+                .collect(),
+        )),
+        Err(
+            crab_git::pointer_intent::IntentError::Limit(_)
+            | crab_git::pointer_intent::IntentError::Missing(_),
+        ) => Ok(None),
+        Err(crab_git::pointer_intent::IntentError::Source { source, .. })
+            if source.is::<OversizedProbeObject>() =>
         {
-            candidates.insert(oid.to_string(), header.size);
+            Ok(None)
         }
+        Err(crab_git::pointer_intent::IntentError::Cancelled) => Err(CrabError::Cancelled),
+        Err(error) => Err(std::io::Error::other(error).into()),
     }
-    Ok(Some(candidates))
 }
 
 fn verify_literal_intent(
@@ -1643,13 +1968,15 @@ fn verify_literal_intent(
     Ok(())
 }
 
-fn map_push_pack_error(error: CrabError) -> CrabError {
-    match error {
-        CrabError::FetchMalformedObject {
-            oid, kind, detail, ..
-        } => CrabError::PushMalformedObject { oid, kind, detail },
-        other => other,
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut detail = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        detail.push_str(": ");
+        detail.push_str(&cause.to_string());
+        source = cause.source();
     }
+    detail
 }
 
 #[cfg(test)]

@@ -3,30 +3,98 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useRef } from "react";
 import { pythonHighlight } from "./python-syntax";
-import { pythonFileUri } from "./python-project";
+import { isPythonPath, pythonFileUri } from "./python-project";
 
 import { startCompletion } from "@codemirror/autocomplete";
 import type { LSPClient } from "@codemirror/lsp-client";
 import { lintGutter, lintKeymap, openLintPanel } from "@codemirror/lint";
-import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import {
+  copyLineDown,
+  defaultKeymap,
+  history,
+  historyField,
+  historyKeymap,
+  indentSelection,
+  toggleComment,
+} from "@codemirror/commands";
 import { python } from "@codemirror/lang-python";
 import {
+  bracketMatching,
+  foldGutter,
+  foldKeymap,
   indentOnInput,
   indentUnit,
   syntaxHighlighting,
+  toggleFold,
 } from "@codemirror/language";
+import {
+  gotoLine,
+  openSearchPanel,
+  search,
+  searchKeymap,
+} from "@codemirror/search";
 import {
   drawSelection,
   EditorView,
   keymap,
   lineNumbers,
+  type Command,
 } from "@codemirror/view";
-import { Compartment } from "@codemirror/state";
+import { Compartment, EditorState } from "@codemirror/state";
 import { KebabHorizontalIcon } from "@primer/octicons-react";
+import {
+  CircleAlertIcon,
+  CircleHelpIcon,
+  CopyIcon,
+  FoldVerticalIcon,
+  IndentIncreaseIcon,
+  ListOrderedIcon,
+  ListTreeIcon,
+  MessageSquareIcon,
+  NavigationIcon,
+  PencilIcon,
+  RefreshCwIcon,
+  SearchIcon,
+  SparklesIcon,
+} from "lucide-react";
+
+const editActions = [
+  { label: "Find and replace", icon: SearchIcon, command: openSearchPanel },
+  { label: "Go to line", icon: ListOrderedIcon, command: gotoLine },
+  { label: "Toggle comment", icon: MessageSquareIcon, command: toggleComment },
+  { label: "Duplicate lines", icon: CopyIcon, command: copyLineDown },
+  {
+    label: "Indent selection",
+    icon: IndentIncreaseIcon,
+    command: indentSelection,
+  },
+  {
+    label: "Fold or unfold block",
+    icon: FoldVerticalIcon,
+    command: toggleFold,
+  },
+];
+
+const intelligenceActions = [
+  {
+    label: "Go to definition",
+    icon: NavigationIcon,
+    command: "jumpToDefinition",
+  },
+  { label: "Find references", icon: ListTreeIcon, command: "findReferences" },
+  { label: "Rename symbol", icon: PencilIcon, command: "renameSymbol" },
+  {
+    label: "Signature help",
+    icon: CircleHelpIcon,
+    command: "showSignatureHelp",
+  },
+] as const;
 
 const editorTheme = EditorView.theme({
   "&": {
@@ -36,7 +104,7 @@ const editorTheme = EditorView.theme({
   },
   ".cm-scroller": {
     fontFamily: "var(--font-mono)",
-    fontSize: "var(--text-caption)",
+    fontSize: "var(--python-code-font-size, var(--text-caption))",
     lineHeight: "1.65",
     overflow: "auto",
     overscrollBehavior: "contain",
@@ -67,8 +135,24 @@ const editorTheme = EditorView.theme({
     color: "var(--foreground)",
     borderColor: "var(--border)",
   },
+  ".cm-panel .cm-textfield, .cm-panel .cm-button": {
+    background: "var(--background)",
+    color: "var(--foreground)",
+    border: "1px solid var(--border)",
+    borderRadius: "var(--radius-sm)",
+  },
   "&.cm-focused": { outline: "none" },
 });
+
+export type PythonEditorSnapshots = Map<
+  string,
+  {
+    state: { doc: string; selection: unknown; history?: unknown };
+    scroll: ReturnType<EditorView["scrollSnapshot"]>;
+  }
+>;
+const snapshotFields = { history: historyField };
+const pythonLanguageExtension = new Compartment();
 
 export function PythonEditor({
   path,
@@ -77,6 +161,7 @@ export function PythonEditor({
   client,
   languageFailed,
   retryLanguage,
+  snapshots,
   onChange,
   onRun,
 }: {
@@ -86,6 +171,7 @@ export function PythonEditor({
   client?: LSPClient;
   languageFailed: boolean;
   retryLanguage: () => void;
+  snapshots: PythonEditorSnapshots;
   onChange: (source: string) => void;
   onRun: () => void;
 }) {
@@ -94,7 +180,10 @@ export function PythonEditor({
   const sourceRef = useRef(source);
   const changeRef = useRef(onChange);
   const runRef = useRef(onRun);
-  const languageExtension = useMemo(() => new Compartment(), []);
+  const isPython = isPythonPath(path);
+  const actionsLabel = isPython
+    ? "Python code actions"
+    : "Project configuration actions";
   changeRef.current = onChange;
   runRef.current = onRun;
   sourceRef.current = source;
@@ -105,57 +194,85 @@ export function PythonEditor({
       runRef.current();
       return true;
     };
+    const saved = snapshots.get(path);
+    const restore = saved?.state.doc === sourceRef.current ? saved : undefined;
+    const extensions = [
+      ...(isPython
+        ? [
+            python(),
+            syntaxHighlighting(pythonHighlight),
+            foldGutter(),
+            lintGutter(),
+            indentOnInput(),
+            indentUnit.of("    "),
+          ]
+        : []),
+      pythonLanguageExtension.of([]),
+      lineNumbers(),
+      history(),
+      drawSelection(),
+      bracketMatching(),
+      search({ top: true }),
+      EditorView.lineWrapping,
+      editorTheme,
+      keymap.of([
+        ...(isPython
+          ? [
+              { key: "Ctrl-Enter", run: runFromEditor },
+              { mac: "Cmd-Enter", run: runFromEditor },
+            ]
+          : []),
+        ...defaultKeymap,
+        ...historyKeymap,
+        ...lintKeymap,
+        ...searchKeymap,
+        ...foldKeymap,
+      ]),
+      EditorView.contentAttributes.of({
+        "aria-label": isPython ? "Python code" : "Project configuration",
+        ...(isPython ? { "aria-describedby": help } : {}),
+        "aria-multiline": "true",
+        autocapitalize: "off",
+        spellcheck: "false",
+      }),
+      EditorView.updateListener.of((update) => {
+        if (update.docChanged) changeRef.current(update.state.doc.toString());
+      }),
+    ];
+    const state = restore
+      ? EditorState.fromJSON(restore.state, { extensions }, snapshotFields)
+      : EditorState.create({ doc: sourceRef.current, extensions });
     const view = new EditorView({
       parent: container.current,
-      doc: sourceRef.current,
-      extensions: [
-        python(),
-        languageExtension.of([]),
-        syntaxHighlighting(pythonHighlight),
-        lineNumbers(),
-        lintGutter(),
-        history(),
-        drawSelection(),
-        indentOnInput(),
-        indentUnit.of("    "),
-        EditorView.lineWrapping,
-        editorTheme,
-        keymap.of([
-          { key: "Ctrl-Enter", run: runFromEditor },
-          { mac: "Cmd-Enter", run: runFromEditor },
-          ...defaultKeymap,
-          ...historyKeymap,
-          ...lintKeymap,
-        ]),
-        EditorView.contentAttributes.of({
-          "aria-label": "Python code",
-          "aria-describedby": help,
-          "aria-multiline": "true",
-          autocapitalize: "off",
-          spellcheck: "false",
-        }),
-        EditorView.updateListener.of((update) => {
-          if (update.docChanged) changeRef.current(update.state.doc.toString());
-        }),
-      ],
+      state,
+      scrollTo: restore?.scroll,
     });
     view.scrollDOM.tabIndex = 0;
     view.scrollDOM.setAttribute("role", "region");
-    view.scrollDOM.setAttribute("aria-label", "Python editor viewport");
+    view.scrollDOM.setAttribute(
+      "aria-label",
+      isPython ? "Python editor viewport" : "Project configuration viewport",
+    );
     editor.current = view;
     return () => {
       editor.current = null;
+      // Retain undo and cursor position without retaining a connection to an old server.
+      snapshots.set(path, {
+        state: view.state.toJSON(snapshotFields),
+        scroll: view.scrollSnapshot(),
+      });
       view.destroy();
     };
-  }, [help, languageExtension]);
+  }, [help, isPython, path, snapshots]);
 
   useEffect(() => {
+    if (!isPython) return;
     editor.current?.dispatch({
-      effects: languageExtension.reconfigure(
+      effects: pythonLanguageExtension.reconfigure(
         client?.plugin(pythonFileUri(path), "python") ?? [],
       ),
     });
-  }, [client, path, languageExtension]);
+  }, [client, isPython, path]);
 
   useEffect(() => {
     const view = editor.current;
@@ -166,12 +283,15 @@ export function PythonEditor({
     }
   }, [source]);
 
+  function commandAction(command: Command) {
+    const view = editor.current;
+    if (!view) return;
+    view.focus();
+    command(view);
+  }
+
   async function languageAction(
-    name:
-      | "jumpToDefinition"
-      | "findReferences"
-      | "renameSymbol"
-      | "showSignatureHelp",
+    name: (typeof intelligenceActions)[number]["command"],
   ) {
     const view = editor.current;
     if (!view) return;
@@ -184,71 +304,84 @@ export function PythonEditor({
 
   return (
     <div className="flex h-full min-w-0 flex-col">
-      <div className="flex min-h-8 shrink-0 items-center gap-2 border-b px-3 text-xs text-muted-foreground">
-        <span className="mr-auto min-w-0 truncate font-mono" title={path}>
+      <div className="flex min-h-8 shrink-0 items-center gap-2 border-b px-3 text-xs text-muted-foreground max-sm:absolute max-sm:top-0 max-sm:right-0 max-sm:z-10 max-sm:h-(--python-tab-height) max-sm:border-0 max-sm:px-1">
+        <span
+          className="mr-auto min-w-0 truncate font-mono max-sm:sr-only"
+          title={path}
+        >
           {path}
         </span>
-        <kbd className="hidden shrink-0 sm:inline">Ctrl/⌘ + Enter</kbd>
-        {languageFailed ? (
-          <Button size="sm" variant="ghost" onClick={retryLanguage}>
-            Retry code intelligence
-          </Button>
-        ) : (
-          <DropdownMenu modal={false}>
-            <DropdownMenuTrigger asChild>
-              <Button
-                size="icon-sm"
-                variant="ghost"
-                aria-label="Python code actions"
-                title={
-                  client ? "Python code actions" : "Starting code intelligence"
-                }
-                disabled={!client}
-              >
-                <KebabHorizontalIcon />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuItem
-                onSelect={() => {
-                  if (editor.current) {
-                    editor.current.focus();
-                    startCompletion(editor.current);
-                  }
-                }}
-              >
-                Code completion
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                onSelect={() => void languageAction("jumpToDefinition")}
-              >
-                Go to definition
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                onSelect={() => void languageAction("findReferences")}
-              >
-                Find references
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                onSelect={() => void languageAction("renameSymbol")}
-              >
-                Rename symbol
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                onSelect={() => void languageAction("showSignatureHelp")}
-              >
-                Signature help
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                onSelect={() => {
-                  if (editor.current) openLintPanel(editor.current);
-                }}
-              >
-                Show problems
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
+        {isPython && (
+          <kbd className="hidden shrink-0 sm:inline">Ctrl/⌘ + Enter</kbd>
         )}
+        <DropdownMenu modal={false}>
+          <DropdownMenuTrigger asChild>
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              aria-label={actionsLabel}
+              title={actionsLabel}
+            >
+              <KebabHorizontalIcon />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent
+            align="end"
+            className="w-60 max-w-[calc(100vw-1rem)]"
+          >
+            <DropdownMenuLabel>Edit and navigate</DropdownMenuLabel>
+            {editActions
+              .filter(
+                ({ command }) =>
+                  isPython ||
+                  (command !== toggleFold && command !== toggleComment),
+              )
+              .map(({ label, icon: Icon, command }) => (
+                <DropdownMenuItem
+                  key={label}
+                  onSelect={() => commandAction(command)}
+                >
+                  <Icon aria-hidden /> {label}
+                </DropdownMenuItem>
+              ))}
+            {isPython && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuLabel>
+                  {client || languageFailed
+                    ? "Code intelligence"
+                    : "Starting code intelligence…"}
+                </DropdownMenuLabel>
+                {languageFailed && (
+                  <DropdownMenuItem onSelect={retryLanguage}>
+                    <RefreshCwIcon aria-hidden /> Retry code intelligence
+                  </DropdownMenuItem>
+                )}
+                <DropdownMenuItem
+                  disabled={!client}
+                  onSelect={() => commandAction(startCompletion)}
+                >
+                  <SparklesIcon aria-hidden /> Code completion
+                </DropdownMenuItem>
+                {intelligenceActions.map(({ label, icon: Icon, command }) => (
+                  <DropdownMenuItem
+                    key={label}
+                    disabled={!client}
+                    onSelect={() => void languageAction(command)}
+                  >
+                    <Icon aria-hidden /> {label}
+                  </DropdownMenuItem>
+                ))}
+                <DropdownMenuItem
+                  disabled={!client}
+                  onSelect={() => commandAction(openLintPanel)}
+                >
+                  <CircleAlertIcon aria-hidden /> Show problems
+                </DropdownMenuItem>
+              </>
+            )}
+          </DropdownMenuContent>
+        </DropdownMenu>
       </div>
       <div
         className="min-h-0 flex-1 focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring"

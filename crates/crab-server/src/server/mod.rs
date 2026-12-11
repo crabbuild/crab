@@ -78,6 +78,7 @@ pub(crate) struct Server {
     pub(crate) dataset_requests: Semaphore,
     pub(crate) transfer_admission: TransferAdmission,
     pub(crate) dataset_projections: TransferAdmission,
+    pub(crate) hub_writes: crate::huggingface::WriteAdmission,
     pub(crate) local_staging: crate::local_disk::LocalStaging,
     #[cfg(feature = "provider-cdn")]
     pub(crate) lfs_read_cache: Option<crab_cache_store::lfs::LfsPayloadCache>,
@@ -89,6 +90,10 @@ pub(crate) struct Server {
     pub(crate) auth: Option<Authentication>,
     /// The S3 listener's settings, when this server serves S3.
     pub(crate) s3: Option<crate::S3Config>,
+    /// The Hugging Face listener's settings, when this server serves Hub clients.
+    pub(crate) huggingface: Option<crate::HuggingFaceConfig>,
+    pub(crate) package_storage: Option<crate::packages::PackageStorageRoot>,
+    pub(crate) oci_token_key: [u8; 32],
     pub(crate) pipelines: crate::api::Pipelines,
     pub(crate) webhook_sender: Option<webhooks::Sender>,
     pub(crate) email: Option<email::Sender>,
@@ -109,6 +114,10 @@ impl Server {
     ) -> Self {
         let metrics = crate::metrics::Metrics::new().unwrap();
         let runtime = RemoteGitRuntime::new(Default::default(), Arc::new(metrics.clone())).unwrap();
+        let package_storage = Some(crate::packages::PackageStorageRoot::new(
+            transfer_admission.store().clone(),
+            "test".into(),
+        ));
         let local_staging = crate::local_disk::LocalStaging::for_test();
         #[cfg(feature = "provider-cdn")]
         let lfs_read_cache = lfs_read_cache(local_staging.test_cache_root(), 16 * 1024 * 1024);
@@ -130,6 +139,9 @@ impl Server {
             bulk_reads: Arc::new(Semaphore::new(BULK_READ_CAPACITY)),
             dataset_reads: Arc::new(Semaphore::new(DATASET_READ_CAPACITY)),
             dataset_requests: Semaphore::new(DATASET_REQUEST_CAPACITY),
+            hub_writes: crate::huggingface::WriteAdmission::new(
+                capacity::for_test().hub_write_budget_mib(),
+            ),
             dataset_projections: transfer_admission
                 .dataset_projections(crate::transfer_admission::DATASET_PROJECTION_CAPACITY),
             transfer_admission,
@@ -143,6 +155,9 @@ impl Server {
             receives: tokio_util::task::TaskTracker::new(),
             auth: None,
             s3: None,
+            huggingface: None,
+            package_storage,
+            oci_token_key: *blake3::hash(b"crab/test-oci-token-key/v1").as_bytes(),
             pipelines: Default::default(),
             webhook_sender: None,
             email: None,
@@ -441,6 +456,10 @@ pub async fn serve(config: Config) -> Result<()> {
         Some(s3) => Some(tokio::net::TcpListener::bind(s3.listen).await?),
         None => None,
     };
+    let mut huggingface_listener = match &config.huggingface {
+        Some(hub) => Some(tokio::net::TcpListener::bind(hub.listen).await?),
+        None => None,
+    };
     let internal_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let internal_address = internal_listener.local_addr()?;
     let peer_work = tokio_util::task::TaskTracker::new();
@@ -497,6 +516,16 @@ pub async fn serve(config: Config) -> Result<()> {
         config.cells.data_dir.join("lfs-read-cache"),
         budget.lfs_cache_bytes(),
     );
+    let package_storage = Some(crate::packages::PackageStorageRoot::new(
+        catalog.root().store.clone(),
+        catalog.root().prefix.clone(),
+    ));
+    let oci_token_key = auth
+        .as_ref()
+        .and_then(Authentication::credential_key)
+        .or(webhook_signing_key)
+        .map(|secret| blake3::derive_key("crab/oci-bearer-token/v1", &secret))
+        .unwrap_or_else(rand::random);
     let transfer_admission = storage::transfer_admission(&catalog);
     let dataset_projections =
         transfer_admission.dataset_projections(capacity.dataset_projection_slots());
@@ -530,6 +559,7 @@ pub async fn serve(config: Config) -> Result<()> {
         dataset_requests: Semaphore::new(DATASET_REQUEST_CAPACITY),
         transfer_admission,
         dataset_projections,
+        hub_writes: crate::huggingface::WriteAdmission::new(capacity.hub_write_budget_mib()),
         local_staging,
         #[cfg(feature = "provider-cdn")]
         lfs_read_cache,
@@ -540,6 +570,9 @@ pub async fn serve(config: Config) -> Result<()> {
         receives: tokio_util::task::TaskTracker::new(),
         auth,
         s3: config.s3.clone(),
+        huggingface: config.huggingface.clone(),
+        package_storage,
+        oci_token_key,
         pipelines,
         webhook_sender,
         email,
@@ -556,8 +589,15 @@ pub async fn serve(config: Config) -> Result<()> {
         .s3
         .as_ref()
         .map(|_| crate::s3::router(server.clone()));
-    let management = management::router(server.clone(), incoming)
-        .merge(http::owner::router(public_app.clone(), s3_app));
+    let huggingface_app = server
+        .huggingface
+        .as_ref()
+        .map(|_| crate::huggingface::router(server.clone(), public_app.clone()));
+    let management = management::router(server.clone(), incoming).merge(http::owner::router(
+        public_app.clone(),
+        s3_app,
+        huggingface_app.clone(),
+    ));
     let stopped = management_shutdown.clone();
     let mut management_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         axum::serve(
@@ -578,6 +618,8 @@ pub async fn serve(config: Config) -> Result<()> {
     let mut s3_gateway_ended = false;
     let mut s3: Option<tokio_util::task::AbortOnDropHandle<std::io::Result<()>>> = None;
     let mut s3_ended = false;
+    let mut huggingface: Option<tokio_util::task::AbortOnDropHandle<std::io::Result<()>>> = None;
+    let mut huggingface_ended = false;
     let mut background = tokio::task::JoinSet::new();
     let stop = cancellation.clone();
     let public = async move {
@@ -618,6 +660,16 @@ pub async fn serve(config: Config) -> Result<()> {
                   s3 = s3_listener.take().map(|listener| {
                       tokio_util::task::AbortOnDropHandle::new(tokio::spawn(crate::s3::serve(
                           server.clone(),
+                          listener,
+                          cancellation.clone().cancelled_owned(),
+                      )))
+                  });
+                  if server.huggingface.is_some() {
+                      background.spawn(crate::huggingface::sweep(server.clone()));
+                  }
+                  huggingface = huggingface_listener.take().zip(huggingface_app.clone()).map(|(listener, app)| {
+                      tokio_util::task::AbortOnDropHandle::new(tokio::spawn(crate::huggingface::serve(
+                          app,
                           listener,
                           cancellation.clone().cancelled_owned(),
                       )))
@@ -672,6 +724,15 @@ pub async fn serve(config: Config) -> Result<()> {
                       Err(error) => Err(error.into()),
                   };
               },
+              result = completion(&mut huggingface), if !huggingface_ended => {
+                  huggingface_ended = true;
+                  break match result {
+                      Ok(Ok(())) if cancellation.is_cancelled() && server.graceful_shutdown.load(Ordering::Acquire) => Ok(()),
+                      Ok(Ok(())) => Err(crate::Error::Config("Hugging Face listener stopped unexpectedly")),
+                      Ok(Err(error)) => Err(error.into()),
+                      Err(error) => Err(error.into()),
+                  };
+              },
               result = completion(&mut s3_gateway), if !s3_gateway_ended => {
                   s3_gateway_ended = true;
                   break match result {
@@ -683,8 +744,10 @@ pub async fn serve(config: Config) -> Result<()> {
               },
               result = node.finished() => {
                   node_ended = true;
-                  break result.map_err(crate::cells::Error::sdk).map_err(crate::Error::Cell)
-                      .and(Err(crate::Error::Config("Cellar stopped unexpectedly")));
+                  break match result {
+                      Ok(outcome) => Err(crate::Error::CellStopped(outcome)),
+                      Err(error) => Err(crate::cells::Error::sdk(error).into()),
+                  };
               },
               result = background.join_next(), if verified => {
                   break match result {
@@ -720,6 +783,14 @@ pub async fn serve(config: Config) -> Result<()> {
         // S3 writes publish through receives, so S3 drains before they close.
         let s3 = match s3 {
             Some(task) if !s3_ended => task
+                .await
+                .map_err(crate::Error::from)
+                .and_then(|result| result.map_err(Into::into)),
+            _ => Ok(()),
+        };
+        // Hub commits publish through receives too.
+        let huggingface = match huggingface {
+            Some(task) if !huggingface_ended => task
                 .await
                 .map_err(crate::Error::from)
                 .and_then(|result| result.map_err(Into::into)),
@@ -782,6 +853,7 @@ pub async fn serve(config: Config) -> Result<()> {
         let peers = transport.shutdown().await;
         public_result
             .and(s3)
+            .and(huggingface)
             .and(s3_gateway)
             .and(retention)
             .and(maintenance)

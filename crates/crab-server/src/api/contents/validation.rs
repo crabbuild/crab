@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn validate_input(input: &ChangeInput) -> Result<crab_remote_git::GitPath, Error> {
+pub(super) fn validate_input(input: &ChangeInput) -> Result<FileEdit, Error> {
     validate_branch(input.branch())?;
     let path = validate_path(input.path_hex())?;
     if input
@@ -14,13 +14,11 @@ pub(super) fn validate_input(input: &ChangeInput) -> Result<crab_remote_git::Git
         input.expected_head(),
         "Expected head must be a full SHA-1 commit ID",
     )?;
-    if let Some(expected_blob) = input.expected_blob() {
-        parse_oid(
-            expected_blob,
-            "Expected blob must be a full SHA-1 object ID",
-        )?;
-    }
-    Ok(path)
+    Ok(FileEdit {
+        path,
+        expected: expected_blob(input.expected_blob())?,
+        content: input.content().map(|text| text.as_bytes().to_vec()),
+    })
 }
 
 pub(super) fn validate_branch(branch: &str) -> Result<(), Error> {
@@ -77,16 +75,30 @@ pub(super) fn validate_path(path_hex: &str) -> Result<crab_remote_git::GitPath, 
     Ok(path)
 }
 
-#[derive(Default)]
-pub(super) struct UploadTree {
+pub(super) struct FileEdit {
+    pub(super) path: crab_remote_git::GitPath,
+    pub(super) expected: Option<ObjectId>,
     pub(super) content: Option<Vec<u8>>,
-    pub(super) children: BTreeMap<Vec<u8>, UploadTree>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum EditIdentity {
+    // Preserve existing upload digests for exact replay of create-only requests.
+    Create(String, u64, [u8; 32]),
+    Change(String, String, Option<(u64, [u8; 32])>),
 }
 
 pub(super) struct ValidatedUpload {
-    pub(super) tree: UploadTree,
+    pub(super) edits: Vec<FileEdit>,
     pub(super) paths_hex: Vec<String>,
-    pub(super) identities: Vec<(String, u64, [u8; 32])>,
+    pub(super) identities: Vec<EditIdentity>,
+}
+
+fn expected_blob(value: Option<&str>) -> Result<Option<ObjectId>, Error> {
+    value
+        .map(|oid| parse_oid(oid, "Expected blob must be a full SHA-1 object ID"))
+        .transpose()
 }
 
 pub(super) fn validate_upload(files: &[UploadFileInput]) -> Result<ValidatedUpload, Error> {
@@ -94,43 +106,58 @@ pub(super) fn validate_upload(files: &[UploadFileInput]) -> Result<ValidatedUplo
         return Err(Error::Input("Select 1–100 files to upload"));
     }
     let mut total = 0usize;
-    let mut tree = UploadTree::default();
+    let mut paths = crab_remote::objects::TreeEdits::default();
+    let mut edits = Vec::with_capacity(files.len());
     let mut paths_hex = Vec::with_capacity(files.len());
     let mut identities = Vec::with_capacity(files.len());
     for file in files {
         let path = validate_path(&file.path_hex)?;
-        let content = base64::engine::general_purpose::STANDARD
-            .decode(&file.content_base64)
-            .map_err(|_| Error::Input("Uploaded file content must be valid base64"))?;
-        if content.len() > MAX_CONTENT_BYTES {
+        let expected = expected_blob(file.expected_blob.as_deref())?;
+        let content = match (&file.content, &file.content_base64) {
+            (Some(_), Some(_)) => return Err(Error::Input("Use one content encoding per file")),
+            (Some(text), None) => Some(text.as_bytes().to_vec()),
+            (None, Some(data)) => Some(
+                base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .map_err(|_| Error::Input("Uploaded file content must be valid base64"))?,
+            ),
+            (None, None) => None,
+        };
+        let length = content.as_ref().map_or(0, Vec::len);
+        if length > MAX_CONTENT_BYTES {
             return Err(Error::Input(
                 "Each uploaded file must be 900 KiB or smaller",
             ));
         }
         total = total
-            .checked_add(content.len())
+            .checked_add(length)
             .filter(|total| *total <= MAX_UPLOAD_BYTES)
             .ok_or(Error::Input("Uploaded files must total 4 MiB or smaller"))?;
-        let mut node = &mut tree;
-        for component in path.components() {
-            if node.content.is_some() {
-                return Err(Error::Input("Uploaded file paths cannot overlap"));
+        paths
+            .insert(&path, None)
+            .map_err(|_| Error::Input("Uploaded file paths cannot overlap"))?;
+        let raw_path = file.path_hex.to_ascii_lowercase();
+        let replacement = content
+            .as_ref()
+            .map(|bytes| (bytes.len() as u64, *blake3::hash(bytes).as_bytes()));
+        identities.push(match (expected, replacement) {
+            (Some(oid), replacement) => {
+                EditIdentity::Change(raw_path.clone(), oid.to_string(), replacement)
             }
-            node = node.children.entry(component.to_vec()).or_default();
-        }
-        if node.content.is_some() || !node.children.is_empty() {
-            return Err(Error::Input("Uploaded file paths cannot overlap"));
-        }
-        identities.push((
-            file.path_hex.to_ascii_lowercase(),
-            content.len() as u64,
-            *blake3::hash(&content).as_bytes(),
-        ));
-        node.content = Some(content);
-        paths_hex.push(file.path_hex.to_ascii_lowercase());
+            (None, Some((length, digest))) => {
+                EditIdentity::Create(raw_path.clone(), length, digest)
+            }
+            (None, None) => return Err(Error::Input("New files require content")),
+        });
+        edits.push(FileEdit {
+            path,
+            expected,
+            content,
+        });
+        paths_hex.push(raw_path);
     }
     Ok(ValidatedUpload {
-        tree,
+        edits,
         paths_hex,
         identities,
     })

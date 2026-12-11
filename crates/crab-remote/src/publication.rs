@@ -11,13 +11,15 @@ use crab_coordination::{
     PushLockAcquireContext, RenewingPushLock,
 };
 use crab_storage::{Store, StoreLayout};
-use futures_util::future::join_all;
+use futures_util::{StreamExt, future::join_all, stream};
 use rand::Rng;
 use tokio_util::sync::CancellationToken;
 
 const WAIT_BACKOFF_BASE: Duration = Duration::from_millis(250);
 const WAIT_BACKOFF_CAP: Duration = Duration::from_secs(2);
 const SUCCESSOR_POLL_CAP: Duration = Duration::from_millis(250);
+// Ref lease claims or releases in flight; each one is an object-store round trip.
+const REF_LEASE_CONCURRENCY: usize = 32;
 
 /// Failure before publication lease admission completes.
 #[derive(Debug, thiserror::Error)]
@@ -83,23 +85,39 @@ pub struct PublicationLeases {
     fences: Vec<(GcFenceLease, GcFenceHeartbeat)>,
 }
 
-impl PublicationLeases {
+/// GC writer admission that a publication scope lends to its operation.
+///
+/// It shares the scope's global and repository claims. Only the scope renews
+/// and releases them, so a decision pinned through it cannot outlive the
+/// admission that protects it.
+pub struct GcWriters(Vec<GcFenceLease>);
+
+impl GcWriters {
     /// Persist recovery protection in both GC domains before committing a decision.
     pub async fn pin_publication(
         &self,
         pin: crab_coordination::PublicationPin,
     ) -> Result<(), Error> {
-        if self.fences.is_empty() {
+        if self.0.is_empty() {
             return Err(CoordinationError::Configuration {
                 key: pin.attempt.to_string(),
                 origin: "publication recovery requires GC writer admission".into(),
             }
             .into());
         }
-        for (lease, _) in &self.fences {
+        // Global first: recovery discovers repository pins through that copy.
+        for lease in &self.0 {
             lease.pin_publication(pin).await?;
         }
         Ok(())
+    }
+}
+
+impl PublicationLeases {
+    /// Return the GC writer admission held by this owner.
+    #[must_use]
+    pub fn gc_writers(&self) -> GcWriters {
+        GcWriters(self.fences.iter().map(|(lease, _)| lease.clone()).collect())
     }
 
     /// Return the number of owned ref or batch leases.
@@ -166,27 +184,16 @@ impl PublicationLeases {
             self.release().await;
             return Err(Error::Cancelled);
         }
-        let (global, repo) = tokio::join!(
-            GcFenceLease::acquire_writer(store.inner(), layout.global_prefix(), options.ttl),
-            GcFenceLease::acquire_writer(store.inner(), layout.repo_prefix(), options.ttl),
-        );
-        let fences = match (global, repo) {
-            (Ok(global), Ok(repo)) => [global, repo],
-            (Ok(global), Err(error)) => {
-                if let Err(release_error) = global.release().await {
-                    tracing::warn!(%release_error, "partial global GC fence release failed");
-                }
-                self.release().await;
-                return Err(error.into());
-            }
-            (Err(error), Ok(repo)) => {
-                if let Err(release_error) = repo.release().await {
-                    tracing::warn!(%release_error, "partial repository GC fence release failed");
-                }
-                self.release().await;
-                return Err(error.into());
-            }
-            (Err(error), Err(_)) => {
+        // Admission is all-or-none: a failed domain releases the other's slot.
+        let fences = match GcFenceLease::acquire_writers(
+            store.inner(),
+            [layout.global_prefix(), layout.repo_prefix()],
+            options.ttl,
+        )
+        .await
+        {
+            Ok(fences) => fences,
+            Err(error) => {
                 self.release().await;
                 return Err(error.into());
             }
@@ -242,10 +249,12 @@ impl PublicationLeases {
     }
 }
 
-async fn release_entries(mut entries: Vec<RefLeaseEntry>) {
-    while let Some(entry) = entries.pop() {
-        entry.lease.release().await;
-    }
+async fn release_entries(entries: Vec<RefLeaseEntry>) {
+    // Each release is an independent holder-checked write, so order carries no
+    // meaning. The bound keeps a many-ref release from bursting the store.
+    stream::iter(entries)
+        .for_each_concurrent(REF_LEASE_CONCURRENCY, |entry| entry.lease.release())
+        .await;
 }
 
 async fn release_lock_committed_by_visible_transaction(
@@ -287,9 +296,11 @@ fn wait_delay(attempt: u32, remaining: Duration, cap: Duration) -> Duration {
 
 /// Acquire sorted publication ref leases, including durable-holder recovery.
 ///
-/// An empty ref set acquires the batch resource. On contention this announces
-/// a successor and may release the holder only when a visible transaction binds
-/// that exact ref and holder. Partial admission is always released before retry.
+/// An empty ref set acquires the batch resource. Claims overlap in bounded
+/// windows, and the first failure in ref order decides each attempt. On
+/// contention this announces a successor and may release the holder only when a
+/// visible transaction binds that exact ref and holder. Partial admission is
+/// always released before retry.
 pub async fn acquire_ref_leases(
     store: &Store,
     layout: &StoreLayout<Store>,
@@ -302,97 +313,84 @@ pub async fn acquire_ref_leases(
     let mut attempt = 0;
     let mut checked_holders = HashSet::new();
     let mut announced_successor = false;
-    let mut context = PushLockAcquireContext::new(store.inner().clone());
+    // One context per overlapping claim keeps its lock path and backend clock
+    // sample across retries. Owned names keep a spawned publisher's future Send.
+    let mut targets = names
+        .iter()
+        .cloned()
+        .map(Some)
+        .chain(names.is_empty().then_some(None))
+        .map(|name| (name, PushLockAcquireContext::new(store.inner().clone())))
+        .collect::<Vec<_>>();
 
     loop {
-        let mut entries = Vec::with_capacity(names.len().max(1));
-        let mut retry = None;
-        let mut reclaimed = false;
-
-        for name in names
-            .iter()
-            .map(Some)
-            .chain(names.is_empty().then_some(None))
-        {
-            if cancel.is_cancelled() {
-                release_entries(entries).await;
-                return Err(Error::Cancelled);
-            }
-            let acquired = match name {
-                Some(name) => {
-                    context
-                        .acquire_ref(layout.repo_prefix(), name, options.ttl)
-                        .await
-                }
-                None => {
-                    context
-                        .acquire_internal(layout.repo_prefix(), BATCH_RESOURCE, options.ttl)
-                        .await
-                }
-            };
-            if let (Some(name), Err(CoordinationError::PushLockHeld { holder, .. })) =
-                (name, &acquired)
-            {
-                let key = (name.clone(), holder.clone());
-                if checked_holders.insert(key) {
-                    if !holder.is_empty()
-                        && PushLock::announce_ref_successor(
-                            store.inner(),
-                            layout.repo_prefix(),
-                            name,
+        // Overlap cannot deadlock: each attempt drains and releases every claim
+        // before it probes, backs off or returns. A claim in flight past the first
+        // failure can make an overlapping fail-fast writer lose its race as well.
+        let (entries, failure, complete) = {
+            let stopped = CancellationToken::new();
+            let mut claims = stream::iter(std::mem::take(&mut targets))
+                .map(|(name, mut context)| {
+                    let stopped = &stopped;
+                    async move {
+                        if cancel.is_cancelled() || stopped.is_cancelled() {
+                            return (name, context, Ok(None));
+                        }
+                        let claimed = match &name {
+                            Some(name) => {
+                                context
+                                    .acquire_ref(layout.repo_prefix(), name, options.ttl)
+                                    .await
+                            }
+                            None => {
+                                context
+                                    .acquire_internal(
+                                        layout.repo_prefix(),
+                                        BATCH_RESOURCE,
+                                        options.ttl,
+                                    )
+                                    .await
+                            }
+                        };
+                        if claimed.is_err() {
+                            stopped.cancel();
+                        }
+                        (name, context, claimed.map(Some))
+                    }
+                })
+                .buffered(REF_LEASE_CONCURRENCY);
+            let mut entries = Vec::with_capacity(names.len().max(1));
+            let mut failure = None;
+            let mut complete = true;
+            // Results arrive in ref order, so the first failure is the one a
+            // serial claim loop would have met.
+            while let Some((name, context, claimed)) = claims.next().await {
+                match claimed {
+                    Ok(Some(lock)) => {
+                        let path = lock.path().to_owned();
+                        let holder = lock.holder().to_owned();
+                        let lease = match options.renewal_interval {
+                            Some(interval) => RefLease::Renewing(
+                                RenewingPushLock::start_with_interval(lock, cancel, interval),
+                            ),
+                            None => RefLease::Fixed(lock),
+                        };
+                        entries.push(RefLeaseEntry {
+                            path,
                             holder,
-                        )
-                        .await
-                        .is_ok()
-                    {
-                        announced_successor = true;
+                            lease,
+                        });
                     }
-                    match release_lock_committed_by_visible_transaction(store, layout, name, holder)
-                        .await
-                    {
-                        Ok(true) => {
-                            tracing::info!(%name, %holder, "reclaimed ref lease after visible commit");
-                            reclaimed = true;
-                            break;
-                        }
-                        Ok(false) => {}
-                        Err(error) => {
-                            tracing::warn!(%name, %holder, %error, "could not verify committed ref lease holder")
-                        }
+                    Ok(None) => complete = false,
+                    Err(error) => {
+                        failure.get_or_insert((name.clone(), error));
                     }
                 }
+                targets.push((name, context));
             }
-            let lock = match acquired {
-                Ok(lock) => lock,
-                Err(error @ CoordinationError::PushLockHeld { .. }) if deadline.is_some() => {
-                    retry = Some(error);
-                    break;
-                }
-                Err(error) => {
-                    release_entries(entries).await;
-                    return Err(error.into());
-                }
-            };
-            let path = lock.path().to_owned();
-            let holder = lock.holder().to_owned();
-            let lease = match options.renewal_interval {
-                Some(interval) => RefLease::Renewing(RenewingPushLock::start_with_interval(
-                    lock, cancel, interval,
-                )),
-                None => RefLease::Fixed(lock),
-            };
-            entries.push(RefLeaseEntry {
-                path,
-                holder: holder.clone(),
-                lease,
-            });
-        }
-
-        if reclaimed {
-            release_entries(entries).await;
-            continue;
-        }
-        let Some(error) = retry else {
+            (entries, failure, complete)
+        };
+        if complete && failure.is_none() {
             let holders = names
                 .iter()
                 .zip(entries.iter())
@@ -403,9 +401,39 @@ pub async fn acquire_ref_leases(
                 holders,
                 fences: Vec::new(),
             });
-        };
+        }
         release_entries(entries).await;
-        let Some(deadline) = deadline else {
+        // Without a failed claim, only cancellation leaves claims unstarted.
+        let Some((name, error)) = failure else {
+            return Err(Error::Cancelled);
+        };
+        if let (Some(name), CoordinationError::PushLockHeld { holder, .. }) = (&name, &error)
+            && checked_holders.insert((name.clone(), holder.clone()))
+        {
+            if !holder.is_empty()
+                && PushLock::announce_ref_successor(
+                    store.inner(),
+                    layout.repo_prefix(),
+                    name,
+                    holder,
+                )
+                .await
+                .is_ok()
+            {
+                announced_successor = true;
+            }
+            match release_lock_committed_by_visible_transaction(store, layout, name, holder).await {
+                Ok(true) => {
+                    tracing::info!(%name, %holder, "reclaimed ref lease after visible commit");
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(%name, %holder, %error, "could not verify committed ref lease holder")
+                }
+            }
+        }
+        let (Some(deadline), CoordinationError::PushLockHeld { .. }) = (deadline, &error) else {
             return Err(error.into());
         };
         let now = Instant::now();
@@ -611,9 +639,11 @@ where
 /// Run publication under sorted ref leases and global then repository GC fences.
 ///
 /// Authorize before entering; hold any operation-identity lease outside this
-/// scope. The callback must preserve marker-attempt outcomes and check its token
-/// before publication. Await this future to completion even after cancellation;
-/// dropping it does not drain the operation or release its leases.
+/// scope. The operation receives the scope's GC writers: publication decisions
+/// pin through them instead of taking a second claim. The callback must preserve
+/// marker-attempt outcomes and check its token before publication. Await this
+/// future to completion even after cancellation; dropping it does not drain the
+/// operation or release its leases.
 pub async fn with_leases<T, E, F, Fut>(
     store: &Store,
     layout: &StoreLayout<Store>,
@@ -624,19 +654,22 @@ pub async fn with_leases<T, E, F, Fut>(
 ) -> Result<T, E>
 where
     E: From<Error>,
-    F: FnOnce(BTreeMap<String, String>, CancellationToken) -> Fut,
+    F: FnOnce(GcWriters, CancellationToken) -> Fut,
     Fut: Future<Output = Result<T, E>>,
 {
     let cancel = cancel.child_token();
     let leases = acquire_leases(store, layout, names, LeaseOptions::renewing(ttl), &cancel)
         .await
         .map_err(E::from)?;
-    let result = operation(leases.holders().clone(), cancel.clone()).await;
+    let result = operation(leases.gc_writers(), cancel.clone()).await;
     // The operation may have crossed its visibility boundary. Drain every
     // acquired resource without converting that recorded outcome to rejection.
     leases.release().await;
     result
 }
+
+#[cfg(test)]
+mod lease_tests;
 
 #[cfg(test)]
 mod tests {

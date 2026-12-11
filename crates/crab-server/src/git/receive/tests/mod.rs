@@ -430,7 +430,13 @@ async fn exercise(server: Arc<Server>, branch: &str) {
         .await
         .unwrap();
     repo.invalidate().await;
-    let indexing = reqwest::get(&attribution_url).await.unwrap();
+    // The browser's first page may wait for the repair this request starts;
+    // every other page reports indexing at once.
+    let indexing = reqwest::get(format!(
+        "http://127.0.0.1:{port}/api/repos/team/repo/tree-attribution?rev={first}&limit=99"
+    ))
+    .await
+    .unwrap();
     assert_eq!(indexing.status(), StatusCode::ACCEPTED);
     assert_eq!(indexing.headers()[reqwest::header::RETRY_AFTER], "2");
     let indexing: serde_json::Value =

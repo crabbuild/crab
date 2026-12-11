@@ -133,31 +133,9 @@ async fn branch_survives_source_deletion(
         panic!("borrowed ref publication must have a proven terminal outcome");
     };
     assert_eq!(transaction_id, expected_borrow);
-    let root = crab_write::capsule_protocol::open_root(&layout)
-        .await
-        .unwrap();
-    let (heads, active) =
-        crab_metadata::capsule_protocol::capture_ref_heads(&layout, root.record().root())
-            .await
-            .unwrap();
-    let head = heads
-        .iter()
-        .find(|head| head.ref_name() == borrowed)
-        .unwrap();
-    let capsule_pointer = &head.visible(&active).frontier()[0];
-    let (_, controls) =
-        crab_metadata::capsule_protocol::load_capsule_run_git_control(&layout, capsule_pointer)
-            .await
-            .unwrap();
-    let control = controls[0]
-        .materialize_visibility(layout.store())
-        .await
-        .unwrap();
-    let evidence = &control.visibility_delta().unwrap().unwrap().edits()[borrowed];
-    let added = evidence.added.iter().cloned().collect::<Vec<_>>();
     assert_eq!(
-        (evidence.replaces, &evidence.old_oid, &added),
-        (true, &None, &expected_objects),
+        committed_evidence(&layout, borrowed).await,
+        (true, None, expected_objects.clone()),
     );
     if !delete_before_commit {
         delete_source(&layout, directory.path(), tip, &expected_borrow).await;
@@ -293,4 +271,154 @@ async fn delete_source(
         panic!("source deletion must have a proven terminal outcome");
     };
     assert_eq!(transaction_id, expected_delete);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_branch_borrows_its_base_closure_instead_of_walking_history() {
+    let (layout, _) = layout().await;
+    let directory = tempfile::tempdir().unwrap();
+    git(directory.path(), &["init", "-b", "main"]);
+    for batch in 0..10 {
+        publish_batch(&layout, directory.path(), batch).await;
+    }
+    git(directory.path(), &["checkout", "-b", "feature"]);
+    std::fs::write(directory.path().join("feature.txt"), b"feature\n").unwrap();
+    git(directory.path(), &["add", "feature.txt"]);
+    git(directory.path(), &["commit", "-m", "feature"]);
+    publish(&layout, directory.path(), "refs/heads/feature").await;
+    assert_eq!(
+        committed_evidence(&layout, "refs/heads/feature").await,
+        (
+            true,
+            None,
+            objects(directory.path(), &["refs/heads/feature"])
+        ),
+        "a new branch records its exact closure",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn moved_tag_extends_its_own_closure_instead_of_walking_history() {
+    let (layout, _) = layout().await;
+    let directory = tempfile::tempdir().unwrap();
+    git(directory.path(), &["init", "-b", "main"]);
+    for batch in 0..10 {
+        publish_batch(&layout, directory.path(), batch).await;
+        if batch == 7 {
+            publish(&layout, directory.path(), "refs/tags/v1").await;
+        }
+    }
+    // No ref points at the new target, so only the tag's own old tip spares
+    // a whole-history walk.
+    git(directory.path(), &["checkout", "--detach", "main~10"]);
+    publish(&layout, directory.path(), "refs/tags/v1").await;
+    let old = String::from_utf8(git(directory.path(), &["rev-parse", "main~20"])).unwrap();
+    assert_eq!(
+        committed_evidence(&layout, "refs/tags/v1").await,
+        (
+            false,
+            Some(old.trim().to_owned()),
+            objects(directory.path(), &["HEAD", "^main~20"]),
+        ),
+        "a moved tag records only the objects it newly reaches",
+    );
+}
+
+/// Commits one file in each of ten directories, then publishes `main`.
+///
+/// Walking ten batches exceeds the helper's 1024-step graph budget; walking
+/// one does not.
+async fn publish_batch(
+    layout: &crab_storage::StoreLayout<crab_storage::Store>,
+    directory: &std::path::Path,
+    batch: usize,
+) {
+    for file in 0..10 {
+        let path = format!("d{file}/f{batch}");
+        std::fs::create_dir_all(directory.join(format!("d{file}"))).unwrap();
+        std::fs::write(directory.join(&path), format!("{batch}.{file}\n")).unwrap();
+        // Stage only this file; `publish` leaves `incoming.pack` in the checkout.
+        git(directory, &["add", &path]);
+        git(
+            directory,
+            &["commit", "-m", &format!("history {batch}.{file}")],
+        );
+    }
+    publish(layout, directory, "refs/heads/main").await;
+}
+
+/// Sorted IDs of the objects `git rev-list --objects` lists for `revisions`.
+fn objects(directory: &std::path::Path, revisions: &[&str]) -> Vec<String> {
+    let mut args = vec!["rev-list", "--objects", "--no-object-names"];
+    args.extend_from_slice(revisions);
+    let mut objects = String::from_utf8(git(directory, &args))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    objects.sort_unstable();
+    objects
+}
+
+/// Publishes the checkout's `HEAD` to `name` and requires a committed outcome.
+async fn publish(
+    layout: &crab_storage::StoreLayout<crab_storage::Store>,
+    directory: &std::path::Path,
+    name: &str,
+) {
+    let cancel = CancellationToken::new();
+    let tip = String::from_utf8(git(directory, &["rev-parse", "HEAD"])).unwrap();
+    let tip = gix_hash::ObjectId::from_hex(tip.trim().as_bytes()).unwrap();
+    let (prepared, view, runtime, leases) =
+        prepare_update(layout, directory, None, name, Some(tip)).await;
+    let artifacts = prepared
+        .upload_capsule(&view, proof_limits(), &cancel)
+        .await
+        .unwrap();
+    let committed = artifacts
+        .commit(None, std::time::Duration::from_secs(60), &cancel)
+        .await;
+    leases.release_after_commit().await;
+    runtime.shutdown().await;
+    assert!(matches!(
+        committed.unwrap(),
+        crab_remote::prepare::CapsuleCommitOutcome::Committed { .. }
+    ));
+}
+
+/// Visibility evidence that `name`'s latest committed capsule recorded for it.
+async fn committed_evidence(
+    layout: &crab_storage::StoreLayout<crab_storage::Store>,
+    name: &str,
+) -> (bool, Option<String>, Vec<String>) {
+    let root = crab_write::capsule_protocol::open_root(layout)
+        .await
+        .unwrap();
+    let (heads, active) =
+        crab_metadata::capsule_protocol::capture_ref_heads(layout, root.record().root())
+            .await
+            .unwrap();
+    let head = heads.iter().find(|head| head.ref_name() == name).unwrap();
+    let state = head.visible(&active);
+    // The newest run ends with the ref's last transaction; the ref's earlier
+    // capsules can be coalesced into the same run.
+    let (_, controls) = crab_metadata::capsule_protocol::load_capsule_run_git_control(
+        layout,
+        state.frontier().last().unwrap(),
+    )
+    .await
+    .unwrap();
+    let control = controls
+        .iter()
+        .find(|control| Some(control.transaction_id()) == state.transaction_id())
+        .unwrap()
+        .materialize_visibility(layout.store())
+        .await
+        .unwrap();
+    let evidence = &control.visibility_delta().unwrap().unwrap().edits()[name];
+    (
+        evidence.replaces,
+        evidence.old_oid.clone(),
+        evidence.added.iter().cloned().collect(),
+    )
 }

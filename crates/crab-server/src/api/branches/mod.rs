@@ -364,7 +364,7 @@ async fn remove(
         return Err(Error::Permission);
     }
     let (branch, expected) = input.parse()?;
-    match receive::delete_branch(
+    match receive::delete_reference(
         Arc::clone(&server),
         principal,
         (owner, name),

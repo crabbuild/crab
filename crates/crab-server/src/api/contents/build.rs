@@ -1,6 +1,6 @@
 use super::*;
-use crab_remote::objects::{encode_tree, read_tree};
-use gix_object::{bstr::BString, tree};
+use crab_remote::objects::TreeEdits;
+use gix_object::tree;
 
 pub(super) struct BuiltCommit {
     pub(super) oid: ObjectId,
@@ -67,158 +67,63 @@ pub(super) async fn build_commit(
     repository: &crab_remote_git::RemoteGitRepository,
     operation: &crab_remote_git::OperationContext,
     parent: ObjectId,
-    path: &crab_remote_git::GitPath,
-    input: &ChangeInput,
+    files: &[FileEdit],
     actor: &commands::Author,
     seconds: u64,
+    message: &str,
 ) -> Result<BuildOutcome, BuildError> {
+    use crab_remote_git::{EntryKind, EntryMode};
+
     let snapshot = repository
         .snapshot(&crab_remote_git::Revision::Commit(parent), operation)
         .await?;
-    let existing = match snapshot.entry(path, operation).await {
-        Ok(entry) => entry,
-        Err(crab_remote_git::Error::PathComponentNotTree { .. }) => {
-            return Ok(BuildOutcome::NotDirectory);
-        }
-        Err(error) => return Err(error.into()),
-    };
-    match (input, &existing) {
-        (ChangeInput::Create(_), Some(_)) => return Ok(BuildOutcome::Exists),
-        (ChangeInput::Create(_), None) => {}
-        (ChangeInput::Upload(_), _) => return Ok(BuildOutcome::Unsupported),
-        (ChangeInput::Update(_) | ChangeInput::Delete(_), None) => {
-            return Ok(BuildOutcome::Missing);
-        }
-        (ChangeInput::Update(_) | ChangeInput::Delete(_), Some(entry))
-            if entry.kind != crab_remote_git::EntryKind::Blob =>
-        {
-            return Ok(BuildOutcome::Unsupported);
-        }
-        (ChangeInput::Update(_) | ChangeInput::Delete(_), Some(entry)) => {
-            let expected = ObjectId::from_hex(input.expected_blob().unwrap_or_default().as_bytes())
-                .map_err(|_| crab_remote_git::Error::InternalInvariant {
-                    invariant: "validated browser mutation had an invalid expected blob",
-                })?;
-            if entry.oid != expected {
+    let mut objects = Vec::new();
+    let mut edits = TreeEdits::default();
+    for file in files {
+        let existing = match snapshot.entry(&file.path, operation).await {
+            Ok(entry) => entry,
+            Err(crab_remote_git::Error::PathComponentNotTree { .. }) => {
+                return Ok(BuildOutcome::NotDirectory);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        match (file.expected, &existing) {
+            (None, Some(_)) => return Ok(BuildOutcome::Exists),
+            (Some(_), None) => return Ok(BuildOutcome::Missing),
+            (Some(_), Some(entry)) if entry.kind != EntryKind::Blob => {
+                return Ok(BuildOutcome::Unsupported);
+            }
+            (Some(expected), Some(entry)) if entry.oid != expected => {
                 return Ok(BuildOutcome::FileChanged);
             }
+            _ => {}
         }
-    }
-    let mut objects = Vec::new();
-    let replacement = match input.content() {
-        Some(content) => {
-            let bytes = content.as_bytes().to_vec();
-            let oid = object_id(Kind::Blob, &bytes)?;
+        let replacement = if let Some(content) = &file.content {
+            let oid = object_id(Kind::Blob, content)?;
             if existing.as_ref().is_some_and(|entry| entry.oid == oid) {
                 return Ok(BuildOutcome::Unchanged);
             }
             let mode = if existing
                 .as_ref()
-                .is_some_and(|entry| entry.mode == crab_remote_git::EntryMode::Executable)
+                .is_some_and(|entry| entry.mode == EntryMode::Executable)
             {
                 tree::EntryKind::BlobExecutable
             } else {
                 tree::EntryKind::Blob
             };
-            objects.push((Kind::Blob, bytes));
+            objects.push((Kind::Blob, content.clone()));
             Some((mode.into(), oid))
-        }
-        None => None,
-    };
-    let mut edits = crab_remote::objects::TreeEdits::default();
-    edits.insert(path, replacement)?;
+        } else {
+            None
+        };
+        edits.insert(&file.path, replacement)?;
+    }
+    // Every precondition is checked against the same parent before publishing.
     let tree_oid = edits
         .apply(operation, snapshot.root_tree_oid(), &mut objects)
         .await?;
-    let commit = frozen_commit(tree_oid, parent, actor, input.message().trim(), seconds)?;
+    let commit = frozen_commit(tree_oid, parent, actor, message, seconds)?;
     let oid = object_id(Kind::Commit, &commit)?;
     objects.push((Kind::Commit, commit));
     Ok(BuildOutcome::Committed(BuiltCommit { oid, objects }))
-}
-
-pub(super) async fn build_upload_commit(
-    repository: &crab_remote_git::RemoteGitRepository,
-    operation: &crab_remote_git::OperationContext,
-    parent: ObjectId,
-    upload: &UploadTree,
-    actor: &commands::Author,
-    seconds: u64,
-    message: &str,
-) -> Result<BuildOutcome, BuildError> {
-    let snapshot = repository
-        .snapshot(&crab_remote_git::Revision::Commit(parent), operation)
-        .await?;
-    let mut objects = Vec::new();
-    let root = match build_upload_tree(
-        operation,
-        Some(snapshot.root_tree_oid()),
-        upload,
-        &mut objects,
-    )
-    .await?
-    {
-        UploadTreeOutcome::Built(oid) => oid,
-        UploadTreeOutcome::Exists => return Ok(BuildOutcome::Exists),
-        UploadTreeOutcome::NotDirectory => return Ok(BuildOutcome::NotDirectory),
-    };
-    let commit = frozen_commit(root, parent, actor, message, seconds)?;
-    let oid = object_id(Kind::Commit, &commit)?;
-    objects.push((Kind::Commit, commit));
-    Ok(BuildOutcome::Committed(BuiltCommit { oid, objects }))
-}
-
-enum UploadTreeOutcome {
-    Built(ObjectId),
-    Exists,
-    NotDirectory,
-}
-
-fn build_upload_tree<'a>(
-    operation: &'a crab_remote_git::OperationContext,
-    current: Option<ObjectId>,
-    upload: &'a UploadTree,
-    objects: &'a mut Vec<(Kind, Vec<u8>)>,
-) -> futures_util::future::BoxFuture<'a, Result<UploadTreeOutcome, BuildError>> {
-    Box::pin(async move {
-        let mut entries = match current {
-            Some(oid) => read_tree(operation, oid).await?,
-            None => Vec::new(),
-        };
-        for (name, child) in &upload.children {
-            let position = entries
-                .iter()
-                .position(|entry| entry.filename.as_slice() == name);
-            if let Some(content) = &child.content {
-                if position.is_some() {
-                    return Ok(UploadTreeOutcome::Exists);
-                }
-                let oid = object_id(Kind::Blob, content)?;
-                objects.push((Kind::Blob, content.clone()));
-                entries.push(tree::Entry {
-                    mode: tree::EntryKind::Blob.into(),
-                    filename: BString::from(name.clone()),
-                    oid,
-                });
-                continue;
-            }
-            let existing = match position {
-                Some(position) if entries[position].mode.is_tree() => Some(entries[position].oid),
-                Some(_) => return Ok(UploadTreeOutcome::NotDirectory),
-                None => None,
-            };
-            let oid = match build_upload_tree(operation, existing, child, objects).await? {
-                UploadTreeOutcome::Built(oid) => oid,
-                outcome => return Ok(outcome),
-            };
-            match position {
-                Some(position) => entries[position].oid = oid,
-                None => entries.push(tree::Entry {
-                    mode: tree::EntryKind::Tree.into(),
-                    filename: BString::from(name.clone()),
-                    oid,
-                }),
-            }
-        }
-        Ok(UploadTreeOutcome::Built(encode_tree(entries, objects)?))
-    })
 }

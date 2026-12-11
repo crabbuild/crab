@@ -49,14 +49,14 @@ const CACHE_METADATA_BYTES: u64 = 8 * 1024 * 1024;
 const RETAINED_PROJECTIONS: usize = 8;
 const PROJECTION_REUSE_WINDOW: Duration = Duration::from_secs(10);
 
-pub(super) struct Capture {
+pub(crate) struct Capture {
     admission: ReadRetentionCapture,
     repository: GcReadBarrier,
     global: GcReadBarrier,
 }
 
 impl Capture {
-    pub(super) async fn observe(
+    pub(crate) async fn observe(
         server: &Server,
         layout: &StoreLayout<Store>,
     ) -> Result<Self, ReadError> {
@@ -78,7 +78,7 @@ impl Capture {
         Ok(())
     }
 
-    async fn retain(
+    pub(crate) async fn retain(
         self,
         layout: &StoreLayout<Store>,
         view: &CapsuleRepositoryView,
@@ -280,7 +280,7 @@ impl From<transfer_admission::Error> for ProjectionOpenError {
 }
 
 impl ProjectedRead {
-    // Reuse needs the state digest from this request's origin-revalidated view.
+    // Reuse needs the state digest of the origin view this request pinned.
     // Each reader still holds its own permit and authorizes its own pointer.
     pub(in crate::api) async fn open(
         server: &Server,

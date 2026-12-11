@@ -61,21 +61,7 @@ impl GitPath {
 
     /// Append one raw tree-entry name.
     pub fn join(&self, component: &[u8]) -> Result<Self> {
-        if component.is_empty() {
-            return Err(Error::InvalidPath {
-                reason: PathError::EmptyComponent,
-            });
-        }
-        if component.contains(&0) {
-            return Err(Error::InvalidPath {
-                reason: PathError::Nul,
-            });
-        }
-        if component.contains(&b'/') {
-            return Err(Error::InvalidPath {
-                reason: PathError::SlashInComponent,
-            });
-        }
+        Self::validate_component(component)?;
 
         let separator = usize::from(!self.0.is_empty());
         let capacity = self
@@ -101,6 +87,25 @@ impl GitPath {
         }
         bytes.extend_from_slice(component);
         Ok(Self(Bytes::from(bytes)))
+    }
+
+    pub(crate) fn validate_component(component: &[u8]) -> Result<()> {
+        if component.is_empty() {
+            return Err(Error::InvalidPath {
+                reason: PathError::EmptyComponent,
+            });
+        }
+        if component.contains(&0) {
+            return Err(Error::InvalidPath {
+                reason: PathError::Nul,
+            });
+        }
+        if component.contains(&b'/') {
+            return Err(Error::InvalidPath {
+                reason: PathError::SlashInComponent,
+            });
+        }
+        Ok(())
     }
 }
 

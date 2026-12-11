@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::git::{HistoryBuilder, Item};
 use crab_metadata::capsule_protocol::{BrowseIndexes, load_browse_indexes};
 use crab_remote_git::OperationKind;
 
@@ -155,6 +156,7 @@ async fn projected_attribution_survives_force_push_rewind_with_retained_graph_re
                 identity: repo.identity.clone(),
                 runtime: Arc::clone(&server.runtime),
                 options: server.options,
+                probes: repo.browse_probes.clone(),
             }),
         )
         .await;
@@ -229,6 +231,124 @@ async fn projected_attribution_survives_force_push_rewind_with_retained_graph_re
     );
 }
 
+/// Rows the projection builder has submitted for path-state layers.
+fn projected_layer_rows(server: &Server) -> u64 {
+    server
+        .metrics
+        .render(crate::metrics::RuntimeSnapshot::default())
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix(r#"crab_git_projection_batch_rows_total{kind="layers"} "#)
+        })
+        .map_or(0, |rows| rows.parse().unwrap())
+}
+
+#[tokio::test]
+async fn push_projects_only_the_path_state_layer_it_appended() {
+    let server = fixture().await;
+    let repo = repository(&server);
+    let (history, _) = crate::tests::git::merge_history_with_nested_tag();
+    let mut root = crab_write::capsule_protocol::open_root(&repo.layout)
+        .await
+        .unwrap();
+    let mut old = None;
+    let mut sent = Vec::new();
+    // The second commit keeps the first tree, so its only edge points into the
+    // first push's layer, which the second epoch must share rather than resend.
+    for index in [0, 1] {
+        let published = publish_next(
+            &repo,
+            root,
+            old,
+            history.oids[index].clone(),
+            (index == 0).then(|| history.pack.clone()),
+        )
+        .await;
+        root = published.0;
+        old = Some(published.1);
+        let before = projected_layer_rows(&server);
+        let result = crate::repository::maintenance::run(
+            repo.layout.clone(),
+            Arc::clone(&server.maintenance_admission),
+            None,
+            server.cancellation.clone(),
+            crate::repository::maintenance::Pass::BackgroundMaintenance,
+            Some(crate::repository::maintenance::ProjectionContext {
+                repository_id: repo.id,
+                client: server.cells.as_ref().map(|router| (**router).clone()),
+                metrics: server.metrics.clone(),
+                identity: repo.identity.clone(),
+                runtime: Arc::clone(&server.runtime),
+                options: server.options,
+                probes: repo.browse_probes.clone(),
+            }),
+        )
+        .await;
+        if !matches!(result, Ok(Some(_))) {
+            close(&server).await;
+            panic!("projection did not promote after publishing commit {index}: {result:?}");
+        }
+        sent.push(projected_layer_rows(&server) - before);
+    }
+    let indexes = load_browse_indexes(&repo.layout).await.unwrap().unwrap();
+    let graph = crab_metadata::split_commit_graph::load_split_commit_graph(
+        &repo.store,
+        &repo.layout,
+        indexes.commit_graph_hash(),
+        server.options.object_limits().max_commit_graph_bytes,
+    )
+    .await
+    .unwrap();
+    let reader = crab_metadata::path_state::PathStateReader::load(
+        &repo.store,
+        &repo.layout,
+        indexes.path_state_hash().unwrap(),
+        crab_metadata::split_commit_graph::CommitGraphView::Materialized(&graph),
+        server.options.object_limits().max_path_state_bytes,
+    )
+    .await
+    .unwrap();
+    let mut layers = Vec::new();
+    for layer in 0..reader.descriptor().layers.len() {
+        let mut scan = reader.scan(&repo.store, &graph, layer..layer + 1).unwrap();
+        let mut rows = 0;
+        while scan.next().await.unwrap().is_some() {
+            rows += 1;
+        }
+        layers.push(rows);
+    }
+    repo.invalidate().await;
+    let response = router(Arc::clone(&server))
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/repos/team/repo/tree-attribution?rev={}&limit=100",
+                    history.oids[1]
+                ))
+                .header("host", "localhost:8788")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    close(&server).await;
+    let owners = value["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["last_commit"]["oid"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        (sent, owners),
+        (layers, vec![history.oids[0].clone()]),
+        "{value}"
+    );
+}
+
 #[tokio::test]
 async fn capsule_merge_and_nested_tag_preserve_graph_and_first_parent_attribution() {
     let mut server = fixture_without_cells().await;
@@ -277,6 +397,7 @@ async fn capsule_merge_and_nested_tag_preserve_graph_and_first_parent_attributio
         Arc::clone(&server.runtime),
         server.options,
         2 * 1024 * 1024 * 1024,
+        None,
         &CancellationToken::new(),
     )
     .await
@@ -324,6 +445,105 @@ async fn capsule_merge_and_nested_tag_preserve_graph_and_first_parent_attributio
 }
 
 #[tokio::test]
+async fn type_replacement_reads_only_the_new_directory() {
+    const FILE: u32 = 0o100644;
+    // Each commit's changes fit this entry budget but the final snapshot does
+    // not, so listing all of it for the type change would fail the build.
+    let mut server = fixture_without_cells().await;
+    Arc::get_mut(&mut server).unwrap().options = RepositoryOptions::new(
+        server.options.object_limits(),
+        crab_remote_git::OperationLimits {
+            max_entries: 64,
+            ..server.options.operation_limits()
+        },
+    )
+    .unwrap();
+    let names = (0..96)
+        .map(|index| format!("f{index:02}").into_bytes())
+        .collect::<Vec<_>>();
+    let files = names
+        .iter()
+        .map(|name| (name.as_slice(), Item::File(FILE, name.as_slice())))
+        .collect::<Vec<_>>();
+    let nested = [(b"y".as_slice(), Item::File(FILE, b"y"))];
+    let replacement = [
+        (b"deep".as_slice(), Item::Tree(&nested)),
+        (b"z".as_slice(), Item::File(FILE, b"z")),
+    ];
+    let file = (b"type".as_slice(), Item::File(FILE, b"type"));
+    let mut git = HistoryBuilder::new();
+    let tree = git.tree(&[(b"big".as_slice(), Item::Tree(&files[..48])), file]);
+    let root = git.commit(&tree, &[], "root");
+    let tree = git.tree(&[(b"big".as_slice(), Item::Tree(&files)), file]);
+    let grown = git.commit(&tree, &[&root], "grow");
+    let tree = git.tree(&[
+        (b"big".as_slice(), Item::Tree(&files)),
+        (b"type".as_slice(), Item::Tree(&replacement)),
+    ]);
+    let head = git.commit(&tree, &[&grown], "replace");
+    let history = git.finish();
+    let repo = repository(&server);
+    let base = crab_write::capsule_protocol::open_root(&repo.layout)
+        .await
+        .unwrap();
+    publish_next(&repo, base, None, head.clone(), Some(history.pack)).await;
+    crab_remote::browse_indexes::ensure(
+        &repo.layout,
+        &repo.identity,
+        Arc::clone(&server.runtime),
+        server.options,
+        2 * 1024 * 1024 * 1024,
+        None,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let indexes = load_browse_indexes(&repo.layout).await.unwrap().unwrap();
+    let graph = crab_metadata::split_commit_graph::load_split_commit_graph(
+        &repo.store,
+        &repo.layout,
+        indexes.commit_graph_hash(),
+        server.options.object_limits().max_commit_graph_bytes,
+    )
+    .await
+    .unwrap();
+    let paths = crab_metadata::path_state::load_path_state(
+        &repo.store,
+        &repo.layout,
+        indexes.path_state_hash().unwrap(),
+        &graph,
+        server.options.object_limits().max_path_state_bytes,
+    )
+    .await
+    .unwrap();
+    let head: [u8; 20] = gix_hash::ObjectId::from_hex(head.as_bytes())
+        .unwrap()
+        .as_bytes()
+        .try_into()
+        .unwrap();
+    let latest = paths.latest(
+        &graph,
+        &head,
+        &[
+            b"type/z",
+            b"type/deep",
+            b"type/deep/y",
+            b"big/f00",
+            b"big/f95",
+        ],
+    );
+    close(&server).await;
+    assert_eq!(
+        latest
+            .unwrap()
+            .iter()
+            .map(|summary| String::from_utf8_lossy(&summary.message).into_owned())
+            .collect::<Vec<_>>(),
+        ["replace", "replace", "replace", "root", "grow"]
+    );
+}
+
+#[tokio::test]
 async fn graph_publication_survives_failed_attribution_and_reader_restart() {
     let server = fixture_without_cells().await;
     let counting = {
@@ -367,6 +587,7 @@ async fn graph_publication_survives_failed_attribution_and_reader_restart() {
         Arc::clone(&first_runtime),
         server.options,
         2 * 1024 * 1024 * 1024,
+        None,
         &CancellationToken::new(),
     )
     .await;
@@ -436,6 +657,7 @@ async fn graph_publication_survives_failed_attribution_and_reader_restart() {
         Arc::clone(&server.runtime),
         server.options,
         2 * 1024 * 1024 * 1024,
+        None,
         &CancellationToken::new(),
     )
     .await
@@ -487,6 +709,7 @@ async fn reusable_complete_prefix_repairs_a_corrupt_successor_checkpoint() {
         Arc::clone(&server.runtime),
         server.options,
         2 * 1024 * 1024 * 1024,
+        None,
         &CancellationToken::new(),
     )
     .await
@@ -529,6 +752,7 @@ async fn reusable_complete_prefix_repairs_a_corrupt_successor_checkpoint() {
         Arc::clone(&server.runtime),
         server.options,
         2 * 1024 * 1024 * 1024,
+        None,
         &CancellationToken::new(),
     )
     .await;
@@ -563,6 +787,7 @@ async fn retired_attribution_semantics_rebuild_completion_and_checkpoint() {
                 Arc::clone(&server.runtime),
                 server.options,
                 2 * 1024 * 1024 * 1024,
+                None,
                 &server.cancellation,
             )
         };
@@ -676,6 +901,7 @@ async fn attribution_restart_reuses_the_verified_thirty_two_commit_checkpoint() 
         Arc::clone(&server.runtime),
         server.options,
         2 * 1024 * 1024 * 1024,
+        None,
         &CancellationToken::new(),
     )
     .await
@@ -734,9 +960,9 @@ async fn attribution_restart_reuses_the_verified_thirty_two_commit_checkpoint() 
     .unwrap();
     runtime.shutdown().await;
     close(&server).await;
-    // One graph attachment, then comparisons for the remaining 32 commits.
+    // One prefetch and two comparison groups cover the remaining 32 commits.
     // Byte-identical completion and the operation count prove prefix reuse.
-    assert_eq!((resumed, metrics.0.load(Ordering::Relaxed)), (complete, 33));
+    assert_eq!((resumed, metrics.0.load(Ordering::Relaxed)), (complete, 3));
 }
 
 #[tokio::test]
@@ -793,6 +1019,7 @@ async fn superseded_partial_graph_does_not_authorize_retained_history() {
         Arc::clone(&server.runtime),
         server.options,
         2 * 1024 * 1024 * 1024,
+        None,
         &CancellationToken::new(),
     )
     .await
@@ -847,6 +1074,7 @@ async fn unchanged_projection_probe_reuses_its_verified_descriptor() {
             Arc::clone(&server.runtime),
             server.options,
             2 * 1024 * 1024 * 1024,
+            None,
             &CancellationToken::new(),
         )
         .await
@@ -951,6 +1179,57 @@ async fn queued_revalidation_shares_only_probes_started_after_the_request() {
     close(&server).await;
 }
 
+#[tokio::test]
+async fn same_state_index_publication_reuses_the_captured_view() {
+    let counting = Arc::new(BrowseFaultStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let server = fixture_with_store(Store::new(counting.clone())).await;
+    let repo = repository(&server);
+    let history = git_history(1);
+    let root = crab_write::capsule_protocol::open_root(&repo.layout)
+        .await
+        .unwrap();
+    publish_next(
+        &repo,
+        root,
+        None,
+        history.oids[0].clone(),
+        Some(history.pack),
+    )
+    .await;
+    let cancel = &server.cancellation;
+    repo.open(&server, cancel).await.unwrap();
+    crab_remote::browse_indexes::ensure(
+        &repo.layout,
+        &repo.identity,
+        Arc::clone(&server.runtime),
+        server.options,
+        2 * 1024 * 1024 * 1024,
+        None,
+        cancel,
+    )
+    .await
+    .unwrap();
+    repo.pinned.lock().await.as_mut().unwrap().checked =
+        Some(Instant::now() - Duration::from_secs(3));
+    counting.reset();
+
+    let current = repo.open(&server, cancel).await.unwrap();
+
+    // Complete indexes end same-state publication, so the view is released.
+    let released = repo.pinned.lock().await.as_ref().unwrap().view.is_none();
+    assert_eq!(
+        (
+            current.git.commit_graph_available(),
+            counting.body_reads_containing("v2/capsules/"),
+            released,
+        ),
+        (true, 0, true)
+    );
+    close(&server).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn source_probe_cancels_a_pending_cold_control_read() {
     let server = fixture_without_cells().await;
@@ -989,53 +1268,78 @@ async fn source_probe_cancels_a_pending_cold_control_read() {
 }
 
 #[derive(Debug)]
-struct BrowseFaultStore {
+pub(super) struct BrowseFaultStore {
     inner: Arc<dyn object_store::ObjectStore>,
     body_reads: AtomicUsize,
+    read_paths: std::sync::Mutex<Vec<String>>,
     lists: AtomicUsize,
     blocked: std::sync::Mutex<std::collections::BTreeSet<String>>,
     parked: std::sync::Mutex<Option<(String, Arc<tokio::sync::Notify>)>>,
     resume: tokio::sync::Notify,
+    parked_writes: std::sync::Mutex<Option<(String, Arc<tokio::sync::Notify>)>>,
+    resume_writes: tokio::sync::Notify,
 }
 
 impl BrowseFaultStore {
-    fn new(inner: Arc<dyn object_store::ObjectStore>) -> Self {
+    pub(super) fn new(inner: Arc<dyn object_store::ObjectStore>) -> Self {
         Self {
             inner,
             body_reads: AtomicUsize::new(0),
+            read_paths: Default::default(),
             lists: AtomicUsize::new(0),
             blocked: Default::default(),
             parked: Default::default(),
             resume: tokio::sync::Notify::new(),
+            parked_writes: Default::default(),
+            resume_writes: tokio::sync::Notify::new(),
         }
     }
 
-    fn block_body_reads_for(&self, path: &ObjectPath) {
+    /// Holds the next write whose path contains `needle` until `resume_writes`;
+    /// the returned signal fires once it is held.
+    pub(super) fn park_writes_containing(&self, needle: &str) -> Arc<tokio::sync::Notify> {
+        let started = Arc::new(tokio::sync::Notify::new());
+        *self.parked_writes.lock().unwrap() = Some((needle.to_owned(), Arc::clone(&started)));
+        started
+    }
+
+    pub(super) fn resume_writes(&self) {
+        self.parked_writes.lock().unwrap().take();
+        self.resume_writes.notify_one();
+    }
+
+    pub(super) fn block_body_reads_for(&self, path: &ObjectPath) {
         self.blocked.lock().unwrap().insert(path.to_string());
     }
 
-    fn unblock_body_reads_for(&self, path: &ObjectPath) {
+    pub(super) fn unblock_body_reads_for(&self, path: &ObjectPath) {
         self.blocked.lock().unwrap().remove(path.as_ref());
     }
 
-    fn park_body_reads_for(&self, path: &ObjectPath) -> Arc<tokio::sync::Notify> {
+    pub(super) fn park_body_reads_for(&self, path: &ObjectPath) -> Arc<tokio::sync::Notify> {
         let started = Arc::new(tokio::sync::Notify::new());
         *self.parked.lock().unwrap() = Some((path.to_string(), Arc::clone(&started)));
         started
     }
 
-    fn resume_body_reads(&self) {
+    pub(super) fn resume_body_reads(&self) {
         self.parked.lock().unwrap().take();
         self.resume.notify_one();
     }
 
-    fn reset(&self) {
+    pub(super) fn reset(&self) {
         self.body_reads.store(0, Ordering::Relaxed);
+        self.read_paths.lock().unwrap().clear();
         self.lists.store(0, Ordering::Relaxed);
     }
 
     fn body_requests(&self) -> usize {
         self.body_reads.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn body_reads_containing(&self, needle: &str) -> usize {
+        let paths = self.read_paths.lock().unwrap();
+        paths.iter().filter(|path| path.contains(needle)).count()
     }
 
     fn list_requests(&self) -> usize {
@@ -1057,6 +1361,17 @@ impl object_store::ObjectStore for BrowseFaultStore {
         payload: object_store::PutPayload,
         options: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
+        let parked = self
+            .parked_writes
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(needle, _)| path.as_ref().contains(needle.as_str()))
+            .map(|(_, started)| Arc::clone(started));
+        if let Some(started) = parked {
+            started.notify_one();
+            self.resume_writes.notified().await;
+        }
         self.inner.put_opts(path, payload, options).await
     }
 
@@ -1075,6 +1390,7 @@ impl object_store::ObjectStore for BrowseFaultStore {
     ) -> object_store::Result<object_store::GetResult> {
         if !options.head {
             self.body_reads.fetch_add(1, Ordering::Relaxed);
+            self.read_paths.lock().unwrap().push(path.to_string());
             // Release the synchronous guard before awaiting the real provider.
             let blocked = self.blocked.lock().unwrap().contains(path.as_ref());
             if blocked {

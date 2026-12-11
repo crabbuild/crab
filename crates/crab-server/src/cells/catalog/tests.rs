@@ -222,7 +222,7 @@ async fn partition_alarm_reclaims_old_pages_and_retains_prepared_bytes_and_audit
                 .unwrap()
                 .output;
             if state.prepared.is_none() && read(row, 0, old.clone()).await.is_none() {
-                assert_eq!(state.head.pages, [pending.clone()]);
+                assert_eq!(state.head.pages, [pending.as_str()]);
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;

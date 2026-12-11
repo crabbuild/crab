@@ -3,6 +3,7 @@ mod blame;
 mod history;
 mod membership;
 mod merge_base;
+mod root_attribution;
 pub use blame::SharedBlame;
 pub use membership::CommitMembership;
 
@@ -18,7 +19,7 @@ use crab_xet::hash::MerkleHash;
 use gix_hash::ObjectId;
 
 use crate::commit_graph::CommitGraphIndex;
-use crate::objects::{find_tree_entry_index, materialize_tree};
+use crate::objects::{RawTreeEntry, SharedTree, find_tree_entry_index, materialize_tree};
 use crate::state::RepositoryState;
 use crate::traversal::AheadHistoryOrder;
 use crate::{
@@ -795,19 +796,34 @@ impl RemoteGitSnapshot {
         Ok(entries)
     }
 
-    /// Traverse all snapshot entries without reading blob bodies.
+    /// Traverse every entry beneath one directory without reading blob bodies.
     ///
-    /// Results use deterministic raw path order. Tree reads are batched while the
+    /// The root lists the whole snapshot; another directory reads only its own
+    /// subtree and excludes itself. Results use deterministic raw path order. A
+    /// missing path fails with [`Error::PathNotFound`] and a non-directory with
+    /// [`Error::PathComponentNotTree`]. Tree reads are batched while the
     /// operation's object, entry, response-byte, depth, time, and cancellation
     /// limits bound the traversal.
     pub async fn list_tree_recursive(
         &self,
+        path: &GitPath,
         operation: &OperationContext,
     ) -> Result<Vec<TreeEntry>> {
         const TREE_READ_BATCH: usize = 64;
 
         self.ensure_operation(operation)?;
-        let mut pending = vec![(self.root_tree_oid, GitPath::root(), 0u64)];
+        let directory = self
+            .entry(path, operation)
+            .await?
+            .ok_or(Error::PathNotFound)?;
+        if directory.kind != EntryKind::Tree {
+            return Err(Error::PathComponentNotTree {
+                actual: directory.kind,
+            });
+        }
+        // Depth stays absolute, so a subtree meets the same bound as a full listing.
+        let depth = path.components().count() as u64;
+        let mut pending = vec![(directory.oid, directory.path, depth)];
         let mut entries = Vec::new();
         while !pending.is_empty() {
             operation.ensure_active()?;
@@ -2088,108 +2104,55 @@ fn compare_trees<'a>(
             return Ok(());
         }
         operation.charge(BudgetDimension::Depth, depth).await?;
-        let mut base = operation.read_tree(base_oid, parent).await?;
-        let mut head = operation.read_tree(head_oid, parent).await?;
-        let cancellation = operation.cancellation().clone();
-        // Git order moves a name when its type changes. Match exact paths in
-        // private vectors so unchanged subtrees and listing order stay intact.
-        let (base, head) = operation
-            .runtime()
-            .run_cpu(operation.cancellation(), move || {
-                check_cpu_cancellation(&cancellation)?;
-                base.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-                head.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-                check_cpu_cancellation(&cancellation)?;
-                Ok::<_, Error>((base, head))
-            })
-            .await?;
-        operation.ensure_active()?;
+        operation.charge(BudgetDimension::LogicalObjects, 2).await?;
+        let base = operation.read_raw_tree(base_oid).await?;
+        let head = operation.read_raw_tree(head_oid).await?;
+        let base_order = comparison_name_order(&base, operation).await?;
+        let head_order = comparison_name_order(&head, operation).await?;
         let child_depth = next_depth(depth)?;
         let mut base_position = 0;
         let mut head_position = 0;
-        while base_position < base.len() || head_position < head.len() {
+        loop {
             operation.ensure_active()?;
-            let old = base.get(base_position);
-            let new = head.get(head_position);
+            let old = comparison_entry(&base, base_order.as_deref(), base_position);
+            let new = comparison_entry(&head, head_order.as_deref(), head_position);
             match (old, new) {
-                (Some(old), Some(new)) => match old.path.cmp(&new.path) {
-                    std::cmp::Ordering::Less => {
-                        collect_subtree(
-                            old.clone(),
-                            ChangeKind::Deleted,
-                            child_depth,
-                            changes,
-                            operation,
-                        )
-                        .await?;
-                        base_position += 1;
-                    }
-                    std::cmp::Ordering::Greater => {
-                        collect_subtree(
-                            new.clone(),
-                            ChangeKind::Added,
-                            child_depth,
-                            changes,
-                            operation,
-                        )
-                        .await?;
-                        head_position += 1;
-                    }
-                    std::cmp::Ordering::Equal => {
-                        if old.kind != new.kind {
-                            push_change(
-                                changes,
-                                TreeChange {
-                                    path: old.path.clone(),
-                                    kind: ChangeKind::TypeChanged,
-                                    old: Some(old.clone()),
-                                    new: Some(new.clone()),
-                                },
-                                operation,
-                            )
-                            .await?;
-                        } else if old.kind == EntryKind::Tree {
-                            compare_trees(
-                                old.oid,
-                                new.oid,
-                                &old.path,
-                                child_depth,
-                                changes,
-                                operation,
-                            )
-                            .await?;
-                        } else if old.oid != new.oid {
-                            push_change(
-                                changes,
-                                TreeChange {
-                                    path: old.path.clone(),
-                                    kind: ChangeKind::Modified,
-                                    old: Some(old.clone()),
-                                    new: Some(new.clone()),
-                                },
-                                operation,
-                            )
-                            .await?;
-                        } else if old.mode != new.mode {
-                            push_change(
-                                changes,
-                                TreeChange {
-                                    path: old.path.clone(),
-                                    kind: ChangeKind::ModeChanged,
-                                    old: Some(old.clone()),
-                                    new: Some(new.clone()),
-                                },
-                                operation,
-                            )
-                            .await?;
+                (Some(old), Some(new)) if old.name == new.name => {
+                    base_position += 1;
+                    head_position += 1;
+                    let kind = if old.kind != new.kind {
+                        ChangeKind::TypeChanged
+                    } else if old.kind == EntryKind::Tree {
+                        if old.oid != new.oid {
+                            let path = parent.join(&old.name)?;
+                            compare_trees(old.oid, new.oid, &path, child_depth, changes, operation)
+                                .await?;
                         }
-                        base_position += 1;
-                        head_position += 1;
-                    }
-                },
-                (Some(old), None) => {
+                        continue;
+                    } else if old.oid != new.oid {
+                        ChangeKind::Modified
+                    } else if old.mode != new.mode {
+                        ChangeKind::ModeChanged
+                    } else {
+                        continue;
+                    };
+                    let old = old.materialize(parent)?;
+                    let new = new.materialize(parent)?;
+                    push_change(
+                        changes,
+                        TreeChange {
+                            path: old.path.clone(),
+                            kind,
+                            old: Some(old),
+                            new: Some(new),
+                        },
+                        operation,
+                    )
+                    .await?;
+                }
+                (Some(old), new) if new.is_none_or(|new| old.name < new.name) => {
                     collect_subtree(
-                        old.clone(),
+                        old.materialize(parent)?,
                         ChangeKind::Deleted,
                         child_depth,
                         changes,
@@ -2198,9 +2161,9 @@ fn compare_trees<'a>(
                     .await?;
                     base_position += 1;
                 }
-                (None, Some(new)) => {
+                (_, Some(new)) => {
                     collect_subtree(
-                        new.clone(),
+                        new.materialize(parent)?,
                         ChangeKind::Added,
                         child_depth,
                         changes,
@@ -2209,10 +2172,58 @@ fn compare_trees<'a>(
                     .await?;
                     head_position += 1;
                 }
-                (None, None) => break,
+                _ => break,
             }
         }
         Ok(())
+    })
+}
+
+// Git sorts directory names as if they ended in a slash. Comparisons join on
+// exact names, and allocate full paths only for changed entries or subtrees.
+async fn comparison_name_order(
+    tree: &SharedTree,
+    operation: &OperationContext,
+) -> Result<Option<Vec<usize>>> {
+    let cancellation = operation.cancellation().clone();
+    let sort = |tree: &SharedTree, cancellation: &tokio_util::sync::CancellationToken| {
+        check_cpu_cancellation(cancellation)?;
+        if tree
+            .windows(2)
+            .all(|entries| entries[0].name <= entries[1].name)
+        {
+            return Ok(None);
+        }
+        let mut positions = Vec::new();
+        positions
+            .try_reserve_exact(tree.len())
+            .map_err(|source| Error::Allocation {
+                requested: tree.len().saturating_mul(mem::size_of::<usize>()),
+                source,
+            })?;
+        positions.extend(0..tree.len());
+        positions.sort_unstable_by(|&left, &right| tree[left].name.cmp(&tree[right].name));
+        check_cpu_cancellation(cancellation)?;
+        Ok(Some(positions))
+    };
+    if tree.len() <= 256 {
+        return sort(tree, &cancellation);
+    }
+    let tree = Arc::clone(tree);
+    operation
+        .runtime()
+        .run_cpu(operation.cancellation(), move || sort(&tree, &cancellation))
+        .await
+}
+
+fn comparison_entry<'a>(
+    tree: &'a [RawTreeEntry],
+    order: Option<&[usize]>,
+    position: usize,
+) -> Option<&'a RawTreeEntry> {
+    tree.get(match order {
+        Some(order) => *order.get(position)?,
+        None => position,
     })
 }
 

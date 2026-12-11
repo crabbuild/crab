@@ -1081,12 +1081,45 @@ impl RemoteGitRepository {
         }
     }
 
+    /// Read a verified commit and its tree snapshot for captured index construction.
+    ///
+    /// The caller must select the commit from the exact captured graph. This
+    /// operation reads Git objects by ID and does not establish ref visibility.
+    pub async fn snapshot_for_index(
+        &self,
+        oid: gix_hash::ObjectId,
+        operation: &OperationContext,
+    ) -> Result<(RemoteGitSnapshot, crate::Commit)> {
+        ensure_operation(operation, &self.state)?;
+        let commit = operation.read_commit(oid).await?;
+        let snapshot = self.snapshot_from_commit(&commit, None)?;
+        Ok((snapshot, commit))
+    }
+
     async fn snapshot_commit(
         &self,
         oid: gix_hash::ObjectId,
         operation: &OperationContext,
     ) -> Result<RemoteGitSnapshot> {
         let commit = operation.read_commit(oid).await?;
+        let commit_graph = match &self.state.commit_graph {
+            Some(index)
+                if index
+                    .parents_match(std::slice::from_ref(&commit), operation)
+                    .await? =>
+            {
+                Some(Arc::clone(index))
+            }
+            _ => None,
+        };
+        self.snapshot_from_commit(&commit, commit_graph)
+    }
+
+    fn snapshot_from_commit(
+        &self,
+        commit: &crate::Commit,
+        commit_graph: Option<Arc<CommitGraphIndex>>,
+    ) -> Result<RemoteGitSnapshot> {
         let pack_index_hash = match self.state.coverage() {
             Some(coverage) => coverage.pack_index_hash,
             None if self.state.reader.is_some() => self
@@ -1099,16 +1132,6 @@ impl RemoteGitRepository {
                 })
                 .and_then(parse_merkle_hash)?,
             None => return Err(Error::EmptyRepository),
-        };
-        let commit_graph = match &self.state.commit_graph {
-            Some(index)
-                if index
-                    .parents_match(std::slice::from_ref(&commit), operation)
-                    .await? =>
-            {
-                Some(Arc::clone(index))
-            }
-            _ => None,
         };
         Ok(RemoteGitSnapshot {
             generation: self.state.generation,

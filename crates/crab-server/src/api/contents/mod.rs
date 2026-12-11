@@ -25,9 +25,9 @@ use crate::{
 
 mod build;
 mod validation;
-use build::{BuildOutcome, build_commit, build_upload_commit, finish_build};
+use build::{BuildOutcome, build_commit, finish_build};
 use validation::{
-    UploadTree, parse_oid, publication_branch, validate_branch, validate_input, validate_upload,
+    FileEdit, parse_oid, publication_branch, validate_branch, validate_input, validate_upload,
     visibility_base,
 };
 
@@ -108,7 +108,9 @@ struct UploadInput {
 #[serde(deny_unknown_fields)]
 struct UploadFileInput {
     path_hex: String,
-    content_base64: String,
+    content_base64: Option<String>,
+    content: Option<String>,
+    expected_blob: Option<String>,
 }
 
 enum ChangeInput {
@@ -640,29 +642,21 @@ async fn change(
     let operation = repository
         .operation(crab_remote_git::OperationKind::Repository, &cancel)
         .await?;
-    let built = if let Some(upload) = &upload {
-        build_upload_commit(
-            &repository,
-            &operation,
-            expected,
-            &upload.tree,
-            &record.author,
-            record.seconds,
-            input.message().trim(),
-        )
-        .await
+    let edits = if let Some(upload) = &upload {
+        upload.edits.as_slice()
     } else {
-        build_commit(
-            &repository,
-            &operation,
-            expected,
-            path.as_ref().ok_or(Error::Unsupported)?,
-            &input,
-            &record.author,
-            record.seconds,
-        )
-        .await
+        std::slice::from_ref(path.as_ref().ok_or(Error::Unsupported)?)
     };
+    let built = build_commit(
+        &repository,
+        &operation,
+        expected,
+        edits,
+        &record.author,
+        record.seconds,
+        input.message().trim(),
+    )
+    .await;
     let built = match finish_build(operation, built).await? {
         BuildOutcome::Committed(built) => built,
         BuildOutcome::Exists => return Err(Error::Exists),

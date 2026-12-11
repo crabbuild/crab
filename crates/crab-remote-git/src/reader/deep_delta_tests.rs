@@ -64,7 +64,7 @@ async fn deep_delta_reads_fit_the_default_worker_stack_and_preserve_depth_limits
         offset_order,
         pack_data_end,
         pack_checksum: checksum,
-        external_delta_bases: HashMap::new(),
+        external_delta_bases: Vec::new(),
         source_bytes: 1072 + indexed.len() as u64 * 28,
     });
     for (maximum, batch) in [

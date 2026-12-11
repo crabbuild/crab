@@ -276,3 +276,161 @@ fn tree_pruning_requires_authenticated_candidate_absence_not_physical_presence()
         );
     }
 }
+
+fn pointer(seed: u8) -> Vec<u8> {
+    crab_types::pointer::Pointer {
+        file_hash: [seed; 32],
+        size: 4096,
+        shard_hint: None,
+    }
+    .serialize()
+}
+
+impl Objects {
+    fn introduced(
+        &self,
+        commits: &[ObjectId],
+        reads: &mut HashMap<ObjectId, usize>,
+    ) -> Result<BTreeMap<ObjectId, u64>, IntentError> {
+        introduced_pointer_blobs(
+            commits,
+            limits(),
+            &mut |oid| {
+                *reads.entry(*oid).or_default() += 1;
+                Ok(self.0.get(oid).map(|(kind, data)| BaseObject {
+                    kind: *kind,
+                    data: data.clone(),
+                }))
+            },
+            || false,
+        )
+    }
+}
+
+#[test]
+fn introduced_pointers_skip_occurrences_equal_to_the_first_parent() {
+    let mut objects = Objects::default();
+    let kept = pointer(1);
+    let kept_oid = objects.add(Kind::Blob, kept);
+    let added = pointer(2);
+    let added_oid = objects.add(Kind::Blob, added.clone());
+    let readme = objects.add(Kind::Blob, b"old\n".to_vec());
+    let changed = objects.add(Kind::Blob, b"new\n".to_vec());
+    let nested = objects.tree(&[(b"kept.ptr", 0o100644, kept_oid)]);
+    let tree = objects.tree(&[(b"nested", 0o040000, nested), (b"readme", 0o100644, readme)]);
+    let parent = objects.commit(tree, None);
+    let tree = objects.tree(&[
+        (b"added.ptr", 0o100644, added_oid),
+        (b"nested", 0o040000, nested),
+        (b"readme", 0o100644, changed),
+    ]);
+    let tip = objects.commit(tree, Some(parent));
+    let mut reads = HashMap::new();
+    assert_eq!(
+        objects.introduced(&[tip], &mut reads).unwrap(),
+        BTreeMap::from([(added_oid, added.len() as u64)])
+    );
+    assert!(
+        !reads.contains_key(&nested) && !reads.contains_key(&kept_oid),
+        "visible occurrences need no reads"
+    );
+}
+
+type Entries<'a> = &'a [(&'a [u8], u32, ObjectId)];
+
+#[test]
+fn introduced_pointers_include_reused_blobs_at_new_occurrences() {
+    let mut objects = Objects::default();
+    let bytes = pointer(3);
+    let blob = objects.add(Kind::Blob, bytes.clone());
+    let nested = objects.tree(&[(b"report.dat", 0o100644, blob)]);
+    let tree = objects.tree(&[(b"nested", 0o040000, nested)]);
+    let parent = objects.commit(tree, None);
+    let attributes = objects.add(Kind::Blob, b"nested/** filter=crab\n".to_vec());
+    let executable = objects.tree(&[(b"report.dat", 0o100755, blob)]);
+    let symlink = objects.tree(&[(b"report.dat", 0o120000, blob)]);
+    let cases: [(&str, Entries<'_>); 4] = [
+        (
+            "moved",
+            &[
+                (b"nested", 0o040000, nested),
+                (b"renamed.dat", 0o100644, blob),
+            ],
+        ),
+        ("executable", &[(b"nested", 0o040000, executable)]),
+        ("symlink", &[(b"nested", 0o040000, symlink)]),
+        (
+            "attributes",
+            &[
+                (b".gitattributes", 0o100644, attributes),
+                (b"nested", 0o040000, nested),
+            ],
+        ),
+    ];
+    for (case, entries) in cases {
+        let tree = objects.tree(entries);
+        let tip = objects.commit(tree, Some(parent));
+        assert_eq!(
+            objects.introduced(&[tip], &mut HashMap::new()).unwrap(),
+            BTreeMap::from([(blob, bytes.len() as u64)]),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn introduced_pointers_read_every_occurrence_of_a_root_commit() {
+    let mut objects = Objects::default();
+    let bytes = pointer(4);
+    let blob = objects.add(Kind::Blob, bytes.clone());
+    let link = pointer(5);
+    let link_oid = objects.add(Kind::Blob, link.clone());
+    let nested = objects.tree(&[(b"link", 0o120000, link_oid)]);
+    let tree = objects.tree(&[(b"file.dat", 0o100644, blob), (b"nested", 0o040000, nested)]);
+    let tip = objects.commit(tree, None);
+    assert_eq!(
+        objects.introduced(&[tip], &mut HashMap::new()).unwrap(),
+        BTreeMap::from([(blob, bytes.len() as u64), (link_oid, link.len() as u64)])
+    );
+}
+
+#[test]
+fn introduced_pointer_failures_stay_errors() {
+    let mut objects = Objects::default();
+    let blob = objects.add(Kind::Blob, b"ordinary".to_vec());
+    let tree = objects.tree(&[(b"file", 0o100644, blob)]);
+    let tip = objects.commit(tree, None);
+    let corrupt = objects.tree(&[(b"file", 0o100644, tree)]);
+    let wrong_kind = objects.commit(corrupt, None);
+    let run = |commit: ObjectId, missing: ObjectId, steps: usize, cancelled: bool| {
+        introduced_pointer_blobs(
+            &[commit],
+            GraphLimits {
+                max_graph_steps: steps,
+                ..limits()
+            },
+            &mut |oid| {
+                Ok((*oid != missing)
+                    .then(|| objects.0.get(oid))
+                    .flatten()
+                    .map(|(kind, data)| BaseObject {
+                        kind: *kind,
+                        data: data.clone(),
+                    }))
+            },
+            || cancelled,
+        )
+    };
+    assert!(matches!(run(tip, blob, 1000, false), Err(IntentError::Missing(oid)) if oid == blob));
+    assert!(
+        matches!(run(wrong_kind, blob, 1000, false), Err(IntentError::Kind(oid)) if oid == tree)
+    );
+    assert!(matches!(
+        run(tip, blob, 1, false),
+        Err(IntentError::Limit(_))
+    ));
+    assert!(matches!(
+        run(tip, blob, 1000, true),
+        Err(IntentError::Cancelled)
+    ));
+}

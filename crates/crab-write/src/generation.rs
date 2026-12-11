@@ -1,6 +1,6 @@
 //! Fenced ownership and captured Git mechanics for native browse-index publication.
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
     time::Duration,
 };
@@ -14,19 +14,21 @@ use crab_metadata::{
     manifest_store,
     manifests::Manifest,
     path_state::{
-        PathStateIndex, PathStateInput, PathStateMutation, append_path_state, load_path_state,
-        load_path_state_checkpoint, load_path_state_checkpoint_record,
+        PathStateBuild, PathStateIndex, PathStateInput, PathStateMutation, append_path_state,
+        load_path_state, load_path_state_checkpoint, load_path_state_checkpoint_record,
         publish_path_state_checkpoint, upload_path_state,
     },
     split_commit_graph::{
-        CommitGraphInput, SplitCommitGraph, load_split_commit_graph, upload_split_commit_graph,
+        CommitGraphInput, CommitGraphRecord, SplitCommitGraph, load_split_commit_graph,
+        upload_split_commit_graph,
     },
 };
 use crab_remote_git::{
-    ChangeKind, EntryKind, OperationContext, OperationKind, RemoteGitObject, RemoteGitRepository,
-    RemoteGitSnapshot, RepositoryOptions, Revision, TreeChange,
+    ChangeKind, EntryKind, GitPath, OperationContext, OperationKind, RemoteGitObject,
+    RemoteGitRepository, RemoteGitSnapshot, RepositoryOptions, Revision, TreeChange,
 };
 use crab_storage::{StorageError, Store, StoreLayout};
+use futures_util::{FutureExt, StreamExt, stream};
 use tokio_util::sync::CancellationToken;
 
 use crate::{Result, WriteError};
@@ -34,7 +36,10 @@ use crate::{Result, WriteError};
 pub mod browse;
 
 const COMMIT_GRAPH_BATCH_SIZE: usize = 512;
-const PATH_STATE_CHECKPOINT_COMMITS: u32 = 32;
+const PATH_STATE_FIRST_CHECKPOINT_COMMITS: u32 = 32;
+const PATH_STATE_CHECKPOINT_COMMITS: u32 = 1024;
+const PATH_STATE_READ_BATCH_COMMITS: u32 = 256;
+const PATH_STATE_CHECKPOINT_INPUT_BYTES: usize = 32 * 1024 * 1024;
 
 struct WriterFence {
     lease: GcFenceLease,
@@ -161,50 +166,137 @@ async fn collect_path_state_inputs(
     end: u32,
     cancel: &CancellationToken,
 ) -> Result<Vec<PathStateInput>> {
-    let mut inputs = Vec::new();
-    for ordinal in first..end {
-        check_cancelled(cancel)?;
-        let operation = repository.operation(OperationKind::Compare, cancel).await?;
-        let input = async {
-            let record = graph
+    let records = (first..end)
+        .map(|ordinal| {
+            graph
                 .record(ordinal)
-                .ok_or_else(|| crab_remote_git::Error::Corrupt {
+                .ok_or(crab_remote_git::Error::Corrupt {
                     stage: crab_remote_git::CorruptionStage::CommitGraph,
-                })?;
-            let oid = gix_hash::ObjectId::Sha1(record.oid);
-            let snapshot = repository
-                .snapshot(&Revision::Commit(oid), &operation)
-                .await?;
-            let commit = snapshot.commit(&operation).await?;
-            let first_parent = commit.parents.first().copied();
-            let mutations = if let Some(parent) = first_parent {
-                let parent = repository
-                    .snapshot(&Revision::Commit(parent), &operation)
-                    .await?;
-                let comparison = snapshot.compare(&parent, &operation).await?;
-                path_state_mutations(&snapshot, comparison.changes, &operation).await?
-            } else {
-                root_path_state_mutations(&snapshot, &operation).await?
-            };
-            let message = commit
-                .message
-                .split(|byte| *byte == b'\n')
-                .next()
-                .unwrap_or_default()
-                .to_vec();
-            Ok::<_, crab_remote_git::Error>(PathStateInput {
-                oid: record.oid,
-                first_parent: first_parent.map(oid_bytes).transpose()?,
-                author: commit.author.name.to_vec(),
-                author_seconds: commit.author.seconds,
-                message,
-                mutations,
-            })
-        }
-        .await;
-        inputs.push(operation.finish(input).await?);
+                })
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let commits = records
+        .iter()
+        .map(|record| record.oid.into())
+        .collect::<Vec<_>>();
+    let trees = records
+        .iter()
+        .filter_map(|record| {
+            let parent = graph.record(*record.parents.first()?)?;
+            (record.tree_oid != parent.tree_oid)
+                .then(|| [parent.tree_oid.into(), record.tree_oid.into()])
+        })
+        .collect::<Vec<_>>();
+    let prefetch = repository.operation(OperationKind::Compare, cancel).await?;
+    let prefetched = async {
+        prefetch.read_commits(&commits).await?;
+        prefetch.prefetch_comparison_trees(&trees).await
+    }
+    .await;
+    match prefetch.finish(prefetched).await {
+        Ok(()) | Err(crab_remote_git::Error::LimitExceeded { .. }) => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    // Keep write order and drain admitted groups before returning any error.
+    let groups = records
+        .chunks(16)
+        .map(|group| compare_path_state_group(repository, graph, group, cancel).boxed())
+        .collect::<Vec<_>>();
+    let mut inputs = Vec::with_capacity(records.len());
+    for group in stream::iter(groups).buffered(8).collect::<Vec<_>>().await {
+        inputs.extend(group?);
     }
     Ok(inputs)
+}
+
+fn path_state_input_bytes(input: &PathStateInput) -> usize {
+    input.mutations.iter().fold(
+        std::mem::size_of::<PathStateInput>() + input.author.len() + input.message.len(),
+        |bytes, mutation| {
+            bytes.saturating_add(std::mem::size_of::<PathStateMutation>() + mutation.path.len())
+        },
+    )
+}
+
+async fn compare_path_state_group(
+    repository: &RemoteGitRepository,
+    graph: &SplitCommitGraph,
+    records: &[&CommitGraphRecord],
+    cancel: &CancellationToken,
+) -> Result<Vec<PathStateInput>> {
+    let mut groups = vec![records];
+    let mut inputs = Vec::with_capacity(records.len());
+    while let Some(group) = groups.pop() {
+        check_cancelled(cancel)?;
+        let operation = repository.operation(OperationKind::Compare, cancel).await?;
+        let result = async {
+            let mut batch = Vec::with_capacity(group.len());
+            for record in group {
+                batch.push(path_state_input(repository, graph, record, &operation).await?);
+            }
+            Ok(batch)
+        }
+        .await;
+        match operation.finish(result).await {
+            Ok(batch) => inputs.extend(batch),
+            Err(crab_remote_git::Error::LimitExceeded { .. }) if group.len() > 1 => {
+                // Preserve the per-commit limits for exceptionally wide trees.
+                let (left, right) = group.split_at(group.len() / 2);
+                groups.extend([right, left]);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(inputs)
+}
+
+async fn path_state_input(
+    repository: &RemoteGitRepository,
+    graph: &SplitCommitGraph,
+    record: &CommitGraphRecord,
+    operation: &OperationContext,
+) -> crab_remote_git::Result<PathStateInput> {
+    let oid = gix_hash::ObjectId::Sha1(record.oid);
+    let (snapshot, commit) = repository.snapshot_for_index(oid, operation).await?;
+    let first_parent = commit.parents.first().copied();
+    let indexed_parent = record
+        .parents
+        .first()
+        .and_then(|ordinal| graph.record(*ordinal));
+    if commit.tree.as_slice() != record.tree_oid
+        || first_parent.map(oid_bytes).transpose()? != indexed_parent.map(|parent| parent.oid)
+    {
+        return Err(crab_remote_git::Error::Corrupt {
+            stage: crab_remote_git::CorruptionStage::CommitGraph,
+        });
+    }
+    let mutations = if let Some(parent) = first_parent {
+        let (parent, parent_commit) = repository.snapshot_for_index(parent, operation).await?;
+        if indexed_parent.is_none_or(|record| parent_commit.tree.as_slice() != record.tree_oid) {
+            return Err(crab_remote_git::Error::Corrupt {
+                stage: crab_remote_git::CorruptionStage::CommitGraph,
+            });
+        }
+        let comparison = snapshot.compare(&parent, operation).await?;
+        path_state_mutations(&snapshot, comparison.changes, operation).await?
+    } else {
+        root_path_state_mutations(&snapshot, operation).await?
+    };
+    let message = commit
+        .message
+        .split(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or_default()
+        .to_vec();
+    Ok(PathStateInput {
+        oid: record.oid,
+        first_parent: first_parent.map(oid_bytes).transpose()?,
+        author: commit.author.name.to_vec(),
+        author_seconds: commit.author.seconds,
+        message,
+        mutations,
+    })
 }
 
 async fn root_path_state_mutations(
@@ -218,7 +310,7 @@ async fn root_path_state_mutations(
     }];
     mutations.extend(
         snapshot
-            .list_tree_recursive(operation)
+            .list_tree_recursive(&GitPath::root(), operation)
             .await?
             .into_iter()
             .map(|entry| PathStateMutation {
@@ -236,24 +328,14 @@ async fn path_state_mutations(
     operation: &OperationContext,
 ) -> crab_remote_git::Result<Vec<PathStateMutation>> {
     let mut mutations = Vec::new();
-    let mut replaced_trees = Vec::new();
     for change in changes {
         let path = change.path.as_bytes();
         let reset = change.kind == ChangeKind::TypeChanged;
-        let present = change.new.is_some();
-        let replaced_tree = reset
-            && change
-                .new
-                .as_ref()
-                .is_some_and(|entry| entry.kind == EntryKind::Tree);
         mutations.push(PathStateMutation {
             path: path.to_vec(),
-            present,
+            present: change.new.is_some(),
             reset,
         });
-        if replaced_tree {
-            replaced_trees.push(path.to_vec());
-        }
         for (index, byte) in path.iter().enumerate() {
             if *byte == b'/' {
                 mutations.push(PathStateMutation {
@@ -263,28 +345,27 @@ async fn path_state_mutations(
                 });
             }
         }
-    }
-    if !replaced_trees.is_empty() {
-        mutations.extend(
-            snapshot
-                .list_tree_recursive(operation)
-                .await?
-                .into_iter()
-                .filter(|entry| {
-                    replaced_trees.iter().any(|prefix| {
-                        entry
-                            .path
-                            .as_bytes()
-                            .strip_prefix(prefix.as_slice())
-                            .is_some_and(|suffix| suffix.starts_with(b"/"))
-                    })
-                })
-                .map(|entry| PathStateMutation {
-                    path: entry.path.as_bytes().to_vec(),
-                    present: true,
-                    reset: false,
-                }),
-        );
+        // Comparison reports a type change without descending into the new
+        // tree, and the reset hides older descendants. Every new descendant
+        // is therefore present; read only that subtree, not the snapshot.
+        if reset
+            && change
+                .new
+                .as_ref()
+                .is_some_and(|entry| entry.kind == EntryKind::Tree)
+        {
+            mutations.extend(
+                snapshot
+                    .list_tree_recursive(&change.path, operation)
+                    .await?
+                    .into_iter()
+                    .map(|entry| PathStateMutation {
+                        path: entry.path.as_bytes().to_vec(),
+                        present: true,
+                        reset: false,
+                    }),
+            );
+        }
     }
     Ok(mutations)
 }
@@ -321,8 +402,22 @@ async fn collect_commit_graph_inputs(
     repository: &RemoteGitRepository,
     base: Option<&SplitCommitGraph>,
     roots: &[[u8; 20]],
+    candidates: &[[u8; 20]],
     cancel: &CancellationToken,
 ) -> std::result::Result<Vec<CommitGraphInput>, crab_remote_git::Error> {
+    // Pack sidecars identify candidates only. The captured roots and verified
+    // commit parents still select the exact graph, excluding unreachable objects.
+    let mut prefetched = HashMap::new();
+    let candidates = candidates
+        .iter()
+        .filter(|oid| base.is_none_or(|graph| !graph.contains(oid)))
+        .map(|oid| gix_hash::ObjectId::from(*oid))
+        .collect::<Vec<_>>();
+    for batch in candidates.chunks(COMMIT_GRAPH_BATCH_SIZE) {
+        for input in read_graph_inputs(repository, batch, cancel).await? {
+            prefetched.insert(input.oid, input);
+        }
+    }
     let mut pending = VecDeque::new();
     let mut queued = HashSet::new();
     for root in roots {
@@ -333,34 +428,19 @@ async fn collect_commit_graph_inputs(
     let mut additions = Vec::new();
     while !pending.is_empty() {
         let mut requested = Vec::with_capacity(COMMIT_GRAPH_BATCH_SIZE);
+        let mut inputs = Vec::new();
         while requested.len() < COMMIT_GRAPH_BATCH_SIZE {
             let Some(oid) = pending.pop_front() else {
                 break;
             };
-            if base.is_none_or(|graph| !graph.contains(&oid)) {
+            if let Some(input) = prefetched.remove(&oid) {
+                inputs.push(input);
+            } else {
                 requested.push(gix_hash::ObjectId::from(oid));
             }
         }
-        if requested.is_empty() {
-            continue;
-        }
-        // Each bounded batch drains its admission and read budget. A complete
-        // history must not exhaust one interactive operation's object limit.
-        let operation = repository.operation(OperationKind::History, cancel).await?;
-        let objects = operation.read_objects(&requested).await;
-        let objects = operation.finish(objects).await?;
-        if objects.len() != requested.len() {
-            return Err(crab_remote_git::Error::Corrupt {
-                stage: crab_remote_git::CorruptionStage::Commit,
-            });
-        }
-        for (expected, object) in requested.into_iter().zip(objects) {
-            if object.oid != expected {
-                return Err(crab_remote_git::Error::Corrupt {
-                    stage: crab_remote_git::CorruptionStage::Commit,
-                });
-            }
-            let input = commit_graph_input(&object)?;
+        inputs.extend(read_graph_inputs(repository, &requested, cancel).await?);
+        for input in inputs {
             for parent in &input.parents {
                 if base.is_none_or(|graph| !graph.contains(parent)) && queued.insert(*parent) {
                     pending.push_back(*parent);
@@ -370,6 +450,30 @@ async fn collect_commit_graph_inputs(
         }
     }
     Ok(additions)
+}
+
+async fn read_graph_inputs(
+    repository: &RemoteGitRepository,
+    requested: &[gix_hash::ObjectId],
+    cancel: &CancellationToken,
+) -> std::result::Result<Vec<CommitGraphInput>, crab_remote_git::Error> {
+    if requested.is_empty() {
+        return Ok(Vec::new());
+    }
+    let operation = repository.operation(OperationKind::History, cancel).await?;
+    let objects = operation.read_objects(requested).await;
+    let objects = operation.finish(objects).await?;
+    if objects.len() != requested.len()
+        || objects
+            .iter()
+            .zip(requested)
+            .any(|(object, oid)| object.oid != *oid)
+    {
+        return Err(crab_remote_git::Error::Corrupt {
+            stage: crab_remote_git::CorruptionStage::Commit,
+        });
+    }
+    objects.iter().map(commit_graph_input).collect()
 }
 
 fn commit_graph_input(

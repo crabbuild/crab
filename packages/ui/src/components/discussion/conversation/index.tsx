@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { AlertCircleIcon, RotateCwIcon } from "lucide-react";
 import { endpoint, type Repository } from "@/lib/api";
 import { RequestWidget } from "@/components/request/result";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -149,14 +150,26 @@ export function Conversation({
         )}
         {history.error && (
           <Alert variant="destructive">
+            <AlertCircleIcon aria-hidden="true" />
             <AlertTitle>Unable to load conversation</AlertTitle>
             <AlertDescription>
-              <p>{history.error}</p>
-              <div className="flex flex-wrap gap-2">
-                <Button variant="outline" size="sm" onClick={history.retry}>
+              <p className="m-0 text-pretty">{history.error}</p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="bg-background/80 hover:bg-background"
+                  onClick={history.retry}
+                >
+                  <RotateCwIcon data-icon="inline-start" aria-hidden="true" />
                   Try again
                 </Button>
-                <Button variant="outline" size="sm" onClick={history.refresh}>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="bg-background/80 hover:bg-background"
+                  onClick={history.refresh}
+                >
                   Reload conversation
                 </Button>
               </div>

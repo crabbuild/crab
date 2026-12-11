@@ -28,16 +28,26 @@ use crate::{BudgetDimension, Error, OperationKind, RemoteGitObject, RemoteGitRep
 // default read batch boundary. Operation object and byte budgets still bound
 // the total selection and each coalesced range bounds transient range memory.
 const OBJECT_BATCH_SIZE: usize = 50_000;
+// A generation part's packed entries and range buffers stay resident until the
+// part is written, and a write slice's materialized objects until the slice is.
+// One eighth of the resident envelope for each leaves room for coalesced gaps,
+// deeper delta bases and concurrent operations; object counts cannot bound bytes.
+const GENERATION_PART_SHARE: usize = 8;
 const SIDEBAND_PAYLOAD: usize = 65_515;
 pub const GENERATED_PACK_CACHE_VERSION: u32 = 4;
-const GENERATED_PACK_DESCRIPTOR_MAX_BYTES: u64 = 4 * 1024;
+// Request-cached shallow clones carry their boundary; this bounds about 24,000 commits.
+const GENERATED_PACK_DESCRIPTOR_MAX_BYTES: u64 = 1024 * 1024;
 const GENERATED_PACK_UPLOAD_PART_BYTES: usize = 8 * 1024 * 1024;
+/// Smallest no-have response that the generated-pack cache shares.
+const GENERATED_PACK_CACHE_MIN_OBJECTS: usize = 64;
 // Generated response packs can require a large catalog lookup plus pack
 // production. Match the repository lease safety window and renew well before
 // expiry so a short object-store stall cannot create duplicate producers.
 const GENERATED_PACK_LEASE_TTL: Duration = Duration::from_secs(5 * 60);
 const GENERATED_PACK_LEASE_RENEWAL: Duration = Duration::from_secs(60);
-const GENERATED_PACK_CACHE_POLL_INITIAL: Duration = Duration::from_secs(1);
+// Waiters poll an immutable descriptor. Starting near one GET's latency finds a
+// short production promptly; doubling to the cap keeps long waits to a few polls.
+const GENERATED_PACK_CACHE_POLL_INITIAL: Duration = Duration::from_millis(100);
 const GENERATED_PACK_CACHE_POLL_MAX: Duration = Duration::from_secs(30);
 const GENERATED_PACK_LEASE_PROBE_MAX: Duration = Duration::from_secs(60);
 const GENERATED_PACK_TAKEOVER_JITTER_MAX: Duration = Duration::from_secs(30);
@@ -298,6 +308,7 @@ struct GeneratedPackDescriptor {
     size: u64,
     object_count: u32,
     selection_object_count: u64,
+    shallow: Vec<ObjectId>,
 }
 
 /// A temporary, checksummed Git pack generated from one pinned snapshot.
@@ -308,6 +319,7 @@ pub struct GeneratedPack {
     checksum: [u8; 20],
     content_hash: [u8; 32],
     object_count: u32,
+    shallow_boundary: Arc<[ObjectId]>,
 }
 
 /// A temporary exact canonical pack inventory ready for local Git installation.
@@ -349,6 +361,22 @@ impl std::fmt::Debug for GeneratedPack {
 }
 
 impl GeneratedPack {
+    /// Attach the shallow boundary that a depth clone's response declares.
+    ///
+    /// The request cache publishes the boundary with the pack, so every caller
+    /// sharing the response writes the same `shallow` lines.
+    #[must_use]
+    pub fn with_shallow_boundary(mut self, boundary: Vec<ObjectId>) -> Self {
+        self.shallow_boundary = boundary.into();
+        self
+    }
+
+    /// Return the shallow boundary published with this response pack.
+    #[must_use]
+    pub fn shallow_boundary(&self) -> &[ObjectId] {
+        &self.shallow_boundary
+    }
+
     /// Return the temporary pack path while this generated pack is alive.
     #[must_use]
     pub fn path(&self) -> &std::path::Path {
@@ -627,18 +655,16 @@ impl RemoteGitRepository {
             .await
     }
 
-    /// Generate one exact pack for an existing shallow client's negotiation.
+    /// Generate one exact pack for a negotiation that Git evaluates natively.
     ///
     /// The pinned immutable pack inventory is materialized locally so Git can
-    /// apply its shallow-boundary graph semantics without object-store reads
-    /// per traversed object. The generated object index is checked against
-    /// Git's exact revision selection before the pack is returned.
-    pub async fn generate_shallow_fetch_pack(
+    /// apply its shallow-boundary, depth and filter semantics without
+    /// object-store reads per traversed object. The generated object index is
+    /// checked against Git's exact revision selection before the pack is
+    /// returned, carrying the boundary a depth clone's response declares.
+    pub async fn generate_native_fetch_pack(
         &self,
-        wants: &[ObjectId],
-        common_haves: &[ObjectId],
-        shallow: &[ObjectId],
-        included_tags: &[crab_git::repack::ShallowFetchTag],
+        fetch: &crab_git::repack::NativeFetch,
         cancellation: &CancellationToken,
     ) -> Result<GeneratedPack> {
         let operation = self
@@ -652,7 +678,7 @@ impl RemoteGitRepository {
             let source_artifact_bytes = repack_source_artifact_bytes(&inventory)?;
             if source_artifact_bytes > operation.max_fetched_bytes() {
                 return Err(Error::LimitExceeded {
-                    limit: "native shallow source bytes",
+                    limit: "native fetch source bytes",
                     actual: source_artifact_bytes,
                     maximum: operation.max_fetched_bytes(),
                 });
@@ -667,37 +693,32 @@ impl RemoteGitRepository {
             let sources =
                 download_repack_sources(&operation, inventory, &download_dir, None).await?;
             let source_download_ms = source_download_started.elapsed().as_millis() as u64;
-            let wants = wants.to_vec();
-            let common_haves = common_haves.to_vec();
-            let shallow = shallow.to_vec();
-            let included_tags = included_tags.to_vec();
+            let native = fetch.clone();
             let maximum_objects =
                 usize::try_from(operation.max_logical_objects()).unwrap_or(usize::MAX);
-            let repacked = tokio::task::spawn_blocking(move || {
-                crab_git::repack::repack_shallow_fetch(
-                    &sources,
-                    &wants,
-                    &common_haves,
-                    &shallow,
-                    &included_tags,
-                    maximum_objects,
-                )
+            let (repacked, boundary) = tokio::task::spawn_blocking(move || {
+                crab_git::repack::repack_native_fetch(&sources, &native, maximum_objects)
             })
             .await
             .map_err(|source| Error::DecodeTask { source })?
             .map_err(|source| Error::ResponsePackConsolidation { source })?;
-            let pack = adopt_repacked_pack(&operation, repacked, cancellation).await?;
+            let pack = adopt_repacked_pack(&operation, repacked, cancellation)
+                .await?
+                .with_shallow_boundary(boundary);
             tracing::info!(
                 target: "crab_remote_git::telemetry",
                 telemetry_event = "pack_generation",
-                strategy = "native_shallow_negotiation",
+                strategy = "native_negotiation",
                 source_pack_count,
                 object_count = pack.object_count,
+                deepen = fetch.deepen,
+                filter = fetch.filter.as_deref(),
+                shallow = pack.shallow_boundary.len(),
                 source_bytes = inventory_bytes,
                 source_download_ms,
                 response_bytes = pack.size,
                 pack_generation_ms = started.elapsed().as_millis() as u64,
-                "remote Git shallow response pack generated from pinned packs"
+                "remote Git response pack generated natively from pinned packs"
             );
             Ok(pack)
         }
@@ -1436,6 +1457,31 @@ impl RemoteGitRepository {
             && selected_objects < inventory_objects
     }
 
+    /// Whether a no-have response of `object_count` objects should be shared
+    /// through [`Self::generate_pack_cached`] rather than generated directly.
+    ///
+    /// A cache miss publishes the pack under a cross-process lease: several
+    /// sequential storage round trips. Rebuilding a smaller response for each
+    /// requester costs less, and Git's one-object lazy fetches are this small.
+    #[must_use]
+    pub fn shares_generated_pack(object_count: usize) -> bool {
+        object_count >= GENERATED_PACK_CACHE_MIN_OBJECTS
+    }
+
+    /// Whether a response planned from this pinned snapshot can be large enough to share.
+    ///
+    /// Request-bound caching coordinates before planning. A snapshot smaller than
+    /// the sharing threshold only yields responses that are cheaper to rebuild.
+    #[must_use]
+    pub fn shares_generated_responses(&self) -> bool {
+        let objects = self
+            .state
+            .inventory
+            .values()
+            .fold(0_u64, |total, pack| total.saturating_add(pack.object_count));
+        Self::shares_generated_pack(usize::try_from(objects).unwrap_or(usize::MAX))
+    }
+
     /// Reuse or publish one immutable generation- and authorization-bound pack.
     ///
     /// Callers must use this only for no-have requests. Incremental fetches
@@ -1651,6 +1697,7 @@ async fn adopt_pack_path(
             actual: object_count,
             maximum: u32::MAX as u64,
         })?,
+        shallow_boundary: Arc::default(),
     };
     // The producer validated and hashed these bytes before ownership transfer.
     // Rehashing here would scan the response pack before publication and streaming.
@@ -2006,7 +2053,7 @@ async fn produce_cached_pack(
 fn generated_pack_cache_poll(attempt: usize, seed: u64) -> Duration {
     // Jitter keeps independent helper processes from polling the same descriptor
     // at once while preserving a bounded publication-detection delay.
-    let exponent = attempt.min(5) as u32;
+    let exponent = attempt.min(9) as u32;
     let multiplier = 1_u32.checked_shl(exponent).unwrap_or(u32::MAX);
     let ceiling = GENERATED_PACK_CACHE_POLL_INITIAL
         .saturating_mul(multiplier)
@@ -2552,6 +2599,7 @@ async fn load_cached_pack(
             checksum,
             content_hash,
             object_count: descriptor.object_count,
+            shallow_boundary: descriptor.shallow.into(),
         })
     };
     let result = match read_admission {
@@ -2643,6 +2691,8 @@ fn generated_pack_descriptor_matches_request(
         })
         && u64::from(descriptor.object_count) >= descriptor.selection_object_count
         && u64::from(descriptor.object_count) <= max_logical_objects
+        // Only request keys bind the shallow semantics a boundary answers.
+        && (expected_objects.is_none() || descriptor.shallow.is_empty())
 }
 
 async fn publish_cached_pack(
@@ -2673,7 +2723,7 @@ async fn publish_cached_pack(
             None,
         )
         .await?;
-    let descriptor = serde_json::json!({
+    let mut descriptor = serde_json::json!({
         "version": GENERATED_PACK_CACHE_VERSION,
         "request_hash": request_hash.clone(),
         "content_hash": content_hash,
@@ -2682,6 +2732,13 @@ async fn publish_cached_pack(
         "object_count": generated.object_count,
         "selection_object_count": selection_object_count,
     });
+    if !generated.shallow_boundary.is_empty() {
+        descriptor["shallow"] = generated
+            .shallow_boundary
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+    }
     let bytes = serde_json::to_vec(&descriptor).map_err(|_| Error::InternalInvariant {
         invariant: "generated pack descriptor serialization failed",
     })?;
@@ -2737,7 +2794,26 @@ fn decode_generated_pack_descriptor(bytes: &[u8]) -> Result<GeneratedPackDescrip
     if version != GENERATED_PACK_CACHE_VERSION {
         return Err(corrupt());
     }
-    if object.len() != 7 {
+    let shallow = match object.get("shallow") {
+        None => Vec::new(),
+        Some(value) => {
+            let boundary = value
+                .as_array()
+                .ok_or_else(corrupt)?
+                .iter()
+                .map(|oid| {
+                    oid.as_str()
+                        .and_then(|oid| ObjectId::from_hex(oid.as_bytes()).ok())
+                        .ok_or_else(corrupt)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if boundary.is_empty() {
+                return Err(corrupt());
+            }
+            boundary
+        }
+    };
+    if object.len() != 7 + usize::from(!shallow.is_empty()) {
         return Err(corrupt());
     }
     Ok(GeneratedPackDescriptor {
@@ -2749,6 +2825,7 @@ fn decode_generated_pack_descriptor(bytes: &[u8]) -> Result<GeneratedPackDescrip
         object_count: u32::try_from(number("object_count").ok_or_else(corrupt)?)
             .map_err(|_| corrupt())?,
         selection_object_count: number("selection_object_count").ok_or_else(corrupt)?,
+        shallow,
     })
 }
 
@@ -2844,6 +2921,7 @@ async fn try_reuse_exact_pack(
             checksum: verified_identity.git_sha1,
             content_hash: verified_identity.content_hash,
             object_count,
+            shallow_boundary: Arc::default(),
         }));
     }
     Ok(None)
@@ -2942,82 +3020,109 @@ async fn generate_pack_with_operation(
                 .collect::<HashMap<_, _>>()
         })
         .unwrap_or_default();
+    let part_bytes = (operation.runtime().resident.maximum() / GENERATION_PART_SHARE) as u64;
     for (batch_index, batch) in object_ids.chunks(OBJECT_BATCH_SIZE).enumerate() {
         if cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let entries = match locator_plan.as_ref() {
+        let conservative;
+        let planned = match locator_plan.as_ref() {
             Some(plan) => {
                 let start = batch_index.saturating_mul(OBJECT_BATCH_SIZE);
                 let end = start.saturating_add(batch.len());
-                let entries = plan.get(start..end).ok_or(Error::InternalInvariant {
+                plan.get(start..end).ok_or(Error::InternalInvariant {
                     invariant: "dense pack locator plan does not match object batches",
-                })?;
-                let (oids, locators): (Vec<_>, Vec<_>) = entries.iter().copied().unzip();
-                operation
-                    .read_packed_entries_with_locators(&oids, &locators)
-                    .await?
+                })?
             }
-            None => operation.read_packed_entries(batch).await?,
-        };
-        if locator_plan.is_none() {
-            // Earlier conservative batches already emitted their bases;
-            // only the current batch can introduce a new dependency cycle.
-            selected_packs.clear();
-        }
-        for entry in &entries {
-            selected_packs.insert(entry.oid, entry.pack_id);
-        }
-        // Combining representations from different packs can turn two valid
-        // physical chains into an OID cycle. Materialize the displaced edges
-        // before rewriting local deltas into the response's OID namespace.
-        let displaced = entries
-            .iter()
-            .filter(|entry| delta_base_is_displaced(entry, &selected_packs))
-            .map(|entry| entry.oid)
-            .collect::<HashSet<_>>();
-        // Selected dense responses preserve REF_DELTA dependencies by object
-        // ID. Conservative responses order entries for their historical
-        // OFS_DELTA handling. External thin packs rewrite OFS_DELTA entries
-        // to REF_DELTA and have a client-proven base closure, so sorting the
-        // full batch only adds CPU and memory without changing correctness.
-        let entries = if selected_objects.is_none() && !allow_external_bases {
-            order_packed_entries(entries, &displaced)?
-        } else {
-            entries
-        };
-        let materialize = entries
-            .iter()
-            .filter_map(|entry| {
-                let materialize = displaced.contains(&entry.oid)
-                    || should_materialize_entry(
-                        entry,
-                        selected_objects,
-                        &emitted,
-                        &thin_bases,
-                        allow_external_bases,
-                    );
-                if selected_objects.is_none() {
-                    emitted.insert(entry.oid);
+            None => {
+                let locators = operation.lookup_packed_entry_locators(batch).await?;
+                if locators.len() != batch.len() {
+                    return Err(Error::InternalInvariant {
+                        invariant: "pack locator batch does not match object selection",
+                    });
                 }
-                materialize.then_some(entry.oid)
-            })
-            .collect::<Vec<_>>();
-        let objects = operation
-            .materialize_packed_entries(entries.clone(), &materialize)
-            .await?;
-        let materialized = objects
-            .into_iter()
-            .map(|object| (object.oid, object))
-            .collect::<HashMap<_, _>>();
-        let batch_cancellation = cancellation.clone();
-        let (next_writer, batch_stats) = tokio::task::spawn_blocking(move || {
-            writer.write_entries(entries, materialized, &batch_cancellation)
-        })
-        .await
-        .map_err(|source| Error::DecodeTask { source })??;
-        writer = next_writer;
-        stats.add(batch_stats);
+                let mut entries = batch.iter().copied().zip(locators).collect::<Vec<_>>();
+                // Pack order places same-pack bases in this or an earlier part,
+                // where the conservative writer has already emitted them.
+                entries.sort_unstable_by_key(|(_, locator)| {
+                    (locator.pack_id, locator.location.pack_offset)
+                });
+                conservative = entries;
+                &conservative
+            }
+        };
+        for part in generation_parts(planned, part_bytes) {
+            let (oids, locators): (Vec<_>, Vec<_>) = part.iter().copied().unzip();
+            let entries = operation
+                .read_packed_entries_with_locators(&oids, &locators)
+                .await?;
+            if locator_plan.is_none() {
+                // Earlier conservative parts already emitted their bases;
+                // only the current part can introduce a new dependency cycle.
+                selected_packs.clear();
+            }
+            for entry in &entries {
+                selected_packs.insert(entry.oid, entry.pack_id);
+            }
+            // Combining representations from different packs can turn two valid
+            // physical chains into an OID cycle. Materialize the displaced edges
+            // before rewriting local deltas into the response's OID namespace.
+            let displaced = entries
+                .iter()
+                .filter(|entry| delta_base_is_displaced(entry, &selected_packs))
+                .map(|entry| entry.oid)
+                .collect::<HashSet<_>>();
+            // Selected dense responses preserve REF_DELTA dependencies by object
+            // ID. Conservative responses order entries for their historical
+            // OFS_DELTA handling. External thin packs rewrite OFS_DELTA entries
+            // to REF_DELTA and have a client-proven base closure, so sorting the
+            // full part only adds CPU and memory without changing correctness.
+            let entries = if selected_objects.is_none() && !allow_external_bases {
+                order_packed_entries(entries, &displaced)?
+            } else {
+                entries
+            };
+            let materialize = entries
+                .iter()
+                .map(|entry| {
+                    let materialize = displaced.contains(&entry.oid)
+                        || should_materialize_entry(
+                            entry,
+                            selected_objects,
+                            &emitted,
+                            &thin_bases,
+                            allow_external_bases,
+                        );
+                    if selected_objects.is_none() {
+                        emitted.insert(entry.oid);
+                    }
+                    materialize
+                })
+                .collect::<Vec<_>>();
+            // A small delta can expand to a large object, so packed part bytes
+            // cannot bound materialization. Write each slice before expanding the
+            // next; every call sees the whole part for in-part delta bases.
+            let mut start = 0;
+            for (end, oids) in materialization_slices(&entries, &materialize, part_bytes)? {
+                let objects = operation
+                    .materialize_packed_entries(entries.clone(), &oids)
+                    .await?;
+                let materialized = objects
+                    .into_iter()
+                    .map(|object| (object.oid, object))
+                    .collect::<HashMap<_, _>>();
+                let slice = entries[start..end].to_vec();
+                start = end;
+                let part_cancellation = cancellation.clone();
+                let (next_writer, part_stats) = tokio::task::spawn_blocking(move || {
+                    writer.write_entries(slice, materialized, &part_cancellation)
+                })
+                .await
+                .map_err(|source| Error::DecodeTask { source })??;
+                writer = next_writer;
+                stats.add(part_stats);
+            }
+        }
     }
 
     if cancellation.is_cancelled() {
@@ -3046,6 +3151,64 @@ async fn generate_pack_with_operation(
         "remote Git response pack generated"
     );
     Ok(pack)
+}
+
+/// Split pack-ordered entries into parts of at most `part_bytes` packed bytes.
+///
+/// An entry larger than `part_bytes` forms its own part; per-entry reader
+/// limits, not the part size, decide whether it is admissible.
+fn generation_parts(
+    entries: &[(ObjectId, GitObjectLocator)],
+    part_bytes: u64,
+) -> impl Iterator<Item = &[(ObjectId, GitObjectLocator)]> {
+    let mut rest = entries;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let mut bytes = 0_u64;
+        let end = rest
+            .iter()
+            .position(|(_, locator)| {
+                bytes = bytes.saturating_add(locator.location.entry_len);
+                bytes > part_bytes
+            })
+            .map_or(rest.len(), |end| end.max(1));
+        let (part, tail) = rest.split_at(end);
+        rest = tail;
+        Some(part)
+    })
+}
+
+/// Split one ordered part into write slices whose materialized objects and
+/// their immediate delta bases fit `slice_bytes`.
+///
+/// Returns each slice's exclusive end and the objects it materializes. One
+/// object larger than `slice_bytes` forms its own slice; per-object reader
+/// limits decide whether it is admissible.
+fn materialization_slices(
+    entries: &[crate::reader::RemoteGitPackedEntry],
+    materialize: &[bool],
+    slice_bytes: u64,
+) -> Result<Vec<(usize, Vec<ObjectId>)>> {
+    let mut inflate = gix_features::zlib::Inflate::default();
+    let mut slices = Vec::new();
+    let mut oids = Vec::new();
+    let mut bytes = 0_u64;
+    for (index, (entry, materialize)) in entries.iter().zip(materialize).enumerate() {
+        if !*materialize {
+            continue;
+        }
+        let cost = crate::reader::materialized_bytes(entry, &mut inflate)?;
+        if !oids.is_empty() && bytes.saturating_add(cost) > slice_bytes {
+            slices.push((index, std::mem::take(&mut oids)));
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(cost);
+        oids.push(entry.oid);
+    }
+    slices.push((entries.len(), oids));
+    Ok(slices)
 }
 
 fn should_materialize_selected_entry(
@@ -3295,6 +3458,7 @@ impl PackWriter {
             checksum,
             content_hash,
             object_count: self.object_count,
+            shallow_boundary: Arc::default(),
         };
         // HashingWriter covered every header and entry write. Re-scanning this
         // file would add a second repository-sized read to every assembled
@@ -3566,8 +3730,13 @@ mod tests {
 
     #[test]
     fn generated_pack_wait_delays_are_jittered_and_bounded() {
-        for (attempt, ceiling) in [1_u64, 2, 4, 8, 16, 30, 30].into_iter().enumerate() {
-            let ceiling = Duration::from_secs(ceiling);
+        for (attempt, ceiling) in [
+            100_u64, 200, 400, 800, 1_600, 3_200, 6_400, 12_800, 25_600, 30_000, 30_000,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ceiling = Duration::from_millis(ceiling);
             for seed in [0, 1, 0xfeed_beef] {
                 let delay = generated_pack_cache_poll(attempt, seed);
                 assert!(delay >= ceiling / 2);
@@ -4860,6 +5029,82 @@ mod tests {
     }
 
     #[test]
+    fn generation_parts_bound_packed_bytes_and_admit_one_oversized_entry() {
+        let locator = |entry_len| GitObjectLocator {
+            ordinal: 0,
+            pack_id: MerkleHash::default(),
+            location: crab_metadata::git_object_locator::GitObjectLocation {
+                pack_offset: 0,
+                entry_len,
+                crc32: 0,
+            },
+            metadata: Default::default(),
+        };
+        for (lengths, expected) in [
+            (vec![], vec![]),
+            (vec![10, 10, 10], vec![vec![10, 10], vec![10]]),
+            (vec![30, 5, 15], vec![vec![30], vec![5, 15]]),
+            (vec![5, 30], vec![vec![5], vec![30]]),
+        ] {
+            let entries = lengths
+                .iter()
+                .map(|length| (ObjectId::null(gix_hash::Kind::Sha1), locator(*length)))
+                .collect::<Vec<_>>();
+            let parts = generation_parts(&entries, 20)
+                .map(|part| {
+                    part.iter()
+                        .map(|(_, locator)| locator.location.entry_len)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(parts, expected, "entry lengths {lengths:?}");
+        }
+    }
+
+    #[test]
+    fn materialization_slices_bound_expanded_bytes_and_admit_one_oversized_object() {
+        let base = ObjectId::from([9; 20]);
+        // Delta programs declaring (base size, result size); slices charge both.
+        let entries = [None, Some((10, 10)), Some((5, 15)), None, Some((10, 20))]
+            .into_iter()
+            .enumerate()
+            .map(|(index, sizes)| {
+                let oid = ObjectId::from([index as u8; 20]);
+                match sizes {
+                    None => valid_packed_entry(oid, Header::Blob, b"blob", None),
+                    Some((base_size, result_size)) => valid_packed_entry(
+                        oid,
+                        Header::RefDelta { base_id: base },
+                        &[base_size, result_size],
+                        Some(base),
+                    ),
+                }
+            })
+            .collect::<Vec<_>>();
+        let materialize = entries
+            .iter()
+            .map(|entry| entry.base_oid.is_some())
+            .collect::<Vec<_>>();
+        let oid = |index: u8| ObjectId::from([index; 20]);
+        for (slice_bytes, expected) in [
+            (100, vec![(5, vec![oid(1), oid(2), oid(4)])]),
+            (40, vec![(4, vec![oid(1), oid(2)]), (5, vec![oid(4)])]),
+            (
+                25,
+                vec![(2, vec![oid(1)]), (4, vec![oid(2)]), (5, vec![oid(4)])],
+            ),
+        ] {
+            let slices = materialization_slices(&entries, &materialize, slice_bytes)
+                .expect("delta size headers parse");
+            assert_eq!(slices, expected, "slice bytes {slice_bytes}");
+        }
+        assert_eq!(
+            materialization_slices(&entries, &[false; 5], 1).expect("nothing to size"),
+            vec![(5, Vec::new())]
+        );
+    }
+
+    #[test]
     fn generation_batch_covers_the_default_operation_object_bound() {
         let maximum = usize::try_from(crate::OperationLimits::default().max_logical_objects)
             .expect("default logical-object bound fits usize");
@@ -4877,6 +5122,7 @@ mod tests {
             size: 64,
             object_count: 5,
             selection_object_count: 3,
+            shallow: Vec::new(),
         };
 
         assert!(generated_pack_descriptor_matches_request(
@@ -4909,6 +5155,7 @@ mod tests {
             size: 64,
             object_count: 2,
             selection_object_count: 3,
+            shallow: Vec::new(),
         };
 
         assert!(!generated_pack_descriptor_matches_request(
@@ -4917,6 +5164,42 @@ mod tests {
             Some(3),
             10,
         ));
+    }
+
+    #[test]
+    fn only_request_cache_descriptors_carry_a_shallow_boundary() {
+        let oid = "1".repeat(40);
+        let mut fields = serde_json::json!({
+            "version": GENERATED_PACK_CACHE_VERSION,
+            "request_hash": "request",
+            "content_hash": "a".repeat(64),
+            "checksum": "b".repeat(40),
+            "size": 64,
+            "object_count": 3,
+            "selection_object_count": 3,
+            "shallow": [oid],
+        });
+        let descriptor = decode_generated_pack_descriptor(&serde_json::to_vec(&fields).unwrap())
+            .expect("a request descriptor carries its boundary");
+
+        assert_eq!(
+            descriptor.shallow,
+            [ObjectId::from_hex(oid.as_bytes()).unwrap()]
+        );
+        assert!(generated_pack_descriptor_matches_request(
+            &descriptor,
+            "request",
+            None,
+            10,
+        ));
+        assert!(!generated_pack_descriptor_matches_request(
+            &descriptor,
+            "request",
+            Some(3),
+            10,
+        ));
+        fields["shallow"] = serde_json::json!([]);
+        assert!(decode_generated_pack_descriptor(&serde_json::to_vec(&fields).unwrap()).is_err());
     }
 
     #[test]

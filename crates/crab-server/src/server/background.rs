@@ -18,6 +18,8 @@ use std::{
 use uuid::Uuid;
 
 const PROJECTION_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+/// Longest a swept repository's verified snapshot is reused while it stays idle.
+const PROJECTION_PROBE_MAX: Duration = Duration::from_secs(60);
 const PROJECTION_SWEEP_BATCH: usize = 16;
 const PROJECTION_RETRY_BASE: Duration = Duration::from_secs(10);
 const PROJECTION_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
@@ -186,11 +188,20 @@ pub(super) async fn sweep_account_audit(server: Arc<Server>) -> Result<()> {
 
 struct ProjectionSweepState {
     source_token: String,
+    changed_at: Instant,
     next_attempt: Instant,
     retry_delay: Duration,
 }
 
 impl ProjectionSweepState {
+    /// Reuse a verified snapshot for as long as the repository has stayed idle,
+    /// within the sweep bounds. Each probe costs ref-head LISTs; pushes through
+    /// this node invalidate the snapshot, so they are probed immediately.
+    fn probe_window(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.changed_at)
+            .clamp(PROJECTION_SWEEP_INTERVAL, PROJECTION_PROBE_MAX)
+    }
+
     fn record_schedule(&mut self, now: Instant, schedule: MaintenanceSchedule) {
         if schedule == MaintenanceSchedule::Deferred {
             self.next_attempt = now + PROJECTION_SWEEP_INTERVAL;
@@ -251,9 +262,13 @@ pub(super) async fn sweep_projections(server: Arc<Server>) -> Result<()> {
             }
             let now = Instant::now();
             let probe_started = now;
-            let source = match crate::repository::projection::current_source(
+            let window = states
+                .get(&repository.id)
+                .map_or(PROJECTION_SWEEP_INTERVAL, |state| state.probe_window(now));
+            let source = match crate::repository::projection::current_source_within(
                 &repository,
                 &server,
+                window,
                 &server.cancellation,
             )
             .await
@@ -286,6 +301,7 @@ pub(super) async fn sweep_projections(server: Arc<Server>) -> Result<()> {
                 .entry(repository.id)
                 .or_insert_with(|| ProjectionSweepState {
                     source_token: String::new(),
+                    changed_at: now,
                     next_attempt: now,
                     retry_delay: PROJECTION_RETRY_BASE,
                 });
@@ -296,6 +312,7 @@ pub(super) async fn sweep_projections(server: Arc<Server>) -> Result<()> {
                 );
                 server.metrics.update_projection_state(false, 0, 0.0, 0);
                 state.source_token = source.source_token.clone();
+                state.changed_at = now;
                 state.next_attempt = now;
                 state.retry_delay = PROJECTION_RETRY_BASE;
             } else {
@@ -343,6 +360,7 @@ mod tests {
         let retry_delay = Duration::from_secs(40);
         let mut state = ProjectionSweepState {
             source_token: "source".into(),
+            changed_at: now,
             next_attempt: now,
             retry_delay,
         };
@@ -351,5 +369,28 @@ mod tests {
 
         assert_eq!(state.next_attempt, now + PROJECTION_SWEEP_INTERVAL);
         assert_eq!(state.retry_delay, retry_delay);
+    }
+
+    #[test]
+    fn projection_probe_window_grows_with_idle_time_within_bounds() {
+        let changed_at = Instant::now();
+        let state = ProjectionSweepState {
+            source_token: "source".into(),
+            changed_at,
+            next_attempt: changed_at,
+            retry_delay: PROJECTION_RETRY_BASE,
+        };
+
+        let windows =
+            [0, 20, 3600].map(|idle| state.probe_window(changed_at + Duration::from_secs(idle)));
+
+        assert_eq!(
+            windows,
+            [
+                PROJECTION_SWEEP_INTERVAL,
+                Duration::from_secs(20),
+                PROJECTION_PROBE_MAX
+            ]
+        );
     }
 }

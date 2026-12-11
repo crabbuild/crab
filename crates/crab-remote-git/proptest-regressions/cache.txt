@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 2a86e542fedaba84d1a569ada1cdcab705f9a7efd3298e617a3bf1ae0518685a # shrinks to max_entries = 2, max_bytes = 10, operations = [Insert(2, 0), Insert(0, 1), Get(2), Insert(3, 0)]

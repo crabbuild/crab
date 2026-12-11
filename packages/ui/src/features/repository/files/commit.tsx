@@ -228,6 +228,7 @@ export function CommitDialog({
   onOpenChange,
   onSubmit,
   filename,
+  review,
   ...props
 }: Omit<CommitProps, "cancel"> & {
   children: ReactNode;
@@ -235,6 +236,7 @@ export function CommitDialog({
   onOpenChange: (open: boolean) => void;
   onSubmit: (event: FormEvent) => void;
   filename: string;
+  review?: ReactNode;
 }) {
   return (
     <Dialog
@@ -254,6 +256,7 @@ export function CommitDialog({
             Save {filename} to the repository.
           </DialogDescription>
         </DialogHeader>
+        {review}
         <form onSubmit={onSubmit}>
           <CommitFields {...props} cancel={() => onOpenChange(false)} />
         </form>

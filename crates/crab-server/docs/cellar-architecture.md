@@ -181,8 +181,9 @@ updates and symbolic HEAD.
 
 **Git publication and recovery.** A smart Git push, browser or API-generated
 ref update, or mirror ref sync stages an immutable capsule under the existing ref
-leases. The publisher creates recovery pins in both GC domains, then asks the
-Repository Cell to authorize that exact capsule under its captured owner epoch.
+leases. Through the GC writer fences those leases already hold, the publisher
+creates recovery pins in both GC domains. It then asks the Repository Cell to
+authorize that exact capsule under its captured owner epoch.
 The decision binds the repository UUID, placement, and ref bases. Symbolic HEAD
 retargeting uses the same decision with the expected HEAD, destination branch,
 and destination OID. After Cellar acknowledges the decision, the provider can

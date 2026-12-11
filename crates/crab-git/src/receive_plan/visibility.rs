@@ -88,6 +88,42 @@ pub fn plan_visibility_with_commits<R: Received, S: VisibilitySource, C: Fn() ->
     })
 }
 
+/// Committed commits and tags that `new` first reaches outside the received objects.
+///
+/// A proven ref whose tip is in this set is a candidate prior closure for
+/// [`plan_visibility_with_commits`], which reuses it only after finding that tip
+/// in the new graph. Follows received commits and tags only, within `limits`.
+pub fn received_frontier<R: Received, S: GraphSource, C: Fn() -> bool>(
+    incoming: &R,
+    new: ObjectId,
+    source: &mut S,
+    limits: GraphLimits,
+    cancelled: C,
+) -> Result<BTreeSet<ObjectId>> {
+    let mut validator = Validator::new(incoming, source, limits, cancelled);
+    let mut frontier = BTreeSet::new();
+    let mut seen = HashSet::new();
+    let mut pending = vec![new];
+    while let Some(oid) = pending.pop() {
+        validator.step()?;
+        if !seen.insert(oid) {
+            continue;
+        }
+        if incoming.size(&oid).is_none() {
+            frontier.insert(oid);
+            continue;
+        }
+        let node = validator.load(oid)?;
+        pending.extend(
+            node.links
+                .into_iter()
+                .filter(|(_, kind)| matches!(kind, Kind::Commit | Kind::Tag))
+                .map(|(oid, _)| oid),
+        );
+    }
+    Ok(frontier)
+}
+
 impl<R: Received, S: VisibilitySource, C: Fn() -> bool> Validator<'_, R, S, C> {
     fn prior_contains(&mut self, oid: ObjectId) -> Result<bool> {
         self.source

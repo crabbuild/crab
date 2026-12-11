@@ -131,23 +131,7 @@ pub async fn load_current_publication_catalog(
 ) -> Result<PublicationCatalogLookup> {
     with_current_root(layout, initial, |root| async move {
         let captured = open_sources(layout, &root).await?;
-        // Physical sources are a superset of selected logical members.
-        // Extra rows can only prevent a miss; no row or precedence escapes
-        // this probe without the complete reconciliation used by readers.
-        let order = captured
-            .runs
-            .values()
-            .flat_map(|(_, capsules)| capsules.iter().map(|capsule| capsule.hash().to_owned()))
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let probe = captured
-            .checkpoint
-            .as_ref()
-            .map(|checkpoint| checkpoint.pointer_catalog_lookup(layout, MAX_CATALOG_BYTES))
-            .transpose()?
-            .unwrap_or_else(|| PointerCatalogLookup::empty(MAX_CATALOG_BYTES))
-            .with_run_sources(captured.sources(layout)?, &order)?;
+        let probe = captured.probe(layout)?;
         let count = usize::try_from(captured.visible.capsule_count)
             .map_err(|_| corrupt("pending capsule count cannot be represented"))?;
         Ok(PublicationCatalogLookup {
@@ -160,6 +144,33 @@ pub async fn load_current_publication_catalog(
         })
     })
     .await
+}
+
+/// Select literal-blob evidence for `oids` at exactly the supplied root.
+///
+/// The caller retains the captured roots against GC. A miss in every captured
+/// source proves that no literal row exists without reconciling visibility; a
+/// hit completes the same reconciliation as ordinary readers before returning.
+pub async fn load_literal_evidence_from_root(
+    layout: &StoreLayout<Store>,
+    root: &RootSnapshot,
+    oids: &[String],
+) -> Result<BTreeMap<String, u64>> {
+    let captured = open_sources(layout, root).await?;
+    let mut work = PageWork::new(MAX_CATALOG_BYTES, 0);
+    if !captured
+        .probe(layout)?
+        .has_literal_rows(layout.store(), oids, &mut work)
+        .await?
+    {
+        return Ok(BTreeMap::new());
+    }
+    reconcile(layout, root, &captured)
+        .await?
+        .lookup(layout)?
+        .0
+        .literals(layout.store(), oids)
+        .await
 }
 
 async fn with_current_root<T, Read, ReadFuture>(
@@ -290,6 +301,26 @@ impl SourceCapture {
             .map(|(run, _)| run.catalog_source(layout))
             .collect::<Result<Vec<_>>>()
             .map(|sources| sources.into_iter().flatten().collect())
+    }
+
+    /// Index every physical capsule, a superset of the selected logical members.
+    ///
+    /// Extra rows can only prevent a miss; no row or precedence escapes this
+    /// probe without the complete reconciliation used by readers.
+    fn probe(&self, layout: &StoreLayout<Store>) -> Result<PointerCatalogLookup> {
+        let order = self
+            .runs
+            .values()
+            .flat_map(|(_, capsules)| capsules.iter().map(|capsule| capsule.hash().to_owned()))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        self.checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.pointer_catalog_lookup(layout, MAX_CATALOG_BYTES))
+            .transpose()?
+            .unwrap_or_else(|| PointerCatalogLookup::empty(MAX_CATALOG_BYTES))
+            .with_run_sources(self.sources(layout)?, &order)
     }
 }
 

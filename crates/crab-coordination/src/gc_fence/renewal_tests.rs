@@ -9,6 +9,7 @@ struct PausedUpdateStore {
     lose_response: AtomicBool,
     pause_get_path: Mutex<Option<String>>,
     clock_advance_secs: std::sync::atomic::AtomicU64,
+    requests: std::sync::Mutex<Vec<&'static str>>,
     entered: tokio::sync::Notify,
     resume: tokio::sync::Notify,
 }
@@ -27,6 +28,7 @@ impl ObjectStore for PausedUpdateStore {
         payload: object_store::PutPayload,
         options: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
+        self.requests.lock().unwrap().push("PUT");
         if matches!(options.mode, object_store::PutMode::Update(_))
             && self.pause.swap(false, Ordering::SeqCst)
         {
@@ -58,6 +60,10 @@ impl ObjectStore for PausedUpdateStore {
         path: &Path,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
+        self.requests
+            .lock()
+            .unwrap()
+            .push(if options.head { "HEAD" } else { "GET" });
         let pause = {
             let mut target = self.pause_get_path.lock().await;
             if target.as_deref() == Some(path.as_ref()) {
@@ -112,6 +118,34 @@ impl ObjectStore for PausedUpdateStore {
 }
 
 const TTL: Duration = Duration::from_secs(30);
+
+#[tokio::test]
+async fn paired_admission_shares_clock_samples_and_rooted_release_skips_reads() {
+    let backend = Arc::new(PausedUpdateStore::default());
+    let store: Arc<dyn ObjectStore> = backend.clone();
+    let domains = ["global", "repo"];
+    // First use initializes both domains; every later push pays the steady state.
+    let [global, repo] = GcFenceLease::acquire_writers(&store, domains, TTL)
+        .await
+        .unwrap();
+    global.release_committed_writer().await.unwrap();
+    repo.release_committed_writer().await.unwrap();
+    backend.requests.lock().unwrap().clear();
+
+    let [global, repo] = GcFenceLease::acquire_writers(&store, domains, TTL)
+        .await
+        .unwrap();
+    let (global_released, repo_released) = tokio::join!(
+        global.release_committed_writer(),
+        repo.release_committed_writer()
+    );
+    global_released.unwrap();
+    repo_released.unwrap();
+
+    let requests = backend.requests.lock().unwrap().clone();
+    let count = |verb| requests.iter().filter(|request| **request == verb).count();
+    assert_eq!([count("GET"), count("HEAD"), count("PUT")], [8, 2, 6]);
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn renewal_is_independent_of_another_writer_admission() {
@@ -210,10 +244,11 @@ async fn delayed_renewal_cannot_restore_lost_authority() {
             let path = gc_fence_path("repo").unwrap();
             let (mut control, _) = load_control(&store, &path).await.unwrap();
             if mode == GcFenceMode::Writer && loss != "recreated" {
-                let Claim::Writer { path, .. } = &lease.inner.claim else {
+                let Claim::Writer { path, offset, .. } = &lease.inner.claim else {
                     unreachable!();
                 };
-                let (mut slot, _) = load_slot(&store, path, &control).await.unwrap();
+                let (mut ledger, _) = load_ledger(&store, path, &control).await.unwrap();
+                let slot = &mut ledger.slots[*offset];
                 if loss == "removed" {
                     slot.writer = None;
                     slot.epoch += 1;
@@ -223,7 +258,7 @@ async fn delayed_renewal_cannot_restore_lost_authority() {
                 store
                     .put(
                         &Path::from(path.as_str()),
-                        encode(path, &slot).unwrap().into(),
+                        ledger.encode(path).unwrap().into(),
                     )
                     .await
                     .unwrap();
@@ -338,7 +373,7 @@ async fn cancelled_sweep_scan_releases_its_closed_gate() {
     let store: Arc<dyn ObjectStore> = backend.clone();
     let path = gc_fence_path("repo").unwrap();
     let (control, _) = ready_control(&store, &path).await.unwrap();
-    *backend.pause_get_path.lock().await = Some(slot_path(&path, &control.incarnation, 0));
+    *backend.pause_get_path.lock().await = Some(control.ledger_path(&path, 0));
     let sweeping_store = store.clone();
     let task =
         tokio::spawn(
@@ -534,7 +569,7 @@ async fn expired_slot_retirement_cannot_erase_a_racing_live_claim() {
         .await
         .unwrap();
     super::tests::expire(&store, &writer, 1).await;
-    let Claim::Writer { path, .. } = &writer.inner.claim else {
+    let Claim::Writer { path, offset, .. } = &writer.inner.claim else {
         unreachable!();
     };
     *backend.pause_get_path.lock().await = Some(path.clone());
@@ -552,7 +587,8 @@ async fn expired_slot_retirement_cannot_erase_a_racing_live_claim() {
         .await
         .unwrap();
     let (control, _) = load_control(&store, &writer.inner.path).await.unwrap();
-    let (mut slot, version) = load_slot(&store, path, &control).await.unwrap();
+    let (mut ledger, version) = load_ledger(&store, path, &control).await.unwrap();
+    let slot = &mut ledger.slots[*offset];
     let now = backend_unix_time(&store, &Path::from(path.as_str()))
         .await
         .unwrap();
@@ -560,7 +596,7 @@ async fn expired_slot_retirement_cannot_erase_a_racing_live_claim() {
     // Its outstanding slot CAS must still be respected until it drains.
     slot.epoch += 2;
     slot.writer = Some(Holder::new("late-contender", now, TTL).unwrap());
-    let expected = encode(path, &slot).unwrap();
+    let expected = ledger.encode(path).unwrap();
     update(
         &store,
         &Path::from(path.as_str()),

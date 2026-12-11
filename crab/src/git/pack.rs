@@ -1541,7 +1541,6 @@ fn create_connectivity_proof_pack_blocking(
         pack_tmp.path(),
         &canonical_name,
         0,
-        false,
     )?;
     validate_connectivity_proof_tips(&installed, ref_tips)?;
     let keep_path = installed.pack_path.with_extension("keep");

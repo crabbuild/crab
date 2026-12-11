@@ -23,6 +23,13 @@ pub enum MetadataError {
     /// A native publication receipt cannot be admitted by its bounded reader.
     #[error("capsule plan uses {bytes} encoded bytes, exceeding its {maximum}-byte limit")]
     CapsulePlanSize { bytes: u64, maximum: u64 },
+    /// A Git visibility proof built for publication exceeds a bound its readers enforce.
+    #[error("{proof} exceeds its {maximum}-{unit} limit")]
+    VisibilityProofLimit {
+        proof: &'static str,
+        unit: &'static str,
+        maximum: u64,
+    },
     /// A locally constructed capsule-protocol record violates its wire contract.
     #[error("invalid capsule-protocol {record}: {reason}")]
     CapsuleContract {

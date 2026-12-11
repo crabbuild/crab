@@ -167,10 +167,13 @@ impl Store {
     }
 
     /// Use the canonical provider for strict origin proofs or target selection.
+    ///
+    /// Every read reaches the origin: edge routes and retained reads are dropped.
     #[must_use]
     pub fn without_cdn_route(mut self) -> Self {
         self.cdn = None;
         self.capsule_control_cache = None;
+        self.verified_reads = None;
         self
     }
 
@@ -261,7 +264,8 @@ impl Store {
     ///
     /// Size and range must come from an authenticated descriptor. The verifier
     /// must only perform format and integrity checks. It can run twice when the
-    /// first source is corrupt. Publish only the verified value.
+    /// first source is corrupt. Publish only the verified value. Origin reads
+    /// reuse a [`super::VerifiedReadCache`] attached to this store.
     pub fn read_verified<'a, T, E, F, Fut>(
         &'a self,
         path: &'a Path,
@@ -276,13 +280,16 @@ impl Store {
         Fut: Future<Output = std::result::Result<T, E>> + Send + 'a,
     {
         Box::pin(async move {
+            let unit = range.clone().unwrap_or(0..size);
             let origin = async {
                 let bytes = match &range {
                     Some(range) => self.range_get(path, range.clone()).await?,
                     None => self.get_immutable_bounded(path, size).await?,
                 };
                 let nonempty = !bytes.is_empty();
-                let value = verify(bytes).await?;
+                let value = self
+                    .verify_and_retain(path, unit.clone(), bytes, &verify)
+                    .await?;
                 if nonempty {
                     self.observe_verified_origin_only_read(path);
                 }
@@ -295,6 +302,9 @@ impl Store {
                 .cdn_attempt(path)
                 .filter(|edge| edge.admits(size, range_bytes))
             else {
+                if let Some(value) = self.reuse_verified(path, unit.clone(), &verify).await? {
+                    return Ok(value);
+                }
                 return origin.await;
             };
 

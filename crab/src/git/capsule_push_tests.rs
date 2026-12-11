@@ -113,6 +113,57 @@ impl StorageObserver for RecordingObserver {
     }
 }
 
+/// Pack exactly `objects` the way a push generates its pack, and return the
+/// installed pack with its entries in pack-offset order.
+fn generated_pack(
+    repository: &Path,
+    objects: &[gix_hash::ObjectId],
+) -> (
+    crab_git::pack::InstalledPack,
+    Vec<(gix_hash::ObjectId, u64)>,
+) {
+    use std::io::Write as _;
+    let prefix = repository.join(".git/generated/pack");
+    std::fs::create_dir_all(prefix.parent().unwrap()).unwrap();
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(["-c", "pack.writeReverseIndex=true", "pack-objects", "-q"])
+        .arg("--delta-base-offset")
+        .arg(&prefix)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for oid in objects {
+        writeln!(stdin, "{oid}").unwrap();
+    }
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "git pack-objects failed");
+    let name = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+    let path = |extension| prefix.with_file_name(format!("pack-{name}.{extension}"));
+    let installed = crab_git::pack::InstalledPack {
+        git_sha1: name.clone(),
+        pack_path: path("pack"),
+        idx_path: path("idx"),
+        rev_path: path("rev"),
+    };
+    let pack_len = std::fs::metadata(&installed.pack_path).unwrap().len();
+    let entries = crab_git::pack_locator::PackLocationIter::open(
+        &installed.idx_path,
+        &installed.rev_path,
+        pack_len,
+    )
+    .unwrap()
+    .map(|location| location.map(|location| (location.oid, location.pack_offset)))
+    .collect::<std::result::Result<Vec<_>, _>>()
+    .unwrap();
+    (installed, entries)
+}
+
 fn git(repository: &Path, arguments: &[&str]) -> String {
     let output = Command::new("git")
         .arg("-C")
@@ -645,74 +696,105 @@ fn generated_object_inventory_preserves_order_and_physical_pointer_bytes() {
         shard_hint: Some([8; 32]),
     };
     std::fs::write(source.path().join("pointer"), pointer.serialize()).unwrap();
-    std::fs::write(source.path().join("large"), vec![b'x'; 1024 * 1024]).unwrap();
+    let mut large = vec![b'x'; 1024 * 1024];
+    std::fs::write(source.path().join("large"), &large).unwrap();
+    for file in 0..50 {
+        std::fs::write(
+            source.path().join(format!("file{file:02}")),
+            format!("{file}\n"),
+        )
+        .unwrap();
+    }
     git(source.path(), &["add", "."]);
     git(source.path(), &["commit", "-m", "inventory"]);
+    // A second version makes the pack store the large blob and root tree as deltas.
+    large.push(b'y');
+    std::fs::write(source.path().join("large"), &large).unwrap();
+    std::fs::write(source.path().join("file00"), "changed\n").unwrap();
+    git(source.path(), &["commit", "-am", "delta"]);
     let oid = |spec| {
         gix_hash::ObjectId::from_hex(git(source.path(), &["rev-parse", spec]).as_bytes()).unwrap()
     };
     let pointer_oid = oid("HEAD:pointer");
     let large_oid = oid("HEAD:large");
-    let ids = [oid("HEAD"), large_oid, oid("HEAD^{tree}"), pointer_oid];
+    let ids = [
+        oid("HEAD"),
+        oid("HEAD^"),
+        large_oid,
+        oid("HEAD^:large"),
+        oid("HEAD^{tree}"),
+        oid("HEAD^^{tree}"),
+        pointer_oid,
+    ];
     git(
         source.path(),
         &["replace", &pointer_oid.to_string(), &large_oid.to_string()],
     );
-    for packed in [false, true] {
-        if packed {
-            git(source.path(), &["gc", "--prune=now"]);
-        }
-        let inventory =
-            inspect_generated_objects(&source.path().join(".git"), &ids, &BTreeMap::new()).unwrap();
-        assert_eq!(
-            inventory.kinds,
-            [
-                gix_object::Kind::Commit,
-                gix_object::Kind::Blob,
-                gix_object::Kind::Tree,
-                gix_object::Kind::Blob
-            ]
+    // Packs carry physical bytes: the replacement must not reach inspection.
+    let (installed, entries) = generated_pack(source.path(), &ids);
+    let inventory = inspect_generated_objects(&installed, &entries, &BTreeMap::new()).unwrap();
+    let kind = |oid: &gix_hash::ObjectId| {
+        let kind = git(
+            source.path(),
+            &["--no-replace-objects", "cat-file", "-t", &oid.to_string()],
         );
-        assert_eq!(inventory.pointers, [pointer.clone()]);
-    }
-    assert!(
-        inspect_generated_objects(
-            &source.path().join(".git"),
-            &[gix_hash::ObjectId::from_hex(b"ffffffffffffffffffffffffffffffffffffffff").unwrap()],
-            &BTreeMap::new(),
+        gix_object::Kind::from_bytes(kind.as_bytes()).unwrap()
+    };
+    assert_eq!(
+        (inventory.kinds, inventory.pointers),
+        (
+            entries.iter().map(|(oid, _)| kind(oid)).collect::<Vec<_>>(),
+            vec![pointer]
         )
-        .is_err()
     );
 }
 
 #[test]
-fn generated_object_inventory_rejects_a_pointer_with_a_forged_object_id() {
+fn generated_objects_follow_the_receive_object_rules() {
     let source = tempfile::tempdir().unwrap();
     git(source.path(), &["init", "--initial-branch=main"]);
-    let pointer = crab_types::pointer::Pointer {
-        file_hash: [7; 32],
-        size: 1234,
-        shard_hint: None,
+    let literal = |kind: &str, body: &[u8]| {
+        std::fs::write(source.path().join("literal"), body).unwrap();
+        let oid = git(
+            source.path(),
+            &["hash-object", "-w", "--literally", "-t", kind, "literal"],
+        );
+        gix_hash::ObjectId::from_hex(oid.as_bytes()).unwrap()
     };
-    std::fs::write(source.path().join("pointer"), pointer.serialize()).unwrap();
-    let oid = git(source.path(), &["hash-object", "-w", "pointer"]);
-    let forged = "f".repeat(40);
-    let git_dir = source.path().join(".git");
-    let target_dir = git_dir.join("objects/ff");
-    std::fs::create_dir_all(&target_dir).unwrap();
-    std::fs::copy(
-        git_dir.join("objects").join(&oid[..2]).join(&oid[2..]),
-        target_dir.join(&forged[2..]),
-    )
-    .unwrap();
-    let error = inspect_generated_objects(
-        &git_dir,
-        &[gix_hash::ObjectId::from_hex(forged.as_bytes()).unwrap()],
-        &BTreeMap::new(),
-    )
-    .err()
-    .unwrap();
-    assert!(matches!(error, CrabError::CorruptObject { .. }));
+    let tree = |entries: &[(&str, gix_hash::ObjectId)]| {
+        let mut body = Vec::new();
+        for (entry, oid) in entries {
+            body.extend_from_slice(entry.as_bytes());
+            body.push(0);
+            body.extend_from_slice(oid.as_bytes());
+        }
+        literal("tree", &body)
+    };
+    let blob = literal("blob", b"file\n");
+    let directory = tree(&[("100644 file", blob)]);
+    // Early Git wrote zero-padded tree modes; redis's history still has them.
+    let legacy = tree(&[("100644 README", blob), ("040000 src", directory)]);
+    let unsorted = tree(&[("100644 b", blob), ("100644 a", blob)]);
+    let anonymous = literal(
+        "commit",
+        format!(
+            "tree {directory}\ncommitter Test <test@example.invalid> 1700000000 +0000\n\nno author\n"
+        )
+        .as_bytes(),
+    );
+    let outcome = |oid| {
+        let (installed, entries) = generated_pack(source.path(), &[oid]);
+        match inspect_generated_objects(&installed, &entries, &BTreeMap::new()) {
+            Ok(_) => "accepted".to_owned(),
+            Err(CrabError::PushMalformedObject { kind, .. }) => format!("rejected {kind}"),
+            Err(error) => format!("failed: {error}"),
+        }
+    };
+
+    assert_eq!(
+        [legacy, unsorted, anonymous].map(outcome),
+        ["accepted", "rejected tree", "rejected commit"]
+    );
 }
 
 #[test]
@@ -812,9 +894,12 @@ async fn exact_pack_lfs_absence_matches_range_discovery() {
             let replacement = git(source.path(), &["rev-parse", "HEAD:tracked.txt"]);
             git(source.path(), &["replace", &original, &replacement]);
         }
+        let remote_refs = BTreeMap::from([("refs/heads/main".to_owned(), old.clone())]);
+        let excluded = pack_exclusions(&git_dir, &remote_refs, false).unwrap();
         let prepared = prepare_git_packs(
             &git_dir,
-            &BTreeMap::from([("refs/heads/main".to_owned(), old.clone())]),
+            &remote_refs,
+            excluded.as_deref(),
             &[RefUpdate {
                 ref_name: "refs/heads/main".to_owned(),
                 old_sha: Some(old.clone()),
@@ -822,7 +907,6 @@ async fn exact_pack_lfs_absence_matches_range_discovery() {
                 force: false,
             }],
             16 * 1024 * 1024,
-            false,
             &BTreeMap::new(),
         )
         .await
@@ -869,12 +953,13 @@ async fn fast_forward_visibility_reuses_proven_ancestry_for_empty_removals() {
         new_sha: new_oid.clone(),
         force: false,
     }];
+    let excluded = pack_exclusions(&git_dir, &remote_refs, false).unwrap();
     let prepared = prepare_git_packs(
         &git_dir,
         &remote_refs,
+        excluded.as_deref(),
         &updates,
         16 * 1024 * 1024,
-        false,
         &BTreeMap::new(),
     )
     .await
@@ -891,12 +976,13 @@ async fn fast_forward_visibility_reuses_proven_ancestry_for_empty_removals() {
         (multi.as_slice(), false),
         (updates.as_slice(), true),
     ] {
+        let excluded = pack_exclusions(&git_dir, &remote_refs, full_graph).unwrap();
         let unproven = prepare_git_packs(
             &git_dir,
             &remote_refs,
+            excluded.as_deref(),
             scope,
             16 * 1024 * 1024,
-            full_graph,
             &BTreeMap::new(),
         )
         .await
@@ -980,12 +1066,13 @@ async fn sibling_ref_objects_are_not_used_as_a_fast_forward_visibility_delta() {
         force: false,
     }];
 
+    let excluded = pack_exclusions(&git_dir, &remote_refs, false).unwrap();
     let prepared = prepare_git_packs(
         &git_dir,
         &remote_refs,
+        excluded.as_deref(),
         &updates,
         16 * 1024 * 1024,
-        false,
         &BTreeMap::new(),
     )
     .await
@@ -1156,12 +1243,13 @@ async fn full_graph_pack_contains_more_history_than_incremental_pack() {
         force: false,
     }];
 
+    let excluded = pack_exclusions(&git_dir, &remote_refs, false).unwrap();
     let incremental = prepare_git_packs(
         &git_dir,
         &remote_refs,
+        excluded.as_deref(),
         &updates,
         16 * 1024 * 1024,
-        false,
         &BTreeMap::new(),
     )
     .await
@@ -1169,9 +1257,9 @@ async fn full_graph_pack_contains_more_history_than_incremental_pack() {
     let full = prepare_git_packs(
         &git_dir,
         &remote_refs,
+        None,
         &updates,
         16 * 1024 * 1024,
-        true,
         &BTreeMap::new(),
     )
     .await
@@ -2219,4 +2307,81 @@ async fn multi_ref_visibility_preparation_preserves_exact_shared_replacements_an
         prepare_visibility_delta(&directory, &edits, &BTreeSet::new(), None, &cancelled),
         Err(CrabError::Cancelled)
     ));
+}
+
+fn tag_spec(name: &str) -> PushSpec {
+    PushSpec {
+        force: false,
+        src: format!("refs/tags/{name}"),
+        dst: format!("refs/tags/{name}"),
+    }
+}
+
+#[test]
+fn only_independent_multi_ref_pushes_split_an_oversized_proof() {
+    let specs = [tag_spec("a"), tag_spec("b")];
+    let cases = [
+        (PushConfig::default(), &specs[..], true),
+        (PushConfig::default(), &specs[..1], false),
+        (
+            PushConfig {
+                atomic: true,
+                ..PushConfig::default()
+            },
+            &specs[..],
+            false,
+        ),
+        (
+            PushConfig {
+                mirror_plan_id: Some("a".repeat(64)),
+                ..PushConfig::default()
+            },
+            &specs[..],
+            false,
+        ),
+        (
+            PushConfig {
+                active_active_replication: Some(active_active_replication()),
+                ..PushConfig::default()
+            },
+            &specs[..],
+            false,
+        ),
+    ];
+
+    let splits = cases
+        .iter()
+        .map(|(config, specs, _)| splittable(config, specs))
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        splits,
+        cases.iter().map(|(_, _, split)| *split).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn failed_batch_reports_refs_earlier_batches_published() {
+    let mut committed = PushResult::empty();
+    committed
+        .outcomes
+        .insert("refs/tags/a".to_owned(), RefPushOutcome::Ok);
+    let mut nested = PushResult::empty();
+    nested
+        .outcomes
+        .insert("refs/tags/b".to_owned(), RefPushOutcome::Ok);
+    let error = CrabError::PushPartialOutcome {
+        outcomes: Box::new(nested),
+        source: Box::new(CrabError::Cancelled),
+    };
+
+    let CrabError::PushPartialOutcome { outcomes, .. } =
+        with_unattempted(committed, &[tag_spec("b"), tag_spec("c")], error)
+    else {
+        panic!("a failed batch must keep per-ref outcomes");
+    };
+
+    let published = ["refs/tags/a", "refs/tags/b", "refs/tags/c"]
+        .map(|name| matches!(outcomes.outcomes.get(name), Some(RefPushOutcome::Ok)));
+    assert_eq!(published, [true, true, false]);
 }

@@ -538,11 +538,12 @@ pub(super) async fn load_run_git_control(
             .size()
             .checked_sub(CapsuleRunControl::trailer_bytes())
             .ok_or_else(|| corrupt(&path, "capsule run is shorter than its trailer"))?;
-        let trailer = router
+        let range = router
             .store()
-            .range_get(&path, start..pointer.size())
+            .read_retained(&path, start..pointer.size(), |trailer| async move {
+                CapsuleRunControl::footer_range(&trailer, pointer)
+            })
             .await?;
-        let range = CapsuleRunControl::footer_range(&trailer, pointer)?;
         let control = router
             .store()
             .read_verified(&path, pointer.size(), Some(range), |footer| async {
@@ -662,8 +663,10 @@ pub async fn load_ref_heads_for_push(
     root: &super::RepositoryRoot,
 ) -> Result<Vec<CapsuleRefHead>> {
     let origin = super::ref_head::cache::origin(router);
-    let cached = load_checkpoint_ref_heads(router, root, origin.as_deref()).await?;
-    let objects = list_ref_head_objects(router).await?;
+    let (cached, objects) = futures_util::try_join!(
+        load_checkpoint_ref_heads(router, root, origin.as_deref()),
+        list_ref_head_objects(router),
+    )?;
     Ok(load_ref_head_bodies(router, &objects, &cached, None)
         .await?
         .into_iter()
@@ -771,11 +774,17 @@ async fn capture_ref_head_snapshot_inner(
     let origin = super::ref_head::cache::origin(router);
     // Diagnostics deliberately use physical heads; the derived checkpoint cache
     // would consume an immutable payload outside their explicit control budget.
-    let mut previous = match budget {
-        Some(_) => BTreeMap::new(),
-        None => load_checkpoint_ref_heads(router, root, origin.as_deref()).await?,
-    };
-    let mut before = list_ref_head_objects_bounded(router, budget).await?;
+    // Bodies are reused only when the listing names the same identity, so the
+    // cache read can overlap the first listing instead of adding a round trip.
+    let (mut previous, mut before) = futures_util::try_join!(
+        async {
+            match budget {
+                Some(_) => Ok(BTreeMap::new()),
+                None => load_checkpoint_ref_heads(router, root, origin.as_deref()).await,
+            }
+        },
+        list_ref_head_objects_bounded(router, budget),
+    )?;
     for attempt in 0_u32..32 {
         // Independent writers need not settle within eight short probes. Keep
         // a finite retry bound and reuse the preceding final inventory; success
@@ -863,14 +872,15 @@ async fn load_checkpoint_ref_heads(
                 .ok_or_else(|| contract_error("ref-head cache has no checkpoint"))?;
             cache.validate(checkpoint.control_offset())?;
             let range = &cache.range;
-            let bytes = router
+            router
                 .store()
-                .range_get(
+                .read_retained(
                     &router.capsule_checkpoint_path(checkpoint.hash()),
                     range.offset()..range.offset() + range.length(),
+                    |bytes| async move { cache.verify(bytes) },
                 )
-                .await?;
-            cache.verify(bytes)?.heads(router, root)?
+                .await?
+                .heads(router, root)?
         }
         _ => BTreeMap::new(),
     };

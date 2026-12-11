@@ -82,6 +82,10 @@ impl CellRuntimeBudget {
 }
 
 impl CellCapacityReport {
+    pub(super) fn hub_write_budget_mib(&self) -> usize {
+        (self.resources.memory_bytes / 3 / MIB).min(4096) as usize
+    }
+
     pub(super) fn dataset_projection_slots(&self) -> usize {
         let by_memory = (self.resources.memory_bytes / 2) / DATASET_PROJECTION_MEMORY_BYTES;
         self.resources

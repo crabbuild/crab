@@ -33,6 +33,7 @@ use crate::tests::git::history as git_history;
 
 mod browse;
 mod cdn;
+mod first_page;
 
 mod probes;
 
@@ -212,6 +213,7 @@ async fn capsule_browse_builder_does_not_repeat_raw_history_authorization() {
             Arc::clone(&server.runtime),
             options,
             2 * 1024 * 1024 * 1024,
+            None,
             &CancellationToken::new(),
         )
         .await;
@@ -252,6 +254,7 @@ async fn browse_refresh_attaches_new_indexes_without_a_ref_change() {
         Arc::clone(&server.runtime),
         server.options,
         2 * 1024 * 1024 * 1024,
+        None,
         &CancellationToken::new(),
     )
     .await
@@ -797,6 +800,7 @@ async fn attribution_schedules_repair_for_a_corrupt_pinned_descriptor() {
         Arc::clone(&server.runtime),
         server.options,
         2 * 1024 * 1024 * 1024,
+        None,
         &server.cancellation,
     )
     .await

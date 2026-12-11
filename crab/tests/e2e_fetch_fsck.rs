@@ -259,7 +259,7 @@ async fn fetch_accepts_well_formed_pack() {
 
     let source = pack_dir.join("good-source.pack");
     std::fs::write(&source, pack_bytes).expect("write good source pack");
-    let installed = install_pack_file_locally(&pack_dir, &source, canonical_name, 0, false)
+    let installed = install_pack_file_locally(&pack_dir, &source, canonical_name, 0)
         .await
         .expect("well-formed install must succeed");
     validate_fetched_ref_tips(
@@ -311,7 +311,7 @@ async fn fetch_accepts_cross_pack_gitattributes_dependency() {
         let source = pack_dir.join(format!("{name}.pack"));
         std::fs::write(&source, bytes).expect("write sibling pack");
         installed.push(
-            install_pack_file_locally(&pack_dir, &source, name, 0, false)
+            install_pack_file_locally(&pack_dir, &source, name, 0)
                 .await
                 .expect("install sibling pack")
                 .pack_path,
@@ -359,7 +359,7 @@ async fn fetch_honors_shallow_commit_boundary() {
     let (unmarked_repo, unmarked_pack_dir) = temp_git_pack_dir();
     let unmarked_source = unmarked_pack_dir.join("source.pack");
     std::fs::write(&unmarked_source, &pack).expect("write unmarked pack");
-    install_pack_file_locally(&unmarked_pack_dir, &unmarked_source, "unmarked", 0, false)
+    install_pack_file_locally(&unmarked_pack_dir, &unmarked_source, "unmarked", 0)
         .await
         .expect("install unmarked pack");
     validate_fetched_ref_tips(unmarked_repo.path(), std::slice::from_ref(&commit))
@@ -377,7 +377,7 @@ async fn fetch_honors_shallow_commit_boundary() {
     let (shallow_repo, shallow_pack_dir) = temp_git_pack_dir();
     let shallow_source = shallow_pack_dir.join("source.pack");
     std::fs::write(&shallow_source, pack).expect("write shallow pack");
-    install_pack_file_locally(&shallow_pack_dir, &shallow_source, "shallow", 0, false)
+    install_pack_file_locally(&shallow_pack_dir, &shallow_source, "shallow", 0)
         .await
         .expect("install shallow pack");
     std::fs::write(shallow_repo.path().join("shallow"), format!("{commit}\n"))
@@ -437,7 +437,7 @@ async fn fetch_accepts_deep_ref_delta_pack() {
 
     let source = pack_dir.join("deep-source.pack");
     std::fs::write(&source, pack_bytes).expect("write deep source pack");
-    let installed = install_pack_file_locally(&pack_dir, &source, canonical_name, 0, false)
+    let installed = install_pack_file_locally(&pack_dir, &source, canonical_name, 0)
         .await
         .expect("deep delta pack install must succeed");
     validate_fetched_ref_tips(

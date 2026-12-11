@@ -121,6 +121,29 @@ pub struct CommitGraphWrite {
     pub descriptor_hash: String,
     pub descriptor_bytes: Vec<u8>,
     pub layers: Vec<CommitGraphLayerObject>,
+    descriptor: CommitGraphDescriptor,
+    graph_layers: Vec<CommitGraphLayer>,
+}
+
+impl CommitGraphWrite {
+    /// Consume uploaded bytes and validate the graph they encode in memory.
+    ///
+    /// Fails when the descriptor and its layers together exceed `max_bytes`,
+    /// the bound readers apply on load, so a pass never builds on a graph that
+    /// readers would reject.
+    pub fn into_graph(self, max_bytes: u64) -> Result<SplitCommitGraph> {
+        let bytes = self
+            .descriptor
+            .layers
+            .iter()
+            .try_fold(self.descriptor_bytes.len() as u64, |total, layer| {
+                total.checked_add(layer.bytes)
+            });
+        if bytes.is_none_or(|bytes| bytes > max_bytes) {
+            return corrupt("commit graph exceeds its byte limit");
+        }
+        SplitCommitGraph::new(self.descriptor, self.graph_layers)
+    }
 }
 
 impl SplitCommitGraph {
@@ -470,6 +493,8 @@ pub fn rebind_split_commit_graph(
         descriptor_hash: blake3::hash(&descriptor_bytes).to_hex().to_string(),
         descriptor_bytes,
         layers: Vec::new(),
+        descriptor,
+        graph_layers: graph.layers.clone(),
     })
 }
 
@@ -717,6 +742,8 @@ fn update_split_commit_graph(
         descriptor_hash,
         descriptor_bytes,
         layers: layer_objects,
+        descriptor,
+        graph_layers: layers,
     }))
 }
 

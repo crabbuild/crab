@@ -14,11 +14,13 @@ import { useRequestLifetime } from "@/lib/request-lifetime";
 import {
   fileJournal,
   matchesFileResult,
+  validProjectEdits,
   type FileIntent,
   type FileMetadata,
   type FileMethod,
   type FileRequest,
   type FileResult,
+  type ProjectRequest,
   type UploadIntent,
 } from "./journal";
 
@@ -108,6 +110,11 @@ interface Commands {
     repo: Repository,
     body: Omit<FileMetadata, "request_id">,
     files: { file: File; path_hex: string }[],
+    current: () => boolean,
+  ) => Promise<FileResult | undefined>;
+  project: (
+    repo: Repository,
+    body: Omit<ProjectRequest, "request_id">,
     current: () => boolean,
   ) => Promise<FileResult | undefined>;
 }
@@ -265,9 +272,11 @@ export function FileCommandsProvider({
             return Promise.resolve(undefined);
           return run(async (signal, current) => {
             const prepared =
-              intent.kind === "text"
-                ? intent.prepared
-                : await uploadBody(intent, files, signal, current);
+              intent.kind === "upload"
+                ? await uploadBody(intent, files, signal, current)
+                : intent.kind === "text"
+                  ? intent.prepared
+                  : JSON.stringify(intent.body);
             if (prepared && current()) return send(intent, prepared, current);
           });
         },
@@ -288,6 +297,25 @@ export function FileCommandsProvider({
           return run(async (_signal, current) => {
             if (current() && ownerCurrent())
               return send(intent, intent.prepared, current);
+          });
+        },
+        project: (repo, body, ownerCurrent) => {
+          if (!available() || !account || !ownerCurrent())
+            return Promise.resolve(undefined);
+          return run(async (_signal, current) => {
+            if (!validProjectEdits(body.files))
+              throw new Error(
+                "Commit 1–100 changed files, up to 900 KiB each and 4 MiB total.",
+              );
+            if (!current() || !ownerCurrent()) return;
+            const intent: FileIntent = {
+              account,
+              repo: { id: repo.id, owner: repo.owner, name: repo.name },
+              kind: "project",
+              body: { ...body, request_id: crypto.randomUUID() },
+            };
+            remember(intent);
+            return send(intent, JSON.stringify(intent.body), current);
           });
         },
         upload: (repo, body, files, ownerCurrent) => {

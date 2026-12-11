@@ -285,7 +285,7 @@ pub(crate) fn display_path(bytes: &[u8]) -> String {
         .join("/")
 }
 
-pub(super) fn encode_cursor(key: &[u8; 32], repository: Uuid, cursor: PageCursor) -> String {
+pub(crate) fn encode_cursor(key: &[u8; 32], repository: Uuid, cursor: PageCursor) -> String {
     format!(
         "v2.{}.{}.{}",
         repository.simple(),
@@ -302,7 +302,7 @@ fn cursor_signature(key: &[u8; 32], repository: Uuid, payload: &[u8]) -> blake3:
     hasher.finalize()
 }
 
-pub(super) fn decode_cursor(
+pub(crate) fn decode_cursor(
     key: &[u8; 32],
     repository: Uuid,
     value: &str,

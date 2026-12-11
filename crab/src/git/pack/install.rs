@@ -18,14 +18,12 @@ pub async fn install_pack_file_locally(
     pack_tmp_path: &Path,
     canonical_name: &str,
     max_input_size: u64,
-    fsck_objects: bool,
 ) -> Result<InstalledPack> {
     install_file(
         pack_dir,
         pack_tmp_path,
         canonical_name,
         max_input_size,
-        fsck_objects,
         None,
     )
     .await
@@ -37,14 +35,12 @@ pub async fn install_pack_file_locally_with_timeout(
     pack_tmp_path: &Path,
     canonical_name: &str,
     max_input_size: u64,
-    fsck_objects: bool,
 ) -> Result<InstalledPack> {
     install_file(
         pack_dir,
         pack_tmp_path,
         canonical_name,
         max_input_size,
-        fsck_objects,
         Some(INDEX_PACK_TIMEOUT),
     )
     .await
@@ -64,16 +60,15 @@ pub(crate) async fn install_generated_pack_file(
         })?,
         content_hash: pack.pack_blake3,
     };
-    let error_pack_id = pack.pack_blake3_hex.clone();
     // Generation already checked both hashes. Retain its private source and
     // output directory through cancellation, so linking the source is safe.
-    run_install(Some(INDEX_PACK_TIMEOUT), error_pack_id, move |cancel| {
+    // The push applies the shared object rules to every indexed object.
+    run_install(Some(INDEX_PACK_TIMEOUT), move |cancel| {
         crab_git::pack::install_pack_file_from_path_with_indexer(
             directory.path(),
             pack.pack_path.as_ref(),
             &pack.pack_blake3_hex,
             max_input_size,
-            true,
             Some(identity),
             |command, input| run_indexer(command, input, &cancel),
         )
@@ -86,20 +81,17 @@ async fn install_file(
     pack_tmp_path: &Path,
     canonical_name: &str,
     max_input_size: u64,
-    fsck_objects: bool,
     timeout: Option<Duration>,
 ) -> Result<InstalledPack> {
     let pack_dir = pack_dir.to_owned();
     let source = pack_tmp_path.to_owned();
     let canonical_name = canonical_name.to_owned();
-    let error_pack_id = canonical_name.clone();
-    run_install(timeout, error_pack_id, move |cancel| {
+    run_install(timeout, move |cancel| {
         crab_git::pack::install_pack_file_from_path_with_indexer(
             &pack_dir,
             &source,
             &canonical_name,
             max_input_size,
-            fsck_objects,
             None,
             |command, input| run_indexer(command, input, &cancel),
         )
@@ -113,19 +105,16 @@ pub async fn install_thin_pack_file_locally_with_timeout(
     pack_tmp_path: &Path,
     canonical_name: &str,
     max_input_size: u64,
-    fsck_objects: bool,
 ) -> Result<InstalledPack> {
     let pack_dir = pack_dir.to_owned();
     let source = pack_tmp_path.to_owned();
     let canonical_name = canonical_name.to_owned();
-    let error_pack_id = canonical_name.clone();
-    run_install(Some(INDEX_PACK_TIMEOUT), error_pack_id, move |cancel| {
+    run_install(Some(INDEX_PACK_TIMEOUT), move |cancel| {
         crab_git::pack::install_thin_pack_file_from_path_with_indexer(
             &pack_dir,
             &source,
             &canonical_name,
             max_input_size,
-            fsck_objects,
             |command, input| run_indexer(command, input, &cancel),
         )
     })
@@ -134,7 +123,6 @@ pub async fn install_thin_pack_file_locally_with_timeout(
 
 async fn run_install(
     timeout: Option<Duration>,
-    error_pack_id: String,
     operation: impl FnOnce(CancellationToken) -> crab_git::pack::Result<InstalledPack> + Send + 'static,
 ) -> Result<InstalledPack> {
     let cancel = CancellationToken::new();
@@ -159,7 +147,7 @@ async fn run_install(
                             timeout.as_secs()
                         )));
                     }
-                    Err(error) => return Err(install_error(error_pack_id, error)),
+                    Err(error) => return Err(error.into()),
                 }
             }
         }
@@ -168,7 +156,7 @@ async fn run_install(
     };
     result
         .map_err(|error| CrabError::Io(std::io::Error::other(error)))?
-        .map_err(|error| install_error(error_pack_id, error))
+        .map_err(CrabError::from)
 }
 
 fn run_indexer(
@@ -198,20 +186,6 @@ fn run_indexer(
             context: "supervise git index-pack".to_owned(),
             source: std::io::Error::other(error),
         }),
-    }
-}
-
-fn install_error(pack_id: String, error: crab_git::pack::PackError) -> CrabError {
-    match error {
-        crab_git::pack::PackError::ObjectFsckFailed { git_sha1, stderr } => {
-            CrabError::FetchMalformedObject {
-                pack_id,
-                oid: git_sha1,
-                kind: "pack".to_owned(),
-                detail: stderr,
-            }
-        }
-        error => CrabError::from(error),
     }
 }
 

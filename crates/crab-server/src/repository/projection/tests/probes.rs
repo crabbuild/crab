@@ -23,6 +23,7 @@ async fn indexed_fixture() -> (Arc<Server>, Arc<Repository>) {
         Arc::clone(&server.runtime),
         server.options,
         2 * 1024 * 1024 * 1024,
+        None,
         &server.cancellation,
     )
     .await
@@ -44,6 +45,7 @@ async fn unchanged_projection_reconciliation_does_not_publish_a_mutation() {
         Arc::clone(&server.runtime),
         server.options,
         2 * 1024 * 1024 * 1024,
+        None,
         &server.cancellation,
     )
     .await
@@ -55,6 +57,7 @@ async fn unchanged_projection_reconciliation_does_not_publish_a_mutation() {
         identity: repository.identity.clone(),
         runtime: Arc::clone(&server.runtime),
         options: server.options,
+        probes: repository.browse_probes.clone(),
     };
     reconcile(&repository.layout, context(), &server.cancellation)
         .await
@@ -119,6 +122,7 @@ async fn source_probe_observes_ref_only_publication_and_same_state_index_changes
         Arc::clone(&server.runtime),
         server.options,
         2 * 1024 * 1024 * 1024,
+        None,
         &server.cancellation,
     )
     .await
@@ -278,6 +282,7 @@ async fn contended_generation_owner_cannot_prove_completed_maintenance() {
             identity: repository.identity.clone(),
             runtime: Arc::clone(&server.runtime),
             options: server.options,
+            probes: repository.browse_probes.clone(),
         }),
     )
     .await

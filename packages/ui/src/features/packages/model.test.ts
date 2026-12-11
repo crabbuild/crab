@@ -1,0 +1,248 @@
+import { describe, expect, it } from "vitest";
+import {
+  buildEcosystemSnippets,
+  buildInstallCommand,
+  buildIntegrationSnippets,
+  ecosystemEndpointDisplay,
+  ecosystemInfo,
+  normalizeDockerInstruction,
+  packagesHref,
+  parsePackagesRouteState,
+  shortDigest,
+  summarizeXetLayers,
+  type InspectLayerView,
+} from "./api";
+import { ecosystemProfile } from "./ecosystem-meta";
+import type { Organization } from "@/lib/contracts";
+
+const acmeOrg: Organization = {
+  id: "org-1",
+  version: 1,
+  handle: "acme",
+  name: "Acme Corp",
+  description: "",
+  created_at_ms: 1_700_000_000_000,
+  updated_at_ms: 1_700_000_000_000,
+};
+
+describe("packages helpers", () => {
+  it("builds and parses organization package deep links", () => {
+    const href = packagesHref(acmeOrg, {
+      registry: "containers",
+      image: "backend/api",
+      ref: "v1.4.2",
+      subtab: "versions",
+    });
+    expect(href).toBe(
+      "/acme?tab=packages&registry=containers&image=backend%2Fapi&ref=v1.4.2&subtab=versions",
+    );
+    const parsed = parsePackagesRouteState(new URL(href, "https://crab.build"));
+    expect(parsed).toEqual({
+      ecosystem: undefined,
+      registry: "containers",
+      image: "backend/api",
+      ref: "v1.4.2",
+      pkg: undefined,
+      ver: undefined,
+      view: "catalog",
+      subtab: "versions",
+    });
+
+    const ecoHref = packagesHref(acmeOrg, {
+      ecosystem: "cargo",
+      view: "tokens",
+    });
+    expect(ecoHref).toBe("/acme?tab=packages&ecosystem=cargo&view=tokens");
+    expect(
+      parsePackagesRouteState(new URL(ecoHref, "https://crab.build")),
+    ).toEqual({
+      ecosystem: "cargo",
+      registry: undefined,
+      image: undefined,
+      ref: undefined,
+      pkg: undefined,
+      ver: undefined,
+      view: "tokens",
+      subtab: undefined,
+    });
+
+    const pypiHref = packagesHref(acmeOrg, {
+      ecosystem: "pypi",
+      registry: "python",
+      pkg: "acme-sdk",
+      ver: "1.2.3",
+      subtab: "assets",
+    });
+    expect(
+      parsePackagesRouteState(new URL(pypiHref, "https://crab.build")),
+    ).toEqual({
+      ecosystem: "pypi",
+      registry: "python",
+      image: undefined,
+      ref: undefined,
+      pkg: "acme-sdk",
+      ver: "1.2.3",
+      view: "catalog",
+      subtab: "assets",
+    });
+  });
+
+  it("formats ecosystem endpoints and differentiated management profiles", () => {
+    expect(
+      ecosystemEndpointDisplay("oci", "localhost:8788", "acme", "containers"),
+    ).toBe("localhost:8788/acme/containers");
+    expect(
+      ecosystemEndpointDisplay("cargo", "localhost:8788", "acme", "crates"),
+    ).toBe("sparse+http://localhost:8788/pkg/acme/crates/cargo/index/");
+    expect(
+      ecosystemEndpointDisplay("pypi", "registry.crab.build", "acme", "python"),
+    ).toBe("https://registry.crab.build/pkg/acme/python/pypi/simple/");
+
+    expect(ecosystemProfile("oci").itemLabelPlural).toBe("Images");
+    expect(ecosystemProfile("cargo").itemLabelPlural).toBe("Crates");
+    expect(ecosystemProfile("pypi").protocolBadge).toBe("PEP 503 / PEP 691");
+    expect(ecosystemProfile("generic").supportsBrowserUpload).toBe(true);
+    expect(ecosystemProfile("npm").supportsBrowserUpload).toBe(false);
+  });
+
+  it("formats ecosystem install commands and integration snippets", () => {
+    expect(ecosystemInfo("pypi").shortLabel).toBe("PyPI");
+    expect(
+      buildInstallCommand({
+        ecosystem: "pypi",
+        host: "localhost:8788",
+        owner: "acme",
+        registrySlug: "python",
+        packageName: "acme-sdk",
+        version: "0.4.2",
+      }),
+    ).toBe(
+      "pip install --index-url http://localhost:8788/pkg/acme/python/pypi/simple/ acme-sdk==0.4.2",
+    );
+    expect(
+      buildInstallCommand({
+        ecosystem: "npm",
+        host: "registry.crab.build",
+        owner: "acme",
+        registrySlug: "npm",
+        packageName: "@acme/sdk",
+        version: "1.2.0",
+      }),
+    ).toBe(
+      "npm install @acme/sdk@1.2.0 --registry=https://registry.crab.build/pkg/acme/npm/npm",
+    );
+    const cargo = buildEcosystemSnippets({
+      ecosystem: "cargo",
+      host: "localhost:8788",
+      owner: "acme",
+      registrySlug: "crates",
+      packageName: "acme-core",
+      version: "0.1.0",
+    });
+    expect(cargo.endpointUrl).toBe(
+      "sparse+http://localhost:8788/pkg/acme/crates/cargo/index/",
+    );
+  });
+
+  it("formats short digests cleanly", () => {
+    expect(
+      shortDigest(
+        "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+      ),
+    ).toBe("sha256:abcdef012345");
+  });
+
+  it("normalizes Dockerfile build history instructions", () => {
+    expect(
+      normalizeDockerInstruction("/bin/sh -c #(nop) ENV NODE_ENV=production"),
+    ).toEqual({
+      kind: "ENV",
+      command: "ENV NODE_ENV=production",
+    });
+    expect(
+      normalizeDockerInstruction(
+        "/bin/sh -c apt-get update && apt-get install",
+      ),
+    ).toEqual({
+      kind: "RUN",
+      command: "RUN apt-get update && apt-get install",
+    });
+    expect(normalizeDockerInstruction("COPY dist /srv/www")).toEqual({
+      kind: "COPY",
+      command: "COPY dist /srv/www",
+    });
+  });
+
+  it("summarizes Xet chunked and whole layers", () => {
+    const layers: InspectLayerView[] = [
+      {
+        index: 0,
+        digest: "sha256:1111",
+        diff_id: null,
+        media_type: "application/vnd.oci.image.layer.v1.tar+gzip",
+        size: 100_000_000,
+        annotations: {},
+        storage_kind: "xet",
+        xet_recipe: {
+          version: 1,
+          total_bytes: 100_000_000,
+          chunk_count: 1500,
+          term_count: 12,
+          unique_xorbs: 2,
+          packed_bytes: 60_000_000,
+        },
+        created_by: "COPY model.safetensors /model.safetensors",
+        comment: null,
+        created: null,
+      },
+      {
+        index: 1,
+        digest: "sha256:2222",
+        diff_id: null,
+        media_type: "application/vnd.oci.image.layer.v1.tar+gzip",
+        size: 512_000,
+        annotations: {},
+        storage_kind: "whole",
+        xet_recipe: null,
+        created_by: "RUN chmod +x /run.sh",
+        comment: null,
+        created: null,
+      },
+    ];
+    expect(summarizeXetLayers(layers)).toEqual({
+      totalBytes: 100_512_000,
+      xetLayers: 1,
+      wholeLayers: 1,
+      totalChunks: 1500,
+      uniqueXorbs: 2,
+      totalPackedBytes: 60_000_000,
+      dedupRatioLabel: "40% compressed via Xet XORBs",
+    });
+  });
+
+  it("generates digest-pinned and tag-pinned integration snippets", () => {
+    const tagSnippets = buildIntegrationSnippets({
+      host: "localhost:8788",
+      owner: "acme",
+      registrySlug: "containers",
+      image: "ml/inference",
+      reference: "v2",
+    });
+    expect(tagSnippets.imageRef).toBe(
+      "localhost:8788/acme/containers/ml/inference:v2",
+    );
+    expect(tagSnippets.dockerLogin).toContain("docker login localhost:8788");
+    expect(tagSnippets.githubActions).toContain("docker/build-push-action@v6");
+
+    const digestSnippets = buildIntegrationSnippets({
+      host: "registry.crab.build",
+      owner: "acme",
+      registrySlug: "containers",
+      image: "api",
+      reference: "sha256:deadbeef",
+    });
+    expect(digestSnippets.imageRef).toBe(
+      "registry.crab.build/acme/containers/api@sha256:deadbeef",
+    );
+  });
+});

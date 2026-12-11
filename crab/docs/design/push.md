@@ -1194,6 +1194,12 @@ including delete refspecs. If `push.lock_wait_secs` or `--lock-wait-secs` is
 nonzero, contention releases any partially-acquired locks, waits with jitter,
 and retries the full lock set until the wait budget expires.
 
+Creating or deleting a ref also holds the `git-ref-namespace` lease of its first
+component under `refs/<kind>/`, so concurrent creations of `team/a` and `team/b`
+share one lease. That contention is not a ref conflict: the push waits up to two
+lease lifetimes whatever `push.lock_wait_secs` says, as crab-server receive, the
+SDK and the S3 gateway do.
+
 For direct object-store pushes, repository-wide upload admission begins only
 after that ref owner refreshes the manifest and rules out an under-lock no-op.
 A same-ref waiter therefore polls only the ref handoff and never scans or

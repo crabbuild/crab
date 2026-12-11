@@ -447,7 +447,7 @@ impl Tenants {
             .await
             {
                 Ok(()) => return Ok(etag),
-                Err(error) if branch_moved(&error) && attempt < PUBLISH_ATTEMPTS => continue,
+                Err(error) if error.branch_moved() && attempt < PUBLISH_ATTEMPTS => continue,
                 Err(error) => return Err(publication_error(&error)),
             }
         }
@@ -868,19 +868,6 @@ async fn finish(operation: OperationContext, built: Result<Built, Refusal>) -> S
     }
 }
 
-/// Whether publication lost a race to another writer of the branch.
-fn branch_moved(error: &ReceiveError) -> bool {
-    use crab_git::receive_plan::ReceivePlanError;
-    matches!(
-        error,
-        ReceiveError::BranchChanged
-            | ReceiveError::Graph(
-                ReceivePlanError::Stale { .. } | ReceivePlanError::NonFastForward { .. }
-            )
-            | ReceiveError::Write(crab_write::WriteError::RefChanged { .. })
-    )
-}
-
 /// The S3 answer to a refused or failed publication, naming the policy.
 fn publication_error(error: &ReceiveError) -> S3Error {
     use crab_git::receive_plan::ReceivePlanError;
@@ -910,7 +897,7 @@ fn publication_error(error: &ReceiveError) -> S3Error {
             (S3ErrorCode::SlowDown, "Git writes are busy; retry shortly")
         }
         ReceiveError::TooLarge => (S3ErrorCode::EntityTooLarge, "The commit is too large"),
-        error if branch_moved(error) => (
+        error if error.branch_moved() => (
             S3ErrorCode::OperationAborted,
             "Concurrent writes kept moving the branch; retry",
         ),

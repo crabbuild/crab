@@ -180,6 +180,14 @@ members. Ordered reconciliation still validates prior closures, removed objects
 and resulting tip membership. Unselected members and payloads remain cold.
 This changes neither catalog precedence nor GC authority.
 
+Service stores with a `VerifiedReadCache` let later captures reuse run controls,
+trailers, catalog and visibility sections, checkpoint ref-head caches and pages
+that an earlier capture verified. Exact, grouped and read-ahead transfers retain
+each page separately, so a later wave with different groups still reuses them.
+Every reuse repeats the page or section hash check. Prefetched control bodies
+stay private to their capture; the control suffix they came from is retained
+whole.
+
 Shared and multi-ref capsule visibility uses 8 KiB leaves and 32 KiB
 directories. Non-shared singleton visibility uses 4 KiB leaves/directories and
 at most 4 KiB of authenticated inline routing roots per direction. These are
@@ -287,7 +295,7 @@ use direct sets; large repeated memberships use a shared dictionary, interned
 bitmap chunks and sparse sets with 4 KiB leaves and 32 KiB directories. Each
 ref has its own authenticated root; dictionary retention grants no ref access.
 Source/member ordinal chunks require exact coverage and final-chunk length.
-Complete decoding reconstructs the canonical layout, with the same 128 MiB
+Complete decoding reconstructs the canonical layout, with the same 512 MiB
 proof ceiling, source/member bindings and checkpoint CAS.
 In-memory snapshots retain sparse closures or bitmaps through ordinal remapping
 and restoration, instead of expanding every membership into a separate u32.
@@ -396,6 +404,11 @@ physical object lookup and optional complete path attribution to the exact
 capsule state, including visible per-ref transactions. Physical lookup readiness
 requires complete verified pack coverage before publication; path completion
 retains that binding. Graph publication does not wait for path construction.
+Before path completion, the record may also name a first page: an immutable
+`manifests/first-page-<blake3>` object, at most 1 MiB, holding exact last-change
+attribution for the default branch's first root rows at one commit. Readers serve
+it only when their own listing of that commit has exactly its rows. A record never
+names both a first page and complete path attribution.
 
 Unsupported experimental readiness records require republishing. Readers ignore
 stale records; absent indexes remain a readiness state.
@@ -408,14 +421,14 @@ The separate `v2/browse-retention` CAS head owns a bounded chain of authenticate
 `v2/browse-roots/` captures. Maintenance records original checkpoint, Git source and all pending capsule-run
 identities before advertising replacement readiness. Ref-only visibility/catalog
 runs remain dependencies even when they contain no Git pack members. GC follows every
-retained capture's graph, path-state, physical pages and original source bodies;
+retained capture's graph, path-state, physical pages, first page and original source bodies;
 foreground reads still load only the current bounded readiness record. An
 unchanged capture does not append a node. Missing/corrupt lifetime dependencies
 stop GC before deletion. A valid readiness record without lifetime ownership
 requires background browse maintenance before GC; there is no scan fallback.
 
 Full capsule fsck also authenticates the retained chain, decodes complete
-graph/path-state indexes, and verifies physical-index and original source bytes,
+graph/path-state indexes and first pages, and verifies physical-index and original source bytes,
 including superseded ref-only runs. Shared captures stream each source body once
 during this phase. Fsck holds the verified lifetime/readiness capture through
 payload verification and the final snapshot check. Revalidation reads only bounded
@@ -525,12 +538,14 @@ existing conditional publication path. Record, node, component and child pages
 have bounded authenticated directories. Raw components are stored once per layer,
 with checked component ordinals on edges. `PathStateReader` fetches only the pages
 required by a point/batch query. Its maintenance scan emits nodes before dependent
-edges and records, verifies complete layer hashes and physical page coverage, and
-retains only the current layer's dictionary/audit plus the bounded page cache.
+edges and records and verifies complete layer hashes and physical page coverage.
+It retains the current layer's dictionary, audit, and bounded page cache.
 
 Only successful EOF proves a complete scan; callers must not publish readiness
-after partial output or an error. Full-layer hashing followed by page traversal
-adds maintenance I/O while avoiding complete layer/index buffering.
+after partial output or an error. A scan keeps up to 8 MiB of one authenticated
+layer for reuse during page decoding. Larger layers use a streaming hash pass
+and bounded page reads. Checkpoint construction carries similarly sized layers
+and keeps older layer references stable during smaller compactions.
 
 No release tag contains a path-state format; maintenance rebuilds
 unshipped derived indexes rather than
@@ -709,7 +724,9 @@ than treating it as absence.
 Bulk materialization shares encoded run proof blocks with point readers. Each
 section still passes its complete hash, descriptor and canonical-delta checks.
 Large ranges reuse a completely warm span; a cold large range uses one transfer
-without filling or evicting the point cache.
+without filling or evicting the point cache. Point caches give an entry hit since
+it last reached the eviction front one more pass, so upper pages shared by every
+lookup stay warm while single-use pages leave in arrival order.
 Read-ahead stays inside the caller's byte ceiling; tight ceilings select exact
 ranges, with the same planning rule for cold and warm caches.
 
@@ -719,6 +736,8 @@ section hash and descriptor, checks canonical delta bytes, and retains immutable
 shared results.
 
 Metadata owns shared lazy closure reconciliation for catalog and Git captures.
+A many-ref Git control reads its tips' edit evidence concurrently, at most 16 at
+once, and checks closures in edit order, so errors keep sequential precedence.
 Complete metadata capture remains available for maintenance and publication.
 Native Xet preparation captures catalog roots directly; shared/protected
 publishers keep the lookup from their already authorized captured view.
@@ -1023,12 +1042,13 @@ Ordinary readers, inspection, GC and checkpoint builders
 retain complete capture. Root replacement uses the same identity/epoch checks
 and bounded recapture; this adds no persisted format or compatibility path.
 
-Checkpoint visibility shares heavily overlapping ref memberships before the
-128 MiB format ceiling becomes a concern. More than four memberships per retained
-OID, spanning at least two ordinary page bodies, selects shared dictionary/bitmap
-encoding. All checkpoint visibility descriptors use version 1. Shared leaves
-use 4 KiB pages and 32 KiB directories; sparse checkpoints use ordinary object
-sets. Complete validation rebuilds the canonical layout selected by the data.
+Checkpoint visibility shares heavily overlapping ref memberships long before
+the 512 MiB format ceiling becomes a concern. More than four memberships per
+retained OID, spanning at least two ordinary page bodies, or direct sets past
+64 MiB select shared dictionary/bitmap encoding. All checkpoint visibility
+descriptors use version 1. Shared leaves use 4 KiB pages and 32 KiB
+directories; sparse checkpoints use ordinary object sets. Complete validation
+rebuilds the canonical layout selected by the data.
 
 Nested recipes retain authenticated page references into their original catalog
 sections and must match the aggregate's logical-value commitment.

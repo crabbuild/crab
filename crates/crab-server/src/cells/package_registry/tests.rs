@@ -1,0 +1,521 @@
+use uuid::Uuid;
+
+use super::{
+    ConfigureRegistry, ConfigureRegistryInput, RegistryVisibility,
+    blobs::{CommitDirectBlob, CommitDirectBlobInput, GetRepoBlob, GetRepoBlobInput},
+    manifests::{
+        ChildKind, DeleteManifestOrTag, DeleteManifestOrTagInput, DeleteOutcome, ManifestEdgeInput,
+        PutManifest, PutManifestInput, PutManifestOutcome, ResolveManifest, ResolveManifestInput,
+        RestoreManifest, RestoreManifestInput, RestoreOutcome, SetAliasOutcome, SetTagAlias,
+        SetTagAliasInput,
+    },
+    tokens::{
+        CreateToken, CreateTokenInput, RevokeToken, RevokeTokenInput, TokenScope, VerifyToken,
+        VerifyTokenInput,
+    },
+    uploads::{
+        AppendPartOutcome, AppendUploadPart, AppendUploadPartInput, CompleteUpload,
+        CompleteUploadInput, CompleteUploadOutcome, StartUpload, StartUploadInput,
+    },
+};
+use crate::cells::{
+    Address, MutationIdentity,
+    package_registry_catalog::{
+        ActivateRegistry, ActivateRegistryInput, BeginRetireRegistry, FinishRetireRegistry,
+        ListOwnerRegistries, ListOwnerRegistriesInput, ReserveOutcome, ReserveRegistry,
+        ReserveRegistryInput, ResolveRegistry, ResolveRegistryInput, RetireRouteInput, RouteState,
+        RouteTransitionOutcome,
+    },
+    runtime,
+};
+
+fn id() -> MutationIdentity {
+    crate::app::mutation_identity().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn catalog_two_phase_reservation_retirement_and_reuse() {
+    let local = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = runtime::test_node(local.path(), listener.local_addr().unwrap()).await;
+    let client = &node.client;
+
+    client
+        .initialize(Address::PackageRegistryCatalog)
+        .await
+        .unwrap();
+
+    let reg_id = Uuid::now_v7();
+    let req_id = Uuid::now_v7();
+    let res = client
+        .command::<ReserveRegistry>(
+            Address::PackageRegistryCatalog,
+            id(),
+            ReserveRegistryInput {
+                owner: "acme".into(),
+                slug: "oci".into(),
+                registry_id: reg_id,
+                ecosystem: "oci".into(),
+                creation_request_id: req_id,
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(matches!(res, ReserveOutcome::Reserved(r) if r.state == RouteState::Reserved));
+
+    // Not resolved until activated.
+    let unresolved = client
+        .query::<ResolveRegistry>(
+            Address::PackageRegistryCatalog,
+            None,
+            ResolveRegistryInput {
+                owner: "acme".into(),
+                slug: "oci".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(unresolved.is_none());
+
+    let act = client
+        .command::<ActivateRegistry>(
+            Address::PackageRegistryCatalog,
+            id(),
+            ActivateRegistryInput {
+                owner: "acme".into(),
+                slug: "oci".into(),
+                registry_id: reg_id,
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(matches!(act, RouteTransitionOutcome::Updated(r) if r.state == RouteState::Active));
+
+    let listed = client
+        .query::<ListOwnerRegistries>(
+            Address::PackageRegistryCatalog,
+            None,
+            ListOwnerRegistriesInput {
+                owner: "acme".into(),
+                after_slug: None,
+                limit: 10,
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(listed.items.len(), 1);
+
+    let retire_id = Uuid::now_v7();
+    let _ = client
+        .command::<BeginRetireRegistry>(
+            Address::PackageRegistryCatalog,
+            id(),
+            RetireRouteInput {
+                registry_id: reg_id,
+                retirement_request_id: retire_id,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = client
+        .command::<FinishRetireRegistry>(
+            Address::PackageRegistryCatalog,
+            id(),
+            RetireRouteInput {
+                registry_id: reg_id,
+                retirement_request_id: retire_id,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Slug can be re-reserved once retired.
+    let reg_id_2 = Uuid::now_v7();
+    let res2 = client
+        .command::<ReserveRegistry>(
+            Address::PackageRegistryCatalog,
+            id(),
+            ReserveRegistryInput {
+                owner: "acme".into(),
+                slug: "oci".into(),
+                registry_id: reg_id_2,
+                ecosystem: "oci".into(),
+                creation_request_id: Uuid::now_v7(),
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(matches!(res2, ReserveOutcome::Reserved(r) if r.registry_id == reg_id_2));
+
+    runtime::finish_shutdown(
+        node.node
+            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn registry_cell_enforces_upload_offsets_dependencies_tokens_and_restore() {
+    let local = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = runtime::test_node(local.path(), listener.local_addr().unwrap()).await;
+    let client = &node.client;
+
+    let reg_id = Uuid::now_v7();
+    let addr = Address::PackageRegistry(reg_id);
+    client.initialize(addr).await.unwrap();
+    client
+        .command::<ConfigureRegistry>(
+            addr,
+            id(),
+            ConfigureRegistryInput {
+                id: reg_id,
+                owner: "acme".into(),
+                slug: "oci".into(),
+                ecosystem: "oci".into(),
+                display_name: "OCI".into(),
+                description: String::new(),
+                visibility: RegistryVisibility::Private,
+                actor: "local".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Token creation, verification, and revocation.
+    let tok_id = Uuid::now_v7();
+    let digest = [7_u8; 32];
+    client
+        .command::<CreateToken>(
+            addr,
+            id(),
+            CreateTokenInput {
+                token_id: tok_id,
+                name: "ci".into(),
+                scope: TokenScope::Write,
+                secret_digest: digest,
+                created_by: "local".into(),
+                expires_at_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        client
+            .query::<VerifyToken>(
+                addr,
+                None,
+                VerifyTokenInput {
+                    token_id: tok_id,
+                    secret_digest: digest,
+                },
+            )
+            .await
+            .unwrap()
+            .output
+            .is_some()
+    );
+    client
+        .command::<RevokeToken>(
+            addr,
+            id(),
+            RevokeTokenInput {
+                token_id: tok_id,
+                actor: "local".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        client
+            .query::<VerifyToken>(
+                addr,
+                None,
+                VerifyTokenInput {
+                    token_id: tok_id,
+                    secret_digest: digest,
+                },
+            )
+            .await
+            .unwrap()
+            .output
+            .is_none()
+    );
+
+    // Upload offset tracking and mismatch rejection.
+    let upload_id = Uuid::now_v7();
+    client
+        .command::<StartUpload>(
+            addr,
+            id(),
+            StartUploadInput {
+                upload_id,
+                image: "app".into(),
+                actor: "local".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let mismatch = client
+        .command::<AppendUploadPart>(
+            addr,
+            id(),
+            AppendUploadPartInput {
+                upload_id,
+                image: "app".into(),
+                expected_offset: 5,
+                length: 4,
+                object_key: "k0".into(),
+                sha256: "aa".repeat(32),
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(matches!(
+        mismatch,
+        AppendPartOutcome::OffsetMismatch {
+            committed_offset: 0
+        }
+    ));
+    let ok_part = client
+        .command::<AppendUploadPart>(
+            addr,
+            id(),
+            AppendUploadPartInput {
+                upload_id,
+                image: "app".into(),
+                expected_offset: 0,
+                length: 10,
+                object_key: "k0".into(),
+                sha256: "aa".repeat(32),
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(matches!(ok_part, AppendPartOutcome::Appended(u) if u.committed_offset == 10));
+
+    let layer_digest = format!("sha256:{}", "b".repeat(64));
+    let done = client
+        .command::<CompleteUpload>(
+            addr,
+            id(),
+            CompleteUploadInput {
+                upload_id,
+                image: "app".into(),
+                digest: layer_digest.clone(),
+                size: 10,
+                locator_id: Uuid::now_v7(),
+                storage_kind: Default::default(),
+                actor: "local".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(matches!(
+        done,
+        CompleteUploadOutcome::Completed {
+            reused_existing_blob: false,
+            ..
+        }
+    ));
+
+    // Blob is visible to "app" but not "other".
+    assert!(
+        client
+            .query::<GetRepoBlob>(
+                addr,
+                None,
+                GetRepoBlobInput {
+                    image: "other".into(),
+                    digest: layer_digest.clone(),
+                },
+            )
+            .await
+            .unwrap()
+            .output
+            .is_none()
+    );
+
+    // Manifest referencing missing config is rejected; after committing config it succeeds.
+    let cfg_digest = format!("sha256:{}", "c".repeat(64));
+    let m_digest = format!("sha256:{}", "d".repeat(64));
+    let put_missing = client
+        .command::<PutManifest>(
+            addr,
+            id(),
+            PutManifestInput {
+                image: "app".into(),
+                digest: m_digest.clone(),
+                tag: Some("v1".into()),
+                publication_id: Uuid::now_v7(),
+                media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+                artifact_type: None,
+                subject_digest: None,
+                size: 128,
+                locator_id: Uuid::now_v7(),
+                config_digest: Some(cfg_digest.clone()),
+                annotations_json: None,
+                edges: vec![
+                    ManifestEdgeInput {
+                        child_kind: ChildKind::Config,
+                        child_digest: cfg_digest.clone(),
+                        media_type: "application/vnd.oci.image.config.v1+json".into(),
+                        size: 2,
+                        platform_json: None,
+                    },
+                    ManifestEdgeInput {
+                        child_kind: ChildKind::Layer,
+                        child_digest: layer_digest.clone(),
+                        media_type: "application/vnd.oci.image.layer.v1.tar".into(),
+                        size: 10,
+                        platform_json: None,
+                    },
+                ],
+                actor: "local".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(matches!(
+        put_missing,
+        PutManifestOutcome::MissingDependency { .. }
+    ));
+
+    client
+        .command::<CommitDirectBlob>(
+            addr,
+            id(),
+            CommitDirectBlobInput {
+                image: "app".into(),
+                digest: cfg_digest.clone(),
+                size: 2,
+                locator_id: Uuid::now_v7(),
+                storage_kind: Default::default(),
+                actor: "local".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let put_ok = client
+        .command::<PutManifest>(
+            addr,
+            id(),
+            PutManifestInput {
+                image: "app".into(),
+                digest: m_digest.clone(),
+                tag: Some("v1".into()),
+                publication_id: Uuid::now_v7(),
+                media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+                artifact_type: None,
+                subject_digest: None,
+                size: 128,
+                locator_id: Uuid::now_v7(),
+                config_digest: Some(cfg_digest.clone()),
+                annotations_json: None,
+                edges: vec![
+                    ManifestEdgeInput {
+                        child_kind: ChildKind::Config,
+                        child_digest: cfg_digest,
+                        media_type: "application/vnd.oci.image.config.v1+json".into(),
+                        size: 2,
+                        platform_json: None,
+                    },
+                    ManifestEdgeInput {
+                        child_kind: ChildKind::Layer,
+                        child_digest: layer_digest,
+                        media_type: "application/vnd.oci.image.layer.v1.tar".into(),
+                        size: 10,
+                        platform_json: None,
+                    },
+                ],
+                actor: "local".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(matches!(put_ok, PutManifestOutcome::Committed { .. }));
+
+    // CAS tag update + delete + restore.
+    let cas = client
+        .command::<SetTagAlias>(
+            addr,
+            id(),
+            SetTagAliasInput {
+                image: "app".into(),
+                tag: "v1".into(),
+                target_digest: m_digest.clone(),
+                expected_revision: 1,
+                actor: "local".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(matches!(cas, SetAliasOutcome::Updated { revision: 2, .. }));
+
+    let del = client
+        .command::<DeleteManifestOrTag>(
+            addr,
+            id(),
+            DeleteManifestOrTagInput {
+                image: "app".into(),
+                reference: m_digest.clone(),
+                actor: "local".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(del, DeleteOutcome::Deleted);
+    assert!(
+        client
+            .query::<ResolveManifest>(
+                addr,
+                None,
+                ResolveManifestInput {
+                    image: "app".into(),
+                    reference: m_digest.clone(),
+                },
+            )
+            .await
+            .unwrap()
+            .output
+            .is_none()
+    );
+
+    let restored = client
+        .command::<RestoreManifest>(
+            addr,
+            id(),
+            RestoreManifestInput {
+                image: "app".into(),
+                digest: m_digest.clone(),
+                actor: "local".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(matches!(restored, RestoreOutcome::Restored(_)));
+
+    runtime::finish_shutdown(
+        node.node
+            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+}

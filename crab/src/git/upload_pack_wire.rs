@@ -44,17 +44,34 @@ const MIB: u64 = 1024 * 1024;
 struct ObjectStoreGeneratedPackLeaseProvider {
     store: Arc<dyn object_store::ObjectStore>,
     prefix: String,
+    // Remote-helper fetches hold one read-admission slot for the whole session.
+    // A second slot per producer or download would let sixteen waiting
+    // sessions starve the one producer they wait on.
+    session_admitted: bool,
+}
+
+/// Coordinate generated-pack production for a session that already holds a
+/// read-admission slot, so identical fetches build one pack across processes.
+pub(crate) fn session_admitted_generated_pack_leases(
+    store: Arc<dyn object_store::ObjectStore>,
+    prefix: String,
+) -> Arc<dyn crab_remote_git::GeneratedPackLeaseProvider> {
+    Arc::new(ObjectStoreGeneratedPackLeaseProvider {
+        store,
+        prefix,
+        session_admitted: true,
+    })
 }
 
 struct ObjectStoreGeneratedPackLease {
     lock: crab_coordination::PushLock,
     // Cache waiters release the session lease before polling; the producer
     // reacquires one here so only actual pack generation consumes read capacity.
-    read_admission: crab_coordination::ReadAdmissionTicket,
+    read_admission: Option<crab_coordination::ReadAdmissionTicket>,
 }
 
 struct ObjectStoreGeneratedPackReadPermit {
-    read_admission: crab_coordination::ReadAdmissionTicket,
+    read_admission: Option<crab_coordination::ReadAdmissionTicket>,
 }
 
 impl crab_remote_git::GeneratedPackLease for ObjectStoreGeneratedPackReadPermit {
@@ -65,7 +82,10 @@ impl crab_remote_git::GeneratedPackLease for ObjectStoreGeneratedPackReadPermit 
         std::result::Result<(), crab_remote_git::GeneratedPackLeaseError>,
     > {
         Box::pin(async move {
-            if let Err(error) = self.read_admission.renew().await {
+            let Some(read_admission) = self.read_admission.as_mut() else {
+                return Ok(());
+            };
+            if let Err(error) = read_admission.renew().await {
                 // Admission bounds load but does not protect artifact correctness.
                 // A transient renewal failure must not discard a verified pack.
                 tracing::warn!(
@@ -84,7 +104,10 @@ impl crab_remote_git::GeneratedPackLease for ObjectStoreGeneratedPackReadPermit 
         std::result::Result<(), crab_remote_git::GeneratedPackLeaseError>,
     > {
         Box::pin(async move {
-            if let Err(error) = self.read_admission.release().await {
+            let Some(read_admission) = self.read_admission else {
+                return Ok(());
+            };
+            if let Err(error) = read_admission.release().await {
                 // Slots are crash-reclaimable, so release failure is load leakage
                 // until TTL expiry rather than a reason to fail a completed fetch.
                 tracing::warn!(
@@ -156,19 +179,25 @@ impl UploadPackVisibilityProof {
                 visibility.authorization_digest_for_refs(refs.iter().map(String::as_str))
             }
 
-            Self::TipBound { .. } => {
-                let mut names = refs.iter().map(String::as_str).collect::<Vec<_>>();
-                names.sort_unstable();
-                let mut digest = blake3::Hasher::new();
-                digest.update(b"crab.upload-pack.tip-bound.v1\0");
-                for name in names {
-                    digest.update(&(name.len() as u64).to_be_bytes());
-                    digest.update(name.as_bytes());
-                }
-                *digest.finalize().as_bytes()
-            }
+            Self::TipBound { .. } => tip_bound_authorization_digest(refs),
         }
     }
+}
+
+/// Bind cached responses to the visible ref names of one pinned snapshot.
+///
+/// The snapshot pins every ref target, so callers with equal visible names see
+/// equal object closures from advertised tips without materializing them.
+pub(crate) fn tip_bound_authorization_digest(refs: &[String]) -> [u8; 32] {
+    let mut names = refs.iter().map(String::as_str).collect::<Vec<_>>();
+    names.sort_unstable();
+    let mut digest = blake3::Hasher::new();
+    digest.update(b"crab.upload-pack.tip-bound.v1\0");
+    for name in names {
+        digest.update(&(name.len() as u64).to_be_bytes());
+        digest.update(name.as_bytes());
+    }
+    *digest.finalize().as_bytes()
 }
 
 impl crab_remote_git::GeneratedPackLeaseProvider for ObjectStoreGeneratedPackLeaseProvider {
@@ -190,6 +219,14 @@ impl crab_remote_git::GeneratedPackLeaseProvider for ObjectStoreGeneratedPackLea
                 .try_acquire_internal(&self.prefix, resource, ttl)
                 .await
             {
+                Ok(lock) if self.session_admitted => {
+                    Ok(crab_remote_git::GeneratedPackLeaseAttempt::Acquired(
+                        Box::new(ObjectStoreGeneratedPackLease {
+                            lock,
+                            read_admission: None,
+                        }),
+                    ))
+                }
                 Ok(lock) => {
                     let read_admission = acquire_read_admission(
                         &self.store,
@@ -202,7 +239,7 @@ impl crab_remote_git::GeneratedPackLeaseProvider for ObjectStoreGeneratedPackLea
                             Ok(crab_remote_git::GeneratedPackLeaseAttempt::Acquired(
                                 Box::new(ObjectStoreGeneratedPackLease {
                                     lock,
-                                    read_admission,
+                                    read_admission: Some(read_admission),
                                 }),
                             ))
                         }
@@ -247,10 +284,20 @@ impl crab_remote_git::GeneratedPackLeaseProvider for ObjectStoreGeneratedPackLea
         >,
     > {
         Box::pin(async move {
-            let read_admission =
-                acquire_read_admission_with_wait(&self.store, &self.prefix, cancellation, max_wait)
+            let read_admission = if self.session_admitted {
+                None
+            } else {
+                Some(
+                    acquire_read_admission_with_wait(
+                        &self.store,
+                        &self.prefix,
+                        cancellation,
+                        max_wait,
+                    )
                     .await
-                    .map_err(crab_remote_git::GeneratedPackLeaseError::new)?;
+                    .map_err(crab_remote_git::GeneratedPackLeaseError::new)?,
+                )
+            };
             Ok(
                 Box::new(ObjectStoreGeneratedPackReadPermit { read_admission })
                     as Box<dyn crab_remote_git::GeneratedPackLease>,
@@ -267,10 +314,12 @@ impl crab_remote_git::GeneratedPackLease for ObjectStoreGeneratedPackLease {
         std::result::Result<(), crab_remote_git::GeneratedPackLeaseError>,
     > {
         Box::pin(async move {
-            self.read_admission
-                .renew()
-                .await
-                .map_err(crab_remote_git::GeneratedPackLeaseError::new)?;
+            if let Some(read_admission) = self.read_admission.as_mut() {
+                read_admission
+                    .renew()
+                    .await
+                    .map_err(crab_remote_git::GeneratedPackLeaseError::new)?;
+            }
             self.lock
                 .renew()
                 .await
@@ -285,7 +334,10 @@ impl crab_remote_git::GeneratedPackLease for ObjectStoreGeneratedPackLease {
         std::result::Result<(), crab_remote_git::GeneratedPackLeaseError>,
     > {
         Box::pin(async move {
-            let read_result = self.read_admission.release().await;
+            let read_result = match self.read_admission {
+                Some(read_admission) => read_admission.release().await,
+                None => Ok(()),
+            };
             let lock_result = self.lock.release().await;
             match (read_result, lock_result) {
                 (Ok(()), Ok(())) => Ok(()),
@@ -1081,6 +1133,7 @@ async fn open_capsule_repository_from_capture(
     let lease_provider = ObjectStoreGeneratedPackLeaseProvider {
         store: Arc::clone(store.inner()),
         prefix: prefix.to_owned(),
+        session_admitted: false,
     };
     Ok((
         repository.with_generated_pack_lease_provider(Arc::new(lease_provider)),
@@ -1456,6 +1509,34 @@ async fn write_preplanned_cached_fetch_response<W: AsyncWrite + Unpin>(
 
     let producer = |producer_cancellation: CancellationToken| async move {
         let cancellation = &producer_cancellation;
+        let native = match proof {
+            UploadPackVisibilityProof::Materialized(visibility) => crab_read::native_fetch(
+                repository,
+                visibility,
+                visible_ref_names,
+                semantic_request,
+                cancellation,
+            )
+            .await
+            .map_err(CrabError::from)?,
+            UploadPackVisibilityProof::TipBound { .. } => None,
+        };
+        if let Some(selection) = native {
+            tracing::info!(
+                protocol_version = 2,
+                request_class,
+                negotiation_rounds,
+                haves = request.haves.len(),
+                common_haves = selection.common_haves.len(),
+                shallow = selection.shallow.len(),
+                deepen = selection.deepen,
+                "protocol-v2 upload-pack native producer selected"
+            );
+            return repository
+                .generate_native_fetch_pack(&selection, cancellation)
+                .await
+                .map_err(CrabError::from);
+        }
         let plan = match proof {
             UploadPackVisibilityProof::Materialized(visibility) => {
                 plan_upload_pack(
@@ -1480,9 +1561,10 @@ async fn write_preplanned_cached_fetch_response<W: AsyncWrite + Unpin>(
             }
         }
         .map_err(CrabError::from)?;
-        if !plan.shallow.is_empty() || !plan.unshallow.is_empty() {
+        // Only a fresh depth clone may declare a boundary, and it has none to lift.
+        if !plan.unshallow.is_empty() || (request.deepen.is_none() && !plan.shallow.is_empty()) {
             return Err(CrabError::Internal(
-                "non-deepening shallow fetch unexpectedly changed shallow boundaries".to_owned(),
+                "preplanned fetch unexpectedly changed shallow boundaries".to_owned(),
             ));
         }
         tracing::info!(
@@ -1500,6 +1582,7 @@ async fn write_preplanned_cached_fetch_response<W: AsyncWrite + Unpin>(
         repository
             .generate_pack(&plan.object_ids, cancellation)
             .await
+            .map(|pack| pack.with_shallow_boundary(plan.shallow))
             .map_err(CrabError::from)
     };
     let pack = match repository
@@ -1522,6 +1605,14 @@ async fn write_preplanned_cached_fetch_response<W: AsyncWrite + Unpin>(
             write_data(writer, line.as_bytes(), cancellation).await?;
         }
         write_data(writer, b"ready\n", cancellation).await?;
+        write_delimiter(writer, cancellation).await?;
+    }
+    if !pack.shallow_boundary().is_empty() {
+        write_data(writer, b"shallow-info\n", cancellation).await?;
+        for oid in pack.shallow_boundary() {
+            let line = format!("shallow {oid}\n");
+            write_data(writer, line.as_bytes(), cancellation).await?;
+        }
         write_delimiter(writer, cancellation).await?;
     }
     write_data(writer, b"packfile\n", cancellation).await?;
@@ -1565,11 +1656,8 @@ async fn write_fetch_response<W: AsyncWrite + Unpin>(
     cancellation: &CancellationToken,
 ) -> Result<()> {
     let started = std::time::Instant::now();
-    let request_class = if is_likely_lazy_fetch(repository, request) {
-        "lazy"
-    } else {
-        "fetch"
-    };
+    let lazy = is_likely_lazy_fetch(repository, request);
+    let request_class = if lazy { "lazy" } else { "fetch" };
     let semantic_request = UploadPackRequest {
         wants: request.wants.clone(),
         haves: request.haves.clone(),
@@ -1581,7 +1669,11 @@ async fn write_fetch_response<W: AsyncWrite + Unpin>(
         include_tags: request.include_tags,
         filter: request.filter.clone(),
     };
-    if request_pack_preplanning_cache_eligible(request) {
+    if request_pack_preplanning_cache_eligible(
+        request,
+        repository.shares_generated_responses(),
+        lazy,
+    ) {
         return write_preplanned_cached_fetch_response(
             writer,
             repository,
@@ -1692,13 +1784,15 @@ async fn write_fetch_response<W: AsyncWrite + Unpin>(
         .then_some(plan.common_haves.as_slice())
         .unwrap_or_default();
     let allow_external_bases = external_thin_pack_eligible(request, &plan);
-    if request.haves.is_empty() && request.done {
+    let shared = request.haves.is_empty()
+        && RemoteGitRepository::shares_generated_pack(plan.object_ids.len());
+    if shared && request.done {
         // Identical cache waiters do not perform repository reads while the
         // producer builds the immutable response artifact.
         release_read_admission(admission).await?;
         tracing::debug!("released upload-pack read admission before generated-pack cache wait");
     }
-    let generated = if request.haves.is_empty() {
+    let generated = if shared {
         let authorization_digest = proof.authorization_digest_for_refs(visible_ref_names);
         let cache_key = repository.generated_pack_cache_key(
             authorization_digest,
@@ -1757,14 +1851,29 @@ async fn write_fetch_response<W: AsyncWrite + Unpin>(
         .map_err(CrabError::from)
 }
 
-fn request_pack_preplanning_cache_eligible(request: &FetchRequest) -> bool {
-    !request.haves.is_empty()
+fn request_pack_preplanning_cache_eligible(
+    request: &FetchRequest,
+    shares_responses: bool,
+    lazy: bool,
+) -> bool {
+    // A shallow client's ordinary fetch, or a fresh depth or filtered clone
+    // whose boundary travels with the cached pack. A partial clone's lazy
+    // fetch stays out: its one-object response costs less to rebuild than to
+    // publish.
+    let unfiltered = matches!(request.filter, UploadPackFilter::None);
+    let shallow_fetch = !request.haves.is_empty()
         && !request.shallow.is_empty()
         && request.deepen.is_none()
+        && unfiltered;
+    let constrained_clone = shares_responses
+        && !lazy
+        && request.haves.is_empty()
+        && request.shallow.is_empty()
+        && (request.deepen.is_some() || !unfiltered);
+    (shallow_fetch || constrained_clone)
         && request.deepen_since.is_none()
         && request.deepen_not.is_empty()
         && !request.deepen_relative
-        && matches!(request.filter, UploadPackFilter::None)
 }
 
 fn external_thin_pack_eligible(request: &FetchRequest, plan: &crab_read::PackPlan) -> bool {

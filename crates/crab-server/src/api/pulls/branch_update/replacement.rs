@@ -111,7 +111,7 @@ impl Intent {
             upstream_refs,
             ttl,
             &server.cancellation,
-            |_holders, cancel| async move {
+            |_, cancel| async move {
                 if destination.upstream.is_some() {
                     crab_remote::publication::with_leases(
                         &destination.head.store,
@@ -119,7 +119,7 @@ impl Intent {
                         head_refs,
                         ttl,
                         &cancel,
-                        |_holders, cancel| work(cancel),
+                        |_, cancel| work(cancel),
                     )
                     .await
                 } else {

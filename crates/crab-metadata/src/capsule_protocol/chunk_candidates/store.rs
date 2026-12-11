@@ -5,6 +5,7 @@ use bytes::Bytes;
 use crab_storage::{StorageError, Store, StoreLayout};
 use object_store::path::Path;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 mod filter;
 mod run;
@@ -75,10 +76,31 @@ impl Root {
 }
 
 /// Bounded global hints whose immutable runs never authorize payload reuse.
-#[derive(Debug)]
+///
+/// Each instance keeps the page cache of every run it has read until the run
+/// leaves the root. Add-time classification queries the same runs once per
+/// staged batch; per-query caches re-read most of the index for every batch.
 pub struct CapsuleChunkIndex {
     root: Path,
     prefix: Path,
+    runs: Mutex<RunCaches>,
+}
+
+impl std::fmt::Debug for CapsuleChunkIndex {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CapsuleChunkIndex")
+            .field("root", &self.root)
+            .field("prefix", &self.prefix)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One cache per root tier; a layer number names each cached run uniquely.
+#[derive(Default)]
+struct RunCaches {
+    tiers: Vec<Option<Arc<RunCache>>>,
+    next_layer: usize,
 }
 
 impl CapsuleChunkIndex {
@@ -88,6 +110,7 @@ impl CapsuleChunkIndex {
         Self {
             root: layout.capsule_chunk_index_path(),
             prefix: layout.capsule_chunk_pages_prefix(),
+            runs: Mutex::default(),
         }
     }
 
@@ -149,10 +172,7 @@ impl CapsuleChunkIndex {
             let Some((root, _)) = self.load(store, &mut work).await? else {
                 return Ok(CapsuleChunkCandidates::default());
             };
-            match self
-                .records(store, &root, requests, &mut work, attempt)
-                .await
-            {
+            match self.records(store, &root, requests, &mut work).await {
                 Err(
                     error @ MetadataError::Storage {
                         source: StorageError::NotFound { .. },
@@ -180,29 +200,40 @@ impl CapsuleChunkIndex {
         .into())
     }
 
+    /// Reuse the cache of an unchanged immutable run or replace its tier's cache.
+    ///
+    /// A root retry or a later query keeps the runs it shares with earlier roots.
+    fn run_cache(&self, tier: usize, run: &Run) -> Result<Arc<RunCache>> {
+        let mut runs = self.runs.lock().map_err(|_| {
+            MetadataError::Internal("capsule hint run cache is poisoned".to_owned())
+        })?;
+        if runs.tiers.len() <= tier {
+            runs.tiers.resize_with(tier + 1, || None);
+        }
+        if let Some(cache) = &runs.tiers[tier]
+            && cache.run == *run
+        {
+            return Ok(Arc::clone(cache));
+        }
+        let cache = Arc::new(RunCache::new(run, runs.next_layer));
+        runs.next_layer += 1;
+        runs.tiers[tier] = Some(Arc::clone(&cache));
+        Ok(cache)
+    }
+
     async fn lookup(
         &self,
         store: &Store,
         root: &Root,
         keys: &[Vec<u8>],
-        caches: &mut Vec<Option<RunCache>>,
         work: &mut PageWork,
-        attempt: usize,
     ) -> Result<Vec<Option<Vec<u8>>>> {
         let mut output: Vec<Option<(u64, Vec<u8>)>> = vec![None; keys.len()];
-        caches.resize_with(root.levels.len(), || None);
         for (index, run) in root.levels.iter().enumerate() {
             let Some(run) = run else {
                 continue;
             };
-            // A root retry does not change immutable runs in unrelated tiers.
-            // Keep their cache/source ID; replace both when routing changes.
-            // One cache per tier retains the existing bounded working set.
-            let cache =
-                caches[index].get_or_insert_with(|| RunCache::new(run, attempt * LEVELS + index));
-            if cache.run != *run {
-                *cache = RunCache::new(run, attempt * LEVELS + index);
-            }
+            let cache = self.run_cache(index, run)?;
             let path = run.path(&self.prefix);
             let possible = run
                 .filter_candidates(store, &path, &cache.pages, cache.layer, keys, work)
@@ -263,16 +294,12 @@ impl CapsuleChunkIndex {
         root: &Root,
         requests: &[Request],
         work: &mut PageWork,
-        attempt: usize,
     ) -> Result<CapsuleChunkCandidates> {
-        let mut caches = Vec::new();
         let keys = requests
             .iter()
             .map(|(_, key, _)| key.to_vec())
             .collect::<Vec<_>>();
-        let values = self
-            .lookup(store, root, &keys, &mut caches, work, attempt)
-            .await?;
+        let values = self.lookup(store, root, &keys, work).await?;
         let mut output = CapsuleChunkCandidates::default();
         let mut anchors = BTreeSet::new();
         for ((hash, _, expected), value) in requests.iter().zip(values) {
@@ -302,9 +329,7 @@ impl CapsuleChunkIndex {
             .iter()
             .map(|id| capsule_chunk_anchor_key(id).to_vec())
             .collect::<Vec<_>>();
-        let values = self
-            .lookup(store, root, &keys, &mut caches, work, attempt)
-            .await?;
+        let values = self.lookup(store, root, &keys, work).await?;
         for (id, value) in anchors.into_iter().zip(values) {
             let value =
                 value.ok_or_else(|| corrupt("capsule placement source anchor is absent"))?;
@@ -385,15 +410,13 @@ impl CapsuleChunkIndex {
         }
         let keys = rows.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
         let mut work = PageWork::new(maximum, 0);
-        let mut caches = Vec::new();
         for attempt in 0..WRITE_ATTEMPTS {
             if cancelled() {
                 return Err(MetadataError::CapsuleHintCancelled);
             }
             let snapshot = self.load(store, &mut work).await?;
             let previous = if let Some((root, _)) = &snapshot {
-                self.lookup(store, root, &keys, &mut caches, &mut work, attempt)
-                    .await?
+                self.lookup(store, root, &keys, &mut work).await?
             } else {
                 vec![None; rows.len()]
             };

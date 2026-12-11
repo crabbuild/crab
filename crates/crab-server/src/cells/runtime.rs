@@ -15,7 +15,10 @@ use cellar::{
 };
 use tokio::net::TcpListener;
 
-use super::{CellClient, Error, Result, application, catalog, directory, organization, repository};
+use super::{
+    CellClient, Error, Result, application, catalog, directory, organization, package_registry,
+    package_registry_catalog, repository,
+};
 use crate::{CellDurabilityMode, Config};
 
 pub(crate) struct RunningCells {
@@ -328,12 +331,22 @@ fn graph() -> DeploymentGraph {
                 directory::CLASS.into(),
                 organization::CLASS.into(),
                 catalog::CLASS.into(),
+                package_registry_catalog::CLASS.into(),
+                package_registry::CLASS.into(),
             ],
             bindings: vec![
                 (repository::NAMESPACE.into(), repository::CLASS.into()),
                 (directory::NAMESPACE.into(), directory::CLASS.into()),
                 (organization::NAMESPACE.into(), organization::CLASS.into()),
                 (catalog::NAMESPACE.into(), catalog::CLASS.into()),
+                (
+                    package_registry_catalog::NAMESPACE.into(),
+                    package_registry_catalog::CLASS.into(),
+                ),
+                (
+                    package_registry::NAMESPACE.into(),
+                    package_registry::CLASS.into(),
+                ),
             ],
             sql_bindings: Vec::new(),
             kv_bindings: Vec::new(),
@@ -407,6 +420,7 @@ pub(crate) async fn test_node_with_application(
         outbound_webhooks: vec![],
         s3_gateway: None,
         s3: None,
+        huggingface: None,
     };
     let bucket = Bucket::open_dev(&directory.join("objects.sqlite")).unwrap();
     let http = reqwest::Client::builder().no_proxy().build().unwrap();

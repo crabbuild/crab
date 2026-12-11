@@ -11,6 +11,21 @@ use crab_write::capsule_protocol::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Hold the writer admission a publication scope lends to its decision.
+async fn writer_leases(
+    repo: &crate::repository::Repository,
+) -> crab_remote::publication::PublicationLeases {
+    crab_remote::publication::acquire_leases(
+        &repo.store,
+        &repo.layout,
+        std::iter::empty(),
+        crab_remote::publication::LeaseOptions::renewing(std::time::Duration::from_secs(30)),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn git_publication_decisions_survive_handoff_and_reject_displaced_epoch() {
     let local = tempfile::tempdir().unwrap();
@@ -80,11 +95,16 @@ async fn git_publication_decisions_survive_handoff_and_reject_displaced_epoch() 
             .await
             .unwrap()
             .unwrap();
+        let leases = writer_leases(&repo).await;
         assert!(
-            fence.authorizer(server, &repo)(prepared.coordinated_publication().unwrap())
-                .await
-                .unwrap()
+            fence.authorizer(server, &repo, &leases.gc_writers())(
+                prepared.coordinated_publication().unwrap()
+            )
+            .await
+            .unwrap()
         );
+        // Only the pin, not writer admission, may hold GC after the decision.
+        leases.release().await;
         let mut decision = first
             .cells
             .client
@@ -136,12 +156,19 @@ async fn git_publication_decisions_survive_handoff_and_reject_displaced_epoch() 
                 branch: transaction.edits()[0].ref_name().to_owned(),
                 oid: transaction.edits()[0].new_oid().unwrap().to_owned(),
             };
+            let leases = writer_leases(&repo).await;
             assert!(
                 retarget
-                    .decide(server, &repo, cell::Update::Head(head))
+                    .decide(
+                        server,
+                        &repo,
+                        &leases.gc_writers(),
+                        cell::Update::Head(head)
+                    )
                     .await
                     .unwrap()
             );
+            leases.release().await;
             decision = first
                 .cells
                 .client

@@ -234,7 +234,7 @@ async fn inspection_is_zero_write_for_absent_released_and_actual_owned_domains()
             .iter()
             .filter(|key| !key.ends_with("/clock"))
             .count(),
-        GC_FENCE_MAX_WRITERS + 1
+        9
     );
     assert_eq!(
         stable(inspect_domain(&store, "repo", None).await.unwrap()),
@@ -366,7 +366,7 @@ async fn inspection_validates_last_slot_and_refuses_unknown_incarnations_or_cont
         let (backend, store) = store();
         let path = gc_fence_path("repo").unwrap();
         let (control, _) = ready_control(&store, &path).await.unwrap();
-        let last = slot_path(&path, &control.incarnation, 63);
+        let last = control.ledger_path(&path, 63);
         match case {
             "missing" => store.delete(&Path::from(last)).await.unwrap(),
             "malformed" => {
@@ -415,7 +415,8 @@ async fn inspection_validates_last_slot_and_refuses_unknown_incarnations_or_cont
                     .unwrap();
             }
             "wrong slot incarnation" | "exhausted slot" => {
-                let mut changed = Slot::empty(&control);
+                let mut ledger = WriterLedger::empty(&control);
+                let changed = ledger.slots.last_mut().unwrap();
                 if case == "wrong slot incarnation" {
                     changed.incarnation = uuid::Uuid::now_v7().to_string();
                 } else {
@@ -424,7 +425,7 @@ async fn inspection_validates_last_slot_and_refuses_unknown_incarnations_or_cont
                 store
                     .put(
                         &Path::from(last.as_str()),
-                        encode(&last, &changed).unwrap().into(),
+                        ledger.encode(&last).unwrap().into(),
                     )
                     .await
                     .unwrap();
@@ -438,11 +439,13 @@ async fn inspection_validates_last_slot_and_refuses_unknown_incarnations_or_cont
                     lease_secs: 30,
                 });
                 for index in [0, 63] {
-                    let key = slot_path(&path, &control.incarnation, index);
+                    let key = control.ledger_path(&path, index);
+                    let mut ledger = WriterLedger::empty(&control);
+                    ledger.slots[index % control.ledger_width()] = changed.clone();
                     store
                         .put(
                             &Path::from(key.as_str()),
-                            encode(&key, &changed).unwrap().into(),
+                            ledger.encode(&key).unwrap().into(),
                         )
                         .await
                         .unwrap();
@@ -574,14 +577,15 @@ async fn inspection_uses_all_slot_history_and_rejects_unknown_push_payload_field
     )
     .await
     .unwrap();
-    for index in 0..GC_FENCE_MAX_WRITERS {
-        let key = slot_path(&path, &control.incarnation, index);
-        let mut slot = Slot::empty(&control);
-        slot.epoch = 2 * index as u64;
+    for (group, key) in control.ledgers(&path).enumerate() {
+        let mut ledger = WriterLedger::empty(&control);
+        for (offset, slot) in ledger.slots.iter_mut().enumerate() {
+            slot.epoch = 2 * (group * control.ledger_width() + offset) as u64;
+        }
         store
             .put(
                 &Path::from(key.as_str()),
-                encode(&key, &slot).unwrap().into(),
+                ledger.encode(&key).unwrap().into(),
             )
             .await
             .unwrap();
