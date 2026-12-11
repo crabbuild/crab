@@ -1,3 +1,4 @@
+import type { IcebergColumn } from "./iceberg";
 import { extension, previewDescriptor, type TableData } from "../model";
 
 export const MAX_QUERY_ROWS = 1_000;
@@ -6,6 +7,7 @@ const MAX_PROFILE_COLUMNS = 100;
 export type QueryFormat =
   | "arrow"
   | "csv"
+  | "iceberg"
   | "json"
   | "jsonl"
   | "parquet"
@@ -29,6 +31,7 @@ export function queryFormat(name: string): QueryFormat | undefined {
 
 export type QuerySource = {
   bytes?: Uint8Array;
+  iceberg?: readonly IcebergColumn[];
   format: QueryFormat;
   name: string;
   size: number;

@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Badge } from "@/components/ui/badge";
@@ -12,6 +13,7 @@ import type { IcebergBrowserView, IcebergTableView } from "@/lib/contracts";
 import { short } from "@/lib/format";
 import { repoHref, revisionAddress } from "@/lib/repository-route";
 import { TableActions } from "./table-actions";
+import { TableRows } from "./table-rows";
 import { TableMaintenance } from "./tables-maintenance";
 import { RevisionPicker } from "./refs/picker";
 
@@ -112,7 +114,18 @@ export default function RepositoryTables({
                   />
                 )}
               {detail ? (
-                <TableDetails table={detail} />
+                <TableDetails table={detail}>
+                  {commit && namespace && table && (
+                    <TableRows
+                      key={`${repo.id}:${commit}:${namespace}:${table}`}
+                      repo={repo}
+                      commit={commit}
+                      namespace={namespace}
+                      table={table}
+                      schema={detail.schema}
+                    />
+                  )}
+                </TableDetails>
               ) : (
                 <>
                   {namespaces.length + tables.length === 0 && (
@@ -217,7 +230,13 @@ export default function RepositoryTables({
   );
 }
 
-function TableDetails({ table }: { table: IcebergTableView }) {
+function TableDetails({
+  table,
+  children,
+}: {
+  table: IcebergTableView;
+  children: ReactNode;
+}) {
   const recent = table.snapshots.length;
   const schema = topLevelColumns(table.schema);
   return (
@@ -228,6 +247,7 @@ function TableDetails({ table }: { table: IcebergTableView }) {
           {table.location}
         </code>
       </div>
+      {children}
       <section className="space-y-2">
         <h3 className="text-sm font-semibold">Current schema</h3>
         {schema.length > 0 && (

@@ -674,6 +674,7 @@ fn public_read_route(method: &axum::http::Method, uri: &axum::http::Uri) -> bool
                         | "properties"
                         | "tables"
                         | "tables/maintenance"
+                        | "tables/rows"
                         | "datasets/splits"
                         | "datasets/rows"
                         | "datasets/search"

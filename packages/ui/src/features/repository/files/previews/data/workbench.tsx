@@ -274,6 +274,7 @@ export function DataWorkbench({
   bytes,
   format,
   historyId,
+  iceberg,
   name,
   shardUrls,
   size,
@@ -331,7 +332,7 @@ export function DataWorkbench({
       .then((openSession) => {
         if (!active) return;
         return openSession(
-          { bytes, format, name, shardUrls, size, url },
+          { bytes, format, iceberg, name, shardUrls, size, url },
           (loaded, total) => {
             if (active && id === request.current && total > 0)
               setEngineProgress(
@@ -373,7 +374,7 @@ export function DataWorkbench({
       request.current += 1;
       controller.abort();
     };
-  }, [bytes, format, generation, name, shardUrls, size, url]);
+  }, [bytes, format, generation, iceberg, name, shardUrls, size, url]);
 
   const recordRun = (record: Omit<RunRecord, "id">) => {
     setHistory((current) =>
@@ -469,7 +470,7 @@ export function DataWorkbench({
       ? "Column-pruned range reads"
       : format === "sqlite"
         ? "Isolated in-browser copy"
-        : format === "arrow"
+        : format === "arrow" || format === "iceberg"
           ? "In-memory columnar scan"
           : session?.sourceEncoding
             ? "In-memory text scan"

@@ -12,6 +12,9 @@ use super::{CatalogError, metadata::TableMetadata, tree};
 use uuid::Uuid;
 
 const MAX_AVRO_BYTES: u64 = 32 * 1024 * 1024;
+const PREVIEW_FILE_LIMIT: usize = 64;
+const PREVIEW_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+const PREVIEW_STORED_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_REFERENCES: usize = 100_000;
 const HEAD_CONCURRENCY: usize = 16;
 
@@ -22,6 +25,7 @@ struct References {
     files: Files,
     data_files: BTreeSet<String>,
     vector_targets: BTreeSet<String>,
+    preview_blocked: bool,
 }
 
 pub(super) async fn verify(
@@ -34,8 +38,19 @@ pub(super) async fn verify(
     let mut lists = BTreeSet::new();
     for snapshot in &metadata.snapshots {
         if lists.insert(&snapshot.manifest_list) {
-            let content = read(repository, layout, &root, &snapshot.manifest_list, None).await?;
-            for (path, size) in records(content, Record::Manifest).await?.files {
+            let content = read(
+                repository,
+                layout,
+                &root,
+                &snapshot.manifest_list,
+                None,
+                MAX_AVRO_BYTES,
+            )
+            .await?;
+            for (path, size) in records(content, Record::Manifest { preview: false })
+                .await?
+                .files
+            {
                 insert(&mut manifests, path, size)?;
             }
         }
@@ -45,11 +60,12 @@ pub(super) async fn verify(
     let mut data_files = BTreeSet::new();
     let mut vector_targets = BTreeSet::new();
     for (path, size) in manifests {
-        let content = read(repository, layout, &root, &path, Some(size)).await?;
+        let content = read(repository, layout, &root, &path, Some(size), MAX_AVRO_BYTES).await?;
         let references = records(
             content,
             Record::File {
                 vectors: metadata.format_version == 3,
+                preview: false,
             },
         )
         .await?;
@@ -115,6 +131,78 @@ pub(super) async fn verify(
         .await
 }
 
+pub(super) async fn preview_files(
+    repository: Uuid,
+    layout: &StoreLayout<Store>,
+    root: &str,
+    manifest_list: &str,
+) -> Result<Files, CatalogError> {
+    let list = read(
+        repository,
+        layout,
+        root,
+        manifest_list,
+        None,
+        PREVIEW_MANIFEST_BYTES,
+    )
+    .await?;
+    let mut stored_bytes = list.len() as u64;
+    let manifests = records(list, Record::Manifest { preview: true }).await?;
+    if manifests.preview_blocked {
+        return Err(super::preview::unsupported(
+            "The snapshot uses delete or encrypted manifests",
+        ));
+    }
+    let limit = || {
+        super::preview::unsupported("The snapshot exceeds the 64-manifest or 64-file browser limit")
+    };
+    if manifests.files.len() > PREVIEW_FILE_LIMIT {
+        return Err(limit());
+    }
+    let mut files = Files::new();
+    for (location, size) in manifests.files {
+        if size > PREVIEW_MANIFEST_BYTES || size > PREVIEW_STORED_MANIFEST_BYTES - stored_bytes {
+            return Err(super::preview::unsupported(
+                "The snapshot exceeds the manifest byte limit",
+            ));
+        }
+        stored_bytes += size;
+        let manifest = read(
+            repository,
+            layout,
+            root,
+            &location,
+            Some(size),
+            PREVIEW_MANIFEST_BYTES,
+        )
+        .await?;
+        let entries = records(
+            manifest,
+            Record::File {
+                vectors: false,
+                preview: true,
+            },
+        )
+        .await?;
+        if entries.preview_blocked {
+            return Err(super::preview::unsupported(
+                "The snapshot has delete files or data outside the supported Parquet format",
+            ));
+        }
+        for (path, size) in entries.files {
+            if files.insert(path, size).is_some() {
+                return Err(super::preview::unsupported(
+                    "The snapshot references a data file more than once",
+                ));
+            }
+            if files.len() > PREVIEW_FILE_LIMIT {
+                return Err(limit());
+            }
+        }
+    }
+    Ok(files)
+}
+
 fn insert(files: &mut Files, path: String, size: u64) -> Result<(), CatalogError> {
     if files.get(&path).is_some_and(|existing| *existing != size) {
         return Err(invalid(&path, "Conflicting Iceberg file sizes"));
@@ -153,23 +241,24 @@ fn key(
     Ok(layout.table_path(&key))
 }
 
-async fn read(
+pub(super) async fn read(
     repository: Uuid,
     layout: &StoreLayout<Store>,
     root: &str,
     location: &str,
     size: Option<u64>,
+    limit: u64,
 ) -> Result<Bytes, CatalogError> {
     let path = key(repository, layout, root, location)?;
     let (bytes, _) = layout
         .store()
-        .get_with_etag_bounded(&path, MAX_AVRO_BYTES)
+        .get_with_etag_bounded(&path, limit)
         .await
         .map_err(|error| load_error(location, error))?;
     if size.is_some_and(|expected| bytes.len() as u64 != expected) {
         return Err(invalid(
             location,
-            "Manifest size differs from Iceberg metadata",
+            "Object size differs from Iceberg metadata",
         ));
     }
     Ok(bytes)
@@ -198,8 +287,8 @@ fn load_error(location: &str, error: StorageError) -> CatalogError {
 
 #[derive(Clone, Copy)]
 enum Record {
-    Manifest,
-    File { vectors: bool },
+    Manifest { preview: bool },
+    File { vectors: bool, preview: bool },
 }
 
 async fn records(bytes: Bytes, record: Record) -> Result<References, CatalogError> {
@@ -237,6 +326,14 @@ fn parse_container(mut bytes: &[u8], record: Record) -> ParseResult<References> 
     };
     let mut sync = [0; 16];
     bytes.read_exact(&mut sync)?;
+    let byte_limit = if matches!(
+        record,
+        Record::Manifest { preview: true } | Record::File { preview: true, .. }
+    ) {
+        PREVIEW_MANIFEST_BYTES
+    } else {
+        MAX_AVRO_BYTES
+    } as usize;
     let mut references = References::default();
     let mut records = 0;
     let mut expanded = 0;
@@ -250,18 +347,16 @@ fn parse_container(mut bytes: &[u8], record: Record) -> ParseResult<References> 
         bytes = rest
             .strip_prefix(&sync)
             .ok_or("Invalid Avro block marker")?;
-        let block = decode_block(codec, encoded, MAX_AVRO_BYTES as usize - expanded)?;
+        let block = decode_block(codec, encoded, byte_limit - expanded)?;
         expanded += block.len();
         let mut remaining = block.as_slice();
         for _ in 0..count {
             let value = from_avro_datum(&schema, &mut remaining, None)?;
             if let Some((path, size)) = reference(value, record, &mut references)?
-                && references
-                    .files
-                    .insert(path, size)
-                    .is_some_and(|existing| existing != size)
+                && let Some(existing) = references.files.insert(path, size)
+                && (existing != size || matches!(record, Record::File { preview: true, .. }))
             {
-                return Err("Conflicting Avro file sizes".into());
+                return Err("Conflicting or repeated Avro file references".into());
             }
         }
         if !remaining.is_empty() {
@@ -330,8 +425,16 @@ fn reference(
 
     let mut fields_value = fields(value)?;
     let (path, size) = match record {
-        Record::Manifest => ("manifest_path", "manifest_length"),
-        Record::File { vectors } => {
+        Record::Manifest { preview } => {
+            if preview
+                && (!matches!(fields_value.get("content"), Some(Value::Int(0)))
+                    || encrypted(fields_value.get("key_metadata")))
+            {
+                references.preview_blocked = true;
+            }
+            ("manifest_path", "manifest_length")
+        }
+        Record::File { vectors, preview } => {
             match fields_value.remove("status") {
                 Some(Value::Int(2)) => return Ok(None), // Deleted entries do not contribute files to this snapshot.
                 Some(Value::Int(0 | 1)) => (),
@@ -342,6 +445,13 @@ fn reference(
                     .remove("data_file")
                     .ok_or("Missing data_file")?,
             )?;
+            if preview
+                && (!matches!(fields_value.get("content"), Some(Value::Int(0)))
+                    || !matches!(fields_value.get("file_format"), Some(Value::String(format)) if format.eq_ignore_ascii_case("parquet"))
+                    || encrypted(fields_value.get("key_metadata")))
+            {
+                references.preview_blocked = true;
+            }
             if matches!(fields_value.get("file_format"), Some(Value::String(format)) if format.eq_ignore_ascii_case("puffin"))
             {
                 if !vectors {
@@ -368,6 +478,14 @@ fn reference(
             Ok(Some((path, u64::try_from(size)?)))
         }
         _ => Err("Missing Iceberg file path or size".into()),
+    }
+}
+
+fn encrypted(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Union(_, inner)) => !matches!(inner.as_ref(), Value::Null),
+        _ => true,
     }
 }
 

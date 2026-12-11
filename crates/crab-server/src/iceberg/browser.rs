@@ -30,6 +30,10 @@ const MAX_SCHEMA_BYTES: usize = 512 * 1024;
 pub(crate) fn routes() -> Router<Arc<Server>> {
     Router::new()
         .route("/api/repos/{owner}/{name}/tables", get(browse).post(apply))
+        .route(
+            "/api/repos/{owner}/{name}/tables/rows",
+            get(super::preview::fetch),
+        )
         .layer(DefaultBodyLimit::max(64 * 1024))
 }
 
@@ -64,7 +68,7 @@ enum TableChange {
     },
 }
 
-fn namespace(name: &str) -> Result<Namespace, CatalogError> {
+pub(super) fn namespace(name: &str) -> Result<Namespace, CatalogError> {
     Namespace::new(name.split('.').map(str::to_owned).collect())
 }
 

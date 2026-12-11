@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 mod lifecycle;
+mod preview;
 
 use crate::tests::{
     http::Harness,

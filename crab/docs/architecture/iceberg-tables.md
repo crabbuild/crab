@@ -57,6 +57,18 @@ What runs:
   table pointers. The browser submits the displayed commit as a precondition
   and retries recover through the native publication receipt. A table pointer
   in a pull request shows schema and snapshot changes between its two revisions.
+  **Rows and SQL** opens the current snapshot at the displayed Git commit.
+  The server resolves that snapshot's live files and the browser runs read-only
+  DuckDB SQL against them, without exposing object credentials. The browser
+  supports flat v2 Parquet schemas with boolean, integer, long, float, double,
+  and string columns. It binds columns by Iceberg field ID, including
+  metadata-only renames and compatible integer or float promotions. It requires
+  all current fields in each file. Snapshots with delete files or incompatible
+  schemas use an external Iceberg engine. The complete snapshot must fit
+  within 64 manifests, 64 data files, 16 MiB of stored data, 32 MiB of
+  uncompressed Parquet data, 128 columns, and 100,000 rows. The server also
+  bounds manifest decoding. SQL results are
+  capped at 1,000 rows.
 - **Maintenance.** Administrators can schedule daily snapshot expiration on an
   existing branch or follow the repository default. The Tables tab shows the
   retention policy, run status, and recent results. Older Git revisions
@@ -906,7 +918,7 @@ SigV4 verification needs no new dependency. `crab-server` already depends on
 | **2. Native catalog** | `crab-iceberg`, SigV4 verification with S3 keys, the routes under [Endpoints](#endpoints), the table rules, the commit protocol with branch turns, idempotency, multi-table transactions, and limits. | PyIceberg and Spark create and append on `dev` with one S3 key each, and `main` does not see the table. Trino reads it. Spark CTAS lands through a staged create. A read-scoped key loads tables and is refused commits. Two writers race on one table: one gets 409 and succeeds after refreshing. Eight writers to eight tables on one branch all land. A server killed after publication answers the retried key with the published result, and the branch has one Git commit. A protected `main` refuses direct commits. A two-table transaction lands as one Git commit. A killed Spark write and a failed insert leave the table readable although their file deletes are refused. DuckDB attaches the catalog with SigV4, or the gap is recorded for Milestone 5. Commits per second per branch and the metadata bytes written per commit are measured. |
 | **3. Branch workflows** | Pull request table diffs, table conflicts in merges, the merge check for pointers outside the target's table storage, and repository-level warehouses with the ref as a namespace level. | A pull request shows a schema change and record counts, then merges code and table together. A tag reproduces the earlier rows after more commits. Trino reads two branches through one catalog. A fork's pull request that changes a pointer is refused with a reason. |
 | **4. Production operation** | Snapshot expiration, file removal in the GC engine with incremental reachability, history retention, table purge, history-preserving external imports, metrics and audit events, and replication and backup qualification. Benchmarks. | After expiration and removal on `main`, the old tag still reads its rows. Unpublished uploads and failed metadata disappear after the safety window. A purged table is gone from storage and says so on every ref. A restored backup and a replicated repository read their tables. Commit latency, scan throughput, and object-store request cost are measured against lakeFS and S3 Tables on one workload. |
-| **5. Reach** | OAuth2 sign-in with S3 keys, managed compaction, a Data Studio table view, and an S3 Tables control-plane adapter if AWS client compatibility becomes a product requirement. | Set by each design. |
+| **5. Reach** | OAuth2 sign-in with S3 keys, managed compaction, expanded browser table queries, and an S3 Tables control-plane adapter if AWS client compatibility becomes a product requirement. | Set by each design. |
 
 The preview supports writing an Iceberg table on a branch, querying it
 with Trino, reviewing its schema and snapshots in a pull request, and

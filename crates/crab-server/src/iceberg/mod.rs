@@ -23,6 +23,7 @@ pub(crate) mod maintenance;
 mod metadata;
 mod names;
 mod pagination;
+mod preview;
 mod replay;
 pub(crate) mod tree;
 mod views;
@@ -87,6 +88,7 @@ pub(crate) struct State {
     /// queue here instead of racing publication.
     turns: std::sync::Mutex<Turns>,
     requests: Arc<Semaphore>,
+    previews: Arc<Semaphore>,
     pub(crate) table_reads: Arc<Semaphore>,
     pub(crate) table_writes: Arc<Semaphore>,
 }
@@ -96,6 +98,7 @@ impl Default for State {
         Self {
             turns: std::sync::Mutex::default(),
             requests: Arc::new(Semaphore::new(REQUEST_CAPACITY)),
+            previews: Arc::new(Semaphore::new(4)),
             table_reads: Arc::new(Semaphore::new(TABLE_READ_CAPACITY)),
             table_writes: Arc::new(Semaphore::new(TABLE_WRITE_CAPACITY)),
         }
