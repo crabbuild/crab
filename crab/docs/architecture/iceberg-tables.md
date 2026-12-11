@@ -1,7 +1,7 @@
 # Iceberg tables on Crab repositories
 
-Status: preview. Part of Milestones 1 and 2 runs in `crates/crab-server`, as
-[Preview status](#preview-status) describes; the rest is proposed.
+Status: preview. [Preview status](#preview-status) lists the current server
+and repository UI features.
 
 Crab Server can serve Apache Iceberg tables from its repositories. Engines use
 the standard Iceberg REST catalog and Crab's S3 interface, and each catalog
@@ -50,12 +50,19 @@ What runs:
   version 2 requirements and 21 update actions, in Crab code rather than
   `iceberg` 0.11; the [metadata engine decision](#decisions) stays open.
   Tables are created with `gc.enabled=false`.
+- **Repository UI.** The Tables tab lists tables at the selected Git revision
+  and shows catalog connection settings. A table pointer in a pull request
+  shows the schema and snapshot changes between its two revisions.
+- **Maintenance.** Administrators can schedule daily default-branch snapshot
+  expiration. The Tables tab shows the retention policy, run status, and
+  recent results. Older Git revisions still retain the earlier snapshots.
 
 Not yet:
 
 - Branch turns hold within the owning server process only.
-- Cleanup. Unreferenced table files and superseded metadata stay in storage.
-- Pull request table diffs, metrics, and audit events.
+- Physical cleanup and managed compaction. Unreferenced table files and
+  superseded metadata stay in storage.
+- Maintenance metrics and audit events.
 - Format version 3, views, encryption keys, OAuth2, credential vending, and
   the S3 Tables control plane.
 
@@ -842,12 +849,11 @@ SigV4 verification needs no new dependency. `crab-server` already depends on
 | **4. Production operation** | Snapshot expiration, file removal in the GC engine with incremental reachability, history retention, table purge, register-based import, metrics and audit events, and qualification of multiple replicas, replication, and backup. Benchmarks. | After expiration and removal on `main`, the old tag still reads its rows. Unpublished uploads and failed metadata disappear after the safety window. A purged table is gone from storage and says so on every ref. A restored backup and a replicated repository read their tables. Commit latency, scan throughput, and object-store request cost are measured against lakeFS and S3 Tables on one workload. |
 | **5. Reach** | Each item needs its own design: OAuth2 sign-in with S3 keys; Iceberg views; managed compaction; a Data Studio table view; and the S3 Tables control-plane subset (namespaces, tables, `GetTableMetadataLocation`, and `UpdateTableMetadataLocation` with the pointer's blob ID as `versionToken`). | Set by each design. |
 
-Milestones 1 and 2 are a preview. They support one complete workflow: write
-an Iceberg table on a branch, query it with Trino, promote it with the code
-that produced it through a pull request, and reproduce the earlier result
-from a tag. They are not for production data. Storage only grows until
-Milestone 4, and pull requests show no table diff until Milestone 3.
-Milestone 4 must preserve tag reproduction once cleanup runs.
+The preview supports writing an Iceberg table on a branch, querying it
+with Trino, reviewing its schema and snapshots in a pull request, and
+reproducing earlier results from a tag. Storage grows until physical
+cleanup ships. The production gate must verify that tags still reproduce
+their results after cleanup.
 
 The standalone gateway's ecosystem matrix already round-trips PyIceberg with
 a SQLite catalog through branch paths
