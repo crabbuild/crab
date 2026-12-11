@@ -364,7 +364,7 @@ pub(super) fn git_pack(blob: &[u8]) -> (CapsuleGitPack, ObjectId) {
     std::fs::write(&source, &body).unwrap();
     let hash = blake3::hash(&body).to_hex().to_string();
     let indexed =
-        crab_git::pack::install_pack_file_from_path(temp.path(), &source, &hash, 0, true).unwrap();
+        crab_git::pack::install_pack_file_from_path(temp.path(), &source, &hash, 0).unwrap();
     let locations = crab_git::pack_locator::PackLocationIter::open(
         &indexed.idx_path,
         &indexed.rev_path,

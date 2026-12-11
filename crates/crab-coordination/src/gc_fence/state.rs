@@ -1,6 +1,8 @@
 use super::*;
 use serde::de::DeserializeOwned;
 
+const COMPACT_LEDGER_SLOTS: usize = 8;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Holder {
@@ -91,6 +93,29 @@ impl Control {
         // Summation can therefore never overflow the persisted journal token.
         ((u64::MAX - self.writer_epoch) / GC_FENCE_MAX_WRITERS as u64) & !1
     }
+
+    pub fn ledger_width(&self) -> usize {
+        if self.schema_version == INDIVIDUAL_SLOT_SCHEMA {
+            1
+        } else {
+            COMPACT_LEDGER_SLOTS
+        }
+    }
+
+    pub fn ledger_path(&self, path: &str, slot: usize) -> String {
+        if self.ledger_width() == 1 {
+            slot_path(path, &self.incarnation, slot)
+        } else {
+            let ledger = slot / self.ledger_width();
+            format!("{path}/writers/{}/ledger-{ledger:02}", self.incarnation)
+        }
+    }
+
+    pub fn ledgers(&self, path: &str) -> impl Iterator<Item = String> {
+        (0..GC_FENCE_MAX_WRITERS)
+            .step_by(self.ledger_width())
+            .map(move |slot| self.ledger_path(path, slot))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,7 +143,7 @@ where
 impl Slot {
     pub fn empty(control: &Control) -> Self {
         Self {
-            schema_version: GC_FENCE_SCHEMA_VERSION,
+            schema_version: control.schema_version,
             incarnation: control.incarnation.clone(),
             epoch: 0,
             writer: None,
@@ -127,7 +152,8 @@ impl Slot {
 
     pub fn validate(&self, path: &str, control: &Control) -> Result<()> {
         validate_identity(path, self.schema_version, &self.incarnation)?;
-        if self.incarnation != control.incarnation
+        if self.schema_version != control.schema_version
+            || self.incarnation != control.incarnation
             || self.epoch > control.slot_limit()
             || self.writer.is_some() != (self.epoch % 2 == 1)
         {
@@ -140,8 +166,48 @@ impl Slot {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WriterLedger {
+    pub slots: Vec<Slot>,
+}
+
+impl WriterLedger {
+    pub fn empty(control: &Control) -> Self {
+        Self {
+            slots: vec![Slot::empty(control); control.ledger_width()],
+        }
+    }
+
+    pub fn decode(path: &str, body: &[u8], control: &Control) -> Result<Self> {
+        let ledger: Self = if control.ledger_width() == 1 {
+            Self {
+                slots: vec![decode(path, body)?],
+            }
+        } else {
+            decode(path, body)?
+        };
+        if ledger.slots.len() != control.ledger_width() {
+            return Err(malformed(path, "incorrect writer ledger width"));
+        }
+        for slot in &ledger.slots {
+            slot.validate(path, control)?;
+        }
+        Ok(ledger)
+    }
+
+    pub fn encode(&self, path: &str) -> Result<Bytes> {
+        // `empty` and `decode` tie the width to the schema, so a lone slot is
+        // the individual-object layout.
+        match self.slots.as_slice() {
+            [slot] => encode(path, slot),
+            _ => encode(path, self),
+        }
+    }
+}
+
 fn validate_identity(path: &str, version: u32, incarnation: &str) -> Result<()> {
-    if version != GC_FENCE_SCHEMA_VERSION {
+    if !matches!(version, INDIVIDUAL_SLOT_SCHEMA | GC_FENCE_SCHEMA_VERSION) {
         return Err(malformed(
             path,
             "unsupported GC fence schema; quiesce and run crab migrate gc-fence",
@@ -185,37 +251,34 @@ pub(super) async fn load_control(
     Ok((control, version))
 }
 
-pub(super) async fn load_slot(
+pub(super) async fn load_ledger(
     store: &Arc<dyn ObjectStore>,
     path: &str,
     control: &Control,
-) -> Result<(Slot, UpdateVersion)> {
+) -> Result<(WriterLedger, UpdateVersion)> {
     // Missing initialized ledgers are corruption, never empty history. GC
     // reads every known slot rather than relying on provider LIST snapshots.
     let (body, version) = get_with_version(store, &Path::from(path))
         .await
         .map_err(|source| store_error(path, source))?;
-    let slot: Slot = decode(path, &body)?;
-    slot.validate(path, control)?;
-    Ok((slot, version))
+    Ok((WriterLedger::decode(path, &body, control)?, version))
 }
 
-pub(super) async fn initialize_slots(
+pub(super) async fn initialize_ledgers(
     store: &Arc<dyn ObjectStore>,
     path: &str,
     control: &Control,
 ) -> Result<()> {
-    for index in 0..GC_FENCE_MAX_WRITERS {
-        let key = slot_path(path, &control.incarnation, index);
-        let empty = Slot::empty(control);
-        match create_strict(store, &Path::from(key.as_str()), encode(&key, &empty)?).await {
+    let empty = WriterLedger::empty(control);
+    for key in control.ledgers(path) {
+        match create_strict(store, &Path::from(key.as_str()), empty.encode(&key)?).await {
             Ok(_) => {}
             Err(
                 object_store::Error::AlreadyExists { .. }
                 | object_store::Error::Precondition { .. },
             ) => {
-                let (slot, _) = load_slot(store, &key, control).await?;
-                if slot.epoch != 0 || slot.writer.is_some() {
+                let (ledger, _) = load_ledger(store, &key, control).await?;
+                if ledger.slots.iter().any(|slot| slot.epoch != 0) {
                     return Err(malformed(
                         &key,
                         "uninitialized fence contains writer history",
@@ -233,30 +296,32 @@ pub(super) async fn ready_control(
     path: &str,
 ) -> Result<(Control, UpdateVersion)> {
     for _ in 0..GC_FENCE_MAX_CAS_ATTEMPTS {
-        let loaded = match get_with_version(store, &Path::from(path)).await {
+        let (mut control, version) = match get_with_version(store, &Path::from(path)).await {
             Ok((body, version)) => {
                 let control: Control = decode(path, &body)?;
                 control.validate(path)?;
-                Some((control, version))
+                (control, version)
             }
-            Err(object_store::Error::NotFound { .. }) => None,
+            Err(object_store::Error::NotFound { .. }) => {
+                let control = Control::empty();
+                match create_strict(store, &Path::from(path), encode(path, &control)?).await {
+                    Ok(version) if version.e_tag.is_some() || version.version.is_some() => {
+                        (control, version)
+                    }
+                    Ok(_)
+                    | Err(
+                        object_store::Error::AlreadyExists { .. }
+                        | object_store::Error::Precondition { .. },
+                    ) => continue,
+                    Err(source) => return Err(store_error(path, source)),
+                }
+            }
             Err(source) => return Err(store_error(path, source)),
-        };
-        let Some((mut control, version)) = loaded else {
-            let control = Control::empty();
-            match create_strict(store, &Path::from(path), encode(path, &control)?).await {
-                Ok(_)
-                | Err(
-                    object_store::Error::AlreadyExists { .. }
-                    | object_store::Error::Precondition { .. },
-                ) => continue,
-                Err(source) => return Err(store_error(path, source)),
-            }
         };
         if control.ready {
             return Ok((control, version));
         }
-        if let Err(error) = initialize_slots(store, path, &control).await {
+        if let Err(error) = initialize_ledgers(store, path, &control).await {
             // Another initializer can publish readiness and admit writers
             // while this initializer is still inspecting its zero ledgers.
             let (fresh, version) = load_control(store, path).await?;

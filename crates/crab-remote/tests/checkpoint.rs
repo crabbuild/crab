@@ -748,7 +748,6 @@ fn blob_group_pack(blobs: &[&[u8]]) -> CapsuleGitPack {
         &pack_path,
         blake3::hash(&pack).to_hex().as_ref(),
         LIMIT,
-        true,
     )
     .unwrap();
     let checksum = gix_hash::ObjectId::from_hex(installed.git_sha1.as_bytes()).unwrap();
@@ -1905,6 +1904,7 @@ async fn browse_indexes_are_optional_repairable_and_support_non_commit_tags() {
             Arc::clone(&runtime),
             crab_remote_git::RepositoryOptions::default(),
             LIMIT,
+            None,
             &cancel,
         )
     };
@@ -2135,6 +2135,7 @@ async fn maintenance_rebuilds_retired_advertised_indexes_before_opening_derived_
             runtime.clone(),
             crab_remote_git::RepositoryOptions::default(),
             LIMIT,
+            None,
             &cancel,
         )
     };

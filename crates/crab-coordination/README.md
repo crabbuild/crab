@@ -41,8 +41,8 @@ a released slot needs one GET and one conditional PUT (plus a failed create for
 a new acquisition context). A diagnostic expiry can avoid a backend-clock probe
 only when declining admission; reclaiming a live claim still checks backend age.
 
-GC admission uses schema 3: one control record closes admission for a sweep;
-64 independent, persistent writer slots hold ordinary writers. A writer reads
+New GC domains use schema 4. One control record closes sweep admission, and
+eight durable ledgers each hold eight writer slots. A writer reads
 an open control, conditionally owns a slot, then verifies unchanged control
 before uploading anything. A sweep closes control first and reads every known
 slot before returning exclusive admission. A late stale contender cannot upload;
@@ -54,11 +54,12 @@ old writes before destructive admission. Validate the whole slot snapshot
 before cleanup so duplicate expired holders cannot disappear as a repair.
 Acquisition and renewal recheck backend expiry after conditional success; a
 suspended successful PUT alone cannot establish live ownership.
-No LIST snapshot is part of this exclusion proof. Sweep phases pay a bounded
-64-slot read; ordinary writers avoid the shared conditional-write hotspot.
+Sweep phases read the eight exact ledger keys and validate all 64 slots.
+Writers spread across ledgers and retry a conditional update when another
+writer changes a sibling slot.
 
 Ordinary admission, renewal and release never update the shared control or its
-clock. Private slot clocks use backend-authored time. Slot admission and release
+clock. Ledger clocks use backend-authored time. Slot admission and release
 advance monotonic history; renewal does not. Released slots are tombstones and
 must never be deleted or reset. Under exclusive admission, the complete sum plus
 the migrated writer-history base forms the GC journal token. Per-slot budgets
@@ -70,13 +71,15 @@ sweep admission. Rust callers must handle that result; writer acquisition no
 longer observes a complete domain counter. The CLI sweep owner validates and
 caches the complete token before exposing it to GC journals.
 
-Initialization publishes control as unready, creates all zero ledgers, then
-conditionally marks it ready. Interrupted initialization resumes; an initialized
-missing/malformed ledger fails closed. Existing schema-1/2 stores require explicit
-externally quiesced `crab migrate gc-fence`; ordinary admission rejects them.
+Initialization publishes control as unready, creates the zero ledgers, then
+conditionally marks it ready. Interrupted initialization resumes. An initialized
+fence fails closed if any ledger is missing or malformed. Existing schema-3
+domains retain their individual writer slot objects and history.
+Ordinary admission rejects schema-1/2 stores. They require an explicit,
+externally quiesced `crab migrate gc-fence`.
 Migration preserves the domain incarnation when present and writer-history base,
 refuses every recorded holder/quarantine even if expired, prepares zero ledgers,
-then publishes schema 3 with the original control's CAS token. Old binaries must
+then publishes schema 4 with the original control's CAS token. Old binaries must
 remain stopped; use a fresh GC plan after upgrade.
 
 GC writer fences retain a distinct post-commit release: after authoritative

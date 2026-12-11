@@ -51,6 +51,8 @@ pub mod segmented;
 pub mod segmented_store;
 pub mod shallow_closure;
 pub mod split_commit_graph;
+#[cfg(all(test, feature = "storage"))]
+mod test_stores;
 pub mod transaction;
 mod validation;
 pub mod value_codec;

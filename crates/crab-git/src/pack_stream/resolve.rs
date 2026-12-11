@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use flate2::Decompress;
 use gix_hash::ObjectId;
 use gix_object::Kind;
 use sha1::{Digest, Sha1};
@@ -76,6 +77,7 @@ pub struct PackResolver<'t> {
     cache: BaseCache,
     deferred: Vec<u32>,
     reread_bases: u64,
+    decoder: Decompress,
 }
 
 impl<'t> PackResolver<'t> {
@@ -130,6 +132,7 @@ impl<'t> PackResolver<'t> {
             cache: BaseCache::new(limits.max_cache_bytes),
             deferred: Vec::new(),
             reread_bases: 0,
+            decoder: Decompress::new(true),
         })
     }
 
@@ -226,7 +229,8 @@ impl<'t> PackResolver<'t> {
                     Some(parent) if self.kinds[parent as usize].is_some() => {
                         let frame = self.reread(&entry, source)?;
                         let data_start = (entry.data_offset - entry.offset) as usize;
-                        let program = inflate_entry(&frame[data_start..], entry.size)?;
+                        let program =
+                            inflate_entry(&mut self.decoder, &frame[data_start..], entry.size)?;
                         let base = self.base_bytes(parent, source)?;
                         let (kind, data, depth) = self.apply(parent, &base, &program)?;
                         self.complete(index as usize, kind, data, depth, sink)?;
@@ -283,7 +287,7 @@ impl<'t> PackResolver<'t> {
             ));
         }
         let data_start = (entry.data_offset - entry.offset) as usize;
-        let inflated = inflate_entry(&frame[data_start..], entry.size)?;
+        let inflated = inflate_entry(&mut self.decoder, &frame[data_start..], entry.size)?;
         match entry.kind {
             EntryKind::Base(kind) => self.complete(index, kind, inflated, 0, sink),
             EntryKind::OfsDelta { base } => {
@@ -366,7 +370,7 @@ impl<'t> PackResolver<'t> {
         self.reread_bases += 1;
         let frame = self.reread(&entry, source)?;
         let data_start = (entry.data_offset - entry.offset) as usize;
-        let inflated = inflate_entry(&frame[data_start..], entry.size)?;
+        let inflated = inflate_entry(&mut self.decoder, &frame[data_start..], entry.size)?;
         let data = match self.parent(&entry)? {
             None => inflated,
             Some(parent) => {

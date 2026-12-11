@@ -10,6 +10,14 @@ import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Badge } from "@/components/ui/badge";
 import { OrganizationAvatar, UserAvatar } from "@/components/ui/user-avatar";
+import {
+  visibilityLabel,
+  type RegistriesResponse,
+} from "@/features/packages/api";
+import {
+  EcosystemIcon,
+  ecosystemProfile,
+} from "@/features/packages/ecosystem-meta";
 import { useRequest, type Repository } from "@/lib/api";
 import type {
   Organization,
@@ -42,6 +50,9 @@ export function OrganizationOverview({
   const endpoint = `/api/organizations/${organization.id}`;
   const repositories = useRequest<Repositories>(
     `/api/repos?${new URLSearchParams({ organization: organization.id, limit: "6" })}`,
+  );
+  const registries = useRequest<RegistriesResponse>(
+    `/api/owners/${encodeURIComponent(organization.handle)}/package-registries?limit=4`,
   );
   const members = useRequest<OrganizationMembers>(`${endpoint}/members`);
   return (
@@ -118,80 +129,174 @@ export function OrganizationOverview({
         </div>
       </header>
       <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_18.5rem]">
-        <section aria-labelledby="overview-repositories" className="min-w-0">
-          <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
-            <h2
-              id="overview-repositories"
-              className="m-0 text-base font-semibold"
+        <div className="grid min-w-0 gap-8">
+          <section aria-labelledby="overview-repositories" className="min-w-0">
+            <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+              <h2
+                id="overview-repositories"
+                className="m-0 text-base font-semibold"
+              >
+                Repositories
+              </h2>
+              <Link
+                className="text-sm"
+                href={organizationHref(organization, "?tab=repositories")}
+              >
+                View all repositories
+              </Link>
+            </div>
+            <Result
+              state={repositories}
+              timingLabel="Organization repositories"
             >
-              Repositories
-            </h2>
-            <Link
-              className="text-sm"
-              href={organizationHref(organization, "?tab=repositories")}
-            >
-              View all repositories
-            </Link>
-          </div>
-          <Result state={repositories} timingLabel="Organization repositories">
-            {({ repositories }) =>
-              repositories.length ? (
-                <ul
-                  aria-label="Recent repositories"
-                  className="m-0 grid list-none gap-3 p-0 sm:grid-cols-2"
-                >
-                  {repositories.map((repo) => (
-                    <li
-                      key={repo.id}
-                      className="grid min-w-0 content-start gap-1.5 rounded-lg border p-4"
-                    >
-                      <div className="flex min-w-0 flex-wrap items-center gap-2">
-                        <RepoIcon
-                          size={16}
-                          aria-hidden="true"
-                          className="shrink-0 text-muted-foreground"
-                        />
-                        <Link
-                          href={repoHref(repo)}
-                          className="min-w-0 font-semibold wrap-anywhere"
-                        >
-                          {repo.name}
-                        </Link>
-                        <Badge variant="outline">
-                          {repo.visibility === "public" ? "Public" : "Private"}
-                        </Badge>
-                        {repo.archived && (
-                          <Badge variant="outline">Archived</Badge>
+              {({ repositories }) =>
+                repositories.length ? (
+                  <ul
+                    aria-label="Recent repositories"
+                    className="m-0 grid list-none gap-3 p-0 sm:grid-cols-2"
+                  >
+                    {repositories.map((repo) => (
+                      <li
+                        key={repo.id}
+                        className="grid min-w-0 content-start gap-1.5 rounded-lg border p-4"
+                      >
+                        <div className="flex min-w-0 flex-wrap items-center gap-2">
+                          <RepoIcon
+                            size={16}
+                            aria-hidden="true"
+                            className="shrink-0 text-muted-foreground"
+                          />
+                          <Link
+                            href={repoHref(repo)}
+                            className="min-w-0 font-semibold wrap-anywhere"
+                          >
+                            {repo.name}
+                          </Link>
+                          <Badge variant="outline">
+                            {repo.visibility === "public"
+                              ? "Public"
+                              : "Private"}
+                          </Badge>
+                          {repo.archived && (
+                            <Badge variant="outline">Archived</Badge>
+                          )}
+                        </div>
+                        {repo.description && (
+                          <p
+                            dir="auto"
+                            className="m-0 line-clamp-2 text-sm wrap-anywhere text-muted-foreground"
+                          >
+                            {repo.description}
+                          </p>
                         )}
-                      </div>
-                      {repo.description && (
-                        <p
-                          dir="auto"
-                          className="m-0 line-clamp-2 text-sm wrap-anywhere text-muted-foreground"
+                        {repo.metadata_updated_at_ms !== undefined && (
+                          <p className="m-0 text-xs text-muted-foreground">
+                            Updated{" "}
+                            <RelativeTime value={repo.metadata_updated_at_ms} />
+                          </p>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p
+                    role="status"
+                    className="m-0 rounded-lg border p-6 text-center text-sm text-muted-foreground"
+                  >
+                    This organization has no repositories you can see yet.
+                  </p>
+                )
+              }
+            </Result>
+          </section>
+          <section aria-labelledby="overview-packages" className="min-w-0">
+            <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+              <h2
+                id="overview-packages"
+                className="m-0 text-base font-semibold"
+              >
+                Packages
+              </h2>
+              <Link
+                className="text-sm"
+                href={organizationHref(organization, "?tab=packages")}
+              >
+                View all packages
+              </Link>
+            </div>
+            <Result state={registries} timingLabel="Package registries">
+              {({ registries: items, stats }) =>
+                items.length ? (
+                  <ul
+                    aria-label="Package registries"
+                    className="m-0 grid list-none gap-3 p-0 sm:grid-cols-2"
+                  >
+                    {items.map((reg) => {
+                      const prof = ecosystemProfile(reg.ecosystem);
+                      const s = stats?.[reg.id];
+                      return (
+                        <li
+                          key={reg.id}
+                          className="grid min-w-0 content-start gap-1.5 rounded-lg border p-4"
                         >
-                          {repo.description}
-                        </p>
-                      )}
-                      {repo.metadata_updated_at_ms !== undefined && (
-                        <p className="m-0 text-xs text-muted-foreground">
-                          Updated{" "}
-                          <RelativeTime value={repo.metadata_updated_at_ms} />
-                        </p>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p
-                  role="status"
-                  className="m-0 rounded-lg border p-6 text-center text-sm text-muted-foreground"
-                >
-                  This organization has no repositories you can see yet.
-                </p>
-              )
-            }
-          </Result>
-        </section>
+                          <div className="flex min-w-0 flex-wrap items-center gap-2">
+                            <span
+                              className={`flex size-6 shrink-0 items-center justify-center rounded border ${prof.accentTileClass}`}
+                            >
+                              <EcosystemIcon
+                                ecosystem={reg.ecosystem}
+                                className="size-3.5"
+                              />
+                            </span>
+                            <Link
+                              href={organizationHref(
+                                organization,
+                                `?tab=packages&ecosystem=${encodeURIComponent(reg.ecosystem)}&registry=${encodeURIComponent(reg.slug)}`,
+                              )}
+                              className="min-w-0 font-semibold wrap-anywhere"
+                            >
+                              {reg.display_name || reg.slug}
+                            </Link>
+                            <Badge
+                              variant="outline"
+                              className={`font-mono ${prof.accentBadgeClass}`}
+                            >
+                              {prof.shortLabel}
+                            </Badge>
+                            <Badge variant="outline">
+                              {visibilityLabel(reg.visibility)}
+                            </Badge>
+                          </div>
+                          {reg.description && (
+                            <p
+                              dir="auto"
+                              className="m-0 line-clamp-2 text-sm wrap-anywhere text-muted-foreground"
+                            >
+                              {reg.description}
+                            </p>
+                          )}
+                          <p className="m-0 font-mono text-xs text-muted-foreground tabular-nums">
+                            {reg.owner}/{reg.slug}
+                            {s
+                              ? ` · ${s.package_count} ${s.package_count === 1 ? prof.itemLabel.toLowerCase() : prof.itemLabelPlural.toLowerCase()}`
+                              : ""}
+                          </p>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : (
+                  <p
+                    role="status"
+                    className="m-0 rounded-lg border p-6 text-center text-sm text-muted-foreground"
+                  >
+                    No package registries created in this organization yet.
+                  </p>
+                )
+              }
+            </Result>
+          </section>
+        </div>
         <aside aria-labelledby="overview-people" className="grid min-w-0 gap-3">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h2 id="overview-people" className="m-0 text-base font-semibold">

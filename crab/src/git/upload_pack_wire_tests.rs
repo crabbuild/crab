@@ -183,7 +183,9 @@ fn preplanned_pack_request_digest_binds_shallow_incremental_negotiation() {
         thin_pack: true,
         ..FetchRequest::default()
     };
-    assert!(request_pack_preplanning_cache_eligible(&request));
+    assert!(request_pack_preplanning_cache_eligible(
+        &request, true, false
+    ));
 
     let digest = preplanned_pack_request_digest(&request);
     let mut changed = request.clone();
@@ -197,10 +199,14 @@ fn preplanned_pack_request_digest_binds_shallow_incremental_negotiation() {
     assert_ne!(digest, preplanned_pack_request_digest(&changed));
     changed = request.clone();
     changed.deepen = Some(1);
-    assert!(!request_pack_preplanning_cache_eligible(&changed));
+    assert!(!request_pack_preplanning_cache_eligible(
+        &changed, true, false
+    ));
     changed = request;
     changed.filter = UploadPackFilter::BlobNone;
-    assert!(!request_pack_preplanning_cache_eligible(&changed));
+    assert!(!request_pack_preplanning_cache_eligible(
+        &changed, true, false
+    ));
     let changed = FetchRequest {
         wants: vec![second],
         haves: vec![first],
@@ -208,7 +214,62 @@ fn preplanned_pack_request_digest_binds_shallow_incremental_negotiation() {
         include_tags: true,
         ..FetchRequest::default()
     };
-    assert!(request_pack_preplanning_cache_eligible(&changed));
+    assert!(request_pack_preplanning_cache_eligible(
+        &changed, true, false
+    ));
+}
+
+#[test]
+fn only_fresh_depth_and_filtered_clones_share_a_request_plan() {
+    let tip = ObjectId::from_hex(b"2222222222222222222222222222222222222222").expect("object ID");
+    let clone = FetchRequest {
+        wants: vec![tip],
+        deepen: Some(1),
+        ..FetchRequest::default()
+    };
+    let filtered = FetchRequest {
+        deepen: None,
+        filter: UploadPackFilter::BlobNone,
+        ..clone.clone()
+    };
+    for shared in [
+        &clone,
+        &filtered,
+        &FetchRequest {
+            deepen: Some(1),
+            ..filtered.clone()
+        },
+    ] {
+        assert!(request_pack_preplanning_cache_eligible(shared, true, false));
+        // A partial clone's lazy fetch, or a snapshot too small to share.
+        assert!(!request_pack_preplanning_cache_eligible(shared, true, true));
+        assert!(!request_pack_preplanning_cache_eligible(
+            shared, false, false
+        ));
+    }
+
+    for changed in [
+        FetchRequest {
+            haves: vec![tip],
+            ..clone.clone()
+        },
+        FetchRequest {
+            shallow: vec![tip],
+            ..clone.clone()
+        },
+        FetchRequest {
+            deepen_relative: true,
+            ..clone.clone()
+        },
+        FetchRequest {
+            deepen: None,
+            ..clone.clone()
+        },
+    ] {
+        assert!(!request_pack_preplanning_cache_eligible(
+            &changed, true, false
+        ));
+    }
 }
 
 #[test]
@@ -352,6 +413,7 @@ async fn generated_pack_lease_provider_serializes_one_repository_resource() {
     let provider = ObjectStoreGeneratedPackLeaseProvider {
         store,
         prefix: "org/repo".to_owned(),
+        session_admitted: false,
     };
     let first = match crab_remote_git::GeneratedPackLeaseProvider::try_acquire(
         &provider,
@@ -405,6 +467,7 @@ async fn generated_pack_coordination_reserves_and_releases_read_admission() {
     let provider = ObjectStoreGeneratedPackLeaseProvider {
         store: Arc::clone(&store),
         prefix: "org/repo".to_owned(),
+        session_admitted: false,
     };
     let lease = match crab_remote_git::GeneratedPackLeaseProvider::try_acquire(
         &provider,
@@ -703,3 +766,59 @@ fn negotiated_haves_are_deduplicated_across_rounds() {
 
 #[path = "upload_pack_wire_protocol_tests.rs"]
 mod protocol;
+
+#[tokio::test]
+async fn session_admitted_generated_pack_leases_take_no_second_read_slot() {
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let mut sessions = Vec::new();
+    for _ in 0..crab_coordination::DEFAULT_READ_ADMISSION_CAPACITY {
+        let mut ticket = crab_coordination::ReadAdmissionTicket::new(
+            &store,
+            "org/repo",
+            crab_coordination::DEFAULT_READ_ADMISSION_CAPACITY,
+            Duration::from_secs(60),
+        )
+        .expect("read admission ticket");
+        for _ in 0..crab_coordination::DEFAULT_READ_ADMISSION_CAPACITY {
+            if ticket.try_admit().await.expect("read admission probe") {
+                sessions.push(ticket);
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        sessions.len(),
+        crab_coordination::DEFAULT_READ_ADMISSION_CAPACITY
+    );
+    let provider =
+        session_admitted_generated_pack_leases(Arc::clone(&store), "org/repo".to_owned());
+
+    // Every slot belongs to a waiting session; production must still start.
+    let lease = tokio::time::timeout(
+        Duration::from_secs(5),
+        provider.try_acquire("generated-pack-request", Duration::from_secs(5)),
+    )
+    .await
+    .expect("producer does not wait for a read slot")
+    .expect("lease acquisition");
+    let crab_remote_git::GeneratedPackLeaseAttempt::Acquired(lease) = lease else {
+        panic!("lease must be available")
+    };
+    let held = provider
+        .try_acquire("generated-pack-request", Duration::from_secs(5))
+        .await
+        .expect("second producer probe");
+    assert!(matches!(
+        held,
+        crab_remote_git::GeneratedPackLeaseAttempt::Held { .. }
+    ));
+    lease.release().await.expect("release generated-pack lease");
+    let permit = tokio::time::timeout(
+        Duration::from_secs(5),
+        provider.acquire_read(&CancellationToken::new(), READ_ADMISSION_WAIT),
+    )
+    .await
+    .expect("cache download does not wait for a read slot")
+    .expect("generated-pack cache read permit");
+    permit.release().await.expect("release cache read permit");
+}

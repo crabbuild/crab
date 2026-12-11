@@ -748,7 +748,7 @@ fn repository_identity(headers: &axum::http::HeaderMap) -> Option<Uuid> {
     identity
 }
 
-fn is_local_host(host: Option<&str>) -> bool {
+pub(crate) fn is_local_host(host: Option<&str>) -> bool {
     let Some(host) = host else {
         return false;
     };

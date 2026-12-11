@@ -230,7 +230,7 @@ impl RemoteGitReader {
                     for (entry, _) in &window.members {
                         reservations.push(
                             runtime
-                                .reserve_bytes(pack_index_allocation(*entry)?)
+                                .reserve_bytes(pack_index_allocation(*entry, None)?)
                                 .await?,
                         );
                     }

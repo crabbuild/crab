@@ -120,13 +120,13 @@ pub(crate) async fn fixture(
                     pack_data_end: data_end,
                     pack_checksum: checksum,
                     external_delta_bases: if pack_position == last_pack {
-                        HashMap::from([(a, b)])
+                        vec![(a, b)]
                     } else if matches!(representation, Representation::ExternalReference)
                         && pack_position == 1
                     {
-                        HashMap::from([(b, a)])
+                        vec![(b, a)]
                     } else {
-                        HashMap::new()
+                        Vec::new()
                     },
                     source_bytes: 1,
                 }),

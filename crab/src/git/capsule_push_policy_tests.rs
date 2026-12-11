@@ -799,9 +799,9 @@ async fn seed_literal_history(fixture: &PolicyFixture) -> (Vec<u8>, gix_hash::Ob
     let prepared = prepare_git_packs(
         &git_dir,
         &BTreeMap::new(),
+        Some(&[]),
         std::slice::from_ref(&update),
         0,
-        false,
         &literals,
     )
     .await
@@ -928,6 +928,7 @@ async fn retained_literals_survive_ref_deletion_but_reused_blobs_cannot_gain_nat
             new_sha: new,
             force: false,
         }],
+        std::slice::from_ref(&old),
         &CancellationToken::new(),
     )
     .unwrap()
@@ -997,5 +998,95 @@ async fn retained_literals_survive_ref_deletion_but_reused_blobs_cannot_gain_nat
             target.display()
         );
         assert_eq!(fixture.refs().await, before);
+    }
+}
+
+#[tokio::test]
+async fn pointer_free_changes_need_no_literal_candidates_over_literal_history() {
+    let fixture = PolicyFixture::new("refs/heads/main").await;
+    let (bytes, oid, first) = seed_literal_history(&fixture).await;
+    std::fs::write(fixture.repository.path().join("notes.md"), "ordinary\n").unwrap();
+    git(fixture.repository.path(), &["add", "notes.md"]);
+    git(
+        fixture.repository.path(),
+        &["commit", "-m", "ordinary change"],
+    );
+    let update = RefUpdate {
+        ref_name: "refs/heads/main".to_owned(),
+        old_sha: Some(first.clone()),
+        new_sha: git(fixture.repository.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned(),
+        force: false,
+    };
+    let git_dir = fixture.repository.path().join(".git");
+    let candidates = |excluded: &[String]| {
+        incoming_native_candidates(
+            &git_dir,
+            std::slice::from_ref(&update),
+            excluded,
+            &CancellationToken::new(),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    assert!(
+        candidates(std::slice::from_ref(&first)).is_empty(),
+        "visible literal occurrences need no capture"
+    );
+    assert_eq!(
+        candidates(&[]),
+        BTreeMap::from([(oid.to_string(), bytes.len() as u64)]),
+        "a full graph still reaches the literal"
+    );
+    assert!(
+        fixture
+            .push(
+                &[policy_spec("HEAD", "refs/heads/main")],
+                PushConfig::default()
+            )
+            .await
+            .unwrap()
+            .all_ok()
+    );
+}
+
+#[test]
+fn candidate_probe_defers_oversized_or_parentless_tips_to_catalog_capture() {
+    let repository = tempfile::tempdir().unwrap();
+    let path = repository.path();
+    git(path, &["init", "-b", "main"]);
+    git(path, &["config", "user.name", "Crab Test"]);
+    git(path, &["config", "user.email", "crab@example.invalid"]);
+    git(path, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(path.join("tracked.txt"), "base\n").unwrap();
+    git(path, &["add", "tracked.txt"]);
+    git(path, &["commit", "-m", "base"]);
+    let base = git(path, &["rev-parse", "HEAD"]).trim().to_owned();
+    std::fs::write(
+        path.join("large.bin"),
+        vec![0; LOCAL_OBJECT_ALLOCATION_BYTES + 1],
+    )
+    .unwrap();
+    git(path, &["add", "large.bin"]);
+    git(path, &["commit", "-m", "large"]);
+    let large = git(path, &["rev-parse", "HEAD"]).trim().to_owned();
+    let blob = git(path, &["rev-parse", "HEAD:tracked.txt"])
+        .trim()
+        .to_owned();
+    for tip in [large, blob] {
+        let update = RefUpdate {
+            ref_name: "refs/heads/main".to_owned(),
+            old_sha: Some(base.clone()),
+            new_sha: tip,
+            force: false,
+        };
+        let candidates = incoming_native_candidates(
+            &path.join(".git"),
+            &[update],
+            std::slice::from_ref(&base),
+            &CancellationToken::new(),
+        );
+        assert_eq!(candidates.unwrap(), None);
     }
 }

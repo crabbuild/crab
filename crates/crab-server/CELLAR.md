@@ -178,15 +178,18 @@ fix is released, and the ten-repository process qualification passes with it.
 ### Git browse projection
 
 Git browse projection format 2 stores commit summaries, attribution nodes and
-edges under their immutable source epoch.
+edges under immutable path-state layers. An epoch lists its layers, so a push
+imports only the layers its descriptor added. See
+[Git browse projection, format 2](docs/browse-projection.md).
 
 - Collection keeps the current source, the two most recently verified snapshots
   and active builds.
-- Collection seals a retired epoch first. It then drains at most 256 rows per
-  native command, children before nodes.
-- The epoch stays a durable cleanup checkpoint until it is empty.
-- Returning to a source whose earlier epoch is collecting creates a new epoch.
-  Partially reclaimed data cannot become ready again.
+- Collection seals a retired epoch or layer first. Each native command deletes
+  at most 2,048 rows by full key, no more than one layer import batch inserts.
+  Layers leave children first; their rows leave before the owner row.
+- A retired owner stays a durable cleanup checkpoint until it is empty.
+- Returning to a source or layer chain that is collecting creates a new epoch
+  or layer. Partially reclaimed data cannot become ready again.
 - Collection does not traverse the complete attribution graph.
 - Reconciling an unchanged, fully collected source is read-only.
 

@@ -64,10 +64,6 @@ pub enum PackError {
     #[error("git index-pack failed for pack-{git_sha1}: {stderr}")]
     IndexPackFailed { git_sha1: String, stderr: String },
 
-    /// `git index-pack --fsck-objects` rejected an object body.
-    #[error("git object validation failed for pack-{git_sha1}: {stderr}")]
-    ObjectFsckFailed { git_sha1: String, stderr: String },
-
     /// `git index-pack` succeeded but did not create the requested index.
     #[error("git index-pack succeeded but produced no index at {path}")]
     IndexMissing { path: PathBuf },
@@ -285,22 +281,20 @@ pub struct IndexedPack {
 /// Returns [`PackError::PackTooLarge`] when `max_input_size` is non-zero and
 /// the input exceeds it, [`PackError::InvalidCanonicalName`] for unsafe pack
 /// ids, [`PackError::InvalidPackFile`] or [`PackError::Sha1Mismatch`] for
-/// malformed pack bytes, [`PackError::ObjectFsckFailed`] when object fsck
-/// rejects the pack, and [`PackError::IndexPackFailed`] for other indexing
-/// failures.
+/// malformed pack bytes, and [`PackError::IndexPackFailed`] for indexing
+/// failures. Object bodies are not semantically checked here; publishers apply
+/// [`crate::receive_plan::check_object`].
 pub fn install_pack_file_from_path(
     pack_dir: &Path,
     pack_tmp_path: &Path,
     canonical_name: &str,
     max_input_size: u64,
-    fsck_objects: bool,
 ) -> Result<InstalledPack> {
     install_pack_file_from_path_with_indexer(
         pack_dir,
         pack_tmp_path,
         canonical_name,
         max_input_size,
-        fsck_objects,
         None,
         native_index_pack,
     )
@@ -318,14 +312,12 @@ pub fn install_thin_pack_file_from_path(
     pack_tmp_path: &Path,
     canonical_name: &str,
     max_input_size: u64,
-    fsck_objects: bool,
 ) -> Result<InstalledPack> {
     install_thin_pack_file_from_path_with_indexer(
         pack_dir,
         pack_tmp_path,
         canonical_name,
         max_input_size,
-        fsck_objects,
         native_index_pack,
     )
 }
@@ -340,7 +332,6 @@ pub fn install_thin_pack_file_from_path_with_indexer(
     pack_tmp_path: &Path,
     canonical_name: &str,
     max_input_size: u64,
-    fsck_objects: bool,
     mut indexer: impl FnMut(Command, Option<std::fs::File>) -> Result<std::process::Output>,
 ) -> Result<InstalledPack> {
     install_thin_pack(
@@ -348,7 +339,6 @@ pub fn install_thin_pack_file_from_path_with_indexer(
         pack_tmp_path,
         Some(canonical_name),
         max_input_size,
-        fsck_objects,
         None,
         &mut indexer,
     )
@@ -370,7 +360,6 @@ pub fn install_thin_pack_with_content_identity(
         pack_tmp_path,
         None,
         max_input_size,
-        false,
         Some(expected_objects),
         &mut native_index_pack,
     )
@@ -381,7 +370,6 @@ fn install_thin_pack(
     pack_tmp_path: &Path,
     canonical_name: Option<&str>,
     max_input_size: u64,
-    fsck_objects: bool,
     expected_objects: Option<&std::collections::BTreeSet<gix_hash::ObjectId>>,
     indexer: &mut impl FnMut(Command, Option<std::fs::File>) -> Result<std::process::Output>,
 ) -> Result<InstalledPack> {
@@ -441,24 +429,14 @@ fn install_thin_pack(
         .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_WORK_TREE")
         .arg("index-pack")
-        .arg("--fix-thin");
-    if fsck_objects {
-        index_pack.arg("--fsck-objects");
-    }
-    index_pack.arg("--stdin").arg(&repaired_pack);
+        .arg("--fix-thin")
+        .arg("--stdin")
+        .arg(&repaired_pack);
     let output = indexer(index_pack, Some(input))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        return Err(if fsck_objects {
-            PackError::ObjectFsckFailed {
-                git_sha1: canonical_name.unwrap_or("thin").to_owned(),
-                stderr,
-            }
-        } else {
-            PackError::IndexPackFailed {
-                git_sha1: canonical_name.unwrap_or("thin").to_owned(),
-                stderr,
-            }
+        return Err(PackError::IndexPackFailed {
+            git_sha1: canonical_name.unwrap_or("thin").to_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         });
     }
     if !repaired_pack.exists() || !repaired_idx.exists() {
@@ -546,7 +524,6 @@ pub fn install_pack_file_from_path_with_indexer(
     pack_tmp_path: &Path,
     canonical_name: &str,
     max_input_size: u64,
-    fsck_objects: bool,
     verified_identity: Option<VerifiedPackIdentity>,
     mut indexer: impl FnMut(Command, Option<std::fs::File>) -> Result<std::process::Output>,
 ) -> Result<InstalledPack> {
@@ -620,13 +597,7 @@ pub fn install_pack_file_from_path_with_indexer(
         idx_path: final_idx,
         rev_path: final_rev,
     };
-    install_pack_file_blocking(
-        pack_dir,
-        pack_tmp_path.as_ref(),
-        installed,
-        fsck_objects,
-        &mut indexer,
-    )
+    install_pack_file_blocking(pack_dir, pack_tmp_path.as_ref(), installed, &mut indexer)
 }
 
 /// Install a pack together with its already-verified Git index sidecars.
@@ -1002,7 +973,6 @@ fn install_pack_file_blocking(
     pack_dir: &Path,
     pack_tmp_path: &Path,
     installed: InstalledPack,
-    fsck_objects: bool,
     indexer: &mut impl FnMut(Command, Option<std::fs::File>) -> Result<std::process::Output>,
 ) -> Result<InstalledPack> {
     let git_sha1 = installed.git_sha1.as_str();
@@ -1037,34 +1007,24 @@ fn install_pack_file_blocking(
         })
         .and_then(Path::parent)
     {
-        // Strict indexing may need base or attribute objects from earlier
-        // packs. Bind it to the owning repository instead of ambient cwd.
+        // Bind indexing to the owning repository's configuration instead
+        // of ambient cwd.
         index_pack.arg("--git-dir").arg(git_dir);
     }
     // Git 2.30, the minimum supported version, predates `--rev-index`.
     // Crab writes its own reverse index below, so indexing must not depend
     // on that newer optional Git sidecar.
-    index_pack.arg("index-pack");
-    if fsck_objects {
-        // Validate object bodies during the indexing pass. Broken links are
-        // checked separately by the reachability owner after all packs land.
-        index_pack.arg("--fsck-objects");
-    }
-    index_pack.arg("-o").arg(&idx_tmp_path).arg(pack_tmp_path);
+    index_pack
+        .arg("index-pack")
+        .arg("-o")
+        .arg(&idx_tmp_path)
+        .arg(pack_tmp_path);
     let output = indexer(index_pack, None)?;
     if !output.status.success() {
-        let error = if fsck_objects {
-            PackError::ObjectFsckFailed {
-                git_sha1: git_sha1.to_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            }
-        } else {
-            PackError::IndexPackFailed {
-                git_sha1: git_sha1.to_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            }
-        };
-        return Err(error);
+        return Err(PackError::IndexPackFailed {
+            git_sha1: git_sha1.to_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
     }
 
     if !idx_tmp_path.exists() {
@@ -1880,7 +1840,7 @@ mod tests {
         let pack = dir.path().join("input.pack");
         std::fs::write(&pack, b"not a pack").expect("write pack");
 
-        let err = install_pack_file_from_path(dir.path(), &pack, "../escape", 0, false)
+        let err = install_pack_file_from_path(dir.path(), &pack, "../escape", 0)
             .expect_err("unsafe name should fail");
         assert!(matches!(err, PackError::InvalidCanonicalName { .. }));
     }
@@ -1891,7 +1851,7 @@ mod tests {
         let pack = dir.path().join("input.pack");
         std::fs::write(&pack, b"not a pack").expect("write pack");
 
-        let err = install_pack_file_from_path(dir.path(), &pack, "bad", 0, false)
+        let err = install_pack_file_from_path(dir.path(), &pack, "bad", 0)
             .expect_err("invalid pack should fail");
         assert!(matches!(err, PackError::InvalidPackFile { .. }));
         assert!(!dir.path().join("pack-bad.pack").exists());
@@ -1908,7 +1868,6 @@ mod tests {
             &source,
             "cancelled",
             0,
-            true,
             None,
             |command, _input| {
                 let args = command.get_args().collect::<Vec<_>>();
@@ -1955,7 +1914,6 @@ mod tests {
             &source,
             &canonical,
             0,
-            true,
             Some(identity),
             &mut indexer,
         )
@@ -1974,8 +1932,7 @@ mod tests {
         let source = fixture.path().join("writable-input.pack");
         std::fs::write(&source, &bytes).unwrap();
         let destination = fixture.path().join("borrowed-install");
-        let installed =
-            install_pack_file_from_path(&destination, &source, "borrowed", 0, true).unwrap();
+        let installed = install_pack_file_from_path(&destination, &source, "borrowed", 0).unwrap();
         std::fs::write(source, b"caller rewrote its source after installation").unwrap();
 
         assert_eq!(std::fs::read(installed.pack_path).unwrap(), bytes);
@@ -2017,8 +1974,8 @@ mod tests {
             .join(format!("source-pack-{}.pack", pack_hash.trim()));
         let pack_dir = dir.path().join("installed");
 
-        let installed = install_pack_file_from_path(&pack_dir, &source, "canonical", 0, false)
-            .expect("install pack");
+        let installed =
+            install_pack_file_from_path(&pack_dir, &source, "canonical", 0).expect("install pack");
 
         assert!(installed.rev_path.exists());
         crate::pack_locator::PackLocationIter::open(
@@ -2101,7 +2058,6 @@ mod tests {
             &thin_path,
             "incremental-thin",
             0,
-            false,
         )
         .expect("repair thin pack");
         assert!(installed.pack_path.exists());
@@ -2133,7 +2089,6 @@ mod tests {
             &thin_path,
             "incremental-thin",
             0,
-            false,
         )
         .expect_err("missing thin base must fail closed");
         assert!(matches!(error, PackError::IndexPackFailed { .. }));
@@ -2173,76 +2128,6 @@ mod tests {
         assert!(
             install_thin_pack_with_content_identity(&pack_dir, &thin_path, 0, &expected).is_err()
         );
-    }
-
-    #[test]
-    fn install_pack_file_fsck_rejects_malformed_commit() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let git_dir = dir.path().join("source.git");
-        git(
-            &["init", "--bare", git_dir.to_str().expect("git path UTF-8")],
-            None,
-        );
-        let tree = String::from_utf8(git(
-            &[
-                "--git-dir",
-                git_dir.to_str().expect("git path UTF-8"),
-                "mktree",
-            ],
-            Some(b""),
-        ))
-        .expect("tree id UTF-8");
-        let commit = String::from_utf8(git(
-            &[
-                "--git-dir",
-                git_dir.to_str().expect("git path UTF-8"),
-                "hash-object",
-                "-t",
-                "commit",
-                "--literally",
-                "-w",
-                "--stdin",
-            ],
-            Some(format!("tree {}\n\nmalformed\n", tree.trim()).as_bytes()),
-        ))
-        .expect("commit id UTF-8");
-        let base = dir.path().join("malformed-pack");
-        let pack_hash = String::from_utf8(git(
-            &[
-                "--git-dir",
-                git_dir.to_str().expect("git path UTF-8"),
-                "pack-objects",
-                base.to_str().expect("pack base UTF-8"),
-            ],
-            Some(commit.as_bytes()),
-        ))
-        .expect("pack id UTF-8");
-        let source = dir
-            .path()
-            .join(format!("malformed-pack-{}.pack", pack_hash.trim()));
-
-        let bytes = std::fs::read(&source).unwrap();
-        let identity = VerifiedPackIdentity {
-            git_sha1: bytes[bytes.len() - PACK_SHA1_LEN..].try_into().unwrap(),
-            content_hash: *blake3::hash(&bytes).as_bytes(),
-        };
-        let canonical = blake3::Hash::from_bytes(identity.content_hash)
-            .to_hex()
-            .to_string();
-        for (ordinal, identity) in [None, Some(identity)].into_iter().enumerate() {
-            let error = install_pack_file_from_path_with_indexer(
-                &dir.path().join(format!("installed-{ordinal}")),
-                &source,
-                &canonical,
-                0,
-                true,
-                identity,
-                native_index_pack,
-            )
-            .expect_err("fsck must reject malformed commit");
-
-            assert!(matches!(error, PackError::ObjectFsckFailed { .. }));
-        }
     }
 
     #[test]

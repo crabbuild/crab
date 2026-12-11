@@ -449,6 +449,14 @@ impl Authentication {
         self.cursor_key
     }
 
+    pub(crate) fn credential_key(&self) -> Option<[u8; 32]> {
+        self.credential_key
+    }
+
+    pub(crate) async fn verify_oci_personal_token(&self, token: &str) -> Option<Principal> {
+        self.verify_personal_token(token).await
+    }
+
     pub(crate) fn webhook_key(&self) -> Option<&[u8; 32]> {
         self.webhook_key.as_ref()
     }

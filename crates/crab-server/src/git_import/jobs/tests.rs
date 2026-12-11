@@ -305,8 +305,7 @@ pub(crate) async fn assert_retired_attempt_is_fenced_after_admission(
         ["refs/heads/main".to_owned()],
         Duration::from_secs(60),
         &tokio_util::sync::CancellationToken::new(),
-        |holders, _| {
-            assert!(holders.contains_key("refs/heads/main"));
+        |_, _| {
             entered.store(true, std::sync::atomic::Ordering::SeqCst);
             async { writer.verify().await }
         },

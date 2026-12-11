@@ -168,6 +168,7 @@ impl From<crab_metadata::error::MetadataError> for AuthServerError {
             | crab_metadata::error::MetadataError::CapsuleDecodeWorker { .. }
             | crab_metadata::error::MetadataError::CheckpointSize { .. }
             | crab_metadata::error::MetadataError::CheckpointFooterSize { .. }
+            | crab_metadata::error::MetadataError::VisibilityProofLimit { .. }
             | crab_metadata::error::MetadataError::RefHeadCacheRecord { .. }
             | crab_metadata::error::MetadataError::RefHeadCacheCodec { .. }
             | crab_metadata::error::MetadataError::FileLookupLimit { .. }
@@ -247,6 +248,7 @@ impl From<crab_read::ReadError> for AuthServerError {
                 | crab_metadata::error::MetadataError::CapsuleDecodeWorker { .. }
                 | crab_metadata::error::MetadataError::CheckpointSize { .. }
                 | crab_metadata::error::MetadataError::CheckpointFooterSize { .. }
+                | crab_metadata::error::MetadataError::VisibilityProofLimit { .. }
                 | crab_metadata::error::MetadataError::RefHeadCacheRecord { .. }
                 | crab_metadata::error::MetadataError::RefHeadCacheCodec { .. }
                 | crab_metadata::error::MetadataError::FileLookupLimit { .. }
@@ -512,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_admission_error_survives_direct_and_read_boundaries() {
+    fn metadata_size_limits_survive_direct_and_read_boundaries() {
         for through_read in [false, true] {
             for source in [
                 crab_metadata::error::MetadataError::CheckpointSize {
@@ -523,6 +525,11 @@ mod tests {
                     bytes: 1024,
                     maximum: 512,
                 },
+                crab_metadata::error::MetadataError::VisibilityProofLimit {
+                    proof: "shared Git visibility",
+                    unit: "byte",
+                    maximum: 512,
+                },
             ] {
                 let expected = (std::mem::discriminant(&source), source.to_string());
                 let error = if through_read {
@@ -531,7 +538,7 @@ mod tests {
                     AuthServerError::from(source)
                 };
                 let AuthServerError::Io(error) = error else {
-                    panic!("expected typed checkpoint admission error");
+                    panic!("expected a typed metadata size limit");
                 };
                 let source = error.get_ref().and_then(|source| {
                     source.downcast_ref::<crab_metadata::error::MetadataError>()

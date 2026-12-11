@@ -68,16 +68,37 @@ is still catching up, `tree-attribution` reads the exact requested paths from
 that persistent index while the recurring background projection continues.
 When path state itself has not been published, the endpoint returns HTTP 202
 with `state: "indexing"`, `retry_after_ms`, and `Retry-After`; the browser keeps
-the rendered tree and retries. Corrupt published metadata returns HTTP 503 and
+the rendered tree and retries. One page is answered earlier: a maintenance pass
+that builds path state from scratch also attributes the default branch's root
+page of 100 entries with one bounded first-parent walk, running beside path
+state so complete readiness does not wait for it. The pass stores the proven
+page as an immutable object named by that capture's browse-index record, so
+every replica serves it: the producing server at once, others after their
+2-second record probe. Until complete path state replaces the record, the page
+is served with `state: "ready"` only when the reader's own listing has the page's
+commit and exact rows. Other paths, cursors, limits, revisions and later captures
+keep the 202 contract, as does an unreadable page. A request for that page that
+finds this server's pass running waits up to 10 seconds, holding no read
+admission, and reads again once the pass publishes or ends. The browser's first
+request after an import therefore usually returns the page instead of a 202.
+Corrupt published metadata returns HTTP 503 and
 starts a CAS-fenced rebuild. No case falls back to an interactive history scan.
-Large initial builds checkpoint verified prefixes every 32 commits; exhausting
-one bounded maintenance pass remains a 202 indexing state and the next pass
-resumes that exact Git generation.
+Initial builds checkpoint the first 32 verified commits, then checkpoint batches
+of up to 1,024 commits subject to the buffered input threshold. An interrupted
+pass leaves a 202 indexing state and resumes the exact Git generation from its
+durable checkpoint.
 
 Browse-reader and background source caches share a two-second change probe of
 the capsule root, a stable visible-ref capture and the bounded browse-index
 record. Ref CAS can change without changing the root ETag, and graph/path
-publication can change without moving a ref; both are checked. Immutable path
+publication can change without moving a ref; both are checked. The projection
+sweep reuses a verified snapshot for as long as a repository has been idle,
+from 5 up to 60 seconds. Code-search and dataset followers act only when that
+snapshot names a source they have not finished. Pushes and maintenance on a
+node invalidate its snapshot at once, and browse reads refresh it. A push
+through another replica reaches this node's derived indexes at the sweep's
+first visit after the window: about a minute with up to 16 repositories, and
+one full sweep cycle once a cycle takes longer than that. Immutable path
 descriptors are verified on source changes, explicit invalidation and expiry of
 the existing hourly scrub interval. Transport failures retain their source
 error; missing or corrupt path metadata retains the corruption response.
@@ -89,13 +110,18 @@ requests and source changes reopen maintenance; unchanged completed epochs are
 not repeatedly imported between scrubs. Cell reconciliation does not preload
 tree rows: tree/blob responses continue through the verified remote Git reader.
 Attribution batches obey both row and serialized-byte limits, preserving raw
-path bytes. Reconciliation streams authenticated path-state nodes, edges and
-summaries in dependency order, without assembling the complete path-state index
-or reading raw Git commits. Each layer's complete hash and physical page closure
-must validate before the scan finishes. Partial ingestion remains a provisional
-epoch; only successful EOF and a matching source permit promotion. Maintenance
-retains the current layer's component dictionary/page audit and a bounded page
-cache, and performs a full streaming hash pass before its page traversal.
+path bytes. Epochs share unchanged path-state layers, so reconciliation imports
+only the layers the Cell does not already hold; see
+[Git browse projection, format 2](browse-projection.md). It streams their
+authenticated nodes, edges and summaries without assembling the complete
+path-state index or reading raw Git commits. Each layer's complete hash and
+physical page closure must validate before the scan finishes. A layer becomes
+ready only when its sealed row counts match. Partial ingestion remains a
+provisional epoch; only sealed layers and a matching source permit promotion.
+Maintenance retains the current layer's component dictionary, page audit and
+bounded page cache. It reads and verifies small layers once and decodes their
+pages from the same bytes. Larger layers use a streaming hash pass and bounded
+page reads.
 The commit graph still loads eagerly; bounded opening is a separate milestone.
 
 Projection summaries include retained graph ordinals, including commits removed
@@ -629,9 +655,11 @@ closure. Native forks copy and verify the captured Crab dependencies instead.
 An import never clones to local disk. Crab fetches one pack over Git protocol v2
 smart HTTP and streams it into a staging object under
 `.crab/http-server/v1/git-imports/staging/` while it verifies every pack frame.
-It then reads the staged pack once more to reconstruct and identify every
-object, checks the same object rules as a push, and publishes the pack with its
-deltas intact. A resumed new-format job loads its original saved snapshot before contacting
+A pack smaller than the 16 MiB multipart part size is staged in one write.
+The worker reuses those resident bytes for object verification and publication,
+and can verify objects while acquiring publication leases. Larger packs stream
+from staging. Both paths apply the same object rules as a push and publish the
+pack with its deltas intact. A resumed new-format job loads its original saved snapshot before contacting
 the source, reuses a complete staged pack without rediscovering refs, and a
 published import deletes that staging pack. The immutable snapshot contains the
 complete selected branch/tag map, default branch and peeled tag targets; its

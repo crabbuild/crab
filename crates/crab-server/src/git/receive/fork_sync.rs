@@ -76,7 +76,7 @@ pub(crate) async fn synchronize_fork(
                 [update.name.clone()],
                 publish::TTL,
                 &cancel,
-                |_holders, scoped| async move {
+                |_, scoped| async move {
                     sync_locked(&worker, &principal, &fork, source, update, plan_id, &scoped).await
                 },
             )

@@ -148,9 +148,15 @@ jobs:
 
       - name: Build release Crab
         run: |
+          set -euo pipefail
           GIT_SHA="$(git rev-parse HEAD)" \
             cargo build -p crab --release --locked --features gix-transport
           cargo build -p crab-cache-server --bin crab-cache-server --release --locked
+          # A Cargo that ignores CARGO_TARGET_DIR still reports where it put the binaries.
+          release_dir="$(cargo metadata --format-version 1 --no-deps \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')/release"
+          test -x "$release_dir/crab" && test -x "$release_dir/crab-cache-server"
+          echo "CRAB_RELEASE_DIR=$release_dir" >> "$GITHUB_ENV"
 
       - name: Start pinned RustFS
         run: |
@@ -210,7 +216,7 @@ jobs:
           [dedup]
           scope = "all"
           EOF
-          "${CARGO_TARGET_DIR}/release/crab-cache-server" \
+          "${CRAB_RELEASE_DIR}/crab-cache-server" \
             --config "$cache_config" serve > "$cache_log" 2>&1 &
           echo $! > "$cache_pid"
           for _ in $(seq 1 90); do
@@ -231,7 +237,7 @@ jobs:
           version_file="${QUALIFICATION_ROOT}/rustfs-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-version.txt"
           object_store_version="$(head -n 1 "$version_file")"
           common=(
-            --crab-bin "${CARGO_TARGET_DIR}/release/crab"
+            --crab-bin "${CRAB_RELEASE_DIR}/crab"
             --root "$QUALIFICATION_ROOT"
             --source /Volumes/Workspace/Github/kubernetes/kubernetes
             --object-store-version "$object_store_version"

@@ -14,7 +14,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use crab_read::{
-    UploadPackRequest, plan_upload_pack, upload_pack_repository_options, upload_pack_wire as wire,
+    PackPlan, UploadPackRequest, native_fetch, plan_upload_pack, upload_pack_repository_options,
+    upload_pack_wire as wire,
 };
 use crab_remote_git::RepositoryRefs;
 use futures_util::StreamExt;
@@ -354,11 +355,17 @@ pub(crate) async fn upload_pack_read(
                 include_tags: request.include_tags,
                 filter: request.filter.clone(),
             };
-            let plan =
-                plan_upload_pack(&repository, &visibility, &refs, &semantic, &cancel).await?;
+            let source = match native_fetch(&repository, &visibility, &refs, &semantic, &cancel)
+                .await?
+            {
+                Some(selection) => FetchSource::Native(selection),
+                None => FetchSource::Planned(
+                    plan_upload_pack(&repository, &visibility, &refs, &semantic, &cancel).await?,
+                ),
+            };
             if !request.done {
                 wire::write_packet(&mut response, b"acknowledgments\n", None, &cancel).await?;
-                if plan.common_haves.is_empty() {
+                if source.common_haves().is_empty() {
                     wire::write_packet(&mut response, b"NAK\n", None, &cancel).await?;
                     wire::write_flush(&mut response, &cancel).await?;
                     return Ok((
@@ -367,7 +374,7 @@ pub(crate) async fn upload_pack_read(
                     )
                         .into_response());
                 }
-                for oid in &plan.common_haves {
+                for oid in source.common_haves() {
                     wire::write_packet(
                         &mut response,
                         format!("ACK {oid}\n").as_bytes(),
@@ -379,7 +386,9 @@ pub(crate) async fn upload_pack_read(
                 wire::write_packet(&mut response, b"ready\n", None, &cancel).await?;
                 wire::write_delimiter(&mut response, &cancel).await?;
             }
-            if !plan.shallow.is_empty() || !plan.unshallow.is_empty() {
+            if let FetchSource::Planned(plan) = &source
+                && (!plan.shallow.is_empty() || !plan.unshallow.is_empty())
+            {
                 wire::write_packet(&mut response, b"shallow-info\n", None, &cancel).await?;
                 for (name, oids) in [("shallow", &plan.shallow), ("unshallow", &plan.unshallow)] {
                     for oid in oids {
@@ -394,27 +403,74 @@ pub(crate) async fn upload_pack_read(
                 }
                 wire::write_delimiter(&mut response, &cancel).await?;
             }
-            wire::write_packet(&mut response, b"packfile\n", None, &cancel).await?;
+            // Git derives a native response's boundary while generating it, so
+            // its shallow-info and packfile lines follow generation.
+            let planned = matches!(source, FetchSource::Planned(_));
+            if planned {
+                wire::write_packet(&mut response, b"packfile\n", None, &cancel).await?;
+            }
             let (mut writer, reader) = tokio::io::duplex(128 * 1024);
             let transfer_cancel = cancel.clone();
             tokio::spawn(async move {
                 let _permit = permit;
+                let mut packfile_started = planned;
                 let result = async {
                     wire::write_all_cancellable(&mut writer, &response, &transfer_cancel).await?;
-                    let bases = if request.thin_pack {
-                        plan.common_haves.as_slice()
-                    } else {
-                        &[]
+                    let pack = match &source {
+                        FetchSource::Planned(plan) => {
+                            let bases = if request.thin_pack {
+                                plan.common_haves.as_slice()
+                            } else {
+                                &[]
+                            };
+                            repository
+                                .generate_pack_with_bases(&plan.object_ids, bases, &transfer_cancel)
+                                .await?
+                        }
+                        FetchSource::Native(selection) => {
+                            let pack = repository
+                                .generate_native_fetch_pack(selection, &transfer_cancel)
+                                .await?;
+                            let mut lines = Vec::new();
+                            if !pack.shallow_boundary().is_empty() {
+                                wire::write_packet(
+                                    &mut lines,
+                                    b"shallow-info\n",
+                                    None,
+                                    &transfer_cancel,
+                                )
+                                .await?;
+                                for oid in pack.shallow_boundary() {
+                                    wire::write_packet(
+                                        &mut lines,
+                                        format!("shallow {oid}\n").as_bytes(),
+                                        None,
+                                        &transfer_cancel,
+                                    )
+                                    .await?;
+                                }
+                                wire::write_delimiter(&mut lines, &transfer_cancel).await?;
+                            }
+                            wire::write_packet(&mut lines, b"packfile\n", None, &transfer_cancel)
+                                .await?;
+                            wire::write_all_cancellable(&mut writer, &lines, &transfer_cancel)
+                                .await?;
+                            packfile_started = true;
+                            pack
+                        }
                     };
-                    let pack = repository
-                        .generate_pack_with_bases(&plan.object_ids, bases, &transfer_cancel)
-                        .await?;
                     pack.write_sideband(&mut writer, &transfer_cancel).await?;
                     wire::write_flush(&mut writer, &transfer_cancel).await?;
                     Ok::<(), GitError>(())
                 }
                 .await;
                 if result.is_err() && !transfer_cancel.is_cancelled() {
+                    // The failure sideband belongs to the packfile section.
+                    if !packfile_started {
+                        let _ =
+                            wire::write_packet(&mut writer, b"packfile\n", None, &transfer_cancel)
+                                .await;
+                    }
                     let _ = wire::write_packet(
                         &mut writer,
                         b"Repository transfer failed; retry or check storage/index health\n",
@@ -439,6 +495,22 @@ pub(crate) async fn upload_pack_read(
                 .into_response())
         }
         _ => Err(GitError::Request("Unsupported Git protocol-v2 command")),
+    }
+}
+
+/// How a fetch response's pack is produced.
+enum FetchSource {
+    Planned(PackPlan),
+    /// Git negotiates the response over local pinned packs.
+    Native(crab_git::repack::NativeFetch),
+}
+
+impl FetchSource {
+    fn common_haves(&self) -> &[gix_hash::ObjectId] {
+        match self {
+            Self::Planned(plan) => &plan.common_haves,
+            Self::Native(selection) => &selection.common_haves,
+        }
     }
 }
 
@@ -603,6 +675,9 @@ pub(crate) fn routes() -> axum::Router<Arc<Server>> {
     }
     router
 }
+
+#[cfg(test)]
+mod shallow_fetch_tests;
 
 #[cfg(test)]
 mod tests {

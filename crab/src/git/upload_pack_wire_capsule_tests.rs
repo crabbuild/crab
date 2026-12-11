@@ -195,7 +195,6 @@ async fn publish_commit(
         &source,
         blake3::hash(&pack_bytes).to_hex().as_ref(),
         LIMIT,
-        true,
     )
     .unwrap();
     let kinds = objects.iter().map(|(kind, _)| *kind).collect::<Vec<_>>();
@@ -323,6 +322,48 @@ async fn authenticated_transition_finishes_negotiation_without_done() {
     assert_eq!(
         &pack[pack.len() - 20..],
         Sha1::digest(&pack[..pack.len() - 20]).as_slice()
+    );
+}
+
+#[tokio::test]
+async fn small_no_have_fetch_is_generated_without_the_shared_pack_cache() {
+    let (layout, _, tip) = fixture(false, false).await;
+    let root = crab_write::capsule_protocol::open_root(&layout)
+        .await
+        .unwrap();
+    let mut request = packet(b"command=fetch\n");
+    request.extend_from_slice(b"0001");
+    request.extend(packet(format!("want {tip}\n").as_bytes()));
+    request.extend(packet(b"filter blob:none\n"));
+    request.extend(packet(b"done\n"));
+    request.extend_from_slice(b"0000");
+    let runtime = Arc::new(RemoteGitRuntime::default());
+    let mut input = BufReader::new(Cursor::new(request));
+    let mut output = Vec::new();
+    let result = serve(
+        &mut input,
+        &mut output,
+        layout.store(),
+        layout.repo_prefix(),
+        &[],
+        &FetchAdmissionPolicy::default(),
+        false,
+        root,
+        &runtime,
+        &CancellationToken::new(),
+    )
+    .await;
+    runtime.shutdown().await;
+    result.unwrap();
+    assert!(output.windows(9).any(|bytes| bytes == b"packfile\n"));
+    let published = layout
+        .store()
+        .list_prefix(&layout.repo_path("generated-packs/"))
+        .await
+        .unwrap();
+    assert!(
+        published.is_empty(),
+        "three-object fetch published {published:?}"
     );
 }
 

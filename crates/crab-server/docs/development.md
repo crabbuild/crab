@@ -40,6 +40,12 @@ they are not repeated in every pod's configuration. Shared xorbs, shards, and
 their ref registry live below the same root in `.crab/`, so the configured root
 is also the workload-identity and backup boundary.
 
+Each process retains up to 64 MiB of verified immutable capsule metadata from
+that root in memory. Later repository captures reuse unchanged run controls,
+sections and pages after repeating their hash checks, instead of reading the
+same ranges again. Mutable roots and refs, and ranges larger than 64 KiB,
+always read the bucket.
+
 ```toml
 listen = "127.0.0.1:8788"
 management_listen = "127.0.0.1:8789"

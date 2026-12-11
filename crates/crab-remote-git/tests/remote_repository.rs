@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use crab_git::{PackLocationIter, write_pack_reverse_index};
+use crab_git::{PackLocationIter, repack::NativeFetch, write_pack_reverse_index};
 use crab_metadata::git_object_locator::{
     GitLocatorCoverage, GitObjectLocation, GitObjectLocatorEntry, GitObjectLocatorWriter,
     GitPackLocatorRecord,
@@ -1586,22 +1586,58 @@ async fn shallow_fetch_pack_uses_pinned_inventory_and_exact_boundary() {
     fixture.backend.reset_pack_gets();
     let generated = fixture
         .repository
-        .generate_shallow_fetch_pack(
-            &[want],
-            &[fixture.root_commit],
-            &[fixture.root_commit],
-            &[],
+        .generate_native_fetch_pack(
+            &NativeFetch {
+                wants: vec![want],
+                common_haves: vec![fixture.root_commit],
+                shallow: vec![fixture.root_commit],
+                ..NativeFetch::default()
+            },
             &CancellationToken::new(),
         )
         .await
         .expect("generate shallow fetch pack");
 
     assert_eq!(fixture.backend.pack_gets(), 1);
+    assert!(generated.shallow_boundary().is_empty());
     let (packed_objects, _) = strict_pack_objects(generated.path(), &fixture.source_git_dir);
     assert!(packed_objects.contains(&want.to_string()));
     assert!(packed_objects.contains(&fixture.side_commit.to_string()));
     assert!(!packed_objects.contains(&fixture.root_commit.to_string()));
     assert!(!packed_objects.contains(&fixture.unreachable.to_string()));
+    fixture.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn depth_clone_pack_declares_the_boundary_git_derives() {
+    let fixture = publish(DeltaKind::Ofs, false, RepositoryOptions::default()).await;
+    let want = fixture
+        .repository
+        .refs()
+        .entries
+        .iter()
+        .find(|reference| reference.name == "refs/heads/main")
+        .expect("main reference")
+        .target;
+
+    let generated = fixture
+        .repository
+        .generate_native_fetch_pack(
+            &NativeFetch {
+                wants: vec![want],
+                deepen: Some(1),
+                ..NativeFetch::default()
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("generate depth clone pack");
+
+    assert_eq!(generated.shallow_boundary(), [want]);
+    let (packed_objects, _) = strict_pack_objects(generated.path(), &fixture.source_git_dir);
+    assert!(packed_objects.contains(&want.to_string()));
+    assert!(!packed_objects.contains(&fixture.side_commit.to_string()));
+    assert!(!packed_objects.contains(&fixture.root_commit.to_string()));
     fixture.runtime.shutdown().await;
 }
 
@@ -2338,7 +2374,9 @@ async fn recursive_tree_listing_reads_metadata_without_blob_bodies() {
             .snapshot(&Revision::Reference("main".to_owned()), &operation)
             .await?;
         let revision = snapshot.commit_oid().to_string();
-        let entries = snapshot.list_tree_recursive(&operation).await?;
+        let entries = snapshot
+            .list_tree_recursive(&GitPath::root(), &operation)
+            .await?;
         let mut actual = entries
             .iter()
             .map(|entry| entry.path.as_bytes().to_vec())
@@ -2377,6 +2415,47 @@ async fn recursive_tree_listing_reads_metadata_without_blob_bodies() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn recursive_subtree_listing_skips_unrelated_siblings() {
+    // The root holds over a thousand flat entries, which this budget rejects.
+    let options = RepositoryOptions::new(
+        ObjectLimits::default(),
+        OperationLimits {
+            max_entries: 64,
+            ..OperationLimits::default()
+        },
+    )
+    .expect("repository options");
+    let fixture = publish(DeltaKind::Ref, false, options).await;
+    let cancellation = CancellationToken::new();
+    let operation = fixture
+        .repository
+        .operation(OperationKind::Tree, &cancellation)
+        .await
+        .expect("operation");
+    let result = async {
+        let snapshot = fixture
+            .repository
+            .snapshot(&Revision::Reference("main".to_owned()), &operation)
+            .await?;
+        let directory = GitPath::new(Bytes::from_static(b"dir"))?;
+        snapshot.list_tree_recursive(&directory, &operation).await
+    }
+    .await;
+    let entries = operation.finish(result).await.expect("subtree listing");
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| (entry.path.as_bytes(), entry.kind))
+            .collect::<Vec<_>>(),
+        [
+            (b"dir/nested".as_slice(), EntryKind::Tree),
+            (b"dir/nested/deep.txt".as_slice(), EntryKind::Blob),
+        ]
+    );
+    fixture.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn bounded_tree_listing_seeks_late_prefixes_without_a_full_tree_scan() {
     let options = RepositoryOptions::new(
         ObjectLimits::default(),
@@ -2398,7 +2477,9 @@ async fn bounded_tree_listing_seeks_late_prefixes_without_a_full_tree_scan() {
         .snapshot(&Revision::Reference("main".to_owned()), &exhaustive)
         .await
         .expect("snapshot");
-    let result = snapshot.list_tree_recursive(&exhaustive).await;
+    let result = snapshot
+        .list_tree_recursive(&GitPath::root(), &exhaustive)
+        .await;
     let error = exhaustive
         .finish(result)
         .await
@@ -2966,6 +3047,7 @@ async fn metadata_batch_concurrency_is_bounded_by_aggregate_byte_limits() {
         ..RuntimeOptions::default()
     };
     let fixture = publish_with_runtime(DeltaKind::Ref, false, options, runtime_options).await;
+    fixture.runtime.disable_pack_windows();
     let cancellation = CancellationToken::new();
     let operation = fixture
         .repository
@@ -3076,6 +3158,7 @@ async fn capped_read_checks_the_final_delta_size_and_verifies_eligible_bytes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_cold_blob_reads_are_single_flight_and_warm_reads_hit_cache() {
     let fixture = publish(DeltaKind::Ref, false, RepositoryOptions::default()).await;
+    fixture.runtime.disable_pack_windows();
     let setup_cancellation = CancellationToken::new();
     let setup_operation = fixture
         .repository
@@ -3161,6 +3244,7 @@ async fn concurrent_cold_blob_reads_are_single_flight_and_warm_reads_hit_cache()
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_blob_read_does_not_inherit_another_operations_budget_failure() {
     let fixture = publish(DeltaKind::Ref, false, RepositoryOptions::default()).await;
+    fixture.runtime.disable_pack_windows();
     let setup = fixture
         .repository
         .operation(OperationKind::Repository, &CancellationToken::new())
@@ -3435,6 +3519,7 @@ async fn batched_delta_read_reuses_a_base_verified_by_an_earlier_operation() {
 #[tokio::test(flavor = "multi_thread")]
 async fn batched_objects_materialize_selected_delta_bases_from_one_range() {
     let fixture = publish(DeltaKind::Ref, false, RepositoryOptions::default()).await;
+    fixture.runtime.disable_pack_windows();
     let cancellation = CancellationToken::new();
     let setup = fixture
         .repository
@@ -3492,6 +3577,7 @@ async fn slow_distinct_reads_never_exceed_origin_admission_bound() {
         runtime_options,
     )
     .await;
+    fixture.runtime.disable_pack_windows();
     let setup_cancellation = CancellationToken::new();
     let setup = fixture
         .repository
@@ -6189,6 +6275,7 @@ async fn storage_telemetry_counts_shared_reads_once_and_excludes_warm_hits() {
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(reads.clone()))
         .unwrap();
     let fixture = publish(DeltaKind::Ref, false, RepositoryOptions::default()).await;
+    fixture.runtime.disable_pack_windows();
     let cancellation = CancellationToken::new();
     let setup = fixture
         .repository

@@ -1,3 +1,4 @@
+import { AlertCircleIcon, RotateCwIcon } from "lucide-react";
 import { Disclosure } from "@/components/ui/collapsible";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
@@ -15,12 +16,31 @@ export function Result<T>({
 }) {
   if (state.error)
     return (
-      <div className="notice error" role="alert">
-        <strong>Unable to load this view</strong>
-        <p>{state.error}</p>
-        <Button type="button" variant="outline" onClick={state.retry}>
-          Try again
-        </Button>
+      <div className="request-error-shell">
+        <div className="request-error" role="alert">
+          <div className="request-error-content">
+            <AlertCircleIcon
+              className="request-error-icon"
+              aria-hidden="true"
+            />
+            <div className="request-error-body">
+              <strong className="request-error-title">
+                Unable to load this view
+              </strong>
+              <p className="request-error-message">{state.error}</p>
+            </div>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="request-error-retry"
+            onClick={state.retry}
+          >
+            <RotateCwIcon data-icon="inline-start" aria-hidden="true" />
+            Try again
+          </Button>
+        </div>
       </div>
     );
   if (state.loading || state.data === undefined)

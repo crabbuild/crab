@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1838,19 +1838,42 @@ pub(crate) fn enumerate_visibility_difference(
     exclude: Option<&str>,
     maximum: usize,
 ) -> Result<Option<Vec<String>>> {
-    let mut command = crab_git::raw_object_command(git_dir);
+    let mut revisions = vec![include.to_owned()];
+    revisions.extend(exclude.map(|exclude| format!("^{exclude}")));
     // Visibility needs only object IDs. Optional pathname hints are ambiguous
     // and can make the text reader reject otherwise valid raw Git paths.
+    list_revisions(
+        git_dir,
+        &["--objects", "--no-object-names"],
+        &revisions,
+        maximum,
+    )
+}
+
+/// List sorted unique object IDs that `git rev-list` prints for `revisions`.
+///
+/// Revisions go through standard input, so long exclusion lists cannot exceed
+/// argument limits. Returns `None` past `maximum` objects or when a named
+/// object is missing.
+pub(crate) fn list_revisions(
+    git_dir: &Path,
+    arguments: &[&str],
+    revisions: &[String],
+    maximum: usize,
+) -> Result<Option<Vec<String>>> {
+    let mut command = crab_git::raw_object_command(git_dir);
     command
-        .args(["rev-list", "--objects", "--no-object-names"])
-        .arg(include);
-    if let Some(exclude) = exclude {
-        command.arg("--not").arg(exclude);
-    }
-    command
+        .arg("rev-list")
+        .args(arguments)
+        .arg("--stdin")
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = command.spawn().map_err(CrabError::Io)?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| CrabError::Internal("git rev-list stdin unavailable".to_owned()))?;
     let stdout = child
         .stdout
         .take()
@@ -1866,6 +1889,15 @@ pub(crate) fn enumerate_visibility_difference(
             .read_to_end(&mut bytes);
         bytes
     });
+    // rev-list reads every revision before it prints. A partial list would
+    // silently drop tips, so a write failure decides the result unless Git
+    // already failed on an earlier revision.
+    let mut writer = std::io::BufWriter::new(stdin);
+    let written = revisions
+        .iter()
+        .try_for_each(|revision| writeln!(writer, "{revision}"))
+        .and_then(|()| writer.flush());
+    drop(writer);
 
     let mut objects = Vec::new();
     let mut exceeded = false;
@@ -1888,7 +1920,7 @@ pub(crate) fn enumerate_visibility_difference(
             Ok(oid) => oid,
             Err(error) => {
                 operation_error = Some(CrabError::Internal(format!(
-                    "git rev-list returned invalid visibility object id: {error}"
+                    "git rev-list returned an invalid object id: {error}"
                 )));
                 let _ = child.kill();
                 break;
@@ -1912,9 +1944,10 @@ pub(crate) fn enumerate_visibility_difference(
             return Ok(None);
         }
         return Err(CrabError::Internal(format!(
-            "git rev-list failed while building visibility evidence: {stderr}"
+            "git rev-list failed: {stderr}"
         )));
     }
+    written.map_err(CrabError::Io)?;
     objects.sort_unstable();
     objects.dedup();
     Ok(Some(objects))
@@ -2763,13 +2796,10 @@ mod tests {
             }
         }
 
-        #[tokio::test(flavor = "multi_thread")]
-        async fn capsule_push_exposes_committed_chunks_to_cold_cross_repository_add() {
-            use crab_staging::push_plan::ExistingChunkLookup;
+        /// Commit `content` as a Crab pointer in a new repository and push it to `repos/source`.
+        async fn publish_source_payload(store: &Store, content: &[u8]) -> Vec<(MerkleHash, u64)> {
             use crab_staging::stream::{StreamStageProgress, stage_reader_streaming};
 
-            let _git_env = CleanGitEnvGuard::new();
-            let content = test_deterministic_bytes(0x4cab, 2 * 1024 * 1024);
             let source = tempfile::tempdir().unwrap();
             let git = |args: &[&str]| {
                 let output = Command::new("git")
@@ -2793,7 +2823,7 @@ mod tests {
                 .await
                 .unwrap();
             let staged = stage_reader_streaming(
-                &mut std::io::Cursor::new(content.as_slice()),
+                &mut std::io::Cursor::new(content),
                 std::path::Path::new("model.bin"),
                 &staging,
                 StreamStageProgress::default(),
@@ -2825,8 +2855,6 @@ mod tests {
                     .await
                     .unwrap(),
             );
-            let reads = Arc::new(RangeCountingStore::new(Arc::new(AtomicUsize::new(0))));
-            let store = Store::new(reads.clone());
             let source_router = StoreLayout::new(store.clone(), "repos/source".to_owned());
             let layout = crab_storage::StoreLayout::new(
                 store.as_storage().clone(),
@@ -2858,7 +2886,65 @@ mod tests {
             .await
             .unwrap();
             assert!(result.all_ok(), "source publication failed: {result:?}");
-            drop(staging);
+            chunks
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn add_classifier_batches_reuse_the_source_catalog() {
+            use crab_staging::push_plan::ExistingChunkLookup;
+
+            let _git_env = CleanGitEnvGuard::new();
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let store = Store::new(Arc::new(RecordingReadStore {
+                inner: Arc::new(object_store::memory::InMemory::new()),
+                reads: Arc::clone(&reads),
+            }));
+            let content = test_deterministic_bytes(0x4cac, 2 * 1024 * 1024);
+            let chunks = publish_source_payload(&store, &content).await;
+            let classifier = AddRemoteChunkClassifier::with_test_cache(
+                store.clone(),
+                StoreLayout::new(store.clone(), "repos/consumer".to_owned()),
+                None,
+            );
+            let first = classifier
+                .lookup_existing_candidates(&chunks)
+                .await
+                .unwrap();
+            assert!(first.iter().all(Option::is_some), "{first:?}");
+            reads.lock().unwrap().clear();
+
+            let repeated = classifier
+                .lookup_existing_candidates(&chunks)
+                .await
+                .unwrap();
+
+            let source_reads = reads
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| path.starts_with("repos/source/"))
+                .cloned()
+                .collect::<Vec<_>>();
+            assert!(
+                repeated == first && source_reads.is_empty(),
+                "a later batch reloaded the source catalog: {source_reads:?}"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn capsule_push_exposes_committed_chunks_to_cold_cross_repository_add() {
+            use crab_staging::push_plan::ExistingChunkLookup;
+            use crab_staging::stream::{StreamStageProgress, stage_reader_streaming};
+
+            let _git_env = CleanGitEnvGuard::new();
+            let content = test_deterministic_bytes(0x4cab, 2 * 1024 * 1024);
+            let reads = Arc::new(RangeCountingStore::new(Arc::new(AtomicUsize::new(0))));
+            let store = Store::new(reads.clone());
+            let chunks = publish_source_payload(&store, &content).await;
+            let layout = crab_storage::StoreLayout::new(
+                store.as_storage().clone(),
+                "repos/source".to_owned(),
+            );
 
             let router = StoreLayout::new(store.clone(), "repos/consumer".to_owned());
             let cache_root = tempfile::tempdir().unwrap();
@@ -3171,7 +3257,11 @@ mod tests {
             let hashes = planned.keys().copied().collect::<Vec<_>>();
             let fresh = classifier
                 .verifier_for_test()
-                .lookup_capsule_chunks_for_add(&hashes, &index)
+                .lookup_capsule_chunks_for_add(
+                    &hashes,
+                    &index,
+                    &crate::git::chunk_reuse::SourceLookups::default(),
+                )
                 .await;
             let fresh = fresh.unwrap();
             assert_eq!(

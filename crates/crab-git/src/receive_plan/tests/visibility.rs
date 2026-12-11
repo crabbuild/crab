@@ -358,3 +358,37 @@ fn streamed_structure_refuses_to_feed_commit_observers() {
     );
     assert!(matches!(observed, Err(ReceivePlanError::Invalid { .. })));
 }
+
+#[test]
+fn received_frontier_stops_at_committed_commits_without_reading_them() {
+    let (mut source, old, root) = base();
+    let side_body = commit(root, &[], "side");
+    let side = object_id(Kind::Commit, &side_body);
+    source.objects.insert(side, (Kind::Commit, side_body));
+    let first_body = commit(root, &[old], "first");
+    let first = object_id(Kind::Commit, &first_body);
+    let merge_body = commit(root, &[first, side], "merge");
+    let merge = object_id(Kind::Commit, &merge_body);
+    let tag_body = tag(merge, Kind::Commit, "v1");
+    let tagged = object_id(Kind::Tag, &tag_body);
+    let incoming = incoming(&[
+        (Kind::Commit, first_body),
+        (Kind::Commit, merge_body),
+        (Kind::Tag, tag_body),
+    ]);
+    for (tip, expected) in [
+        (tagged, BTreeSet::from([old, side])),
+        (first, BTreeSet::from([old])),
+        (old, BTreeSet::from([old])),
+    ] {
+        assert_eq!(
+            received_frontier(&incoming, tip, &mut source, graph_limits(), || false).unwrap(),
+            expected,
+            "{tip}"
+        );
+    }
+    assert!(
+        source.reads.is_empty(),
+        "the frontier is found from received objects alone"
+    );
+}

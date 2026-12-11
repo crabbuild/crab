@@ -166,7 +166,6 @@ async fn publish_blob(layout: &StoreLayout<crab_storage::Store>, name: &str) -> 
         &path,
         blake3::hash(&bytes).to_hex().as_ref(),
         LIMIT,
-        true,
     )
     .unwrap();
     let checksum = gix_hash::ObjectId::from_hex(installed.git_sha1.as_bytes()).unwrap();
@@ -250,6 +249,7 @@ async fn cold_capture_after_gc(replace_readiness: bool) -> crab_metadata::error:
         runtime.clone(),
         RepositoryOptions::default(),
         LIMIT,
+        None,
         &cancel,
     )
     .await
@@ -298,6 +298,7 @@ async fn cold_capture_after_gc(replace_readiness: bool) -> crab_metadata::error:
             runtime.clone(),
             RepositoryOptions::default(),
             LIMIT,
+            None,
             &cancel,
         )
         .await

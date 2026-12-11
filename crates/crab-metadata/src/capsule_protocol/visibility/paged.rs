@@ -76,7 +76,7 @@ pub(super) fn encode(delta: &CapsuleVisibilityDelta) -> Result<Bytes> {
         total.checked_add(rows.checked_mul(24)?)
     });
     if minimum.is_none_or(|bytes| bytes > MAX_GIT_VISIBILITY_INDEX_BYTES) {
-        return Err(contract_error("visibility delta exceeds its byte bound"));
+        return Err(delta_limit());
     }
     let mut refs = BTreeMap::new();
     for (name, edit) in &delta.edits {
@@ -175,9 +175,17 @@ fn finish(mut writer: Writer, refs: PageRef, shared: Option<shared::Descriptor>)
     crate::pages::put_u32(&mut writer.bytes, header.len())?;
     writer.bytes.extend_from_slice(MAGIC);
     if writer.bytes.len() as u64 > MAX_GIT_VISIBILITY_INDEX_BYTES {
-        return Err(contract_error("visibility delta exceeds its byte bound"));
+        return Err(delta_limit());
     }
     Ok(writer.bytes.into())
+}
+
+fn delta_limit() -> MetadataError {
+    MetadataError::VisibilityProofLimit {
+        proof: "Git visibility delta",
+        unit: "byte",
+        maximum: MAX_GIT_VISIBILITY_INDEX_BYTES,
+    }
 }
 
 pub(super) fn decode(bytes: &[u8]) -> Result<CapsuleVisibilityDelta> {

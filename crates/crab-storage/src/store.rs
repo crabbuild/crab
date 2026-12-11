@@ -17,9 +17,11 @@
 
 mod cdn_read;
 mod parallel_read;
+mod verified_cache;
 pub use cdn_read::{
     CDN_PROBE_MAX_BYTES, CdnBindingInfo, CdnProbeResult, CdnReadAttempt, cdn_read_rejection,
 };
+pub use verified_cache::VerifiedReadCache;
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -173,6 +175,7 @@ pub struct Store {
     staging_writes: Option<Arc<StagingWriteState>>,
     cdn: Option<Arc<crate::cdn::CdnRoute>>,
     capsule_control_cache: Option<Arc<dyn crate::cdn::CapsuleControlCache>>,
+    verified_reads: Option<VerifiedReadCache>,
     pub(crate) read_authorization: Option<crate::read_authorization::BoundReadAuthorization>,
     direct_read_admissions: Vec<Arc<dyn crate::ReadAdmission>>,
     read_byte_observer: Option<Arc<dyn Fn(u64) + Send + Sync>>,
@@ -238,6 +241,7 @@ impl Store {
             staging_writes: None,
             cdn: None,
             capsule_control_cache: None,
+            verified_reads: None,
             read_authorization: None,
             direct_read_admissions: Vec::new(),
             read_byte_observer: None,
@@ -290,6 +294,7 @@ impl Store {
             staging_writes: None,
             cdn: None,
             capsule_control_cache: None,
+            verified_reads: None,
             read_authorization: None,
             direct_read_admissions: Vec::new(),
             read_byte_observer: None,

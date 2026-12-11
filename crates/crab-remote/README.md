@@ -5,6 +5,14 @@ snapshot under renewed generation ownership and GC fences, reuses the shared
 Git index builders, and publishes `v2/browse-indexes` only after checking a fresh
 root and visible ref positions. Conditional record publication cannot overwrite
 a newer maintenance result; readers independently reject a stale binding.
+Given `FirstPage`, a pass without reusable path state also attributes the
+default branch's first root page under its own 60-second, 50,000-commit budget.
+The walk runs beside path state. Once every row is proven, the pass stores the
+page under its content hash, retains and then publishes a record that names it,
+calls `published` so the caller's readers stop reusing older probes, and hands
+the newer CAS token to the complete publication, whose record names no page. A resumed pass for the same capture keeps the published page;
+completed path state cancels an unfinished walk. A failed or unprovable walk, or a
+failed page publication, only logs; complete attribution proceeds unchanged.
 
 Physical OID and pack-offset pages are built from authenticated complete source sidecars,
 verified in full before readiness, and carried through final path publication.
@@ -144,6 +152,10 @@ all publication and lease cleanup drains.
 New refs and explicit cross-ref visibility bases publish complete replacement
 closures from the captured proof. Only same-ref updates retain additive evidence;
 a different ref's later deletion must not invalidate an acknowledged branch.
+A new or rewritten ref whose received commits rest on a proven ref's tip copies
+that ref's captured closure and walks only the received objects. A rewritten ref
+without such a tip keeps its own old tip as the base. Planning reuses a base
+only after reaching its tip, and otherwise walks the complete new graph.
 
 ## Shared helpers and lifecycle
 

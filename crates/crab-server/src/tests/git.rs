@@ -136,6 +136,81 @@ pub(crate) fn merge_history_with_nested_tag() -> (GitHistory, String) {
     )
 }
 
+/// One entry of a crafted tree: a blob with its mode, a subtree, or a gitlink.
+#[derive(Clone, Copy)]
+pub(crate) enum Item<'a> {
+    File(u32, &'a [u8]),
+    Tree(&'a [(&'a [u8], Item<'a>)]),
+    Gitlink(&'a str),
+}
+
+/// Writes exact trees and commits; `finish` points `main` at the last commit.
+pub(crate) struct HistoryBuilder {
+    workspace: tempfile::TempDir,
+    git_dir: std::path::PathBuf,
+    blobs: std::collections::HashMap<Vec<u8>, String>,
+    oids: Vec<String>,
+}
+
+impl HistoryBuilder {
+    pub(crate) fn new() -> Self {
+        let workspace = tempfile::tempdir().unwrap();
+        let git_dir = workspace.path().join("repository.git");
+        initialize(&git_dir);
+        Self {
+            workspace,
+            git_dir,
+            blobs: Default::default(),
+            oids: Vec::new(),
+        }
+    }
+
+    pub(crate) fn tree(&mut self, entries: &[(&[u8], Item<'_>)]) -> String {
+        let mut input = Vec::new();
+        for (name, item) in entries {
+            let (mode, kind, oid) = match item {
+                Item::File(mode, body) => (*mode, "blob", self.blob(body)),
+                Item::Tree(children) => (0o040000, "tree", self.tree(children)),
+                Item::Gitlink(oid) => (0o160000, "commit", (*oid).to_owned()),
+            };
+            input.extend_from_slice(format!("{mode:06o} {kind} {oid}\t").as_bytes());
+            input.extend_from_slice(name);
+            input.push(0);
+        }
+        output(&self.git_dir, &["mktree", "-z"], &input)
+    }
+
+    fn blob(&mut self, body: &[u8]) -> String {
+        if let Some(oid) = self.blobs.get(body) {
+            return oid.clone();
+        }
+        let oid = output(&self.git_dir, &["hash-object", "-w", "--stdin"], body);
+        self.blobs.insert(body.to_vec(), oid.clone());
+        oid
+    }
+
+    /// Commit `tree` with ordered parents; each commit gets a later timestamp.
+    pub(crate) fn commit(&mut self, tree: &str, parents: &[&str], message: &str) -> String {
+        let mut arguments = vec!["commit-tree", tree];
+        for parent in parents {
+            arguments.extend(["-p", parent]);
+        }
+        let timestamp = format!("@{} +0000", self.oids.len() + 1);
+        let oid = output_with_env(
+            &self.git_dir,
+            &arguments,
+            format!("{message}\n").as_bytes(),
+            &timestamp,
+        );
+        self.oids.push(oid.clone());
+        oid
+    }
+
+    pub(crate) fn finish(self) -> GitHistory {
+        finish(self.workspace, self.git_dir, self.oids)
+    }
+}
+
 pub(crate) async fn publish_blob(
     layout: &crab_storage::StoreLayout<crab_storage::Store>,
     body: &[u8],
@@ -250,7 +325,6 @@ fn finish(
         &source_pack,
         blake3::hash(&pack_bytes).to_hex().as_ref(),
         64 * 1024 * 1024,
-        true,
     )
     .unwrap();
     let mut locations = crab_git::pack_locator::PackLocationIter::open(

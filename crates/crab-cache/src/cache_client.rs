@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use reqwest::Client;
 use reqwest::header::{AUTHORIZATION, HeaderName};
+use tokio::sync::OnceCell;
 
 use crate::error::{CacheError, Result};
 mod availability;
@@ -128,7 +129,8 @@ impl CacheObjectStream {
 /// HTTP client for the crab cache service.
 #[derive(Clone)]
 pub struct CacheClient {
-    client: Client,
+    http: Arc<OnceCell<Client>>,
+    tls: Arc<HttpTls>,
     base_url: String,
     auth_header: Option<(HeaderName, String)>,
     availability: Arc<Availability>,
@@ -151,7 +153,8 @@ impl CacheClient {
     /// Configures a 30-second timeout and rustls TLS backend. When `ca_cert`
     /// is provided, the PEM file is added as a trusted root; when
     /// `client_cert` and `client_key` are provided, they are sent as the
-    /// native mTLS client identity.
+    /// native mTLS client identity. Both are read and validated here; the
+    /// HTTP client itself is built by the first request.
     /// Clones share failure suppression: transport and HTTP 429/502/503 failures
     /// defer further requests for 30 seconds, then admit one recovery probe.
     pub fn new(
@@ -161,8 +164,7 @@ impl CacheClient {
         client_cert: Option<&Path>,
         client_key: Option<&Path>,
     ) -> Result<Self> {
-        let client =
-            build_cache_service_http_client(REQUEST_TIMEOUT, ca_cert, client_cert, client_key)?;
+        let tls = HttpTls::load(REQUEST_TIMEOUT, ca_cert, client_cert, client_key)?;
 
         let auth_header = match auth {
             CacheServiceAuth::None | CacheServiceAuth::Mtls => None,
@@ -173,11 +175,23 @@ impl CacheClient {
         };
 
         Ok(Self {
-            client,
+            http: Arc::default(),
+            tls: Arc::new(tls),
             base_url: base_url.trim_end_matches('/').to_owned(),
             auth_header,
             availability: Arc::default(),
         })
+    }
+
+    /// Return the shared HTTP client, building it on first use.
+    ///
+    /// Building loads the platform's root certificates, about 120 ms on macOS.
+    /// Commands that configure a service but never call it, such as pushes
+    /// without cache warming, must not pay that on every run.
+    async fn http(&self) -> Result<&Client> {
+        self.http
+            .get_or_try_init(|| async { self.tls.build() })
+            .await
     }
 
     /// Attach the stored auth header (if any) to a request builder.
@@ -222,7 +236,10 @@ impl CacheClient {
     /// Returns `true` if the service responds with 2xx within 2 seconds.
     pub async fn is_healthy(&self) -> bool {
         let url = format!("{}/v1/health", self.base_url);
-        let req = self.client.get(&url).timeout(Duration::from_secs(2));
+        let Ok(http) = self.http().await else {
+            return false;
+        };
+        let req = http.get(&url).timeout(Duration::from_secs(2));
         match self.send(&url, req).await {
             Ok((resp, mut permit)) if resp.status().is_success() => {
                 permit.succeeded();
@@ -235,7 +252,7 @@ impl CacheClient {
     /// Fetch service capabilities after authentication succeeds.
     pub async fn capabilities(&self) -> Result<CacheServiceCapabilities> {
         let url = format!("{}/v1/capabilities", self.base_url);
-        let req = self.client.get(&url);
+        let req = self.http().await?.get(&url);
         let (resp, mut permit) = self.send(&url, req).await?;
 
         check_status(&url, &resp)?;
@@ -254,7 +271,7 @@ impl CacheClient {
     /// Fetches `{base_url}/v1/{path}` and returns the response body.
     pub async fn get(&self, path: &str) -> Result<Bytes> {
         let url = format!("{}/v1/{}", self.base_url, path);
-        let req = self.client.get(&url);
+        let req = self.http().await?.get(&url);
         let (resp, mut permit) = self.send(&url, req).await?;
 
         check_get_status(&url, &resp)?;
@@ -273,7 +290,7 @@ impl CacheClient {
     /// the HTTP response is dropped.
     pub async fn get_stream(&self, path: &str) -> Result<Option<CacheObjectStream>> {
         let url = format!("{}/v1/{}", self.base_url, path);
-        let req = self.client.get(&url);
+        let req = self.http().await?.get(&url);
         let (resp, permit) = self.send(&url, req).await?;
 
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
@@ -305,7 +322,7 @@ impl CacheClient {
     ) -> Result<Option<u64>> {
         let url = format!("{}/v1/{}", self.base_url, path);
         let _ = tokio::fs::remove_file(dest).await;
-        let req = self.client.get(&url);
+        let req = self.http().await?.get(&url);
         let (mut resp, mut permit) = self.send(&url, req).await?;
 
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
@@ -376,7 +393,7 @@ impl CacheClient {
     /// GET an immutable object while bounding response-body consumption.
     pub async fn get_bounded(&self, path: &str, max_bytes: u64) -> Result<Bytes> {
         let url = format!("{}/v1/{}", self.base_url, path);
-        let req = self.client.get(&url);
+        let req = self.http().await?.get(&url);
         let (mut resp, mut permit) = self.send(&url, req).await?;
 
         check_get_status(&url, &resp)?;
@@ -421,7 +438,7 @@ impl CacheClient {
     /// HEAD an immutable object through the cache service.
     pub async fn head(&self, path: &str) -> Result<CacheObjectHead> {
         let url = format!("{}/v1/{}", self.base_url, path);
-        let req = self.client.head(&url);
+        let req = self.http().await?.head(&url);
         let (resp, mut permit) = self.send(&url, req).await?;
 
         check_head_status(&url, &resp)?;
@@ -466,7 +483,8 @@ impl CacheClient {
         let last_byte = range.end - 1;
         let range_value = format!("bytes={}-{}", range.start, last_byte);
         let req = self
-            .client
+            .http()
+            .await?
             .get(&url)
             .header(reqwest::header::RANGE, &range_value);
         let (mut resp, mut permit) = self.send(&url, req).await?;
@@ -523,7 +541,7 @@ impl CacheClient {
     /// Sends the body to `{base_url}/v1/{path}`.
     pub async fn put(&self, path: &str, data: Bytes) -> Result<()> {
         let url = format!("{}/v1/{}", self.base_url, path);
-        let req = self.client.put(&url).body(data);
+        let req = self.http().await?.put(&url).body(data);
         let (resp, mut permit) = self.send(&url, req).await?;
 
         check_status(&url, &resp)?;
@@ -546,7 +564,7 @@ impl CacheClient {
             chunk_hashes: hex_hashes,
         };
 
-        let req = self.client.post(&url).json(&body);
+        let req = self.http().await?.post(&url).json(&body);
         let (resp, mut permit) = self.send(&url, req).await?;
 
         check_status(&url, &resp)?;
@@ -568,39 +586,64 @@ pub fn build_cache_service_http_client(
     client_cert: Option<&Path>,
     client_key: Option<&Path>,
 ) -> Result<Client> {
-    let mut builder = Client::builder().timeout(timeout).use_rustls_tls();
+    HttpTls::load(timeout, ca_cert, client_cert, client_key)?.build()
+}
 
-    if let Some(ca_path) = ca_cert {
-        let pem = std::fs::read(ca_path).map_err(|source| CacheError::ReadCaCert {
+/// Cache-service TLS inputs, read and validated before any client is built.
+struct HttpTls {
+    timeout: Duration,
+    roots: Vec<reqwest::Certificate>,
+    identity: Option<reqwest::Identity>,
+}
+
+impl HttpTls {
+    fn load(
+        timeout: Duration,
+        ca_cert: Option<&Path>,
+        client_cert: Option<&Path>,
+        client_key: Option<&Path>,
+    ) -> Result<Self> {
+        Ok(Self {
+            timeout,
+            roots: ca_cert.map(load_ca_roots).transpose()?.unwrap_or_default(),
+            identity: load_client_identity(client_cert, client_key)?,
+        })
+    }
+
+    fn build(&self) -> Result<Client> {
+        let mut builder = Client::builder().timeout(self.timeout).use_rustls_tls();
+        for root in &self.roots {
+            builder = builder.add_root_certificate(root.clone());
+        }
+        if let Some(identity) = &self.identity {
+            builder = builder.identity(identity.clone());
+        }
+        builder
+            .build()
+            .map_err(|source| CacheError::HttpClientBuild { source })
+    }
+}
+
+fn load_ca_roots(ca_path: &Path) -> Result<Vec<reqwest::Certificate>> {
+    let pem = std::fs::read(ca_path).map_err(|source| CacheError::ReadCaCert {
+        path: ca_path.display().to_string(),
+        source,
+    })?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|source| {
+        CacheError::InvalidCaCert {
             path: ca_path.display().to_string(),
             source,
-        })?;
-        let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|source| {
-            CacheError::InvalidCaCert {
-                path: ca_path.display().to_string(),
-                source,
-            }
-        })?;
-        if certs.is_empty() {
-            return Err(CacheError::Service {
-                reason: format!(
-                    "invalid PEM CA cert {}: no certificates found",
-                    ca_path.display()
-                ),
-            });
         }
-        for cert in certs {
-            builder = builder.add_root_certificate(cert);
-        }
+    })?;
+    if certs.is_empty() {
+        return Err(CacheError::Service {
+            reason: format!(
+                "invalid PEM CA cert {}: no certificates found",
+                ca_path.display()
+            ),
+        });
     }
-
-    if let Some(identity) = load_client_identity(client_cert, client_key)? {
-        builder = builder.identity(identity);
-    }
-
-    builder
-        .build()
-        .map_err(|source| CacheError::HttpClientBuild { source })
+    Ok(certs)
 }
 
 fn load_client_identity(
@@ -910,6 +953,17 @@ mod tests {
         CacheClient::new("http://localhost:9999", auth, None, None, None).unwrap()
     }
 
+    #[tokio::test]
+    async fn http_client_is_built_by_the_first_request_and_shared_by_clones() {
+        let client = client_with_auth(&CacheServiceAuth::None);
+        let clone = client.clone();
+        assert!(client.http.get().is_none());
+
+        let built: *const Client = clone.http().await.unwrap();
+
+        assert!(std::ptr::eq(built, client.http().await.unwrap()));
+    }
+
     async fn start_range_server(
         status: StatusCode,
         content_range: Option<&'static str>,
@@ -989,7 +1043,7 @@ mod tests {
         assert!(client.auth_header.is_none());
 
         // Verify apply_auth doesn't panic and returns the builder unchanged.
-        let req = client.client.get("http://localhost:9999/v1/test");
+        let req = Client::new().get("http://localhost:9999/v1/test");
         let req = client.apply_auth(req);
         let built = req.build().unwrap();
         // No auth-related headers should be present.
@@ -1008,7 +1062,7 @@ mod tests {
             ))
         );
 
-        let req = client.client.get("http://localhost:9999/v1/test");
+        let req = Client::new().get("http://localhost:9999/v1/test");
         let req = client.apply_auth(req);
         let built = req.build().unwrap();
         assert_eq!(
@@ -1030,7 +1084,7 @@ mod tests {
             Some((AUTHORIZATION, "Bearer tok-abc123".to_string()))
         );
 
-        let req = client.client.get("http://localhost:9999/v1/test");
+        let req = Client::new().get("http://localhost:9999/v1/test");
         let req = client.apply_auth(req);
         let built = req.build().unwrap();
         assert_eq!(
@@ -1049,7 +1103,7 @@ mod tests {
         let client = client_with_auth(&CacheServiceAuth::Mtls);
         assert!(client.auth_header.is_none());
 
-        let req = client.client.get("http://localhost:9999/v1/test");
+        let req = Client::new().get("http://localhost:9999/v1/test");
         let built = client.apply_auth(req).build().unwrap();
 
         assert!(built.headers().get("x-cache-psk").is_none());

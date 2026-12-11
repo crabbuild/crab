@@ -38,13 +38,27 @@ impl IndexStatUpdate {
     fn capture(path: PathBuf, file: &std::fs::File, expected_blob: ExpectedBlob) -> Result<Self> {
         let metadata = gix::index::fs::Metadata::from_file(file)
             .map_err(|error| operation("read published file metadata", error))?;
-        let stat = gix::index::entry::Stat::from_fs(&metadata)
+        let mut stat = gix::index::entry::Stat::from_fs(&metadata)
             .map_err(|error| operation("read published file stat", error))?;
+        stat.size = git_index_size(metadata.len());
         Ok(Self {
             path,
             stat,
             expected_blob: Some(expected_blob),
         })
+    }
+}
+
+/// Git's 32-bit index size field for a file of `len` bytes.
+///
+/// Git keeps the low 32 bits, except that a non-zero multiple of 4 GiB is
+/// stored as 0x80000000 (`munge_st_size`): zero marks a racily clean entry,
+/// so a truncated size makes every status re-run the file's clean filter.
+/// CLI captures apply the same rule in `crab_staging::stream::VerifiedIndexStat`.
+fn git_index_size(len: u64) -> u32 {
+    match len as u32 {
+        0 if len != 0 => 0x8000_0000,
+        size => size,
     }
 }
 
@@ -170,6 +184,15 @@ mod tests {
         git(root, &["add", "--", "other.txt"]);
         git(root, &["commit", "--quiet", "-m", "fixture"]);
         directory
+    }
+
+    #[test]
+    fn index_size_matches_git_for_multiples_of_four_gibibytes() {
+        let four_gib = 1_u64 << 32;
+        assert_eq!(
+            [0, 1, four_gib - 1, four_gib, four_gib + 7, 3 * four_gib].map(git_index_size),
+            [0, 1, u32::MAX, 0x8000_0000, 7, 0x8000_0000]
+        );
     }
 
     #[test]

@@ -158,18 +158,20 @@ async fn default_snapshot(
     Ok(Some(op.finish(snapshot).await?))
 }
 
+/// Index the default-branch tree of the current snapshot; returns that snapshot's source token.
 pub(crate) async fn reconcile(
     server: &Server,
     repo: &Repository,
     cancel: &CancellationToken,
-) -> Result<(), Error> {
-    let git = repo.revalidate(server, cancel).await?.git;
+) -> Result<String, Error> {
+    let opened = repo.revalidate(server, cancel).await?;
+    let (git, source) = (opened.git, opened.source.source_token);
     let Some(snapshot) = default_snapshot(server, &git, cancel).await? else {
-        return Ok(());
+        return Ok(source);
     };
     let tree = snapshot.root_tree_oid();
     if server.code_indexes.get(repo.id, tree).await.is_some() {
-        return Ok(());
+        return Ok(source);
     }
     let previous = stored(repo).await?;
     let (old, etag) = match previous {
@@ -186,7 +188,7 @@ pub(crate) async fn reconcile(
     let old = match old {
         Some(old) if old.tree == tree => {
             server.code_indexes.insert(repo.id, Arc::new(old)).await;
-            return Ok(());
+            return Ok(source);
         }
         old => old,
     };
@@ -203,7 +205,7 @@ pub(crate) async fn reconcile(
             .await?
             .is_none_or(|live| live.root_tree_oid() != tree)
     {
-        return Ok(());
+        return Ok(source);
     }
     let path = repo.layout.repo_path(PATH);
     // Readers require the exact tree, and an older builder can never
@@ -217,7 +219,7 @@ pub(crate) async fn reconcile(
         Err(StorageError::StateConflict { .. }) => (),
         Err(error) => return Err(error.into()),
     }
-    Ok(())
+    Ok(source)
 }
 
 async fn build(
@@ -371,9 +373,16 @@ pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
         for repo in server.repositories.values() {
             let cancel = server.cancellation.child_token();
             let work = async {
+                // Follow snapshots that other probes verified. Probing every
+                // repository each pass costs origin LISTs even when idle.
+                let observed = repo.observed(&server, &cancel).await?.source.source_token;
+                if repo.code_index_source.lock().await.as_ref() == Some(&observed) {
+                    return Ok(());
+                }
                 let permit = server.maintenance_admission.clone().acquire_owned().await;
                 if let Ok(_permit) = permit {
-                    reconcile(&server, &repo, &cancel).await?;
+                    let reconciled = reconcile(&server, &repo, &cancel).await?;
+                    *repo.code_index_source.lock().await = Some(reconciled);
                 }
                 Ok::<_, Error>(())
             };

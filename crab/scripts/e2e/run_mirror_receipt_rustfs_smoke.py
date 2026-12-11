@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify mirror receipt recovery after publisher death and tagged compaction.
+"""Qualify mirror receipt recovery after publisher death, with fresh and tagged readers.
 
 Requires local RustFS, a candidate binary and a tagged rollback binary. Every
 mutation and injected failure targets the run's disposable repository prefix.
@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import threading
+from urllib.parse import urlsplit
 
 
 SPEC = importlib.util.spec_from_file_location(
@@ -22,6 +23,18 @@ SPEC = importlib.util.spec_from_file_location(
 )
 RUNNER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RUNNER)
+
+
+def local_rustfs_upstream(endpoint_url):
+    """Return the loopback RustFS address that fault proxies forward to.
+
+    Fault injection must stay on a disposable local store; any port works, so
+    runs can share the host with another RustFS.
+    """
+    endpoint = urlsplit(endpoint_url)
+    if endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        raise RuntimeError("this isolated qualification requires a loopback RustFS endpoint")
+    return endpoint.hostname, endpoint.port or 80
 
 
 class MarkerProxy(http.server.BaseHTTPRequestHandler):
@@ -39,7 +52,7 @@ class MarkerProxy(http.server.BaseHTTPRequestHandler):
             self.send_error(413, "qualification fixture exceeded body bound")
             return
         body = self.rfile.read(length)
-        connection = http.client.HTTPConnection("127.0.0.1", 9000, timeout=30)
+        connection = http.client.HTTPConnection(*self.server.upstream, timeout=30)
         try:
             connection.request(self.command, self.path, body=body,
                                headers=dict(self.headers.items()))
@@ -86,7 +99,9 @@ def run(smoke, proxy):
     upstream = smoke.run_root / "upstream.git"
     remote = smoke.remote_url
     prefix = f"{RUNNER.REMOTE_PREFIX}/{smoke.run_id}"
-    proxy.marker_prefix = f"/{smoke.args.bucket}/{prefix}/refs/journal/active/"
+    # A plan commits once its immutable committed-transaction marker is
+    # durable; ref finalization and the terminal receipt follow that marker.
+    proxy.marker_prefix = f"/{smoke.args.bucket}/{prefix}/v2/transactions/committed/"
     smoke.run_git(smoke.run_root, ["init", "-b", "main", str(source)])
     smoke.run_git(smoke.run_root, ["init", "--bare", str(upstream)])
     smoke.run_git(source, ["remote", "add", "origin", str(upstream)])
@@ -104,13 +119,14 @@ def run(smoke, proxy):
     smoke.run_cmd("plan exact first import",
                   [*mirror, "--check", "--write-plan", str(plan), "--json"], smoke.run_root)
     plan_id = json.loads(plan.read_text())["plan_id"]
-    journal = f"{prefix}/refs/journal/"
+    capsules = f"{prefix}/v2/"
 
     def inventory(name, suffix):
         result = smoke.run_aws(
-            ["list-objects-v2", "--bucket", smoke.args.bucket, "--prefix", journal + suffix],
+            ["list-objects-v2", "--bucket", smoke.args.bucket, "--prefix", capsules + suffix],
             name=name)
-        return [item["Key"] for item in json.loads(smoke.stdout(result)).get("Contents", [])]
+        return sorted(item["Key"].removeprefix(capsules + suffix)
+                      for item in json.loads(smoke.stdout(result)).get("Contents", []))
 
     threads = []
 
@@ -153,27 +169,43 @@ def run(smoke, proxy):
     smoke.check("caller-killed-after-exactly-one-accepted-marker",
                 interrupted["exit_code"] == -signal.SIGKILL
                 and proxy.caller_dead.is_set() and len(proxy.marker_writes) == 1)
-    plans = inventory("plan evidence before recovery", f"plans/v1/{plan_id}/")
-    smoke.check("intent-exists-without-terminal-receipt",
-                len(plans) == 1 and "/attempts/00000001.json" in plans[0])
-    active = inventory("active markers before tagged compaction", "active/")
-    smoke.check("accepted-transaction-is-active", len(active) == 1)
-    transaction = Path(active[0]).stem
+    plans = inventory("plan evidence before recovery", f"plans/{plan_id}/")
+    smoke.check("intent-exists-without-terminal-receipt", plans == ["intent.json"])
+    markers = inventory("committed markers before recovery", "transactions/committed/")
+    smoke.check("accepted-transaction-is-committed", len(markers) == 1)
+    marker = smoke.artifacts / "committed-marker.json"
+    smoke.run_aws(["get-object", "--bucket", smoke.args.bucket,
+                   "--key", f"{capsules}transactions/committed/{markers[0]}", str(marker)],
+                  name="read committed marker")
+    transaction = json.loads(marker.read_text())["transaction_id"]
 
-    clone = smoke.run_root / "tagged-clone"
+    original = (source / "readme.txt").read_bytes()
+    clone = smoke.run_root / "committed-clone"
+    smoke.run_git(smoke.run_root, ["clone", remote, str(clone)], name="clone the committed plan")
+    smoke.run_git(clone, ["fsck", "--strict", "--full"], name="committed clone strict fsck")
+    smoke.check("committed-plan-is-visible-before-its-receipt",
+                (clone / "readme.txt").read_bytes() == original)
+
+    # A release that predates the repository's root version refuses it rather
+    # than guessing; one that knows the version must serve the committed state.
+    tagged = smoke.run_root / "tagged-clone"
     try:
         smoke.install_helper_alias(smoke.rollback_crab_bin)
-        smoke.run_git(smoke.run_root, ["clone", remote, str(clone)],
-                      name="tagged v1.0.1 clone and journal compaction")
+        attempt = smoke.run_git(smoke.run_root, ["clone", remote, str(tagged)],
+                                name="tagged clone of the committed plan", check=False)
     finally:
         smoke.install_helper_alias()
-    smoke.run_git(clone, ["fsck", "--strict", "--full"], name="tagged clone strict fsck")
-    smoke.check("tagged-clone-reconstructs-original-bytes",
-                (clone / "readme.txt").read_bytes() == (source / "readme.txt").read_bytes())
-    smoke.check("tagged-compactor-removes-only-active-marker",
-                not inventory("active markers after tagged compaction", "active/")
-                and inventory("plan evidence after tagged compaction", f"plans/v1/{plan_id}/")
-                == plans)
+    served = attempt["exit_code"] == 0 and (tagged / "readme.txt").read_bytes() == original
+    if served:
+        smoke.run_git(tagged, ["fsck", "--strict", "--full"], name="tagged clone strict fsck")
+    smoke.check("tagged-reader-serves-or-refuses-the-committed-plan",
+                served or (attempt["exit_code"] != 0 and not tagged.exists()),
+                {"mode": "serve" if served else "refuse", "exit_code": attempt["exit_code"],
+                 "stderr_log": attempt["stderr_log"]})
+    smoke.check("readers-leave-plan-evidence-unchanged",
+                inventory("plan evidence after clones", f"plans/{plan_id}/") == plans
+                and inventory("committed markers after clones",
+                              "transactions/committed/") == markers)
 
     recovered = smoke.json_data(
         smoke.run_cmd("restart caller and recover the planned terminal result", apply,
@@ -190,17 +222,19 @@ def run(smoke, proxy):
                 repeated.get("transaction_id") == transaction
                 and repeated.get("already_applied") is True
                 and len(proxy.marker_writes) == 1)
-    smoke.check("one-transaction-and-one-terminal-receipt-remain",
-                len(inventory("retained transactions", "transactions/")) == 1
-                and len(inventory("retained plan objects", f"plans/v1/{plan_id}/")) == 2)
+    smoke.check("one-intent-one-receipt-and-one-commit-remain",
+                inventory("retained plan objects", f"plans/{plan_id}/")
+                == ["intent.json", "terminal.json"]
+                and inventory("retained committed markers", "transactions/committed/") == markers)
     smoke.redaction_check()
 
 
 def main():
     args = RUNNER.parse_args()
-    if args.endpoint_url != "http://127.0.0.1:9000" or args.rollback_crab_bin is None:
-        raise RuntimeError("this isolated qualification requires local RustFS and a tagged binary")
+    if args.rollback_crab_bin is None:
+        raise RuntimeError("this isolated qualification requires a tagged rollback binary")
     proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MarkerProxy)
+    proxy.upstream = local_rustfs_upstream(args.endpoint_url)
     proxy.marker_prefix = "/unarmed/"
     proxy.marker_writes = []
     proxy.armed = False

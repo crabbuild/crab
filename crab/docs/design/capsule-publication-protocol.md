@@ -791,7 +791,8 @@ preserve absent-ref results, OID misses, request order and duplicates.
 
 The existing schema-3 encoder and its expanded-work bound remain in place for
 list-based changes. Shared changes select schema 4; both readers enforce the
-same 128 MiB encoded ceiling. The retained `git/git` fixture covers 4,380 refs
+same 512 MiB encoded ceiling, which fits the 10M-object dictionary limit at
+48 bytes per object. The retained `git/git` fixture covers 4,380 refs
 and 854,492 distinct objects. Its complete transaction visibility section is
 126,570,956 bytes and round-trips every canonical OID in every ref closure.
 

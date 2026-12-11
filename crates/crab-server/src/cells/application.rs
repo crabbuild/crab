@@ -7,7 +7,10 @@ use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use super::{Address, Error, Result, catalog, directory, organization, repository};
+use super::{
+    Address, Error, Result, catalog, directory, organization, package_registry,
+    package_registry_catalog, repository,
+};
 
 mod catalog_recovery;
 mod dataset_recovery;
@@ -494,6 +497,12 @@ impl Cell for ApplicationCell {
                         create,
                         request.mutation.is_some(),
                     )?,
+                    Address::PackageRegistryCatalog => {
+                        package_registry_catalog::initialize(&transaction, create)?
+                    }
+                    Address::PackageRegistry(id) => {
+                        package_registry::initialize(&transaction, id, create)?
+                    }
                 }
                 Ok(execute(&mut transaction, &request)?)
             });
@@ -574,6 +583,14 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
                 request.operation,
                 request.input.clone(),
             )?,
+            Address::PackageRegistryCatalog => package_registry_catalog::dispatch_read(
+                context,
+                request.operation,
+                request.input.clone(),
+            )?,
+            Address::PackageRegistry(_) => {
+                package_registry::dispatch_read(context, request.operation, request.input.clone())?
+            }
         };
         return Ok(Reply {
             revision: revision(context, request.target)?,
@@ -592,6 +609,8 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
         Address::Directory => "directory_command_receipts",
         Address::Organization(_) => "organization_command_receipts",
         Address::Catalog(_) => "catalog_command_receipts",
+        Address::PackageRegistryCatalog => "package_registry_catalog_command_receipts",
+        Address::PackageRegistry(_) => "registry_command_receipts",
     };
     // Prune a bounded batch after the retry retention window so
     // receipts cannot grow forever or turn one command into an unbounded GC.
@@ -643,6 +662,16 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
             request.operation,
             request.input.clone(),
         ),
+        Address::PackageRegistryCatalog => package_registry_catalog::dispatch_mutation(
+            application,
+            request.operation,
+            request.input.clone(),
+        ),
+        Address::PackageRegistry(_) => package_registry::dispatch_mutation(
+            application,
+            request.operation,
+            request.input.clone(),
+        ),
     })?;
     let (rejected, output) = match result {
         MutationResult::Success(value) => (false, value),
@@ -674,6 +703,12 @@ fn revision(context: &Transaction<'_>, target: Address) -> Result<u64> {
             "SELECT app_revision FROM organization_identity WHERE singleton = 1"
         }
         Address::Catalog(_) => return catalog::revision(context),
+        Address::PackageRegistryCatalog => {
+            "SELECT app_revision FROM package_registry_catalog_identity WHERE singleton = 1"
+        }
+        Address::PackageRegistry(_) => {
+            "SELECT app_revision FROM registry_identity WHERE singleton = 1"
+        }
     };
     let result = context.sql(&SqlBatch {
         statements: vec![SqlStatement {
@@ -738,6 +773,20 @@ pub(crate) fn compiled(owner: Option<OwnerNode>) -> Result<Arc<dyn Application>>
         .cell(catalog::CLASS, |_, _| {
             Ok(Arc::new(ApplicationCell {
                 class: catalog::CLASS,
+                owner: None,
+            }))
+        })
+        .map_err(Error::sdk)?
+        .cell(package_registry_catalog::CLASS, |_, _| {
+            Ok(Arc::new(ApplicationCell {
+                class: package_registry_catalog::CLASS,
+                owner: None,
+            }))
+        })
+        .map_err(Error::sdk)?
+        .cell(package_registry::CLASS, |_, _| {
+            Ok(Arc::new(ApplicationCell {
+                class: package_registry::CLASS,
                 owner: None,
             }))
         })

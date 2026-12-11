@@ -15,6 +15,7 @@ mod integrity;
 mod local_disk;
 mod markdown;
 mod metrics;
+mod packages;
 mod peer;
 mod repository;
 mod resources;

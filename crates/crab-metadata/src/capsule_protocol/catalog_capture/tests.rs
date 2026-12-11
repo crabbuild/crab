@@ -89,6 +89,7 @@ async fn publication_catalog_fixture(
             ),
         )
         .unwrap();
+    catalog.insert_literal("7".repeat(40), 11).unwrap();
     let oid = "1".repeat(40);
     let transaction = CapsuleTransaction::new(
         root.record().digest(),
@@ -198,6 +199,31 @@ async fn catalog_discovery_hits_require_complete_ref_reconciliation() {
     assert!(lookup.xorbs(&["4".repeat(64)]).await.is_err());
 }
 
+#[tokio::test]
+async fn literal_evidence_hits_require_complete_ref_reconciliation() {
+    async fn evidence(
+        lookup: &PublicationCatalogLookup,
+        oid: &str,
+    ) -> Result<BTreeMap<String, u64>> {
+        load_literal_evidence_from_root(&lookup.layout, &lookup.root, &[oid.to_owned()]).await
+    }
+    let literal = "7".repeat(40);
+    let (unreconciled, _) = publication_catalog_fixture("refs/heads/other").await;
+    let (current, _) = publication_catalog_fixture("refs/heads/main").await;
+    assert_eq!(
+        (
+            evidence(&unreconciled, &"8".repeat(40)).await.unwrap(),
+            evidence(&unreconciled, &literal).await.is_err(),
+            evidence(&current, &literal).await.unwrap(),
+        ),
+        (
+            BTreeMap::new(),
+            true,
+            BTreeMap::from([(literal.clone(), 11)])
+        )
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn cancelled_publication_proof_can_retry_and_serve_concurrent_queries() {
     let (lookup, origin) = publication_catalog_fixture("refs/heads/main").await;
@@ -231,12 +257,19 @@ async fn cancelled_publication_proof_can_retry_and_serve_concurrent_queries() {
     );
 }
 
+#[derive(Clone, Copy)]
+enum Capture {
+    Complete,
+    PublicationAbsence,
+    LiteralAbsence,
+}
+
 async fn capture_reads(
     file_data_bytes: usize,
     objects_per_ref: usize,
     history_len: usize,
     delay: std::time::Duration,
-    absence_probe: bool,
+    capture: Capture,
 ) -> (usize, usize, u64, std::time::Duration) {
     let reads = Arc::new(AtomicUsize::new(0));
     let bytes = Arc::new(AtomicU64::new(0));
@@ -386,7 +419,18 @@ async fn capture_reads(
     fn send<F: std::future::Future + Send>(future: F) -> F {
         future
     }
-    if absence_probe {
+    if let Capture::LiteralAbsence = capture {
+        assert!(
+            send(load_literal_evidence_from_root(
+                &layout,
+                &root,
+                &["a".repeat(40)]
+            ))
+            .await
+            .unwrap()
+            .is_empty()
+        );
+    } else if let Capture::PublicationAbsence = capture {
         let lookup = send(load_current_publication_catalog(&layout, &root))
             .await
             .unwrap();
@@ -438,7 +482,8 @@ async fn capture_reads(
 
 #[tokio::test]
 async fn small_ref_leaf_capture_coalesces_metadata_only() {
-    let (count, observed, _, _) = capture_reads(0, 1, 1, std::time::Duration::ZERO, false).await;
+    let (count, observed, _, _) =
+        capture_reads(0, 1, 1, std::time::Duration::ZERO, Capture::Complete).await;
     assert_eq!(
         observed,
         3 * count,
@@ -448,8 +493,14 @@ async fn small_ref_leaf_capture_coalesces_metadata_only() {
 
 #[tokio::test]
 async fn large_ref_leaves_keep_payloads_cold_and_coalesce_metadata() {
-    let (count, observed, _, _) =
-        capture_reads(64 * 1024, 1, 1, std::time::Duration::ZERO, false).await;
+    let (count, observed, _, _) = capture_reads(
+        64 * 1024,
+        1,
+        1,
+        std::time::Duration::ZERO,
+        Capture::Complete,
+    )
+    .await;
     assert_eq!(
         observed,
         3 * count,
@@ -459,9 +510,10 @@ async fn large_ref_leaves_keep_payloads_cold_and_coalesce_metadata() {
 
 #[tokio::test]
 async fn catalog_capture_keeps_small_leaf_payloads_cold() {
-    let (count, _, baseline, _) = capture_reads(0, 1, 1, std::time::Duration::ZERO, false).await;
+    let (count, _, baseline, _) =
+        capture_reads(0, 1, 1, std::time::Duration::ZERO, Capture::Complete).await;
     let (_, _, with_payload, _) =
-        capture_reads(8 * 1024, 1, 1, std::time::Duration::ZERO, false).await;
+        capture_reads(8 * 1024, 1, 1, std::time::Duration::ZERO, Capture::Complete).await;
     assert!(
         with_payload <= baseline + (count * 256) as u64,
         "payload changed control traffic from {baseline} to {with_payload} bytes"
@@ -471,7 +523,7 @@ async fn catalog_capture_keeps_small_leaf_payloads_cold() {
 #[tokio::test(start_paused = true)]
 async fn leaf_proof_latency_is_bounded_by_concurrent_waves() {
     let delay = std::time::Duration::from_millis(8);
-    let (_, _, _, elapsed) = capture_reads(0, 1, 1, delay, false).await;
+    let (_, _, _, elapsed) = capture_reads(0, 1, 1, delay, Capture::Complete).await;
     assert!(
         elapsed <= delay * 16,
         "capture serialized proof reads: {elapsed:?}"
@@ -482,7 +534,7 @@ async fn leaf_proof_latency_is_bounded_by_concurrent_waves() {
 async fn paged_new_tip_proofs_follow_concurrent_capture_waves() {
     let delay = std::time::Duration::from_millis(8);
     for (objects, history) in [(4096, 1), (1, 4)] {
-        let (_, _, _, elapsed) = capture_reads(0, objects, history, delay, false).await;
+        let (_, _, _, elapsed) = capture_reads(0, objects, history, delay, Capture::Complete).await;
         assert!(
             elapsed <= delay * 16,
             "capture serialized {objects}-object/{history}-edit tip proofs: {elapsed:?}"
@@ -492,7 +544,8 @@ async fn paged_new_tip_proofs_follow_concurrent_capture_waves() {
 
 #[tokio::test]
 async fn paged_tip_capture_reuses_authenticated_inline_roots() {
-    let (count, reads, _, _) = capture_reads(0, 4096, 1, std::time::Duration::ZERO, false).await;
+    let (count, reads, _, _) =
+        capture_reads(0, 4096, 1, std::time::Duration::ZERO, Capture::Complete).await;
     assert_eq!(
         reads,
         count * 4,
@@ -502,11 +555,31 @@ async fn paged_tip_capture_reuses_authenticated_inline_roots() {
 
 #[tokio::test]
 async fn absent_publication_keys_do_not_open_visibility_pages() {
-    let (count, reads, _, _) = capture_reads(0, 4096, 1, std::time::Duration::ZERO, true).await;
+    let (count, reads, _, _) = capture_reads(
+        0,
+        4096,
+        1,
+        std::time::Duration::ZERO,
+        Capture::PublicationAbsence,
+    )
+    .await;
     assert!(
         reads <= 2 * count + 1,
         "absence probe opened visibility: {reads} reads for {count} refs"
     );
+}
+
+#[tokio::test]
+async fn absent_literal_blobs_do_not_open_visibility_pages() {
+    let (count, reads, _, _) = capture_reads(
+        0,
+        4096,
+        1,
+        std::time::Duration::ZERO,
+        Capture::LiteralAbsence,
+    )
+    .await;
+    assert_eq!(reads, 2 * count, "one head and one run control per ref");
 }
 
 #[cfg(feature = "file-index-reader")]

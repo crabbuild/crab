@@ -53,6 +53,11 @@ impl TransferAdmission {
         Self::with_ttl(store, prefix, capacity, LEASE_TTL)
     }
 
+    #[cfg(test)]
+    pub(crate) fn store(&self) -> &Store {
+        &self.store
+    }
+
     fn with_ttl(store: Store, prefix: String, capacity: usize, lease_ttl: Duration) -> Self {
         Self {
             store,

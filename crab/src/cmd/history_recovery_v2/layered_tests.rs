@@ -38,7 +38,6 @@ async fn publish_blob(
         &path,
         blake3::hash(&bytes).to_hex().as_ref(),
         LIMIT,
-        true,
     )
     .unwrap();
     let checksum = gix_hash::ObjectId::from_hex(indexed.git_sha1.as_bytes()).unwrap();

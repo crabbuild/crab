@@ -553,7 +553,7 @@ async fn publish_generated_objects(
                     Vec::<String>::new(),
                     publish::TTL,
                     &worker_cancel,
-                    |_holders, scoped| publish(scoped),
+                    |_, scoped| publish(scoped),
                 )
                 .await
             } else {

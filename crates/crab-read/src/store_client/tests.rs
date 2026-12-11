@@ -13,6 +13,8 @@ use crab_cache_store::CacheConfig;
 use crab_cache_store::CachingStore;
 use crab_storage::Store;
 use crab_xet::shard::ShardWriter;
+use xet_client::cas_types::Key;
+use xet_client::chunk_cache::{CacheRange, ChunkCache, error::ChunkCacheError};
 
 fn hash_from_seed(seed: u64) -> MerkleHash {
     MerkleHash::from([
@@ -760,6 +762,131 @@ async fn get_file_term_data_recovers_corruption_without_installing_full_xorb() {
 
     // Ordinary hydration repairs the read, not the full-xorb cache.
     assert!(!store_cache.contains(&CacheKey::Xorb(xorb.hash)).await);
+}
+
+// Identical files reconstruct the same terms at the same time. A caller that
+// arrives while the first fetch still writes its decoded range, after the
+// bounded result cache has already dropped that whole xorb, must not download it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_callers_share_one_term_download() {
+    use crab_xet::xorb::builder::{RunId, XorbBuilder};
+    use crab_xet::xorb::format::Chunk;
+
+    let mut builder = XorbBuilder::new();
+    for chunk in [&b"first chunk"[..], b"second chunk"] {
+        builder
+            .push(&Chunk::new(Bytes::copy_from_slice(chunk)), RunId(0))
+            .unwrap();
+    }
+    let xorb = builder.finalize().unwrap().pop().expect("one xorb");
+    let origin = Arc::new(crab_storage::test_support::CountingObjectStore::new(
+        Arc::new(InMemory::new()),
+    ));
+    let results = Arc::new(crab_cache_store::VerifiedXorbCache::default());
+    let cache_dir = tempfile::tempdir().expect("tempdir");
+    let caching = CachingStore::new_with_local_cache(
+        Store::new(origin.clone()),
+        CacheConfig::default(),
+        Arc::new(crab_cache::LocalCache::new(cache_dir.path().join("cache"))),
+    )
+    .expect("caching store")
+    .with_verified_xorb_cache(Arc::clone(&results), [0; 32]);
+    let router = StoreLayout::new(caching.origin().clone(), "org/test".to_owned());
+    caching
+        .origin()
+        .put(&router.xorb_path(&xorb.hash), xorb.bytes.clone())
+        .await
+        .expect("upload xorb");
+    let concurrency = AdaptiveConcurrencyController::new_fixed(
+        xet_runtime::core::XetContext::default().expect("xet context"),
+        "crab-term-flight-test",
+        2,
+    );
+    let decoded = Arc::new(GatedRanges::default());
+    let flights = Arc::new(TermFlights::default());
+    let url = xorb_url(&xorb.hash, &[ChunkRange::new(0, 2)], None);
+    let fetch = || {
+        let client = StoreClient::new(caching.clone(), router.clone(), Arc::clone(&concurrency))
+            .with_chunk_cache(decoded.clone(), String::new())
+            .with_term_flights(Arc::clone(&flights));
+        let url = url.clone();
+        tokio::spawn(async move {
+            let permit = client.acquire_download_permit().await.expect("permit");
+            client
+                .get_file_term_data(Box::new(FixedURL { url }), permit, None, None)
+                .await
+        })
+    };
+
+    let first = fetch();
+    decoded.writing.notified().await;
+    results.clear();
+    let mut second = fetch();
+    // Give the second caller time to fetch on its own before the write lands.
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(200), &mut second).await;
+    decoded.gate.close();
+
+    let first = first.await.expect("first caller").expect("first term");
+    let second = second.await.expect("second caller").expect("second term");
+    assert_eq!(first, second);
+    assert_eq!(origin.counts().full, 1);
+}
+
+type StoredRange = (ChunkRange, Vec<u32>, Vec<u8>);
+
+/// Decoded-range cache whose writes wait until the test closes the gate.
+struct GatedRanges {
+    writing: tokio::sync::Notify,
+    gate: tokio::sync::Semaphore,
+    ranges: std::sync::Mutex<Vec<StoredRange>>,
+}
+
+impl Default for GatedRanges {
+    fn default() -> Self {
+        Self {
+            writing: tokio::sync::Notify::new(),
+            gate: tokio::sync::Semaphore::new(0),
+            ranges: std::sync::Mutex::default(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ChunkCache for GatedRanges {
+    async fn get(
+        &self,
+        _: &Key,
+        range: &ChunkRange,
+    ) -> std::result::Result<Option<CacheRange>, ChunkCacheError> {
+        Ok(self
+            .ranges
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(stored, _, _)| stored == range)
+            .map(|(range, offsets, data)| CacheRange {
+                range: *range,
+                offsets: offsets.clone(),
+                data: data.clone(),
+            }))
+    }
+
+    async fn put(
+        &self,
+        _: &Key,
+        range: &ChunkRange,
+        offsets: &[u32],
+        data: &[u8],
+    ) -> std::result::Result<(), ChunkCacheError> {
+        self.writing.notify_one();
+        // A closed gate admits every write.
+        let _ = self.gate.acquire().await;
+        self.ranges
+            .lock()
+            .unwrap()
+            .push((*range, offsets.to_vec(), data.to_vec()));
+        Ok(())
+    }
 }
 
 #[derive(Default)]

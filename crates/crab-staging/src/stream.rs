@@ -414,21 +414,37 @@ pub struct VerifiedFileHash {
 
 impl VerifiedIndexStat {
     pub fn from_path_no_follow(path: &Path) -> Option<Self> {
-        let metadata = gix_index::fs::Metadata::from_path_no_follow(path).ok()?;
-        let stat = gix_index::entry::Stat::from_fs(&metadata).ok()?;
-        Some(Self {
+        Self::from_metadata(&gix_index::fs::Metadata::from_path_no_follow(path).ok()?).ok()
+    }
+
+    pub fn from_file(file: &std::fs::File) -> Option<Self> {
+        Self::from_metadata(&gix_index::fs::Metadata::from_file(file).ok()?).ok()
+    }
+
+    /// Capture stat fields exactly as Git records them in its index.
+    ///
+    /// Returns an error when a file time cannot be represented in the index.
+    pub fn from_metadata(
+        metadata: &gix_index::fs::Metadata,
+    ) -> std::result::Result<Self, std::time::SystemTimeError> {
+        let mut stat = gix_index::entry::Stat::from_fs(metadata)?;
+        stat.size = git_index_size(metadata.len());
+        Ok(Self {
             stat,
             len: metadata.len(),
         })
     }
+}
 
-    pub fn from_file(file: &std::fs::File) -> Option<Self> {
-        let metadata = gix_index::fs::Metadata::from_file(file).ok()?;
-        let stat = gix_index::entry::Stat::from_fs(&metadata).ok()?;
-        Some(Self {
-            stat,
-            len: metadata.len(),
-        })
+/// Git's 32-bit index size field for a file of `len` bytes.
+///
+/// Git keeps the low 32 bits, except that a non-zero multiple of 4 GiB is
+/// stored as 0x80000000 (`munge_st_size`): zero marks a racily clean entry,
+/// so a truncated size makes every status re-run the file's clean filter.
+fn git_index_size(len: u64) -> u32 {
+    match len as u32 {
+        0 if len != 0 => 0x8000_0000,
+        size => size,
     }
 }
 
@@ -1919,6 +1935,15 @@ mod tests {
     use super::*;
     use crab_xet::xorb::builder::{CompressionPolicy, FixedCompression};
     use crab_xet::xorb::format::CompressionScheme;
+
+    #[test]
+    fn index_size_matches_git_for_multiples_of_four_gibibytes() {
+        let four_gib = 1_u64 << 32;
+        assert_eq!(
+            [0, 1, four_gib - 1, four_gib, four_gib + 7, 3 * four_gib].map(git_index_size),
+            [0, 1, u32::MAX, 0x8000_0000, 7, 0x8000_0000]
+        );
+    }
 
     struct BatchRemoteLookup {
         first_only: bool,

@@ -582,7 +582,6 @@ mod tests {
             &source,
             &pack_id,
             0,
-            true,
         )?;
         let mut locations = crab_git::pack_locator::PackLocationIter::open(
             &installed.idx_path,

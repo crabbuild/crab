@@ -19,22 +19,59 @@ async fn discover_head(server: &Server, repo: &Repository) {
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
     let window = async {
-        let data = open(server, repo, None, &cancel).await?;
+        // Follow snapshots that other probes verified. Probing every
+        // repository each pass costs origin LISTs even when idle.
+        let observed = repo.observed(server, &cancel).await?.source.source_token;
+        if repo.dataset_source.lock().await.as_ref() == Some(&observed) {
+            return Ok(());
+        }
+        let data = match open(server, repo, None, &cancel).await {
+            Ok(data) => data,
+            Err(problem) if without_manifest(&problem) => {
+                *repo.dataset_source.lock().await = Some(observed);
+                return Ok(());
+            }
+            Err(problem) => return Err(problem),
+        };
         data.operation.finish(Ok(())).await?;
         for split in data.manifest.splits().filter(|split| split.viewer) {
             let key = Key::new(repo, data.snapshot.commit_oid(), &split);
             if observe(server, repo, &key).await?.is_none() {
                 if !admit(server, repo, &key).await? {
-                    break;
+                    // Admission is full; retry this source on a later pass.
+                    return Ok(());
                 }
                 server.dataset_indexes.wake();
             }
         }
+        // `open` may have probed a newer snapshot; recording the older token
+        // only makes the next pass check that snapshot once more.
+        *repo.dataset_source.lock().await = Some(observed);
         Ok::<_, Problem>(())
     };
     tokio::select! {
         () = cancel.cancelled() => {},
         _ = tokio::time::timeout(DEADLINE, window) => {},
+    }
+}
+
+/// Whether the default branch has no usable manifest, which only a new source can change.
+fn without_manifest(problem: &Problem) -> bool {
+    use crab_remote_git::{Error, RevisionError};
+    match problem {
+        Problem::Manifest(_) => true,
+        Problem::Api(error) => matches!(
+            **error,
+            ApiError::Remote(
+                Error::EmptyRepository
+                    | Error::PathNotFound
+                    | Error::EntryNotBlob { .. }
+                    | Error::Revision {
+                        reason: RevisionError::NotFound
+                    }
+            )
+        ),
+        _ => false,
     }
 }
 

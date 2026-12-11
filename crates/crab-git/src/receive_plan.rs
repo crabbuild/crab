@@ -21,6 +21,7 @@ mod changed_paths;
 mod visibility;
 pub use visibility::{
     CommitObserver, RefVisibility, VisibilitySource, plan_visibility, plan_visibility_with_commits,
+    received_frontier,
 };
 
 /// One exact ref comparison and replacement; `None` represents absence/deletion.
@@ -169,6 +170,17 @@ pub enum ReceivePlanError {
     Limit(&'static str),
     #[error("receive validation cancelled")]
     Cancelled,
+}
+
+/// Apply the object rules receive and import share to one identity-verified object.
+///
+/// Every publisher applies these rules before an object becomes visible; Git's
+/// own fsck severities differ. Returns a blob's pointer classification and
+/// `NotAPointer` for other kinds.
+pub fn check_object(oid: ObjectId, kind: Kind, data: &[u8]) -> Result<PointerKind> {
+    crate::object_check::inspect(kind, data, false)
+        .map(|structure| structure.pointer)
+        .map_err(|violation| ReceivePlanError::violation(oid, violation))
 }
 
 impl ReceivePlanError {

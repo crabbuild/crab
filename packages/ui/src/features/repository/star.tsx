@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { StarIcon } from "lucide-react";
+import { AlertCircleIcon, RotateCwIcon, StarIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useMutation } from "@/components/discussion/mutations";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
@@ -26,7 +26,7 @@ export function RepositoryStar({
   const current = saved ?? stars.data;
   const error = mutation.error ?? stars.error;
   return (
-    <div className="flex flex-col items-end gap-1">
+    <>
       <Button
         variant="outline"
         size="sm"
@@ -58,25 +58,35 @@ export function RepositoryStar({
         {current && <span className="tabular-nums">{current.count}</span>}
       </Button>
       {error && (
-        <div className="flex max-w-64 flex-col items-end gap-1 text-xs">
-          <p role="alert" className="m-0 text-destructive">
-            {error}
-          </p>
-          {(stars.error || mutation.conflict) && (
-            <Button
-              variant="outline"
-              size="xs"
-              onClick={() => {
-                setSaved(undefined);
-                mutation.reset();
-                stars.retry();
-              }}
-            >
-              Reload stars
-            </Button>
-          )}
+        <div className="order-last flex basis-full justify-end">
+          <div className="inline-flex max-w-full flex-wrap items-center justify-end gap-x-2.5 gap-y-1.5 rounded-md border border-destructive-border bg-destructive-muted/70 px-2.5 py-1.5 text-xs text-destructive-muted-foreground">
+            <span className="inline-flex min-w-0 items-center gap-1.5">
+              <AlertCircleIcon
+                className="size-3.5 shrink-0 text-destructive"
+                aria-hidden="true"
+              />
+              <p role="alert" className="m-0 leading-snug text-pretty">
+                {error}
+              </p>
+            </span>
+            {(stars.error || mutation.conflict) && (
+              <Button
+                variant="outline"
+                size="xs"
+                className="bg-background/80 hover:bg-background"
+                onClick={() => {
+                  setSaved(undefined);
+                  mutation.reset();
+                  stars.retry();
+                }}
+              >
+                <RotateCwIcon data-icon="inline-start" aria-hidden="true" />
+                Reload stars
+              </Button>
+            )}
+          </div>
         </div>
       )}
-    </div>
+    </>
   );
 }

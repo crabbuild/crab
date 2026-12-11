@@ -246,6 +246,7 @@ async fn deep_pull_commit_pages_match_git_and_render_in_the_browser() {
             Arc::clone(&h.server.runtime),
             h.server.options,
             2 * 1024 * 1024 * 1024,
+            None,
             &h.server.cancellation,
         )
         .await

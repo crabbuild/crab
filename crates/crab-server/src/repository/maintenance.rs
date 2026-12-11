@@ -70,6 +70,7 @@ pub(crate) struct ProjectionContext {
     pub(crate) identity: RepositoryIdentity,
     pub(crate) runtime: Arc<RemoteGitRuntime>,
     pub(crate) options: RepositoryOptions,
+    pub(crate) probes: crate::repository::BrowseProbes,
 }
 
 pub(crate) async fn run(
@@ -97,12 +98,19 @@ pub(crate) async fn run(
             && !cancel.is_cancelled()
             && let Some(projection) = projection
         {
+            // This process's readers see the page now; other replicas within
+            // their probe window.
+            let published = || projection.probes.invalidate();
             let indexed = crab_remote::browse_indexes::ensure(
                 &layout,
                 &projection.identity,
                 Arc::clone(&projection.runtime),
                 projection.options,
                 CHECKPOINT_BYTES,
+                Some(crab_remote::browse_indexes::FirstPage {
+                    limit: crate::repository::FIRST_PAGE_ENTRIES,
+                    published: &published,
+                }),
                 &cancel,
             )
             .await;

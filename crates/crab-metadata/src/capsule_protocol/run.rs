@@ -990,9 +990,12 @@ impl CapsuleControl {
             .offset()
             .checked_add(range.length())
             .ok_or_else(|| corrupt("catalog materialization range overflows"))?;
-        let bytes = store.range_get(path, range.offset()..end).await?;
-        verify_control_section(Some(range), Some(&bytes), "catalog")?;
-        PointerCatalog::decode_delta(&bytes).map(Some)
+        store
+            .read_retained(path, range.offset()..end, |bytes| async move {
+                verify_control_section(Some(range), Some(&bytes), "catalog")?;
+                PointerCatalog::decode_delta(&bytes).map(Some)
+            })
+            .await
     }
 
     /// Report the presence of an authenticated catalog delta without loading its body.

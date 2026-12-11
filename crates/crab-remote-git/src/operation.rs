@@ -1,3 +1,5 @@
+mod tree_prefetch;
+
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -942,7 +944,8 @@ impl OperationContext {
         Ok(self.read_commit_shared(oid).await?.value.clone())
     }
 
-    pub(crate) async fn read_commits(&self, oids: &[gix_hash::ObjectId]) -> Result<Vec<Commit>> {
+    /// Read verified commit objects in request order. The caller authorizes the selected OIDs.
+    pub async fn read_commits(&self, oids: &[gix_hash::ObjectId]) -> Result<Vec<Commit>> {
         let shared = self.read_commits_shared(oids).await?;
         let mut commits = Vec::new();
         commits
@@ -1324,38 +1327,6 @@ impl OperationContext {
             .await?;
         self.check_read_authority().await?;
         Ok(objects)
-    }
-
-    pub(crate) async fn read_packed_entries(
-        &self,
-        oids: &[gix_hash::ObjectId],
-    ) -> Result<Vec<RemoteGitPackedEntry>> {
-        check_cancelled(&self.cancellation)?;
-        self.budget
-            .charge(BudgetDimension::LogicalObjects, oids.len() as u64)
-            .await?;
-        let reader = self.state.reader.as_ref().ok_or(Error::EmptyRepository)?;
-        let session = self
-            .session
-            .as_ref()
-            .and_then(TrackedLocatorSession::session)
-            .ok_or(Error::InternalInvariant {
-                invariant: "non-empty operation has no locator session",
-            })?;
-        reader
-            .read_packed_many_with_session(
-                session,
-                oids,
-                batch_concurrency(
-                    self.state.runtime.options(),
-                    self.state.options.object_limits(),
-                    self.limits,
-                ),
-                &self.budget,
-                &self.cancellation,
-            )
-            .instrument(self.span.clone())
-            .await
     }
 
     pub(crate) async fn materialize_packed_entries(

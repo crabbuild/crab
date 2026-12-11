@@ -313,6 +313,7 @@ async fn indexed_reads_outlive_the_opening_admission() {
         runtime.clone(),
         Default::default(),
         16 * 1024 * 1024,
+        None,
         &tokio_util::sync::CancellationToken::new(),
     )
     .await

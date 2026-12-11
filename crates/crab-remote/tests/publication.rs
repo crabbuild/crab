@@ -2,7 +2,7 @@
 
 use std::{fmt, sync::Arc, time::Duration};
 
-use crab_coordination::{CoordinationError, GcFenceLease, PushLock};
+use crab_coordination::{CoordinationError, GcFenceLease, PublicationPin, PushLock};
 use crab_remote::publication::{Error, with_internal_lease, with_leases, with_plan};
 use crab_storage::{Store, StoreLayout};
 use futures_util::stream::{BoxStream, StreamExt};
@@ -249,7 +249,7 @@ async fn namespace_conflict_rejects_batch() {
         names.map(str::to_owned),
         Duration::from_secs(60),
         &CancellationToken::new(),
-        |holders, cancel| async move {
+        |_, cancel| async move {
             let snapshot =
                 crab_metadata::manifest_store::read_repository_snapshot(store, layout).await?;
             let edits = names
@@ -259,7 +259,7 @@ async fn namespace_conflict_rejects_batch() {
                     old_oid: None,
                     new_oid: Some("b".repeat(40)),
                     peeled_oid: None,
-                    lock_holder: holders.get(name).cloned(),
+                    lock_holder: None,
                     visibility_evidence_hash: None,
                 })
                 .collect();
@@ -310,7 +310,7 @@ async fn compaction_and_gc_preserve_receipt_proof() {
             [name.to_owned()],
             ttl,
             &cancel,
-            |holders, cancel| async move {
+            |_, cancel| async move {
                 let snapshot =
                     crab_metadata::manifest_store::read_repository_snapshot(store, layout).await?;
                 let committed = crab_write::journal::commit_edits(
@@ -322,7 +322,7 @@ async fn compaction_and_gc_preserve_receipt_proof() {
                         old_oid: None,
                         new_oid: Some("d".repeat(40)),
                         peeled_oid: None,
-                        lock_holder: holders.get(name).cloned(),
+                        lock_holder: None,
                         visibility_evidence_hash: None,
                     }],
                     None,
@@ -354,7 +354,7 @@ async fn compaction_and_gc_preserve_receipt_proof() {
         [name.to_owned()],
         ttl,
         &cancel,
-        |holders, cancel| async move {
+        |_, cancel| async move {
             let snapshot =
                 crab_metadata::manifest_store::read_repository_snapshot(store, layout).await?;
             crab_write::journal::commit_edits(
@@ -366,7 +366,7 @@ async fn compaction_and_gc_preserve_receipt_proof() {
                     old_oid: Some("d".repeat(40)),
                     new_oid: Some("e".repeat(40)),
                     peeled_oid: None,
-                    lock_holder: holders.get(name).cloned(),
+                    lock_holder: None,
                     visibility_evidence_hash: None,
                 }],
                 None,
@@ -566,7 +566,7 @@ async fn concurrent_same_plan_commits_once() {
             [name.to_owned()],
             ttl,
             &cancel,
-            |holders, cancel| async move {
+            |_, cancel| async move {
                 let snapshot = manifest_store::read_repository_snapshot(store, layout).await?;
                 let committed = crab_write::journal::commit_edits(
                     store,
@@ -577,7 +577,7 @@ async fn concurrent_same_plan_commits_once() {
                         old_oid: None,
                         new_oid: Some("b".repeat(40)),
                         peeled_oid: None,
-                        lock_holder: holders.get(name).cloned(),
+                        lock_holder: None,
                         visibility_evidence_hash: None,
                     }],
                     None,
@@ -821,11 +821,10 @@ async fn publication_excludes_competing_writers_and_gc_then_drains() {
         ["refs/heads/main".to_owned()],
         Duration::from_secs(60),
         &CancellationToken::new(),
-        |holders, _| {
+        |_, _| {
             let store = &store;
             let layout = &layout;
             async move {
-                assert!(holders.contains_key("refs/heads/main"));
                 assert!(matches!(
                     PushLock::acquire_ref(
                         store.inner(),
@@ -849,6 +848,80 @@ async fn publication_excludes_competing_writers_and_gc_then_drains() {
     )
     .await;
     assert_eq!(result.unwrap(), "committed");
+    assert_released(&store, &layout).await;
+}
+
+fn decision_pin() -> PublicationPin {
+    PublicationPin {
+        repository: "0195d7c0-0000-7000-8000-000000000001".parse().unwrap(),
+        epoch: 1,
+        attempt: "0195d7c0-0000-7000-8000-000000000002".parse().unwrap(),
+    }
+}
+
+async fn retire(store: &Store, layout: &StoreLayout<Store>, pin: PublicationPin) {
+    for domain in [layout.repo_prefix(), layout.global_prefix()] {
+        pin.retire(store.inner(), domain).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lent_writer_pin_outlives_failed_or_cancelled_scope_admission() {
+    type TestError = Box<dyn std::error::Error + Send + Sync>;
+    for cancelled in [false, true] {
+        let (store, layout) = fixture();
+        let parent = CancellationToken::new();
+        let result: Result<(), TestError> = with_leases(
+            &store,
+            &layout,
+            ["refs/heads/main".to_owned()],
+            Duration::from_secs(60),
+            &parent,
+            |writers, cancel| {
+                let parent = parent.clone();
+                async move {
+                    writers.pin_publication(decision_pin()).await?;
+                    if !cancelled {
+                        return Err("decision rejected".into());
+                    }
+                    parent.cancel();
+                    cancel.cancelled().await;
+                    Err(Error::Cancelled.into())
+                }
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        // The scope drained its writer claims; only the unresolved decision's
+        // pin still holds GC until recovery retires it.
+        for domain in [layout.global_prefix(), layout.repo_prefix()] {
+            assert!(matches!(
+                GcFenceLease::acquire_sweep(store.inner(), domain, Duration::from_secs(60)).await,
+                Err(CoordinationError::Configuration { .. })
+            ));
+        }
+        retire(&store, &layout, decision_pin()).await;
+        assert_released(&store, &layout).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lent_writers_cannot_pin_after_their_scope_releases() {
+    let (store, layout) = fixture();
+    let leaked: Result<_, Error> = with_leases(
+        &store,
+        &layout,
+        ["refs/heads/main".to_owned()],
+        Duration::from_secs(60),
+        &CancellationToken::new(),
+        |writers, _| async move { Ok(writers) },
+    )
+    .await;
+    assert!(matches!(
+        leaked.unwrap().pin_publication(decision_pin()).await,
+        Err(Error::Coordination(CoordinationError::GcFenceLost { .. }))
+    ));
+    retire(&store, &layout, decision_pin()).await;
     assert_released(&store, &layout).await;
 }
 

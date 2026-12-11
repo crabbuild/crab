@@ -1,0 +1,571 @@
+use std::sync::Arc;
+
+use axum::{
+    Json,
+    body::Body,
+    extract::{Path, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use bytes::Bytes;
+use serde_json::{Map, Value, json};
+
+use super::{
+    CommitAssetParams, ProtocolAction, ProtocolError, authorize_protocol, public_base_url,
+    stage_and_commit_asset, stream_blob_response,
+};
+use crate::{
+    cells::{
+        Address,
+        package_registry::artifacts::{
+            DeletePackageTag, DeletePackageTagInput, ListActivePackageVersions, PackageDetail,
+            ResolvePackageAsset, ResolvePackageAssetInput, SetPackageTag, SetPackageTagInput,
+        },
+    },
+    packages::{ECOSYSTEM_NPM, cell_identity, cells},
+    server::Server,
+};
+
+const MAX_NPM_PUBLISH_BYTES: usize = 128 * 1024 * 1024;
+const NPM_ABBREVIATED_ACCEPT: &str = "application/vnd.npm.install-v1+json";
+
+pub(super) async fn root() -> Result<Response, ProtocolError> {
+    Err(ProtocolError::not_found("missing npm package path"))
+}
+
+pub(super) async fn dispatch(
+    State(server): State<Arc<Server>>,
+    Path((owner, registry, tail)): Path<(String, String, String)>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, ProtocolError> {
+    let trimmed = tail.trim_start_matches('/');
+    if trimmed == "-/whoami" {
+        if method != Method::GET {
+            return Err(ProtocolError::method_not_allowed());
+        }
+        let auth = authorize_protocol(
+            &server,
+            &headers,
+            &owner,
+            &registry,
+            ECOSYSTEM_NPM,
+            ProtocolAction::Read,
+        )
+        .await?;
+        return Ok(Json(json!({ "username": auth.actor })).into_response());
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("-/package/")
+        && let Some((raw_pkg, after)) = rest.split_once("/dist-tags")
+    {
+        let package = normalize_npm_name(raw_pkg)?;
+        if after.is_empty() {
+            if method != Method::GET {
+                return Err(ProtocolError::method_not_allowed());
+            }
+            let auth = authorize_protocol(
+                &server,
+                &headers,
+                &owner,
+                &registry,
+                ECOSYSTEM_NPM,
+                ProtocolAction::Read,
+            )
+            .await?;
+            let detail = load_npm_detail(&server, auth.registry.id, &package).await?;
+            let tags: Map<String, Value> = detail
+                .map(|d| {
+                    d.tags
+                        .into_iter()
+                        .map(|t| (t.tag, Value::String(t.version)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Ok(Json(Value::Object(tags)).into_response());
+        }
+        if let Some(tag) = after.strip_prefix('/')
+            && !tag.is_empty()
+        {
+            return handle_dist_tag(
+                &server, &headers, &owner, &registry, &package, tag, method, body,
+            )
+            .await;
+        }
+    }
+
+    if let Some((raw_pkg, filename)) = trimmed.rsplit_once("/-/") {
+        let package = normalize_npm_name(raw_pkg)?;
+        if filename.is_empty() || filename.contains('/') || filename == ".." || filename == "." {
+            return Err(ProtocolError::bad_request("invalid npm tarball filename"));
+        }
+        if !matches!(method, Method::GET | Method::HEAD) {
+            return Err(ProtocolError::method_not_allowed());
+        }
+        let auth = authorize_protocol(
+            &server,
+            &headers,
+            &owner,
+            &registry,
+            ECOSYSTEM_NPM,
+            ProtocolAction::Read,
+        )
+        .await?;
+        let Some(resolved) = cells(&server)
+            .map_err(ProtocolError::from)?
+            .query::<ResolvePackageAsset>(
+                Address::PackageRegistry(auth.registry.id),
+                None,
+                ResolvePackageAssetInput {
+                    package,
+                    version: None,
+                    filename: filename.to_owned(),
+                },
+            )
+            .await?
+            .output
+        else {
+            return Err(ProtocolError::not_found("npm tarball not found"));
+        };
+        return stream_blob_response(
+            &server,
+            &auth.registry,
+            &resolved.blob,
+            &resolved.asset.media_type,
+            &headers,
+            method == Method::HEAD,
+        )
+        .await;
+    }
+
+    let package = normalize_npm_name(trimmed)?;
+    match method {
+        Method::GET | Method::HEAD => {
+            let auth = authorize_protocol(
+                &server,
+                &headers,
+                &owner,
+                &registry,
+                ECOSYSTEM_NPM,
+                ProtocolAction::Read,
+            )
+            .await?;
+            let Some(detail) = load_npm_detail(&server, auth.registry.id, &package).await? else {
+                return Err(ProtocolError::not_found("npm package not found"));
+            };
+            let abbreviated = headers
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|accept| accept.contains(NPM_ABBREVIATED_ACCEPT));
+            let base = public_base_url(&headers, &server);
+            let doc = build_packument(&base, &owner, &registry, &detail, abbreviated);
+            let body_bytes = serde_json::to_vec(&doc)
+                .map_err(|_| ProtocolError::unavailable("failed to encode packument"))?;
+            let mut resp = if method == Method::HEAD {
+                StatusCode::OK.into_response()
+            } else {
+                (StatusCode::OK, body_bytes.clone()).into_response()
+            };
+            let ct = if abbreviated {
+                "application/vnd.npm.install-v1+json"
+            } else {
+                "application/json"
+            };
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+            if let Ok(len) = HeaderValue::from_str(&body_bytes.len().to_string()) {
+                resp.headers_mut().insert(header::CONTENT_LENGTH, len);
+            }
+            Ok(resp)
+        }
+        Method::PUT => {
+            handle_npm_publish(&server, &headers, &owner, &registry, &package, body).await
+        }
+        _ => Err(ProtocolError::method_not_allowed()),
+    }
+}
+
+async fn handle_dist_tag(
+    server: &Server,
+    headers: &HeaderMap,
+    owner: &str,
+    registry: &str,
+    package: &str,
+    tag: &str,
+    method: Method,
+    body: Body,
+) -> Result<Response, ProtocolError> {
+    match method {
+        Method::PUT => {
+            let auth = authorize_protocol(
+                server,
+                headers,
+                owner,
+                registry,
+                ECOSYSTEM_NPM,
+                ProtocolAction::Write,
+            )
+            .await?;
+            let raw = axum::body::to_bytes(body, 16 * 1024)
+                .await
+                .map_err(|_| ProtocolError::bad_request("invalid dist-tag payload"))?;
+            let target_version: String = serde_json::from_slice(&raw).map_err(|_| {
+                ProtocolError::bad_request("dist-tag body must be a JSON version string")
+            })?;
+            let outcome = cells(server)
+                .map_err(ProtocolError::from)?
+                .command::<SetPackageTag>(
+                    Address::PackageRegistry(auth.registry.id),
+                    cell_identity().map_err(ProtocolError::from)?,
+                    SetPackageTagInput {
+                        package: package.to_owned(),
+                        tag: tag.to_owned(),
+                        target_version,
+                        expected_revision: None,
+                        actor: auth.actor,
+                    },
+                )
+                .await?
+                .output;
+            match outcome {
+                crate::cells::package_registry::artifacts::SetPackageTagOutcome::Updated {
+                    ..
+                } => Ok(Json(json!({ "ok": true })).into_response()),
+                crate::cells::package_registry::artifacts::SetPackageTagOutcome::TargetNotFound => {
+                    Err(ProtocolError::not_found("target package version not found"))
+                }
+                crate::cells::package_registry::artifacts::SetPackageTagOutcome::Conflict {
+                    ..
+                } => Err(ProtocolError::conflict("dist-tag revision conflict")),
+            }
+        }
+        Method::DELETE => {
+            let auth = authorize_protocol(
+                server,
+                headers,
+                owner,
+                registry,
+                ECOSYSTEM_NPM,
+                ProtocolAction::Delete,
+            )
+            .await?;
+            cells(server)
+                .map_err(ProtocolError::from)?
+                .command::<DeletePackageTag>(
+                    Address::PackageRegistry(auth.registry.id),
+                    cell_identity().map_err(ProtocolError::from)?,
+                    DeletePackageTagInput {
+                        package: package.to_owned(),
+                        tag: tag.to_owned(),
+                        actor: auth.actor,
+                    },
+                )
+                .await?;
+            Ok(Json(json!({ "ok": true })).into_response())
+        }
+        _ => Err(ProtocolError::method_not_allowed()),
+    }
+}
+
+async fn handle_npm_publish(
+    server: &Server,
+    headers: &HeaderMap,
+    owner: &str,
+    registry: &str,
+    package: &str,
+    body: Body,
+) -> Result<Response, ProtocolError> {
+    let auth = authorize_protocol(
+        server,
+        headers,
+        owner,
+        registry,
+        ECOSYSTEM_NPM,
+        ProtocolAction::Write,
+    )
+    .await?;
+    let raw = axum::body::to_bytes(body, MAX_NPM_PUBLISH_BYTES)
+        .await
+        .map_err(|_| ProtocolError::bad_request("npm publish payload exceeds limit"))?;
+    let payload: Value = serde_json::from_slice(&raw)
+        .map_err(|_| ProtocolError::bad_request("invalid npm publish JSON"))?;
+
+    let versions = payload
+        .get("versions")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ProtocolError::bad_request("missing npm versions map"))?;
+    let attachments = payload
+        .get("_attachments")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ProtocolError::bad_request("missing npm _attachments map"))?;
+
+    let dist_tags = payload
+        .get("dist-tags")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let (attachment_name, attachment_obj) = attachments
+        .iter()
+        .next()
+        .ok_or_else(|| ProtocolError::bad_request("no tarball in _attachments"))?;
+    let filename = attachment_name
+        .rsplit('/')
+        .next()
+        .unwrap_or(attachment_name)
+        .to_owned();
+    let encoded_data = attachment_obj
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ProtocolError::bad_request("attachment missing base64 data"))?;
+    let decoded_tarball = STANDARD
+        .decode(encoded_data)
+        .map_err(|_| ProtocolError::bad_request("invalid base64 tarball data"))?;
+
+    let (version_key, ver_meta) = versions
+        .iter()
+        .next()
+        .ok_or_else(|| ProtocolError::bad_request("versions map cannot be empty"))?;
+    let version = ver_meta
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or(version_key)
+        .to_owned();
+    let display_name = ver_meta
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(package)
+        .to_owned();
+
+    let tags: Vec<String> = dist_tags
+        .iter()
+        .filter(|(_, val)| val.as_str() == Some(version.as_str()))
+        .map(|(k, _)| k.clone())
+        .collect();
+
+    let summary = ver_meta
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let license = ver_meta
+        .get("license")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let author = ver_meta.get("author").and_then(|a| {
+        a.as_str()
+            .map(ToOwned::to_owned)
+            .or_else(|| a.get("name").and_then(Value::as_str).map(ToOwned::to_owned))
+    });
+    let homepage = ver_meta
+        .get("homepage")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let description = payload
+        .get("readme")
+        .and_then(Value::as_str)
+        .filter(|r| !r.is_empty())
+        .unwrap_or(&summary)
+        .to_owned();
+
+    let mut clean_meta = ver_meta.clone();
+    if let Some(obj) = clean_meta.as_object_mut() {
+        obj.remove("dist");
+    }
+
+    stage_and_commit_asset(
+        server,
+        &auth,
+        Bytes::from(decoded_tarball),
+        CommitAssetParams {
+            package: package.to_owned(),
+            display_name,
+            version,
+            summary,
+            description,
+            license,
+            author,
+            homepage,
+            metadata_json: Some(clean_meta.to_string()),
+            filename,
+            media_type: "application/gzip".to_owned(),
+            asset_metadata_json: None,
+            tags,
+            allow_multi_asset: false,
+        },
+    )
+    .await?;
+
+    Ok((StatusCode::CREATED, Json(json!({ "ok": true }))).into_response())
+}
+
+async fn load_npm_detail(
+    server: &Server,
+    registry_id: uuid::Uuid,
+    package: &str,
+) -> Result<Option<PackageDetail>, ProtocolError> {
+    Ok(cells(server)
+        .map_err(ProtocolError::from)?
+        .query::<ListActivePackageVersions>(
+            Address::PackageRegistry(registry_id),
+            None,
+            package.to_owned(),
+        )
+        .await?
+        .output)
+}
+
+fn build_packument(
+    base_url: &str,
+    owner: &str,
+    registry: &str,
+    detail: &PackageDetail,
+    abbreviated: bool,
+) -> Value {
+    let mut dist_tags = Map::new();
+    for tag in &detail.tags {
+        dist_tags.insert(tag.tag.clone(), Value::String(tag.version.clone()));
+    }
+    if !dist_tags.contains_key("latest")
+        && let Some(first) = detail.versions.first()
+    {
+        dist_tags.insert(
+            "latest".to_owned(),
+            Value::String(first.record.version.clone()),
+        );
+    }
+
+    let mut versions_map = Map::new();
+    let mut time_map = Map::new();
+    let encoded_pkg = detail.package.replace('/', "%2F");
+
+    for ver in &detail.versions {
+        let mut ver_obj: Map<String, Value> = ver
+            .record
+            .metadata_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Map<String, Value>>(raw).ok())
+            .unwrap_or_default();
+
+        ver_obj.insert("name".into(), Value::String(detail.package.clone()));
+        ver_obj.insert("version".into(), Value::String(ver.record.version.clone()));
+        if ver.record.yanked {
+            let reason = ver
+                .record
+                .yank_reason
+                .clone()
+                .unwrap_or_else(|| "This version has been deprecated".to_owned());
+            ver_obj.insert("deprecated".into(), Value::String(reason));
+        }
+
+        if let Some(asset) = ver.assets.first() {
+            let tarball = format!(
+                "{base_url}/pkg/{owner}/{registry}/npm/{encoded_pkg}/-/{}",
+                asset.filename
+            );
+            let mut dist = Map::new();
+            dist.insert("tarball".into(), Value::String(tarball));
+            if let Some(shasum) = &asset.sha1 {
+                dist.insert("shasum".into(), Value::String(shasum.clone()));
+            }
+            if let Some(sri) = &asset.sha512_sri {
+                dist.insert("integrity".into(), Value::String(sri.clone()));
+            }
+            ver_obj.insert("dist".into(), Value::Object(dist));
+        }
+
+        if abbreviated {
+            let mut mini = Map::new();
+            for key in [
+                "name",
+                "version",
+                "dependencies",
+                "devDependencies",
+                "optionalDependencies",
+                "peerDependencies",
+                "bin",
+                "directories",
+                "engines",
+                "dist",
+                "deprecated",
+                "os",
+                "cpu",
+            ] {
+                if let Some(v) = ver_obj.get(key) {
+                    mini.insert(key.to_owned(), v.clone());
+                }
+            }
+            versions_map.insert(ver.record.version.clone(), Value::Object(mini));
+        } else {
+            versions_map.insert(ver.record.version.clone(), Value::Object(ver_obj));
+        }
+
+        time_map.insert(
+            ver.record.version.clone(),
+            Value::String(ver.record.created_at_ms.to_string()),
+        );
+    }
+
+    if abbreviated {
+        json!({
+            "name": detail.package,
+            "dist-tags": dist_tags,
+            "versions": versions_map,
+        })
+    } else {
+        let readme = detail
+            .versions
+            .first()
+            .map(|v| v.record.description.clone())
+            .unwrap_or_default();
+        json!({
+            "_id": detail.package,
+            "name": detail.package,
+            "dist-tags": dist_tags,
+            "versions": versions_map,
+            "time": time_map,
+            "readme": readme,
+        })
+    }
+}
+
+pub(crate) fn normalize_npm_name(raw: &str) -> Result<String, ProtocolError> {
+    let decoded = urlencoding::decode(raw)
+        .map_err(|_| ProtocolError::bad_request("invalid npm package URL encoding"))?;
+    let trimmed = decoded.trim().trim_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 214 || trimmed.contains("..") {
+        return Err(ProtocolError::bad_request("invalid npm package name"));
+    }
+    if let Some(rest) = trimmed.strip_prefix('@') {
+        let Some((scope, pkg)) = rest.split_once('/') else {
+            return Err(ProtocolError::bad_request(
+                "scoped npm name must be @scope/name",
+            ));
+        };
+        if !valid_npm_part(scope) || !valid_npm_part(pkg) {
+            return Err(ProtocolError::bad_request(
+                "invalid scoped npm package name",
+            ));
+        }
+        return Ok(format!(
+            "@{}/{}",
+            scope.to_ascii_lowercase(),
+            pkg.to_ascii_lowercase()
+        ));
+    }
+    if !valid_npm_part(trimmed) {
+        return Err(ProtocolError::bad_request("invalid npm package name"));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+fn valid_npm_part(part: &str) -> bool {
+    !part.is_empty()
+        && !part.starts_with('.')
+        && !part.starts_with('_')
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}

@@ -30,6 +30,7 @@ mod members;
 mod milestones;
 mod notifications;
 mod organizations;
+mod packages;
 mod personal_work;
 mod profiles;
 mod projects;
@@ -86,7 +87,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    auth::Principal, repository::MaintenanceTrigger, repository::projection, server::Server,
+    auth::Principal,
+    repository::projection,
+    repository::{MaintenanceSchedule, MaintenanceTrigger},
+    server::Server,
 };
 
 #[derive(Clone, Copy, Deserialize)]
@@ -283,6 +287,11 @@ enum Payload {
     Response(Response, std::time::Duration),
 }
 
+/// How long the browser's first root attribution request waits for the page
+/// that this server's running build publishes. Pages arrive seconds after an
+/// import; a build that takes longer leaves the request on the 202 retry.
+const FIRST_PAGE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub(crate) async fn read(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -290,7 +299,6 @@ pub(crate) async fn read(
     Query(params): Query<Parameters>,
     headers: HeaderMap,
 ) -> Response {
-    let started = Instant::now();
     let Some(entry) = server
         .repositories
         .get(&(owner, name))
@@ -304,8 +312,35 @@ pub(crate) async fn read(
         )
             .into_response();
     };
-    let Ok(admission) = read_admission::acquire(&server, action) else {
-        return read_admission::busy();
+    let (response, building) =
+        read_once(&server, &principal, &entry, action, &params, &headers).await;
+    let Some(mut building) = building else {
+        return response;
+    };
+    // The 202 holds this attempt's read admission, so waiting holds none.
+    drop(response);
+    tokio::select! {
+        () = server.cancellation.cancelled() => return indexing(),
+        _ = tokio::time::timeout(FIRST_PAGE_WAIT, building.changed()) => {}
+    }
+    read_once(&server, &principal, &entry, action, &params, &headers)
+        .await
+        .0
+}
+
+/// Runs one admitted read. A first-page request that finds this server's
+/// build running also returns a receiver that wakes when the build publishes.
+async fn read_once(
+    server: &Arc<Server>,
+    principal: &Principal,
+    entry: &Arc<crate::repository::Repository>,
+    action: Action,
+    params: &Parameters,
+    headers: &HeaderMap,
+) -> (Response, Option<tokio::sync::watch::Receiver<u64>>) {
+    let started = Instant::now();
+    let Ok(admission) = read_admission::acquire(server, action) else {
+        return (read_admission::busy(), None);
     };
     let cancellation = server.cancellation.child_token();
     let _cancel_on_drop = cancellation.clone().drop_guard();
@@ -313,6 +348,7 @@ pub(crate) async fn read(
     let mut read_ms = 0.0;
     let mut encode_ms = 0.0;
     let mut generation = None;
+    let mut building = None;
     let result = async {
         let limit = params.limit.unwrap_or(100);
         if !(1..=200).contains(&limit) {
@@ -373,35 +409,39 @@ pub(crate) async fn read(
                 || !revision(params.base.as_deref()) || !revision(params.rev.as_deref()) {
                 return Err(ApiError::Input("Fork comparisons require two branch refs or commit IDs"));
             }
-            let Some(source) = entry.fork_source(&server).filter(|source| source.id == id) else {
+            let Some(source) = entry.fork_source(server).filter(|source| source.id == id) else {
                 return Ok(crate::app::Error::NotFound.into_response());
             };
-            if let Err(error) = crate::app::require_related_read(&server, &principal, &entry, &source).await {
+            if let Err(error) = crate::app::require_related_read(server, principal, entry, &source).await {
                 return Ok(error.into_response());
             }
             Some(source)
         } else {
             None
         };
+        // Subscribed before the probe, so a page published after it ends a wait.
+        let probes = matches!(action, Action::TreeAttribution)
+            .then(|| entry.browse_probes.subscribe());
         let timer = Instant::now();
         let conditional = matches!(action, Action::Blob | Action::FilePreview)
             && (headers.contains_key(axum::http::header::IF_NONE_MATCH)
                 || headers.contains_key(axum::http::header::IF_RANGE));
         let opened = if conditional || params.merge_base || upstream.is_some() {
-            entry.revalidate(&server, &cancellation).await
+            entry.revalidate(server, &cancellation).await
         } else {
-            entry.open_read(&server, &cancellation).await
+            entry.open_read(server, &cancellation).await
         };
         open_ms = timer.elapsed().as_secs_f64() * 1000.0;
         let opened = opened?;
         let repository = &opened.git;
         generation = Some(repository.generation());
+        let mut first_page = None;
         let projection_source = if matches!(action, Action::TreeAttribution) {
-            if let Some(router) = server.cells() {
+            let (projection_source, unindexed) = if let Some(router) = server.cells() {
                 // Attribution must identify the same immutable snapshot as the
                 // directory reader, even if refs advance during this request.
                 let source = &opened.source;
-                projection::validate_source(&entry, source, &cancellation).await?;
+                projection::validate_source(entry, source, &cancellation).await?;
                 let state = projection::state(&router, entry.id).await?;
                 let attribution_source =
                     attribution_source(source, &state, repository.path_state_available());
@@ -415,68 +455,78 @@ pub(crate) async fn read(
                     .metrics
                     .update_projection_state(ready, lag_generations, 0.0, 0);
                 match attribution_source {
-                    AttributionSource::Projected(source_token) => Some(source_token.to_owned()),
+                    AttributionSource::Projected(source_token) => {
+                        (Some(source_token.to_owned()), false)
+                    }
                     AttributionSource::Canonical => {
                         entry
-                            .schedule_maintenance(&server, MaintenanceTrigger::Repair)
+                            .schedule_maintenance(server, MaintenanceTrigger::Repair)
                             .await?;
-                        None
+                        (None, false)
                     }
-                    AttributionSource::Indexing => {
-                        entry
-                            .schedule_maintenance(&server, MaintenanceTrigger::Repair)
-                            .await?;
-                        return Ok((
-                            StatusCode::ACCEPTED,
-                            [("retry-after", "2")],
-                            Json(json!({"state":"indexing", "retry_after_ms": 2000})),
-                        )
-                            .into_response());
-                    }
+                    AttributionSource::Indexing => (None, true),
                 }
-            } else if !repository.path_state_available() {
-                entry
-                    .schedule_maintenance(&server, MaintenanceTrigger::Repair)
-                    .await?;
-                return Ok((
-                    StatusCode::ACCEPTED,
-                    [("retry-after", "2")],
-                    Json(json!({"state":"indexing", "retry_after_ms": 2000})),
-                )
-                    .into_response());
             } else {
-                None
+                (None, !repository.path_state_available())
+            };
+            if unindexed {
+                let schedule = entry
+                    .schedule_maintenance(server, MaintenanceTrigger::Repair)
+                    .await?;
+                // While complete attribution builds, only the default root's first
+                // page can be answered early; every other request keeps the 202 contract.
+                let first_page_request = path.is_root()
+                    && page.after().is_none()
+                    && page.limit() == crate::repository::FIRST_PAGE_ENTRIES;
+                if first_page_request {
+                    first_page = opened.first_page().await;
+                }
+                if first_page.is_none() {
+                    // A build running here publishes the page seconds after an
+                    // import, so the browser's first request waits for it.
+                    if first_page_request
+                        && matches!(
+                            schedule,
+                            MaintenanceSchedule::Started | MaintenanceSchedule::Running
+                        )
+                    {
+                        building = probes;
+                    }
+                    return Ok(indexing());
+                }
             }
+            projection_source
         } else {
             None
         };
         let timer = Instant::now();
         let payload = if let Some(source) = upstream {
-            let opened_source = source.revalidate(&server, &cancellation).await?;
+            let opened_source = source.revalidate(server, &cancellation).await?;
             let comparison = if matches!(action, Action::Commits) {
-                query::fork_commits(repository, &opened_source.git, &params, &page, &cancellation).await
+                query::fork_commits(repository, &opened_source.git, params, &page, &cancellation).await
                     .map(|page| json!({"items":page.items.iter().map(commit_json).collect::<Vec<_>>(),
                         "next":page.next.map(|cursor| encode_cursor(&server.cursor_key, entry.id, cursor))}))
             } else {
-                query::fork_comparison(repository, &opened_source.git, &params, &cancellation).await
+                query::fork_comparison(repository, &opened_source.git, params, &cancellation).await
             };
-            if let Err(error) = crate::app::require_related_read(&server, &principal, &entry, &source).await {
+            if let Err(error) = crate::app::require_related_read(server, principal, entry, &source).await {
                 return Ok(error.into_response());
             }
             comparison.map(Payload::Json)
         } else {
             execute(
-                &server,
+                server,
                 repository,
                 entry.id,
                 action,
-                &params,
+                params,
                 path,
                 page,
                 search_query,
                 &cancellation,
                 projection_source.as_deref(),
-                &headers,
+                first_page.as_deref(),
+                headers,
             )
             .await
         };
@@ -522,7 +572,7 @@ pub(crate) async fn read(
         }))) | Err(ApiError::Remote(Error::PathStateIndexing { .. }))
             | Err(ApiError::Service(crate::Error::BrowseIndexes(_)))
     ) && let Err(error) = entry
-        .schedule_maintenance(&server, MaintenanceTrigger::Repair)
+        .schedule_maintenance(server, MaintenanceTrigger::Repair)
         .await
     {
         tracing::warn!(error = %error, "failed to schedule path-state repair");
@@ -533,7 +583,7 @@ pub(crate) async fn read(
     };
     let response = read_admission::retain(response, admission);
     let total = started.elapsed().as_secs_f64() * 1000.0;
-    (
+    let response = (
         [
             (
                 "server-timing",
@@ -550,6 +600,17 @@ pub(crate) async fn read(
         ],
         response,
     )
+        .into_response();
+    (response, building)
+}
+
+/// Attribution is still building for this request; the browser retries.
+fn indexing() -> Response {
+    (
+        StatusCode::ACCEPTED,
+        [("retry-after", "2")],
+        Json(json!({"state":"indexing", "retry_after_ms": 2000})),
+    )
         .into_response()
 }
 
@@ -559,6 +620,7 @@ pub(crate) fn routes(server: Arc<Server>) -> axum::Router<Arc<Server>> {
         .merge(notifications::routes(Arc::clone(&server)))
         .merge(stars::routes(Arc::clone(&server)))
         .merge(organizations::routes(Arc::clone(&server)))
+        .merge(packages::routes(Arc::clone(&server)))
         .merge(members::routes())
         .merge(milestones::routes(Arc::clone(&server)))
         .merge(activity::routes(Arc::clone(&server)))

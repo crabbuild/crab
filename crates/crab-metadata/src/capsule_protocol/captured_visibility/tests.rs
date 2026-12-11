@@ -785,3 +785,44 @@ async fn shared_checkpoint_captures_wait_for_their_visible_parent() {
         vec![true, true, false, true, true, false]
     );
 }
+
+#[tokio::test]
+async fn many_ref_controls_read_tips_concurrently_with_exact_closures() {
+    let inner = Arc::new(InMemory::new());
+    let layout = StoreLayout::new(Store::new(inner.clone()), "repositories/many-tips".into());
+    let member = |reference: u8| {
+        let mut oid = [0; 20];
+        oid[16..].copy_from_slice(&(u32::from(reference) * 100_000).to_be_bytes());
+        oid
+    };
+    // Each closure spans several read-ahead blocks, so every tip needs its own reads.
+    let edits = (1_u8..=8)
+        .map(|reference| {
+            let start = u32::from(reference) * 100_000;
+            let mut objects = (start..start + 8_000)
+                .map(|value| format!("{value:040x}"))
+                .collect::<Vec<_>>();
+            objects.push(hex(reference));
+            let edit = GitVisibilityEdit::from_replacement_objects(None, hex(reference), objects);
+            (format!("refs/heads/developer-{reference}"), (None, edit))
+        })
+        .collect();
+    let control = control_set(&layout, edits).await;
+    let delayed = Arc::new(crate::test_stores::DelayedGetStore::new(inner));
+    let mut lazy =
+        CapturedVisibility::new(Store::new(delayed.clone()), initial(), std::iter::empty());
+    lazy.apply(&control).await.unwrap();
+    assert!(delayed.max_active_gets() > 1, "tip reads ran serially");
+    for reference in 1_u8..=8 {
+        let layer = lazy.refs[&format!("refs/heads/developer-{reference}")];
+        assert_eq!(
+            lazy.contains(
+                Some(layer),
+                &[object(reference), member(reference), object(255)]
+            )
+            .await
+            .unwrap(),
+            [true, true, false]
+        );
+    }
+}
