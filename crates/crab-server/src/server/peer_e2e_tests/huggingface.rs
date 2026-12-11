@@ -244,7 +244,7 @@ async fn rustfs_hub_clients_operate_through_https_and_repository_handoff() {
     // all advertised URLs use the same load-balanced public authority.
     writeln!(
         &mut caddyfile,
-        "{endpoint} {{\n bind 127.0.0.1\n tls {:?} {:?}\n reverse_proxy {http_a} {http_b} {{\n lb_policy round_robin\n lb_try_duration 3s\n }}\n}}",
+        "{endpoint} {{\n bind 127.0.0.1\n tls {:?} {:?}\n reverse_proxy {http_a} {http_b} {{\n lb_policy round_robin\n lb_try_duration 3s\n health_uri /livez\n health_interval 1s\n health_timeout 1s\n fail_duration 5s\n }}\n}}",
         certificate, private_key
     ).unwrap();
     std::fs::write(&config, caddyfile).unwrap();
@@ -634,6 +634,21 @@ async fn rustfs_hub_clients_operate_through_https_and_repository_handoff() {
     assert!(after["exp"].as_u64().unwrap() > before["exp"].as_u64().unwrap());
     assert_ne!(after["accessToken"], before["accessToken"]);
     dedup_probe(&client, &b, &token, &hit, "replacement").await;
+    // Probe both round-robin slots so the ingress can exclude the drained
+    // backend before the stock client sends its first post-handoff write.
+    for _ in 0..2 {
+        let live: Value = client
+            .get(format!("{endpoint}/livez"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(live, json!({"status": "ok"}));
+    }
     client_phase("dedup-reuse", &endpoint, &token, &ca, work)
         .await
         .unwrap_or_else(|error| panic!("{error}"));

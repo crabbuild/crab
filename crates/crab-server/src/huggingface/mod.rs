@@ -89,6 +89,7 @@ pub(crate) fn router(server: Arc<Server>, public: Router) -> Router {
         dedup: Arc::default(),
     };
     let routes = Router::new()
+        .route("/livez", get(crate::server::http::livez))
         .route("/api/whoami-v2", get(hub::whoami))
         .route("/api/repos/create", post(repos::create_repository))
         .route("/api/validate-yaml", post(repos::validate_yaml))

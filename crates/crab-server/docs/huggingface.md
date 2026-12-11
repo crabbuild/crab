@@ -33,6 +33,10 @@ url = "https://hf.crab.example.com"  # optional
   publication closes. An hourly sweep runs with it (see
   [Upload staging](#upload-staging)).
 
+Configure a load balancer to probe `GET /livez` on each Hub listener so it
+can remove stopped replicas from upload routing. The probe checks listener
+liveness without accessing repository data.
+
 Without `[huggingface]` the server opens no Hub port.
 
 ## Use the Hub clients
