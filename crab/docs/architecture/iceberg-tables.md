@@ -52,11 +52,15 @@ What runs:
   schema defaults, and wrapped encryption key metadata. Managed tables
   require `gc.enabled=false`.
 - **Repository UI.** The Tables tab lists tables at the selected Git revision
-  and shows catalog connection settings. A table pointer in a pull request
-  shows the schema and snapshot changes between its two revisions.
-- **Maintenance.** Administrators can schedule daily default-branch snapshot
-  expiration. The Tables tab shows the retention policy, run status, and
-  recent results. Older Git revisions still retain the earlier snapshots.
+  and shows catalog connection settings. On a branch, signed-in writers can
+  create namespaces and tables, rename tables within their namespace, and drop
+  table pointers. The browser submits the displayed commit as a precondition
+  and retries recover through the native publication receipt. A table pointer
+  in a pull request shows schema and snapshot changes between its two revisions.
+- **Maintenance.** Administrators can schedule daily snapshot expiration on an
+  existing branch or follow the repository default. The Tables tab shows the
+  retention policy, run status, and recent results. Older Git revisions
+  still retain the earlier snapshots.
 
 Not yet:
 
@@ -692,9 +696,10 @@ and all table files stay in storage while object collection is unqualified.
 
 Crab owns maintenance:
 
-- **Snapshot expiration** is an opt-in daily server job on the repository's
-  default branch. Administrators configure the minimum snapshots and maximum
-  age in **Tables → Snapshot maintenance**. The scheduling account must retain
+- **Snapshot expiration** is an opt-in daily server job on a selected branch.
+  The repository default applies when no branch is selected. Administrators
+  configure the minimum snapshots and maximum age in **Tables → Snapshot
+  maintenance**. The scheduling account must retain
   its administrator grant. A Repository Cell lease records the admitted
   policy, Git branch, and scheduling account. A replacement worker recovers
   its publication with the native receipt. The job publishes one Git commit

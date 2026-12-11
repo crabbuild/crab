@@ -79,6 +79,7 @@ async fn status(
 #[serde(deny_unknown_fields)]
 struct Configuration {
     retention: Option<IcebergRetention>,
+    reference: Option<String>,
 }
 
 async fn configure(
@@ -104,6 +105,23 @@ async fn configure(
             "Use 1–10,000 snapshots and 1–87,600 hours".into(),
         ));
     }
+    if let Some(reference) = &request.reference
+        && (request.retention.is_none()
+            || crab_s3_gateway::namespace::resolve_reference(reference)
+                .ok()
+                .and_then(|(_, branch)| branch)
+                .as_deref()
+                != Some(reference.as_str())
+            || repository
+                .ref_oid(reference)
+                .await
+                .map_err(super::service_failure)?
+                .is_none())
+    {
+        return Err(CatalogError::BadRequest(
+            "Choose an existing branch for the snapshot schedule".into(),
+        ));
+    }
     let cell = app::repository_cell(&server, &repository).map_err(super::app_failure)?;
     let view = app::command_output(
         cell.client
@@ -114,6 +132,7 @@ async fn configure(
                     scope: scope(&repository),
                     actor,
                     retention: request.retention,
+                    reference: request.reference,
                 },
             )
             .await,

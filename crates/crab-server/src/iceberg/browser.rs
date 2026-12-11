@@ -1,20 +1,26 @@
-//! Repository application reads. Engine requests keep their own SigV4 boundary.
+//! Repository application table routes.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use axum::{
     Extension, Json, Router,
-    extract::{Path, Query, State},
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, Query, State},
     response::{IntoResponse, Response},
     routing::get,
 };
+use gix_hash::ObjectId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use uuid::Uuid;
 
 use super::{
     Catalog, CatalogError,
-    metadata::TableMetadata,
+    commit::Change,
+    handlers::parse,
+    metadata::{CreateTable, TableMetadata},
     names::{Namespace, TableName},
+    replay::Key,
 };
 use crate::{app, auth::Principal, server::Server};
 
@@ -22,7 +28,141 @@ const SNAPSHOT_LIMIT: usize = 50;
 const MAX_SCHEMA_BYTES: usize = 512 * 1024;
 
 pub(crate) fn routes() -> Router<Arc<Server>> {
-    Router::new().route("/api/repos/{owner}/{name}/tables", get(browse))
+    Router::new()
+        .route("/api/repos/{owner}/{name}/tables", get(browse).post(apply))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TableCommand {
+    request_id: Uuid,
+    reference: String,
+    expected_head: String,
+    change: TableChange,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum TableChange {
+    CreateNamespace {
+        namespace: String,
+    },
+    CreateTable {
+        namespace: String,
+        name: String,
+        schema: Value,
+    },
+    RenameTable {
+        namespace: String,
+        name: String,
+        destination: String,
+    },
+    DropTable {
+        namespace: String,
+        name: String,
+    },
+}
+
+fn namespace(name: &str) -> Result<Namespace, CatalogError> {
+    Namespace::new(name.split('.').map(str::to_owned).collect())
+}
+
+impl TableChange {
+    fn into_change(self) -> Result<Change, CatalogError> {
+        match self {
+            Self::CreateNamespace { namespace: name } => Ok(Change::CreateNamespace {
+                namespace: namespace(&name)?,
+                properties: BTreeMap::new(),
+            }),
+            Self::CreateTable {
+                namespace: folder,
+                name,
+                schema,
+            } => Ok(Change::CreateTable {
+                table: TableName::new(namespace(&folder)?, &name)?,
+                request: Box::new(CreateTable {
+                    name,
+                    location: None,
+                    schema,
+                    partition_spec: None,
+                    write_order: None,
+                    stage_create: false,
+                    properties: BTreeMap::new(),
+                }),
+            }),
+            Self::RenameTable {
+                namespace: folder,
+                name,
+                destination,
+            } => {
+                let folder = namespace(&folder)?;
+                Ok(Change::Rename {
+                    source: TableName::new(folder.clone(), &name)?,
+                    destination: TableName::new(folder, &destination)?,
+                })
+            }
+            Self::DropTable {
+                namespace: folder,
+                name,
+            } => Ok(Change::DropTable(TableName::new(
+                namespace(&folder)?,
+                &name,
+            )?)),
+        }
+    }
+}
+
+async fn apply(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(address): Path<(String, String)>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, Response> {
+    let repository =
+        app::repository(&server, &principal, &address).map_err(IntoResponse::into_response)?;
+    let result = async {
+        let _permit = server.iceberg.admit()?;
+        if server.s3.is_none() {
+            return Err(CatalogError::NotFound(
+                "Iceberg is unavailable for this repository".into(),
+            ));
+        }
+        let principal = super::admit(&server, &principal, &repository).await?;
+        let request: TableCommand = parse(&body)?;
+        if request.request_id.is_nil() {
+            return Err(CatalogError::BadRequest("Use a unique request ID".into()));
+        }
+        let expected = ObjectId::from_hex(request.expected_head.as_bytes())
+            .ok()
+            .filter(|oid| oid.kind() == gix_hash::Kind::Sha1 && !oid.is_null())
+            .ok_or_else(|| {
+                CatalogError::BadRequest("Choose a branch at a full Git commit ID".into())
+            })?;
+        let (reference, _) = crab_s3_gateway::namespace::resolve_reference(&request.reference)
+            .map_err(|_| CatalogError::BadRequest("Choose a Git branch".into()))?;
+        if reference != request.reference {
+            return Err(CatalogError::BadRequest(
+                "Use the full Git branch name".into(),
+            ));
+        }
+        let catalog = Catalog {
+            server: Arc::clone(&server),
+            repository,
+            principal,
+            reference,
+        };
+        catalog
+            .publish_at(
+                request.change.into_change()?,
+                Key::browser(request.request_id, &body),
+                expected,
+            )
+            .await?;
+        Ok(Json(serde_json::json!({"committed": true})))
+    }
+    .await;
+    result.map_err(IntoResponse::into_response)
 }
 
 #[derive(Deserialize)]
@@ -47,6 +187,7 @@ pub(crate) struct IcebergBrowserView {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct IcebergConnection {
     warehouse: String,
+    reference: String,
     s3_endpoint: Option<String>,
     region: &'static str,
 }
@@ -160,6 +301,7 @@ async fn browse_view(
                 "{}/{}/{}",
                 repository.config.owner, repository.config.name, connection_ref
             ),
+            reference: connection_ref.clone(),
             s3_endpoint: s3
                 .url
                 .as_ref()
@@ -181,7 +323,7 @@ async fn browse_view(
     let namespace = selection
         .namespace
         .as_ref()
-        .map(|name| Namespace::new(name.split('.').map(str::to_owned).collect()))
+        .map(|name| namespace(name))
         .transpose()
         .map_err(IntoResponse::into_response)?;
     let catalog = Catalog {

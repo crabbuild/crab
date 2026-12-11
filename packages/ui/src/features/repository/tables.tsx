@@ -11,6 +11,7 @@ import {
 import type { IcebergBrowserView, IcebergTableView } from "@/lib/contracts";
 import { short } from "@/lib/format";
 import { repoHref, revisionAddress } from "@/lib/repository-route";
+import { TableActions } from "./table-actions";
 import { TableMaintenance } from "./tables-maintenance";
 import { RevisionPicker } from "./refs/picker";
 
@@ -84,6 +85,32 @@ export default function RepositoryTables({
                 })}
                 {table && <span aria-current="page">/ {table}</span>}
               </nav>
+              {account &&
+                repo.access === "write" &&
+                !repo.archived &&
+                commit &&
+                connection.reference.startsWith("refs/heads/") && (
+                  <TableActions
+                    key={`${connection.reference}:${commit}:${namespace}:${table}`}
+                    repo={repo}
+                    csrf={csrf}
+                    reference={connection.reference}
+                    expectedHead={commit}
+                    namespace={namespace}
+                    table={table}
+                    onRefresh={state.retry}
+                    onComplete={(namespace, table) => {
+                      if (table) {
+                        navigate(
+                          repoHref(repo, { ...params, namespace, table }),
+                        );
+                      } else {
+                        navigate(repoHref(repo, { ...params, namespace }));
+                      }
+                      state.retry();
+                    }}
+                  />
+                )}
               {detail ? (
                 <TableDetails table={detail} />
               ) : (
@@ -177,7 +204,7 @@ export default function RepositoryTables({
                   </Link>
                 )}
               </details>
-              <TableMaintenance repo={repo} csrf={csrf} />
+              <TableMaintenance repo={repo} csrf={csrf} refs={refs} />
             </div>
           ) : (
             <p className="rounded-md border px-4 py-6 text-sm text-muted-foreground">
@@ -192,6 +219,7 @@ export default function RepositoryTables({
 
 function TableDetails({ table }: { table: IcebergTableView }) {
   const recent = table.snapshots.length;
+  const schema = topLevelColumns(table.schema);
   return (
     <article className="min-w-0 space-y-4">
       <div>
@@ -202,10 +230,47 @@ function TableDetails({ table }: { table: IcebergTableView }) {
       </div>
       <section className="space-y-2">
         <h3 className="text-sm font-semibold">Current schema</h3>
+        {schema.length > 0 && (
+          <div className="overflow-x-auto rounded-md border">
+            <table className="w-full text-left text-sm">
+              <thead className="border-b bg-muted/40 text-muted-foreground">
+                <tr>
+                  <th scope="col" className="px-3 py-2 font-medium">
+                    Column
+                  </th>
+                  <th scope="col" className="px-3 py-2 font-medium">
+                    Type
+                  </th>
+                  <th scope="col" className="px-3 py-2 font-medium">
+                    Required
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y">
+                {schema.map((column) => (
+                  <tr key={column.name}>
+                    <th scope="row" className="px-3 py-2 font-mono font-medium">
+                      {column.name}
+                    </th>
+                    <td className="px-3 py-2 font-mono">{column.type}</td>
+                    <td className="px-3 py-2">
+                      {column.required ? "Yes" : "No"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
         {table.schema ? (
-          <pre className="max-h-80 overflow-auto rounded-md border p-3 text-xs">
-            {JSON.stringify(table.schema, null, 2)}
-          </pre>
+          <details>
+            <summary className="cursor-pointer text-sm text-muted-foreground">
+              Schema JSON
+            </summary>
+            <pre className="mt-2 max-h-80 overflow-auto rounded-md border p-3 text-xs">
+              {JSON.stringify(table.schema, null, 2)}
+            </pre>
+          </details>
         ) : (
           <p className="text-sm text-muted-foreground">
             Schema exceeds the preview limit.
@@ -247,4 +312,40 @@ function TableDetails({ table }: { table: IcebergTableView }) {
       </section>
     </article>
   );
+}
+
+function topLevelColumns(schema: unknown) {
+  if (
+    typeof schema !== "object" ||
+    schema === null ||
+    !("fields" in schema) ||
+    !Array.isArray(schema.fields)
+  )
+    return [];
+  return (schema.fields as unknown[]).flatMap((field) => {
+    if (
+      typeof field !== "object" ||
+      field === null ||
+      !("name" in field) ||
+      typeof field.name !== "string" ||
+      !("type" in field)
+    )
+      return [];
+    const type =
+      typeof field.type === "string"
+        ? field.type
+        : typeof field.type === "object" &&
+            field.type !== null &&
+            "type" in field.type &&
+            typeof field.type.type === "string"
+          ? field.type.type
+          : "—";
+    return [
+      {
+        name: field.name,
+        type,
+        required: "required" in field && field.required === true,
+      },
+    ];
+  });
 }

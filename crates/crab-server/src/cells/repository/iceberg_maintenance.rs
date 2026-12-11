@@ -45,6 +45,7 @@ impl IcebergRetention {
 struct Settings {
     actor: Identity,
     retention: IcebergRetention,
+    reference: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -73,6 +74,7 @@ pub(crate) struct IcebergMaintenanceResult {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct IcebergMaintenanceView {
     retention: Option<IcebergRetention>,
+    reference: Option<String>,
     pub due_ms: Option<i64>,
     running_since_ms: Option<i64>,
     history: Vec<IcebergMaintenanceResult>,
@@ -94,7 +96,8 @@ impl State {
             .map(|run| run.until_ms)
             .or_else(|| self.settings.as_ref().map(|_| self.next_ms));
         IcebergMaintenanceView {
-            retention: self.settings.map(|settings| settings.retention),
+            retention: self.settings.as_ref().map(|settings| settings.retention),
+            reference: self.settings.and_then(|settings| settings.reference),
             due_ms,
             running_since_ms: self.run.map(|run| run.started_ms),
             history: self.history,
@@ -119,6 +122,7 @@ pub(crate) struct ConfigureInput {
     pub scope: Scope,
     pub actor: Identity,
     pub retention: Option<IcebergRetention>,
+    pub reference: Option<String>,
 }
 
 pub(crate) struct Configure;
@@ -139,6 +143,7 @@ impl Mutation for Configure {
         let settings = input.retention.map(|retention| Settings {
             retention,
             actor: input.actor,
+            reference: input.reference,
         });
         if state.settings == settings {
             return Ok(MutationResult::Rejected(state.view()));
@@ -189,7 +194,7 @@ impl Mutation for Claim {
                 lease: input.lease,
                 started_ms: now,
                 until_ms: now.saturating_add(LEASE_MS),
-                reference: input.reference,
+                reference: settings.reference.clone().unwrap_or(input.reference),
                 actor: settings.actor.clone(),
                 retention: settings.retention,
             }

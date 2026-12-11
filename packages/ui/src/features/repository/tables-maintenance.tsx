@@ -3,30 +3,41 @@ import { useMutation } from "@/components/discussion/mutations";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { endpoint, useRequest, type Repository } from "@/lib/api";
+import { endpoint, useRequest, type Refs, type Repository } from "@/lib/api";
 import type { IcebergMaintenanceView, IcebergRetention } from "@/lib/contracts";
 
 export function TableMaintenance({
   repo,
   csrf,
+  refs,
 }: {
   repo: Repository;
   csrf: string;
+  refs: Refs;
 }) {
   const path = endpoint(repo, "tables/maintenance");
   const state = useRequest<IcebergMaintenanceView>(path, repo.id);
   const mutation = useMutation(csrf, repo);
   const [minimum, setMinimum] = useState<string>();
   const [hours, setHours] = useState<string>();
+  const [branch, setBranch] = useState<string>();
+  const branches = refs.refs.filter((ref) =>
+    ref.name.startsWith("refs/heads/"),
+  );
 
-  async function configure(retention: IcebergRetention | null) {
+  async function configure(
+    retention: IcebergRetention | null,
+    reference: string | null = null,
+  ) {
     const updated = await mutation.run<IcebergMaintenanceView>(path, "PUT", {
       retention,
+      reference,
     });
     if (updated) {
       state.retry();
       setMinimum(undefined);
       setHours(undefined);
+      setBranch(undefined);
     }
   }
 
@@ -52,22 +63,51 @@ export function TableMaintenance({
               <form
                 onSubmit={(event) => {
                   event.preventDefault();
-                  void configure({
-                    min_snapshots: Number(
-                      minimum ?? status.retention?.min_snapshots ?? 1,
-                    ),
-                    max_snapshot_age_hours: Number(
-                      hours ?? status.retention?.max_snapshot_age_hours ?? 120,
-                    ),
-                  });
+                  void configure(
+                    {
+                      min_snapshots: Number(
+                        minimum ?? status.retention?.min_snapshots ?? 1,
+                      ),
+                      max_snapshot_age_hours: Number(
+                        hours ??
+                          status.retention?.max_snapshot_age_hours ??
+                          120,
+                      ),
+                    },
+                    (branch ?? status.reference) || null,
+                  );
                 }}
                 className="space-y-2"
               >
                 <p className="text-muted-foreground">
-                  Runs daily on the default branch. Older Git revisions keep
-                  their table files.
+                  Runs daily on the selected branch and follows its protection
+                  rules. Older Git revisions keep their table files.
                 </p>
                 <div className="flex flex-wrap items-end gap-3">
+                  <label className="space-y-1">
+                    <span className="block">Branch</span>
+                    <select
+                      className="h-9 max-w-64 rounded-md border bg-background px-2"
+                      value={branch ?? status.reference ?? ""}
+                      onChange={(event) => setBranch(event.currentTarget.value)}
+                    >
+                      <option value="">Repository default</option>
+                      {status.reference &&
+                        !branches.some(
+                          (ref) => ref.name === status.reference,
+                        ) && (
+                          <option value={status.reference}>
+                            {status.reference.replace(/^refs\/heads\//, "")}{" "}
+                            (unavailable)
+                          </option>
+                        )}
+                      {branches.map((ref) => (
+                        <option key={ref.name} value={ref.name}>
+                          {ref.name.replace(/^refs\/heads\//, "")}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
                   <label className="space-y-1">
                     <span>Minimum snapshots</span>
                     <Input
@@ -119,8 +159,11 @@ export function TableMaintenance({
               </form>
             ) : status.retention ? (
               <p>
-                Retains at least {status.retention.min_snapshots} snapshots and
-                all snapshots newer than{" "}
+                On{" "}
+                {status.reference?.replace(/^refs\/heads\//, "") ??
+                  "the default branch"}
+                , retains at least {status.retention.min_snapshots} snapshots
+                and all snapshots newer than{" "}
                 {status.retention.max_snapshot_age_hours} hours.
               </p>
             ) : null}

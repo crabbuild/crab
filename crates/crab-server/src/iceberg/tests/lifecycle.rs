@@ -2,6 +2,97 @@ use super::*;
 use crate::iceberg::maintenance;
 
 #[tokio::test(flavor = "multi_thread")]
+async fn browser_table_commands_pin_the_branch_and_replay_the_original_write() {
+    assert_browser_commands(Harness::with_ci_key("iceberg-browser-commands").await).await;
+}
+
+async fn assert_browser_commands(h: Harness) {
+    let alice = h.login().await;
+    let key = create_key(&h, &alice, "write").await;
+    let s3 = serve(&h).await;
+    catalog(&h, &s3, &key, "dev").await;
+    let path = "/api/repos/team/private/tables";
+    let view = format!("{path}?rev=dev");
+    let initial = h.json(&view, &alice).await;
+    let reference = initial["connection"]["reference"].clone();
+    let command = |head: &Value, change: Value| {
+        json!({
+            "request_id": Uuid::now_v7(), "reference": reference,
+            "expected_head": head, "change": change
+        })
+    };
+    let namespace = command(
+        &initial["commit"],
+        json!({"kind":"create_namespace","namespace":"analytics"}),
+    );
+    for _ in 0..2 {
+        h.write(Method::POST, path, &alice, namespace.clone())
+            .await
+            .error_for_status()
+            .unwrap();
+    }
+    assert_eq!(
+        history(&h, &alice, "dev").await[..2],
+        ["Create Iceberg namespace analytics", "Put README.md"]
+    );
+    let create = |head: &Value| {
+        command(
+            head,
+            json!({
+                "kind":"create_table","namespace":"analytics","name":"events",
+                "schema": create("events")["schema"]
+            }),
+        )
+    };
+    let stale = h
+        .write(Method::POST, path, &alice, create(&initial["commit"]))
+        .await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let namespace_head = h.json(&view, &alice).await["commit"].clone();
+    h.write(Method::POST, path, &alice, create(&namespace_head))
+        .await
+        .error_for_status()
+        .unwrap();
+    let table_head = h.json(&view, &alice).await["commit"].clone();
+    let rename = command(
+        &table_head,
+        json!({
+            "kind":"rename_table","namespace":"analytics","name":"events","destination":"renamed"
+        }),
+    );
+    h.write(Method::POST, path, &alice, rename)
+        .await
+        .error_for_status()
+        .unwrap();
+    let renamed = h.json(&view, &alice).await["commit"].clone();
+    let drop = command(
+        &renamed,
+        json!({
+            "kind":"drop_table","namespace":"analytics","name":"renamed"
+        }),
+    );
+    h.write(Method::POST, path, &alice, drop)
+        .await
+        .error_for_status()
+        .unwrap();
+    let original = h
+        .json(
+            &format!(
+                "{path}?rev={}&namespace=analytics&table=events",
+                table_head.as_str().unwrap()
+            ),
+            &alice,
+        )
+        .await;
+    assert_eq!(original["table"]["schema"]["fields"][0]["name"], "id");
+    assert_eq!(
+        h.json(&format!("{view}&namespace=analytics"), &alice).await["tables"],
+        json!([])
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn repository_browser_reads_pinned_table_files_after_rename_and_transfer() {
     assert_rename_and_transfer(Harness::with_ci_key("iceberg-browser").await).await;
 }
@@ -213,17 +304,7 @@ async fn assert_scheduled_expiration(h: Harness) {
     }
     let repo = h.server.repositories.values()[0].clone();
     let before = repo.ref_oid("refs/heads/dev").await.unwrap().unwrap();
-    // Keep the fixture's protected main branch. Admins can select an ordinary
-    // branch as default through the same operation used by repository settings.
-    h.write(
-        Method::PATCH,
-        "/api/repos/team/private/settings/default-branch",
-        &alice,
-        json!({"name":"dev","expected_head":"refs/heads/main","expected_oid":before}),
-    )
-    .await
-    .error_for_status()
-    .unwrap();
+    assert_eq!(repo.default_ref().await.unwrap(), "refs/heads/main");
     let token: Value = h
         .write(
             Method::POST,
@@ -258,13 +339,18 @@ async fn assert_scheduled_expiration(h: Harness) {
         Method::PUT,
         path,
         &alice,
-        json!({"retention":{"min_snapshots":1,"max_snapshot_age_hours":1}}),
+        json!({
+            "reference":"refs/heads/dev",
+            "retention":{"min_snapshots":1,"max_snapshot_age_hours":1}
+        }),
     )
     .await
     .error_for_status()
     .unwrap();
     maintenance::run_repository(&h.server, &repo).await.unwrap();
     let view = h.json(path, &alice).await;
+    assert_eq!(view["reference"], "refs/heads/dev");
+    assert_eq!(repo.default_ref().await.unwrap(), "refs/heads/main");
     assert_eq!(view["history"][0]["expired_snapshots"], 1, "{view}");
     assert_eq!(view["history"][0]["reference"], "refs/heads/dev");
     let now = h
@@ -302,6 +388,15 @@ async fn rustfs_table_lifecycle_preserves_file_access() {
     .await;
     assert_scheduled_expiration(
         Harness::with_ci_key_store("iceberg-expiration", None, fixture("iceberg-expiration")).await,
+    )
+    .await;
+    assert_browser_commands(
+        Harness::with_ci_key_store(
+            "iceberg-browser-commands",
+            None,
+            fixture("iceberg-browser-commands"),
+        )
+        .await,
     )
     .await;
 }

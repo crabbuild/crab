@@ -168,10 +168,29 @@ impl Catalog {
         change: Change,
         replay: Option<super::replay::Key>,
     ) -> Result<Outcome, CatalogError> {
+        self.publish_with_head(change, replay, None).await
+    }
+
+    pub(super) async fn publish_at(
+        &self,
+        change: Change,
+        replay: super::replay::Key,
+        expected: ObjectId,
+    ) -> Result<Outcome, CatalogError> {
+        self.publish_with_head(change, Some(replay), Some(expected))
+            .await
+    }
+
+    async fn publish_with_head(
+        &self,
+        change: Change,
+        replay: Option<super::replay::Key>,
+        expected: Option<ObjectId>,
+    ) -> Result<Outcome, CatalogError> {
         let branch = self.branch()?.to_owned();
         super::writable(&self.server, &self.principal, &self.repository).await?;
         let actor = crate::app::actor(&self.principal).map_err(|_| {
-            CatalogError::Forbidden("Sign catalog commits with an account's S3 key".to_owned())
+            CatalogError::Forbidden("Use an account to publish table changes".to_owned())
         })?;
         let _turn = self
             .server
@@ -189,7 +208,7 @@ impl Catalog {
                     replay,
                     &branch,
                     &actor,
-                    self.build(&branch, &change, &actor, &mut written),
+                    self.build(&branch, expected, &change, &actor, &mut written),
                 )
                 .await;
         }
@@ -197,7 +216,7 @@ impl Catalog {
         loop {
             attempt += 1;
             let built = self
-                .build(&branch, &change, &actor, &mut written)
+                .build(&branch, expected, &change, &actor, &mut written)
                 .await
                 .map_err(unpublished)?;
             let Some(NewCommit { head, id, objects }) = built.commit else {
@@ -230,6 +249,7 @@ impl Catalog {
     async fn build(
         &self,
         branch: &str,
+        expected: Option<ObjectId>,
         change: &Change,
         actor: &Identity,
         written: &mut Written,
@@ -252,6 +272,12 @@ impl Catalog {
                     branch.trim_start_matches("refs/heads/")
                 ))
             })?;
+        if expected.is_some_and(|expected| expected != head) {
+            return Err(CatalogError::CommitFailed(
+                "The branch changed. Refresh Tables and review your changes before retrying."
+                    .into(),
+            ));
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| CatalogError::Internal("The server clock is invalid".to_owned()))?;

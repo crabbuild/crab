@@ -29,6 +29,17 @@ pub(super) struct Key {
 }
 
 impl Key {
+    pub(super) fn browser(id: Uuid, bytes: &[u8]) -> Self {
+        let mut namespace = blake3::Hasher::new_derive_key("Crab Iceberg browser request UUID v1");
+        namespace.update(id.as_bytes());
+        let mut key = [0; 16];
+        key.copy_from_slice(&namespace.finalize().as_bytes()[..16]);
+        Self {
+            id: Uuid::from_bytes(key),
+            digest: blake3::derive_key("Crab Iceberg browser request v1", bytes),
+        }
+    }
+
     pub(super) fn maintenance(id: Uuid) -> Self {
         let digest = blake3::derive_key("Crab Iceberg snapshot expiration job v1", id.as_bytes());
         let mut key = [0; 16];
