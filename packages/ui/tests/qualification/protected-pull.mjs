@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
 import { chromium, expect } from "@playwright/test";
 
-const [, , originValue, action, head] = process.argv;
+const [, , originValue, replicaValue, action, head] = process.argv;
 const origin = new URL(originValue);
 assert.equal(origin.protocol, "http:");
-assert.equal(origin.hostname, "127.0.0.1");
+assert.equal(origin.hostname, "localhost");
+const replica = new URL(replicaValue);
+assert.equal(replica.protocol, "http:");
+assert.equal(replica.hostname, "127.0.0.1");
 assert.match(head, /^[0-9a-f]{40}$/);
 
 const pull = "/team/private/pull/1";
 const api = "/api/repos/team/private/pulls";
-const browser = await chromium.launch();
+const browser = await chromium.launch({
+  args: [`--host-resolver-rules=MAP ${origin.hostname} ${replica.host}`],
+});
 
 try {
   const page = await browser.newPage({ baseURL: origin.origin });
