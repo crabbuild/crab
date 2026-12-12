@@ -698,7 +698,7 @@ These are the cross-path rules. Read them before changing any owner above.
 | Fork pull request merges | `crates/crab-server/src/api/pulls/merge/mod.rs` | `src/git/receive/fork_merge.rs` (exact fork dependencies), `src/git/receive/publish.rs` (upstream policy and both ref leases) |
 | Commit review suggestions | `crates/crab-server/src/api/pulls/review_threads/suggestions.rs` | `src/git/receive/publish.rs` (target lease and fresh review checks), `packages/ui/src/features/pull-requests/reviews/suggestion.tsx` (destination and commit dialog) |
 | Browse APIs | `crates/crab-server/src/api/mod.rs` | `src/api/query.rs` (Git queries), `src/api/representation.rs` (encoding/ranges) |
-| Add a CI pipeline provider | `crates/crab-server/docs/checks.md#external-ci-connectors` | Implement the HTTP contract in an external service. Use `examples/ci/external_connector.py` for local qualification. Configure an `external` binding for the repository. |
+| Add a CI pipeline provider | `crates/crab-server/docs/checks.md#external-ci-connectors` | Implement the v1 HTTP contract or supply a Python provider module to `examples/ci/external_connector.py`. Configure an `external` binding for the repository. |
 | GitHub API and gh compatibility | `crates/crab-server/src/github/mod.rs` | `src/github/schema.graphql` (served schema), `src/github/objects/` (resolvers), `src/github/rest.rs` (REST shapes), `src/auth/personal_tokens/mod.rs` (credentials), `src/github/tests/` (gh documents and the real-CLI test) |
 
 ## Features and platform

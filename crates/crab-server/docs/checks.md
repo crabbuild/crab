@@ -669,10 +669,45 @@ The trusted job checks out the requested SHA, runs its tests, and confirms the
 SHA before the connector reports success. Changing the endpoint, job, or
 revision requires reconnecting the binding and updating its branch rules.
 
-The [example connector](../examples/ci/external_connector.py) runs a single
-operator-pinned command in a separate process. It listens on `127.0.0.1`, keeps
-run state in memory, and is intended for local qualification. With Python
-3.9+ and Git installed, you can start it with your own trusted job command:
+#### Add a provider
+
+A provider in any language can serve the two HTTP routes above. For Python
+3.9+, the [reference connector](../examples/ci/external_connector.py) also
+handles Bearer authentication, routing and validation of the configured job
+and revision. Install your provider module in the connector's Python
+environment and start it on the CI host:
+
+```sh
+python3 crates/crab-server/examples/ci/external_connector.py \
+  --provider-module company_ci.crab_provider \
+  --job repository-checks --revision ci-control-v4 \
+  --token-file /run/secrets/ci-connector-token
+```
+
+The operator selects the module at startup. Implement these two synchronous
+functions in the module. The connector can call them concurrently.
+
+| Function | Provider responsibility |
+| --- | --- |
+| `start(dispatch, job, revision, inputs)` | Start the approved revision using the four input strings. Atomically associate the dispatch UUID string with the provider run. Return its v1 response dictionary. Identical submissions return the same run. Reject conflicting submissions with `connector_http.ProviderError(409)`. |
+| `find(dispatch)` | Look up the original dispatch and return its current v1 response dictionary, including the job and revision recorded at submission. Return `None` for an unknown dispatch. |
+
+Keep the dispatch mapping in the scheduler or durable storage shared by the
+connector replicas. After an ambiguous submission, Crab uses `find` to
+recover the original run. Use `ProviderError(429)` for rate limiting and
+`ProviderError(503)` for temporary unavailability. Unexpected exceptions
+also return `503`. Keep provider API credentials in the connector environment.
+
+The reference listener binds to `127.0.0.1`. Use a loopback binding for a
+co-located server, or put an HTTPS reverse proxy in front of the listener.
+Give each installation its own binding ID and label. Repository admins select
+the label under **Settings → Integrations**.
+
+#### Qualify the connector
+
+The command provider included with the reference connector runs a single
+operator-pinned command and keeps its runs in memory for local qualification.
+With Python 3.9+ and Git installed, start it with your trusted job command:
 
 ```sh
 python3 crates/crab-server/examples/ci/external_connector.py \

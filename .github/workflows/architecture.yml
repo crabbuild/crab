@@ -115,6 +115,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Exercise external CI provider contract
+        run: python3 -m unittest discover -s crates/crab-server/examples/ci
+
       - name: Run auth helper packaging check
         working-directory: crab
         run: make auth-helper-packaging-check
