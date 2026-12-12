@@ -3,7 +3,12 @@ import { join } from "node:path";
 import { aws_cognito as cognito } from "aws-cdk-lib";
 import type { Construct } from "constructs";
 
-export function crabLoginBranding(scope: Construct, userPoolId: string, clientId: string) {
+export function crabLoginBranding(
+  scope: Construct,
+  userPoolId: string,
+  clientId: string,
+  githubIcon?: { resourceId: string; custom: Record<string, unknown> },
+) {
   // Cognito needs the same SVGs as the handoff, independent of Vite's hashed output.
   const packages = join(__dirname, "../../../../../../packages");
   const ink = "151a23ff";
@@ -29,6 +34,12 @@ export function crabLoginBranding(scope: Construct, userPoolId: string, clientId
         category: "FORM_LOGO", colorMode: "LIGHT", extension: "SVG",
         bytes: readFileSync(join(packages, "web/crab.optimized.svg"), "base64"),
       },
+      // Google is native. For brokered GitHub, retain Cognito's icon ID and button mapping together.
+      ...(githubIcon ? [{
+        category: "IDP_BUTTON_ICON", colorMode: "LIGHT", extension: "SVG",
+        resourceId: githubIcon.resourceId,
+        bytes: readFileSync(join(__dirname, "github.svg"), "base64"),
+      }] : []),
     ],
     settings: {
       categories: {
@@ -71,7 +82,7 @@ export function crabLoginBranding(scope: Construct, userPoolId: string, clientId
           },
         },
         secondaryButton: outlineButton,
-        idpButton: { standard: outlineButton },
+        idpButton: { standard: outlineButton, ...(githubIcon && { custom: githubIcon.custom }) },
       },
     },
   });

@@ -235,6 +235,32 @@ appClient.supportedIdentityProviders = [
 ];
 ```
 
+### Provider icons
+
+The style enables provider icons. Use Cognito's native Google provider for
+the Google mark. GitHub comes through a custom OIDC provider, so assign
+[the GitHub mark](src/github.svg) to its light-mode button in the
+[branding editor](https://docs.aws.amazon.com/cognito/latest/developerguide/managed-login-brandingeditor.html).
+The mark is the same Primer Octicon used by Crab's direct GitHub sign-in.
+
+To retain that binding in CDK, read the client's
+[branding export](https://docs.aws.amazon.com/cli/latest/reference/cognito-idp/describe-managed-login-branding-by-client.html).
+Pass the GitHub `IDP_BUTTON_ICON` asset's `ResourceId` and the exported
+`Settings.components.idpButton.custom` together to the existing style
+definition.
+
+```ts
+const branding = crabLoginBranding(stack, userPool.ref, appClient.ref, {
+  resourceId: githubIconResourceId,
+  custom: exportedButtonSettings,
+});
+```
+
+Check both buttons in managed login and account creation. Keep the
+provider names visible alongside the icons.
+
+### Client configuration
+
 For an externally managed app client, deploy the provider resources
 against the existing pool ID and add their names to the existing
 client's supported provider list through its owning deployment. Preserve

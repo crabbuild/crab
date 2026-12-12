@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { createPrivateKey, X509Certificate } from "node:crypto";
 import test from "node:test";
-import { App } from "aws-cdk-lib";
+import { App, Stack } from "aws-cdk-lib";
 import { Match, Template } from "aws-cdk-lib/assertions";
 import { generatePeerIdentity } from "../src/initialize";
+import { crabLoginBranding } from "../src/login-branding";
 import { CrabServerStack } from "../src/stack";
 
 const digest = `sha256:${"a".repeat(64)}`;
@@ -84,6 +85,7 @@ test("synthesizes HTTPS, scoped storage, and Cognito for a serial Fargate servic
       Match.objectLike({ Category: "FORM_LOGO", Extension: "SVG", Bytes: Match.stringLikeRegexp("^PHN2Z") }),
     ],
     Settings: {
+      componentClasses: { idpButtons: { icons: { enabled: true } } },
       components: { form: { logo: { enabled: true } }, pageBackground: { image: { enabled: true } } },
       categories: {
         auth: {
@@ -102,6 +104,24 @@ test("synthesizes HTTPS, scoped storage, and Cognito for a serial Fargate servic
     GenerateSecret: false,
   });
   template.resourceCountIs("AWS::Route53::RecordSet", 1);
+});
+
+test("the brokered GitHub button keeps its Cognito icon binding", () => {
+  const stack = new Stack(new App(), "SocialLogin");
+  const githubIcon = { resourceId: "fixture-icon", custom: { GitHub: { icon: "fixture-icon" } } };
+  crabLoginBranding(stack, "us-west-2_fixture", "fixtureclient", githubIcon);
+  Template.fromStack(stack).hasResourceProperties("AWS::Cognito::ManagedLoginBranding", {
+    Assets: Match.arrayWith([Match.objectLike({
+      Category: "IDP_BUTTON_ICON",
+      Extension: "SVG",
+      ResourceId: githubIcon.resourceId,
+      Bytes: Match.stringLikeRegexp("^PHN2Z"),
+    })]),
+    Settings: {
+      componentClasses: { idpButtons: { icons: { enabled: true } } },
+      components: { idpButton: { custom: githubIcon.custom } },
+    },
+  });
 });
 
 test("supports external DNS with a regional certificate and a digest-pinned ECR image", () => {
