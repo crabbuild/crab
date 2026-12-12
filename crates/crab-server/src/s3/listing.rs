@@ -38,12 +38,12 @@ const SIZE_LOOKUPS: usize = 16;
 
 /// One listing page in key order.
 #[derive(Default)]
-struct Page {
-    contents: Vec<Object>,
-    prefixes: Vec<String>,
-    truncated: bool,
+pub(super) struct Page {
+    pub(super) contents: Vec<Object>,
+    pub(super) prefixes: Vec<String>,
+    pub(super) truncated: bool,
     /// The last key of a truncated page, which continues the listing.
-    next: Option<String>,
+    pub(super) next: Option<String>,
 }
 
 impl Page {
@@ -286,18 +286,25 @@ impl Tenants {
             .as_deref()
             .filter(|delimiter| !delimiter.is_empty())
             .map(|_| b'/');
-        let page = match prefix.split_once('/') {
-            None => {
-                self.repositories(&principal, &req.input.bucket, prefix, after, limit)
-                    .await?
-            }
-            Some((name, rest)) => match self.admit(&principal, &req.input.bucket, name).await? {
-                Some((repository, _)) => {
-                    self.repository_keys(&repository, name, rest, after, delimiter, limit)
+        let page = if let Some(id) = super::tables::repository(&req.input.bucket) {
+            self.table_keys(&principal, id, prefix, after, delimiter.is_some(), limit)
+                .await?
+        } else {
+            match prefix.split_once('/') {
+                None => {
+                    self.repositories(&principal, &req.input.bucket, prefix, after, limit)
                         .await?
                 }
-                None => Page::default(),
-            },
+                Some((name, rest)) => {
+                    match self.admit(&principal, &req.input.bucket, name).await? {
+                        Some((repository, _)) => {
+                            self.repository_keys(&repository, name, rest, after, delimiter, limit)
+                                .await?
+                        }
+                        None => Page::default(),
+                    }
+                }
+            }
         };
         Ok(S3Response::new(page.output(&req, max_keys, url_encode)?))
     }

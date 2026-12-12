@@ -541,6 +541,39 @@ impl<S> StoreLayout<S> {
         self.repo_path(&format!("refs/journal/plans/v1/{plan_id}/terminal.json"))
     }
 
+    /// Path to an Iceberg table storage object: `{repo}/tables/{key}`.
+    ///
+    /// Keys are relative to the repository's table storage, such as
+    /// `<table uuid>/metadata/<file>`. An empty key names the storage root.
+    #[must_use]
+    pub fn table_path(&self, key: &str) -> ObjectPath {
+        self.repo_path(&format!("tables/{key}"))
+    }
+
+    /// Root identity for the repository's managed table storage.
+    #[must_use]
+    pub fn table_gc_identity_path(&self) -> ObjectPath {
+        self.repo_path("table-maintenance/v1/repository")
+    }
+
+    /// Provider-timestamped marker that protects an in-progress table write.
+    #[must_use]
+    pub fn table_write_marker(&self, table: &str) -> ObjectPath {
+        self.repo_path(&format!("table-maintenance/v1/writes/{table}"))
+    }
+
+    /// Prefix for private Iceberg multipart objects awaiting conditional promotion.
+    #[must_use]
+    pub fn table_upload_prefix(&self) -> ObjectPath {
+        self.repo_path("table-uploads")
+    }
+
+    /// Path to a repository's immutable Iceberg catalog replay artifact.
+    #[must_use]
+    pub fn table_replay_path(&self, digest: &str) -> ObjectPath {
+        self.repo_path(&format!("table-catalog-replay/{digest}"))
+    }
+
     /// Path to a bulk manifest object: `{repo}/manifests/{prefix}-{hash}`.
     ///
     /// Bulk objects are immutable and content-addressed. `prefix` is one of
@@ -801,6 +834,18 @@ mod tests {
         let layout = test_layout();
         let path = layout.repo_path("refs/heads/main");
         assert_eq!(path.as_ref(), "org/models/refs/heads/main");
+    }
+
+    #[test]
+    fn table_paths_stay_inside_repository_prefix() {
+        let layout = test_layout();
+        assert_eq!(
+            layout
+                .table_path("t/metadata/00000-a.metadata.json")
+                .as_ref(),
+            "org/models/tables/t/metadata/00000-a.metadata.json"
+        );
+        assert_eq!(layout.table_path("").as_ref(), "org/models/tables");
     }
 
     #[test]

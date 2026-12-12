@@ -11,6 +11,7 @@ provider-cdn = ["dep:crab-auth-store", "crab-auth-store/operator-cdn", "dep:crab
 provider-cdn-qualification = ["provider-cdn", "crab-storage/provider-cdn-qualification", "crab-s3-gateway/provider-cdn-qualification"]
 
 [dependencies]
+apache-avro = "0.21"
 async-trait = { workspace = true }
 crab-auth-store = { workspace = true, optional = true }
 crab-cache = { workspace = true, features = ["local-cache"], optional = true }
@@ -30,12 +31,13 @@ crab-xet = { workspace = true, features = ["chunker"] }
 gix-attributes = { workspace = true }
 gix-glob = { workspace = true }
 gix-hash = { workspace = true }
+gix-ignore = { workspace = true }
 gix-diff = { workspace = true, features = ["blob"] }
 gix-merge = { workspace = true }
 gix-object = { workspace = true }
 tempfile = { workspace = true }
 crab-coordination = { workspace = true, features = ["object-store-lock"] }
-crab-metadata = { workspace = true, features = ["storage"] }
+crab-metadata = { workspace = true, features = ["iceberg-avro", "storage"] }
 crab-write = { workspace = true }
 crab-remote = { workspace = true, features = ["publication"] }
 base64 = "0.22"
@@ -66,9 +68,11 @@ rustls = "0.23"
 rustls-pemfile = "2"
 rusqlite = { workspace = true, features = ["hooks"] }
 s3s = "=0.14.1"
+snap = "1"
 url = { version = "2", features = ["serde"] }
 urlencoding = "2.1.3"
 serde = { workspace = true }
+roaring = "=0.11.5"
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 sha2 = "0.10"
@@ -97,6 +101,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { workspace = true }
 x509-cert = "0.2.5"
 zip = { version = "6.0", default-features = false, features = ["deflate"] }
+zstd = "0.13"
 
 [build-dependencies]
 serde = { workspace = true }

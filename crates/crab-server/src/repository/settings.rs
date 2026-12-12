@@ -21,6 +21,7 @@ use crate::{
     config::valid_branch_protections,
     repository::Repository,
     server::Server,
+    storage_root::POLICY_LEASE_TTL,
 };
 
 const MAX_NUMBER: u64 = 9_007_199_254_740_991;
@@ -139,6 +140,21 @@ where
     F: FnOnce(CancellationToken) -> Fut,
     Fut: std::future::Future<Output = std::result::Result<T, E>>,
 {
+    with_ruleset_lease_for(server, scope, POLICY_LEASE_TTL, cancel, work).await
+}
+
+pub(crate) async fn with_ruleset_lease_for<T, E, F, Fut>(
+    server: &Server,
+    scope: RulesetScope<'_>,
+    ttl: Duration,
+    cancel: &CancellationToken,
+    work: F,
+) -> std::result::Result<T, E>
+where
+    E: From<Error> + From<crab_remote::publication::Error>,
+    F: FnOnce(CancellationToken) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<T, E>>,
+{
     if let RulesetScope::Repository(repo) = &scope
         && repo.forked_from.is_some()
     {
@@ -147,17 +163,19 @@ where
             server,
             scope,
             RulesetScope::Repository(&upstream),
+            ttl,
             cancel,
             work,
         )
         .await;
     }
-    with_single_ruleset_lease(server, scope, cancel, work).await
+    with_single_ruleset_lease(server, scope, ttl, cancel, work).await
 }
 
 async fn with_single_ruleset_lease<T, E, F, Fut>(
     server: &Server,
     scope: RulesetScope<'_>,
+    ttl: Duration,
     cancel: &CancellationToken,
     work: F,
 ) -> std::result::Result<T, E>
@@ -187,7 +205,7 @@ where
             layout.store(),
             &layout,
             crate::storage_root::POLICY_LEASE_RESOURCE,
-            crate::storage_root::POLICY_LEASE_TTL,
+            ttl,
             cancel,
             |cancel| {
                 let work = work.take();
@@ -293,12 +311,13 @@ where
                 server,
                 source,
                 RulesetScope::Organization(id),
+                POLICY_LEASE_TTL,
                 cancel,
                 work,
             )
             .await
         }
-        None => with_single_ruleset_lease(server, source, cancel, work).await,
+        None => with_single_ruleset_lease(server, source, POLICY_LEASE_TTL, cancel, work).await,
     }
 }
 
@@ -306,6 +325,7 @@ pub(crate) async fn with_related_ruleset_leases<T, E, F, Fut>(
     server: &Server,
     source: RulesetScope<'_>,
     target: RulesetScope<'_>,
+    ttl: Duration,
     cancel: &CancellationToken,
     work: F,
 ) -> std::result::Result<T, E>
@@ -323,7 +343,7 @@ where
     let source_key = key(&source);
     let target_key = key(&target);
     if source_key == target_key {
-        return with_single_ruleset_lease(server, source, cancel, work).await;
+        return with_single_ruleset_lease(server, source, ttl, cancel, work).await;
     }
     // Organization policy owners precede personal repositories, each in UUID
     // order. Deduplication prevents reacquiring one organization's own lease.
@@ -332,8 +352,8 @@ where
     } else {
         (target, source)
     };
-    with_single_ruleset_lease(server, first, cancel, |cancel| async move {
-        with_single_ruleset_lease(server, second, &cancel, work).await
+    with_single_ruleset_lease(server, first, ttl, cancel, |cancel| async move {
+        with_single_ruleset_lease(server, second, ttl, &cancel, work).await
     })
     .await
 }
@@ -973,6 +993,7 @@ async fn related_policy_scopes_deduplicate_and_release_after_callback_failure() 
             &server,
             RulesetScope::Repository(source),
             RulesetScope::Repository(target),
+            POLICY_LEASE_TTL,
             &server.cancellation,
             |_| async {
                 calls.fetch_add(1, Ordering::SeqCst);
@@ -992,6 +1013,7 @@ async fn related_policy_scopes_deduplicate_and_release_after_callback_failure() 
             &server,
             RulesetScope::Repository(target),
             RulesetScope::Repository(source),
+            POLICY_LEASE_TTL,
             &server.cancellation,
             |_| async {
                 calls.fetch_add(1, Ordering::SeqCst);

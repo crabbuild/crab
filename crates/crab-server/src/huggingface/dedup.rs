@@ -362,6 +362,12 @@ impl Index {
         let xet_index::CandidatePlan::Build { after } = plan else {
             return Ok(());
         };
+        let started = Instant::now();
+        let pending_members = after.as_ref().map_or_else(
+            || self.position.members.len(),
+            |previous| self.position.members.difference(&previous.members).count(),
+        );
+        tracing::debug!(repository = %self.repository, pending_members, "Hub candidate projection started");
         let pin = self.retained.pin().map_err(index_error)?;
         let (send, rows) = mpsc::channel(16);
         let produce = async move {
@@ -396,6 +402,12 @@ impl Index {
             )
             .await
             .map_err(index_error)?;
+        tracing::debug!(
+            repository = %self.repository,
+            pending_members,
+            elapsed_ms = started.elapsed().as_millis(),
+            "Hub candidate projection caught up"
+        );
         Ok(())
     }
 
@@ -483,6 +495,18 @@ pub(super) async fn remember_files(
             }
         })
         .await;
+}
+
+pub(super) async fn remember_identity(
+    server: &Server,
+    repository: Uuid,
+    identity: xet_index::FileIdentity,
+) -> Result<(), HubError> {
+    let client = server.cells().ok_or_else(HubError::unavailable)?;
+    let partition = Partition::for_key(repository, &identity.hash);
+    write_partition::<xet_index::RecordFileIdentities>(&client, partition, vec![identity])
+        .await
+        .map_err(index_error)
 }
 
 pub(super) async fn file_identities(
@@ -862,17 +886,31 @@ pub(super) async fn lookup(
     let chunk = xet::file_hash(&hash)?;
     let key = xet::dedup_key(&hub, id, chunk)?;
     let started = Instant::now();
-    let (hash, entry, pin) = match placement(&hub, Arc::clone(&repository), chunk.into()).await {
-        Some(found) => found,
-        None => tokio::time::timeout(
-            COLD_WAIT,
-            shared_placement(&hub, &repository, grant, chunk.into()),
-        )
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(HubError::not_found)?,
-    };
+    let ((hash, entry, pin), shared) =
+        match placement(&hub, Arc::clone(&repository), chunk.into()).await {
+            Some(found) => (found, false),
+            None => match tokio::time::timeout(
+                COLD_WAIT,
+                shared_placement(&hub, &repository, grant, chunk.into()),
+            )
+            .await
+            {
+                Ok(Some(found)) => (found, true),
+                result => {
+                    let reason = if result.is_err() {
+                        "shared_timeout"
+                    } else {
+                        "no_available_candidate"
+                    };
+                    tracing::debug!(
+                        reason,
+                        elapsed_us = started.elapsed().as_micros(),
+                        "Hub dedup lookup missed"
+                    );
+                    return Err(HubError::not_found());
+                }
+            },
+        };
     let bytes = tokio::task::spawn_blocking(move || {
         let chunks = entry
             .chunks()
@@ -889,6 +927,7 @@ pub(super) async fn lookup(
     .map_err(|_| HubError::not_found())?;
     tracing::debug!(
         elapsed_us = started.elapsed().as_micros(),
+        shared,
         "Hugging Face Cellar dedup lookup hit"
     );
     Ok((

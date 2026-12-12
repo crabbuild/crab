@@ -6,6 +6,7 @@ const MAX_PROFILE_COLUMNS = 100;
 export type QueryFormat =
   | "arrow"
   | "csv"
+  | "iceberg"
   | "json"
   | "jsonl"
   | "parquet"

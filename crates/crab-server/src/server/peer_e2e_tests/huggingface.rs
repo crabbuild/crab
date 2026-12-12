@@ -209,7 +209,7 @@ async fn ingress_certificate(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires crab-server, loopback RustFS, Caddy, and pinned Hub Python environments"]
+#[ignore = "requires crab-server, isolated S3-compatible storage, Caddy, and pinned Hub Python environments"]
 async fn rustfs_hub_clients_operate_through_https_and_repository_handoff() {
     let fixture = ProcessFixture::new("huggingface").await;
     let (ca, certificate, private_key) = ingress_certificate(fixture.local.path()).await;
@@ -1339,6 +1339,16 @@ async fn large_under_load(
     let (transfer_result, samples) = tokio::join!(run, probes);
     let transferred = transfer_result.as_ref().is_ok_and(Result::is_ok);
     report_probes(samples, mode, transferred);
+    for replica in [&fixture.first, &fixture.second] {
+        if let Ok(log) = std::fs::read_to_string(replica.config.with_extension("log")) {
+            for line in log.lines().filter(|line| {
+                line.contains("Hub Xet reconstruction storage reads")
+                    || line.contains("Hub Xet upload body verified")
+            }) {
+                eprintln!("{line}");
+            }
+        }
+    }
 
     eprintln!(
         "Hub qualification elapsed_ms={} surviving_peak_rss_bytes={surviving_peak} owner_peak_rss_bytes={owner_peak} surviving_peak_reserved_bytes={surviving_reserved} owner_peak_reserved_bytes={owner_reserved} surviving_unconfirmed_ownership_samples={unconfirmed_samples} surviving_samples_after_stop={survivor_samples_after_stop} unavailable_survivor_samples={unavailable_samples}",

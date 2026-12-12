@@ -16,6 +16,7 @@ mod file_recovery;
 mod flow_audit;
 mod git_publication;
 mod huggingface;
+mod iceberg;
 mod pending_credentials;
 mod process;
 mod protected_pull;

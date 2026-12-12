@@ -233,7 +233,8 @@ async fn connect_or_spawn_connects_when_coordinator_running() {
 
     // connect_or_spawn should connect directly without spawning since
     // the coordinator is already running.
-    let mut client = IpcClient::connect_or_spawn(&tc.socket_path())
+    let crab = std::path::Path::new(env!("CARGO_BIN_EXE_crab"));
+    let mut client = IpcClient::connect_or_spawn(&tc.socket_path(), crab)
         .await
         .unwrap();
 

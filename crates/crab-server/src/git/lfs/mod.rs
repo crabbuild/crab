@@ -260,6 +260,7 @@ async fn ensure_active(
             crate::app::Error::NotFound => Error::NotFound,
             error => Error::Settings(Box::new(error)),
         })?;
+    current.principal.identity().ok_or(Error::Forbidden)?;
     if !current.principal.can_write(repository.id) {
         return Err(if current.principal.can_read(repository.id) {
             Error::Forbidden

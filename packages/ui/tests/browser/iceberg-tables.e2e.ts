@@ -1,0 +1,272 @@
+import { expect, test } from "@playwright/test";
+import { mockPullRequest } from "./pulls/fixture";
+
+test("table creation pins the displayed branch and retries the same request", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const { lifecycle } = await mockPullRequest(page);
+  const branch = "refs/heads/feature/docs";
+  let created = false;
+  const writes: unknown[] = [];
+  await page.route("**/api/session", (route) =>
+    route.fulfill({
+      json: {
+        authenticated: true,
+        mode: "oidc",
+        csrf: "fixture-csrf",
+        sign_in_id: "iceberg-session",
+        user: { issuer: "fixture", subject: "alice", name: "Alice" },
+      },
+    }),
+  );
+  await page.route("**/api/repos/team/project/tables/maintenance", (route) =>
+    route.fulfill({
+      json: {
+        reference: null,
+        retention: null,
+        due_ms: null,
+        running_since_ms: null,
+        history: [],
+      },
+    }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/tables",
+    async (route) => {
+      const request = route.request();
+      const rev = new URL(request.url()).searchParams.get("rev");
+      if (request.method() === "POST") {
+        expect(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
+        expect(request.headers()["x-crab-repository-id"]).toBe(
+          lifecycle.repositoryId,
+        );
+        const input = request.postDataJSON();
+        writes.push(input);
+        expect(input).toMatchObject({
+          reference: branch,
+          expected_head: lifecycle.head,
+          change: {
+            kind: "create_table",
+            namespace: "analytics",
+            name: "events",
+            schema: {
+              type: "struct",
+              fields: [{ id: 1, name: "id", type: "long", required: true }],
+            },
+          },
+        });
+        if (writes.length === 1) {
+          return route.abort("failed");
+        }
+        expect(writes[0]).toEqual(input);
+        created = true;
+        return route.fulfill({ json: { committed: true } });
+      }
+      return route.fulfill({
+        json: {
+          connection: {
+            warehouse: `team/project/${branch}`,
+            reference: rev === lifecycle.head ? lifecycle.head : branch,
+            s3_endpoint: "http://s3.example.test",
+            region: "us-east-1",
+          },
+          commit: lifecycle.head,
+          namespaces: [],
+          tables: created ? ["events"] : [],
+          table: created
+            ? {
+                name: "analytics.events",
+                location: "s3://fixture--tables/events",
+                schema: {
+                  fields: [{ name: "id", type: "long", required: true }],
+                },
+                current_snapshot: null,
+                snapshot_count: 0,
+                snapshots: [],
+              }
+            : null,
+        },
+      });
+    },
+  );
+  await page.goto("/team/project/tables/feature%2Fdocs?namespace=analytics", {
+    waitUntil: "domcontentloaded",
+  });
+  await page.getByRole("button", { name: "Create table", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Create table" });
+  await dialog.getByLabel("Table name").fill("events");
+  await dialog.getByLabel("Column 1 name").fill("id");
+  await dialog.getByLabel("Column 1 type").selectOption("long");
+  await dialog.getByLabel("Required", { exact: true }).check();
+  await dialog
+    .getByRole("button", { name: "Create table", exact: true })
+    .click();
+  await expect(dialog.getByRole("alert")).toContainText(
+    "The response was lost",
+  );
+  await dialog
+    .getByRole("button", { name: "Create table", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "analytics.events" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Rename table" }),
+  ).toBeVisible();
+  await page.goto(
+    `/team/project/tables/${lifecycle.head}?namespace=analytics&table=events`,
+    { waitUntil: "domcontentloaded" },
+  );
+  await expect(
+    page.getByRole("heading", { name: "analytics.events" }),
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: "Drop table" })).toHaveCount(0);
+});
+
+// PyArrow files with Iceberg field IDs. The first has a dropped column,
+// the second uses an older name and type, and the third has stored nulls.
+const previewFiles = [
+  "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",
+].map((encoded) => Buffer.from(encoded, "base64"));
+
+const previewSchema = {
+  fields: [
+    { id: 1, name: "event_id", type: "long", required: true },
+    { id: 2, name: "payload", type: "string", required: false },
+    {
+      id: 3,
+      name: "quota",
+      type: "long",
+      required: false,
+      "initial-default": "9007199254740997",
+      "write-default": 55,
+    },
+  ],
+};
+
+function frame() {
+  const schema = Buffer.from(JSON.stringify(previewSchema));
+  const header = Buffer.alloc(4);
+  header.writeUInt32LE(schema.length);
+  return Buffer.concat([
+    header,
+    schema,
+    ...previewFiles.flatMap((file, index) => {
+      const deleted = index === 2 ? [0] : [];
+      const frame = Buffer.alloc(8 + deleted.length * 4);
+      frame.writeUInt32LE(file.length);
+      frame.writeUInt32LE(deleted.length, 4);
+      deleted.forEach((position, index) =>
+        frame.writeUInt32LE(position, 8 + index * 4),
+      );
+      return [frame, file];
+    }),
+  ]);
+}
+
+test("queries the complete pinned Iceberg snapshot in the browser", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const { lifecycle } = await mockPullRequest(page);
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/tables",
+    (route) =>
+      route.fulfill({
+        json: {
+          connection: {
+            warehouse: "team/project/refs/tags/v1",
+            reference: "refs/tags/v1",
+            s3_endpoint: null,
+            region: "us-east-1",
+          },
+          commit: lifecycle.head,
+          namespaces: [],
+          tables: ["events"],
+          table: {
+            name: "analytics.events",
+            location: "s3://fixture--tables/events",
+            schema: previewSchema,
+            current_snapshot: "712",
+            snapshot_count: 1,
+            snapshots: [],
+          },
+        },
+      }),
+  );
+  let attempts = 0;
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/tables/rows",
+    (route) => {
+      const request = route.request();
+      expect(request.headers()["x-crab-repository-id"]).toBe(
+        lifecycle.repositoryId,
+      );
+      expect(Object.fromEntries(new URL(request.url()).searchParams)).toEqual({
+        rev: lifecycle.head,
+        namespace: "analytics",
+        table: "events",
+      });
+      attempts += 1;
+      if (attempts === 1) {
+        return route.fulfill({
+          status: 503,
+          json: {
+            error: { message: "Table previews are busy; retry shortly" },
+          },
+        });
+      }
+      return route.fulfill({
+        contentType: "application/octet-stream",
+        body: frame(),
+      });
+    },
+  );
+  await page.goto("/team/project/tables/main?namespace=analytics&table=events");
+  await page.getByRole("button", { name: "Open rows and SQL" }).click();
+  const rows = page.getByRole("region", { name: "Rows and SQL" });
+  await expect(rows.getByRole("alert")).toContainText(
+    "Table previews are busy",
+  );
+  await rows.getByRole("button", { name: "Retry", exact: true }).click();
+  const workbench = page.getByRole("region", {
+    name: "analytics.events query workbench",
+  });
+  await expect(workbench.getByRole("cell", { name: "tag-row" })).toBeVisible();
+  await expect(
+    workbench.getByRole("cell", { name: "9007199254740993", exact: true }),
+  ).toBeVisible();
+  await expect(
+    workbench.getByRole("cell", { name: "branch-row" }),
+  ).toBeVisible();
+  await workbench
+    .getByRole("textbox", { name: "SQL query" })
+    .fill("SELECT sum(event_id) AS total FROM data");
+  await workbench.getByRole("button", { name: "Run query" }).click();
+  await expect(
+    workbench.getByRole("cell", { name: "9007199254741008", exact: true }),
+  ).toBeVisible();
+  await workbench
+    .getByRole("textbox", { name: "SQL query" })
+    .fill(
+      "SELECT count(*) AS old_rows FROM data WHERE quota = 9007199254740997",
+    );
+  await workbench.getByRole("button", { name: "Run query" }).click();
+  await expect(
+    workbench.getByRole("cell", { name: "2", exact: true }),
+  ).toBeVisible();
+  await workbench
+    .getByRole("textbox", { name: "SQL query" })
+    .fill("SELECT payload FROM data WHERE quota IS NULL");
+  await workbench.getByRole("button", { name: "Run query" }).click();
+  await expect(
+    workbench.getByRole("cell", { name: "explicit-null" }),
+  ).toBeVisible();
+  await expect(
+    workbench.getByRole("cell", { name: "deleted-row" }),
+  ).toHaveCount(0);
+  expect(attempts).toBe(2);
+});

@@ -213,6 +213,8 @@ pub(crate) enum Error {
     ReleaseNotesYaml(#[source] serde_yaml::Error),
     #[error("{0}")]
     RefRule(&'static str),
+    #[error("{0}")]
+    TablePublication(String),
     #[error("A release already exists for this tag or the tag points to another commit")]
     ReleaseConflict,
     #[error("Git writes are busy")]
@@ -726,6 +728,11 @@ impl IntoResponse for Error {
                 "Triage access is required to manage assignees",
             ),
             Self::RefRule(message) => (StatusCode::FORBIDDEN, "repository_ruleset", *message),
+            Self::TablePublication(message) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "iceberg_publication",
+                message.as_str(),
+            ),
             Self::ReleasePermission => (
                 StatusCode::FORBIDDEN,
                 "forbidden",
@@ -1246,7 +1253,7 @@ pub(crate) async fn membership(
     principal: &Principal,
     repo: &Repository,
 ) -> Result<Membership> {
-    if principal.is_auto_merge() {
+    if principal.is_persisted_actor() {
         // A persisted automation actor has no live session to enforce suspension.
         let auth = server.auth.as_ref().ok_or(Error::NotFound)?;
         let actor = principal.identity().ok_or(Error::NotFound)?;

@@ -1880,7 +1880,8 @@ WORKSPACE_DEPENDENCY_POLICY = {
         "dev": {"crab-git", "crab-xet"},
     },
     "crab-write": {"normal": {"crab-coordination", "crab-types", "crab-git", "crab-metadata", "crab-remote-git", "crab-storage", "crab-xet"}},
-    # The server composes native Cellar with Git, including Hub's Xet formats.
+    # The server composes Git and native Cellar. Hub and package adapters
+    # also use the Xet wire format and chunker directly.
     "crab-server": {
         "normal": {
             "crab-coordination",

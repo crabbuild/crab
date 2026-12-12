@@ -1230,7 +1230,11 @@ class ProtocolV2PartialCloneSmoke:
                 fields = event.get("fields") if isinstance(event, dict) else None
                 if (
                     isinstance(fields, dict)
-                    and fields.get("message") == "protocol-v2 upload-pack plan selected"
+                    and fields.get("message") in {
+                        "protocol-v2 upload-pack plan selected",
+                        "protocol-v2 upload-pack preplanned cache producer selected",
+                        "protocol-v2 upload-pack preplanned pack generated",
+                    }
                 ):
                     plan_events.append(fields)
             promisor = self.git_config(clone, "remote.origin.promisor", f"{label} promisor config")

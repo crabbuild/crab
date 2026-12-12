@@ -45,6 +45,14 @@ over retained-history sources, so shared sources are not counted twice.
 These classes describe the marked/listed snapshot; final HEAD revalidation can
 retain a candidate that was collectible in that snapshot.
 
+For Crab Server repositories with managed Iceberg tables, the same sweep
+collects aged table orphans. It protects files reachable from every retained
+Git ref and historical checkpoint and files covered by the table's upload
+protection window. Run against the repository's configured backing-store
+remote. Dry runs and completed sweeps report `table_objects_deleted` separately
+from packs and derived indexes. See
+[Iceberg table maintenance](../architecture/iceberg-tables.md#maintenance-and-cleanup).
+
 ## Options
 
 | Option | Default | Description |

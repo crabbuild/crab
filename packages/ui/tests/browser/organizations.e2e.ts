@@ -103,10 +103,11 @@ async function fixture(page: Page) {
       return route.fulfill({ json: { repositories: [] } });
     if (
       method === "GET" &&
-      path === `/api/owners/${state.organization.handle}/package-registries`
+      path ===
+        `/api/owners/${encodeURIComponent(state.organization.handle)}/package-registries`
     )
       return route.fulfill({
-        json: { items: [], registries: [], next_slug: null },
+        json: { items: [], next_slug: null, registries: [], stats: {} },
       });
     if (method === "GET" && /^\/api\/repos\/[^/]+\/[^/]+\/star$/.test(path))
       return route.fulfill({ json: { count: 0, starred: false, version: 0 } });

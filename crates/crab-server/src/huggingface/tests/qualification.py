@@ -5,6 +5,7 @@ import io
 import json
 import os
 import random
+import subprocess
 import sys
 import time
 from importlib.metadata import version
@@ -142,6 +143,42 @@ def dedup_reuse(api, owner, work):
     assert digest(download(repo, "revised.bin")) == digest(source)
 
 
+def folder_resume(api, owner, work, seed, fresh_cache):
+    name = "folder-fresh" if fresh_cache else "folder-original"
+    repo = f"{owner}/{name}"
+    folder = work / name
+    folder.mkdir()
+    rng = random.Random(seed)
+    metadata = folder / "metadata"
+    metadata.mkdir()
+    for index in range(256):
+        (metadata / f"{index:03d}.json").write_bytes(
+            json.dumps({"index": index}).encode()
+        )
+    payload = folder / "weights.bin"
+    payload.write_bytes(rng.randbytes(8 * 1024**2))
+    api.create_repo(repo, private=True)
+    api.upload_folder(repo_id=repo, folder_path=folder, allow_patterns="metadata/0*.json")
+    # Preupload without publishing a ref leaves the same durable Xet state
+    # as a client interrupted between upload and commit.
+    api.preupload_lfs_files(repo, [CommitOperationAdd(payload.name, payload)])
+    assert payload.name not in api.list_repo_files(repo)
+    environment = os.environ.copy()
+    if fresh_cache:
+        environment["HF_HOME"] = str(work / f"{name}-cache")
+        environment["HF_XET_CACHE"] = str(work / f"{name}-xet")
+    command = [sys.executable, "-I", "-m", "huggingface_hub.cli.hf",
+               "upload", repo, str(folder)]
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL, env=environment, timeout=180)
+    expected = {f"metadata/{index:03d}.json" for index in range(256)} | {payload.name}
+    assert expected <= set(api.list_repo_files(repo))
+    assert digest(download(repo, payload.name)) == digest(payload)
+    head = api.repo_info(repo).sha
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL, env=environment, timeout=180)
+    assert api.repo_info(repo).sha == head
+    print(f"Hub folder resume {name} verified 256 files and skipped a repeated commit", flush=True)
+
+
 def large(api, owner, work):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -213,11 +250,15 @@ def large(api, owner, work):
         source.unlink()
         downloaded.resolve().unlink()
 
-    with ThreadPoolExecutor(max_workers=2) as workers:
+    with ThreadPoolExecutor(max_workers=4) as workers:
         model = workers.submit(transfer, "large-checkpoint", "model", "checkpoint.safetensors", 831)
         dataset = workers.submit(transfer, "large-parquet", "dataset", "data/train.parquet", 832)
+        original = workers.submit(folder_resume, HfApi(), owner, work, 833, False)
+        fresh = workers.submit(folder_resume, HfApi(), owner, work, 834, True)
         model.result()
         dataset.result()
+        original.result()
+        fresh.result()
 
 
 if __name__ == "__main__":

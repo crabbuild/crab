@@ -10,6 +10,7 @@ use crate::tests::http::Harness;
 
 #[cfg(unix)]
 mod hub_clients;
+mod parity;
 
 /// A Hub listener for one harness, stopped when dropped.
 struct Listener {

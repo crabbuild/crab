@@ -1,0 +1,440 @@
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::{builder::Built, *};
+
+struct Table {
+    repository: Uuid,
+    table: Uuid,
+    metadata: TableMetadata,
+}
+
+fn schema() -> Value {
+    json!({
+        "type": "struct",
+        "schema-id": 0,
+        "identifier-field-ids": [],
+        "fields": [
+            {"id": 1, "name": "id", "type": "long", "required": true},
+            {"id": 2, "name": "event", "type": "string", "required": false},
+            {"id": 3, "name": "tags", "required": false, "type": {
+                "type": "list", "element-id": 4, "element": "string", "element-required": false
+            }}
+        ]
+    })
+}
+
+/// A create request as PyIceberg sends it.
+fn create_request() -> CreateTable {
+    serde_json::from_value(json!({
+        "name": "events",
+        "schema": schema(),
+        "partition-spec": {"spec-id": 0, "fields": []},
+        "write-order": {"order-id": 0, "fields": []},
+        "properties": {"format-version": "2", "owner": "data"}
+    }))
+    .unwrap()
+}
+
+fn table() -> Table {
+    let repository = Uuid::now_v7();
+    let table = Uuid::now_v7();
+    let metadata = TableMetadata::create(repository, table, &create_request(), 1_000).unwrap();
+    Table {
+        repository,
+        table,
+        metadata,
+    }
+}
+
+fn snapshot(table: &Table, id: i64, parent: Option<i64>, sequence: i64, operation: &str) -> Value {
+    let mut snapshot = json!({
+        "snapshot-id": id,
+        "sequence-number": sequence,
+        "timestamp-ms": 2_000 + id,
+        "manifest-list": format!("{}/metadata/snap-{id}.avro", table.metadata.location),
+        "summary": {"operation": operation},
+        "schema-id": 0
+    });
+    if let Some(parent) = parent {
+        snapshot["parent-snapshot-id"] = parent.into();
+    }
+    snapshot
+}
+
+fn append(table: &Table, id: i64, parent: Option<i64>, sequence: i64) -> Value {
+    json!([
+        {"action": "add-snapshot", "snapshot": snapshot(table, id, parent, sequence, "append")},
+        {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": id}
+    ])
+}
+
+fn commit(
+    table: &Table,
+    base: &TableMetadata,
+    updates: Value,
+) -> Result<Option<Built>, CatalogError> {
+    let mut builder = Builder::new(base.clone(), table.repository, 9_000);
+    for update in serde_json::from_value::<Vec<Update>>(updates).unwrap() {
+        builder.apply(update)?;
+    }
+    builder.finish()
+}
+
+fn committed(table: &Table, base: &TableMetadata, updates: Value) -> TableMetadata {
+    commit(table, base, updates).unwrap().unwrap().metadata
+}
+
+fn requirement(value: Value) -> Requirement {
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn create_assigns_the_location_and_initial_ids_and_disables_gc() {
+    let table = table();
+    let encoded: Value = serde_json::from_slice(&table.metadata.to_bytes().unwrap()).unwrap();
+    assert_eq!(
+        (
+            encoded["location"].as_str(),
+            encoded["current-schema-id"].as_i64(),
+            encoded["default-spec-id"].as_i64(),
+            encoded["default-sort-order-id"].as_i64(),
+            encoded["last-column-id"].as_i64(),
+            encoded["last-partition-id"].as_i64(),
+            encoded["current-snapshot-id"].as_i64(),
+            &encoded["properties"],
+        ),
+        (
+            Some(tree::table_location(table.repository, table.table).as_str()),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(4),
+            Some(999),
+            Some(-1),
+            &json!({"gc.enabled": "false", "owner": "data"}),
+        )
+    );
+}
+
+#[test]
+fn a_staged_create_commit_builds_the_same_metadata_as_a_direct_create() {
+    let table = table();
+    let created = &table.metadata;
+    // PyIceberg's initial changes for a staged table.
+    let updates = json!([
+        {"action": "assign-uuid", "uuid": table.table},
+        {"action": "upgrade-format-version", "format-version": 2},
+        {"action": "add-schema", "schema": created.schemas[0], "last-column-id": 4},
+        {"action": "set-current-schema", "schema-id": -1},
+        {"action": "add-spec", "spec": created.partition_specs[0]},
+        {"action": "set-default-spec", "spec-id": -1},
+        {"action": "add-sort-order", "sort-order": created.sort_orders[0]},
+        {"action": "set-default-sort-order", "sort-order-id": -1},
+        {"action": "set-location", "location": created.location},
+        {"action": "set-properties", "updates": created.properties}
+    ]);
+    let mut builder = Builder::empty(
+        table.repository,
+        table.table,
+        created.location.clone(),
+        1_000,
+    );
+    for update in serde_json::from_value::<Vec<Update>>(updates).unwrap() {
+        builder.apply(update).unwrap();
+    }
+    let staged = builder.finish().unwrap().unwrap().metadata;
+    assert_eq!(
+        serde_json::to_value(&staged).unwrap(),
+        serde_json::to_value(created).unwrap()
+    );
+}
+
+#[test]
+fn an_append_moves_main_and_records_the_snapshot_log() {
+    let table = table();
+    let metadata = committed(&table, &table.metadata, append(&table, 7, None, 1));
+    assert_eq!(
+        (
+            metadata.current_snapshot_id,
+            metadata.last_sequence_number,
+            metadata.last_updated_ms,
+            metadata.snapshot_log,
+        ),
+        (
+            Some(7),
+            1,
+            2_007,
+            vec![SnapshotLogEntry {
+                timestamp_ms: 2_007,
+                snapshot_id: 7
+            }],
+        )
+    );
+}
+
+#[test]
+fn requirements_fail_when_the_table_moved() {
+    let table = table();
+    let metadata = committed(&table, &table.metadata, append(&table, 7, None, 1));
+    let base = Some(&metadata);
+    let failures = [
+        json!({"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": null}),
+        json!({"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 6}),
+        json!({"type": "assert-table-uuid", "uuid": Uuid::now_v7()}),
+        json!({"type": "assert-create"}),
+        json!({"type": "assert-current-schema-id", "current-schema-id": 1}),
+    ];
+    for failure in failures {
+        assert!(
+            matches!(
+                check(base, &requirement(failure.clone())),
+                Err(CatalogError::CommitFailed(_))
+            ),
+            "{failure}"
+        );
+    }
+    let passes = [
+        json!({"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 7}),
+        json!({"type": "assert-ref-snapshot-id", "ref": "audit"}),
+        json!({"type": "assert-table-uuid", "uuid": table.table}),
+        json!({"type": "assert-last-assigned-field-id", "last-assigned-field-id": 4}),
+        json!({"type": "assert-default-spec-id", "default-spec-id": 0}),
+    ];
+    for pass in passes {
+        assert!(check(base, &requirement(pass.clone())).is_ok(), "{pass}");
+    }
+    assert!(check(None, &requirement(json!({"type": "assert-create"}))).is_ok());
+}
+
+#[test]
+fn updates_cannot_move_files_out_of_table_storage_or_enable_gc() {
+    let table = table();
+    let mut outside = snapshot(&table, 7, None, 1, "append");
+    outside["manifest-list"] = json!("s3://elsewhere/metadata/snap-7.avro");
+    let refused = [
+        json!({"action": "set-properties", "updates": {"gc.enabled": "true"}}),
+        json!({"action": "remove-properties", "removals": ["gc.enabled"]}),
+        json!({"action": "set-properties", "updates": {"write.data.path": "s3://elsewhere"}}),
+        json!({"action": "set-location", "location": "s3://elsewhere/table"}),
+        json!({"action": "assign-uuid", "uuid": Uuid::now_v7()}),
+        json!({"action": "upgrade-format-version", "format-version": 4}),
+        json!({"action": "add-snapshot", "snapshot": outside}),
+        json!({"action": "add-encryption-key", "encryption-key": {
+            "key-id": "k", "encrypted-key-metadata": "ZmFrZQ=="
+        }}),
+    ];
+    for update in refused {
+        assert!(
+            matches!(
+                commit(&table, &table.metadata, json!([update.clone()])),
+                Err(CatalogError::BadRequest(_))
+            ),
+            "{update}"
+        );
+    }
+}
+
+#[test]
+fn updates_that_restate_the_table_change_nothing() {
+    let table = table();
+    let updates = json!([
+        {"action": "assign-uuid", "uuid": table.table},
+        {"action": "upgrade-format-version", "format-version": 2},
+        {"action": "set-location", "location": format!("{}/", table.metadata.location)},
+        {"action": "set-properties", "updates": {"owner": "data"}},
+        {"action": "remove-properties", "removals": ["absent"]}
+    ]);
+    assert!(commit(&table, &table.metadata, updates).unwrap().is_none());
+}
+
+#[test]
+fn snapshots_a_commit_replaces_leave_the_snapshot_log() {
+    let table = table();
+    // An overwrite commits a delete and an append; only the append was ever current.
+    let updates = json!([
+        {"action": "add-snapshot", "snapshot": snapshot(&table, 7, None, 1, "delete")},
+        {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": 7},
+        {"action": "add-snapshot", "snapshot": snapshot(&table, 8, Some(7), 2, "append")},
+        {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": 8}
+    ]);
+    let metadata = committed(&table, &table.metadata, updates);
+    let logged: Vec<i64> = metadata
+        .snapshot_log
+        .iter()
+        .map(|entry| entry.snapshot_id)
+        .collect();
+    assert_eq!(logged, [8]);
+}
+
+#[test]
+fn removing_snapshots_drops_their_refs_and_earlier_history() {
+    let table = table();
+    let first = committed(&table, &table.metadata, append(&table, 7, None, 1));
+    let tagged = committed(
+        &table,
+        &first,
+        json!([{"action": "set-snapshot-ref", "ref-name": "audit", "type": "tag", "snapshot-id": 7}]),
+    );
+    let second = committed(&table, &tagged, append(&table, 8, Some(7), 2));
+    let removed = committed(
+        &table,
+        &second,
+        json!([{"action": "remove-snapshots", "snapshot-ids": [7]}]),
+    );
+    let logged: Vec<i64> = removed
+        .snapshot_log
+        .iter()
+        .map(|entry| entry.snapshot_id)
+        .collect();
+    assert_eq!(
+        (removed.refs.keys().cloned().collect::<Vec<_>>(), logged),
+        (vec!["main".to_owned()], vec![8])
+    );
+}
+
+#[test]
+fn partition_fields_get_ids_after_the_last_assigned() {
+    let table = table();
+    let updates = json!([
+        {"action": "add-spec", "spec": {"fields": [
+            {"source-id": 1, "transform": "bucket[16]", "name": "id_bucket"}
+        ]}},
+        {"action": "set-default-spec", "spec-id": -1}
+    ]);
+    let metadata = committed(&table, &table.metadata, updates);
+    assert_eq!(
+        (
+            metadata.default_spec_id,
+            metadata.last_partition_id,
+            &metadata.partition_specs[1]["fields"][0]["field-id"],
+        ),
+        (1, 1000, &json!(1000))
+    );
+}
+
+#[test]
+fn partition_fields_must_reference_current_columns() {
+    let table = table();
+    let updates = json!([{"action": "add-spec", "spec": {"fields": [
+        {"source-id": 99, "transform": "identity", "name": "missing"}
+    ]}}]);
+    assert!(matches!(
+        commit(&table, &table.metadata, updates),
+        Err(CatalogError::BadRequest(_))
+    ));
+}
+
+#[test]
+fn the_metadata_log_keeps_the_newest_versions() {
+    let mut metadata = table().metadata;
+    metadata
+        .properties
+        .insert(PREVIOUS_VERSIONS_MAX.to_owned(), "2".to_owned());
+    for version in 0..3 {
+        metadata.record_previous(format!("v{version}"), version);
+    }
+    let files: Vec<&str> = metadata
+        .metadata_log
+        .iter()
+        .map(|entry| entry.metadata_file.as_str())
+        .collect();
+    assert_eq!(files, ["v1", "v2"]);
+}
+
+#[test]
+fn snapshots_keep_fields_the_catalog_does_not_interpret() {
+    let table = table();
+    let mut extended = snapshot(&table, 7, None, 1, "append");
+    extended["added-rows"] = json!(5);
+    let metadata = committed(
+        &table,
+        &table.metadata,
+        json!([{"action": "add-snapshot", "snapshot": extended}]),
+    );
+    let reparsed = TableMetadata::parse(&metadata.to_bytes().unwrap()).unwrap();
+    let encoded = serde_json::to_value(&reparsed.snapshots[0]).unwrap();
+    assert_eq!(encoded["added-rows"], json!(5));
+}
+
+#[test]
+fn creation_refuses_other_format_versions_and_locations() {
+    let repository = Uuid::now_v7();
+    let mut request = create_request();
+    request
+        .properties
+        .insert("format-version".to_owned(), "1".to_owned());
+    assert!(TableMetadata::create(repository, Uuid::now_v7(), &request, 0).is_err());
+    let mut request = create_request();
+    request.location = Some("s3://elsewhere/events".to_owned());
+    assert!(TableMetadata::create(repository, Uuid::now_v7(), &request, 0).is_err());
+}
+
+#[test]
+fn v3_upgrade_preserves_old_snapshots_and_checks_new_row_ranges() {
+    let table = table();
+    let old = snapshot(&table, 1, None, 1, "append");
+    let metadata = commit(
+        &table,
+        &table.metadata,
+        json!([
+            {"action": "add-snapshot", "snapshot": old},
+            {"action": "upgrade-format-version", "format-version": 3},
+        ]),
+    )
+    .unwrap()
+    .unwrap()
+    .metadata;
+    assert_eq!(metadata.format_version, 3);
+    assert_eq!(metadata.next_row_id, Some(0));
+    assert_eq!(metadata.snapshots[0].first_row_id, None);
+    let mut new = snapshot(&table, 2, Some(1), 2, "append");
+    new["first-row-id"] = json!(0);
+    new["added-rows"] = json!(5);
+    let metadata = commit(
+        &table,
+        &metadata,
+        json!([{"action": "add-snapshot", "snapshot": new}]),
+    )
+    .unwrap()
+    .unwrap()
+    .metadata;
+    assert_eq!(metadata.next_row_id, Some(5));
+    let mut stale = snapshot(&table, 3, Some(2), 3, "append");
+    stale["first-row-id"] = json!(0);
+    stale["added-rows"] = json!(1);
+    assert!(matches!(
+        commit(
+            &table,
+            &metadata,
+            json!([{"action": "add-snapshot", "snapshot": stale}])
+        ),
+        Err(CatalogError::CommitFailed(_))
+    ));
+}
+
+#[test]
+fn staged_create_can_add_an_unpartitioned_spec_before_selecting_schema() {
+    let table = table();
+    let mut builder = Builder::empty(
+        table.repository,
+        table.table,
+        table.metadata.location.clone(),
+        0,
+    );
+    for update in serde_json::from_value::<Vec<Update>>(json!([
+        {"action": "upgrade-format-version", "format-version": 3},
+        {"action": "add-schema", "schema": table.metadata.schemas[0]},
+        {"action": "add-spec", "spec": {"spec-id": 0, "fields": []}},
+        {"action": "set-default-spec", "spec-id": -1},
+        {"action": "add-sort-order", "sort-order": {"order-id": 0, "fields": []}},
+        {"action": "set-default-sort-order", "sort-order-id": -1},
+        {"action": "set-current-schema", "schema-id": -1}
+    ]))
+    .unwrap()
+    {
+        builder.apply(update).unwrap();
+    }
+    let metadata = builder.finish().unwrap().unwrap().metadata;
+    assert_eq!(metadata.default_spec_id, 0);
+}

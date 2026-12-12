@@ -4,8 +4,8 @@
 //! stage's [`EnvSpec`]. Inherit copies the whole parent environment
 //! (and omits it from the stage hash — see R7 warning path).
 //! Allowlist copies only the named vars. Empty still injects the
-//! minimum a reasonable child needs (`PATH`, `HOME`, `TMPDIR`) but
-//! those minimums do NOT participate in the stage hash either.
+//! minimum a reasonable child needs (`PATH`, `HOME`, `TMPDIR`, and
+//! `SystemRoot` on Windows). These do not participate in the stage hash.
 
 use std::collections::HashMap;
 
@@ -15,7 +15,14 @@ use crate::stage::EnvSpec;
 /// They are required for almost any process to run and never affect
 /// the stage hash — users who care about hermeticity should declare
 /// them explicitly via [`EnvSpec::Allowlist`].
-const MINIMUM_VARS: &[&str] = &["PATH", "HOME", "TMPDIR"];
+const MINIMUM_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    // Windows process startup and native runtimes need the system DLL location.
+    #[cfg(windows)]
+    "SystemRoot",
+];
 
 /// Produce the environment block a stage will run with, based on its
 /// [`EnvSpec`].
@@ -153,6 +160,11 @@ mod tests {
                 let env = sanitize(&EnvSpec::Empty);
                 assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
                 assert_eq!(env.get("HOME").map(String::as_str), Some("/tmp/home"));
+                #[cfg(windows)]
+                assert_eq!(
+                    env.get("SystemRoot"),
+                    Some(&std::env::var("SystemRoot").unwrap())
+                );
                 assert!(!env.contains_key("CRAB_TEST_EMPTY_DROP"));
             },
         );

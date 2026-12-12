@@ -287,15 +287,17 @@ rule. Client cache hits and query spacing reduce actual probes.
 
 ## Known gaps
 
-- Pull requests, repository and branch deletion, and settings are not served.
-- Classic Git LFS objects and older native files without a verified Xet
-  identity need metadata backfill for stock cross-repository large-file copy.
+- The Hub serves open same-repository pull request revisions. It does not
+  serve the discussion API, fork pull revisions, personal repository
+  deletion, or gated access requests.
+- Classic Git LFS objects require conversion before stock cross-repository
+  copy. Authenticated paths-info backfills older native file identities
+  within its per-request byte and time budgets.
 - Cross-repository reuse depends on the source appearing in the shared
   candidate projection. Existing repositories enter that projection when
   their Hub index builds. A repository that stays idle after an interruption
   can wait for its next Hub index refresh before becoming a candidate.
-- `.gitignore` never filters uploads, and literal `.gitattributes` rules
-  accumulate as Crab files are added.
+- Literal `.gitattributes` rules accumulate as Crab files are added.
 - A reconstruction serves any file in the repository's pointer catalog,
   including files only older commits hold, which a reader can already fetch
   through Git history.

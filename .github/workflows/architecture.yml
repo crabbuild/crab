@@ -204,7 +204,7 @@ jobs:
     name: Server Cell RustFS recovery
     runs-on: ubuntu-latest
     # Cold builds and the full server suite precede the process restart proof.
-    timeout-minutes: ${{ inputs.hub_large && 150 || 60 }}
+    timeout-minutes: ${{ inputs.hub_large && 150 || 75 }}
     env:
       AWS_ACCESS_KEY_ID: crab
       AWS_SECRET_ACCESS_KEY: crab
@@ -334,10 +334,59 @@ jobs:
               "server::peer_e2e_tests::$test" -- --ignored --exact --nocapture
           done
 
-      - name: Set up Hub client Python
+      - name: Set up qualification Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Set up Spark Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Qualify Iceberg engines, owner recovery, and PR promotion
+        env:
+          CRAB_ICEBERG_TRINO_IMAGE: trinodb/trino:484@sha256:0d22d9d4333a49dbb3194118d9a14e6726ed90f7eb76afdfe883df90a8b6ece1
+        run: |
+          set -euo pipefail
+          fixture="${RUNNER_TEMP}/iceberg-qualification"
+          mkdir -p "$fixture/jars" "$fixture/duckdb"
+          python3 -m venv "$fixture/python"
+          "$fixture/python/bin/pip" install --no-cache-dir \
+            'pyiceberg[pyarrow,rest-sigv4]==0.12.0' pyarrow==26.0.1 \
+            pyspark==4.0.3 duckdb==1.5.4 boto3==1.44.23 trino==0.340.0
+          for artifact in iceberg-spark-runtime-4.0_2.13 iceberg-aws-bundle; do
+            curl -fSsL --retry 3 \
+              "https://repo.maven.apache.org/maven2/org/apache/iceberg/$artifact/1.11.0/$artifact-1.11.0.jar" \
+              -o "$fixture/jars/$artifact.jar"
+          done
+          export CRAB_ICEBERG_PYTHON="$fixture/python/bin/python"
+          export CRAB_ICEBERG_JARS="$fixture/jars/iceberg-spark-runtime-4.0_2.13.jar,$fixture/jars/iceberg-aws-bundle.jar"
+          export CRAB_ICEBERG_DUCKDB_EXTENSIONS="$fixture/duckdb"
+          platform=$("$CRAB_ICEBERG_PYTHON" -c 'import duckdb; print(duckdb.sql("PRAGMA platform").fetchone()[0])')
+          for extension in httpfs aws iceberg; do
+            curl -fSsL --retry 3 "https://extensions.duckdb.org/v1.5.4/$platform/$extension.duckdb_extension.gz" |
+              gzip -dc > "$fixture/duckdb/$extension.duckdb_extension"
+          done
+          export CRAB_HTTP_CELL_TEST_BINARY="$CARGO_TARGET_DIR/debug/crab-server"
+          export AWS_ENDPOINT_URL_S3="$CRAB_HTTP_CELL_TEST_ENDPOINT"
+          export AWS_ALLOW_HTTP=true AWS_VIRTUAL_HOSTED_STYLE_REQUEST=false
+          evidence="${RUNNER_TEMP}/crab-iceberg.log"
+          cargo test -p crab-server --locked --lib \
+            server::peer_e2e_tests::iceberg::rustfs_iceberg_release_gate \
+            -- --ignored --exact --nocapture 2>&1 | tee "$evidence"
+          grep -Eq '^test result: ok[.] 1 passed; 0 failed;' "$evidence"
+          cargo test -p crab-server --locked --lib \
+            iceberg::tests::lifecycle::rustfs_table_lifecycle_preserves_file_access \
+            -- --ignored --exact --nocapture 2>&1 | tee -a "$evidence"
+          cargo test -p crab-server --locked --lib \
+            iceberg::tests::preview::rustfs_scheduled_compaction_rewrites_files_and_preserves_tagged_rows \
+            -- --ignored --exact --nocapture 2>&1 | tee -a "$evidence"
+          cargo test -p crab --locked --lib \
+            cmd::gc::captured_index_tests::iceberg_tables::rustfs_repository_sweep_preserves_tagged_rows \
+            -- --ignored --exact --nocapture 2>&1 | tee -a "$evidence"
+          test "$(grep -Ec '^test result: ok[.] 1 passed; 0 failed;' "$evidence")" -eq 4
 
       - name: Verify pinned Hugging Face clients through two replicas and TLS
         env:
@@ -359,6 +408,7 @@ jobs:
           modes=(default)
           if [[ "$QUALIFY_HUB_LARGE" == true ]]; then
             modes=(warm 1)
+            export RUST_LOG="info,crab_server::huggingface::staging=debug"
             export HUB_CGROUP_ROOT="/sys/fs/cgroup/crab-hub-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
             export HUB_SERVER_BINARY="$CRAB_HTTP_CELL_TEST_BINARY"
             # Move the launcher before exec so the fixture can signal the real server PID.
@@ -462,6 +512,7 @@ jobs:
             ${{ runner.temp }}/crab-cellar-process-proof/**/receipt.json
             ${{ runner.temp }}/crab-huggingface-*.log
             ${{ runner.temp }}/crab-rustfs-storage-timing.jsonl
+            ${{ runner.temp }}/crab-iceberg.log
           if-no-files-found: warn
 
   binary-contracts:

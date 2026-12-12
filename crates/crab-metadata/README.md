@@ -48,6 +48,10 @@ permits stay with the workers after caller cancellation; decoding retains no
 store, publication fence or lookup session. These decoders no longer occupy
 async workers during canonical re-encoding and format validation.
 
+Checkpoint history retains immutable runs from independently compacted ref
+heads. A multi-ref publication can appear in more than one retained run. The
+segment preserves each run for recovery and counts shared transactions once.
+
 New native repository roots and pointer catalogs write format **2**. Tagged
 format-1 roots, checkpoint catalogs and run catalogs remain readable. Reading
 and re-encoding a format-1 root preserves its exact bytes and digest. Ordinary

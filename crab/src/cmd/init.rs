@@ -888,12 +888,11 @@ fn unavailable_test_crab_binary_path() -> String {
 }
 
 fn is_cargo_test_harness(path: &Path) -> bool {
-    if path
-        .parent()
-        .and_then(|parent| parent.file_name())
-        .and_then(|name| name.to_str())
-        != Some("deps")
-    {
+    // Cargo can run harnesses from build/<package>/<unit>/out rather than deps.
+    let cargo_output = path.parent().and_then(Path::file_name);
+    let shared_build = cargo_output == Some("out".as_ref())
+        && path.ancestors().nth(4).and_then(Path::file_name) == Some("build".as_ref());
+    if cargo_output != Some("deps".as_ref()) && !shared_build {
         return false;
     }
 
@@ -1330,6 +1329,9 @@ mod tests {
         )));
         assert!(is_cargo_test_harness(Path::new(
             "/tmp/crab-target/debug/deps/workflow_journal-6a9fa277eabf0a87"
+        )));
+        assert!(is_cargo_test_harness(Path::new(
+            "/tmp/crab-target/debug/build/crab/6a9fa277eabf0a87/out/crab-6a9fa277eabf0a87"
         )));
         assert!(!is_cargo_test_harness(Path::new(
             "/tmp/crab-target/debug/crab"

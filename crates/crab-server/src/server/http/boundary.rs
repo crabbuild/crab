@@ -154,6 +154,10 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         .extensions_mut()
         .remove::<crate::github::Delegated>();
     let github_request = delegated.is_none() && crate::github::is_api_path(request.uri().path());
+    // The Iceberg catalog verifies its own SigV4 signatures and answers in
+    // the Iceberg REST error format.
+    let catalog_request =
+        delegated.is_none() && crate::iceberg::is_catalog_path(request.uri().path());
     let git_request = crate::git::transport_tail(request.uri().path()).is_some();
     let machine_request =
         crate::api::pipelines::machine_path(request.method(), request.uri().path())
@@ -167,6 +171,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     let token_request = integration_request && request.headers().contains_key("authorization");
     let authentication_started = Instant::now();
     let mut bad_credentials = false;
+    let mut catalog_refusal = None;
     let delegated_request = delegated.is_some();
     let mut principal = if let Some(crate::github::Delegated(principal)) = delegated {
         principal
@@ -174,6 +179,14 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         Principal::anonymous()
     } else if let Some(grant) = internal_import {
         grant.principal(&server).await
+    } else if catalog_request {
+        match crate::iceberg::authenticate(&server, &mut request).await {
+            Ok(principal) => principal,
+            Err(error) => {
+                catalog_refusal = Some(error.into_response());
+                Principal::anonymous()
+            }
+        }
     } else {
         match &server.auth {
             Some(auth) if git_request || token_request => {
@@ -201,7 +214,8 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     // anonymous callers may read public data there.
     let protected = request.uri().path().starts_with("/api/")
         && request.uri().path() != "/api/session"
-        && !github_request;
+        && !github_request
+        && !catalog_request;
     let public_read = (public_read_route(request.method(), request.uri())
         || (github_request
             && request.uri().path().starts_with("/api/v3/repos/")
@@ -252,6 +266,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         && !anonymous_membership
         && !git_request
         && !github_request
+        && !catalog_request
         && !delegated_request
         && unsafe_method
         && !principal.is_git()
@@ -353,13 +368,15 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                     && authorization_error.is_none()
                     && let Some(kind) = redirect_kind
                 {
+                    // A denied read can follow a rename of the same repository.
+                    // Switching identities at a reused address would admit a new request.
                     match moved::response(
                         &server,
                         &principal,
                         request.uri(),
                         kind,
                         (owner, name),
-                        requested_repository,
+                        requested_repository.or(Some(repository.id)),
                     )
                     .await
                     {
@@ -384,6 +401,10 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                     authorization_error = Some(app::Error::NotFound.into_response());
                 }
             }
+        } else if catalog_request {
+            // The catalog admits each request against its prefix's repository;
+            // routing only sends the request to the replica that owns it.
+            resolved_repository_id = crate::iceberg::routed_repository(&server, request.uri());
         } else if let Some(param) = uuid_repository_parameter(request.uri().path())
             && let Some(repository) = params
                 .as_ref()
@@ -443,6 +464,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         principal = principal.scoped_to_repository(requested_repository);
     }
     if !bad_credentials
+        && catalog_refusal.is_none()
         && !denied
         && !rejected_mutation
         && authorization_error.is_none()
@@ -492,6 +514,8 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     request.extensions_mut().insert(principal.clone());
     let mut response = if bad_credentials {
         crate::github::bad_credentials()
+    } else if let Some(response) = catalog_refusal {
+        response
     } else if denied && git_request {
         (
             StatusCode::UNAUTHORIZED,
@@ -654,6 +678,9 @@ fn public_read_route(method: &axum::http::Method, uri: &axum::http::Uri) -> bool
                         | "code-search"
                         | "forks"
                         | "properties"
+                        | "tables"
+                        | "tables/maintenance"
+                        | "tables/rows"
                         | "datasets/splits"
                         | "datasets/rows"
                         | "datasets/search"

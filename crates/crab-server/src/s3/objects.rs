@@ -61,7 +61,7 @@ impl Located {
 }
 
 /// A requested byte range resolved against an object's size.
-fn selection(
+pub(super) fn selection(
     range: Option<&s3s::dto::Range>,
     part_number: Option<i32>,
     size: u64,
@@ -77,7 +77,7 @@ fn selection(
         .map_err(|_| s3_error!(InvalidRange))
 }
 
-fn content_range(range: &std::ops::Range<u64>, size: u64) -> String {
+pub(super) fn content_range(range: &std::ops::Range<u64>, size: u64) -> String {
     format!("bytes {}-{}/{size}", range.start, range.end - 1)
 }
 

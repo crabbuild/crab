@@ -28,6 +28,7 @@ class LocalAgentProcess extends EventEmitter implements AgentProcess {
   private child?: ChildProcess;
   private group?: number;
   private groupGone = false;
+  private retiring = false;
   private finished = false;
   private failure?: Error;
   private stdioExit?: [number | null, NodeJS.Signals | null];
@@ -88,9 +89,7 @@ class LocalAgentProcess extends EventEmitter implements AgentProcess {
       if (this.group === undefined) return;
       // A dead provider cannot service the conversation. Retire its group even
       // when inherited stdio prevents Node from emitting child.close.
-      void this.retire().then(() => {
-        if (!this.failure && this.stdioExit) this.complete(...this.stdioExit);
-      }).catch(error => this.fail(error));
+      this.retireGroup();
     });
     this.resolveStarted(child);
   }
@@ -118,7 +117,21 @@ class LocalAgentProcess extends EventEmitter implements AgentProcess {
       return true;
     }
     if (this.group === undefined) return this.child.kill(signal);
-    try { return this.signal(signal); } catch (error: unknown) { this.fail(error); return false; }
+    try { return this.signal(signal); } catch (error: unknown) {
+      // A signal can race an exiting group on Darwin. Retain the writer
+      // until the same bounded retirement proves the group's absence.
+      if ((error as NodeJS.ErrnoException).code === "EPERM") this.retireGroup();
+      else this.fail(error);
+      return false;
+    }
+  }
+
+  private retireGroup(): void {
+    if (this.retiring) return;
+    this.retiring = true;
+    void this.retire().then(() => {
+      if (!this.failure && this.stdioExit) this.complete(...this.stdioExit);
+    }).catch(error => this.fail(error));
   }
 
   private signal(signal: NodeJS.Signals | number): boolean {

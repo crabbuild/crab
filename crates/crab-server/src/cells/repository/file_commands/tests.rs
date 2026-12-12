@@ -306,6 +306,8 @@ fn maximum_qualified_identity_keeps_the_command_below_native_limits_without_cont
             new: "2".repeat(40),
             plan_id: binding.plan().unwrap(),
         }),
+        iceberg_artifact: None,
+        iceberg_rejection: None,
     };
     assert!(
         serde_json::to_vec(&record).unwrap().len() < crate::cells::application::MAX_DOCUMENT_BYTES

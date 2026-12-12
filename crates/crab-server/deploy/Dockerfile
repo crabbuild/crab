@@ -42,6 +42,9 @@ ARG GIT_SHA=unknown
 LABEL org.opencontainers.image.revision="$GIT_SHA"
 
 RUN apt-get update \
+    && apt-get install --yes --only-upgrade \
+        libc-bin libc6 \
+        bsdutils libblkid1 libmount1 libsmartcols1 libuuid1 mount util-linux util-linux-extra \
     && apt-get install --yes --no-install-recommends \
         apt=2.6.2 \
         bsdutils \

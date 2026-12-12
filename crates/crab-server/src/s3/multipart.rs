@@ -3,10 +3,12 @@
 //! Parts live in the server's object storage, so any replica accepts a part
 //! or completes the upload. Completion hashes the parts in order and writes
 //! them as one object through the single-PUT path, so the result is a Git
-//! LFS object unless it fits a Git blob. Completion is idempotent: a client
-//! retrying after a timeout gets the published ETag. Upload records live
-//! under their bucket, so listing one tenant's uploads reads only that
-//! tenant's records. A sweep removes every upload a week after it starts.
+//! LFS object unless it fits a Git blob. An upload into table storage
+//! completes as a table file instead (`tables.rs`). Completion is
+//! idempotent: a client retrying after a timeout gets the published ETag.
+//! Upload records live under their bucket, so listing one tenant's uploads
+//! reads only that tenant's records. A sweep removes every upload a week
+//! after it starts.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -295,19 +297,26 @@ impl Tenants {
             return Err(s3_error!(NotImplemented));
         }
         let principal = principal(&req)?;
-        let (name, rest) = split_key(&input.key).ok_or_else(|| s3_error!(InvalidArgument))?;
-        if namespace::directory_marker_address(rest)
-            .map_err(protocol::namespace_error)?
-            .is_some()
-        {
-            return Err(s3_error!(
-                InvalidRequest,
-                "A key ending in / is a folder and cannot hold content"
-            ));
+        if super::tables::repository(&input.bucket).is_none() {
+            let (_, rest) = split_key(&input.key).ok_or_else(|| s3_error!(InvalidArgument))?;
+            if namespace::directory_marker_address(rest)
+                .map_err(protocol::namespace_error)?
+                .is_some()
+            {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "A key ending in / is a folder and cannot hold content"
+                ));
+            }
+            let address = namespace::object_address(rest).map_err(protocol::namespace_error)?;
+            address.branch.ok_or_else(read_only)?;
         }
-        let address = namespace::object_address(rest).map_err(protocol::namespace_error)?;
-        address.branch.ok_or_else(read_only)?;
-        let (repository, writer) = self.writer(&principal, &input.bucket, name).await?;
+        let (repository, writer) = self
+            .upload_writer(&principal, &input.bucket, &input.key)
+            .await?;
+        if super::tables::repository(&input.bucket).is_some() {
+            super::tables::refresh_table_write(&repository, &input.key).await?;
+        }
         let identity = writer.identity().ok_or_else(|| s3_error!(AccessDenied))?;
         let upload = Upload {
             format: FORMAT,
@@ -344,12 +353,26 @@ impl Tenants {
         if !upload.matches(principal, bucket, key) {
             return Err(s3_error!(NoSuchUpload));
         }
-        let (name, _) = split_key(key).ok_or_else(|| s3_error!(InvalidArgument))?;
-        let (repository, writer) = self.writer(principal, bucket, name).await?;
+        let (repository, writer) = self.upload_writer(principal, bucket, key).await?;
         if repository.id != upload.repository {
             return Err(s3_error!(NoSuchUpload));
         }
         Ok((uploads, upload, repository, writer))
+    }
+
+    /// The repository an upload to `key` writes, with the writer admitted
+    /// there: a branch path, or a table storage file.
+    async fn upload_writer(
+        &self,
+        principal: &Principal,
+        bucket: &str,
+        key: &str,
+    ) -> S3Result<(Arc<Repository>, Principal)> {
+        if let Some(id) = super::tables::repository(bucket) {
+            return self.table_writer(principal, id, key).await;
+        }
+        let (name, _) = split_key(key).ok_or_else(|| s3_error!(InvalidArgument))?;
+        self.writer(principal, bucket, name).await
     }
 
     pub(super) async fn upload_part(
@@ -395,6 +418,9 @@ impl Tenants {
     ) -> S3Result<S3Response<UploadPartCopyOutput>> {
         let principal = principal(&req)?;
         let input = req.input;
+        if super::tables::repository(&input.bucket).is_some() {
+            return Err(super::tables::no_copies());
+        }
         if input.copy_source_sse_customer_algorithm.is_some()
             || input.copy_source_sse_customer_key.is_some()
             || input.copy_source_sse_customer_key_md5.is_some()
@@ -484,9 +510,13 @@ impl Tenants {
         if !(1..=MAX_PARTS).contains(&number) {
             return Err(s3_error!(InvalidArgument, "Part numbers are 1 to 10,000"));
         }
-        let (uploads, upload, _, _) = self.open_upload(principal, bucket, key, upload_id).await?;
+        let (uploads, upload, repository, _) =
+            self.open_upload(principal, bucket, key, upload_id).await?;
         if upload.completed.is_some() {
             return Err(s3_error!(NoSuchUpload));
+        }
+        if super::tables::repository(bucket).is_some() {
+            super::tables::refresh_table_write(&repository, key).await?;
         }
         Ok((uploads, upload))
     }
@@ -512,7 +542,14 @@ impl Tenants {
                 ..Default::default()
             })
         };
+        let table = super::tables::repository(&input.bucket).is_some();
+        if table {
+            super::tables::refresh_table_write(&repository, &input.key).await?;
+        }
         if let Some(etag) = &upload.completed {
+            if table {
+                super::tables::verify_completed_table(&repository, &input.key, etag).await?;
+            }
             return Ok(output(etag.clone()));
         }
         let requested = input
@@ -521,6 +558,11 @@ impl Tenants {
             .filter(|parts| !parts.is_empty())
             .ok_or_else(|| s3_error!(InvalidPart))?;
         let stored = uploads.parts(upload.id).await?;
+        let max = if table {
+            super::tables::MAX_FILE_BYTES
+        } else {
+            MAX_OBJECT_BYTES
+        };
         let mut previous = 0;
         let mut size = 0u64;
         let mut paths = Vec::with_capacity(requested.len());
@@ -543,37 +585,45 @@ impl Tenants {
             }
             size = size
                 .checked_add(stored.size)
-                .filter(|size| *size <= MAX_OBJECT_BYTES)
-                .ok_or_else(|| super::content::too_large(MAX_OBJECT_BYTES))?;
+                .filter(|size| *size <= max)
+                .ok_or_else(|| super::content::too_large(max))?;
             paths.push(uploads.part(upload.id, number, &stored.etag));
         }
-        let (_, rest) = split_key(&input.key).ok_or_else(|| s3_error!(InvalidArgument))?;
-        let address = namespace::object_address(rest).map_err(protocol::namespace_error)?;
-        let branch = address.branch.ok_or_else(read_only)?;
-        let _write = Arc::clone(&self.writes)
-            .try_acquire_owned()
-            .map_err(|_| super::busy())?;
         if input
             .mpu_object_size
             .is_some_and(|expected| u64::try_from(expected).ok() != Some(size))
         {
             return Err(s3_error!(InvalidRequest, "Multipart object size mismatch"));
         }
-        let (content, digests) = Content::parts(uploads.store.clone(), paths, size).await?;
-        checksums.verify(&digests)?;
-        let message = format!("Put {}", display(&address.path));
-        let edit = Edit {
-            path: address.path,
-            change: Change::Put {
-                content: Box::new(content),
-                if_match: input.if_match,
-                if_none_match: input.if_none_match,
-            },
+        let etag = if table {
+            if input.if_match.is_some() {
+                return Err(s3_error!(NotImplemented, "Table files cannot be replaced"));
+            }
+            let store = uploads.store.clone();
+            self.table_complete(&repository, &input.key, store, paths, size, &checksums)
+                .await?
+        } else {
+            let (_, rest) = split_key(&input.key).ok_or_else(|| s3_error!(InvalidArgument))?;
+            let address = namespace::object_address(rest).map_err(protocol::namespace_error)?;
+            let branch = address.branch.ok_or_else(read_only)?;
+            let _write = Arc::clone(&self.writes)
+                .try_acquire_owned()
+                .map_err(|_| super::busy())?;
+            let (content, digests) = Content::parts(uploads.store.clone(), paths, size).await?;
+            checksums.verify(&digests)?;
+            let message = format!("Put {}", display(&address.path));
+            let edit = Edit {
+                path: address.path,
+                change: Change::Put {
+                    content: Box::new(content),
+                    if_match: input.if_match,
+                    if_none_match: input.if_none_match,
+                },
+            };
+            self.publish(&repository, writer, &branch, vec![edit], &message)
+                .await?
+                .ok_or_else(|| s3_error!(InternalError))?
         };
-        let etag = self
-            .publish(&repository, writer, &branch, vec![edit], &message)
-            .await?
-            .ok_or_else(|| s3_error!(InternalError))?;
         upload.completed = Some(etag.clone());
         uploads.write(&upload).await?;
         // The published object no longer needs its parts. A failed cleanup
@@ -759,6 +809,21 @@ async fn sweep_once(server: &Server) -> S3Result<()> {
     for upload in uploads.list(None).await? {
         if upload.initiated < cutoff {
             uploads.delete(&upload).await?;
+        }
+    }
+    for repository in server.repositories.values() {
+        let prefix = repository.layout.table_upload_prefix();
+        if let Some(objects) = repository
+            .store
+            .list_prefix_bounded(&prefix, 10_000)
+            .await
+            .map_err(storage_error)?
+        {
+            for object in objects {
+                if object.last_modified.timestamp() < cutoff as i64 {
+                    remove(&repository.store, &object.location).await?;
+                }
+            }
         }
     }
     Ok(())

@@ -210,6 +210,13 @@ impl Staging {
             usage.bytes = usage.bytes.saturating_add(added.bytes);
             usage.objects = usage.objects.saturating_add(added.objects);
             if usage.bytes > max_bytes || usage.objects > max_objects {
+                tracing::debug!(
+                    projected_bytes = usage.bytes,
+                    projected_objects = usage.objects,
+                    max_bytes,
+                    max_objects,
+                    "Hub staging quota rejected an upload"
+                );
                 return Err(Error::Full.into());
             }
             let uncertain_until = now().saturating_add(UNCERTAIN_WRITE_GRACE_SECONDS);
@@ -246,6 +253,13 @@ impl Staging {
             usage.reconcile_after = previously_uncertain;
             self.save_usage(usage, tag).await?;
         }
+        tracing::debug!(
+            staged_bytes = usage.bytes,
+            staged_objects = usage.objects,
+            added_bytes = added.bytes,
+            added_objects = added.objects,
+            "Hub staging usage"
+        );
         Ok(first_created)
     }
 }
