@@ -169,7 +169,16 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
     assert_eq!(status, StatusCode::OK, "{table}");
     let root = table["metadata"]["location"].as_str().unwrap();
     let data = format!("{root}/data/a.parquet");
-    let parquet = parquet_row(17);
+    let parquet = parquet_rows(&[17]);
+    let miscounted = format!("{root}/data/two.parquet");
+    let two = parquet_rows(&[1, 2]);
+    let miscounted_manifest = format!("{root}/metadata/miscounted.avro");
+    let wrong = manifest_bytes(&[(&miscounted, 1, 0, two.len() as i64)]);
+    let wrong_count = (miscounted_manifest.as_str(), wrong.len() as i64, 0);
+    let positions = format!("{root}/data/positions.parquet");
+    let position_path = format!("{root}/metadata/positions.avro");
+    let position_files = manifest_bytes(&[(&positions, 1, 1, parquet.len() as i64)]);
+    let new_delete = (position_path.as_str(), position_files.len() as i64, 1);
     let manifest = format!("{root}/metadata/data.avro");
     let entries = manifest_bytes(&[(&data, 1, 0, parquet.len() as i64)]);
     let data_entry = (manifest.as_str(), entries.len() as i64, 0);
@@ -198,7 +207,11 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
     let dv = (first.as_str(), vector.len() as i64, 1);
     let duplicate = (second.as_str(), vector.len() as i64, 1);
     for (location, bytes) in [
+        (&positions, parquet.clone()),
+        (&position_path, position_files),
         (&data, parquet),
+        (&miscounted, two),
+        (&miscounted_manifest, wrong),
         (&manifest, entries),
         (&deletes, puffin),
         (&corrupt, damaged),
@@ -219,6 +232,8 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
         (6, vec![data_entry, bad_entry], StatusCode::BAD_REQUEST),
         (7, vec![data_entry, dv], StatusCode::BAD_REQUEST),
         (8, vec![data_entry, dv], StatusCode::BAD_REQUEST),
+        (9, vec![wrong_count], StatusCode::BAD_REQUEST),
+        (10, vec![new_delete], StatusCode::BAD_REQUEST),
         (4, vec![data_entry, dv], StatusCode::OK),
         (5, vec![data_entry, duplicate], StatusCode::OK),
     ] {
@@ -236,7 +251,11 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
             &h,
             Method::PUT,
             &url,
-            &manifest_list(&manifests, !matches!(id, 1 | 7)),
+            &manifest_list(
+                &manifests,
+                !matches!(id, 1 | 7),
+                if id == 10 { id } else { 1 },
+            ),
             &key,
         ))
         .await;
@@ -273,6 +292,8 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
                     .contains(match id {
                         7 => "missing its first row ID",
                         8 => "row allocation",
+                        9 => "Parquet record count",
+                        10 => "New v3 position deletes",
                         _ => "deletion vector",
                     }),
                 "{answer}"
@@ -365,10 +386,10 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
 }
 
 fn manifest_list_bytes(path: &str, size: i64, content: i32) -> Vec<u8> {
-    manifest_list(&[(path, size, content)], false)
+    manifest_list(&[(path, size, content)], false, 1)
 }
 
-fn manifest_list(entries: &[(&str, i64, i32)], lineage: bool) -> Vec<u8> {
+fn manifest_list(entries: &[(&str, i64, i32)], lineage: bool, sequence: i64) -> Vec<u8> {
     let schema = Schema::parse_str(
         r#"{
         "type":"record","name":"manifest_file","fields":[
@@ -390,7 +411,7 @@ fn manifest_list(entries: &[(&str, i64, i32)], lineage: bool) -> Vec<u8> {
                 ("manifest_length", Avro::Long(size)),
                 ("content", Avro::Int(content)),
                 ("partition_spec_id", Avro::Int(0)),
-                ("sequence_number", Avro::Long(1)),
+                ("sequence_number", Avro::Long(sequence)),
                 (
                     "first_row_id",
                     if lineage && content == 0 {
@@ -453,7 +474,7 @@ fn record<const N: usize>(fields: [(&str, Avro); N]) -> Avro {
     )
 }
 
-fn parquet_row(id: i64) -> Vec<u8> {
+fn parquet_rows(ids: &[i64]) -> Vec<u8> {
     use parquet::{
         data_type::Int64Type, file::writer::SerializedFileWriter,
         schema::parser::parse_message_type,
@@ -465,7 +486,7 @@ fn parquet_row(id: i64) -> Vec<u8> {
     let mut column = group.next_column().unwrap().unwrap();
     column
         .typed::<Int64Type>()
-        .write_batch(&[id], None, None)
+        .write_batch(ids, None, None)
         .unwrap();
     column.close().unwrap();
     group.close().unwrap();
@@ -547,8 +568,8 @@ async fn assert_scheduled_compaction(h: Harness) {
     let manifest = format!("{list}.manifest");
     let first = format!("{root}/data/first.parquet");
     let second = format!("{root}/data/second.parquet");
-    let first_bytes = parquet_row(7);
-    let second_bytes = parquet_row(13);
+    let first_bytes = parquet_rows(&[7]);
+    let second_bytes = parquet_rows(&[13]);
     let entries = manifest_bytes(&[
         (&first, 1, 0, first_bytes.len() as i64),
         (&second, 1, 0, second_bytes.len() as i64),

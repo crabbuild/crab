@@ -13,9 +13,18 @@ pub type ParseResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 // apply before handing engine-supplied records to Avro's value decoder.
 /// Visit an Avro object container with cumulative record and decoded-byte limits.
 pub fn visit(
-    mut bytes: &[u8],
+    bytes: &[u8],
     byte_limit: usize,
     mut record: impl FnMut(Value) -> ParseResult<()>,
+) -> ParseResult<()> {
+    visit_with_schema(bytes, byte_limit, |_, value| record(value))
+}
+
+/// Visit bounded Avro records along with their writer schema for Iceberg field IDs.
+pub fn visit_with_schema(
+    mut bytes: &[u8],
+    byte_limit: usize,
+    mut record: impl FnMut(&Schema, Value) -> ParseResult<()>,
 ) -> ParseResult<()> {
     bytes = bytes
         .strip_prefix(b"Obj\x01")
@@ -52,7 +61,7 @@ pub fn visit(
         let mut remaining = block.as_slice();
         for _ in 0..count {
             let value = from_avro_datum(&schema, &mut remaining, None)?;
-            record(value)?;
+            record(&schema, value)?;
         }
         if !remaining.is_empty() {
             return Err("Unexpected bytes after Avro records".into());

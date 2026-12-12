@@ -6,13 +6,50 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::path::Path;
 
 pub(super) fn key(bytes: &[u8], context: impl Serialize) -> serde_json::Result<[u8; 32]> {
-    let mut digest = blake3::Hasher::new_derive_key("crab/iceberg/manifest-index/v2");
+    let mut digest = blake3::Hasher::new_derive_key("crab/iceberg/manifest-index/v3");
     digest.update(blake3::hash(bytes).as_bytes());
     digest.update(&serde_json::to_vec(&context)?);
     Ok(*digest.finalize().as_bytes())
 }
 
-pub(super) fn open(path: &Path) -> Option<Connection> {
+// A single connection moves between blocking workers for a verification.
+// No transaction or lock spans a provider request.
+#[derive(Default)]
+pub(super) struct Index(Option<Connection>);
+
+impl Index {
+    pub(super) async fn open(path: Option<&Path>) -> Self {
+        let Some(path) = path.map(Path::to_owned) else {
+            return Self::default();
+        };
+        Self(
+            tokio::task::spawn_blocking(move || open(&path))
+                .await
+                .ok()
+                .flatten(),
+        )
+    }
+
+    pub(super) async fn run<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce(Option<&mut Connection>) -> T + Send + 'static,
+    ) -> Result<T, tokio::task::JoinError> {
+        let mut db = self.0.take();
+        let (db, result) = tokio::task::spawn_blocking(move || {
+            let result = work(db.as_mut());
+            (db, result)
+        })
+        .await?;
+        self.0 = db;
+        Ok(result)
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+fn open(path: &Path) -> Option<Connection> {
     let db = Connection::open(path).ok()?;
     db.busy_timeout(std::time::Duration::ZERO).ok()?;
     // This index is reconstructible. Contention, corruption or disk pressure

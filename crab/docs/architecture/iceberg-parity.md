@@ -53,8 +53,8 @@ record the revision, actual engine versions, provider and skipped cases.
 | Area | Current boundary | Required proof to expand it |
 | --- | --- | --- |
 | Creation and upgrade | V2 by default, v3 on request. Spark upgrades v2, folds a prior position delete into a new vector and reads the earlier snapshot. DuckDB checks the upgraded rows. | Upgrade tables carrying equality deletes, evolved partitions, tags and staged snapshots. Race the upgrade with a v2 writer. Reject downgrade and stale publication without moving the Git head. |
-| [Deletion vectors](https://iceberg.apache.org/spec/#deletion-vectors) | Publication checks target, uniqueness, partition, sequence, range, checksum, bitmap cardinality and positions against declared row counts. | Cross-check physical record counts and shared Puffin files. Exercise malformed vectors through every promotion path. Distinguish inherited position deletes from new v3 writes. |
-| [Row lineage](https://iceberg.apache.org/spec/#row-lineage) | Publication bounds inherited and explicit file ranges against snapshot allocations and rejects overlap. Spark checks stable row IDs and update sequences through MERGE and partitioned rewrites. | Verify row-level physical IDs against file declarations. Verify unchanged, updated, inserted and deleted IDs under both write modes, compaction, concurrent retries and rollback. |
+| [Deletion vectors](https://iceberg.apache.org/spec/#deletion-vectors) | Publication checks target, uniqueness, partition, sequence, range, checksum, bitmap cardinality and positions against record counts reconciled with Parquet metadata or decoded Avro. | Verify shared Puffin files and complete replacement of legacy position deletes. Exercise malformed vectors through every promotion path. Prove the upgrade boundary after history expiration. |
+| [Row lineage](https://iceberg.apache.org/spec/#row-lineage) | Publication checks inherited and explicit file ranges, stored row ID bounds and update sequences in Parquet and Avro. Spark checks stable row IDs and update sequences through MERGE and partitioned rewrites. | Check effective live ID uniqueness after deletes and row-level preservation across files. Verify unchanged, updated, inserted and deleted IDs under both write modes, compaction, concurrent retries and rollback. |
 | Defaults and schema evolution | Spark reads initial defaults, DuckDB inserts with write defaults. Spark rewrites and aggregates nested structs, arrays, maps and decimals. The browser projects by field ID and distinguishes missing fields from stored nulls. Spark 4.0.3 has limitations on defaulted SQL writes. | Validate default types and immutability, required fields, nested lists/maps/structs, promotions and field ID reuse against Java. Test omitted values separately from explicit nulls. |
 | V3 logical types | Spark writes and reads variant. The suite includes DuckDB and Trino nanosecond values. Java and PyIceberg parse geometry, geography and unknown. The Java scan fixture checks geometry and geography as Avro WKB bytes. The pinned generic writer rejects spatial columns. | Round-trip real values across writers and readers, including time zones, precision, spatial reference systems and null-only unknown fields. Record unsupported combinations explicitly. |
 | Encryption | Wrapped key metadata round-trips through Java. The catalog refuses active manifest encryption. | Define key ownership, rotation, revocation and restore. Decrypt and validate under bounded resources before publication and GC. Prove inaccessible keys fail safely on every replica. |
@@ -65,17 +65,21 @@ record the revision, actual engine versions, provider and skipped cases.
 1. **Validate physical data.** The publication observer in
    `crates/crab-server/src/iceberg/dependencies.rs` decodes each distinct
    manifest once per table and evaluates deletes separately in each owning
-   snapshot. Validate the actual row counts and lineage in files independently
-   of the writer's manifest. Drive malformed fixtures through registration,
+   snapshot. The [physical reader](../../../crates/crab-server/src/iceberg/dependencies/physical.rs)
+   checks Parquet counts and column ranges, decodes bounded Avro, and validates
+   explicit lineage values by field ID. Ordinary Parquet data pages and
+   cross-file row identity still require independent checks. Drive malformed fixtures through registration,
    Git push and PR merge as well as REST. Check prior rows and Git heads.
 2. **Scale to long histories.** A persistent, disposable per-server index
-   reuses parsed summaries across commits. It still fetches source bytes.
-   Larger inventories use streaming LIST instead of individual HEADs. The
+   reuses parsed summaries across commits. Bound, immutable provider versions
+   can replace a manifest GET with a HEAD. Other sources need fresh bytes.
+   Larger inventories use streaming LIST for partial reads. The
    server bounds distinct manifests, live file references and retained v3
    data and vector entries at 100,000 each. Measure GET, HEAD and LIST
-   counts for sparse updates, restored tables and long histories. Before
-   skipping reads, bind each entry to immutable provider identity and compare
-   with a full walk after GC, replacement and crash recovery.
+   counts for sparse updates, restored tables and long histories. Compare
+   indexed results with a full walk after GC, replacement and crash recovery.
+   Extend version-bound reuse to physical files and vectors only with proof
+   that all ranges come from the same immutable object generation.
 3. **Prove recovery and retention together.** Reuse the
    [two-replica fixture](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs).
    It covers owner loss around publication, branch review, pinned reads and

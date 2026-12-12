@@ -1,3 +1,5 @@
+mod physical;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use apache_avro::types::Value;
@@ -7,7 +9,12 @@ use crab_storage::{StorageError, Store, StoreLayout};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 
-use super::{CatalogError, metadata::TableMetadata, tree};
+use super::{
+    CatalogError,
+    manifest_cache::{self, Index},
+    metadata::TableMetadata,
+    tree,
+};
 use uuid::Uuid;
 
 const MAX_AVRO_BYTES: u64 = 32 * 1024 * 1024;
@@ -18,10 +25,12 @@ const MAX_REFERENCES: usize = 100_000;
 const HEAD_CONCURRENCY: usize = 16;
 
 type Files = BTreeMap<String, u64>;
+type PhysicalFiles = BTreeMap<String, (physical::Claim, i64)>;
 
 #[derive(Default, Serialize, Deserialize)]
 struct References {
     files: Files,
+    claims: BTreeMap<String, physical::Claim>,
     preview_blocked: bool,
     manifests: BTreeMap<String, Manifest>,
     data: BTreeMap<String, DataFile>,
@@ -42,10 +51,18 @@ fn check_snapshot<'a>(
     paths: &BTreeMap<String, Manifest>,
     index: &'a BTreeMap<String, VerifiedManifest>,
     checked: &mut BTreeSet<(String, String, u64)>,
+    physical_files: &mut PhysicalFiles,
+    next: i64,
 ) -> Result<Vec<(&'a Vector, u64)>, CatalogError> {
     let mut data = BTreeMap::new();
     let mut vectors = BTreeMap::new();
     let mut ranges = Vec::new();
+    let upper = match snapshot.first_row_id {
+        Some(first) => first
+            .checked_add(snapshot.added_rows.unwrap_or_default())
+            .ok_or_else(|| invalid(&snapshot.manifest_list, "Invalid snapshot row allocation"))?,
+        None => next,
+    };
     for (path, descriptor) in paths {
         let Some(manifest) = index.get(path) else {
             return Err(invalid(path, "Unverified Iceberg manifest"));
@@ -54,10 +71,18 @@ fn check_snapshot<'a>(
         if descriptor.sequence > snapshot.sequence_number {
             return Err(invalid(path, "Manifest sequence exceeds snapshot sequence"));
         }
+        // A retained file must satisfy every owning snapshot. Keep the
+        // tightest allocation and validate its bytes once, including upgrades.
+        for (location, &claim) in &entries.claims {
+            let (previous, bound) = physical_files
+                .entry(location.clone())
+                .or_insert((claim, upper));
+            if *previous != claim {
+                return Err(invalid(location, "Conflicting physical file metadata"));
+            }
+            *bound = (*bound).min(upper);
+        }
         if let Some(first) = snapshot.first_row_id {
-            let upper = first
-                .checked_add(snapshot.added_rows.unwrap_or_default())
-                .ok_or_else(|| invalid(path, "Invalid snapshot row allocation"))?;
             if entries.explicit_ranges.iter().any(|&(_, end)| end > upper) {
                 return Err(invalid(path, "Data file exceeds snapshot row allocation"));
             }
@@ -135,24 +160,30 @@ pub(super) async fn verify(
     cache: Option<&std::path::Path>,
 ) -> Result<(), CatalogError> {
     let root = tree::table_location(repository, metadata.table_uuid);
+    let mut cache = Index::open(cache).await;
     let mut index = BTreeMap::<String, VerifiedManifest>::new();
     let mut checked = BTreeSet::new();
+    let mut physical_files = PhysicalFiles::new();
     let mut remaining = MAX_REFERENCES;
     let mut files = Files::new();
     let vectors = metadata.format_version == 3;
+    let first_lineage = metadata
+        .snapshots
+        .iter()
+        .filter(|snapshot| snapshot.first_row_id.is_some())
+        .map(|snapshot| snapshot.sequence_number)
+        .min();
     for snapshot in &metadata.snapshots {
-        let content = read(
-            repository,
-            layout,
-            &root,
-            &snapshot.manifest_list,
-            None,
-            MAX_AVRO_BYTES,
+        let location = &snapshot.manifest_list;
+        let paths = indexed(
+            layout.store(),
+            key(repository, layout, &root, location)?,
+            location,
+            Record::Manifest { preview: false },
+            &mut cache,
         )
-        .await?;
-        let paths = indexed(content, Record::Manifest { preview: false }, cache)
-            .await?
-            .manifests;
+        .await?
+        .manifests;
         for (path, &descriptor) in &paths {
             if let Some(previous) = index.get(path) {
                 // An upgraded table assigns row IDs to reused v2 manifests in
@@ -172,29 +203,35 @@ pub(super) async fn verify(
                     "Too many Iceberg manifests in one table".into(),
                 ));
             }
-            let content = read(
-                repository,
-                layout,
-                &root,
-                path,
-                Some(descriptor.size),
-                MAX_AVRO_BYTES,
-            )
-            .await?;
             let mut references = indexed(
-                content,
+                layout.store(),
+                key(repository, layout, &root, path)?,
+                path,
                 Record::File {
                     vectors,
                     manifest: descriptor,
                     preview: false,
                 },
-                cache,
+                &mut cache,
             )
             .await?;
+            // Rewritten v2 manifests may carry old position deletes. Only
+            // the file sequence identifies when the physical file was added.
+            if let Some(first) = first_lineage
+                && let Some((location, _)) = references
+                    .claims
+                    .iter()
+                    .find(|(_, claim)| claim.content == 1 && claim.file_sequence >= first)
+            {
+                return Err(invalid(
+                    location,
+                    "New v3 position deletes require deletion vectors",
+                ));
+            }
             // Multiple manifests can name the same paths. Bound the retained
             // summaries as well as the unique object inventory.
             remaining = remaining
-                .checked_sub(references.data.len() + references.vectors.len())
+                .checked_sub(references.claims.len() + references.vectors.len())
                 .ok_or_else(|| invalid(path, "Too many live Iceberg manifest entries"))?;
             for (location, length) in std::mem::take(&mut references.files) {
                 insert(&mut files, location, length)?;
@@ -208,7 +245,17 @@ pub(super) async fn verify(
             );
         }
         if vectors {
-            let pending = check_snapshot(snapshot, &paths, &index, &mut checked)?;
+            let next = metadata
+                .next_row_id
+                .ok_or_else(|| invalid(&snapshot.manifest_list, "Missing row allocation"))?;
+            let pending = check_snapshot(
+                snapshot,
+                &paths,
+                &index,
+                &mut checked,
+                &mut physical_files,
+                next,
+            )?;
             for (vector, rows) in pending {
                 if vector.size() > MAX_AVRO_BYTES {
                     return Err(invalid(&vector.location, "Deletion vector exceeds 32 MiB"));
@@ -249,13 +296,41 @@ pub(super) async fn verify(
         insert(&mut files, path.to_owned(), size)?;
     }
 
+    // A complete bounded GET proves the size as well as the contents.
+    // Retain the independent inventory check for partial reads and vectors.
+    files.retain(|location, _| {
+        !physical_files
+            .get(location)
+            .is_some_and(|(claim, _)| claim.read_whole())
+    });
+    inventory(repository, layout, metadata, &root, files).await?;
+    stream::iter(physical_files)
+        .map(|(location, (claim, upper))| {
+            let root = &root;
+            async move {
+                let path = key(repository, layout, root, &location)?;
+                physical::verify(layout.store(), &path, &location, claim, upper).await
+            }
+        })
+        .buffer_unordered(4)
+        .try_for_each(|()| async { Ok(()) })
+        .await
+}
+
+async fn inventory(
+    repository: Uuid,
+    layout: &StoreLayout<Store>,
+    metadata: &TableMetadata,
+    root: &str,
+    files: Files,
+) -> Result<(), CatalogError> {
     // A fresh listing proves presence after GC or restore. Never substitute
     // cached manifest results for the current object inventory.
     if files.len() >= 2 * HEAD_CONCURRENCY {
         let prefix = layout.table_path(&metadata.table_uuid.to_string());
         let mut wanted = files
             .iter()
-            .map(|(location, size)| Ok((key(repository, layout, &root, location)?, *size)))
+            .map(|(location, size)| Ok((key(repository, layout, root, location)?, *size)))
             .collect::<Result<BTreeMap<_, _>, CatalogError>>()?;
         let mut inventory = layout.store().list_stream(&prefix);
         while let Some(object) = inventory.try_next().await.map_err(super::storage_failure)? {
@@ -278,23 +353,20 @@ pub(super) async fn verify(
     }
 
     stream::iter(files)
-        .map(|(location, size)| {
-            let root = &root;
-            async move {
-                let path = key(repository, layout, root, &location)?;
-                let stored = layout
-                    .store()
-                    .head(&path)
-                    .await
-                    .map_err(|e| load_error(&location, e))?;
-                if stored.size != size {
-                    return Err(invalid(
-                        &location,
-                        "Object size differs from Iceberg metadata",
-                    ));
-                }
-                Ok(())
+        .map(|(location, size)| async move {
+            let path = key(repository, layout, root, &location)?;
+            let stored = layout
+                .store()
+                .head(&path)
+                .await
+                .map_err(|e| load_error(&location, e))?;
+            if stored.size != size {
+                return Err(invalid(
+                    &location,
+                    "Object size differs from Iceberg metadata",
+                ));
             }
+            Ok(())
         })
         .buffer_unordered(HEAD_CONCURRENCY)
         .try_for_each(|()| async { Ok(()) })
@@ -599,7 +671,7 @@ fn load_error(location: &str, error: StorageError) -> CatalogError {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize)]
 enum Record {
     Manifest {
         preview: bool,
@@ -612,47 +684,103 @@ enum Record {
 }
 
 async fn records(bytes: Bytes, record: Record) -> Result<References, CatalogError> {
-    indexed(bytes, record, None).await
+    parse(bytes, record, &mut Index::default(), None).await
+}
+
+#[derive(Serialize, Deserialize)]
+struct Versioned {
+    version: String,
+    size: u64,
+    references: References,
 }
 
 async fn indexed(
+    store: &Store,
+    path: object_store::path::Path,
+    location: &str,
+    record: Record,
+    cache: &mut Index,
+) -> Result<References, CatalogError> {
+    let expected = match record {
+        Record::Manifest { .. } => None,
+        Record::File { manifest, .. } => Some(manifest.size),
+    };
+    // A path alone can be reused after GC, restore or a provider move.
+    // A fresh HEAD may replace the GET only for a specific transport and
+    // immutable version returned with the bytes that populated the index.
+    let source = store
+        .read_prefix_target_identity(&path)
+        .filter(|_| cache.enabled())
+        .and_then(|target| manifest_cache::key(path.as_ref().as_bytes(), (target, record)).ok());
+    if let Some(key) = source
+        && let Ok(Some(hit)) = cache
+            .run(move |db| manifest_cache::lookup::<Versioned>(db?, &key))
+            .await
+    {
+        let current = store
+            .head(&path)
+            .await
+            .map_err(|e| load_error(location, e))?;
+        if current.version.as_ref() == Some(&hit.version)
+            && current.size == hit.size
+            && expected.is_none_or(|size| size == hit.size)
+        {
+            return Ok(hit.references);
+        }
+    }
+    let (bytes, identity) = store
+        .get_with_etag_bounded(&path, MAX_AVRO_BYTES)
+        .await
+        .map_err(|e| load_error(location, e))?;
+    if expected.is_some_and(|size| size != bytes.len() as u64) {
+        return Err(invalid(
+            location,
+            "Object size differs from Iceberg metadata",
+        ));
+    }
+    // S3 uses a mutable "null" version when versioning is suspended.
+    let version = identity
+        .version
+        .filter(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("null"));
+    parse(bytes, record, cache, source.zip(version)).await
+}
+
+async fn parse(
     bytes: Bytes,
     record: Record,
-    cache: Option<&std::path::Path>,
+    cache: &mut Index,
+    versioned: Option<([u8; 32], String)>,
 ) -> Result<References, CatalogError> {
-    let path = cache.map(std::path::Path::to_owned);
-    tokio::task::spawn_blocking(move || {
-        let Some(path) = path else {
-            return parse_container(&bytes, record);
-        };
-        let key = super::manifest_cache::key(
-            &bytes,
-            match record {
-                Record::Manifest { .. } => None,
-                Record::File {
-                    vectors, manifest, ..
-                } => Some((vectors, manifest)),
-            },
-        )?;
-        let mut db = super::manifest_cache::open(&path);
-        if let Some(hit) = db
-            .as_ref()
-            .and_then(|db| super::manifest_cache::lookup(db, &key))
-        {
-            return Ok(hit);
-        }
-        let refs = parse_container(&bytes, record)?;
-        if let Some(db) = db.as_mut() {
-            super::manifest_cache::save(db, &key, &refs);
-        }
-        Ok(refs)
-    })
-    .await
-    .map_err(|error| {
-        tracing::error!(?error, "Iceberg manifest reader failed");
-        CatalogError::Internal("Iceberg manifest reader failed".into())
-    })?
-    .map_err(|error| CatalogError::BadRequest(format!("Invalid Iceberg Avro metadata: {error}")))
+    cache
+        .run(move |db| {
+            let Some(db) = db else {
+                return parse_container(&bytes, record);
+            };
+            if let Some((key, version)) = versioned {
+                let entry = Versioned {
+                    version,
+                    size: bytes.len() as u64,
+                    references: parse_container(&bytes, record)?,
+                };
+                manifest_cache::save(db, &key, &entry);
+                return Ok(entry.references);
+            }
+            let key = manifest_cache::key(&bytes, record)?;
+            if let Some(hit) = manifest_cache::lookup(db, &key) {
+                return Ok(hit);
+            }
+            let refs = parse_container(&bytes, record)?;
+            manifest_cache::save(db, &key, &refs);
+            Ok(refs)
+        })
+        .await
+        .map_err(|error| {
+            tracing::error!(?error, "Iceberg manifest reader failed");
+            CatalogError::Internal("Iceberg manifest reader failed".into())
+        })?
+        .map_err(|error| {
+            CatalogError::BadRequest(format!("Invalid Iceberg Avro metadata: {error}"))
+        })
 }
 
 fn parse_container(bytes: &[u8], record: Record) -> ParseResult<References> {
@@ -787,6 +915,25 @@ fn reference(
             if sequence > file_sequence || file_sequence > manifest.sequence {
                 return Err("Invalid Iceberg data or file sequence number".into());
             }
+            if vectors && !preview && !is_vector {
+                let format = match file.get("file_format") {
+                    _ if is_parquet => physical::Format::Parquet,
+                    Some(Value::String(name)) if name.eq_ignore_ascii_case("avro") => {
+                        physical::Format::Avro
+                    }
+                    _ => return Err("Unsupported Iceberg v3 physical file format".into()),
+                };
+                let claim = physical::Claim {
+                    format,
+                    rows,
+                    size,
+                    file_sequence,
+                    content,
+                };
+                if references.claims.insert(path.clone(), claim).is_some() {
+                    return Err("Repeated Iceberg physical file".into());
+                }
+            }
             let partition = Partition {
                 spec_id: manifest.spec_id,
                 values: fields(file.remove("partition").ok_or("Missing partition")?)?
@@ -890,6 +1037,9 @@ fn deletion_vector(fields: &BTreeMap<String, Value>) -> ParseResult<(&str, std::
         u64::try_from(*offset)?..u64::try_from(offset + length)?,
     ))
 }
+
+#[cfg(test)]
+mod versions;
 
 #[cfg(test)]
 mod tests {

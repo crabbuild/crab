@@ -605,17 +605,41 @@ supplies access to referenced tables.
   spec and tuple, inherited sequence, byte range, checksum, bitmap ordering,
   cardinality and positions against the target's declared record count.
   A vector is limited to 32 MiB. Lineage snapshots must allocate space for
-  inherited rows, with non-overlapping file and manifest ranges. These
-  checks do not scan the physical row ID columns or reconcile Parquet
-  footers against every manifest entry.
+  inherited rows, with non-overlapping file and manifest ranges. Publication
+  rejects new position delete files with file sequences at or beyond the
+  earliest retained lineage snapshot. Upgraded tables can retain older
+  position deletes. Expired history limits proof of the original upgrade date.
+- **Physical file checks.** For v3, including retained v2 snapshots, Crab
+  checks each distinct live data or non-vector delete file once against
+  the strictest retained declaration. Parquet footer, row group totals and
+  scalar column counts must agree with the manifest. Crab rejects external
+  column chunks and invalid ranges. It reads a 64 KiB tail, the file magic,
+  any missing footer bytes and the two stored lineage columns by Iceberg
+  field ID. Avro uses bounded full-file decoding. Explicit row IDs must be
+  nonnegative and below the snapshot allocation ceiling. Update sequences
+  must be nonnegative and no later than the file sequence. Missing and null
+  values inherit as specified by [Iceberg](https://iceberg.apache.org/spec/#row-lineage).
+  Checking these bounds cannot prove uniqueness across all live rows or
+  the preservation of individual identities during a rewrite.
+  The Parquet footer and each compressed or declared uncompressed lineage
+  chunk have a 32 MiB limit. Avro files have 32 MiB stored and decoded
+  limits and a 100,000-record limit. Unsupported physical formats including
+  ORC and unreadable encrypted files prevent v3 publication. Check existing
+  files before upgrading. V2 tables keep the storage inventory checks.
 - **Dependency index.** The receive observer reads each distinct manifest
   once per table validation. A disposable SQLite index in the server Cell
   data directory caches decoded summaries by source digest, parser version
   and inheritance context. The index has a 64 MiB page budget and a 4 MiB
   entry limit. A missing, corrupt or busy index causes a fresh parse.
-  The server still reads the source bytes and evaluates membership in each
-  snapshot. With 32 or more live objects a fresh table-prefix listing checks
+  For a bound storage target, a fresh HEAD matching the previously read
+  provider version and object size permits reuse of a manifest or list
+  without downloading it. The cache key includes the transport identity,
+  path and parser context. Missing versions, [S3 null versions](https://docs.aws.amazon.com/AmazonS3/latest/userguide/AddingObjectstoVersionSuspendedBuckets.html)
+  and ambiguous routes require a fresh bounded GET. Membership is checked
+  separately for each snapshot. Whole-file reads also prove presence
+  and size. For 32 or more remaining objects a table-prefix listing checks
   sizes and presence. Smaller inventories use at most 16 concurrent HEADs.
+  Physical checks run on up to four files concurrently per table validation.
   Neither GC nor recovery relies on this local index.
 - **`remove-snapshots`** from a client is accepted. It edits metadata and
   deletes no file.
