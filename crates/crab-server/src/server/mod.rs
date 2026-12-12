@@ -90,6 +90,8 @@ pub(crate) struct Server {
     pub(crate) auth: Option<Authentication>,
     /// The S3 listener's settings, when this server serves S3.
     pub(crate) s3: Option<crate::S3Config>,
+    /// The Iceberg catalog's commit turns and admission, served with `[s3]`.
+    pub(crate) iceberg: crate::iceberg::State,
     /// The Hugging Face listener's settings, when this server serves Hub clients.
     pub(crate) huggingface: Option<crate::HuggingFaceConfig>,
     pub(crate) package_storage: Option<crate::packages::PackageStorageRoot>,
@@ -155,6 +157,7 @@ impl Server {
             receives: tokio_util::task::TaskTracker::new(),
             auth: None,
             s3: None,
+            iceberg: Default::default(),
             huggingface: None,
             package_storage,
             oci_token_key: *blake3::hash(b"crab/test-oci-token-key/v1").as_bytes(),
@@ -574,6 +577,7 @@ pub async fn serve(config: Config) -> Result<()> {
         receives: tokio_util::task::TaskTracker::new(),
         auth,
         s3: config.s3.clone(),
+        iceberg: Default::default(),
         huggingface: config.huggingface.clone(),
         package_storage,
         oci_token_key,
@@ -660,6 +664,7 @@ pub async fn serve(config: Config) -> Result<()> {
                   server.node_healthy.store(true, Ordering::Release);
                   if server.s3.is_some() {
                       background.spawn(crate::s3::multipart::sweep(server.clone()));
+                      background.spawn(crate::iceberg::maintenance::run(server.clone()));
                   }
                   s3 = s3_listener.take().map(|listener| {
                       tokio_util::task::AbortOnDropHandle::new(tokio::spawn(crate::s3::serve(

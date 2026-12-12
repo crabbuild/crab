@@ -8,18 +8,12 @@ use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 use super::process::{
-    ProcessFixture, get_session, git, git_authenticated, login, provision, run, stop,
+    PUBLIC_ORIGIN, ProcessFixture, get_session, git, git_replica, login, provision, run, stop,
 };
 
-async fn write(
-    request: RequestBuilder,
-    origin: &str,
-    cookie: &str,
-    csrf: &str,
-    body: Value,
-) -> Value {
+async fn write(request: RequestBuilder, cookie: &str, csrf: &str, body: Value) -> Value {
     request
-        .header(header::ORIGIN, origin)
+        .header(header::ORIGIN, PUBLIC_ORIGIN)
         .header(header::COOKIE, cookie)
         .header("x-csrf-token", csrf)
         .json(&body)
@@ -34,8 +28,7 @@ async fn write(
 }
 
 async fn assert_head(remote: &str, token: &str, head: &str) {
-    let observed =
-        run(git_authenticated(token).args(["ls-remote", remote, "refs/heads/main"])).await;
+    let observed = run(git_replica(token).args(["ls-remote", remote, "refs/heads/main"])).await;
     assert_eq!(observed, format!("{head}\trefs/heads/main"));
 }
 
@@ -55,8 +48,7 @@ async fn assert_revoked(client: &Client, remote: &str, token: &str) {
 }
 
 async fn wait_for_receive(data: &Path, prefix: &[u8]) {
-    // A file containing this request proves the replica authorized it and
-    // consumed its first chunk before the other replica revokes the token.
+    // The staged first chunk proves the owner accepted the request before revocation.
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             for session in std::fs::read_dir(data.join("sessions")).unwrap() {
@@ -96,10 +88,11 @@ async fn commit(source: &Path, message: &str) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a built crab-server and an isolated RustFS bucket"]
 async fn rustfs_automation_revocation_blocks_admitted_push_and_survives_restart() {
-    let fixture = ProcessFixture::new("automation").await;
-    let client = &fixture.client;
+    let fixture = ProcessFixture::with_shared_origin("automation").await;
     let first = &fixture.first;
     let second = &fixture.second;
+    let client = &first.public_client();
+    let peer_client = &second.public_client();
     let first_process = fixture.start(first).await;
     let organization = Uuid::now_v7().to_string();
     let bootstrap = fixture.local.path().join("organization.json");
@@ -125,21 +118,20 @@ async fn rustfs_automation_revocation_blocks_admitted_push_and_survives_restart(
     .await;
     let org = format!("/api/organizations/{organization}");
     fixture.prepare_account_audit(first).await;
-    provision(client, &first.origin, "alice-id").await;
+    provision(client, PUBLIC_ORIGIN, "alice-id").await;
     let cookie = login(
         client,
-        &first.origin,
+        PUBLIC_ORIGIN,
         &format!("/-/organizations/{organization}"),
     )
     .await;
-    let session = get_session(client, &first.origin, &cookie).await;
+    let session = get_session(client, PUBLIC_ORIGIN, &cookie).await;
     let repo = write(
         // Fresh RustFS setup initializes Git and a Cell before acknowledging
         // catalog readiness. Keep that deadline separate from revocation.
         client
-            .post(format!("{}{org}/repositories/creation", first.origin))
+            .post(format!("{PUBLIC_ORIGIN}{org}/repositories/creation"))
             .timeout(Duration::from_secs(60)),
-        &first.origin,
         &cookie,
         session["csrf"].as_str().unwrap(),
         json!({"request_id":Uuid::now_v7(),"name":"library","description":""}),
@@ -148,12 +140,12 @@ async fn rustfs_automation_revocation_blocks_admitted_push_and_survives_restart(
     let path = format!("/git/{}/library.git", repo["owner"].as_str().unwrap());
     let remote_a = format!("{}{path}", first.origin);
     let remote_b = format!("{}{path}", second.origin);
-    let automation = format!("{org}/automation");
-    let change = async |origin: &str, version: u64, edit: Value| {
-        let session = get_session(client, origin, &cookie).await;
+    let public_remote = format!("{PUBLIC_ORIGIN}{path}");
+    let automation = format!("{PUBLIC_ORIGIN}{org}/automation");
+    let change = async |client: &Client, version: u64, edit: Value| {
+        let session = get_session(client, PUBLIC_ORIGIN, &cookie).await;
         write(
-            client.post(format!("{origin}{automation}")),
-            origin,
+            client.post(&automation),
             &cookie,
             session["csrf"].as_str().unwrap(),
             json!({"expected_version":version,"edit":edit}),
@@ -161,7 +153,7 @@ async fn rustfs_automation_revocation_blocks_admitted_push_and_survives_restart(
         .await
     };
     let created = change(
-        &first.origin,
+        client,
         0,
         json!({
             "kind":"create","name":"Release pipeline",
@@ -171,10 +163,10 @@ async fn rustfs_automation_revocation_blocks_admitted_push_and_survives_restart(
     .await;
     let identity = &created["identity"];
     let issue = || json!({"kind":"issue","identity":identity,"hours":1});
-    let issued = change(&first.origin, 1, issue()).await;
+    let issued = change(client, 1, issue()).await;
     let token = issued["token"].as_str().unwrap();
     let listed: Value = client
-        .get(format!("{}{automation}", first.origin))
+        .get(&automation)
         .header(header::COOKIE, &cookie)
         .send()
         .await
@@ -191,7 +183,7 @@ async fn rustfs_automation_revocation_blocks_admitted_push_and_survives_restart(
     else {
         panic!("only the first token should have been issued");
     };
-    let replacement = change(&first.origin, 2, issue()).await;
+    let replacement = change(client, 2, issue()).await;
     let fresh = replacement["token"].as_str().unwrap();
 
     let source = fixture.local.path().join("git");
@@ -200,7 +192,7 @@ async fn rustfs_automation_revocation_blocks_admitted_push_and_survives_restart(
         .arg(&source))
     .await;
     let original = commit(&source, "Seed library").await;
-    run(git_authenticated(token)
+    run(git_replica(token)
         .current_dir(&source)
         .args(["push", &remote_a, "main"]))
     .await;
@@ -223,8 +215,8 @@ async fn rustfs_automation_revocation_blocks_admitted_push_and_survives_restart(
         paused.await.unwrap();
         Ok(pack.stdout)
     }));
-    let request = client
-        .post(format!("{remote_b}/git-receive-pack"))
+    let request = peer_client
+        .post(format!("{public_remote}/git-receive-pack"))
         .timeout(Duration::from_secs(45))
         .basic_auth("crab", Some(token))
         .header(
@@ -233,12 +225,11 @@ async fn rustfs_automation_revocation_blocks_admitted_push_and_survives_restart(
         )
         .body(Body::wrap_stream(body));
     let push = AbortOnDropHandle::new(tokio::spawn(async move { request.send().await }));
-    // The repository was opened by the first replica. The second accepts the
-    // public request and forwards it to that owner for staging.
+    // The peer forwards the receive to the first replica, which owns the repository.
     wait_for_receive(&first.data, &prefix).await;
 
     change(
-        &second.origin,
+        peer_client,
         3,
         json!({"kind":"revoke","identity":identity,"token":listed_token["id"]}),
     )
@@ -246,16 +237,16 @@ async fn rustfs_automation_revocation_blocks_admitted_push_and_survives_restart(
     resume.send(()).unwrap();
     assert_eq!(push.await.unwrap().unwrap().status(), StatusCode::NOT_FOUND);
 
-    for remote in [&remote_a, &remote_b] {
-        assert_revoked(client, remote, token).await;
+    for (client, remote) in [(client, &remote_a), (peer_client, &remote_b)] {
+        assert_revoked(client, &public_remote, token).await;
         assert_head(remote, fresh, &original).await;
     }
     stop(second_process).await;
     let second_process = fixture.start(second).await;
-    assert_revoked(client, &remote_b, token).await;
+    assert_revoked(peer_client, &public_remote, token).await;
     assert_head(&remote_b, fresh, &original).await;
 
-    run(git_authenticated(fresh)
+    run(git_replica(fresh)
         .current_dir(&source)
         .args(["push", &remote_b, "main"]))
     .await;

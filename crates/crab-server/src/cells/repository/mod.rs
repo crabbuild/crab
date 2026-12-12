@@ -30,6 +30,7 @@ pub(crate) mod dataset_jobs;
 pub(crate) mod deploy_tokens;
 pub(crate) mod file_commands;
 pub(crate) mod git_publication;
+pub(crate) mod iceberg_maintenance;
 pub(crate) mod integrations;
 pub(crate) mod webhooks;
 pub(crate) use issues::{ListComments, UpdateComment, UpdateIssue};

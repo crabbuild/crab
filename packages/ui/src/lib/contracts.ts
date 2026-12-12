@@ -53,6 +53,27 @@ export type SessionMode = "local" | "oidc" | "github";
 export type Session = { sign_in_id: string | null, authenticated: boolean, mode: SessionMode, user: SessionIdentity | null, csrf: string | null, can_sign_up: boolean, avatar?: AvatarConfig, };
 
 // prettier-ignore
+export type IcebergConnection = { warehouse: string, reference: string, s3_endpoint: string | null, region: string, };
+
+// prettier-ignore
+export type IcebergSnapshot = { id: string, operation: string, timestamp_ms: number, };
+
+// prettier-ignore
+export type IcebergTableView = { name: string, location: string, schema: unknown, current_snapshot: string | null, snapshot_count: number, snapshots: Array<IcebergSnapshot>, };
+
+// prettier-ignore
+export type IcebergBrowserView = { connection: IcebergConnection | null, commit: string | null, namespaces: Array<string>, tables: Array<string>, table: IcebergTableView | null, };
+
+// prettier-ignore
+export type IcebergRetention = { min_snapshots: number, max_snapshot_age_hours: number, };
+
+// prettier-ignore
+export type IcebergMaintenanceResult = { id: string, started_ms: number, finished_ms: number, reference: string, expired_snapshots: number | null, compacted_files: number | null, error: string | null, };
+
+// prettier-ignore
+export type IcebergMaintenanceView = { retention: IcebergRetention | null, compact: boolean, reference: string | null, due_ms: number | null, running_since_ms: number | null, history: Array<IcebergMaintenanceResult>, };
+
+// prettier-ignore
 export type DatasetJobOperation = "prepare";
 
 // prettier-ignore

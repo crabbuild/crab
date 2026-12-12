@@ -374,6 +374,25 @@ impl Repository {
         .map_err(Into::into)
     }
 
+    /// Extend the upload-to-publication window under repository GC writer admission.
+    pub(crate) async fn mark_iceberg_write(&self, table: &str) -> crab_storage::Result<()> {
+        self.store
+            .put(
+                &self.layout.table_gc_identity_path(),
+                bytes::Bytes::copy_from_slice(self.id.as_bytes()),
+            )
+            .await?;
+        // Same-content retries do not necessarily change the uploaded object's age.
+        // This separate marker records activity using the provider's clock.
+        self.store
+            .put_overwrite(
+                &self.layout.table_write_marker(table),
+                bytes::Bytes::from_static(b"1"),
+            )
+            .await?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) async fn open_view(
         &self,

@@ -871,6 +871,9 @@ async fn finish(operation: OperationContext, built: Result<Built, Refusal>) -> S
 /// The S3 answer to a refused or failed publication, naming the policy.
 fn publication_error(error: &ReceiveError) -> S3Error {
     use crab_git::receive_plan::ReceivePlanError;
+    if let ReceiveError::Graph(ReceivePlanError::Subtree { source }) = error {
+        return S3Error::with_message(S3ErrorCode::InvalidRequest, source.to_string());
+    }
     let (code, message): (S3ErrorCode, &str) = match error {
         ReceiveError::Forbidden | ReceiveError::NotFound => {
             (S3ErrorCode::AccessDenied, "Write access is required")

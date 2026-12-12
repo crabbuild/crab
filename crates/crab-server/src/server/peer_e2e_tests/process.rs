@@ -19,16 +19,35 @@ use crate::tests::{
     tls::IdentityFiles,
 };
 
+pub(super) const PUBLIC_ORIGIN: &str = "http://localhost";
+
 pub(super) struct Replica {
     pub(super) config: PathBuf,
     pub(super) data: PathBuf,
     pub(super) origin: String,
     management: SocketAddr,
+    api: SocketAddr,
+}
+
+impl Replica {
+    pub(super) fn public_client(&self) -> Client {
+        client_builder()
+            .resolve("localhost", self.api)
+            .build()
+            .unwrap()
+    }
+}
+
+fn client_builder() -> reqwest::ClientBuilder {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
 }
 
 pub(super) struct ProcessFixture {
     binary: PathBuf,
-    storage_endpoint: String,
+    pub(super) storage_endpoint: String,
     pub(super) local: tempfile::TempDir,
     pub(super) provider: Arc<Provider>,
     pub(super) client: Client,
@@ -44,6 +63,19 @@ impl ProcessFixture {
     }
 
     pub(super) async fn with_endpoint(scenario: &str, storage_endpoint: &str) -> Self {
+        Self::configure(scenario, storage_endpoint, None).await
+    }
+
+    pub(super) async fn with_shared_origin(scenario: &str) -> Self {
+        let endpoint = std::env::var("AWS_ENDPOINT_URL_S3").unwrap();
+        Self::configure(scenario, &endpoint, Some(PUBLIC_ORIGIN)).await
+    }
+
+    async fn configure(
+        scenario: &str,
+        storage_endpoint: &str,
+        public_origin: Option<&str>,
+    ) -> Self {
         let required = |name| std::env::var(name).unwrap_or_else(|_| panic!("missing {name}"));
         let binary = std::path::PathBuf::from(required("CRAB_HTTP_CELL_TEST_BINARY"));
         let bucket = required("CRAB_HTTP_CELL_TEST_BUCKET");
@@ -95,6 +127,8 @@ access = "read"
             let cells = files.config(format!("https://{management}").parse().unwrap());
             let config = local.path().join(format!("{name}.toml"));
             let data = local.path().join(name);
+            // Owner forwarding retains the authority from the public request.
+            let public_url = public_origin.unwrap_or(origin);
             std::fs::write(
                 &config,
                 format!(
@@ -114,7 +148,7 @@ durability = "object"
 [auth]
 issuer = "{}"
 client_id = "crab-browser"
-public_url = "{origin}"
+public_url = "{public_url}"
 state_key_file = {state_key:?}
 scim_token_file = {scim_key:?}
 "#,
@@ -132,6 +166,7 @@ scim_token_file = {scim_key:?}
                 data,
                 origin: origin.into(),
                 management,
+                api,
             }
         };
         let first = config("first", api_a, management_a, &origin_a);
@@ -153,12 +188,7 @@ scim_token_file = {scim_key:?}
             ])
             .arg(&members))
         .await;
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap();
+        let client = client_builder().build().unwrap();
         Self {
             binary,
             storage_endpoint: storage_endpoint.to_owned(),
@@ -277,6 +307,14 @@ async fn start(
     origin: &str,
     storage_endpoint: &str,
 ) -> Child {
+    let document: toml::Value = std::fs::read_to_string(config).unwrap().parse().unwrap();
+    let public_url: url::Url = document
+        .get("auth")
+        .and_then(|auth| auth.get("public_url"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or(origin)
+        .parse()
+        .unwrap();
     let log_path = config.with_extension("log");
     let log = std::fs::File::create(&log_path).unwrap();
     let mut process = server_command(binary, config)
@@ -293,6 +331,7 @@ async fn start(
             }
             if client
                 .get(format!("{origin}/api/session"))
+                .header(header::HOST, public_url.authority())
                 .send()
                 .await
                 .is_ok_and(|r| r.status().is_success())
@@ -447,6 +486,12 @@ pub(super) fn git() -> Command {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .kill_on_drop(true);
+    command
+}
+
+pub(super) fn git_replica(token: &str) -> Command {
+    let mut command = git_authenticated(token);
+    command.args(["-c", "http.extraHeader=Host: localhost"]);
     command
 }
 

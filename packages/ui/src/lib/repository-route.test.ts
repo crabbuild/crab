@@ -54,6 +54,16 @@ describe("GitHub repository addresses", () => {
       { view: "datasets", rev: "feature/x" },
     ],
     [
+      {
+        view: "tables",
+        rev: "refs/tags/release/2026",
+        namespace: "analytics.events",
+        table: "weekly",
+      },
+      "/team/repo.name/tables/refs%2Ftags%2Frelease%2F2026?namespace=analytics.events&table=weekly",
+      { view: "tables", rev: "refs/tags/release/2026" },
+    ],
+    [
       { rev: "refs/heads/feature/x", path: hex("src"), kind: "Tree" },
       "/team/repo.name/tree/feature%2Fx/src",
       { rev: "feature/x", path: hex("src"), kind: "Tree" },

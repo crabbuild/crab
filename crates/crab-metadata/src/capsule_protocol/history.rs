@@ -60,7 +60,7 @@ impl HistorySegmentPointer {
         self.previous_segment_hash.as_deref()
     }
 
-    /// Return the number of transactions retained by this segment.
+    /// Return the number of distinct transactions retained by this segment.
     #[must_use]
     pub fn transaction_count(&self) -> u32 {
         self.transaction_count
@@ -183,12 +183,16 @@ impl HistorySegment {
 
     /// Build the exact pointer installed in the repository root.
     pub fn pointer(&self) -> Result<HistorySegmentPointer> {
-        let transaction_count = self
+        // A multi-ref publication can be retained in several runs that
+        // compacted independently. Keep each run and count the publication once.
+        let transactions = self
             .payload
             .capsule_runs
             .iter()
-            .try_fold(0_u32, |total, run| total.checked_add(run.capsule_count()))
-            .ok_or_else(|| contract_error("history transaction count overflowed"))?;
+            .flat_map(CapsulePointer::transaction_ids)
+            .collect::<BTreeSet<_>>();
+        let transaction_count = u32::try_from(transactions.len())
+            .map_err(|_| contract_error("history transaction count overflowed"))?;
         Ok(HistorySegmentPointer {
             hash: self.hash.clone(),
             size: self.bytes.len() as u64,
@@ -304,18 +308,10 @@ fn validate_payload(payload: &HistorySegmentPayload) -> Result<()> {
     // compacting new transactions. Their sources remain owned by the checkpoint;
     // requiring a new run would make an already-checkpointed state unrestorable.
     let mut run_hashes = BTreeSet::new();
-    let mut transaction_ids = BTreeSet::new();
     for run in &payload.capsule_runs {
         validate_capsule_pointer(run)?;
         if !run_hashes.insert(run.hash()) {
             return Err(contract_error("history segment repeats a capsule run"));
-        }
-        for transaction_id in run.transaction_ids() {
-            if !transaction_ids.insert(transaction_id) {
-                return Err(contract_error(
-                    "history segment repeats a transaction identity",
-                ));
-            }
         }
     }
     Ok(())
@@ -599,14 +595,42 @@ mod tests {
     }
 
     #[test]
-    fn history_segment_rejects_duplicate_transaction_identity() {
+    fn history_retains_shared_transactions_in_distinct_runs() {
+        let mut state = state();
+        // Another ref compacted the shared publication together with its own
+        // successor. Both physical runs can still be used by the checkpoint.
+        state.capsule_runs.push(
+            CapsulePointer::new(
+                "6".repeat(64),
+                300,
+                200,
+                100,
+                "5".repeat(64),
+                1,
+                vec!["4".repeat(64), "7".repeat(64)],
+                "2".repeat(64),
+            )
+            .unwrap(),
+        );
+        let segment = HistorySegment::build(checkpoint(), None, state.clone()).unwrap();
+        let decoded = HistorySegment::decode(segment.bytes().clone()).unwrap();
+
+        assert_eq!(decoded.capsule_runs(), state.capsule_runs);
+        assert_eq!(decoded.pointer().unwrap().transaction_count(), 2);
+    }
+
+    #[test]
+    fn history_segment_rejects_duplicate_physical_runs() {
         let mut state = state();
         state.capsule_runs.push(run());
 
         let error = HistorySegment::build(checkpoint(), None, state)
-            .expect_err("duplicate transaction identity must fail");
+            .expect_err("duplicate capsule run must fail");
 
-        assert!(matches!(error, MetadataError::CapsuleContract { .. }));
+        assert!(
+            matches!(error, MetadataError::CapsuleContract { reason, .. }
+            if reason == "history segment repeats a capsule run")
+        );
     }
 
     #[test]

@@ -11,6 +11,7 @@ mod git;
 mod git_import;
 mod github;
 mod huggingface;
+mod iceberg;
 mod integrity;
 mod local_disk;
 mod markdown;

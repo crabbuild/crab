@@ -5,7 +5,9 @@
 //! one listener without breaking S3 bucket naming, and a key names the same
 //! file on both surfaces. Requests authenticate with an account's S3 access
 //! key, pass the browser API's repository admission, and write through native
-//! publication. `crab/docs/architecture/crab-server-s3.md` records the design.
+//! publication. A bucket named `<repository id>--tables` is instead that
+//! repository's Iceberg table storage (`tables.rs`).
+//! `crab/docs/architecture/crab-server-s3.md` records the design.
 
 use std::{
     borrow::Cow,
@@ -46,9 +48,11 @@ use crate::server::http::owner::{self, Dispatch, Surface};
 use crate::{app, auth::Principal, repository::Repository, server::Server};
 
 mod content;
+pub(crate) mod delegation;
 mod listing;
 pub(crate) mod multipart;
 mod objects;
+mod tables;
 mod writes;
 
 /// The region every bucket reports. Signatures verify under any region.
@@ -161,6 +165,15 @@ fn object_repository(
         &path,
     )
     .ok()?;
+    // A table bucket belongs to one repository, bucket operations included.
+    if let s3s::path::S3Path::Bucket { bucket } | s3s::path::S3Path::Object { bucket, .. } = &parsed
+        && let Some(id) = tables::repository(bucket)
+    {
+        return server
+            .repositories
+            .by_id(id)
+            .map(|repository| repository.id);
+    }
     let s3s::path::S3Path::Object { bucket, key } = parsed else {
         // Bucket operations can span many repositories and stay at ingress.
         return None;
@@ -212,6 +225,11 @@ impl S3Auth for SharedKeys {
             .auth
             .as_ref()
             .ok_or_else(|| s3_error!(InvalidAccessKeyId))?;
+        if delegation::is_vended(access_key) {
+            return delegation::secret(auth, access_key)
+                .map(SecretKey::from)
+                .ok_or_else(|| s3_error!(InvalidAccessKeyId));
+        }
         let (secret, principal) = auth
             .s3_credential(access_key)
             .await
@@ -242,14 +260,17 @@ impl S3Access for SharedKeys {
                 "Sign requests with an S3 access key from your account settings"
             ));
         };
-        let principal = self
-            .0
-            .verified
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&credentials.access_key)
-            .map(|(_, principal)| principal.clone())
-            .ok_or_else(|| s3_error!(AccessDenied))?;
+        let principal = if delegation::is_vended(&credentials.access_key) {
+            delegation::authorize(&self.0.server, cx, &credentials.access_key).await?
+        } else {
+            self.0
+                .verified
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&credentials.access_key)
+                .map(|(_, principal)| principal.clone())
+                .ok_or_else(|| s3_error!(AccessDenied))?
+        };
         let admission = cx.extensions_mut().get::<Arc<owner::Admission>>().cloned();
         cx.extensions_mut()
             .insert(principal.with_repository_owner(admission));
@@ -350,7 +371,10 @@ impl S3 for Tenants {
         if req.input.expected_bucket_owner.is_some() {
             return Err(s3_error!(NotImplemented));
         }
-        self.require_bucket(&req, &req.input.bucket).await?;
+        match tables::repository(&req.input.bucket) {
+            Some(id) => self.table_bucket(&req, id).await?,
+            None => self.require_bucket(&req, &req.input.bucket).await?,
+        }
         let mut response = S3Response::new(HeadBucketOutput::default());
         response.headers.insert(
             "x-amz-bucket-region",
@@ -366,7 +390,10 @@ impl S3 for Tenants {
         if req.input.expected_bucket_owner.is_some() {
             return Err(s3_error!(NotImplemented));
         }
-        self.require_bucket(&req, &req.input.bucket).await?;
+        match tables::repository(&req.input.bucket) {
+            Some(id) => self.table_bucket(&req, id).await?,
+            None => self.require_bucket(&req, &req.input.bucket).await?,
+        }
         // S3 reports its default region as an absent constraint.
         Ok(S3Response::new(GetBucketLocationOutput::default()))
     }
@@ -409,7 +436,10 @@ impl S3 for Tenants {
         &self,
         req: S3Request<HeadObjectInput>,
     ) -> S3Result<S3Response<HeadObjectOutput>> {
-        self.head(req).await
+        match tables::repository(&req.input.bucket) {
+            Some(id) => self.table_head(req, id).await,
+            None => self.head(req).await,
+        }
     }
 
     async fn get_object_tagging(
@@ -423,20 +453,29 @@ impl S3 for Tenants {
         &self,
         req: S3Request<GetObjectInput>,
     ) -> S3Result<S3Response<GetObjectOutput>> {
-        self.get(req).await
+        match tables::repository(&req.input.bucket) {
+            Some(id) => self.table_get(req, id).await,
+            None => self.get(req).await,
+        }
     }
 
     async fn put_object(
         &self,
         req: S3Request<PutObjectInput>,
     ) -> S3Result<S3Response<PutObjectOutput>> {
-        self.put(req).await
+        match tables::repository(&req.input.bucket) {
+            Some(id) => self.table_put(req, id).await,
+            None => self.put(req).await,
+        }
     }
 
     async fn delete_object(
         &self,
         req: S3Request<DeleteObjectInput>,
     ) -> S3Result<S3Response<DeleteObjectOutput>> {
+        if tables::repository(&req.input.bucket).is_some() {
+            return Err(tables::immutable());
+        }
         self.delete(req).await
     }
 
@@ -444,6 +483,9 @@ impl S3 for Tenants {
         &self,
         req: S3Request<DeleteObjectsInput>,
     ) -> S3Result<S3Response<DeleteObjectsOutput>> {
+        if tables::repository(&req.input.bucket).is_some() {
+            return Err(tables::immutable());
+        }
         self.delete_many(req).await
     }
 
@@ -451,6 +493,9 @@ impl S3 for Tenants {
         &self,
         req: S3Request<CopyObjectInput>,
     ) -> S3Result<S3Response<CopyObjectOutput>> {
+        if tables::repository(&req.input.bucket).is_some() {
+            return Err(tables::no_copies());
+        }
         self.copy(req).await
     }
 

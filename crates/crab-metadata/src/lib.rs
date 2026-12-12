@@ -22,6 +22,8 @@ pub mod file_index_lookup;
 #[cfg(feature = "remote-index")]
 pub mod git_object_locator;
 pub mod git_visibility;
+#[cfg(feature = "iceberg-avro")]
+pub mod iceberg_avro;
 pub mod key_codec;
 pub mod layout_descriptor;
 #[cfg(feature = "slatedb-cache")]

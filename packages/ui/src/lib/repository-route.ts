@@ -120,8 +120,8 @@ export function repoHref(
     suffix = `/commit/${revision}`;
   } else if (view === "fork-compare") {
     suffix = `/fork-compare${rev ? `/${revision}` : ""}`;
-  } else if (view === "datasets") {
-    suffix = `/datasets${rev ? `/${revision}` : ""}`;
+  } else if (view === "datasets" || view === "tables") {
+    suffix = `/${view}${rev ? `/${revision}` : ""}`;
   } else if (view === "issue-views") {
     suffix = "/issues/views";
   } else if (view === "issues") {
@@ -202,7 +202,7 @@ export function repositoryRoute(url: URL, refs?: Refs): RepositoryRoute | null {
     };
     const [page, ...tail] = parts.slice(2);
     if (!page) return route;
-    if (page === "datasets" && tail.length <= 1)
+    if ((page === "datasets" || page === "tables") && tail.length <= 1)
       return {
         ...route,
         view: page,

@@ -469,7 +469,7 @@ export function DataWorkbench({
       ? "Column-pruned range reads"
       : format === "sqlite"
         ? "Isolated in-browser copy"
-        : format === "arrow"
+        : format === "arrow" || format === "iceberg"
           ? "In-memory columnar scan"
           : session?.sourceEncoding
             ? "In-memory text scan"

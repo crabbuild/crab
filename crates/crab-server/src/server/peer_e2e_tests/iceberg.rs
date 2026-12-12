@@ -1,0 +1,773 @@
+use std::{
+    fs::OpenOptions,
+    future::pending,
+    io::Write as _,
+    net::TcpListener,
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
+};
+
+use axum::{
+    body::{Body, HttpBody as _, to_bytes},
+    extract::{Request, State},
+    http::{Method, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+    sync::Notify,
+};
+use uuid::Uuid;
+
+use super::process::{
+    ProcessFixture, get_session, git, git_authenticated, issue_git_token, login, provision, run,
+    stop,
+};
+use crate::tests::{
+    git::success as local_git,
+    s3::{Key, signed_client},
+};
+
+const REPOSITORY: &str = "/api/repos/team/private";
+const BEFORE_PUBLISH: u8 = 1;
+const AFTER_PUBLISH: u8 = 2;
+
+struct StorageGate {
+    upstream: String,
+    http: reqwest::Client,
+    pause: AtomicU8,
+    hit: Notify,
+}
+
+async fn proxy(State(gate): State<Arc<StorageGate>>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let target = parts
+        .uri
+        .path_and_query()
+        .map_or("/", |target| target.as_str());
+    // Keyed receive commits through the coordinator's Prepared → Committed CAS.
+    // The preceding ref-head writes only stage the new Git head.
+    let visibility = parts.method == Method::PUT
+        && parts.uri.path().contains("/v2/transactions/records/")
+        && parts.headers.contains_key(header::IF_MATCH);
+    let has_body = matches!(parts.method, Method::PUT | Method::POST);
+    let needs_empty_length = has_body
+        && body.size_hint().exact() == Some(0)
+        && !parts.headers.contains_key(header::CONTENT_LENGTH);
+    let request = gate
+        .http
+        .request(parts.method, format!("{}{target}", gate.upstream))
+        .headers(parts.headers);
+    let mut after = false;
+    let request = if visibility && gate.pause.load(Ordering::Acquire) != 0 {
+        use crab_metadata::capsule_protocol::{CapsuleTransactionRecord, CapsuleTransactionStatus};
+        let bytes = to_bytes(body, 64 * 1024).await.unwrap();
+        if CapsuleTransactionRecord::decode(&bytes)
+            .is_ok_and(|record| record.status() == CapsuleTransactionStatus::Committed)
+        {
+            if gate
+                .pause
+                .compare_exchange(BEFORE_PUBLISH, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                gate.hit.notify_one();
+                return pending().await;
+            }
+            after = gate.pause.load(Ordering::Acquire) == AFTER_PUBLISH;
+        }
+        request.body(bytes)
+    } else if needs_empty_length {
+        request.header(header::CONTENT_LENGTH, "0")
+    } else if has_body && body.size_hint().exact() != Some(0) {
+        request.body(reqwest::Body::wrap_stream(body.into_data_stream()))
+    } else {
+        request
+    };
+    let response = request.send().await;
+    if after
+        && response
+            .as_ref()
+            .is_ok_and(|response| response.status().is_success())
+        && gate
+            .pause
+            .compare_exchange(AFTER_PUBLISH, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        gate.hit.notify_one();
+        return pending().await;
+    }
+    match response {
+        Ok(response) => {
+            let mut headers = response.headers().clone();
+            headers.remove(header::TRANSFER_ENCODING);
+            headers.remove(header::CONNECTION);
+            (
+                response.status(),
+                headers,
+                Body::from_stream(response.bytes_stream()),
+            )
+                .into_response()
+        }
+        Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+    }
+}
+
+async fn hold_publication(
+    gate: &Arc<StorageGate>,
+    request: reqwest::RequestBuilder,
+    pause: u8,
+) -> tokio::task::JoinHandle<reqwest::Result<reqwest::Response>> {
+    gate.pause.store(pause, Ordering::Release);
+    let state = Arc::clone(gate);
+    let mut client = tokio::spawn(async move {
+        loop {
+            let response = request.try_clone().unwrap().send().await;
+            if state.pause.load(Ordering::Acquire) == 0
+                || response
+                    .as_ref()
+                    .is_ok_and(|response| !response.status().is_server_error())
+            {
+                return response;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(150), async {
+        tokio::select! {
+            biased;
+            () = gate.hit.notified() => (),
+            response = &mut client => {
+                let response = response.unwrap().unwrap();
+                let status = response.status();
+                let body = response.text().await.unwrap();
+                panic!("Iceberg returned {status} before the visibility gate: {body}");
+            }
+        }
+    })
+    .await
+    .expect("Iceberg visibility PUT never reached the gate");
+    client
+}
+
+fn request(
+    http: &reqwest::Client,
+    origin: &str,
+    cookie: &str,
+    session: &Value,
+    method: Method,
+    path: &str,
+) -> reqwest::RequestBuilder {
+    http.request(method, format!("{origin}{path}"))
+        .header(header::ORIGIN, origin)
+        .header(header::COOKIE, cookie)
+        .header("x-csrf-token", session["csrf"].as_str().unwrap())
+}
+
+fn table_request(
+    http: &reqwest::Client,
+    key: &Key,
+    origin: &str,
+    prefix: &str,
+    id: &str,
+    body: &'static [u8],
+) -> reqwest::RequestBuilder {
+    signed_client(
+        http,
+        "execute-api",
+        Method::POST,
+        &format!("{origin}/api/iceberg/v1/{prefix}/namespaces/recovery/tables"),
+        body,
+        key,
+        &[("idempotency-key", id)],
+    )
+}
+
+async fn retry_table(
+    http: &reqwest::Client,
+    key: &Key,
+    origin: &str,
+    prefix: &str,
+    id: &str,
+    body: &'static [u8],
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(150), async {
+        loop {
+            if let Ok(response) = table_request(http, key, origin, prefix, id, body)
+                .send()
+                .await
+                && !response.status().is_server_error()
+            {
+                let status = response.status();
+                let value: Value = response.json().await.unwrap();
+                assert_eq!(status, StatusCode::OK, "{value}");
+                return value;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("Iceberg owner replay did not finish")
+}
+
+async fn engine_phase(
+    fixture: &ProcessFixture,
+    key: &Key,
+    origin: &str,
+    s3: &str,
+    peer: &str,
+    phase: &str,
+) {
+    let peer_origin = if fixture.first.origin == origin {
+        &fixture.second.origin
+    } else {
+        &fixture.first.origin
+    };
+    let output = Command::new(std::env::var_os("CRAB_ICEBERG_PYTHON").unwrap())
+        .args(["-u", "-B"])
+        .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/qualify_iceberg.py"))
+        .arg(phase)
+        .current_dir(fixture.local.path())
+        .env("AWS_ACCESS_KEY_ID", &key.id)
+        .env("AWS_SECRET_ACCESS_KEY", &key.secret)
+        .env_remove("AWS_SESSION_TOKEN")
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .env("CRAB_ICEBERG_SERVER", origin)
+        .env("CRAB_ICEBERG_PEER_SERVER", peer_origin)
+        .env(
+            "CRAB_ICEBERG_PUBLIC_HOST",
+            fixture.first.origin.strip_prefix("http://").unwrap(),
+        )
+        .env("CRAB_ICEBERG_S3", s3)
+        .env("CRAB_ICEBERG_PEER_S3", peer)
+        .env("SPARK_LOCAL_IP", "127.0.0.1")
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    let details = [output.stdout, output.stderr].concat();
+    let details = String::from_utf8_lossy(&details)
+        .replace(&key.id, "[key id]")
+        .replace(&key.secret, "[secret]");
+    assert!(output.status.success(), "Iceberg {phase} failed: {details}");
+    eprintln!("{details}");
+}
+
+async fn qualify_restore(fixture: &ProcessFixture, key: &Key, s3: &str) {
+    let raw = std::fs::read_to_string(&fixture.first.config).unwrap();
+    let mut config: toml::Value = toml::from_str(&raw).unwrap();
+    let source = config["storage"]["url"].as_str().unwrap();
+    let artifacts = fixture.local.path().join("table-backup");
+    std::fs::create_dir(&artifacts).unwrap();
+    // Reuse the full-root copy proof with provider credentials. Keep its
+    // isolated destination alive until a fresh server has scanned the rows.
+    let mut backup = Command::new(std::env::var_os("CRAB_ICEBERG_PYTHON").unwrap())
+        .args(["-u", "-B", "-c"])
+        .arg(
+            r#"
+import json, os, sys
+from pathlib import Path
+from project_root_backup import copy_root
+artifacts = Path(sys.argv[2])
+restored, _, cleanup = copy_root(sys.argv[1], artifacts, os.environ)
+try:
+    inventory = json.loads((artifacts / "source-inventory.json").read_text())
+    assert any("/tables/" in key and key.endswith(".parquet") for key in inventory)
+    assert any("/tables/" in key and key.endswith(".avro") for key in inventory)
+    assert any("/tables/" in key and key.endswith(".metadata.json") for key in inventory)
+    print(f"RESTORED {restored}", flush=True)
+    sys.stdin.readline()
+finally:
+    cleanup()
+"#,
+        )
+        .arg(source)
+        .arg(&artifacts)
+        .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests"))
+        .env("AWS_ENDPOINT_URL_S3", &fixture.storage_endpoint)
+        .stdout(Stdio::piped())
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(backup.stdout.take().unwrap()).lines();
+    let restored = tokio::time::timeout(Duration::from_secs(480), async {
+        while let Some(line) = stdout.next_line().await.unwrap() {
+            if let Some(url) = line.strip_prefix("RESTORED ") {
+                return url.to_owned();
+            }
+            eprintln!("{line}");
+        }
+        panic!("The Iceberg backup exited before producing its restore URL");
+    })
+    .await
+    .unwrap();
+    let fresh_cache = fixture.local.path().join("restored-without-cache");
+    assert!(!fresh_cache.exists());
+    config["storage"]["url"] = toml::Value::String(restored);
+    config["cells"]["data_dir"] = toml::Value::String(fresh_cache.to_str().unwrap().to_owned());
+    std::fs::write(&fixture.first.config, toml::to_string(&config).unwrap()).unwrap();
+    let server = fixture.start(&fixture.first).await;
+    engine_phase(fixture, key, &fixture.first.origin, s3, s3, "merged").await;
+    stop(server).await;
+    drop(backup.stdin.take());
+    assert!(backup.wait().await.unwrap().success());
+    eprintln!("Iceberg tables read through a fresh server after full-root backup and restore");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a built Crab Server, isolated RustFS, and the pinned Iceberg engines"]
+async fn rustfs_iceberg_release_gate() {
+    let gate = Arc::new(StorageGate {
+        upstream: std::env::var("AWS_ENDPOINT_URL_S3").unwrap(),
+        http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        pause: AtomicU8::new(0),
+        hit: Notify::new(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let proxy = axum::Router::new()
+        .fallback(proxy)
+        .with_state(Arc::clone(&gate));
+    let _proxy = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        axum::serve(listener, proxy).await.unwrap()
+    }));
+    let mut fixture = ProcessFixture::new("iceberg-release").await;
+    let listeners: [TcpListener; 2] =
+        std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let [s3_a, s3_b] = listeners
+        .each_ref()
+        .map(|listener| listener.local_addr().unwrap());
+    for (replica, address) in [(&fixture.first, s3_a), (&fixture.second, s3_b)] {
+        writeln!(
+            OpenOptions::new()
+                .append(true)
+                .open(&replica.config)
+                .unwrap(),
+            "\n[s3]\nlisten = \"{address}\"\nurl = \"http://{address}\""
+        )
+        .unwrap();
+    }
+    drop(listeners);
+    let [s3_a, s3_b] = [s3_a, s3_b].map(|address| format!("http://{address}"));
+    let [a, b] = [&fixture.first, &fixture.second].map(|replica| replica.origin.clone());
+    let (a, b) = (a.as_str(), b.as_str());
+    let repositories: Value = serde_json::from_str(
+        &run(fixture.command(&fixture.first).args(["repository", "list"])).await,
+    )
+    .unwrap();
+    let repository = repositories["repositories"][0]["id"].as_str().unwrap();
+    let first = fixture.start(&fixture.first).await;
+    run(fixture
+        .command(&fixture.first)
+        .args(["cells", "initialize-directory"]))
+    .await;
+    fixture.prepare_account_audit(&fixture.first).await;
+    run(fixture
+        .command(&fixture.first)
+        .args(["accounts", "prepare-credentials"]))
+    .await;
+    for subject in ["alice-id", "bob-id"] {
+        provision(&fixture.client, a, subject).await;
+    }
+    let cookie = login(&fixture.client, a, "/team/private").await;
+    let session = get_session(&fixture.client, a, &cookie).await;
+    let token = issue_git_token(
+        request(
+            &fixture.client,
+            a,
+            &cookie,
+            &session,
+            Method::POST,
+            "/api/git-token",
+        )
+        .json(&json!({"owner":"team","repository":"private","access":"write"})),
+    )
+    .await;
+    let token = token["token"].as_str().unwrap();
+    let credential: Value = request(
+        &fixture.client,
+        a,
+        &cookie,
+        &session,
+        Method::POST,
+        "/api/s3-access-keys",
+    )
+    .json(
+        &json!({"name":"Iceberg qualification","scope":"write","expires_in_days":1,
+            "request_id":Uuid::now_v7(),"expected_sign_in_id":session["sign_in_id"]}),
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let key = Key {
+        id: credential["credential"]["access_key_id"]
+            .as_str()
+            .unwrap()
+            .into(),
+        secret: credential["credential"]["secret_access_key"]
+            .as_str()
+            .unwrap()
+            .into(),
+    };
+    let source = fixture.local.path().join("git");
+    run(git()
+        .args(["init", "--initial-branch=main", "--object-format=sha1"])
+        .arg(&source))
+    .await;
+    std::fs::write(source.join("README.md"), "Iceberg release qualification\n").unwrap();
+    local_git(&source, &["add", "README.md"]).await;
+    local_git(
+        &source,
+        &["commit", "-m", "Seed Iceberg qualification repository"],
+    )
+    .await;
+    let remote = |origin: &str| format!("{origin}/git/team/private.git");
+    run(git_authenticated(token).current_dir(&source).args([
+        "push",
+        &remote(a),
+        "HEAD:refs/heads/main",
+        "HEAD:refs/heads/dev",
+    ]))
+    .await;
+    let config: Value = signed_client(
+        &fixture.client,
+        "execute-api",
+        Method::GET,
+        &format!("{a}/api/iceberg/v1/config?warehouse=team/private/dev"),
+        b"",
+        &key,
+        &[],
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let prefix = config["overrides"]["prefix"].as_str().unwrap();
+    signed_client(
+        &fixture.client,
+        "execute-api",
+        Method::POST,
+        &format!("{a}/api/iceberg/v1/{prefix}/namespaces"),
+        br#"{"namespace":["recovery"]}"#,
+        &key,
+        &[],
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    stop(first).await;
+    fixture.storage_endpoint = endpoint;
+    let mut first = fixture.start(&fixture.first).await;
+    let mut second = fixture.start(&fixture.second).await;
+
+    // The provider has seen no visibility PUT when the first process dies.
+    let before = Uuid::now_v7().to_string();
+    let before_body = br#"{"name":"before_visibility","schema":{"type":"struct","fields":[{"id":1,"name":"id","type":"long","required":true}]}}"#;
+    let lost = hold_publication(
+        &gate,
+        table_request(&fixture.client, &key, a, prefix, &before, before_body),
+        BEFORE_PUBLISH,
+    )
+    .await;
+    first.kill().await.unwrap();
+    assert!(lost.await.unwrap().is_err());
+    let published = retry_table(&fixture.client, &key, b, prefix, &before, before_body).await;
+    assert!(published["metadata"]["table-uuid"].is_string());
+    eprintln!("A peer recovered the table creation interrupted before publication");
+
+    // The provider accepts the visibility PUT, then the owner dies before it
+    // learns the result or answers the caller.
+    let after = Uuid::now_v7().to_string();
+    let after_body = br#"{"name":"after_visibility","schema":{"type":"struct","fields":[{"id":1,"name":"id","type":"long","required":true}]}}"#;
+    let lost = hold_publication(
+        &gate,
+        table_request(&fixture.client, &key, b, prefix, &after, after_body),
+        AFTER_PUBLISH,
+    )
+    .await;
+    // Keep a live peer through the second owner loss so startup never depends
+    // on reclaiming all catalog partitions from two stopped servers at once.
+    first = fixture.start(&fixture.first).await;
+    second.kill().await.unwrap();
+    assert!(lost.await.unwrap().is_err());
+    let replayed = retry_table(&fixture.client, &key, a, prefix, &after, after_body).await;
+    assert!(replayed["metadata"]["table-uuid"].is_string());
+    assert_eq!(
+        retry_table(&fixture.client, &key, a, prefix, &after, after_body).await,
+        replayed
+    );
+    assert_eq!(
+        retry_table(&fixture.client, &key, a, prefix, &before, before_body).await,
+        published
+    );
+    let dev = fixture.local.path().join("dev-checkout");
+    run(git_authenticated(token)
+        .args(["clone", "--branch", "dev", &remote(a)])
+        .arg(&dev))
+    .await;
+    assert_eq!(local_git(&dev, &["rev-list", "--count", "HEAD"]).await, "4");
+    eprintln!("Receipt replay preserved both results and one Git commit per creation");
+
+    // Engines connect to both replicas through one public authority in a
+    // deployment. Preserve that signed Host while dialing either local port.
+    let second_config = std::fs::read_to_string(&fixture.second.config).unwrap();
+    let public_url = format!("public_url = \"{a}\"");
+    std::fs::write(
+        &fixture.second.config,
+        second_config.replace(&format!("public_url = \"{b}\""), &public_url),
+    )
+    .unwrap();
+    fixture.storage_endpoint = gate.upstream.clone();
+    second = fixture.start(&fixture.second).await;
+    stop(first).await;
+    first = fixture.start(&fixture.first).await;
+    engine_phase(&fixture, &key, a, &s3_a, &s3_b, "engines").await;
+    // Exercise the browser data boundary with the deletion vector written
+    // by Spark, using the browser session instead of the catalog credential.
+    let preview_params = [
+        ("rev", "dev"),
+        ("namespace", "qualification"),
+        ("table", "v3_events"),
+    ];
+    let view: Value = fixture
+        .client
+        .get(format!("{a}{REPOSITORY}/tables"))
+        .header(header::COOKIE, &cookie)
+        .query(&preview_params)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let commit = view["commit"].as_str().unwrap();
+    let response = fixture
+        .client
+        .get(format!("{a}{REPOSITORY}/tables/rows"))
+        .header(header::COOKIE, &cookie)
+        .query(&[
+            ("rev", commit),
+            ("namespace", "qualification"),
+            ("table", "v3_events"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.bytes().await.unwrap();
+    assert!(
+        status.is_success(),
+        "{status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let mut reader = body.as_ref();
+    let schema_len = u32::from_le_bytes(reader[..4].try_into().unwrap()) as usize;
+    let schema: Value = serde_json::from_slice(&reader[4..4 + schema_len]).unwrap();
+    assert_eq!(schema["fields"][1]["initial-default"], "previous");
+    assert_eq!(schema["fields"][1]["write-default"], "new");
+    reader = &reader[4 + schema_len..];
+    let mut live_ids = Vec::new();
+    let mut deleted_ids = Vec::new();
+    while !reader.is_empty() {
+        let size = u32::from_le_bytes(reader[..4].try_into().unwrap()) as usize;
+        let deletes = u32::from_le_bytes(reader[4..8].try_into().unwrap()) as usize;
+        let (positions, content) = reader[8..].split_at(deletes * 4);
+        let (data, rest) = content.split_at(size);
+        let data =
+            parquet::file::reader::SerializedFileReader::new(bytes::Bytes::copy_from_slice(data))
+                .unwrap();
+        use parquet::{file::reader::FileReader, record::Field};
+        let (positions, remainder) = positions.as_chunks::<4>();
+        assert!(remainder.is_empty());
+        let positions: std::collections::BTreeSet<_> = positions
+            .iter()
+            .map(|bytes| u32::from_le_bytes(*bytes) as usize)
+            .collect();
+        for (position, row) in data.get_row_iter(None).unwrap().enumerate() {
+            let row = row.unwrap();
+            let id = row
+                .get_column_iter()
+                .find_map(|(name, field)| match (name.as_str(), field) {
+                    ("id", Field::Long(id)) => Some(*id),
+                    _ => None,
+                })
+                .unwrap();
+            if positions.contains(&position) {
+                deleted_ids.push(id);
+            } else {
+                live_ids.push(id);
+            }
+        }
+        reader = rest;
+    }
+    live_ids.sort_unstable();
+    assert_eq!(live_ids, [0, 2, 3, 4, 5]);
+    assert_eq!(deleted_ids, [1]);
+    run(git_authenticated(token)
+        .current_dir(&dev)
+        .args(["fetch", &remote(a), "refs/heads/dev"]))
+    .await;
+    run(git_authenticated(token).current_dir(&dev).args([
+        "push",
+        &remote(a),
+        "FETCH_HEAD:refs/tags/iceberg-before",
+    ]))
+    .await;
+    local_git(&dev, &["reset", "--hard", "FETCH_HEAD"]).await;
+    let pointer = dev.join(".iceberg/qualification/events.json");
+    let mut wrong: Value = serde_json::from_slice(&std::fs::read(&pointer).unwrap()).unwrap();
+    let location = wrong["metadata-location"].as_str().unwrap();
+    let rest = location
+        .strip_prefix("s3://")
+        .unwrap()
+        .split_once('/')
+        .unwrap()
+        .1;
+    wrong["metadata-location"] = json!(format!("s3://{}--tables/{rest}", Uuid::now_v7().simple()));
+    std::fs::write(&pointer, serde_json::to_vec(&wrong).unwrap()).unwrap();
+    local_git(&dev, &["add", ".iceberg/qualification/events.json"]).await;
+    local_git(
+        &dev,
+        &["commit", "-m", "Attempt to promote a foreign table"],
+    )
+    .await;
+    let output = git_authenticated(token)
+        .current_dir(&dev)
+        .args(["push", &remote(a), "HEAD:refs/heads/foreign-table"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("another repository's table storage"));
+    engine_phase(&fixture, &key, a, &s3_a, &s3_b, "advance").await;
+    let cookie = login(&fixture.client, a, "/team/private").await;
+    let session = get_session(&fixture.client, a, &cookie).await;
+    let write = |method, path: &str| {
+        request(&fixture.client, a, &cookie, &session, method, path)
+            .header("x-crab-repository-id", repository)
+    };
+    let pulls = format!("{REPOSITORY}/pulls");
+    write(Method::POST, &pulls)
+        .json(
+            &json!({"request_id":Uuid::now_v7(),"title":"Promote Iceberg data","body":"",
+            "base_ref":"refs/heads/main","head_ref":"refs/heads/dev"}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let pull_url = format!("{pulls}/1");
+    let pull: Value = write(Method::GET, &pull_url)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let members = format!("{REPOSITORY}/members");
+    let mut membership: Value = write(Method::GET, &members)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for member in membership["members"].as_array_mut().unwrap() {
+        if member["subject"] == "bob-id" {
+            member["access"] = json!("write");
+        }
+    }
+    write(Method::PUT, &members)
+        .json(&json!({"expected_revision":membership["revision"],"members":membership["members"],"groups":membership["groups"]}))
+        .send().await.unwrap().error_for_status().unwrap();
+    *fixture.provider.mode.lock().await = "member".into();
+    let bob = login(&fixture.client, a, "/team/private").await;
+    let bob_session = get_session(&fixture.client, a, &bob).await;
+    request(&fixture.client, a, &bob, &bob_session, Method::POST, &format!("{pull_url}/reviews"))
+        .header("x-crab-repository-id", repository)
+        .json(&json!({"request_id":Uuid::now_v7(),"body":"","state":"approved","commit_oid":pull["head_oid"]}))
+        .send().await.unwrap().error_for_status().unwrap();
+    let pull: Value = write(Method::GET, &pull_url)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    write(Method::POST, &format!("{pull_url}/merge"))
+        .json(
+            &json!({"request_id":Uuid::now_v7(),"method":"fast_forward","version":pull["version"],
+            "base_oid":pull["base_oid"],"head_oid":pull["head_oid"]}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    engine_phase(&fixture, &key, b, &s3_b, &s3_a, "merged").await;
+    let maintenance = format!("{REPOSITORY}/tables/maintenance");
+    write(Method::PUT, &maintenance)
+        .json(&json!({"retention":{"min_snapshots":1,"max_snapshot_age_hours":1}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    // The peer serves the same public origin on a different fixture port.
+    let public_host = a.strip_prefix("http://").unwrap();
+    let maintained = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let response = fixture
+                .client
+                .get(format!("{b}{maintenance}"))
+                .header(header::HOST, public_host)
+                .header(header::COOKIE, &cookie)
+                .header("x-crab-repository-id", repository)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let response: Value = response.json().await.unwrap();
+            assert!(status.is_success(), "{status}: {response}");
+            if let Some(run) = response["history"]
+                .as_array()
+                .and_then(|history| history.first())
+            {
+                return run.clone();
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(maintained["expired_snapshots"], 0, "{maintained}");
+    stop(first).await;
+    stop(second).await;
+    qualify_restore(&fixture, &key, &s3_a).await;
+}

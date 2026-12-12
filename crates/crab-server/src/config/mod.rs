@@ -738,12 +738,13 @@ pub(crate) fn valid_repository_description(value: &str) -> bool {
     value.chars().count() <= 350 && !value.chars().any(char::is_control)
 }
 
-/// Whether a repository owner would shadow a top-level server route.
+/// Whether a repository owner would shadow a top-level server route, or an
+/// S3 bucket the server keeps for a repository's table storage.
 pub(crate) fn reserved_owner(owner: &str) -> bool {
     matches!(
         owner,
         "api" | "assets" | "auth" | "git" | "-" | "healthz" | "readyz" | "integrityz" | "livez"
-    )
+    ) || crate::iceberg::tree::bucket_repository(&owner.to_ascii_lowercase()).is_some()
 }
 
 pub(crate) fn valid_repository_component(value: &str) -> bool {

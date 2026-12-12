@@ -1,4 +1,5 @@
 import * as duckdb from "@duckdb/duckdb-wasm";
+import { loadIcebergSource } from "./iceberg";
 import duckdbWasm from "@duckdb/duckdb-wasm/dist/duckdb-mvp.wasm?url";
 import duckdbWorker from "@duckdb/duckdb-wasm/dist/duckdb-browser-mvp.worker.js?url";
 import { DataType } from "apache-arrow/type";
@@ -151,7 +152,13 @@ export async function createDuckDbQuerySession(
       },
     });
     const connection = await database.connect();
-    if (source.format === "arrow") {
+    if (source.format === "iceberg") {
+      await loadIcebergSource(
+        database,
+        connection,
+        await sourceBytes(source, lifetime.signal),
+      );
+    } else if (source.format === "arrow") {
       await loadArrowSource(connection, source, lifetime.signal);
     } else if (source.format === "parquet") {
       const names = [];

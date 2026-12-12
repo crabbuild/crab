@@ -400,6 +400,9 @@ submissions before HTTP effects.
 | `s3_gateway` | When configured, `serve` hosts `crab_s3_gateway::serve_until` in its lifecycle. The gateway keeps its own listeners, catalog, credentials, limits, and drain. Its repositories are not catalog repositories. |
 | `src/s3/` | With `[s3]`, `serve` runs this S3 protocol adapter for catalog repositories. Bucket = owner, key = `<repository>/<ref>/<path>`, in the gateway's grammar (`crab_s3_gateway::{namespace, protocol}`). |
 | `.crab/http-server/v1/s3-uploads` | Multipart upload state, in the storage root. |
+| `src/s3/tables.rs` | Iceberg table storage: bucket `<repository id>--tables`, keys `<table uuid>/<path>` at `StoreLayout::table_path`. Verified create-only writes of at most 5 GiB, ranged reads, and listing. |
+| `src/iceberg/` | Iceberg REST catalog at `/api/iceberg/v1`, served with `[s3]`. The native receive observer validates `.iceberg/` pointers and their files across Git and catalog publication. Keyed mutations use Repository Cell reservations and native receipts. Design and preview gaps: `crab/docs/architecture/iceberg-tables.md`. |
+| `auth/s3_keys/sigv4/` | SigV4 verification of catalog requests with S3 access keys, under any signing name. |
 | `app::Membership::s3_access` | How admission reads an organization's `s3_access` repository policy. An organization turns S3 off with it. |
 
 ### Hugging Face Hub
@@ -653,6 +656,10 @@ These are the cross-path rules. Read them before changing any owner above.
 - Repository operations and maintenance share long-lived runtime ownership. Preserve explicit shutdown/draining when changing listener lifecycle. Source: `crates/crab-server/src/server/mod.rs`.
 - Never route `s3_gateway` traffic through the server's boundary. Never add gateway policy here.
 - `src/s3/` admits through `app::membership` and writes only through `receive::publish_objects`. Keep S3 policy out of it.
+- `src/iceberg/` admits like `src/s3/` and publishes each catalog change as one commit through `receive::publish_objects`, so branch policy applies. Table file writes publish nothing; `iceberg::writable` is their only write check.
+- Table storage never replaces or deletes a key. Pointers anywhere in history may name it, and nothing yet proves a file unreferenced.
+- `src/iceberg/browser.rs` serves browser metadata reads through ordinary repository access. `src/iceberg/maintenance/` expires snapshots through native Git publication. The Repository Cell snapshots settings when it leases a run so a new owner recovers the same publication.
+- Catalog requests authenticate only by SigV4 in `server/http/boundary.rs`: no cookies, so no browser CSRF check. Their prefix names the repository for owner dispatch.
 - S3 content over the gateway's Git blob limit uploads to the repository's LFS store before its pointer publishes.
 - S3 content replacing a Crab file is prepared as Xet artifacts. `receive::publish_objects` attaches them to the capsule.
 - `src/huggingface/` admits through `app::membership`, creates repositories and branches through native dispatch, and writes only through `receive::publish_objects`. Keep Hub policy out of it.
@@ -720,6 +727,7 @@ Tests live under their owner: `api/tests/`, `auth/tests/`,
 - `src/tests/git.rs`: Git commands/history.
 - `src/tests/server.rs`: server/Cell lifecycle fixtures.
 - `src/tests/tls.rs`: peer identities.
+- `src/tests/s3.rs`: S3 access keys, the S3 listener, and SigV4 signing for the S3 and catalog suites.
 - `src/tests/archive.rs`: archive-race recovery checks.
 
 Run from repository root. Root `AGENTS.md` owns build directories and caching.

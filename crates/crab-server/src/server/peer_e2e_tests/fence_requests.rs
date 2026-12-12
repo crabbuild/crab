@@ -169,8 +169,8 @@ async fn push_decision_pins_through_the_receive_gc_admission() {
         );
         paths.iter().filter(|path| path.starts_with(&fence)).count()
     };
-    // Both domains admit and renew the receive writers for the decision pin.
-    // The global domain also accounts for displaced-pin recovery.
+    // Both domains admit and renew the writers for the decision pin. The global
+    // domain also accounts for displaced-pin recovery.
     assert_eq!(
         (
             fence_requests(repo.layout.global_prefix()),

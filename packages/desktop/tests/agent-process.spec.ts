@@ -43,6 +43,7 @@ describe.skipIf(process.platform === "win32")("local native process closure", ()
     await vi.waitFor(() => expect(spawn).toHaveBeenCalled());
     const closed = vi.fn(); owner.process.on("close", closed);
     child.emit("exit", 0, null); child.emit("close", 0, null);
+    expect(owner.process.kill("SIGKILL")).toBe(false);
     await vi.advanceTimersByTimeAsync(100);
     expect(closed).not.toHaveBeenCalled();
     denied = false;
