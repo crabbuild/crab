@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::{
     Address, Error, Result, catalog, directory, organization, package_registry,
-    package_registry_catalog, repository,
+    package_registry_catalog, repository, xet_index,
 };
 
 mod catalog_recovery;
@@ -389,6 +389,7 @@ async fn request_bytes(
 struct ApplicationCell {
     class: &'static str,
     owner: Option<OwnerNode>,
+    database_budget: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -497,6 +498,9 @@ impl Cell for ApplicationCell {
                         create,
                         request.mutation.is_some(),
                     )?,
+                    Address::XetIndex(partition) => {
+                        xet_index::initialize(&transaction, partition, create)?
+                    }
                     Address::PackageRegistryCatalog => {
                         package_registry_catalog::initialize(&transaction, create)?
                     }
@@ -504,7 +508,16 @@ impl Cell for ApplicationCell {
                         package_registry::initialize(&transaction, id, create)?
                     }
                 }
-                Ok(execute(&mut transaction, &request)?)
+                let reply = execute(&mut transaction, &request)?;
+                // Include the revision and transport receipt in the same quota
+                // decision so a rejected batch leaves its old position intact.
+                if let Some(budget) = self.database_budget
+                    && (create || request.mutation.is_some())
+                    && storage.sql_database_size()? > budget
+                {
+                    return Err(Error::XetIndexFull.into());
+                }
+                Ok(reply)
             });
             let response = match reply {
                 Ok(reply) => {
@@ -523,6 +536,7 @@ impl Cell for ApplicationCell {
                         Some(Error::Invalid(_) | Error::Json(_)) => 400,
                         Some(Error::AttachmentUnavailable) => 422,
                         Some(Error::IndexUnavailable) => 424,
+                        Some(Error::XetIndexFull) => 507,
                         Some(Error::SchemaUnavailable) => 423,
                         Some(Error::NotInitialized) => 428,
                         Some(Error::StaleSearch) => 416,
@@ -583,6 +597,9 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
                 request.operation,
                 request.input.clone(),
             )?,
+            Address::XetIndex(_) => {
+                xet_index::dispatch_read(context, request.operation, request.input.clone())?
+            }
             Address::PackageRegistryCatalog => package_registry_catalog::dispatch_read(
                 context,
                 request.operation,
@@ -609,6 +626,7 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
         Address::Directory => "directory_command_receipts",
         Address::Organization(_) => "organization_command_receipts",
         Address::Catalog(_) => "catalog_command_receipts",
+        Address::XetIndex(_) => "xet_index_command_receipts",
         Address::PackageRegistryCatalog => "package_registry_catalog_command_receipts",
         Address::PackageRegistry(_) => "registry_command_receipts",
     };
@@ -662,6 +680,9 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
             request.operation,
             request.input.clone(),
         ),
+        Address::XetIndex(_) => {
+            xet_index::dispatch_mutation(application, request.operation, request.input.clone())
+        }
         Address::PackageRegistryCatalog => package_registry_catalog::dispatch_mutation(
             application,
             request.operation,
@@ -703,6 +724,7 @@ fn revision(context: &Transaction<'_>, target: Address) -> Result<u64> {
             "SELECT app_revision FROM organization_identity WHERE singleton = 1"
         }
         Address::Catalog(_) => return catalog::revision(context),
+        Address::XetIndex(_) => return xet_index::revision(context),
         Address::PackageRegistryCatalog => {
             "SELECT app_revision FROM package_registry_catalog_identity WHERE singleton = 1"
         }
@@ -729,6 +751,13 @@ fn revision(context: &Transaction<'_>, target: Address) -> Result<u64> {
 }
 
 pub(crate) fn compiled(owner: Option<OwnerNode>) -> Result<Arc<dyn Application>> {
+    compiled_with_xet_limit(owner, xet_index::INDEX_BYTES)
+}
+
+pub(crate) fn compiled_with_xet_limit(
+    owner: Option<OwnerNode>,
+    xet_limit: u64,
+) -> Result<Arc<dyn Application>> {
     let registry = Registry::new(|context, event| {
         Box::pin(async move {
             let Invocation::Fetch(mut request) = event else {
@@ -752,6 +781,7 @@ pub(crate) fn compiled(owner: Option<OwnerNode>) -> Result<Arc<dyn Application>>
         Ok(Arc::new(ApplicationCell {
             class: repository::CLASS,
             owner: owner.clone(),
+            database_budget: None,
         }))
     })
     .map_err(Error::sdk)?
@@ -759,6 +789,7 @@ pub(crate) fn compiled(owner: Option<OwnerNode>) -> Result<Arc<dyn Application>>
         Ok(Arc::new(ApplicationCell {
             class: directory::CLASS,
             owner: None,
+            database_budget: None,
         }))
     })
     .map_err(Error::sdk)?;
@@ -767,6 +798,7 @@ pub(crate) fn compiled(owner: Option<OwnerNode>) -> Result<Arc<dyn Application>>
             Ok(Arc::new(ApplicationCell {
                 class: organization::CLASS,
                 owner: None,
+                database_budget: None,
             }))
         })
         .map_err(Error::sdk)?
@@ -774,6 +806,15 @@ pub(crate) fn compiled(owner: Option<OwnerNode>) -> Result<Arc<dyn Application>>
             Ok(Arc::new(ApplicationCell {
                 class: catalog::CLASS,
                 owner: None,
+                database_budget: None,
+            }))
+        })
+        .map_err(Error::sdk)?
+        .cell(xet_index::CLASS, move |_, _| {
+            Ok(Arc::new(ApplicationCell {
+                class: xet_index::CLASS,
+                owner: None,
+                database_budget: Some(xet_limit),
             }))
         })
         .map_err(Error::sdk)?
@@ -781,6 +822,7 @@ pub(crate) fn compiled(owner: Option<OwnerNode>) -> Result<Arc<dyn Application>>
             Ok(Arc::new(ApplicationCell {
                 class: package_registry_catalog::CLASS,
                 owner: None,
+                database_budget: None,
             }))
         })
         .map_err(Error::sdk)?
@@ -788,6 +830,7 @@ pub(crate) fn compiled(owner: Option<OwnerNode>) -> Result<Arc<dyn Application>>
             Ok(Arc::new(ApplicationCell {
                 class: package_registry::CLASS,
                 owner: None,
+                database_budget: None,
             }))
         })
         .map_err(Error::sdk)?;

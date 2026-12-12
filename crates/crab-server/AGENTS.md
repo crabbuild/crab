@@ -312,6 +312,7 @@ submissions before HTTP effects.
 | `catalog/mod.rs` | Applies the reserved visibility at the catalog write that makes the repository ready. |
 | `catalog/audit.rs` | Records event-time scope and chain links in the catalog outbox. |
 | `cells/catalog/transaction.rs` | Versions catalog participants and resolves prepared values against durable transaction decisions. |
+| `cells/xet_index/` | Publishes catalog positions and owns durable Xet placement and descriptor partitions. |
 | `catalog/outside_removal.rs` | Commits outside-collaborator revocations across live and deleted repositories with their audit receipt. |
 | `catalog/membership_changes/` | Commits departure and managed projection grant/fork edits and their recovery record together. |
 | `catalog/transfer.rs` | Commits transfer consent, the complete address and grant change, and the membership audit together. |
@@ -410,7 +411,8 @@ submissions before HTTP effects.
 | --- | --- |
 | `src/huggingface/mod.rs` | With `[huggingface]`, `serve` runs this Hub listener. Owner dispatch, the Bearer `Caller`, admission, and Hub error codes. |
 | `src/huggingface/hub.rs` | Repository info, trees, paths-info, and resolve. Git, LFS, and Crab files map to Hub file metadata. |
-| `src/huggingface/xet.rs` | Xet CAS tokens and reconstructions with signed chunk URLs. |
+| `src/huggingface/xet/mod.rs` | Xet CAS tokens and verified metadata caches. |
+| `src/huggingface/xet/reconstruction.rs` | Xet reconstruction plans and signed frame downloads. |
 | `src/huggingface/staging.rs` | Xet xorb and shard staging, the staging sweep, and rebuilding and preparing the files a commit adds. |
 | `src/huggingface/repos.rs` | Repository and branch creation through the native API, and upload modes. |
 | `src/huggingface/commit.rs` | NDJSON commits, published natively. |

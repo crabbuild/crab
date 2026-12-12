@@ -13,6 +13,7 @@ pub(crate) mod package_registry_catalog;
 pub(crate) mod planning;
 mod records;
 pub(crate) mod runtime;
+pub(crate) mod xet_index;
 pub(crate) use initializer::with_maintenance;
 pub(crate) mod repository;
 
@@ -43,6 +44,8 @@ pub enum Error {
     NotInitialized,
     #[error("Cell schema requires explicit migration")]
     SchemaUnavailable,
+    #[error("Xet index Cell has reached its byte budget")]
+    XetIndexFull,
     #[error("discussion index requires explicit preparation")]
     IndexUnavailable,
     #[error("Cell command may have committed; retry with the same submission ID")]

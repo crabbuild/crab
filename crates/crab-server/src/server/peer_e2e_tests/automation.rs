@@ -47,25 +47,19 @@ async fn assert_revoked(client: &Client, remote: &str, token: &str) {
     }
 }
 
-async fn wait_for_receive(data_dirs: [&Path; 2], prefix: &[u8]) {
-    // The repository owner stages the forwarded body. Its first chunk proves
-    // authorization and admission happened before token revocation.
+async fn wait_for_receive(data: &Path, prefix: &[u8]) {
+    // The staged first chunk proves the owner accepted the request before revocation.
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            for data in data_dirs {
-                let Ok(sessions) = std::fs::read_dir(data.join("sessions")) else {
+            for session in std::fs::read_dir(data.join("sessions")).unwrap() {
+                let transfers = session.unwrap().path().join("transfers");
+                let Ok(transfers) = std::fs::read_dir(transfers) else {
                     continue;
                 };
-                for session in sessions {
-                    let transfers = session.unwrap().path().join("transfers");
-                    let Ok(transfers) = std::fs::read_dir(transfers) else {
-                        continue;
-                    };
-                    for transfer in transfers {
-                        let file = transfer.unwrap().path().join("receive");
-                        if std::fs::read(file).is_ok_and(|body| body == prefix) {
-                            return;
-                        }
+                for transfer in transfers {
+                    let file = transfer.unwrap().path().join("receive");
+                    if std::fs::read(file).is_ok_and(|body| body == prefix) {
+                        return;
                     }
                 }
             }
@@ -148,7 +142,7 @@ async fn rustfs_automation_revocation_blocks_admitted_push_and_survives_restart(
     let remote_b = format!("{}{path}", second.origin);
     let public_remote = format!("{PUBLIC_ORIGIN}{path}");
     let automation = format!("{PUBLIC_ORIGIN}{org}/automation");
-    let change = async |version: u64, edit: Value| {
+    let change = async |client: &Client, version: u64, edit: Value| {
         let session = get_session(client, PUBLIC_ORIGIN, &cookie).await;
         write(
             client.post(&automation),
@@ -159,6 +153,7 @@ async fn rustfs_automation_revocation_blocks_admitted_push_and_survives_restart(
         .await
     };
     let created = change(
+        client,
         0,
         json!({
             "kind":"create","name":"Release pipeline",
@@ -168,7 +163,7 @@ async fn rustfs_automation_revocation_blocks_admitted_push_and_survives_restart(
     .await;
     let identity = &created["identity"];
     let issue = || json!({"kind":"issue","identity":identity,"hours":1});
-    let issued = change(1, issue()).await;
+    let issued = change(client, 1, issue()).await;
     let token = issued["token"].as_str().unwrap();
     let listed: Value = client
         .get(&automation)
@@ -188,7 +183,7 @@ async fn rustfs_automation_revocation_blocks_admitted_push_and_survives_restart(
     else {
         panic!("only the first token should have been issued");
     };
-    let replacement = change(2, issue()).await;
+    let replacement = change(client, 2, issue()).await;
     let fresh = replacement["token"].as_str().unwrap();
 
     let source = fixture.local.path().join("git");
@@ -230,9 +225,11 @@ async fn rustfs_automation_revocation_blocks_admitted_push_and_survives_restart(
         )
         .body(Body::wrap_stream(body));
     let push = AbortOnDropHandle::new(tokio::spawn(async move { request.send().await }));
-    wait_for_receive([&first.data, &second.data], &prefix).await;
+    // The peer forwards the receive to the first replica, which owns the repository.
+    wait_for_receive(&first.data, &prefix).await;
 
     change(
+        peer_client,
         3,
         json!({"kind":"revoke","identity":identity,"token":listed_token["id"]}),
     )

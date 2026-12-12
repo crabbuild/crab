@@ -3,13 +3,17 @@
 use super::Server;
 use crate::{api, assets, auth, git, git_import, github};
 use axum::{Json, Router, middleware, routing::get};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 mod boundary;
 pub(crate) use boundary::is_local_host;
 mod moved;
 pub(crate) mod owner;
+
+pub(crate) async fn livez() -> Json<Value> {
+    Json(json!({"status": "ok"}))
+}
 
 pub(crate) fn router(server: Arc<Server>) -> Router {
     let native = Router::new()
@@ -32,7 +36,7 @@ pub(crate) fn router(server: Arc<Server>) -> Router {
     native
         .merge(github::routes(dispatch))
         .merge(crate::iceberg::routes())
-        .route("/livez", get(|| async { Json(json!({"status": "ok"})) }))
+        .route("/livez", get(livez))
         .fallback(assets::serve)
         // Wrap every domain router and fallback in the same identity/mutation
         // boundary; applying this inside one owner would leave siblings exposed.

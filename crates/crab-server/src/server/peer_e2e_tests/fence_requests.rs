@@ -169,9 +169,8 @@ async fn push_decision_pins_through_the_receive_gc_admission() {
         );
         paths.iter().filter(|path| path.starts_with(&fence)).count()
     };
-    // Admission shares its clock samples through the global fence, so the
-    // repository fence avoids four requests. The decision uses both admitted
-    // writers instead of taking another claim.
+    // Both domains admit and renew the writers for the decision pin. The global
+    // domain also accounts for displaced-pin recovery.
     assert_eq!(
         (
             fence_requests(repo.layout.global_prefix()),

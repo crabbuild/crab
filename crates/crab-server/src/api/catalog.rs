@@ -545,7 +545,7 @@ async fn organization_owner_name(
     actor: Uuid,
 ) -> app::Result<String> {
     let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
-    if let Some(view) = cells
+    let view = cells
         .query::<crate::cells::organization::GetOrganization>(
             Address::Organization(organization),
             None,
@@ -553,8 +553,8 @@ async fn organization_owner_name(
         )
         .await
         .map_err(super::organizations::read_error)?
-        .output
-    {
+        .output;
+    if let Some(view) = view {
         return Ok(view.organization.handle);
     }
     Ok(crate::catalog::organization_namespace(organization))

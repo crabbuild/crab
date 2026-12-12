@@ -148,10 +148,10 @@ fn parse(body: &[u8]) -> Result<Parsed, HubError> {
                 oid,
                 size,
             } => {
-                let mut sha256 = [0; 32];
-                if algo != "sha256" || hex_decode(&oid, &mut sha256).is_none() {
+                let hash = sha256(&oid).filter(|_| algo == "sha256");
+                let Some(sha256) = hash else {
                     return Err(HubError::bad_request("Large files are named by SHA-256"));
-                }
+                };
                 let declared = uploads.entry(sha256).or_insert(size);
                 if let Some(size) = size {
                     if declared.is_some_and(|previous| previous != size) {
@@ -184,14 +184,15 @@ fn parse(body: &[u8]) -> Result<Parsed, HubError> {
     })
 }
 
-fn hex_decode(value: &str, out: &mut [u8; 32]) -> Option<()> {
+pub(super) fn sha256(value: &str) -> Option<[u8; 32]> {
     if value.len() != 64 {
         return None;
     }
-    for (index, byte) in out.iter_mut().enumerate() {
+    let mut result = [0; 32];
+    for (index, byte) in result.iter_mut().enumerate() {
         *byte = u8::from_str_radix(value.get(index * 2..index * 2 + 2)?, 16).ok()?;
     }
-    Some(())
+    Some(result)
 }
 
 #[derive(Deserialize)]
@@ -237,7 +238,7 @@ pub(super) async fn commit(
                     .await
                     .map_err(|_| HubError::internal("Reading the Hub commit failed"))??;
                 let started = Instant::now();
-                let uploads = Uploads::rebuild(&hub.server, &repository, uploads).await?;
+                let uploads = Uploads::rebuild(&hub, &principal, &repository, uploads).await?;
                 tracing::debug!(
                     elapsed_ms = started.elapsed().as_millis(),
                     phase = "rebuild",
@@ -259,7 +260,7 @@ pub(super) async fn commit(
                         "The publishing credential is no longer active",
                     ));
                 }
-                publish(
+                let commit = publish(
                     &hub,
                     &repository,
                     writer,
@@ -268,7 +269,13 @@ pub(super) async fn commit(
                     &operations,
                     &uploads,
                 )
-                .await
+                .await?;
+                if uploads.has_native_content() {
+                    hub.dedup.refresh(&hub.server, repository);
+                } else {
+                    hub.dedup.invalidate(&repository);
+                }
+                Ok::<_, HubError>(commit)
             }
             .in_current_span(),
         )
@@ -387,6 +394,20 @@ async fn publish(
             .as_ref()
             .filter(|_| !built.crab.is_empty())
             .map(|prepared| prepared.content.clone());
+        let content = if uploads.copies.shared.is_empty() {
+            content
+        } else {
+            Some(
+                crab_remote::prepare::PreparedContent::with_shared_files(
+                    content,
+                    uploads.copies.shared.clone(),
+                )
+                .map_err(|error| {
+                    tracing::warn!(%error, "Hugging Face shared file attachment failed");
+                    HubError::internal("The shared files could not be prepared")
+                })?,
+            )
+        };
         match receive::publish_objects(
             Arc::clone(&hub.server),
             writer.clone(),
@@ -398,7 +419,26 @@ async fn publish(
         )
         .await
         {
-            Ok(()) => return Ok(commit),
+            Ok(()) => {
+                let mut pointers: BTreeMap<_, _> = uploads
+                    .copies
+                    .pointers
+                    .iter()
+                    .map(|(hash, pointer)| (*hash, pointer.serialize()))
+                    .collect();
+                if let Some(prepared) = prepared.as_ref().filter(|_| !built.crab.is_empty()) {
+                    // Rebuild checked the payload SHA-256. Native preparation
+                    // derived the pointer from those same locally held bytes.
+                    pointers.extend(
+                        prepared
+                            .pointers
+                            .iter()
+                            .map(|(hash, pointer)| (*hash, pointer.clone())),
+                    );
+                }
+                super::dedup::remember_files(&hub.server, repository.id, &pointers).await;
+                return Ok(commit);
+            }
             // Native publication rejects a held ref lease before checking its
             // predecessor. Retry against the current tip once the holder can
             // publish, so an explicit parent receives a proven 412.
@@ -601,13 +641,26 @@ impl Build<'_> {
                     let held = self.replaced(path).await?;
                     let executable = held.as_ref().is_some_and(|held| held.1);
                     let stored = held.as_ref().map(|held| &held.0.stored);
+                    if let Upload::Published(pointer) = file {
+                        if !matches!(stored, Some(Stored::Crab { .. })) {
+                            track(&mut tracked, path, crab_attributes_line);
+                        }
+                        changes.insert(
+                            path.as_bytes().to_vec(),
+                            Change::Write {
+                                bytes: pointer.serialize(),
+                                executable,
+                            },
+                        );
+                        continue;
+                    }
                     let lfs_size = match file {
                         Upload::Lfs(size) => Some(*size),
                         // Preserve Git LFS at paths which already use it.
                         Upload::Xet(file) if matches!(stored, Some(Stored::Lfs { .. })) => {
                             Some(file.size)
                         }
-                        Upload::Xet(_) => None,
+                        Upload::Xet(_) | Upload::Published(_) => None,
                     };
                     let pointer = if let Some(size) = lfs_size {
                         if !matches!(stored, Some(Stored::Lfs { .. })) {

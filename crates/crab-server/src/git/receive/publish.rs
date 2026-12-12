@@ -2042,7 +2042,7 @@ async fn commit_authorized(
 
 fn dependency_limits() -> DependencyProofLimits {
     DependencyProofLimits {
-        max_dependencies: 1024,
+        max_dependencies: super::MAX_POINTER_DEPENDENCIES,
         // Content is streamed; logical file sizes do not measure retained
         // memory or repository capacity. Bound metadata, workers and elapsed
         // time instead, while preserving full origin verification.

@@ -88,6 +88,50 @@ pub fn xorb_info_from_placements(
     })
 }
 
+/// Encode a short-lived Xet dedup response with a keyed chunk table and no file entries.
+pub fn dedup_shard(
+    xorb: MerkleHash,
+    chunks: &[(MerkleHash, u32)],
+    key: MerkleHash,
+    lifetime: std::time::Duration,
+) -> Result<Vec<u8>> {
+    let format_error = |error| XetError::Internal(format!("dedup shard: {error}"));
+    let mut offset = 0u32;
+    let mut entries = Vec::with_capacity(chunks.len());
+    for &(hash, size) in chunks {
+        entries.push(XorbChunkSequenceEntry::new(hash, size, offset));
+        offset = offset
+            .checked_add(size)
+            .ok_or_else(|| XetError::Internal("dedup xorb size overflows".into()))?;
+    }
+    let mut shard = MDBInMemoryShard::default();
+    shard
+        .add_xorb_block(Arc::new(MDBXorbInfo {
+            metadata: XorbChunkSequenceHeader::new(
+                xorb,
+                shard_u32("xorb chunk count", chunks.len())?,
+                offset,
+            ),
+            chunks: entries,
+        }))
+        .map_err(format_error)?;
+    let mut plain = Vec::new();
+    let info = MDBShardInfo::serialize_from(&mut plain, &shard, None)
+        .map_err(|error| XetError::Internal(format!("dedup shard: {error}")))?;
+    let mut encoded = Vec::new();
+    info.export_as_keyed_shard(
+        &mut Cursor::new(plain),
+        &mut encoded,
+        key,
+        lifetime,
+        false,
+        true,
+        true,
+    )
+    .map_err(|error| XetError::Internal(format!("dedup shard: {error}")))?;
+    Ok(encoded)
+}
+
 /// Build canonical file reconstruction metadata from an ordered recipe.
 ///
 /// Every recipe occurrence must have a placement. Missing or excess coverage

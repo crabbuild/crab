@@ -16,9 +16,7 @@ pub(in crate::cells) fn initialize(
         // Serving must not recreate a Cell whose catalog already says ready.
         // Only explicit initialization of an unpublished repository creates it.
         if !create {
-            return Err(crate::cells::Error::Invalid(
-                "repository Cell has not been initialized",
-            ));
+            return Err(crate::cells::Error::NotInitialized);
         }
         context.install_schema(include_str!("../schema.sql"))?;
         labels::initialize(context)?;

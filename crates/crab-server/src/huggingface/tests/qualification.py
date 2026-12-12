@@ -10,7 +10,7 @@ import time
 from importlib.metadata import version
 from pathlib import Path
 
-from huggingface_hub import CommitOperationCopy, HfApi, hf_hub_download
+from huggingface_hub import CommitOperationAdd, CommitOperationCopy, HfApi, hf_hub_download
 
 
 def digest(path):
@@ -119,6 +119,29 @@ def applications(api, owner, work):
     print("Pinned Hub refs, history, tag lifecycle and copies passed", flush=True)
 
 
+def dedup_source():
+    # Rust uses the same 512 KiB prefix to probe a known chunk across replicas.
+    prefix = b"".join(hashlib.sha256(index.to_bytes(4, "little")).digest() for index in range(16384))
+    return prefix + random.Random(972).randbytes(16 * 1024**2 - len(prefix))
+
+
+def dedup_seed(api, owner, work):
+    repo = f"{owner}/chunk-dedup"
+    source = work / "dedup-seed.bin"
+    source.write_bytes(dedup_source())
+    api.upload_file(repo_id=repo, path_in_repo="seed.bin", path_or_fileobj=source)
+    [entry] = api.get_paths_info(repo, ["seed.bin"])
+    assert entry.xet_hash, "seed must publish Crab Xet content"
+
+
+def dedup_reuse(api, owner, work):
+    repo = f"{owner}/chunk-dedup"
+    source = work / "dedup-revised.bin"
+    source.write_bytes(dedup_source() + random.Random(973).randbytes(1024**2))
+    api.upload_file(repo_id=repo, path_in_repo="revised.bin", path_or_fileobj=source)
+    assert digest(download(repo, "revised.bin")) == digest(source)
+
+
 def large(api, owner, work):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -156,7 +179,12 @@ def large(api, owner, work):
         ready.wait()
         for attempt in range(4):
             try:
-                api.upload_file(repo_id=repo, repo_type=kind, path_in_repo=filename, path_or_fileobj=source)
+                addition = CommitOperationAdd(path_in_repo=filename, path_or_fileobj=source)
+                print(f"Hub load {kind} upload", flush=True)
+                api.preupload_lfs_files(repo, [addition], repo_type=kind)
+                print(f"Hub load {kind} rebuild", flush=True)
+                api.create_commit(repo, operations=[addition], repo_type=kind,
+                                  commit_message=f"Upload {filename}")
                 break
             except (ConnectionError, httpx2.TransportError, HfHubHTTPError, RuntimeError) as error:
                 if isinstance(error, HfHubHTTPError) and error.response.status_code not in (408, 429, 500, 502, 503, 504):
@@ -171,7 +199,9 @@ def large(api, owner, work):
                 time.sleep(2 ** attempt)
         [entry] = api.get_paths_info(repo, [filename], repo_type=kind)
         assert entry.size > 2 * 1024**3 and entry.xet_hash
+        print(f"Hub load {kind} download", flush=True)
         downloaded = download(repo, filename, kind)
+        print(f"Hub load {kind} verify", flush=True)
         expected = digest(source)
         assert digest(downloaded) == expected
         if kind == "dataset":
@@ -194,4 +224,6 @@ if __name__ == "__main__":
     phase, owner, work = sys.argv[1:]
     assert version("hf_xet") == "1.8.2"
     assert os.environ["HF_ENDPOINT"].startswith("https://localhost:")
-    {"legacy": legacy, "applications": applications, "large": large}[phase](HfApi(), owner, Path(work))
+    phases = {"legacy": legacy, "applications": applications, "large": large,
+              "dedup-seed": dedup_seed, "dedup-reuse": dedup_reuse}
+    phases[phase](HfApi(), owner, Path(work))

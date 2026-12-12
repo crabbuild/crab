@@ -17,7 +17,7 @@ use tokio::net::TcpListener;
 
 use super::{
     CellClient, Error, Result, application, catalog, directory, organization, package_registry,
-    package_registry_catalog, repository,
+    package_registry_catalog, repository, xet_index,
 };
 use crate::{CellDurabilityMode, Config};
 
@@ -331,6 +331,7 @@ fn graph() -> DeploymentGraph {
                 directory::CLASS.into(),
                 organization::CLASS.into(),
                 catalog::CLASS.into(),
+                xet_index::CLASS.into(),
                 package_registry_catalog::CLASS.into(),
                 package_registry::CLASS.into(),
             ],
@@ -339,6 +340,7 @@ fn graph() -> DeploymentGraph {
                 (directory::NAMESPACE.into(), directory::CLASS.into()),
                 (organization::NAMESPACE.into(), organization::CLASS.into()),
                 (catalog::NAMESPACE.into(), catalog::CLASS.into()),
+                (xet_index::NAMESPACE.into(), xet_index::CLASS.into()),
                 (
                     package_registry_catalog::NAMESPACE.into(),
                     package_registry_catalog::CLASS.into(),

@@ -122,7 +122,11 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         .and_then(|context| context.authorizes_git(&request));
     let management_probe = matches!(request.uri().path(), "/healthz" | "/readyz");
     let load_balancer_probe = request.uri().path() == "/livez";
+    let forwarded = super::owner::is_forwarded(&request);
+    // The authenticated peer transport retains the Host already checked at
+    // ingress. The owner still rechecks the caller and repository authority.
     let valid_host = load_balancer_probe
+        || forwarded
         || (management_probe && local_host)
         || internal_import.is_some()
         || server
@@ -269,7 +273,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         && server
             .auth
             .as_ref()
-            .is_some_and(|auth| !auth.accepts_mutation(&principal, request.headers()));
+            .is_some_and(|auth| !auth.accepts_mutation(&principal, request.headers(), forwarded));
     // Resolve decoded route parameters using Axum's extractor. Credentials alone
     // never authorize repository access; routing config supplies no grant.
     let params = request
