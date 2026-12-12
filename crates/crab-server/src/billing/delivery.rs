@@ -392,7 +392,8 @@ async fn persist(
         "UPDATE crab_billing_deliveries SET confirmed_bytes = GREATEST(confirmed_bytes, $2),
            terminal = terminal OR $3,
            checkpointed_at = CASE WHEN terminal THEN checkpointed_at ELSE clock_timestamp() END
-         WHERE attempt = $1 AND NOT incomplete AND (NOT terminal OR confirmed_bytes = $2)
+         WHERE attempt = $1 AND NOT incomplete AND waiver_digest IS NULL
+           AND (NOT terminal OR confirmed_bytes = $2)
            AND (NOT $3 OR $2 >= confirmed_bytes)",
     )
     .bind(attempt)

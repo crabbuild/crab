@@ -8,7 +8,9 @@ use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{Billing, Error, delivery::METER_REVISION, rating::Period};
+use super::{
+    Billing, Error, delivery::METER_REVISION, rating::Period, storage_coverage::valid_digest,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,13 +83,7 @@ impl Billing {
         let month = OffsetDateTime::from_unix_timestamp(approval.period_start)
             .map_err(|_| Error::InvalidPeriod)?;
         let period = Period::at(month)?;
-        if period.start != approval.period_start
-            || approval.audit_digest.len() != 64
-            || !approval
-                .audit_digest
-                .bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-        {
+        if period.start != approval.period_start || !valid_digest(&approval.audit_digest) {
             return Err(Error::InvalidPeriod);
         }
         let mut tx = self
@@ -150,7 +146,7 @@ impl Billing {
         // Admission has sealed this month and terminal attempts cannot change.
         // Hash the entire ordered input outside the payer lock, in constant memory.
         let mut evidence = blake3::Hasher::new();
-        evidence.update(b"crab.billing.delivery.v1\0");
+        evidence.update(b"crab.billing.delivery.v2\0");
         evidence.update(window.organization.as_bytes());
         for value in [
             window.start,
@@ -162,14 +158,22 @@ impl Billing {
             evidence.update(&value.to_be_bytes());
         }
         evidence.update(window.audit_digest.as_bytes());
-        let mut attempts = query_as::<_, (Uuid, Uuid, i64, i64, i64, String, i64)>(
-            "SELECT attempt, repository, ownership_epoch, placement_generation, admitted_at, surface, confirmed_bytes
+        let mut attempts = query_as::<_, (Uuid, Uuid, i64, i64, i64, String, i64, Option<String>)>(
+            "SELECT attempt, repository, ownership_epoch, placement_generation, admitted_at, surface, confirmed_bytes, waiver_digest
              FROM crab_billing_deliveries WHERE organization = $1 AND period_start = $2
                AND admitted_at >= $3 AND admitted_at < $4 AND NOT export ORDER BY attempt",
         ).bind(window.organization).bind(window.start).bind(window.active_start).bind(window.active_end).fetch(&self.pool);
         let mut bytes = 0_i64;
-        while let Some((attempt, repository, epoch, placement, admitted, surface, confirmed)) =
-            attempts.try_next().await?
+        while let Some((
+            attempt,
+            repository,
+            epoch,
+            placement,
+            admitted,
+            surface,
+            confirmed,
+            waiver,
+        )) = attempts.try_next().await?
         {
             bytes = bytes.checked_add(confirmed).ok_or(Error::InvalidPeriod)?;
             evidence.update(attempt.as_bytes());
@@ -178,6 +182,10 @@ impl Billing {
                 evidence.update(&value.to_be_bytes());
             }
             evidence.update(surface.as_bytes());
+            evidence.update(b"\0");
+            if let Some(digest) = waiver {
+                evidence.update(digest.as_bytes());
+            }
             evidence.update(b"\0");
         }
         drop(attempts);

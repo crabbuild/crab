@@ -23,6 +23,7 @@ mod credit_notes;
 mod current_usage;
 pub(crate) mod delivery;
 pub(crate) mod delivery_coverage;
+pub(crate) mod delivery_waiver;
 pub(crate) mod history;
 pub(crate) mod history_retirement;
 pub(crate) mod http;
@@ -630,6 +631,15 @@ impl Billing {
                     MigrationType::Simple,
                     SqlStr::from_static(include_str!(
                         "migrations/202612110041_invoice_line_recovery.sql"
+                    )),
+                    false,
+                ),
+                Migration::new(
+                    202612110042,
+                    "reviewed delivery tail waivers".into(),
+                    MigrationType::Simple,
+                    SqlStr::from_static(include_str!(
+                        "migrations/202612110042_delivery_waivers.sql"
                     )),
                     false,
                 ),

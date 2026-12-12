@@ -28,6 +28,39 @@ fn billing_collection_defaults_to_status() {
 }
 
 #[test]
+fn delivery_waiver_requires_a_complete_review_or_reads_the_oldest_gap() {
+    let organization = uuid::Uuid::now_v7().to_string();
+    let attempt = uuid::Uuid::now_v7().to_string();
+    let digest = "a".repeat(64);
+    let base = [
+        "crab-server",
+        "--config",
+        "server.toml",
+        "billing",
+        "delivery-waiver",
+        "--organization",
+        &organization,
+        "--period-start",
+        "1764547200",
+    ];
+    let review = [
+        "--attempt",
+        &attempt,
+        "--confirmed-bytes",
+        "8192",
+        "--audit-digest",
+        &digest,
+    ];
+    assert!(Arguments::try_parse_from(base).is_ok());
+    assert!(Arguments::try_parse_from(base.into_iter().chain(review)).is_ok());
+    for missing in 0..3 {
+        let mut partial = review.to_vec();
+        partial.drain(2 * missing..2 * missing + 2);
+        assert!(Arguments::try_parse_from(base.into_iter().chain(partial)).is_err());
+    }
+}
+
+#[test]
 fn storage_coverage_accepts_an_audit_manifest_file() {
     let organization = uuid::Uuid::now_v7();
     let id = organization.to_string();

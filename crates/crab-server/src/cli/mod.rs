@@ -132,6 +132,19 @@ enum BillingCommand {
         #[arg(long, requires = "fingerprint")]
         audit_digest: Option<String>,
     },
+    /// Inspect the oldest fenced download or waive its unconfirmed tail after review.
+    DeliveryWaiver {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long)]
+        period_start: i64,
+        #[arg(long, requires_all = ["confirmed_bytes", "audit_digest"])]
+        attempt: Option<uuid::Uuid>,
+        #[arg(long, requires = "attempt")]
+        confirmed_bytes: Option<u64>,
+        #[arg(long, requires = "attempt")]
+        audit_digest: Option<String>,
+    },
     /// Inspect a delivery month, or approve its independently audited route coverage.
     DeliveryCoverage {
         #[arg(long)]
@@ -656,6 +669,37 @@ pub(super) async fn run() -> crab_server::Result<()> {
                 reqwest::Method::GET
             };
             let response = management_request(&config, method, path, input.as_ref()).await?;
+            println!(
+                "{}",
+                response
+                    .text()
+                    .await
+                    .map_err(|source| crab_server::Error::Healthcheck { source })?
+            );
+            Ok(())
+        }
+        Command::Billing {
+            command:
+                BillingCommand::DeliveryWaiver {
+                    organization,
+                    period_start,
+                    attempt,
+                    confirmed_bytes,
+                    audit_digest,
+                },
+        } => {
+            let path = format!(
+                "/internal/organizations/{organization}/billing/delivery-waiver/{period_start}"
+            );
+            let input = attempt.map(|attempt| serde_json::json!({
+                "attempt": attempt, "confirmed_bytes": confirmed_bytes, "audit_digest": audit_digest
+            }));
+            let method = if input.is_some() {
+                reqwest::Method::POST
+            } else {
+                reqwest::Method::GET
+            };
+            let response = management_request(&config, method, &path, input.as_ref()).await?;
             println!(
                 "{}",
                 response

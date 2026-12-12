@@ -292,6 +292,44 @@ incomplete attempts, unsupported meter revisions and ambiguous activation
 overlaps pending. Export attempts stay outside the charged total. An audited
 month with zero eligible attempts records an explicit zero certificate.
 
+### Review an interrupted delivery
+
+A delivery without a checkpoint for 15 minutes can be fenced by the billing
+worker. Use private management to inspect the oldest unresolved attempt for
+that payer and month. A null result means no fenced, non-export attempt
+matches the current meter revision.
+
+```sh
+crab-server --config server.toml billing delivery-waiver --organization "$organization" \
+  --period-start "$utc_month_start"
+```
+
+Check the origin logs and the checkpoint against the incident. If the
+confirmed bytes are trustworthy, retain a review identifying the operator,
+reason, payer, month, attempt, repository, surface, times and confirmed byte
+count. Explicitly waive only the unconfirmed tail. Submit the lowercase
+BLAKE3 digest of that artifact and the exact attempt and byte count.
+
+```sh
+crab-server --config server.toml billing delivery-waiver --organization "$organization" \
+  --period-start "$utc_month_start" --attempt "$attempt" \
+  --confirmed-bytes "$confirmed_bytes" --audit-digest "$review_digest"
+```
+
+The operation preserves the original checkpoint and stores the digest and
+review time. Repeating the same request returns the same receipt. A different
+digest, amount, payer or month conflicts. Repeat inspection for any remaining
+attempts. Route approval remains separate. Leave disputed checkpoints on
+hold. The worker still rejects unknown meter revisions and ambiguous service
+boundaries. The delivery certificate includes each attempt's waiver digest.
+
+Run the private management and worker test against a fresh test ledger.
+
+```sh
+cargo nextest run -p crab-server --lib --locked --run-ignored ignored-only \
+  -E 'test(private_review_seals_only_the_fenced_checkpoint_and_unblocks_delivery_coverage)'
+```
+
 ### Certify a retained-storage month
 
 Keep the external coverage audit for the completed service window. It must

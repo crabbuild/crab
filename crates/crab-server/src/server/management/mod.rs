@@ -75,6 +75,12 @@ pub(crate) fn router(server: Arc<Server>, peers: Router) -> Router {
             post(recover_invoice).layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
         .route(
+            "/internal/organizations/{organization}/billing/delivery-waiver/{period}",
+            get(pending_delivery)
+                .post(waive_delivery_tail)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/internal/organizations/{organization}/billing/delivery-coverage",
             post(approve_delivery_coverage).layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
@@ -191,6 +197,34 @@ async fn set_collection_status(
         "Stripe collection state set by private management"
     );
     Ok(Json(status))
+}
+
+async fn pending_delivery(
+    State(server): State<Arc<Server>>,
+    axum::extract::Path((organization, period)): axum::extract::Path<(Uuid, i64)>,
+) -> crate::app::Result<Json<Option<crate::billing::delivery_waiver::Pending>>> {
+    let billing = server.billing.as_ref().ok_or(crate::app::Error::NotFound)?;
+    Ok(Json(
+        billing
+            .pending_delivery(organization, period)
+            .await
+            .map_err(coverage_error)?,
+    ))
+}
+
+async fn waive_delivery_tail(
+    State(server): State<Arc<Server>>,
+    axum::extract::Path((organization, period)): axum::extract::Path<(Uuid, i64)>,
+    Json(review): Json<crate::billing::delivery_waiver::Review>,
+) -> crate::app::Result<Json<crate::billing::delivery_waiver::Review>> {
+    let _permit = admit(&server)?;
+    let billing = server.billing.as_ref().ok_or(crate::app::Error::NotFound)?;
+    Ok(Json(
+        billing
+            .waive_delivery_tail(organization, period, review)
+            .await
+            .map_err(coverage_error)?,
+    ))
 }
 
 async fn approve_delivery_coverage(

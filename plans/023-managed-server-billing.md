@@ -126,7 +126,11 @@ payer and past service window. The worker freezes admission to that window
 after all relevant attempts are terminal and supported. It streams the
 immutable attempts to build the certificate, which binds the audit digest,
 window, attempt identities, and actual byte totals. An empty audited window
-can certify zero. A stale or ambiguous attempt keeps the window open.
+can certify zero. A stale attempt holds the window open until private
+management records an independent review of the fenced checkpoint. Only
+the confirmed bytes can enter the certificate. Each waiver digest is bound
+to its attempt in the delivery evidence. Ambiguous activation overlaps and
+unsupported meter revisions still block certification.
 The test plan pins a 30-day read-only export deadline, records export traffic
 outside invoice usage, and checks the deadline on managed reads.
 Private management accepts a retained-storage audit manifest with paired

@@ -24,6 +24,8 @@ use super::{
 
 #[path = "tests/activation.rs"]
 mod activation;
+#[path = "tests/delivery_waiver.rs"]
+mod delivery_waiver;
 #[path = "tests/import_cutover.rs"]
 mod import_cutover;
 #[path = "tests/inception.rs"]
