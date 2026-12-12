@@ -49,6 +49,12 @@ impl ImportAccount {
         let key = app::account(principal).map_err(|_| ImportError::NotFound)?;
         let (organization, organization_role, organization_handle) = if let Some(id) = organization
         {
+            if !crate::auth::tenant_access::organization(server, principal, id)
+                .await
+                .map_err(ImportError::organization)?
+            {
+                return Err(ImportError::NotFound);
+            }
             let actor = actor_id(server, key.clone())
                 .await
                 .map_err(ImportError::organization)?
@@ -159,13 +165,31 @@ impl ImportAccount {
     pub(super) async fn check(&self, server: &Server) -> Result<bool, ImportError> {
         app::account(&self.principal).map_err(|_| ImportError::NotFound)?;
         match self.organization {
-            Some(destination) => destination.check(server).await,
+            Some(destination) => {
+                if !crate::auth::tenant_access::organization(
+                    server,
+                    &self.principal,
+                    destination.id,
+                )
+                .await
+                .map_err(ImportError::organization)?
+                {
+                    return Err(ImportError::NotFound);
+                }
+                destination.check(server).await
+            }
             None => Ok(false),
         }
     }
 
     pub(super) async fn check_viewer(&self, server: &Server) -> Result<(), ImportError> {
         if let Some(destination) = self.organization {
+            if !crate::auth::tenant_access::organization(server, &self.principal, destination.id)
+                .await
+                .map_err(ImportError::organization)?
+            {
+                return Err(ImportError::NotFound);
+            }
             let role = destination.role(server).await?;
             if self.organization_role == Some(Role::Owner) && role != Role::Owner {
                 return Err(ImportError::NotFound);
@@ -423,6 +447,12 @@ impl OrganizationDestination {
             RepositoryActor, RepositoryTeamsForActor,
         };
         let cells = server.cells().ok_or(ImportError::Unavailable)?;
+        if !crate::auth::tenant_access::enrolled(server, self.id, self.actor)
+            .await
+            .map_err(ImportError::organization)?
+        {
+            return Err(ImportError::NotFound);
+        }
         let grant = app::query_output(
             cells
                 .query::<RepositoryTeamsForActor>(

@@ -118,6 +118,7 @@ fn now() -> Result<u64> {
 
 async fn access(
     server: &Server,
+    principal: &Principal,
     document: &CatalogDocument,
     record: &CatalogRecord,
     actor: &MembershipActor,
@@ -134,7 +135,16 @@ async fn access(
     } else {
         (source, record.baseline())
     };
-    match management_access(server, authority, baseline, actor, Management::Delete).await? {
+    match management_access(
+        server,
+        authority,
+        baseline,
+        actor,
+        Some(principal),
+        Management::Delete,
+    )
+    .await?
+    {
         SourceAccess::None => Err(Error::NotFound),
         access => Ok(access),
     }
@@ -159,7 +169,7 @@ async fn status(
     let record = document
         .repository_by_id(repository)
         .ok_or(Error::NotFound)?;
-    let access = access(&server, &document, record, &actor).await?;
+    let access = access(&server, &principal, &document, record, &actor).await?;
     let forks = document
         .repositories
         .iter()
@@ -201,6 +211,9 @@ async fn delete(
             .repository
             .organization_id()
             .ok_or(Error::NotFound)?;
+        if !crate::auth::tenant_access::organization(&server, &principal, organization).await? {
+            return Err(Error::NotFound);
+        }
         server
             .install_catalog(document.as_ref().clone())
             .await
@@ -211,7 +224,7 @@ async fn delete(
         .repository_by_id(repository)
         .ok_or(Error::NotFound)?;
     let organization = record.organization_id().ok_or(Error::NotFound)?;
-    require_deletion(access(&server, &document, record, &actor).await?)?;
+    require_deletion(access(&server, &principal, &document, record, &actor).await?)?;
     if input.confirmation != format!("{}/{}", record.owner, record.name) {
         return Err(Error::Invalid(
             "Enter the full repository name to confirm deletion",
@@ -224,7 +237,7 @@ async fn delete(
     let document = document.as_ref();
     let service = server.as_ref();
     let updated = settings::with_ownership_lease(service, &source, |cancel| async move {
-        require_deletion(access(service, document, record, &actor).await?)?;
+        require_deletion(access(service, &principal, document, record, &actor).await?)?;
         // Block deletion while an issue publication still owns any destination
         // in this fork network. Foreign fork writes also take the upstream lease.
         for related in &document.repositories {
@@ -270,7 +283,7 @@ async fn list(
     Query(query): Query<List>,
 ) -> Result<Json<Page>> {
     let actor = account(&principal)?;
-    if !organization_owner(&server, organization, &actor).await? {
+    if !organization_owner(&server, organization, &actor, &principal).await? {
         return Err(Error::NotFound);
     }
     let before = query
@@ -330,7 +343,7 @@ async fn restore(
     Json(input): Json<RestoreInput>,
 ) -> Result<Json<RepositoryView>> {
     let actor = account(&principal)?;
-    if !organization_owner(&server, organization, &actor).await? {
+    if !organization_owner(&server, organization, &actor, &principal).await? {
         return Err(Error::NotFound);
     }
     let catalog = server.catalog().ok_or(Error::NotFound)?;
@@ -340,7 +353,7 @@ async fn restore(
         RulesetScope::Organization(organization),
         &service.cancellation,
         |cancel| async move {
-            if !organization_owner(service, organization, &actor).await? {
+            if !organization_owner(service, organization, &actor, &principal).await? {
                 return Err(Error::NotFound);
             }
             account(&principal)?;

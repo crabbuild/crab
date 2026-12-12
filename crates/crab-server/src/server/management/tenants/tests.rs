@@ -180,6 +180,14 @@ async fn disabling_a_bound_tenant_hides_organization_access_until_recovery() {
         assert_eq!(status, StatusCode::OK);
         revision = tenant["revision"].clone();
         assert_eq!(visible().await.unwrap().status(), expected);
+        let deleted = h
+            .http
+            .get(format!("{url}/deleted-repositories"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), expected);
         assert_eq!(
             h.json("/api/organizations", &cookie).await["items"]
                 .as_array()
