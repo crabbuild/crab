@@ -584,9 +584,13 @@ async fn upload_asset(
             {
                 return Err(Error::Archived);
             }
+            let path = repo.layout.repo_path(&asset_path(&staged.digest));
+            worker_server
+                .reserve_asset_storage(repo, &path, staged.size)
+                .await?;
             repo.store
                 .put_multipart_file_retry(
-                    &repo.layout.repo_path(&asset_path(&staged.digest)),
+                    &path,
                     &staged.path,
                     staged.size,
                     staged.hash,

@@ -137,6 +137,12 @@ impl IntoResponse for Error {
                 StatusCode::FORBIDDEN,
                 "Repository is archived and read-only",
             ),
+            Self::Settings(ref error) if matches!(error.as_ref(), app::Error::RepositoryBilling(source) if matches!(source.as_ref(), crate::billing::Error::StorageLimit)) => {
+                (
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    "Organization storage limit exceeded",
+                )
+            }
             Self::TooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "LFS request exceeds the batch or storage-provider object limit",
@@ -393,7 +399,7 @@ pub(crate) async fn batch_for_repository(
         for (object, pointer) in batch.objects.iter().zip(objects) {
             let mut result = json!({"oid":object.oid,"size":object.size,"authenticated":true});
             match lfs.verify_size(&pointer.oid, pointer.size).await {
-                Ok(()) if upload => already_uploaded.push(pointer.oid),
+                Ok(()) if upload => already_uploaded.push((pointer.oid, pointer.size)),
                 Ok(()) => {
                     result["actions"] = json!({"download":{"href":action_url(&pointer, false),"header":action_headers}});
                 }
@@ -753,7 +759,7 @@ pub(crate) async fn upload_object(
                 && entry.owning_organization().is_some()
             {
                 billing
-                    .protect_lfs_uploads(&entry, &[pointer.oid])
+                    .protect_lfs_uploads(&entry, &[(pointer.oid, pointer.size)])
                     .await
                     .map_err(|error| {
                         Error::Settings(Box::new(app::Error::RepositoryBilling(Box::new(error))))

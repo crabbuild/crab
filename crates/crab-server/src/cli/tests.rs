@@ -28,6 +28,27 @@ fn billing_collection_defaults_to_status() {
 }
 
 #[test]
+fn billing_storage_limits_inspect_or_set_positive_bytes() {
+    let payer = uuid::Uuid::now_v7().to_string();
+    let base = [
+        "crab-server",
+        "--config",
+        "server.toml",
+        "billing",
+        "storage",
+        "--organization",
+        &payer,
+    ];
+    assert!(Arguments::try_parse_from(base).is_ok());
+    for (bytes, valid) in [("1", true), ("0", false), ("-1", false)] {
+        assert_eq!(
+            Arguments::try_parse_from(base.into_iter().chain(["--max-bytes", bytes])).is_ok(),
+            valid
+        );
+    }
+}
+
+#[test]
 fn billing_upload_limits_require_both_positive_values_or_neither() {
     let payer = uuid::Uuid::now_v7().to_string();
     let base = [

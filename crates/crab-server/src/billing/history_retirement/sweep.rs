@@ -448,12 +448,19 @@ impl Billing {
         .await?;
         let live_readers = plan.has_live_readers();
         let expected = plan.preview();
+        let keys = plan
+            .candidate_paths()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
         if plan
             .reclaim_under(DELETE_CONCURRENCY, cancel, lease)
             .await?
             != expected
         {
             return Err(Error::Reconcile);
+        }
+        if !keys.is_empty() {
+            self.release_collected(repository, &keys).await?;
         }
         if live_readers || lfs_deferred {
             return Ok(());

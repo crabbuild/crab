@@ -16,6 +16,11 @@ use crate::{
     server::Server,
 };
 
+pub(crate) enum Proposal {
+    Capsule(Box<crab_write::capsule_protocol::PublicationCandidate>),
+    Head(git_publication::Head),
+}
+
 pub(crate) struct Fence {
     epoch: u64,
     attempt: Uuid,
@@ -60,12 +65,7 @@ impl Fence {
         writers: &'a GcWriters,
     ) -> Box<PublicationDecision<'a>> {
         Box::new(move |capsule| {
-            Box::pin(self.decide(
-                server,
-                repo,
-                writers,
-                git_publication::Update::Capsule(capsule),
-            ))
+            Box::pin(self.decide(server, repo, writers, Proposal::Capsule(Box::new(capsule))))
         })
     }
 
@@ -91,7 +91,7 @@ impl Fence {
         server: &Server,
         repo: &Repository,
         writers: &GcWriters,
-        update: git_publication::Update,
+        proposal: Proposal,
     ) -> crab_write::Result<bool> {
         let client = server
             .cells()
@@ -104,14 +104,26 @@ impl Fence {
                     .require_writable(organization)
                     .await
                     .map_err(authority)?;
-                (enrolled && matches!(&update, git_publication::Update::Capsule(_))).then_some(
-                    git_publication::BillingOwner {
+                if enrolled && let Proposal::Capsule(capsule) = &proposal {
+                    // Reserve before pinning. A committed decision must remain
+                    // repairable even if the operator later lowers the limit.
+                    billing
+                        .reserve_publication(repo, capsule)
+                        .await
+                        .map_err(authority)?;
+                    Some(git_publication::BillingOwner {
                         organization,
                         ownership_epoch: repo.ownership_epoch,
-                    },
-                )
+                    })
+                } else {
+                    None
+                }
             }
             _ => None,
+        };
+        let update = match proposal {
+            Proposal::Capsule(candidate) => git_publication::Update::Capsule(candidate.descriptor),
+            Proposal::Head(head) => git_publication::Update::Head(head),
         };
         if let Err(error) = writers.pin_publication(pin).await {
             retire_fenced_pin(repo, pin).await;
@@ -210,12 +222,7 @@ pub(crate) async fn retarget(
     });
     if let Some(fence) = &fence
         && !fence
-            .decide(
-                server,
-                repo,
-                writers,
-                git_publication::Update::Head(change.clone()),
-            )
+            .decide(server, repo, writers, Proposal::Head(change.clone()))
             .await?
     {
         return Err(crab_write::WriteError::Cancelled);

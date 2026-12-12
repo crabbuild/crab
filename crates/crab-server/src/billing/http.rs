@@ -293,6 +293,15 @@ async fn cancel(
 }
 
 pub(crate) fn repository_rejection(error: Error) -> Response {
+    if matches!(error, Error::StorageLimit) {
+        return private((
+            StatusCode::INSUFFICIENT_STORAGE,
+            Json(json!({"error": {
+                "code": "storage_limit",
+                "message": "Organization storage limit exceeded."
+            }})),
+        ));
+    }
     if matches!(error, Error::ReadOnly) {
         return private((
             StatusCode::FORBIDDEN,

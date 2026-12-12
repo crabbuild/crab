@@ -228,7 +228,8 @@ impl Billing {
                     Err(error) => return Err(Error::AssetStorage(error)),
                 }
             }
-            query(
+            let mut tx = self.pool.begin().await?;
+            let removed = query(
                 "DELETE FROM crab_billing_lfs_upload_protection
                 WHERE repository=$1 AND placement_generation=$2 AND object_key=$3
                   AND (EXTRACT(EPOCH FROM protected_at)*1000000)::bigint=$4",
@@ -237,8 +238,12 @@ impl Billing {
             .bind(generation)
             .bind(&key)
             .bind(protected_at)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+            if !linked && removed.rows_affected() == 1 {
+                crate::billing::capacity::release(&mut tx, repository, Some(&[key])).await?;
+            }
+            tx.commit().await?;
         }
         Ok(())
     }

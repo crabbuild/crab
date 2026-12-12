@@ -97,11 +97,9 @@ async fn git_publication_decisions_survive_handoff_and_reject_displaced_epoch() 
             .unwrap();
         let leases = writer_leases(&repo).await;
         assert!(
-            fence.authorizer(server, &repo, &leases.gc_writers())(
-                prepared.coordinated_publication().unwrap()
-            )
-            .await
-            .unwrap()
+            fence.authorizer(server, &repo, &leases.gc_writers())(prepared.candidate().unwrap())
+                .await
+                .unwrap()
         );
         // Only the pin, not writer admission, may hold GC after the decision.
         leases.release().await;
@@ -163,7 +161,7 @@ async fn git_publication_decisions_survive_handoff_and_reject_displaced_epoch() 
                         server,
                         &repo,
                         &leases.gc_writers(),
-                        cell::Update::Head(head)
+                        fence::Proposal::Head(head)
                     )
                     .await
                     .unwrap()

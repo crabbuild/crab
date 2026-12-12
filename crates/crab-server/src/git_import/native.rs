@@ -623,15 +623,16 @@ pub(super) struct LfsSource<'a> {
 /// Ruleset checks and LFS payload copies run inside the same leases, after the
 /// staged history is verified and before any ref becomes visible.
 pub(super) async fn publish(
+    server: &crate::server::Server,
     job: &super::jobs::Writer,
     repository: &crate::repository::Repository,
-    staged: &Staged,
-    path: &Path,
+    staged_pack: (&Staged, &Path),
     discovered: &Discovered,
     rules: &super::workflow::ImportRules,
     lfs: LfsSource<'_>,
     cancel: &CancellationToken,
 ) -> Result<(), ImportError> {
+    let (staged, path) = staged_pack;
     let names = discovered.refs.keys().cloned().collect::<Vec<_>>();
     let store = &repository.store;
     let head = format!("refs/heads/{}", discovered.head);
@@ -748,7 +749,7 @@ pub(super) async fn publish(
             )
             .collect::<Vec<_>>();
         let pointers = intent::dependencies(&pointers, &catalog);
-        super::lfs::copy(lfs.url, lfs.token, repository, &pointers, &cancel).await?;
+        super::lfs::copy(server, lfs.url, lfs.token, repository, &pointers, &cancel).await?;
         let mut sections = vec![visibility(graph, &verified, &cancel)?];
         sections.extend(intent::section(&catalog)?);
         let run = run(&transaction, staged, pack, hasher, sections)?;
@@ -762,6 +763,15 @@ pub(super) async fn publish(
         });
         if cancel.is_cancelled() {
             return Err(ImportError::Cancelled);
+        }
+        // The initial import has no Repository Cell decision. Its external
+        // pointer catalog contains only literals, and LFS is reserved at copy.
+        if let Some(billing) = &server.billing {
+            let path = repository.layout.capsule_path(run.hash());
+            billing
+                .reserve_objects(repository, [(path, run.size())])
+                .await
+                .map_err(|error| ImportError::Setup(crate::Error::Billing(Box::new(error))))?;
         }
         crab_write::capsule_protocol::publish_streamed(
             &repository.layout,
@@ -967,7 +977,7 @@ pub(super) async fn publish_updates(
                 plan.linear_history().get(reference) == Some(&false)
             })?;
             let pointers = intent::dependencies(plan.pointers(), &catalog);
-            super::lfs::copy(lfs.url, lfs.token, repository, &pointers, &cancel).await?;
+            super::lfs::copy(server, lfs.url, lfs.token, repository, &pointers, &cancel).await?;
             let mut sections = if evidence.is_empty() {
                 Vec::new()
             } else {

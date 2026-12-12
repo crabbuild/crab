@@ -114,6 +114,13 @@ impl Plan {
         self.live_readers
     }
 
+    /// Enumerate candidate paths before reclamation consumes the plan.
+    ///
+    /// Only a successful reclaim matching the entire preview confirms removal.
+    pub fn candidate_paths(&self) -> impl Iterator<Item = &Path> {
+        self.candidates.iter().map(|(object, _)| &object.location)
+    }
+
     /// Counts candidates eligible at enumeration, before provider revalidation.
     pub fn preview(&self) -> Counts {
         let mut counts = Counts::default();

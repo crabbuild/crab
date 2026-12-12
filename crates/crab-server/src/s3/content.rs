@@ -447,9 +447,12 @@ impl Content {
         {
             // The S3 representation publishes its ref after this upload.
             billing
-                .protect_lfs_uploads(repository, &[self.sha256])
+                .protect_lfs_uploads(repository, &[(self.sha256, self.size)])
                 .await
                 .map_err(|error| {
+                    if matches!(error, crate::billing::Error::StorageLimit) {
+                        return s3_error!(AccessDenied, "Organization storage limit exceeded");
+                    }
                     tracing::warn!(%error, "S3 LFS upload protection unavailable");
                     s3_error!(
                         ServiceUnavailable,

@@ -17,6 +17,7 @@ pub(crate) mod activation;
 mod adjustments;
 mod asset_projection;
 mod assets;
+pub(crate) mod capacity;
 mod close;
 mod collection;
 mod credit_notes;
@@ -135,6 +136,8 @@ pub(crate) enum Error {
     InceptionPlacement(#[source] Box<crate::Error>),
     #[error("billing state does not allow this action")]
     Conflict,
+    #[error("organization storage limit exceeded")]
+    StorageLimit,
     #[error("the organization is in its billing export period")]
     ReadOnly,
     #[error("the organization's billing export period has ended")]

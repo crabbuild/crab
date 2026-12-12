@@ -29,25 +29,34 @@ impl Billing {
     pub(crate) async fn protect_lfs_uploads(
         &self,
         repository: &Repository,
-        oids: &[[u8; 32]],
+        objects: &[([u8; 32], u64)],
     ) -> Result<(), Error> {
-        if oids.is_empty() {
+        if objects.is_empty() {
             return Ok(());
         }
-        let keys = oids
+        let paths = objects
             .iter()
-            .map(|oid| {
-                LfsObjectStore::object_path_for_prefix(repository.layout.repo_prefix(), oid)
-                    .to_string()
+            .map(|(oid, size)| {
+                (
+                    LfsObjectStore::object_path_for_prefix(repository.layout.repo_prefix(), oid),
+                    *size,
+                )
             })
             .collect::<Vec<_>>();
+        let keys = paths
+            .iter()
+            .map(|(path, _)| path.to_string())
+            .collect::<Vec<_>>();
+        let mut tx = self.pool.begin().await?;
+        super::capacity::reserve(&mut tx, repository, paths).await?;
         query("INSERT INTO crab_billing_lfs_upload_protection AS saved
                    (repository,placement_generation,object_key,protected_at)
                SELECT $1,$2,key,statement_timestamp() FROM (SELECT DISTINCT unnest($3::text[]) AS key) objects
                ON CONFLICT (repository,placement_generation,object_key) DO UPDATE
                SET protected_at=GREATEST(saved.protected_at,EXCLUDED.protected_at), expiry_retry_at='-infinity'")
             .bind(repository.id).bind(placement(repository)?).bind(&keys)
-            .execute(&self.pool).await?;
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 }

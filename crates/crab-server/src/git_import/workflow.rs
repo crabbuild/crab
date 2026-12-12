@@ -558,10 +558,10 @@ async fn import_source(
         .await?;
     let rules = ImportRules::load(server, &repository, organization, None).await?;
     native::publish(
+        server,
         job,
         &repository,
-        &staged,
-        &staging,
+        (&staged, &staging),
         &discovered,
         &rules,
         native::LfsSource {

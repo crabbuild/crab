@@ -24,6 +24,8 @@ use super::{
 
 #[path = "tests/activation.rs"]
 mod activation;
+#[path = "tests/capacity.rs"]
+mod capacity;
 #[path = "tests/delivery_waiver.rs"]
 mod delivery_waiver;
 #[path = "tests/egress.rs"]
@@ -443,7 +445,10 @@ async fn exercise_retired_lfs(h: crate::tests::http::Harness, versioned: bool) {
         .await
         .unwrap();
     billing
-        .protect_lfs_uploads(&repository, &[oid, live_oid])
+        .protect_lfs_uploads(
+            &repository,
+            &[(oid, body.len() as u64), (live_oid, live.len() as u64)],
+        )
         .await
         .unwrap();
     query("UPDATE crab_billing_lfs_upload_protection SET protected_at=statement_timestamp()-interval '2 days'
@@ -674,6 +679,11 @@ async fn exercise_retired_lfs(h: crate::tests::http::Harness, versioned: bool) {
         "owner": repository.config.owner, "repository": repository.config.name, "access": "write",
     })).await.error_for_status().unwrap().json::<serde_json::Value>().await.unwrap();
     let legacy = retained_lfs.head(&oid).await.unwrap();
+    let reserved = || {
+        query_scalar::<_,bool>("SELECT EXISTS (SELECT 1 FROM crab_billing_storage_claims WHERE repository=$1 AND object_key=$2)")
+        .bind(id).bind(&key).fetch_one(&billing.pool)
+    };
+    assert!(reserved().await.unwrap());
     let negotiated: serde_json::Value = h.http.post(format!("{}/git/{}/{}.git/info/lfs/objects/batch",
         h.origin, repository.config.owner, repository.config.name,
     )).basic_auth("crab", token["token"].as_str()).json(&serde_json::json!({
@@ -722,6 +732,7 @@ async fn exercise_retired_lfs(h: crate::tests::http::Harness, versioned: bool) {
     ));
     assert_eq!(retained_lfs.get(&live_oid).await.unwrap(), live);
     assert!(retained_lfs.get(&orphan_oid).await.is_ok());
+    assert!(!reserved().await.unwrap());
     if versioned {
         let recovery = s3_clock::versioned_get(
             layout.store(),

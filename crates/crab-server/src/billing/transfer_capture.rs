@@ -124,6 +124,7 @@ impl Billing {
         let event = Uuid::now_v7();
         // The catalog uses this ID only if its ownership CAS commits. A
         // failed acceptance may replace its uncommitted pin on the next try.
+        let mut tx = self.pool.begin().await?;
         let prepared = query(
             "INSERT INTO crab_billing_repository_transfers AS prepared
                 (event,repository,source,destination,outgoing_epoch,incoming_epoch,placement_generation,provider_namespace,
@@ -145,10 +146,12 @@ impl Billing {
          .bind(provider).bind(layout.repo_prefix()).bind(old_payload).bind(old_asset).bind(git)
          .bind(view.root().bytes().as_ref()).bind(view.state_digest()).bind(&frontier)
          .bind(&token.e_tag).bind(&token.version).bind(&names).bind(&heads)
-         .bind(sequence).bind(&assets.anchor).execute(&self.pool).await?;
+         .bind(sequence).bind(&assets.anchor).execute(&mut *tx).await?;
         if prepared.rows_affected() != 1 {
             return Err(Error::Conflict);
         }
+        super::capacity::reserve_transfer(&mut tx, repository, destination).await?;
+        tx.commit().await?;
         Ok(event)
     }
 
@@ -299,6 +302,7 @@ impl Billing {
             return Err(Error::Reconcile);
         }
         verify_custody(&mut tx, &layout, payload, asset, cut.git).await?;
+        super::capacity::release(&mut tx, &repo, None).await?;
         query("UPDATE crab_billing_repository_transfers SET new_payload=$2,new_asset=$3 WHERE event=$1")
             .bind(event).bind(payload).bind(asset).execute(&mut *tx).await?;
         tx.commit().await?;

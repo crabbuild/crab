@@ -117,6 +117,38 @@ impl Observer {
             return Err(Error::Reconcile);
         }
         validate_successor(before.record(), candidate)?;
+        if let Some(pointer) = candidate.root().checkpoint()
+            && before.record().root().checkpoint() != Some(pointer)
+        {
+            // Checkpoint compaction can introduce new packs outside Git receive.
+            // Fence-only transitions must still proceed under a reduced limit.
+            let checkpoint = crab_metadata::capsule_protocol::load_layered_checkpoint_control(
+                &self.layout,
+                pointer,
+            )
+            .await
+            .map_err(Error::PublicationRecord)?;
+            let objects = checkpoint.sources().iter().map(|source| {
+                use crab_metadata::capsule_protocol::PackSourceKind;
+                let key = match source.kind() {
+                    PackSourceKind::CapsuleRun => self.layout.capsule_path(source.object_hash()),
+                    PackSourceKind::PackLayer => {
+                        self.layout.capsule_pack_layer_path(source.object_hash())
+                    }
+                };
+                (key, source.object_size())
+            });
+            let mut tx = self.billing.pool.begin().await?;
+            super::capacity::reserve_at(
+                &mut tx,
+                self.owner.organization,
+                self.repository,
+                self.placement,
+                objects,
+            )
+            .await?;
+            tx.commit().await?;
+        }
         let change = self.change(before.record(), candidate);
         let saved = query(
             "INSERT INTO crab_billing_root_transitions AS transition

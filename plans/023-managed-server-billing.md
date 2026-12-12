@@ -480,10 +480,18 @@ publication position, no retained interval for the key in any payer epoch of
 the placement, and 24 hours since both the claim and current object write.
 The worker holds exclusive repository admission and rechecks the provider
 object before deletion. Missing objects clear expired claims. Unlinked staging
-outside these LFS paths needs its own bounded retention. Bound
-retained storage, reserved staging bytes, concurrent uploads and outgoing
-traffic per organization. Reuse existing write-protection and transfer
-admission points with explicit managed limits that are durable across replicas.
+outside these LFS paths needs its own bounded retention.
+
+[Storage admission](../crates/crab-server/src/billing/capacity.rs) serializes
+new object claims per organization. Configure `billing storage` for each
+fresh account before its first repository, alongside `billing uploads` and
+`billing egress`. A shared physical key consumes capacity once per payer.
+Reserve both placements during a transfer until catalog replay proves the
+handoff. The operating limit can include protected or uncertain writes.
+Only the retained interval projection contributes to the invoice. Qualify
+orphan cleanup after rejected or interrupted immutable preparation and
+reconcile capacity after a crash between provider deletion and SQL release.
+See the [capacity runbook](../crates/crab-server/docs/billing.md#limit-stored-payloads-for-an-organization).
 Metered charges alone do not cap resource consumption. An alert or customer
 spend limit requires its own admission and reservation proof.
 
@@ -736,7 +744,7 @@ Install one schema on the empty database and keep it across process restarts.
 Recovery of new data, including ambiguous Stripe requests, remains required.
 
 The first release candidate is local and uses Stripe test mode. Exercise
-two internal organizations, set their upload and egress limits before intake,
+two internal organizations, set storage, upload and egress limits before intake,
 and leave live collection disabled. Keep the sandbox ledger and customer
 IDs out of the live deployment. Qualify the exact source and image under
 the [native deployment contract](../crates/crab-server/deploy/operations.md)

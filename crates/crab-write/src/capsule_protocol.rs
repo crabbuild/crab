@@ -238,6 +238,20 @@ impl PreparedCapsulePublication {
         })
     }
 
+    /// Bind storage admission to the verified leaf and its prepared ref successors.
+    pub fn candidate(&self) -> Result<PublicationCandidate> {
+        let [leaf] = self.run.capsules() else {
+            return Err(WriteError::Internal(
+                "publication requires one leaf capsule".to_owned(),
+            ));
+        };
+        Ok(PublicationCandidate {
+            descriptor: self.coordinated_publication()?,
+            runs: successor_runs(&self.refs),
+            catalog: leaf.pointer_catalog_delta()?,
+        })
+    }
+
     /// Return the exact coordinator payload that authorizes this publication.
     pub fn coordinated_publication(
         &self,
@@ -394,10 +408,24 @@ pub async fn publish_prepared(
 pub type VisibilityCheck<'a> =
     dyn Fn() -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> + Sync + 'a;
 
+/// Immutable objects prepared for a decision, including ref compaction output.
+pub struct PublicationCandidate {
+    pub descriptor: crab_coordination::write_coordinator::CoordinatedCapsulePublication,
+    pub runs: std::collections::BTreeMap<String, u64>,
+    /// In-memory leaf delta. Streamed publishers own their external dependencies.
+    pub catalog: Option<crab_metadata::capsule_protocol::PointerCatalog>,
+}
+
+fn successor_runs(refs: &[PreparedRefHead]) -> std::collections::BTreeMap<String, u64> {
+    let active = std::collections::BTreeSet::new();
+    refs.iter()
+        .flat_map(|head| head.candidate.visible(&active).frontier())
+        .map(|run| (run.hash().to_owned(), run.size()))
+        .collect()
+}
+
 /// Record the immutable capsule decision before any visible provider write.
-pub type PublicationDecision<'a> = dyn Fn(
-        crab_coordination::write_coordinator::CoordinatedCapsulePublication,
-    ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>>
+pub type PublicationDecision<'a> = dyn Fn(PublicationCandidate) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>>
     + Send
     + Sync
     + 'a;
@@ -438,7 +466,7 @@ pub async fn publish_prepared_authorized(
     let Some(authority) = authority else {
         return publish_prepared(router, prepared).await;
     };
-    if !(authority.decide)(prepared.coordinated_publication()?).await? {
+    if !(authority.decide)(prepared.candidate()?).await? {
         return Err(WriteError::Cancelled);
     }
     // The intent and materialization can both be recovered after the decision.
@@ -619,7 +647,12 @@ pub async fn publish_streamed_authorized(
         run.hash(),
         run.size(),
     );
-    if !(authority.decide)(descriptor.clone()).await? {
+    let candidate = PublicationCandidate {
+        descriptor: descriptor.clone(),
+        runs: successor_runs(&refs),
+        catalog: None,
+    };
+    if !(authority.decide)(candidate).await? {
         return Err(WriteError::Cancelled);
     }
     async {

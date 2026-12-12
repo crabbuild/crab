@@ -73,6 +73,7 @@ struct ObjectError {
 ///
 /// Payloads already in the repository's LFS store are not downloaded again.
 pub(super) async fn copy(
+    server: &crate::server::Server,
     source: &str,
     token: Option<&str>,
     repository: &Repository,
@@ -82,6 +83,18 @@ pub(super) async fn copy(
     let wanted = wanted(pointers)?;
     if wanted.is_empty() {
         return Ok(());
+    }
+    if let Some(billing) = &server.billing
+        && repository.owning_organization().is_some()
+    {
+        let uploads = wanted
+            .iter()
+            .map(|(&oid, &size)| (oid, size))
+            .collect::<Vec<_>>();
+        billing
+            .protect_lfs_uploads(repository, &uploads)
+            .await
+            .map_err(|error| ImportError::Setup(crate::Error::Billing(Box::new(error))))?;
     }
     let copied = download_missing(source, token, repository, &wanted, cancel).await?;
     crab_read::dependency_proof::verify_capsule_dependencies_except_prepared(

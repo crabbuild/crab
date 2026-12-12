@@ -1438,6 +1438,16 @@ async fn publish_attempt(
         Err(error) => return Err(error),
     };
     if let crab_remote::prepare::CapsuleCommitOutcome::Indeterminate { source, .. } = outcome {
+        // Storage admission precedes the publication pin. Only this typed
+        // refusal proves no decision was dispatched to the Repository Cell.
+        if let crab_write::WriteError::PublicationAuthority(error) = source.as_ref()
+            && matches!(
+                error.downcast_ref::<crate::billing::Error>(),
+                Some(crate::billing::Error::StorageLimit)
+            )
+        {
+            return Err(ReceiveError::RefRule("Organization storage limit exceeded"));
+        }
         // The deterministic native plan can recover a committed receipt after
         // transport loss, but an absent receipt is not proof of rejection.
         return Err(ReceiveError::Write(*source));

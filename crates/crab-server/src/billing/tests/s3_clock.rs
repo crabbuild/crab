@@ -110,8 +110,19 @@ async fn exercise_unlinked_lfs(harness: Harness, versioned: bool) {
         oid
     };
     let abandoned = "uploaded and abandoned after the client exited";
+    let before_upload = billing
+        .storage_limit(organization)
+        .await
+        .unwrap()
+        .reserved_bytes;
     let oid = &upload(abandoned).await;
     let pending = &upload("uploaded recently and waiting for its Git ref").await;
+    let after_upload = billing
+        .storage_limit(organization)
+        .await
+        .unwrap()
+        .reserved_bytes;
+    assert!(after_upload > before_upload + abandoned.len() as i64);
     let origin = lfs.head(oid).await.unwrap();
     let key = origin.location.as_ref();
     let set_due = || {
@@ -198,6 +209,14 @@ async fn exercise_unlinked_lfs(harness: Harness, versioned: bool) {
         .expire_aged_lfs_fixture(&harness.server, &repository, cancel)
         .await
         .unwrap();
+    assert_eq!(
+        billing
+            .storage_limit(organization)
+            .await
+            .unwrap()
+            .reserved_bytes,
+        after_upload - abandoned.len() as i64
+    );
     assert!(matches!(
         lfs.head(oid).await,
         Err(crab_lfs::LfsError::Storage {

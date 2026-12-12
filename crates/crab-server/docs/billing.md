@@ -336,6 +336,55 @@ cargo nextest run -p crab-server --lib --locked --run-ignored ignored-only \
   --test-threads 1 -E 'test(billing::tests::egress::)'
 ```
 
+### Limit stored payloads for an organization
+
+Use an empty storage root and create each test billing account before its
+first repository. Set a positive byte limit over private management before
+opening intake. Use one provider root per ledger and PostgreSQL Read Committed.
+
+```sh
+crab-server --config server.toml billing storage --organization "$organization"
+crab-server --config server.toml billing storage --organization "$organization" \
+  --max-bytes "$bytes"
+```
+
+The response reports `max_bytes` and `reserved_bytes`. An unset limit is
+`null`. Reservations start with the billing account, even without a limit.
+Replicas lock the account and reserve each distinct encoded object key once.
+A retry must agree on size. A shared Xet key counts once per payer while
+any repository in that payer holds it. Lowering the limit preserves existing
+claims. Reads, same-key retries and cleanup remain available. A larger
+limit allows new writes immediately.
+
+| Write | Admission point |
+| --- | --- |
+| Git and catalog S3 commits | Reserve the leaf, successor runs including compacted runs, and the authenticated Xet shard and xorb delta before pinning the native decision. |
+| Import and mirror | Reserve the initial external run before streaming it to its destination. Mirror commits use the native decision. External Git catalogs allow only literal Crab pointers. |
+| Checkpoint | Reserve the authenticated pack sources before authorizing root replacement. |
+| Git LFS, S3 LFS, import and fork copies | Reserve with the upload protection record before storage. Unlinked expiry releases the claim after verified deletion or absence. |
+| Releases and discussions | Reserve verified bytes before object publication, including discussion copies. A collected draft releases its claim. |
+| Repository transfer | Reserve the incoming placement before catalog acceptance. Release the outgoing claims after verified replay. |
+
+Use the operational balance to admit writes. The Billing page and invoices
+use only verified retention intervals. A reservation can outlast a failed
+write, a lost transfer response or a retired reference. A complete history
+sweep releases its verified candidate set. If provider cleanup succeeds but
+the database acknowledgement is lost, reconcile the remaining claims under
+exclusive admission before reusing capacity. Never reset the counter or
+release shared keys from one repository's listing.
+
+This limit covers admitted payloads. Immutable preparation can write Git
+and Xet artifacts before the decision. Qualify cleanup of abandoned artifacts,
+shared keys, expired placements and noncurrent versions separately. Maintain
+provider headroom for those objects, metadata, multipart staging and
+checkpoint work. A repository created before enrollment lacks a complete
+reservation history and is outside the fresh pilot.
+
+```sh
+cargo nextest run -p crab-server --lib --locked --run-ignored ignored-only \
+  --test-threads 1 -E 'test(billing::tests::capacity::)'
+```
+
 ### Limit uploads for an organization
 
 Inspect or set both limits for an existing test billing account over private
@@ -379,8 +428,8 @@ until cleanup. Recheck the balance after cleanup retries.
 
 The budget measures payload, excluding object metadata and noncurrent
 provider versions. Verify the bucket lifecycle for noncurrent versions and
-abandoned provider uploads. Internal generated packs and retained repository payloads need separate
-capacity controls.
+abandoned provider uploads. Configure the separate storage limit for retained
+payloads and leave scratch space for generated packs.
 Server-side links to existing content do not stream a body.
 
 Reservations have no time-based expiry. A stalled worker could still write

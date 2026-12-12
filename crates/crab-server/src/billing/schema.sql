@@ -4,6 +4,8 @@ CREATE TABLE crab_billing_accounts (
     setup_attempt uuid NOT NULL,
     created_at bigint NOT NULL,
     plan_revision integer NOT NULL,
+    storage_max_bytes bigint CHECK (storage_max_bytes > 0),
+    storage_reserved_bytes bigint NOT NULL DEFAULT 0 CHECK (storage_reserved_bytes >= 0),
     stripe_customer text,
     checkout_session text,
     payment_ready boolean NOT NULL DEFAULT false,
@@ -23,6 +25,18 @@ CREATE TABLE crab_billing_accounts (
     CONSTRAINT crab_billing_export_window CHECK (cancellation_at IS NULL AND export_ends_at IS NULL OR cancellation_at IS NOT NULL AND export_ends_at IS NOT NULL AND cancellation_at < export_ends_at)
 );
 CREATE INDEX crab_billing_activation_pending ON crab_billing_accounts (activation_retry_after, organization) WHERE payment_ready AND activated_at IS NULL;
+
+-- One provider root per ledger. Shared Xet keys have one claim per
+-- placement, but consume capacity only once within an organization.
+CREATE TABLE crab_billing_storage_claims (
+    organization uuid NOT NULL REFERENCES crab_billing_accounts(organization),
+    repository uuid NOT NULL,
+    placement_generation bigint NOT NULL,
+    object_key text NOT NULL,
+    encoded_bytes bigint NOT NULL CHECK (encoded_bytes >= 0),
+    PRIMARY KEY (organization, object_key, repository, placement_generation)
+);
+CREATE INDEX crab_billing_storage_placement ON crab_billing_storage_claims (repository, placement_generation, organization);
 
 CREATE TABLE crab_billing_periods (
     organization uuid NOT NULL,

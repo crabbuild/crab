@@ -132,6 +132,13 @@ enum BillingCommand {
         #[arg(long, requires = "fingerprint")]
         audit_digest: Option<String>,
     },
+    /// Inspect reserved storage or set the organization's capacity in bytes.
+    Storage {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        max_bytes: Option<i64>,
+    },
     /// Inspect shared upload capacity or set both organization limits.
     Uploads {
         #[arg(long)]
@@ -693,6 +700,16 @@ pub(super) async fn run() -> crab_server::Result<()> {
                     .map_err(|source| crab_server::Error::Healthcheck { source })?
             );
             Ok(())
+        }
+        Command::Billing {
+            command:
+                BillingCommand::Storage {
+                    organization,
+                    max_bytes,
+                },
+        } => {
+            let input = max_bytes.map(|bytes| serde_json::json!({"max_bytes":bytes}));
+            billing_limits(&config, organization, "storage", input).await
         }
         Command::Billing {
             command:

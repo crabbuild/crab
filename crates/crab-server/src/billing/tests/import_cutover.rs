@@ -65,6 +65,11 @@ async fn managed_import_bills_from_catalog_publication_and_replays_later_writes(
         ))
         .unwrap();
     let id = repo.id;
+    let reserved = billing
+        .storage_limit(organization)
+        .await
+        .unwrap()
+        .reserved_bytes;
     let catalog = harness.server.catalog().unwrap();
     let record = catalog.current_repository(id).await.unwrap();
     let published = i64::try_from(record.import_published_at_ms.unwrap()).unwrap();
@@ -94,6 +99,7 @@ async fn managed_import_bills_from_catalog_publication_and_replays_later_writes(
     .await
     .unwrap();
     assert!(bytes > 0);
+    assert_eq!(reserved, bytes);
     let digest: String = query_scalar(
         "SELECT evidence_digest FROM crab_billing_payload_steps WHERE baseline=$1 AND step=$2 AND applied",
     ).bind(payload).bind(step).fetch_one(&billing.pool).await.unwrap();

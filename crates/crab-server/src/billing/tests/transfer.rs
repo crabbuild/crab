@@ -79,6 +79,33 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
     let old = harness.server.repositories.by_id(id).unwrap();
     let initial = native_git_inventory(&old, versioned).await;
     assert!(!initial.is_empty());
+    let initial_bytes = initial.values().sum::<u64>() as i64;
+    assert_eq!(
+        billing.storage_limit(source).await.unwrap().reserved_bytes,
+        initial_bytes
+    );
+    billing
+        .set_storage_limit(destination, initial_bytes - 1)
+        .await
+        .unwrap();
+    assert!(matches!(
+        billing
+            .prepare_transfer(&harness.server, &catalog, &old, destination)
+            .await,
+        Err(crate::billing::Error::StorageLimit)
+    ));
+    assert_eq!(
+        billing
+            .storage_limit(destination)
+            .await
+            .unwrap()
+            .reserved_bytes,
+        0
+    );
+    billing
+        .set_storage_limit(destination, i64::MAX)
+        .await
+        .unwrap();
     let before = download(&harness, &owner, &old, "README.md").await;
 
     let pending: Value = harness
@@ -140,6 +167,14 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
     }
     let received = harness.server.repositories.by_id(id).unwrap();
     assert_eq!(received.owning_organization(), Some(destination));
+    assert_eq!(
+        billing
+            .storage_limit(destination)
+            .await
+            .unwrap()
+            .reserved_bytes,
+        initial_bytes
+    );
     let after = download(&harness, &owner, &received, "README.md").await;
     assert_eq!(before, after);
     publish_file(&harness, &received, &owner, "after.txt", "Restored write").await;
@@ -199,6 +234,18 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
 
     billing.capture_assets(&harness.server).await.unwrap();
     billing.capture_payloads(&harness.server).await.unwrap();
+    assert_eq!(
+        billing.storage_limit(source).await.unwrap().reserved_bytes,
+        0
+    );
+    assert_eq!(
+        billing
+            .storage_limit(destination)
+            .await
+            .unwrap()
+            .reserved_bytes,
+        (original_git + additional_git + note.len() as u64) as i64
+    );
     let (event, out_payload, out_asset, in_payload, in_asset): (Uuid, Uuid, Uuid, Uuid, Uuid) =
         query_as(
             "SELECT event,old_payload,old_asset,new_payload,new_asset
