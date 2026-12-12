@@ -90,7 +90,7 @@ impl Read for List {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Proof {
     pub id: Uuid,
     pub digest: [u8; 32],

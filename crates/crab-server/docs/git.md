@@ -60,7 +60,8 @@ Deploy tokens belong to a repository UUID. Signing out, changing the
 creator's access, renaming the repository, or transferring ownership leaves
 them active until expiry or revocation. An administrator can revoke each
 token individually, including on an archived repository. Revocation applies
-to new Git and LFS requests on every replica. An admitted transfer can finish.
+to new Git and LFS requests and to the next repository permission check on
+every replica. A transfer past its last check can finish.
 
 `GET /api/repos/{owner}/{name}/settings/deploy-tokens` lists active metadata
 and returns the current `version`. Use it as `expected_version` when posting

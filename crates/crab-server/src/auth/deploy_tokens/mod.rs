@@ -30,22 +30,54 @@ pub(super) async fn verify(server: &Server, password: &str) -> Option<Principal>
     let repository = Uuid::parse_str(repository).ok()?;
     let id = Uuid::parse_str(id).ok()?;
     blake3::Hash::from_hex(secret).ok()?;
-    let repo = server.repositories.by_id(repository)?;
-    let cell = app::repository_cell(server, &repo).ok()?;
-    let expires_at = cell
-        .client
-        .query::<stored::Verify>(
-            cell.target,
-            None,
-            stored::Proof {
-                id,
-                digest: key(password),
-            },
-        )
+    let proof = stored::Proof {
+        id,
+        digest: key(password),
+    };
+    let expires_at = verification(server, repository, proof.clone())
         .await
-        .ok()?
-        .output?;
-    Some(Principal::deploy(repository, expires_at))
+        .ok()??;
+    Some(Principal::deploy(Credential {
+        repository,
+        proof,
+        expires_at,
+    }))
+}
+
+pub(crate) struct Credential {
+    pub(super) repository: Uuid,
+    proof: stored::Proof,
+    pub(super) expires_at: u64,
+}
+
+impl Credential {
+    pub(crate) async fn authorize(&self, server: &Server, repository: Uuid) -> Result<()> {
+        // Retain the admitted proof so a membership refresh observes revocation
+        // and never adopts a replacement record with a different expiry.
+        if repository != self.repository
+            || verification(server, repository, self.proof.clone()).await? != Some(self.expires_at)
+        {
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    }
+}
+
+async fn verification(
+    server: &Server,
+    repository: Uuid,
+    proof: stored::Proof,
+) -> Result<Option<u64>> {
+    let repo = server
+        .repositories
+        .by_id(repository)
+        .ok_or(Error::NotFound)?;
+    let cell = app::repository_cell(server, &repo)?;
+    app::query_output(
+        cell.client
+            .query::<stored::Verify>(cell.target, None, proof)
+            .await,
+    )
 }
 
 pub(crate) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
