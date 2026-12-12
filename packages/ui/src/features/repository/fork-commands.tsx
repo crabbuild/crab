@@ -9,7 +9,9 @@ import {
   type ReactNode,
 } from "react";
 import { Button } from "@/components/ui/button";
+import { RecoveryPanel } from "@/components/request/recovery-panel";
 import { useMutation } from "@/components/discussion/mutations";
+import { RepoForkedIcon } from "@primer/octicons-react";
 import { endpoint, type Repository } from "@/lib/api";
 import { forkJournal, type ForkIntent, type ForkUpdate } from "./fork-journal";
 
@@ -209,80 +211,101 @@ export function ForkRecovery() {
   const commands = useContext(Context);
   if (!commands || (commands.raw === null && !commands.error)) return null;
   return (
-    <section
-      aria-label="Saved fork submission"
-      className="notice mx-auto max-w-6xl space-y-2"
+    <RecoveryPanel
+      title="Saved fork submission"
+      label="Fork submission"
+      icon={<RepoForkedIcon size={14} aria-hidden="true" />}
+      alert={!!commands.error}
     >
-      <h2>Saved fork submission</h2>
-      {commands.intent && (
-        <p>
-          {commands.intent.repo.owner}/{commands.intent.repo.name} ·{" "}
-          {commands.intent.body.branch} ·{" "}
-          {commands.intent.body.fork_oid ?? "absent"} →{" "}
-          {commands.intent.body.upstream_oid} · upstream{" "}
-          {commands.intent.body.upstream_repository_id}
-        </p>
-      )}
-      <p>
-        {commands.unsent
-          ? "No fork request was sent: its checkpoint could not be saved. The captured input remains available for export."
-          : commands.confirmed
-            ? "The branch result was confirmed. Its checkpoint is retained until cleanup succeeds."
-            : "A missing reply does not prove the branch was unchanged. Recover the original submission manually; access and lineage must still match."}
-      </p>
-      {commands.error && <p role="alert">{commands.error}</p>}
-      {commands.intent ? (
-        <Button
-          disabled={commands.pending}
-          onClick={() => void commands.retry()}
-        >
-          Retry saved fork submission
-        </Button>
-      ) : (
-        <Button onClick={commands.retryStorage}>
-          Retry fork recovery storage
-        </Button>
-      )}
-      {commands.unreadable && commands.raw !== null && (
-        <div className="space-y-2">
-          <p>
-            An earlier command may already have committed. Export this
-            unreadable record and inspect the server before starting another
-            command. Discard removes only local recovery; it cannot undo branch
-            changes.
+      <div className="grid gap-2.5 px-4 py-3">
+        {commands.intent && (
+          <p className="font-medium wrap-anywhere">
+            {commands.intent.repo.owner}/{commands.intent.repo.name} ·{" "}
+            {commands.intent.body.branch} ·{" "}
+            {commands.intent.body.fork_oid ?? "absent"} →{" "}
+            {commands.intent.body.upstream_oid} · upstream{" "}
+            {commands.intent.body.upstream_repository_id}
           </p>
-          {discard !== null ? (
-            <>
-              <Button
-                variant="destructive"
-                onClick={() => {
-                  commands.discardUnreadable(discard);
-                  setDiscard(null);
-                }}
-              >
-                Confirm discard unreadable fork record
-              </Button>
-              <Button variant="ghost" onClick={() => setDiscard(null)}>
-                Keep fork record
-              </Button>
-            </>
+        )}
+        <p className="text-muted-foreground">
+          {commands.unsent
+            ? "No fork request was sent: its checkpoint could not be saved. The captured input remains available for export."
+            : commands.confirmed
+              ? "The branch result was confirmed. Its checkpoint is retained until cleanup succeeds."
+              : "A missing reply does not prove the branch was unchanged. Recover the original submission manually; access and lineage must still match."}
+        </p>
+        {commands.error && (
+          <p role="alert" className="text-destructive">
+            {commands.error}
+          </p>
+        )}
+        <div className="flex flex-wrap gap-2">
+          {commands.intent ? (
+            <Button
+              size="sm"
+              disabled={commands.pending}
+              onClick={() => void commands.retry()}
+            >
+              Retry saved fork submission
+            </Button>
           ) : (
-            <Button variant="outline" onClick={() => setDiscard(commands.raw)}>
-              Discard unreadable fork record
+            <Button size="sm" onClick={commands.retryStorage}>
+              Retry fork recovery storage
+            </Button>
+          )}
+          {commands.raw !== null && (
+            <Button asChild size="sm" variant="ghost">
+              <a
+                download="crab-fork-submission.json"
+                href={`data:application/json;charset=utf-8,${encodeURIComponent(commands.raw)}`}
+              >
+                Export fork submission
+              </a>
             </Button>
           )}
         </div>
-      )}
-      {commands.raw !== null && (
-        <Button asChild variant="ghost">
-          <a
-            download="crab-fork-submission.json"
-            href={`data:application/json;charset=utf-8,${encodeURIComponent(commands.raw)}`}
-          >
-            Export fork submission
-          </a>
-        </Button>
-      )}
-    </section>
+        {commands.unreadable && commands.raw !== null && (
+          <div className="grid gap-2">
+            <p>
+              An earlier command may already have committed. Export this
+              unreadable record and inspect the server before starting another
+              command. Discard removes only local recovery; it cannot undo
+              branch changes.
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {discard !== null ? (
+                <>
+                  <Button
+                    size="sm"
+                    variant="destructive"
+                    onClick={() => {
+                      commands.discardUnreadable(discard);
+                      setDiscard(null);
+                    }}
+                  >
+                    Confirm discard unreadable fork record
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setDiscard(null)}
+                  >
+                    Keep fork record
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setDiscard(commands.raw)}
+                >
+                  Discard unreadable fork record
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </RecoveryPanel>
   );
 }

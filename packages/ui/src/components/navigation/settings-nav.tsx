@@ -41,18 +41,12 @@ export function SettingsNav<T extends string>({
                 href={href}
                 aria-current={current ? "page" : undefined}
                 className={cn(
-                  "relative flex min-h-8 items-center gap-2.5 rounded-md px-2.5 py-1.5 text-sm transition-colors hover:bg-muted hover:no-underline",
+                  "flex min-h-8 items-center gap-2.5 rounded-md px-2.5 py-1.5 text-sm transition-colors hover:bg-muted hover:no-underline",
                   current
                     ? "bg-muted font-semibold text-foreground"
                     : "text-foreground/85 hover:text-foreground",
                 )}
               >
-                {current && (
-                  <span
-                    className="absolute top-1.5 bottom-1.5 left-0 w-0.5 rounded-full bg-(--info)"
-                    aria-hidden="true"
-                  />
-                )}
                 <Icon
                   aria-hidden="true"
                   size={16}

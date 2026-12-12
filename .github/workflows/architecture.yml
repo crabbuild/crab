@@ -115,6 +115,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Exercise external CI provider contract
+        run: python3 -m unittest discover -s crates/crab-server/examples/ci
+
       - name: Run auth helper packaging check
         working-directory: crab
         run: make auth-helper-packaging-check
@@ -306,6 +309,9 @@ jobs:
           run_test cargo test -p crab-server --locked --lib \
             api::members::tests::rustfs_delayed_catalog_materialization_cannot_restore_revoked_http_access \
             -- --ignored --exact --nocapture
+          run_test cargo test -p crab-server --locked --lib \
+            api::integrations::pipelines::external::tests::external_runner_tests_and_gates_the_exact_merge_candidate \
+            -- --ignored --exact --nocapture
           run_test cargo test -p crab-server --locked --lib
           run_test cargo test -p crab-server --locked --bin crab-server
           cargo build -p crab-server --locked --bin crab-server
@@ -315,7 +321,7 @@ jobs:
             release_recovery::rustfs_release_asset_recovers_exact_bytes_and_cancels_discovered_pending_after_restart \
             scim::rustfs_scim_revocation_reaches_both_serving_processes_and_survives_restart \
             automation::rustfs_automation_revocation_blocks_admitted_push_and_survives_restart \
-            protected_pull::rustfs_protected_pull_enforces_exact_review_and_app_check_then_recovers_on_peer \
+            protected_pull::rustfs_protected_pull_enforces_exact_review_and_check_then_recovers_on_peer \
             release_recovery::rustfs_release_creation_recovers_exact_draft_and_publish_after_reply_loss_and_restart \
             credential_recovery::rustfs_credential_reply_loss_recovers_on_peer_and_restart_without_secret_replay \
             pending_credentials::rustfs_pending_inventory_recovers_lost_checkpoint_and_fences_late_issuance \

@@ -5,6 +5,7 @@ import type { DiscussionTotals, ListLabel } from "@/components/discussion/list";
 import type { DiscussionAuthor } from "@/components/discussion/author";
 import type { RepositoryAssignee } from "@/lib/contracts";
 import { type RepositoryLabel } from "@/lib/api";
+import type { IntegrationProvider } from "@/lib/integrations";
 import { type ReactionSummary } from "@/components/discussion/reactions";
 import { type InlineDiffThread } from "@/features/repository/diff/model";
 
@@ -44,7 +45,8 @@ export interface RequiredCheckReport {
   run_status?: "queued" | "in_progress" | "completed" | null;
   conclusion?: string | null;
   provider?:
-    | "github_actions"
+    | IntegrationProvider
+    | "integration"
     | "crab_check_run"
     | "crab_status"
     | "crab_status_or_check_run";
@@ -65,7 +67,6 @@ export interface PullRequest extends PullSummary {
   can_change_base?: boolean;
   head_oid: string;
   head_repository?: { id: string; owner: string; name: string } | null;
-  github_actions_ref?: string | null;
   original_base_oid: string | null;
   original_head_oid: string | null;
   can_manage: boolean;

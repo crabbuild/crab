@@ -1,4 +1,4 @@
-import { useSettingsCheckpoint } from "./checkpoint";
+import { proposalHref, useSettingsCheckpoint } from "./checkpoint";
 import {
   RequestIdentity,
   useRequestLifetime,
@@ -13,6 +13,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
+import { providerName } from "@/lib/integrations";
 import { repoHref } from "@/lib/repository-route";
 import {
   AlertIcon,
@@ -293,7 +294,7 @@ export function BranchProtectionSettings({
             {draft && (
               <a
                 download="crab-branch-protection.json"
-                href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(draft))}`}
+                href={proposalHref(draft)}
               >
                 Export current proposal
               </a>
@@ -325,6 +326,22 @@ export function BranchProtectionSettings({
               onClick={onRepositoryChanged}
             >
               Refresh current rules
+            </Button>
+            <Button variant="outline" size="sm" asChild>
+              <a
+                download="crab-branch-protection.json"
+                href={proposalHref(draft)}
+              >
+                Export proposal
+              </a>
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={saving}
+              onClick={cancel}
+            >
+              Discard proposal
             </Button>
           </div>
         )}
@@ -380,14 +397,18 @@ export function BranchProtectionSettings({
                           {check}
                         </Badge>
                       ))}
-                      {rule.required_integrations?.map((id) => (
-                        <Badge variant="outline" key={id}>
-                          GitHub Actions ·{" "}
-                          {connections.data?.items.find(
-                            (item) => item.id === id,
-                          )?.name ?? "Workflow"}
-                        </Badge>
-                      ))}
+                      {rule.required_integrations?.map((id) => {
+                        const connection = connections.data?.items.find(
+                          (item) => item.id === id,
+                        );
+                        return (
+                          <Badge variant="outline" key={id}>
+                            {connection
+                              ? `${providerName(connection.provider)} · ${connection.name}`
+                              : "Required CI connection"}
+                          </Badge>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -608,20 +629,20 @@ export function BranchProtectionSettings({
             </label>
             {!hasRequiredChecks && (
               <p className="settings-help-inline">
-                Add a required check or workflow to use this setting.
+                Add a required check or CI connection to use this setting.
               </p>
             )}
             {chooseIntegrations ? (
               <fieldset className="grid gap-2 rounded-md border p-3">
                 <legend className="text-sm font-semibold">
-                  Required GitHub Actions workflows
+                  Required CI connections
                 </legend>
                 <Result state={connections} timingLabel="Available workflows">
                   {({ items, available }) => (
                     <>
                       {!available && (
                         <p className="settings-help-inline">
-                          GitHub Actions is unavailable on this server.
+                          CI connections are unavailable on this server.
                         </p>
                       )}
                       {items.map((item) => (
@@ -646,7 +667,7 @@ export function BranchProtectionSettings({
                               })
                             }
                           />
-                          {item.name} · workflow {item.workflow}
+                          {item.name} · {providerName(item.provider)}
                         </label>
                       ))}
                       {integrations
@@ -667,7 +688,7 @@ export function BranchProtectionSettings({
                                 })
                               }
                             />
-                            Disconnected workflow{" "}
+                            Disconnected CI connection{" "}
                             <code className="break-all">{id}</code>
                           </label>
                         ))}
@@ -680,7 +701,7 @@ export function BranchProtectionSettings({
                               section: "integrations",
                             })}
                           >
-                            Connect a GitHub Actions workflow
+                            Connect a CI provider
                           </Link>
                         </p>
                       )}
@@ -695,7 +716,7 @@ export function BranchProtectionSettings({
                 size="sm"
                 onClick={() => setChooseIntegrations(true)}
               >
-                Require a GitHub Actions workflow
+                Require a CI connection
               </Button>
             )}
             {error && !draft?.submitted && !needsReview && (

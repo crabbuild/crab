@@ -10,10 +10,8 @@ export interface MemberDraft {
   submitted: boolean;
 }
 
-export const memberDraftPrefix = (account: string) =>
-  `crab.members.draft.v1:${encodeURIComponent(account)}:`;
 export const memberDraftKey = (account: string, repository: string) =>
-  memberDraftPrefix(account) + repository;
+  `crab.members.draft.v1:${encodeURIComponent(account)}:${repository}`;
 
 const object = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);

@@ -4,37 +4,37 @@ import type { BranchProtection } from "@/lib/contracts";
 import { expectNoAccessibilityViolations } from "./accessibility";
 import { mockPullRequest } from "./pulls/fixture";
 
-test("a workflow can be connected, required by a branch, rotated, and disconnected", async ({
+test("a pipeline can be connected, required by a branch, rotated, and disconnected", async ({
   page,
 }) => {
   const { lifecycle, pull } = await mockPullRequest(page);
+  const binding = "01900000-0000-7000-8000-000000000201";
   let rules: BranchProtection[] = [];
   let protectionVersion = 0;
   let connection: Connection | undefined;
   let loseSetupReply = true;
   let reported = false;
-  let delivered = false;
-  const actionsUrl = "https://github.com/example/mirror/actions/runs/789";
+  let ran = false;
+  const actionsUrl = "https://github.com/example/ci/actions/runs/10";
   await page.route(
-    (url) => url.pathname.endsWith("/deliveries"),
+    (url) => url.pathname.endsWith("/runs"),
     (route) => {
       expect(route.request().headers()["x-crab-repository-id"]).toBe(
         lifecycle.repositoryId,
       );
-      expect(route.request().url()).toContain(`/${connection?.id}/deliveries`);
+      expect(route.request().url()).toContain(`/${connection?.id}/runs`);
       return route.fulfill({
-        json: delivered
+        json: ran
           ? [
               {
                 id: "01900000-0000-7000-8000-000000000101",
-                received_at_ms: 1770000000000,
+                updated_at_ms: 1770000000000,
                 oid: pull().head_oid,
-                run_number: 10,
+                build: 10,
                 attempt: 2,
                 status: "completed",
                 conclusion: "success",
                 details_url: actionsUrl,
-                updated_check: true,
               },
             ]
           : [],
@@ -84,6 +84,14 @@ test("a workflow can be connected, required by a branch, rotated, and disconnect
           json: {
             available: true,
             items: connection ? [connection] : [],
+            pipelines: [
+              {
+                id: binding,
+                provider: "github_actions",
+                label: "example/ci · workflow 456",
+              },
+            ],
+            reviewers: [],
           },
         });
       expect(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
@@ -95,49 +103,41 @@ test("a workflow can be connected, required by a branch, rotated, and disconnect
         case "connect":
           expect(change).toMatchObject({
             name: "ci/test",
-            github_repository: 123,
-            workflow: 456,
+            pipeline: { provider: "github_actions", binding, reviewer: null },
           });
           if (connection) expect(change.id).toBe(connection.id);
           connection = {
             id: change.id,
             name: change.name,
-            github_repository: change.github_repository,
-            workflow: change.workflow,
+            provider: "github_actions",
             credential_version: change.id,
-            app_managed: false,
-            app_bound: false,
-            url: `https://crab.example/webhooks/github-actions/${lifecycle.repositoryId}/${change.id}`,
+            pipeline: {
+              binding,
+              label: "example/ci · workflow 456",
+              reviewer: null,
+            },
           };
           if (loseSetupReply) {
             loseSetupReply = false;
             return route.abort("failed");
           }
           return route.fulfill({
-            json: { connection, secret: "fixture-first-secret" },
+            json: {
+              connection,
+              ci_token: "fixture-ci-token",
+              review_token: null,
+            },
           });
         case "rotate":
           expect(change.id).toBe(connection?.id);
           expect(change.expected).toBe(connection?.credential_version);
           connection!.credential_version = change.credential;
           return route.fulfill({
-            json: { connection, fetch_token: "fixture-rotated-checkout-token" },
-          });
-        case "dispatch":
-          expect(change.id).toBe(connection?.id);
-          expect(change.expected).toBe(connection?.credential_version);
-          expect(change.previous).toBeNull();
-          expect(change.dispatch).toEqual({
-            id: expect.any(String),
-            installation: 42,
-            repository: "example/mirror",
-            branch: "main",
-          });
-          connection!.dispatch = change.dispatch;
-          connection!.app_managed = true;
-          connection!.url = "https://crab.example/webhooks/github-actions/app";
-          return route.fulfill({
-            json: { connection, fetch_token: "fixture-checkout-token" },
+            json: {
+              connection,
+              ci_token: "fixture-rotated-ci-token",
+              review_token: null,
+            },
           });
         case "disconnect":
           expect(change.expected).toBe(connection?.credential_version);
@@ -186,12 +186,12 @@ test("a workflow can be connected, required by a branch, rotated, and disconnect
                 context: "ci/test",
                 state: reported ? "success" : null,
                 description: reported
-                  ? "GitHub Actions workflow run #10"
+                  ? "GitHub Actions result for the exact Crab checkout."
                   : "Waiting for GitHub Actions on this commit.",
                 target_url: reported ? actionsUrl : null,
                 author: reported ? "GitHub Actions" : null,
                 updated_at: null,
-                run_id: reported ? 9 : null,
+                run_id: reported ? 10 : null,
                 provider: "github_actions",
                 head_sha: base.head_oid,
                 integration_id: connection?.id,
@@ -203,19 +203,19 @@ test("a workflow can be connected, required by a branch, rotated, and disconnect
     },
   );
   const run = () => ({
-    id: 9,
+    id: 10,
     head_sha: pull().head_oid,
     name: "ci/test",
     status: "completed",
     conclusion: "success",
     details_url: actionsUrl,
-    output_title: "GitHub Actions workflow run #10",
+    output_title: "GitHub Actions · ci/test",
     author: "GitHub Actions",
     provider: "github_actions",
     version: 1,
     output: {
-      title: "Workflow report",
-      summary: "Finished in GitHub Actions.",
+      title: "GitHub Actions · ci/test",
+      summary: "GitHub Actions result for the exact Crab checkout.",
       text: null,
       steps: [],
       annotations: [],
@@ -223,12 +223,12 @@ test("a workflow can be connected, required by a branch, rotated, and disconnect
   });
   await page.route(
     (url) =>
-      /\/api\/repos\/team\/project\/commits\/[a-f\d]+\/check-runs(?:\/9)?$/.test(
+      /\/api\/repos\/team\/project\/commits\/[a-f\d]+\/check-runs(?:\/10)?$/.test(
         url.pathname,
       ),
     (route) =>
       route.fulfill({
-        json: new URL(route.request().url()).pathname.endsWith("/9")
+        json: new URL(route.request().url()).pathname.endsWith("/10")
           ? run()
           : { items: [run()], sha: pull().head_oid, next: null },
       }),
@@ -236,31 +236,29 @@ test("a workflow can be connected, required by a branch, rotated, and disconnect
 
   await page.goto("/team/project/settings");
   await page.getByRole("link", { name: "Integrations", exact: true }).click();
-  const connect = page.getByRole("form", { name: "Connect GitHub workflow" });
+  const connect = page.getByRole("form", { name: "Connect pipeline" });
+  await connect.getByLabel("Pipeline").selectOption(binding);
   await connect.getByLabel("Check name").fill("ci/test");
-  await connect.getByLabel("GitHub repository ID").fill("123");
-  await connect.getByLabel("GitHub workflow ID").fill("456");
-  await connect.getByRole("button", { name: "Connect workflow" }).click();
+  await connect.getByRole("button", { name: "Connect pipeline" }).click();
   await expect(page.getByRole("alert")).toContainText("The response was lost");
-  await connect.getByRole("button", { name: "Connect workflow" }).click();
-  await expect(page.getByLabel("Webhook secret", { exact: true })).toHaveValue(
-    "fixture-first-secret",
+  await connect.getByRole("button", { name: "Connect pipeline" }).click();
+  await expect(page.getByLabel("CI token", { exact: true })).toHaveValue(
+    "fixture-ci-token",
   );
+  await expect(page.getByLabel(/reporting token/)).toHaveCount(0);
   await expectNoAccessibilityViolations(page);
   await page.getByRole("button", { name: "Hide credentials" }).click();
-  await expect(page.getByLabel("Webhook secret", { exact: true })).toHaveCount(
-    0,
-  );
-  const deliveries = page.getByRole("button", {
-    name: "Recent deliveries for ci/test",
-  });
-  await deliveries.click();
-  const history = page.getByRole("dialog", { name: "Recent deliveries" });
-  await expect(history.getByText("No accepted deliveries yet.")).toBeVisible();
-  delivered = true;
-  await history.getByRole("button", { name: "Refresh deliveries" }).click();
+  await expect(page.getByLabel("CI token", { exact: true })).toHaveCount(0);
+  await expect(
+    page.getByText("GitHub Actions · example/ci · workflow 456"),
+  ).toBeVisible();
+  const runs = page.getByRole("button", { name: "Recent runs for ci/test" });
+  await runs.click();
+  const history = page.getByRole("dialog", { name: "Recent runs" });
+  await expect(history.getByText("No runs yet.")).toBeVisible();
+  ran = true;
+  await history.getByRole("button", { name: "Refresh runs" }).click();
   await expect(history.getByText("Run #10 · Attempt 2")).toBeVisible();
-  await expect(history.getByText("Check updated")).toBeVisible();
   await expect(
     history.getByRole("link", { name: pull().head_oid }),
   ).toHaveAttribute(
@@ -272,32 +270,7 @@ test("a workflow can be connected, required by a branch, rotated, and disconnect
   ).toHaveAttribute("href", actionsUrl);
   await expectNoAccessibilityViolations(page);
   await page.keyboard.press("Escape");
-  await expect(deliveries).toBeFocused();
-  // The operator authorizes a binding. Enabling queue dispatch switches the
-  // connection to the operator's App.
-  connection!.app_bound = true;
-  await page.reload();
-  await page.getByRole("button", { name: "Set up queue dispatch" }).click();
-  const dispatch = page.getByRole("form", { name: "Automatic queue dispatch" });
-  await dispatch
-    .getByLabel("GitHub owner and repository")
-    .fill("example/mirror");
-  await dispatch.getByLabel("GitHub App installation ID").fill("42");
-  await dispatch.getByLabel("GitHub workflow branch").fill("main");
-  await dispatch.getByRole("button", { name: "Save queue dispatch" }).click();
-  await expect(
-    page.getByLabel("Queue checkout token", { exact: true }),
-  ).toHaveValue("fixture-checkout-token");
-  await page.getByRole("button", { name: "Hide credentials" }).click();
-  await expect(
-    page.getByText("Managed by the server GitHub App"),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Rotate secret for ci/test" }),
-  ).toHaveCount(0);
-  await expect(
-    page.getByText("Queue dispatch on example/mirror · main"),
-  ).toBeVisible();
+  await expect(runs).toBeFocused();
 
   const settings = page.getByRole("navigation", {
     name: "Repository settings",
@@ -316,10 +289,10 @@ test("a workflow can be connected, required by a branch, rotated, and disconnect
     .getByRole("checkbox", { name: "Require conversation resolution" })
     .check();
   await page.getByRole("checkbox", { name: "Require linear history" }).check();
+  await page.getByRole("button", { name: "Require a CI connection" }).click();
   await page
-    .getByRole("button", { name: "Require a GitHub Actions workflow" })
-    .click();
-  await page.getByRole("checkbox", { name: "ci/test · workflow 456" }).check();
+    .getByRole("checkbox", { name: "ci/test · GitHub Actions" })
+    .check();
   await page.getByRole("button", { name: "Save changes" }).click();
   await expect(
     page.getByText("GitHub Actions · ci/test", { exact: true }),
@@ -354,27 +327,196 @@ test("a workflow can be connected, required by a branch, rotated, and disconnect
 
   await page.goto("/team/project/settings/integrations");
   await page
-    .getByRole("button", { name: "Rotate queue checkout token for ci/test" })
+    .getByRole("button", { name: "Rotate credentials for ci/test" })
     .click();
-  await page.getByRole("button", { name: "Confirm rotation" }).click();
   await expect(
-    page.getByLabel("Queue checkout token", { exact: true }),
-  ).toHaveValue("fixture-rotated-checkout-token");
-  await expect(page.getByLabel("Webhook URL", { exact: true })).toHaveValue(
-    connection!.url,
-  );
-  await expect(page.getByLabel("Webhook secret", { exact: true })).toHaveCount(
-    0,
+    page.getByText("Update the GitHub Actions secrets after rotating."),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Confirm rotation" }).click();
+  await expect(page.getByLabel("CI token", { exact: true })).toHaveValue(
+    "fixture-rotated-ci-token",
   );
   await page.getByRole("button", { name: "Disconnect ci/test" }).click();
   await expect(
-    page.getByText("Branch rules that require this workflow", { exact: false }),
+    page.getByText("Branch rules that require this connection", {
+      exact: false,
+    }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Confirm disconnect" }).click();
-  await expect(page.getByText("No workflows connected.")).toBeVisible();
+  await expect(page.getByText("No CI connections.")).toBeVisible();
   await settings.getByRole("link", { name: "Branches" }).click();
   await page.getByRole("button", { name: "Edit main" }).click();
   await expect(
-    page.getByRole("checkbox", { name: /Disconnected workflow/ }),
+    page.getByRole("checkbox", { name: /Disconnected CI connection/ }),
   ).toBeChecked();
+});
+
+test("a fresh repository can configure Buildkite and receive separate CI and review credentials", async ({
+  page,
+}) => {
+  const { lifecycle } = await mockPullRequest(page);
+  const pipelineId = "01900000-0000-7000-8000-000000000101";
+  let connection: Connection | undefined;
+  let retried = false;
+  const dispatch = "01900000-0000-7000-8000-000000000102";
+  await page.route(
+    (url) => url.pathname.endsWith("/runs"),
+    (route) =>
+      route.fulfill({
+        json: [
+          {
+            id: dispatch,
+            updated_at_ms: 1770000000000,
+            oid: "a".repeat(40),
+            build: 14,
+            attempt: 1,
+            status: "completed",
+            conclusion: "failure",
+            details_url: "https://buildkite.com/example/crab-ci/builds/14",
+            can_retry: !retried,
+          },
+        ],
+      }),
+  );
+  await page.route(
+    (url) => url.pathname.endsWith(`/runs/${dispatch}/retry`),
+    (route) => {
+      expect(route.request().method()).toBe("POST");
+      expect(route.request().postDataJSON().request_id).toEqual(
+        expect.any(String),
+      );
+      retried = true;
+      return route.fulfill({ json: { queued: true } });
+    },
+  );
+  await page.route("**/api/session", (route) =>
+    route.fulfill({
+      json: {
+        authenticated: true,
+        mode: "local",
+        user: null,
+        csrf: "fixture-csrf",
+      },
+    }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos",
+    (route) =>
+      route.fulfill({
+        json: {
+          repositories: [
+            {
+              id: lifecycle.repositoryId,
+              owner: "team",
+              name: "project",
+              description: "",
+              can_admin: true,
+              access: "write",
+              archived: false,
+              protection_version: 0,
+              protected_branches: [],
+            },
+          ],
+        },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/settings/integrations",
+    (route) =>
+      route.fulfill({
+        json: {
+          available: true,
+          items: connection ? [connection] : [],
+          pipelines: [],
+          reviewers: ["coderabbit"],
+        },
+      }),
+  );
+  await page.route(
+    (url) =>
+      url.pathname ===
+      "/api/repos/team/project/settings/integrations/configure",
+    (route) => {
+      expect(route.request().method()).toBe("POST");
+      expect(route.request().headers()["x-crab-repository-id"]).toBe(
+        lifecycle.repositoryId,
+      );
+      expect(route.request().headers()["x-csrf-token"]).toBe("fixture-csrf");
+      const request = route.request().postDataJSON();
+      expect(request).toEqual({
+        id: expect.any(String),
+        name: "Build",
+        reviewer: "coderabbit",
+        configuration: {
+          job: {
+            provider: "buildkite",
+            organization: "example",
+            pipeline: "crab-ci",
+            pipeline_id: pipelineId,
+            branch: "main",
+            commit: "a".repeat(40),
+          },
+          secret: "fixture-provider-token",
+        },
+      });
+      connection = {
+        id: request.id,
+        name: request.name,
+        provider: "buildkite",
+        credential_version: request.id,
+        pipeline: {
+          binding: request.id,
+          label: "example/crab-ci",
+          reviewer: "coderabbit",
+        },
+      };
+      return route.fulfill({
+        json: {
+          connection,
+          ci_token: "fixture-buildkite-ci",
+          review_token: "fixture-coderabbit-report",
+        },
+      });
+    },
+  );
+
+  await page.goto("/team/project/settings/integrations");
+  await page.getByRole("button", { name: "Add integration" }).click();
+  const form = page.getByRole("form", { name: "Add integration" });
+  await form.getByLabel("Provider", { exact: true }).selectOption("buildkite");
+  await form.getByLabel("Check name").fill("Build");
+  await form.getByLabel("Organization slug").fill("example");
+  await form.getByLabel("Pipeline slug").fill("crab-ci");
+  await form.getByLabel("Pipeline UUID").fill(pipelineId);
+  await form.getByLabel("Control branch").fill("main");
+  await form.getByLabel("Control commit SHA").fill("a".repeat(40));
+  await form.getByLabel("Buildkite API token").fill("fixture-provider-token");
+  await form.getByLabel("Advisory review").selectOption("coderabbit");
+  await expect(
+    form.getByText("The review step sends pull request changes to CodeRabbit."),
+  ).toBeVisible();
+  await form.getByRole("button", { name: "Save integration" }).click();
+  await expect(page.getByLabel("CI token", { exact: true })).toHaveValue(
+    "fixture-buildkite-ci",
+  );
+  await expect(page.getByLabel("CodeRabbit reporting token")).toHaveValue(
+    "fixture-coderabbit-report",
+  );
+  for (const label of ["CI token", "CodeRabbit reporting token"]) {
+    await expect(
+      page.getByRole("button", { name: `Copy ${label}`, exact: true }),
+    ).toBeVisible();
+  }
+  await expect(
+    page.getByText("Buildkite · example/crab-ci · CodeRabbit review"),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Recent runs for Build" }).click();
+  const history = page.getByRole("dialog", { name: "Recent runs" });
+  await expect(
+    history.getByRole("link", { name: "Open Buildkite run" }),
+  ).toHaveAttribute("href", "https://buildkite.com/example/crab-ci/builds/14");
+  await history.getByRole("button", { name: "Rerun check" }).click();
+  await expect(
+    history.getByRole("button", { name: "Rerun check" }),
+  ).toHaveCount(0);
 });

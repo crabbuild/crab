@@ -130,18 +130,11 @@ pub(super) async fn reconcile(
                 Ok(())
             };
         }
-        crate::api::integrations::dispatch::start_required(
-            server,
-            repo,
-            pull.number,
-            &commit,
-            checks
-                .iter()
-                .filter_map(|check| check.integration)
-                .collect(),
-            &cancel,
-        )
-        .await?;
+        let required: Vec<_> = checks
+            .iter()
+            .filter_map(|check| check.integration)
+            .collect();
+        crate::api::pipelines::candidate(server, repo, pull.number, &commit, &required).await?;
         return Ok(());
     }
 

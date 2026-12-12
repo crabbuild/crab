@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
 import { mockPullRequest } from "./pulls/fixture";
+import { openRecovery } from "./recovery";
 import type { Release } from "@/features/releases/api";
 
 const id = "00000000-0000-4000-8000-000000000099";
@@ -137,7 +138,9 @@ test("asset reply loss survives reload and checks reselected bytes before exact 
   await upload(page);
   await expect.poll(() => state.requests.length).toBe(1);
   await expect(
-    page.getByRole("button", { name: "Cancel or remove saved asset requests" }),
+    (await openRecovery(page, "Saved release work")).getByRole("button", {
+      name: "Cancel or remove saved asset requests",
+    }),
   ).toBeVisible();
   const saved = await page.evaluate(
     (key) => sessionStorage.getItem(key),
@@ -146,33 +149,30 @@ test("asset reply loss survives reload and checks reselected bytes before exact 
   expect(saved).not.toMatch(/csrf|base64|blob:|lastModified/);
   state.release.version = 5;
   await page.reload();
-  await page
+  const recovery = await openRecovery(page, "Saved release work");
+  await recovery
     .getByLabel("Reselect original release assets")
     .setInputFiles({ ...selected, buffer: Buffer.from("other") });
-  await page
+  await recovery
     .getByRole("button", { name: "Retry original asset uploads" })
     .click();
   await expect(
-    page.getByRole("alert").filter({ hasText: "SHA256" }),
+    recovery.getByRole("alert").filter({ hasText: "SHA256" }),
   ).toBeVisible();
   expect(state.requests).toHaveLength(1);
   state.denied = true;
-  await page
+  await recovery
     .getByLabel("Reselect original release assets")
     .setInputFiles(selected);
-  await page
+  await recovery
     .getByRole("button", { name: "Retry original asset uploads" })
     .click();
-  await expect(
-    page
-      .getByRole("region", { name: "Saved release work", exact: true })
-      .getByRole("alert"),
-  ).toHaveText("Write access required");
+  await expect(recovery.getByRole("alert")).toHaveText("Write access required");
   expect(
     await page.evaluate((key) => sessionStorage.getItem(key), journal),
   ).toBe(saved);
   state.denied = false;
-  await page
+  await recovery
     .getByRole("button", { name: "Retry original asset uploads" })
     .click();
   await expect.poll(() => state.requests.length).toBe(2);
@@ -201,7 +201,9 @@ test("denied recovery storage sends no asset POST", async ({ page }) => {
   ).toBeVisible();
   expect(state.requests).toHaveLength(0);
   await expect(
-    page.getByRole("link", { name: "Export release submission" }),
+    (await openRecovery(page, "Saved release work")).getByRole("link", {
+      name: "Export release submission",
+    }),
   ).toBeVisible();
 });
 
@@ -242,15 +244,14 @@ test("saved asset cancellation refuses a reused route before confirmation or DEL
     confirmations++;
     await dialog.dismiss();
   });
-  await page
+  const recovery = await openRecovery(page, "Saved release work");
+  await recovery
     .getByRole("button", {
       name: "Cancel or remove saved asset requests",
       exact: true,
     })
     .click();
-  await expect(
-    page.getByRole("region", { name: "Saved release work", exact: true }),
-  ).toContainText("Current release access is required");
+  await expect(recovery).toContainText("Current release access is required");
   expect(state.recoveryReads).toBe(1);
   expect(confirmations).toBe(0);
   expect(state.cancelled).toHaveLength(0);

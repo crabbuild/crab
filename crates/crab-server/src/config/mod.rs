@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use url::{Host, Url};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
 
@@ -22,7 +22,8 @@ pub struct Config {
     pub import: ImportConfig,
     pub auth: Option<OidcConfig>,
     pub downloads: Option<DownloadConfig>,
-    pub github_actions: Option<GitHubActionsConfig>,
+    #[serde(default)]
+    pub pipelines: Vec<PipelineBinding>,
     pub notification_email: Option<NotificationEmailConfig>,
     #[serde(default)]
     pub outbound_webhooks: Vec<WebhookDestination>,
@@ -78,25 +79,170 @@ pub struct NotificationEmailConfig {
     pub api_key_file: PathBuf,
 }
 
-/// Credentials and route bindings for the operator-managed GitHub App.
+/// One trusted CI pipeline available to a repository administrator.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GitHubActionsConfig {
-    pub app_id: u64,
-    pub private_key_file: PathBuf,
-    pub webhook_secret_file: PathBuf,
-    pub bindings: Vec<GitHubActionsBinding>,
+#[serde(tag = "provider", rename_all = "snake_case")]
+pub enum PipelineBinding {
+    Buildkite(BuildkiteBinding),
+    GithubActions(GitHubActionsBinding),
+    External(ExternalBinding),
 }
 
-/// One provider workflow a Crab repository may start using the server's App.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq)]
+impl PipelineBinding {
+    /// Binding ID and the Crab repository whose administrators may connect it.
+    pub(crate) fn scope(&self) -> (uuid::Uuid, uuid::Uuid) {
+        match self {
+            Self::Buildkite(binding) => (binding.id, binding.crab_repository),
+            Self::GithubActions(binding) => (binding.id, binding.crab_repository),
+            Self::External(binding) => (binding.id, binding.crab_repository),
+        }
+    }
+
+    fn valid(&self) -> bool {
+        match self {
+            Self::Buildkite(binding) => {
+                binding.settings.valid() && !binding.token_file.as_os_str().is_empty()
+            }
+            Self::GithubActions(binding) => {
+                binding.settings.valid() && !binding.private_key_file.as_os_str().is_empty()
+            }
+            Self::External(binding) => {
+                binding.settings.valid() && !binding.token_file.as_os_str().is_empty()
+            }
+        }
+    }
+}
+
+fn pinned(branch: &str, commit: &str) -> bool {
+    branch.len() <= 255
+        && valid_repository_branch(branch)
+        && commit.len() == 40
+        && commit
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && commit.bytes().any(|byte| byte != b'0')
+}
+
+/// An operator-approved job served by an external CI connector.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalBinding {
+    pub id: uuid::Uuid,
+    pub crab_repository: uuid::Uuid,
+    pub token_file: PathBuf,
+    #[serde(flatten)]
+    pub settings: ExternalJob,
+}
+
+/// Job identity shared by operator and repository configurations.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalJob {
+    pub label: String,
+    pub endpoint: Url,
+    pub job: String,
+    pub revision: String,
+}
+
+impl ExternalJob {
+    pub(crate) fn valid(&self) -> bool {
+        !self.label.is_empty()
+            && self.label.len() <= 100
+            && self.label.trim() == self.label
+            && !self.label.chars().any(char::is_control)
+            && self.endpoint.as_str().len() <= 2048
+            && self.endpoint.query().is_none()
+            && validate_identity_url(&self.endpoint, true).is_ok()
+            && [&self.job, &self.revision].into_iter().all(|value| {
+                !value.is_empty()
+                    && value.len() <= 128
+                    && value.bytes().all(|byte| byte.is_ascii_graphic())
+            })
+    }
+}
+
+/// A Buildkite pipeline that Crab starts on a pinned control commit.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildkiteBinding {
+    pub id: uuid::Uuid,
+    pub crab_repository: uuid::Uuid,
+    pub token_file: PathBuf,
+    #[serde(flatten)]
+    pub settings: BuildkiteJob,
+}
+
+/// Job identity shared by operator and repository configurations.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildkiteJob {
+    pub organization: String,
+    pub pipeline: String,
+    pub pipeline_id: uuid::Uuid,
+    pub branch: String,
+    pub commit: String,
+}
+
+impl BuildkiteJob {
+    pub(crate) fn valid(&self) -> bool {
+        !self.pipeline_id.is_nil()
+            && [&self.organization, &self.pipeline]
+                .into_iter()
+                .all(|name| {
+                    !name.is_empty()
+                        && name.len() <= 100
+                        && name
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                })
+            && pinned(&self.branch, &self.commit)
+    }
+}
+
+/// A GitHub Actions workflow that Crab dispatches with the operator's GitHub
+/// App on a pinned control commit.
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GitHubActionsBinding {
+    pub id: uuid::Uuid,
     pub crab_repository: uuid::Uuid,
+    pub private_key_file: PathBuf,
+    #[serde(flatten)]
+    pub settings: GitHubActionsJob,
+}
+
+/// Job identity shared by operator and repository configurations.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitHubActionsJob {
+    pub app_id: u64,
     pub installation: u64,
-    pub github_repository: u64,
+    /// `owner/name` of the GitHub repository that holds the workflow.
+    pub repository: String,
+    pub repository_id: u64,
     pub workflow: u64,
     pub branch: String,
+    pub commit: String,
+}
+
+impl GitHubActionsJob {
+    pub(crate) fn valid(&self) -> bool {
+        [
+            self.app_id,
+            self.installation,
+            self.repository_id,
+            self.workflow,
+        ]
+        .into_iter()
+        .all(|value| crate::app::number(value).is_ok())
+            && self
+                .repository
+                .split_once('/')
+                .is_some_and(|(owner, name)| {
+                    [owner, name].into_iter().all(valid_repository_component)
+                })
+            && pinned(&self.branch, &self.commit)
+    }
 }
 
 /// Outbound Git source policy for the browser import service.
@@ -346,51 +492,19 @@ impl Config {
                 ));
             }
         }
-        if let Some(actions) = &self.github_actions {
-            if actions.app_id == 0
-                || actions.private_key_file.as_os_str().is_empty()
-                || actions.webhook_secret_file.as_os_str().is_empty()
-            {
-                return Err(Error::Config(
-                    "GitHub Actions requires an app ID, private key file, and webhook secret file",
-                ));
-            }
+        if !self.pipelines.is_empty() {
             let mut bindings = HashSet::new();
-            if actions.bindings.is_empty()
-                || !actions.bindings.iter().all(|binding| {
-                    !binding.crab_repository.is_nil()
-                        && [
-                            binding.installation,
-                            binding.github_repository,
-                            binding.workflow,
-                        ]
-                        .into_iter()
-                        .all(|value| crate::app::number(value).is_ok())
-                        && !binding.branch.starts_with("refs/")
-                        && binding.branch.len() <= 255
-                        && crab_git::validate_push_refname(&format!(
-                            "refs/heads/{}",
-                            binding.branch
-                        ))
-                        .is_ok()
-                        && bindings.insert((
-                            binding.installation,
-                            binding.github_repository,
-                            binding.workflow,
-                        ))
-                })
-            {
-                return Err(Error::Config(
-                    "GitHub Actions requires unique, exact repository workflow bindings",
-                ));
-            }
             if self
                 .auth
                 .as_ref()
                 .is_none_or(|auth| auth.state_key_file.is_none())
+                || !self.pipelines.iter().all(|binding| {
+                    let (id, repository) = binding.scope();
+                    !id.is_nil() && bindings.insert(id) && !repository.is_nil() && binding.valid()
+                })
             {
                 return Err(Error::Config(
-                    "GitHub Actions dispatch requires a shared authentication state key",
+                    "CI pipelines require a shared auth state key and unique, exact bindings",
                 ));
             }
         }

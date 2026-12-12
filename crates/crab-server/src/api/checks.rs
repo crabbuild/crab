@@ -83,7 +83,7 @@ struct CheckAnnotation {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct CheckOutput {
+pub(super) struct CheckOutput {
     title: String,
     summary: String,
     text: Option<String>,
@@ -191,7 +191,10 @@ fn validate_markdown(value: &str, maximum: usize, required: bool) -> Result<()> 
     Ok(())
 }
 
-fn validate_state(status: CheckStatus, conclusion: Option<CheckConclusion>) -> Result<()> {
+pub(super) fn validate_state(
+    status: CheckStatus,
+    conclusion: Option<CheckConclusion>,
+) -> Result<()> {
     if (status == CheckStatus::Completed) != conclusion.is_some() {
         return Err(Error::Invalid(
             "Completed checks require a conclusion; queued and in-progress checks cannot have one",
@@ -200,7 +203,7 @@ fn validate_state(status: CheckStatus, conclusion: Option<CheckConclusion>) -> R
     Ok(())
 }
 
-fn validate_output(output: &CheckOutput) -> Result<()> {
+pub(super) fn validate_output(output: &CheckOutput) -> Result<()> {
     validate_plain(
         &output.title,
         200,
@@ -272,6 +275,7 @@ fn validate_report(
 }
 
 fn run_view(run: &CheckRun) -> Value {
+    let integration = run.integration();
     json!({
         "id":run.number,
         "head_sha":run.oid,
@@ -281,8 +285,8 @@ fn run_view(run: &CheckRun) -> Value {
         "details_url":run.details_url,
         "output_title":run.output_title,
         "author":run.author.name,
-        "provider":if run.integration_id().is_some() { "github_actions" } else { "crab" },
-        "integration_id":run.integration_id(),
+        "provider":integration.map_or("crab", |(provider, _)| provider.id()),
+        "integration_id":integration.map(|(_, id)| id),
         "version":run.version,
         "started_at":run.started_at,
         "completed_at":run.completed_at,
@@ -590,8 +594,8 @@ async fn edit(
 }
 
 impl CheckRun {
-    pub(crate) fn integration_id(&self) -> Option<Uuid> {
-        crate::cells::repository::integrations::github_connection(
+    fn integration(&self) -> Option<(crate::cells::repository::integrations::Provider, Uuid)> {
+        crate::cells::repository::integrations::check_connection(
             &self.author.issuer,
             &self.author.subject,
         )
@@ -671,7 +675,7 @@ fn report(
     }
 }
 
-fn output_record(output: CheckOutput) -> CheckOutputRecord {
+pub(super) fn output_record(output: CheckOutput) -> CheckOutputRecord {
     CheckOutputRecord {
         title: output.title,
         summary: output.summary,

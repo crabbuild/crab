@@ -93,7 +93,6 @@ async fn pending_tagged_root_refuses_import_before_pack_lfs_or_mirror_credential
     let writes = Arc::new(Writes::default());
     let h = Harness::with_ci_key_store(
         "tagged-import-admission",
-        None,
         crab_storage::Store::new(writes.clone()),
     )
     .await;

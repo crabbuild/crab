@@ -456,8 +456,10 @@ function RulesetSummary({
         )}
         {rule.required_integrations.length > 0 && (
           <li>
-            Require {rule.required_integrations.length} GitHub Actions{" "}
-            {rule.required_integrations.length === 1 ? "workflow" : "workflows"}
+            Require {rule.required_integrations.length} CI{" "}
+            {rule.required_integrations.length === 1
+              ? "connection"
+              : "connections"}
           </li>
         )}
       </ul>
@@ -807,17 +809,17 @@ function RulesetForm({
               <p className="text-sm text-muted-foreground">
                 {organization
                   ? "Add a required check to enable either setting."
-                  : "Add a required check or workflow to enable either setting."}
+                  : "Add a required check or CI connection to enable either setting."}
               </p>
             )}
             {workflowsError && (
-              <p role="status">GitHub Actions workflows could not be loaded.</p>
+              <p role="status">CI connections could not be loaded.</p>
             )}
             {[
               ...(workflows ?? []),
               ...missingWorkflows.map((id) => ({
                 id,
-                name: `Disconnected workflow ${id}`,
+                name: `Disconnected CI connection ${id}`,
               })),
             ].map(({ id, name }) => (
               <label className="flex items-center gap-2" key={id}>

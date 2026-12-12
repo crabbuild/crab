@@ -374,7 +374,6 @@ async fn public_visibility_grants_anonymous_code_and_discussion_reads_until_revo
     assert_eq!(detail["branches_available"], true);
     assert_eq!(detail["can_edit"], false);
     assert_eq!(detail["can_merge"], false);
-    assert!(detail["github_actions_ref"].is_null());
     read(&format!("{pull_path}/conversation")).await;
     read("discussion-search/assignees").await;
     read("labels").await;

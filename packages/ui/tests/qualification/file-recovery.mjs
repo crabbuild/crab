@@ -109,10 +109,25 @@ try {
     assert.equal(input.message, `Original ${kind} command`);
     assert.equal(committed.request_id, input.request_id);
     assert.match(committed.commit, /^[0-9a-f]{40}$/);
+    if (kind === "text") {
+      const review = page.getByRole("dialog");
+      await expect(review).toContainText(
+        "Recover the original command in Saved file command",
+      );
+      await review
+        .getByRole("button", { name: "Cancel changes", exact: true })
+        .click();
+    }
+    // Recovery waits behind a header chip named by its panel title.
+    const chip = page.getByRole("button", {
+      name: "Saved file command",
+      exact: true,
+    });
     const recovery = page.getByRole("region", {
       name: "Saved file command",
       exact: true,
     });
+    await chip.click();
     await expect(
       recovery.getByRole("button", { name: "Retry original file command" }),
     ).toBeEnabled();
@@ -163,6 +178,7 @@ try {
     assert.equal(resumed.value, `continue-${kind}`);
     page.on("request", observe);
     await page.reload();
+    await chip.click();
     await expect(
       recovery.getByRole("button", { name: "Retry original file command" }),
     ).toBeEnabled();

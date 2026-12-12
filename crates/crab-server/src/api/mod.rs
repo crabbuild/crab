@@ -61,7 +61,7 @@ mod representation;
 mod response_json;
 pub(crate) mod revalidation;
 pub(crate) use branches::branch_ref;
-pub(crate) use integrations::{GitHubActions, ci_git_path, webhook_path};
+pub(crate) use integrations::{Pipelines, pipelines};
 pub(crate) use pulls::authorize_merge_publication;
 pub(crate) use pulls::authorize_suggestion_publication;
 pub(crate) use pulls::{

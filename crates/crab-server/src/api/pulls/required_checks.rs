@@ -9,7 +9,10 @@ use crate::{
         statuses::{self, StatusState},
     },
     app::{self, Result},
-    cells::repository::required_checks::{Get, Input, Reports, Run, Status},
+    cells::repository::{
+        integrations::Provider,
+        required_checks::{Get, Input, Reports, Run, Status},
+    },
     repository::Repository,
     server::Server,
 };
@@ -87,12 +90,16 @@ impl Report {
         })
     }
 
-    fn run(run: &Run, integration: bool) -> Result<Self> {
+    fn run(run: &Run, provider: Option<Provider>) -> Result<Self> {
         let status = checks::check_status(run.status)?;
         let conclusion = run.conclusion.map(checks::check_conclusion).transpose()?;
         let evidence = run.evidence.as_ref();
         Ok(Self {
-            state: Some(checks::requirement_state(integration, status, conclusion)),
+            state: Some(checks::requirement_state(
+                provider.is_some(),
+                status,
+                conclusion,
+            )),
             description: evidence.and_then(|evidence| evidence.description.clone()),
             target_url: evidence.and_then(|evidence| evidence.target_url.clone()),
             author: evidence.map(|evidence| evidence.author.clone()),
@@ -100,11 +107,7 @@ impl Report {
             run_id: Some(run.number),
             run_status: Some(status),
             conclusion,
-            provider: if integration {
-                "github_actions"
-            } else {
-                "crab_check_run"
-            },
+            provider: provider.map_or("crab_check_run", Provider::id),
         })
     }
 
@@ -122,9 +125,9 @@ pub(super) async fn load(
     server: &Server,
     repo: &Repository,
     rule: &BranchProtection,
+    pull: u64,
     head: &str,
     candidate: Option<&str>,
-    queued_candidate: bool,
 ) -> Result<(Vec<RequiredCheck>, Option<Vec<RequiredCheck>>)> {
     if rule.required_checks.is_empty() && rule.required_integrations.is_empty() {
         return Ok((vec![], candidate.map(|_| vec![])));
@@ -137,6 +140,7 @@ pub(super) async fn load(
                 None,
                 Input {
                     head: head.to_owned(),
+                    pull,
                     candidate: candidate.map(str::to_owned),
                     contexts: rule.required_checks.clone(),
                     connections: if crate::api::integrations::shared_key(server).is_some() {
@@ -144,7 +148,7 @@ pub(super) async fn load(
                     } else {
                         Vec::new()
                     },
-                    queued_candidate,
+                    pipelines: server.pipelines.installed(repo.id),
                 },
             )
             .await,
@@ -172,7 +176,7 @@ fn evaluate(rule: &BranchProtection, reports: Reports) -> Result<Vec<RequiredChe
             .runs
             .iter()
             .find(|run| statuses::same_context(&run.name, context))
-            .map(|run| Report::run(run, false))
+            .map(|run| Report::run(run, None))
             .transpose()?;
         // All reported sources must pass. Keep the strongest blocker in the
         // published summary fields and expose the other source as evidence.
@@ -194,26 +198,24 @@ fn evaluate(rule: &BranchProtection, reports: Reports) -> Result<Vec<RequiredChe
             .connections
             .iter()
             .find(|connection| connection.id == *id);
-        let (context, report) = if let Some(run) =
-            connection.and_then(|connection| connection.run.as_ref())
-        {
-            (run.name.clone(), Report::run(run, true)?)
-        } else if let Some(connection) = connection {
-            (
-                connection.name.clone(),
-                Report::waiting(
-                    "github_actions",
-                    Some("Waiting for GitHub Actions on this commit."),
+        let (context, report) = if let Some(connection) = connection {
+            let provider = connection.provider;
+            match &connection.run {
+                Some(run) => (run.name.clone(), Report::run(run, Some(provider))?),
+                None => (
+                    connection.name.clone(),
+                    Report::waiting(
+                        provider.id(),
+                        Some(format!("Waiting for {} on this commit.", provider.name()).as_str()),
+                    ),
                 ),
-            )
+            }
         } else {
             (
-                "GitHub Actions workflow".into(),
+                "Required CI connection".into(),
                 Report::waiting(
-                    "github_actions",
-                    Some(
-                        "GitHub Actions connection is unavailable. Review the branch protection rule.",
-                    ),
+                    "integration",
+                    Some("The CI connection is unavailable. Review the branch protection rule."),
                 ),
             )
         };

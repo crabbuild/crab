@@ -2938,24 +2938,19 @@ html:has(.change-workspace-full) {
 }
 .check-run-list nav {
   display: grid;
-  padding: --spacing(2);
 }
 .check-run-list nav a {
   display: flex;
   align-items: flex-start;
   gap: --spacing(2);
   min-width: 0;
-  padding: --spacing(2.5);
+  padding: --spacing(2.5) --spacing(4);
   color: var(--foreground);
-  border-radius: var(--radius);
 }
 .check-run-list nav a:hover,
 .check-run-list nav a.active {
   background: var(--background);
   text-decoration: none;
-}
-.check-run-list nav a.active {
-  box-shadow: inset 3px 0 var(--info);
 }
 .check-run-list nav a > span {
   min-width: 0;
@@ -8305,10 +8300,7 @@ html:has(.mobile-file-tree[data-state="open"]) {
 }
 .database-preview > aside button:hover,
 .database-preview > aside button.active {
-  background: color-mix(in srgb, var(--info) 10%, transparent);
-}
-.database-preview > aside button.active {
-  box-shadow: inset 2px 0 var(--info);
+  background: var(--background);
 }
 .database-preview > aside small {
   color: var(--muted-foreground);

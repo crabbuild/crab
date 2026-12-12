@@ -90,7 +90,6 @@ async fn account_fence_cancels_pending_and_status_settles_historical_active_for_
         let store = Arc::new(DelayedAuth::default());
         let h = Harness::with_ci_key_store(
             "credential-status-revision",
-            None,
             crab_storage::Store::new(store.clone()),
         )
         .await;
@@ -372,7 +371,6 @@ async fn status_rechecks_a_captured_active_primary_after_concurrent_revocation_c
     let store = Arc::new(DelayedAuth::default());
     let h = Harness::with_ci_key_store(
         "credential-status-cleanup",
-        None,
         crab_storage::Store::new(store.clone()),
     )
     .await;

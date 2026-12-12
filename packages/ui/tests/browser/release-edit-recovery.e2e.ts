@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import type { Release } from "@/features/releases/api";
+import { openRecovery } from "./recovery";
 const id = "00000000-0000-4000-8000-000000000099";
 const account = JSON.stringify(["https://identity.example", "alice"]);
 const draftKey = `crab.releases.draft.v1:${encodeURIComponent(account)}:${id}:edit:1`;
@@ -127,10 +128,7 @@ test("unsent edit reloads exactly and stays exportable after access loss", async
   expect(state.requests).toHaveLength(0);
   state.denied = true;
   await page.reload();
-  const recovery = page.getByRole("region", {
-    name: "Saved release work",
-    exact: true,
-  });
+  const recovery = await openRecovery(page, "Saved release work");
   await expect(
     recovery.getByRole("link", { name: "Export release draft", exact: true }),
   ).toHaveAttribute("href", /My%20proposal/);
@@ -183,10 +181,7 @@ test("lost committed PATCH stays original across reload and current-state compar
     .getByLabel("Release title", { exact: true })
     .fill("Committed proposal");
   await page.getByRole("button", { name: "Save draft", exact: true }).click();
-  const recovery = page.getByRole("region", {
-    name: "Saved release work",
-    exact: true,
-  });
+  const recovery = await openRecovery(page, "Saved release work");
   await expect(
     recovery.getByRole("button", {
       name: "Compare current release",
@@ -198,6 +193,7 @@ test("lost committed PATCH stays original across reload and current-state compar
     journalKey,
   );
   await page.reload();
+  await openRecovery(page, "Saved release work");
   await recovery
     .getByRole("button", { name: "Compare current release", exact: true })
     .click();
@@ -211,6 +207,7 @@ test("lost committed PATCH stays original across reload and current-state compar
   ).toBe(raw);
   state.denied = true;
   await page.reload();
+  await openRecovery(page, "Saved release work");
   await expect(
     recovery.getByRole("link", {
       name: "Export release submission",
@@ -262,9 +259,9 @@ test("late direct success cannot erase a replaced journal raw record", async ({
     return raw;
   }, journalKey);
   state.respond();
-  await expect(
-    page.getByRole("region", { name: "Saved release work", exact: true }),
-  ).toContainText("saved submission changed");
+  await expect(await openRecovery(page, "Saved release work")).toContainText(
+    "saved submission changed",
+  );
   expect(
     await page.evaluate((key) => sessionStorage.getItem(key), journalKey),
   ).toBe(replacement);
@@ -291,10 +288,7 @@ test("a mounted editor cannot replace newer raw text by typing or submitting", a
   expect(
     await page.evaluate((key) => sessionStorage.getItem(key), draftKey),
   ).toBe(newer);
-  const recovery = page.getByRole("region", {
-    name: "Saved release work",
-    exact: true,
-  });
+  const recovery = await openRecovery(page, "Saved release work");
   await expect(
     recovery.getByRole("link", { name: "Export release draft", exact: true }),
   ).toHaveCount(2);
@@ -334,10 +328,7 @@ test("failed edit autosave remains root-exportable after Write access is lost", 
       "Write access to an active repository is required to edit a release.",
     ),
   ).toBeVisible();
-  const recovery = page.getByRole("region", {
-    name: "Saved release work",
-    exact: true,
-  });
+  const recovery = await openRecovery(page, "Saved release work");
   await expect(recovery.getByRole("status")).toContainText("Not saved");
   const href = await recovery
     .getByRole("link", { name: "Export release draft", exact: true })
@@ -379,10 +370,7 @@ test("clearing the old durable baseline retains newer unsaved text for an exact 
   await page
     .getByLabel("Release title", { exact: true })
     .fill("Newer unsaved text");
-  const recovery = page.getByRole("region", {
-    name: "Saved release work",
-    exact: true,
-  });
+  const recovery = await openRecovery(page, "Saved release work");
   await expect(
     recovery.getByRole("link", { name: "Export release draft", exact: true }),
   ).toHaveCount(2);
@@ -399,10 +387,14 @@ test("clearing the old durable baseline retains newer unsaved text for an exact 
   await page.evaluate(() =>
     window.dispatchEvent(new Event("allow-release-test-storage")),
   );
+  await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Save draft", exact: true }).click();
   await expect(page).toHaveURL(/releases\/tag\/v1$/);
   expect(state.requests).toHaveLength(1);
   expect(JSON.parse(state.requests[0]).title).toBe("Newer unsaved text");
+  // The confirmed save keeps the panel; only the draft rows are gone.
+  await openRecovery(page, "Saved release work");
+  await expect(recovery.getByRole("status")).toContainText("Confirmed");
   await expect(
     recovery.getByRole("link", { name: "Export release draft", exact: true }),
   ).toHaveCount(0);

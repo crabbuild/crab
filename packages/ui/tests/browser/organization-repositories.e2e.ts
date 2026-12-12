@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { expectNoAccessibilityViolations } from "./accessibility";
+import { openRecovery, recoveryChip } from "./recovery";
 
 test("organization repository creation recovers its owner-scoped request after reload", async ({
   page,
@@ -777,12 +778,10 @@ test("a personal fork keeps its job scope across reload and resume", async ({
   await copyDialog
     .getByRole("button", { name: "Close to recover submission" })
     .click();
-  await page
+  await (await openRecovery(page, "Saved fork submission"))
     .getByRole("button", { name: "Retry saved fork submission" })
     .click();
-  await expect(
-    page.getByRole("region", { name: "Saved fork submission" }),
-  ).toHaveCount(0);
+  await expect(recoveryChip(page, "Saved fork submission")).toHaveCount(0);
   await page.reload();
   await expect(
     page.getByRole("link", { name: "feature", exact: true }),

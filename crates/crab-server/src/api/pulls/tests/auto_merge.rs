@@ -507,11 +507,9 @@ async fn grouped_checks_build_in_a_bounded_window_rebuild_after_removal_and_publ
         .get(&("team".into(), "private".into()))
         .unwrap();
     let obsolete_oid = gix_hash::ObjectId::from_hex(obsolete.as_bytes()).unwrap();
-    assert!(
-        super::super::candidate::require_check_target(&h.server, &repo, 2, obsolete_oid)
-            .await
-            .unwrap()
-    );
+    super::super::candidate::require_check_target(&h.server, &repo, 2, obsolete_oid)
+        .await
+        .unwrap();
     assert!(
         h.json(&format!("{}/merge-candidate", third.0), &alice)
             .await["candidate"]

@@ -3,7 +3,6 @@ import { repoHref } from "@/lib/repository-route";
 import {
   CheckCircleFillIcon,
   ClockIcon,
-  CopyIcon,
   DotFillIcon,
   SkipIcon,
   XCircleFillIcon,
@@ -12,10 +11,8 @@ import { endpoint, useRequest, type Repository } from "@/lib/api";
 import { DiscussionMarkdown } from "@/components/discussion/markdown";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { short } from "@/lib/format";
-import { useState } from "react";
+import { providerName, type IntegrationProvider } from "@/lib/integrations";
 
 type CheckStatus = "queued" | "in_progress" | "completed";
 type CheckConclusion =
@@ -60,7 +57,7 @@ interface CheckRun {
   details_url: string | null;
   output_title: string;
   author: string;
-  provider?: "crab" | "github_actions";
+  provider?: "crab" | IntegrationProvider;
   version: number;
   started_at: number | null;
   completed_at: number | null;
@@ -143,7 +140,6 @@ export function CheckRuns({
   selected,
   before,
   scopeToPull,
-  githubActionsRef,
   candidate = false,
   live = false,
   scanHref,
@@ -154,7 +150,6 @@ export function CheckRuns({
   selected?: number;
   before?: number;
   scopeToPull?: boolean;
-  githubActionsRef?: string | null;
   candidate?: boolean;
   live?: boolean;
 } & (
@@ -213,14 +208,9 @@ export function CheckRuns({
       }));
   return (
     <section
-      className={
-        githubActionsRef ? "check-runs grid-rows-[auto_1fr]" : "check-runs"
-      }
+      className="check-runs"
       aria-label={scanHref ? "Scan reports" : "Checks"}
     >
-      {githubActionsRef && (
-        <MirrorRefspec key={oid} refspec={`${oid}:${githubActionsRef}`} />
-      )}
       <Result state={page} timingLabel="Check runs">
         {(data) =>
           data.items.length ? (
@@ -247,8 +237,8 @@ export function CheckRuns({
                       <span>
                         <strong>{run.name}</strong>
                         <small>{label(run)}</small>
-                        {run.provider === "github_actions" && (
-                          <small>GitHub Actions</small>
+                        {run.provider && run.provider !== "crab" && (
+                          <small>{providerName(run.provider)}</small>
                         )}
                       </span>
                     </Link>
@@ -301,50 +291,6 @@ export function CheckRuns({
   );
 }
 
-function MirrorRefspec({ refspec }: { refspec: string }) {
-  const [message, setMessage] = useState("");
-  return (
-    <div className="col-span-full grid gap-2 border-b p-4">
-      <label className="text-sm font-medium" htmlFor="github-actions-refspec">
-        GitHub Actions mirror refspec
-      </label>
-      <p className="text-sm text-muted-foreground">
-        Push this commit to the connected GitHub repository with this refspec to
-        run its workflow.
-      </p>
-      <div className="flex gap-2">
-        <Input
-          id="github-actions-refspec"
-          value={refspec}
-          readOnly
-          className="font-mono"
-        />
-        <Button
-          type="button"
-          variant="outline"
-          size="icon"
-          aria-label="Copy GitHub Actions mirror refspec"
-          onClick={async () => {
-            try {
-              await navigator.clipboard.writeText(refspec);
-              setMessage("Refspec copied.");
-            } catch {
-              setMessage("Select the refspec to copy it manually.");
-            }
-          }}
-        >
-          <CopyIcon />
-        </Button>
-      </div>
-      {message && (
-        <p role="status" className="text-sm">
-          {message}
-        </p>
-      )}
-    </div>
-  );
-}
-
 function CheckRunDetail({
   run,
   sourceRepo,
@@ -361,8 +307,10 @@ function CheckRunDetail({
         <OutcomeIcon {...run} />
         <div>
           <h3>{run.name}</h3>
-          {run.provider === "github_actions" && (
-            <p className="text-sm font-medium">Provider · GitHub Actions</p>
+          {run.provider && run.provider !== "crab" && (
+            <p className="text-sm font-medium">
+              Provider · {providerName(run.provider)}
+            </p>
           )}
           <p className="muted">
             {label(run)} for <code>{short(run.head_sha)}</code> · reported by{" "}

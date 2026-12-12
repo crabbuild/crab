@@ -9,6 +9,8 @@ import { useContext, useState, useEffect } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Link } from "@/components/navigation/link";
+import { RecoveryPanel } from "@/components/request/recovery-panel";
+import { GitCommitIcon, PencilIcon } from "@primer/octicons-react";
 import { RequestIdentity } from "@/lib/request-lifetime";
 import { repoHref } from "@/lib/repository-route";
 import type { Repository } from "@/lib/api";
@@ -32,126 +34,145 @@ function FileCommandRecovery({ repositories }: { repositories: Repository[] }) {
   const intent = commands.intent;
   const repo = intent && repositories.find((r) => r.id === intent.repo.id);
   return (
-    <section
-      aria-label="Saved file command"
-      className="notice mx-auto max-w-6xl space-y-2"
+    <RecoveryPanel
+      title="Saved file command"
+      label="File command"
+      icon={<GitCommitIcon size={14} aria-hidden="true" />}
+      alert={!!commands.error}
+      description="Recovery belongs to your account in this tab. Closing the tab ends local recovery. Current repository access is still required."
     >
-      <h2>Saved file command</h2>
-      <p>
-        Recovery belongs to your account in this tab. Closing the tab ends local
-        recovery. Current repository access is still required.
-      </p>
-      {commands.error && <p role="alert">{commands.error}</p>}
-      {commands.confirmed && (
-        <p role="status">
-          File command confirmed: <code>{commands.confirmed.commit}</code>.{" "}
-          <a
-            download="crab-file-result.json"
-            href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(commands.confirmed))}`}
-          >
-            Export confirmed file result
-          </a>
-        </p>
-      )}
-      {commands.raw && (
-        <>
-          <p>
-            {intent
-              ? `${intent.repo.owner}/${intent.repo.name} · ${intent.body.branch} · ${intent.body.message}`
-              : "Unreadable file command"}
+      <div className="grid gap-2.5 px-4 py-3">
+        {commands.error && (
+          <p role="alert" className="text-destructive">
+            {commands.error}
           </p>
-          <p>
-            {commands.unsent
-              ? "No file request was sent: its checkpoint could not be saved. The captured input remains available for export."
-              : "A missing reply does not prove that no Git commit was published. Retry only this original command; conflicts and access denials retain it."}
-          </p>
-          {repo && (
-            <Button asChild variant="outline">
-              <Link href={repoHref(repo, { rev: intent?.body.branch })}>
-                Open original repository
-              </Link>
-            </Button>
-          )}
-          {intent?.kind === "upload" && (
-            <div>
-              <p>
-                Reselect the original files. Names, paths, sizes, content hashes
-                and original request bytes must match before any upload is sent.
-              </p>
-              <ul>
-                {intent.files.map((f) => (
-                  <li key={f.path_hex}>
-                    {f.name} · {f.size} bytes
-                  </li>
-                ))}
-              </ul>
-              <Input
-                type="file"
-                multiple
-                aria-label="Reselect original upload files"
-                disabled={commands.pending}
-                onChange={(event) =>
-                  setFiles(Array.from(event.target.files ?? []))
-                }
-              />
-            </div>
-          )}
-          {intent && (
-            <Button
-              disabled={commands.pending}
-              onClick={() => void commands.retry(files)}
-            >
-              Retry original file command
-            </Button>
-          )}
-          <Button asChild variant="ghost">
+        )}
+        {commands.confirmed && (
+          <p role="status">
+            File command confirmed: <code>{commands.confirmed.commit}</code>.{" "}
             <a
-              download="crab-file-command.json"
-              href={`data:application/json;charset=utf-8,${encodeURIComponent(commands.raw)}`}
+              download="crab-file-result.json"
+              href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(commands.confirmed))}`}
             >
-              Export file command
+              Export confirmed file result
             </a>
-          </Button>
-          {discard === commands.raw ? (
-            <>
-              <p>
-                Discard removes local recovery only. A commit may already exist.
-                Inspect the repository before creating a new command.
-              </p>
-              <Button
-                variant="destructive"
-                disabled={commands.pending}
-                onClick={() => {
-                  if (discard !== null) commands.discard(discard);
-                  setDiscard(null);
-                  setFiles([]);
-                }}
-              >
-                Confirm discard file command
+          </p>
+        )}
+        {commands.raw && (
+          <>
+            <p className="font-medium wrap-anywhere">
+              {intent
+                ? `${intent.repo.owner}/${intent.repo.name} · ${intent.body.branch} · ${intent.body.message}`
+                : "Unreadable file command"}
+            </p>
+            <p className="text-muted-foreground">
+              {commands.unsent
+                ? "No file request was sent: its checkpoint could not be saved. The captured input remains available for export."
+                : "A missing reply does not prove that no Git commit was published. Retry only this original command; conflicts and access denials retain it."}
+            </p>
+            {intent?.kind === "upload" && (
+              <div className="grid gap-2">
+                <p>
+                  Reselect the original files. Names, paths, sizes, content
+                  hashes and original request bytes must match before any upload
+                  is sent.
+                </p>
+                <ul>
+                  {intent.files.map((f) => (
+                    <li key={f.path_hex}>
+                      {f.name} · {f.size} bytes
+                    </li>
+                  ))}
+                </ul>
+                <Input
+                  type="file"
+                  multiple
+                  aria-label="Reselect original upload files"
+                  disabled={commands.pending}
+                  onChange={(event) =>
+                    setFiles(Array.from(event.target.files ?? []))
+                  }
+                />
+              </div>
+            )}
+            <div className="flex flex-wrap gap-2">
+              {intent && (
+                <Button
+                  size="sm"
+                  disabled={commands.pending}
+                  onClick={() => void commands.retry(files)}
+                >
+                  Retry original file command
+                </Button>
+              )}
+              {repo && (
+                <Button asChild size="sm" variant="outline">
+                  <Link href={repoHref(repo, { rev: intent?.body.branch })}>
+                    Open original repository
+                  </Link>
+                </Button>
+              )}
+              <Button asChild size="sm" variant="ghost">
+                <a
+                  download="crab-file-command.json"
+                  href={`data:application/json;charset=utf-8,${encodeURIComponent(commands.raw)}`}
+                >
+                  Export file command
+                </a>
               </Button>
-              <Button variant="ghost" onClick={() => setDiscard(null)}>
-                Keep file command
-              </Button>
-            </>
-          ) : (
-            <Button
-              variant="outline"
-              disabled={commands.pending}
-              onClick={() => setDiscard(commands.raw)}
-            >
-              Discard file command
-            </Button>
-          )}
-        </>
-      )}
-      <Button
-        variant="outline"
-        disabled={commands.pending}
-        onClick={commands.reload}
-      >
-        Retry file storage
-      </Button>
-    </section>
+              {discard !== commands.raw && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={commands.pending}
+                  onClick={() => setDiscard(commands.raw)}
+                >
+                  Discard file command
+                </Button>
+              )}
+            </div>
+            {discard === commands.raw && (
+              <div className="grid gap-2">
+                <p>
+                  Discard removes local recovery only. A commit may already
+                  exist. Inspect the repository before creating a new command.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    variant="destructive"
+                    disabled={commands.pending}
+                    onClick={() => {
+                      if (discard !== null) commands.discard(discard);
+                      setDiscard(null);
+                      setFiles([]);
+                    }}
+                  >
+                    Confirm discard file command
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setDiscard(null)}
+                  >
+                    Keep file command
+                  </Button>
+                </div>
+              </div>
+            )}
+          </>
+        )}
+        <Button
+          className="w-fit"
+          size="sm"
+          variant="outline"
+          disabled={commands.pending}
+          onClick={commands.reload}
+        >
+          Retry file storage
+        </Button>
+      </div>
+    </RecoveryPanel>
   );
 }
 
@@ -221,18 +242,16 @@ function FileDraftRecovery({ repositories }: { repositories: Repository[] }) {
   ];
   if (!drafts.length && !error && !unavailable) return null;
   return (
-    <section
-      aria-label="Saved file drafts"
-      className="notice mx-auto max-w-6xl space-y-2"
+    <RecoveryPanel
+      title="Saved file drafts"
+      label="File drafts"
+      icon={<PencilIcon size={14} aria-hidden="true" />}
+      count={drafts.length || undefined}
+      alert={!!error || unavailable || drafts.some((row) => row.volatile)}
+      description="Text drafts retain their original branch, commit and file identity. A changed source never silently retargets saved text. Discard removes this copy only; submitted commands keep their separate recovery record."
     >
-      <h2>Saved file drafts</h2>
-      <p>
-        Text drafts retain their original branch, commit and file identity. A
-        changed source never silently retargets saved text. Discard removes this
-        copy only; submitted commands keep their separate recovery record.
-      </p>
       {(error || unavailable) && (
-        <p role="alert">
+        <p role="alert" className="px-4 py-3 text-destructive">
           {error ??
             "File draft storage is unavailable. Allow storage and retry; any unsaved text below remains available for export."}
         </p>
@@ -241,91 +260,109 @@ function FileDraftRecovery({ repositories }: { repositories: Repository[] }) {
         const repo =
           row.record && repositories.find((r) => r.id === row.record?.repo.id);
         return (
-          <div key={`${row.key}:${index}`} className="space-y-2 border-t py-2">
-            <p>
+          <div key={`${row.key}:${index}`} className="grid gap-2 px-4 py-3">
+            <p className="font-medium wrap-anywhere">
               {row.record
                 ? `${row.record.repo.owner}/${row.record.repo.name} · ${row.record.source.kind} · ${row.record.data.name || row.record.source.path_hex} · ${row.record.source.branch}`
                 : "Unreadable file draft"}
               {row.volatile ? " · Unsaved" : ""}
             </p>
             {row.record && (
-              <p>
+              <p className="text-muted-foreground">
                 Original commit: <code>{row.record.source.head}</code>
               </p>
             )}
-            {repo && row.record && (
-              <Button asChild variant="outline">
-                <Link
-                  href={repoHref(repo, {
-                    rev: row.record.source.head,
-                    path: row.record.source.path_hex,
-                    kind: row.record.source.kind === "edit" ? "Blob" : "Tree",
-                  })}
+            <div className="flex flex-wrap gap-2">
+              {repo && row.record && (
+                <Button asChild size="sm" variant="outline">
+                  <Link
+                    href={repoHref(repo, {
+                      rev: row.record.source.head,
+                      path: row.record.source.path_hex,
+                      kind: row.record.source.kind === "edit" ? "Blob" : "Tree",
+                    })}
+                  >
+                    Review original file source
+                  </Link>
+                </Button>
+              )}
+              <Button asChild size="sm" variant="ghost">
+                <a
+                  download="crab-file-draft.json"
+                  href={`data:application/json;charset=utf-8,${encodeURIComponent(row.content)}`}
                 >
-                  Review original file source
-                </Link>
+                  Export file draft
+                </a>
               </Button>
-            )}
-            <Button asChild variant="ghost">
-              <a
-                download="crab-file-draft.json"
-                href={`data:application/json;charset=utf-8,${encodeURIComponent(row.content)}`}
-              >
-                Export file draft
-              </a>
-            </Button>
-            {discard?.key === row.key && discard.content === row.content ? (
-              <>
+              {!(
+                discard?.key === row.key && discard.content === row.content
+              ) && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setDiscard(row)}
+                >
+                  Discard file draft
+                </Button>
+              )}
+            </div>
+            {discard?.key === row.key && discard.content === row.content && (
+              <div className="grid gap-2">
                 <p>
                   Discard only this exact draft copy? A submitted file command
                   is not cancelled.
                 </p>
-                <Button
-                  variant="destructive"
-                  onClick={() => {
-                    try {
-                      if (row.volatile)
-                        window.dispatchEvent(
-                          new CustomEvent(fileDraftEvent, {
-                            detail: {
-                              key: row.key,
-                              content: row.content,
-                              removed: true,
-                            },
-                          }),
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    variant="destructive"
+                    onClick={() => {
+                      try {
+                        if (row.volatile)
+                          window.dispatchEvent(
+                            new CustomEvent(fileDraftEvent, {
+                              detail: {
+                                key: row.key,
+                                content: row.content,
+                                removed: true,
+                              },
+                            }),
+                          );
+                        else if (!clearFileDraft(row))
+                          throw new Error(
+                            "The draft changed. Review the latest copy before discarding.",
+                          );
+                        setDiscard(null);
+                        setError(undefined);
+                      } catch {
+                        setError(
+                          "The file draft could not be removed. Its exact copy remains available for export.",
                         );
-                      else if (!clearFileDraft(row))
-                        throw new Error(
-                          "The draft changed. Review the latest copy before discarding.",
-                        );
-                      setDiscard(null);
-                      setError(undefined);
-                    } catch {
-                      setError(
-                        "The file draft could not be removed. Its exact copy remains available for export.",
-                      );
-                    }
-                  }}
-                >
-                  Confirm discard file draft
-                </Button>
-                <Button variant="ghost" onClick={() => setDiscard(null)}>
-                  Keep file draft
-                </Button>
-              </>
-            ) : (
-              <Button variant="outline" onClick={() => setDiscard(row)}>
-                Discard file draft
-              </Button>
+                      }
+                    }}
+                  >
+                    Confirm discard file draft
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setDiscard(null)}
+                  >
+                    Keep file draft
+                  </Button>
+                </div>
+              </div>
             )}
           </div>
         );
       })}
       {unavailable && (
-        <Button onClick={() => refresh((n) => n + 1)}>
-          Retry file draft storage
-        </Button>
+        <div className="px-4 py-3">
+          <Button size="sm" onClick={() => refresh((n) => n + 1)}>
+            Retry file draft storage
+          </Button>
+        </div>
       )}
-    </section>
+    </RecoveryPanel>
   );
 }

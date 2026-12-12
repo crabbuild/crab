@@ -2,6 +2,7 @@ import { Link } from "@/components/navigation/link";
 import { Button } from "@/components/ui/button";
 import type { Repository } from "@/lib/api";
 import { short } from "@/lib/format";
+import { isIntegrationProvider, providerName } from "@/lib/integrations";
 import { repoHref } from "@/lib/repository-route";
 import {
   CheckCircleFillIcon,
@@ -121,14 +122,16 @@ export function RequiredChecks({
             : [check]
           ).map((report) => {
             const provider =
-              report.provider === "github_actions"
-                ? "Required provider · GitHub Actions"
-                : report.provider === "crab_status_or_check_run" ||
-                    (report.state === null && !report.provider)
-                  ? "Expected source · Crab commit status or check run"
-                  : report.provider === "crab_check_run" || report.run_id
-                    ? "Crab check run"
-                    : "Crab commit status";
+              report.provider === "integration"
+                ? "Required provider"
+                : isIntegrationProvider(report.provider)
+                  ? `Required provider · ${providerName(report.provider)}`
+                  : report.provider === "crab_status_or_check_run" ||
+                      (report.state === null && !report.provider)
+                    ? "Expected source · Crab commit status or check run"
+                    : report.provider === "crab_check_run" || report.run_id
+                      ? "Crab check run"
+                      : "Crab commit status";
             const CheckIcon =
               report.state === "success"
                 ? CheckCircleFillIcon

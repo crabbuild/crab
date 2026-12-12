@@ -294,7 +294,9 @@ function FamilyRecovery({ family }: { family: CredentialFamily }) {
   return (
     <RecoveryPanel
       title={token ? "Saved token request" : "Saved S3 key request"}
-      icon={<KeyIcon aria-hidden="true" />}
+      label={token ? "Token request" : "S3 key request"}
+      icon={<KeyIcon size={14} aria-hidden="true" />}
+      alert={!!commands.error}
       description="Recovery is available in this tab. Credential secrets aren’t stored here."
     >
       <div className="grid gap-3 px-4 py-3">

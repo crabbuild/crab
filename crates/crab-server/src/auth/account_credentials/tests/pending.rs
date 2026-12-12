@@ -38,12 +38,9 @@ async fn lost_material_reply(
 #[tokio::test(flavor = "multi_thread")]
 async fn all_pending_reservations_are_readable_and_known_id_cancel_releases_capacity() {
     let store = Arc::new(DelayedAuth::default());
-    let h = Harness::with_ci_key_store(
-        "pending-inventory",
-        None,
-        crab_storage::Store::new(store.clone()),
-    )
-    .await;
+    let h =
+        Harness::with_ci_key_store("pending-inventory", crab_storage::Store::new(store.clone()))
+            .await;
     let cookie = h.login().await;
     let session = actor(&h, &cookie).await;
     let auth = h.server.auth.as_ref().unwrap();
@@ -150,12 +147,9 @@ async fn expired_pending_inventory_is_read_only_and_status_or_discovery_cancels_
  {
     for discovery in [false, true] {
         let store = Arc::new(DelayedAuth::default());
-        let h = Harness::with_ci_key_store(
-            "pending-expiry",
-            None,
-            crab_storage::Store::new(store.clone()),
-        )
-        .await;
+        let h =
+            Harness::with_ci_key_store("pending-expiry", crab_storage::Store::new(store.clone()))
+                .await;
         let cookie = h.login().await;
         let session = actor(&h, &cookie).await;
         let auth = h.server.auth.as_ref().unwrap();
@@ -248,12 +242,8 @@ async fn expired_pending_inventory_is_read_only_and_status_or_discovery_cancels_
 #[tokio::test(flavor = "multi_thread")]
 async fn pending_admission_survives_browser_logout_and_a_new_sign_in_can_fence_its_known_id() {
     let store = Arc::new(DelayedAuth::default());
-    let h = Harness::with_ci_key_store(
-        "pending-sign-out",
-        None,
-        crab_storage::Store::new(store.clone()),
-    )
-    .await;
+    let h = Harness::with_ci_key_store("pending-sign-out", crab_storage::Store::new(store.clone()))
+        .await;
     let cookie = h.login().await;
     let original = actor(&h, &cookie).await;
     let primary = lost_material_reply(&h, &store, &original, input(&original)).await;

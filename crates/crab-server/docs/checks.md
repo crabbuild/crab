@@ -2,7 +2,8 @@
 
 CI systems can report compact commit statuses or detailed check runs. The
 direct reporting API requires a reachable commit and repository write access.
-GitHub Actions uses the separate signed workflow endpoint below.
+Crab can also start a connected pipeline and record its result, as described in
+[Connect a CI pipeline](#connect-a-ci-pipeline).
 
 ## Report a commit status
 
@@ -357,206 +358,428 @@ A `2xx` response confirms delivery.
   timeout, and reconcile current branch/PR state against Crab's API when
   ordering matters.
 
-## Connect GitHub Actions
+## Connect a CI pipeline
 
-Crab accepts signed GitHub.com workflow-run deliveries. An operator can use
-one private GitHub App for multiple workflows, or a repository administrator
-can use a dedicated push-check connection. Use a GitHub source repository that has the same commits as the Crab repository
-and an Actions workflow triggered by pushes to the branches under review.
-The Crab public URL must be reachable by GitHub. All serving replicas need
-the same `auth.state_key_file`.
+Crab can start a configured CI pipeline for each ready pull request,
+including open PRs when a connection is first enabled. It also tests a merge
+candidate when the target branch requires the connection, both in the merge
+queue and when a writer prepares the candidate. Crab starts a build of a pinned
+control revision, and the trusted steps fetch the exact Crab SHA over Git HTTP. A
+private PR or a PR from a private organization fork needs no copy on another
+Git host. For fork PRs, connect the pipeline to the upstream repository. Each
+result can link to its provider build on the PR **Checks** tab. **Settings →
+Integrations → Recent runs** shows dispatch IDs and results. Crab supports
+Buildkite, GitHub Actions, and [external CI connectors](#external-ci-connectors)
+for pipelines, and CodeRabbit for advisory reviews. A repository can have up to
+16 CI connections.
 
-1. Open **Settings → Integrations** as a repository administrator. Enter
-   the GitHub repository ID and workflow ID, and choose the check name.
-   Use `gh api repos/OWNER/REPO --jq .id` and
-   `gh api repos/OWNER/REPO/actions/workflows --jq '.workflows[] | [.id, .path] | @tsv'`
-   to find the IDs.
-   [Repository API](https://docs.github.com/en/rest/repos/repos#get-a-repository)
-   · [Workflows API](https://docs.github.com/en/rest/actions/workflows#list-repository-workflows)
-2. For a dedicated connection, configure a private GitHub App with the
-   displayed webhook URL and secret, read-only Actions repository permission,
-   and the **Workflow run** event. Install the app on the source repository.
-   A workflow marked **Managed by the server GitHub App** uses the shared
-   endpoint and operator-managed signing credential described below.
-   [GitHub App registration](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)
-   · [GitHub workflow-run event](https://docs.github.com/en/webhooks/webhook-events-and-payloads#workflow_run)
-3. Push the same commit to Crab and the GitHub source. Open the Crab pull
-   request's **Checks** tab to see the workflow and its GitHub logs link.
-   If GitHub sends the result before the commit reaches Crab, ensure that
-   the commit is reachable on Crab and redeliver from the app's recent deliveries.
-   [GitHub redelivery](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/redelivering-webhooks)
-4. To enforce it, edit the target branch rule and select the workflow under
-   **Required GitHub Actions workflows**. Each selection binds the rule to the
-   connection ID for that workflow. A passed manual or differently scoped
-   check cannot stand in for it.
+CI platforms that already schedule their own jobs can subscribe to signed
+[`pull_request` webhooks](#send-repository-webhooks), fetch the reported head
+through ordinary Git with repository-scoped read credentials, and use the
+[status](#report-a-commit-status) or [check run](#create-and-update-a-check-run)
+API to report the exact SHA. Configure a required check by name for this path.
+Use a connected pipeline for **Required CI connections** and automatic
+testing of merge candidates. To report a fork head, pass `?pull={number}` and
+use the current fork-head SHA.
 
-The webhook verifies the signature over the raw request before parsing the
-workflow. For dedicated connections, Crab derives the secret from the shared
-state key and returns it to a repository administrator on connect or rotate.
-Rotate that secret in Crab and update the dedicated GitHub App. Rotation retains
-accepted runs. Disconnecting blocks new deliveries and leaves referring branch
-rules blocked until edited.
-Incoming deliveries are limited to 1 MiB and a repository can connect up to
-16 workflows. The pull request shows the workflow's exact head SHA and opens
-the corresponding GitHub run. Redelivery is idempotent and older runs and
-attempts cannot overwrite the selected result. GitHub `pull_request` workflows
-can run against a synthetic merge commit. Head checks use the `push` workflow
-result for the matching Crab head.
-[GitHub webhook signatures](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries)
-· [GitHub workflow triggers](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)
+On a server with sign-in and a shared `auth.state_key_file`, open **Settings →
+Integrations → Add integration** as a repository administrator. Choose a provider,
+name the check, and enter the trusted job and its credential.
 
-### Inspect accepted workflow deliveries
+| Provider | Job settings | Credential |
+| --- | --- | --- |
+| GitHub Actions | Control repository name and ID, workflow ID, branch, commit SHA, App ID and installation ID | GitHub App private key (PEM) |
+| Buildkite | Organization and pipeline slugs, pipeline UUID, branch and commit SHA | Buildkite API token |
+| External CI | Connector label, existing public HTTPS endpoint, job and revision | Connector Bearer token |
 
-In **Settings → Integrations**, select **Recent deliveries** for a connected
-workflow. Repository administrators can see its latest 50 accepted reports,
-newest first. Each entry shows the receipt ID, Crab commit, GitHub run and
-attempt, and whether the report changed the check. A report that already
-matches the stored check or arrives after a newer result is marked **Check
-unchanged**. Sending the same receipt again leaves one entry.
+Choose **Save integration**, then copy the issued Crab CI token into the trusted
+provider job as `CRAB_CI_TOKEN`. Set `CRAB_ORIGIN` to Crab's canonical HTTPS
+origin. The server encrypts the provider configuration with a key derived from
+the shared state key and saves it alongside the connection in the Repository
+Cell. All serving replicas read the same connection. The running worker picks
+it up without a server configuration change or restart. Disconnecting removes
+the active configuration and revokes the job's access to Crab. To replace a
+provider credential or pinned job, add the replacement, update any required
+branch rules, then disconnect the old connection.
 
-`GET /api/repos/{owner}/{name}/settings/integrations/{connection}/deliveries`
-returns the same summaries. History starts with reports accepted after all
-serving peers receive this update. It omits unrelated workflow events and
-rejected requests. Use the GitHub App's delivery log to diagnose or retry a
-failed request. Secret rotation retains history, and disconnecting deletes the
-connection's history. [GitHub App delivery log](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/viewing-webhook-deliveries#viewing-webhook-deliveries-for-github-apps)
+Operators can also preconfigure pipelines for a repository. Add the same
+`[[pipelines]]` entries to every serving replica and configure the same shared
+`auth.state_key_file` used for the other integrations. Each entry names its
+`provider`, a unique `id`, the `crab_repository`, and the provider settings
+shown below. Buildkite and GitHub Actions pin a control `branch` and `commit`.
+External connectors pin a `job` and `revision`. Changing the pipeline
+identity or control revision requires reconnecting it before new results can
+satisfy policy. When using it as a required check, update the branch rule to
+select the new connection.
 
-### Configure the server GitHub App
+If you used the earlier `[github_actions]` configuration, replace it with a
+`[[pipelines]]` entry, reconnect it in **Settings → Integrations**, and select
+the new connection in each branch rule that required the old check.
 
-Configure one private GitHub App with **Actions: Read and write** permission
-and subscribe to **Workflow run**. Set its webhook URL to
-`https://git.example.com/webhooks/github-actions/app` using Crab's public HTTPS
-origin. Save the same webhook secret in the App and in a private file mounted
-on every Crab replica. Use a randomly generated secret of 32–512 visible
-ASCII characters. Install the App on the source repositories. Mount its
-private key on each replica and configure the exact repository, installation,
-workflow and trusted branch bindings:
+For an operator-configured pipeline, select it in **Settings → Integrations**, name the check, and
+optionally choose an **Advisory review**. Save the displayed CI token as
+`CRAB_CI_TOKEN` for the pipeline's trusted steps, and set `CRAB_ORIGIN` there to
+the canonical Crab HTTPS origin. Every provider passes each build the same
+variables:
+
+| Variable | Value |
+| --- | --- |
+| `CRAB_RUN_URL` | The build's Crab run under `https://git.example.com/ci/runs/` |
+| `CRAB_HEAD_SHA` | The PR head or merge candidate to test |
+| `CRAB_BASE_SHA` | The PR's base branch tip. Empty for a candidate |
+| `CRAB_REVIEW` | `1` when the connection has a reviewer and the build tests a PR head. Otherwise empty |
+
+The run accepts only the connection's current tokens, for 24 hours after Crab
+creates it. Checkout also requires that the PR head and base, or the
+candidate, are still current:
+
+| Endpoint | Purpose |
+| --- | --- |
+| `{CRAB_RUN_URL}/head.git` | Git fetch of `CRAB_HEAD_SHA` with Basic user `crab-ci` and password `CRAB_CI_TOKEN` |
+| `{CRAB_RUN_URL}/base.git` | Git fetch of `CRAB_BASE_SHA` for a PR head, with the same credentials |
+| `POST {CRAB_RUN_URL}/confirm` | `{"sha":"<CRAB_HEAD_SHA>"}` with Bearer `CRAB_CI_TOKEN` after the tests pass |
+| `POST {CRAB_RUN_URL}/review` | The advisory review report with Bearer `CRAB_REVIEW_TOKEN` |
+
+A passed build counts only after its run is confirmed. A build that passes
+without a confirmation requires attention. Crab answers a confirmation with
+`204`, or with `409` when the SHA differs or the run's result was already
+decided. Copy [`crab_ci.py`](../examples/ci/crab_ci.py) into your trusted
+control repository. It sends tokens only to a run URL under `CRAB_ORIGIN`:
+
+- `python3 crab_ci.py checkout DIR` fetches `CRAB_HEAD_SHA` into the new
+  directory `DIR` and verifies it.
+- `python3 crab_ci.py confirm` confirms `CRAB_HEAD_SHA`.
+- `python3 crab_ci.py review` runs the advisory review below. It does nothing
+  unless `CRAB_REVIEW` is `1`.
+
+Make failing tests stop the build before it confirms. Run PR code in an
+isolated environment that cannot read `CRAB_CI_TOKEN`, the review secrets, or
+the provider's agent credentials. The checkout serves Git objects. For projects
+that require LFS or Crab file hydration, provide separate, read-only payload
+access.
+
+### Buildkite
+
+Use a private Buildkite pipeline whose control repository and pipeline
+configuration can be edited only by trusted maintainers. Give the server a
+Buildkite API token for the organization with `read_builds` and `write_builds`
+scopes. Enter it in **Add integration**. For operator provisioning, mount the token on each replica and configure the binding in TOML.
 
 ```toml
-[github_actions]
-app_id = 7
-private_key_file = "/run/secrets/github-actions.pem"
-webhook_secret_file = "/run/secrets/github-actions-webhook"
-
-[[github_actions.bindings]]
+[[pipelines]]
+provider = "buildkite"
+id = "01900000-0000-7000-8000-000000000010"
 crab_repository = "01900000-0000-7000-8000-000000000001"
+organization = "example"
+pipeline = "crab-ci"
+pipeline_id = "01900000-0000-7000-8000-000000000020"
+branch = "main"
+commit = "0123456789abcdef0123456789abcdef01234567"
+token_file = "/run/secrets/crab-buildkite-token"
+```
+
+Crab passes the run variables as build environment and records the dispatch ID
+in the build's `crab-dispatch` meta-data. It accepts only API builds of the
+pinned pipeline, branch, and commit that carry it. Builds waiting at an approval
+step stay pending even when Buildkite reports a passed state. In the trusted
+test step, replace `./test-in-isolation` with your runner for project tests.
+It must keep the CI token and agent credentials outside the test environment.
+
+```sh
+set -eu
+python3 crab_ci.py checkout crab-source
+./test-in-isolation crab-source
+python3 crab_ci.py confirm
+```
+
+[Buildkite Builds API](https://buildkite.com/docs/apis/rest-api/builds)
+
+### GitHub Actions
+
+Use a private GitHub.com repository as the control repository, and let only trusted
+maintainers push to it. Register a private GitHub App with the **Actions: Read
+and write** repository permission and no webhook. Install it only on the
+control repository. Enter its private key in **Add integration**. For operator provisioning, mount the key on each replica and configure the binding in TOML.
+
+```toml
+[[pipelines]]
+provider = "github_actions"
+id = "01900000-0000-7000-8000-000000000011"
+crab_repository = "01900000-0000-7000-8000-000000000001"
+app_id = 7
+private_key_file = "/run/secrets/crab-github-app.pem"
 installation = 42
-github_repository = 123
+repository = "example/crab-ci"
+repository_id = 123
 workflow = 456
 branch = "main"
+commit = "0123456789abcdef0123456789abcdef01234567"
 ```
 
-Each installation, GitHub repository and workflow tuple can route to one Crab
-repository. Add another binding for each workflow the App should report.
-Crab validates the App signature before looking up that tuple. The signature
-authenticates the installation claims, and required checks still use the exact
-Crab commit and connection. The App's signing secret stays with the operator.
-To rotate it, update GitHub and the mounted files, then restart all serving
-replicas. Redeliver any reports interrupted by the rollout.
+The App's settings page shows its ID, and the installation's settings URL ends
+with the installation ID. Find the repository and workflow IDs with:
 
-Upgrade all replicas together and point the App at the shared URL. Existing
-queue-dispatch connections use the App route after upgrade. A standalone
-connection can switch by setting up queue dispatch after the operator adds its
-binding, or by disconnecting and connecting it again. Switching to the App
-requires a fresh signed head result. Clearing queue dispatch retains App
-signing for head reports. Use **Disconnect** to revoke a connection and block
-its use in branch rules.
+```sh
+gh api repos/example/crab-ci --jq .id
+gh api repos/example/crab-ci/actions/workflows --jq '.workflows[] | [.id, .path] | @tsv'
+```
 
-The RustFS CI gate runs two standalone servers with an App signing fixture.
-It verifies that a manual check with the same name, an unbound installation,
-an older commit, and a downgraded reviewer cannot authorize a protected merge.
-It uses authenticated scale-down to transfer ownership, retries an unread
-merge reply through the surviving replica, and fetches the exact checked
-commit using stock Git. A live App installation exercises delivery from
-GitHub and remains part of deployment qualification.
+Crab dispatches the workflow on `branch` with an installation token limited to
+Actions in the control repository. It accepts only runs that the App
+dispatched from the pinned `commit` with the dispatch ID in the run name.
+GitHub runs a dispatched workflow from the branch tip, and only when the
+workflow file exists on the default branch. Bind the default branch and keep it
+at the pinned commit. To change the workflow, push the new commit, connect the new pinned revision and update the required connection in branch rules.
 
-### Start GitHub Actions for a merge queue candidate
-
-In Crab, select **Set up queue dispatch** on an authorized connection. The
-server requests an installation token scoped to that repository and to Actions.
-Use a private Actions repository to test private Crab source. Define the
-workflow on the default branch and the bound branch. Store Crab's canonical
-HTTPS origin without a trailing slash in the Actions variable `CRAB_ORIGIN`.
-Save the displayed checkout token as the Actions secret
-`CRAB_QUEUE_READ_TOKEN`. Continue reporting signed head checks through the same
-required connection. Use a separate Actions secret name in each workflow if
-several connections share the Actions repository. Rotate the Actions secret
-when changing dispatch settings or rotating the queue checkout token.
-
-Add the dispatch trigger and job below to the connected workflow. Keep its
-existing push trigger and run the push jobs only on push events. Add your
-project's test steps after checkout so the checkout credential is out of scope
-when project code executes. The endpoint serves Git objects reachable from the
-active candidate. Git LFS and Xet hydration require separate access.
+Store `CRAB_ORIGIN` as an Actions variable and `CRAB_CI_TOKEN` as an Actions
+secret of the control repository. Commit `crab_ci.py` and a workflow like the
+following. Keep its `run-name` and declare exactly these inputs, because GitHub
+rejects a dispatch with undeclared inputs. Any step can read every secret its
+job receives, so project code runs in a job without Crab secrets. Replace
+`make test` with your tests. The example pins each action to a full commit SHA.
+Anyone who can read the control repository can download the source artifact
+until it expires after one day.
 
 ```yaml
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('Crab queue {0} {1}', inputs.crab_commit, inputs.crab_dispatch) || github.event.head_commit.message }}
-'on':
+name: Crab CI
+run-name: Crab ${{ inputs.crab_dispatch }}
+on:
   workflow_dispatch:
     inputs:
-      crab_commit:
-        required: true
-        type: string
-      crab_dispatch:
-        required: true
-        type: string
-      crab_source:
-        required: true
-        type: string
+      crab_dispatch: {type: string, required: true}
+      crab_run_url: {type: string, required: true}
+      crab_head_sha: {type: string, required: true}
+      crab_base_sha: {type: string}
+      crab_review: {type: string}
+permissions: {}
+env:
+  CRAB_ORIGIN: ${{ vars.CRAB_ORIGIN }}
+  CRAB_RUN_URL: ${{ inputs.crab_run_url }}
+  CRAB_HEAD_SHA: ${{ inputs.crab_head_sha }}
+  CRAB_BASE_SHA: ${{ inputs.crab_base_sha }}
+  CRAB_REVIEW: ${{ inputs.crab_review }}
 jobs:
-  queue:
-    if: github.event_name == 'workflow_dispatch'
-    permissions: {}
+  checkout:
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: {path: control, persist-credentials: false}
+      # The archive keeps Git metadata and file modes for the test job.
+      - run: |
+          python3 control/crab_ci.py checkout crab-source
+          tar -cf crab-source.tar crab-source
+        env:
+          CRAB_CI_TOKEN: ${{ secrets.CRAB_CI_TOKEN }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: crab-source, path: crab-source.tar, retention-days: 1}
+  test:
+    needs: checkout
     runs-on: ubuntu-latest
     steps:
-      - name: Check out the exact Crab candidate
-        shell: bash
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: crab-source}
+      - run: tar -xf crab-source.tar
+      - run: make test
+        working-directory: crab-source
+  confirm:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: {path: control, persist-credentials: false}
+      - run: python3 control/crab_ci.py confirm
         env:
-          CRAB_ORIGIN: ${{ vars.CRAB_ORIGIN }}
-          CRAB_SOURCE: ${{ inputs.crab_source }}
-          CRAB_COMMIT: ${{ inputs.crab_commit }}
-          CRAB_QUEUE_READ_TOKEN: ${{ secrets.CRAB_QUEUE_READ_TOKEN }}
-        run: |
-          set -euo pipefail
-          [[ "$CRAB_ORIGIN" == https://* ]]
-          [[ "$CRAB_SOURCE" == "$CRAB_ORIGIN"/ci/queue/* ]]
-          [[ "$CRAB_COMMIT" =~ ^[0-9a-f]{40}$ ]]
-          auth=$(printf 'crab-ci:%s' "$CRAB_QUEUE_READ_TOKEN" | base64 | tr -d '\r\n')
-          echo "::add-mask::$auth"
-          git init .
-          GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=http.extraHeader \
-            GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \
-            GIT_CONFIG_KEY_1=http.followRedirects GIT_CONFIG_VALUE_1=false \
-            git -c protocol.version=2 fetch --depth=1 "$CRAB_SOURCE" "$CRAB_COMMIT"
-          git checkout --detach FETCH_HEAD
-          test "$(git rev-parse HEAD)" = "$CRAB_COMMIT"
+          CRAB_CI_TOKEN: ${{ secrets.CRAB_CI_TOKEN }}
+  review:
+    if: inputs.crab_review == '1'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: {path: control, persist-credentials: false}
+      # Install the CodeRabbit CLI here.
+      - run: python3 control/crab_ci.py review
+        env:
+          CRAB_CI_TOKEN: ${{ secrets.CRAB_CI_TOKEN }}
+          CRAB_REVIEW_TOKEN: ${{ secrets.CRAB_REVIEW_TOKEN }}
+          CODERABBIT_API_KEY: ${{ secrets.CODERABBIT_API_KEY }}
 ```
 
-Crab binds the candidate to the returned GitHub run ID. It can recover a lost
-response from the dispatching App's run title or a matching signed delivery.
-Candidate checks link to the bound run. The GitHub run's `head_sha` describes
-the workflow definition branch. Crab uses the dispatch's candidate SHA as the
-tested commit. A superseded or published candidate loses checkout access.
 [GitHub workflow dispatch API](https://docs.github.com/en/rest/actions/workflows?apiVersion=2026-03-10#create-a-workflow-dispatch-event)
 · [GitHub App installation authentication](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)
+· [GitHub workflow dispatch event](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch)
 
-For a private organization fork, configure the connection on the upstream Crab
-repository. Include `crab/pulls/**` in the GitHub workflow's `push` branches and
-test the pushed revision. Copy the **GitHub Actions mirror refspec** from the
-open Crab pull request's **Checks** tab. Fetch the fork commit locally, then run
-`git push <github-remote> <copied-refspec>` for the connected GitHub repository.
-Restrict writes to the mirror and review workflow changes before pushing a fork
-commit. The GitHub repository and workflow are trusted to report the result.
+### Add an advisory CodeRabbit review
 
-The mirror branch includes the upstream Crab repository UUID and pull request
-number. Crab verifies that the signed delivery comes from the configured GitHub
-repository and that the SHA matches the fork's current head or its recorded
-merged head. A new result for an outdated head is rejected. Retries of an
-already accepted delivery remain idempotent. After the fork branch moves, copy
-the updated refspec and push the new commit to run its checks. If the fork
-branch was rebased, fetch the current mirror branch before updating it with
-`--force-with-lease`.
-[GitHub push workflow trigger](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#push)
+Select CodeRabbit under **Advisory review** to receive a separate reporting
+token. Save it as `CRAB_REVIEW_TOKEN` and an Agentic API key as
+`CODERABBIT_API_KEY` for a separate trusted review step that also has
+`CRAB_CI_TOKEN`. Install a CodeRabbit CLI release with agent mode line ranges
+(0.9.0 or later). Set `CODERABBIT_REGION=eu` for an EU account. Run
+`python3 crab_ci.py review` in the control repository, as the GitHub Actions
+`review` job above does. The helper fetches the comparison, runs the CLI, and
+posts a bounded summary and file annotations. Set the review step to soft fail
+so an unavailable review does not change the required pipeline result. The
+review runs on PR heads, and candidate builds skip it. Enabling the review
+sends the selected source changes to CodeRabbit.
+[CodeRabbit headless CLI](https://docs.coderabbit.ai/cli/headless-cli-integration)
+
+### External CI connectors
+
+An external connector is an HTTP service you run alongside your CI platform.
+It translates Crab's versioned dispatch and lookup requests into that
+platform's jobs. To connect an existing service, select **External CI** in
+**Add integration** and enter its public HTTPS endpoint, job, revision and
+Bearer token. Crab applies its public outbound destination policy when it
+connects. Operators can also provision a trusted endpoint using TOML.
+
+```toml
+[[pipelines]]
+provider = "external"
+id = "01900000-0000-7000-8000-000000000030"
+crab_repository = "01900000-0000-7000-8000-000000000002"
+label = "Internal CI"
+endpoint = "https://ci.example.com/crab"
+job = "repository-checks"
+revision = "ci-control-v4"
+token_file = "/run/secrets/ci-connector-token"
+```
+
+The connector's Bearer token authenticates Crab Server to the connector. The
+CI token you get from **Settings → Integrations** authenticates the trusted
+job to Crab's checkout and confirmation endpoints. Store those tokens
+separately. The endpoint requires HTTPS, with loopback HTTP available for
+development. Crab declines redirects and accepts response bodies up to 2 MiB.
+
+- `POST {endpoint}/v1/runs` starts the configured job. The JSON request
+  contains `dispatch_id` (UUID), `job`, `revision`, and `inputs` (the four
+  `CRAB_*` variables above, using uppercase keys). Verify the requested job and
+  revision against an operator-approved definition before you start it. Use
+  the dispatch UUID as the idempotency key.
+- `GET {endpoint}/v1/runs/{dispatch_id}` returns the current run. Return `404`
+  if the connector has no run for that dispatch. Persist the association so
+  that lookups still work after a restart or a lost start reply. An ambiguous
+  start causes Crab to look up the dispatch without starting another job. An
+  explicit refusal uses a `4xx` response. Use `429` or `503` for temporary
+  failures.
+
+Both operations return a `2xx` JSON document with the same dispatch, job,
+revision, and stable run ID. `run_id` is a string of 1–128 visible ASCII
+characters and can be a UUID. `details_url` is optional. `status` is `queued`,
+`in_progress`, or `completed`. Only `completed` takes a conclusion. Use
+`success`, `failure`, `cancelled`, `timed_out`, `action_required`, `neutral`,
+or `skipped`.
+
+```json
+{
+  "dispatch_id": "01900000-0000-7000-8000-000000000031",
+  "job": "repository-checks",
+  "revision": "ci-control-v4",
+  "run_id": "1940711b-7802-46e1-940d-130378ff6daa",
+  "status": "completed",
+  "conclusion": "success",
+  "details_url": "https://ci.example.com/builds/1940711b-7802-46e1-940d-130378ff6daa"
+}
+```
+
+The trusted job checks out the requested SHA, runs its tests, and confirms the
+SHA before the connector reports success. Changing the endpoint, job, or
+revision requires reconnecting the binding and updating its branch rules.
+
+#### Add a provider
+
+A provider in any language can serve the two HTTP routes above. For Python
+3.9+, the [reference connector](../examples/ci/external_connector.py) also
+handles Bearer authentication, routing and validation of the configured job
+and revision. Install your provider module in the connector's Python
+environment and start it on the CI host:
+
+```sh
+python3 crates/crab-server/examples/ci/external_connector.py \
+  --provider-module company_ci.crab_provider \
+  --job repository-checks --revision ci-control-v4 \
+  --token-file /run/secrets/ci-connector-token
+```
+
+The operator selects the module at startup. Implement these two synchronous
+functions in the module. The connector can call them concurrently.
+
+| Function | Provider responsibility |
+| --- | --- |
+| `start(dispatch, job, revision, inputs)` | Start the approved revision using the four input strings. Atomically associate the dispatch UUID string with the provider run. Return its v1 response dictionary. Identical submissions return the same run. Reject conflicting submissions with `connector_http.ProviderError(409)`. |
+| `find(dispatch)` | Look up the original dispatch and return its current v1 response dictionary, including the job and revision recorded at submission. Return `None` for an unknown dispatch. |
+
+Keep the dispatch mapping in the scheduler or durable storage shared by the
+connector replicas. After an ambiguous submission, Crab uses `find` to
+recover the original run. Use `ProviderError(429)` for rate limiting and
+`ProviderError(503)` for temporary unavailability. Unexpected exceptions
+also return `503`. Keep provider API credentials in the connector environment.
+
+The reference listener binds to `127.0.0.1`. Use a loopback binding for a
+co-located server, or put an HTTPS reverse proxy in front of the listener.
+Give each connection a recognizable label in repository settings.
+
+#### Qualify the connector
+
+The command provider included with the reference connector runs a single
+operator-pinned command and keeps its runs in memory for local qualification.
+With Python 3.9+ and Git installed, start it with your trusted job command:
+
+```sh
+python3 crates/crab-server/examples/ci/external_connector.py \
+  --job repository-checks --revision ci-control-v4 \
+  --token-file /run/secrets/ci-connector-token -- /path/to/trusted-ci-command
+```
+
+For this local setup use `endpoint = "http://127.0.0.1:8787"` in the binding.
+The native qualification uses the built repository UI and Playwright Chromium. Install the UI dependencies, build the UI and install Chromium before running the test from the workspace root.
+
+```sh
+cargo nextest run -p crab-server --lib --locked --run-ignored only -E 'test(external_runner_tests_and_gates_the_exact_merge_candidate)'
+```
+
+The test launches the connector and starts Crab with an empty pipeline list. A browser signs in, connects the job in repository settings and reloads the page. The test then requires the new connection. The job fetches and tests the pull request head
+and merge candidate. The test checks that Crab publishes the tested candidate.
+
+### Require a pipeline result
+
+To require CI, select the connection under **Required CI connections** in the
+branch rule. A passed result needs the expected pipeline, control revision,
+dispatch ID, and confirmed SHA. A manual or differently scoped check with the
+same name cannot stand in for it. The review result is advisory. Crab polls
+active builds through the provider API. Crab does not rely on an idempotent
+create: after a lost create reply it looks up the dispatch ID and never starts
+a second build. If the build cannot be recovered, the check requires attention
+and links its dispatch ID in the check details. Use **Rerun check** from
+**Recent runs** for a completed PR head that still matches its comparison.
+Rotating the connection credentials revokes older checkout and reporting access
+and starts fresh checks on the current targets. Disconnecting stops new runs
+and leaves branch rules that require the connection blocked until they are
+edited.
+
+### Qualify a provider adapter
+
+Keep dispatch, run lookup, and status translation in the adapter. The server
+supplies the same run inputs and owns Git scope, confirmation, and branch
+policy. Built-in adapters use positive, JSON-safe integer build IDs and
+external connectors use opaque string IDs. Verify these cases before making
+the connection required:
+
+- One ready PR starts one build of the pinned control revision. The trusted
+  step fetches the reported SHA and confirms after the tests pass.
+- A build from the wrong control revision or dispatch cannot satisfy a check.
+  A provider-reported pass without confirmation requires attention.
+- A lost create reply can recover a uniquely matching build by dispatch ID.
+  No second build starts, and a recovered queued build appears in **Recent runs**.
+- A protected merge publishes the exact tested candidate. Repeat with a
+  private fork if the repository accepts fork contributions.
+
+The server integration tests cover the Crab side with real Git and provider
+API doubles. Run the same flow against the actual provider before enabling it
+for a protected branch.
 
 ## Evaluate required checks
 
@@ -565,16 +788,16 @@ both pass when both exist. A single existing report can satisfy the rule. The
 merge panel shows both reports, their source, reporter and outcome. The panel
 identifies the exact PR head or merge candidate that must pass, including while
 results are missing. On fork PRs the head link opens the fork's commit. A
-required GitHub Actions connection needs a completed successful
-result from that active connection for the exact same head. Neutral, skipped,
-pending, disconnected, and missing workflow results block merge.
+required CI connection needs a completed successful result from that active
+connection for the exact same head. Neutral, skipped, pending, disconnected,
+and missing connection results block merge.
 
 | Latest result | Required-check state |
 | --- | --- |
 | Status `pending`, or run `queued` or `in_progress` | Pending and blocks merge |
 | Status `success` | Success |
 | Named Crab check run conclusion `success`, `neutral`, or `skipped` | Success |
-| Required GitHub Actions workflow conclusion `success` | Success |
+| Required provider connection conclusion `success` | Success |
 | Missing, `failure`, `error`, or any other completed run conclusion | Unsuccessful and blocks merge |
 
 Each `merge_requirements.checks` entry retains the required name's summary fields

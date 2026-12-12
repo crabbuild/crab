@@ -10,9 +10,7 @@ use crate::{
 use axum::http::{StatusCode, header};
 use crab_remote_git::RepositoryIdentity;
 use crab_storage::{Store, StoreLayout};
-use hmac::{Hmac, Mac};
 use serde_json::Value;
-use sha2::Sha256;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -63,7 +61,8 @@ struct TestAuthFiles {
     download_url: Option<Url>,
 }
 
-type TestGitHubActions = Box<dyn FnOnce(Uuid) -> crate::api::GitHubActions + Send>;
+type TestPipelines =
+    Box<dyn FnOnce(Uuid) -> futures_util::future::BoxFuture<'static, crate::api::Pipelines> + Send>;
 
 pub(crate) struct Harness {
     pub(crate) origin: String,
@@ -79,40 +78,6 @@ pub(crate) struct Harness {
     // HEAD and GET arrivals at the logical-file origin, before cache delivery.
     pub(crate) download_requests: Arc<[AtomicU64; 2]>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
-}
-
-pub(crate) async fn github_workflow_delivery(
-    h: &Harness,
-    url: &str,
-    secret: &str,
-    delivery: Uuid,
-    signed: &Value,
-    body: &Value,
-) -> StatusCode {
-    github_workflow_request(&h.http, url, secret, delivery, signed, body)
-        .send()
-        .await
-        .unwrap()
-        .status()
-}
-
-pub(crate) fn github_workflow_request(
-    client: &reqwest::Client,
-    url: &str,
-    secret: &str,
-    delivery: Uuid,
-    signed: &Value,
-    body: &Value,
-) -> reqwest::RequestBuilder {
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
-    mac.update(&serde_json::to_vec(signed).unwrap());
-    let signature = blake3::Hash::from_bytes(mac.finalize().into_bytes().into());
-    client
-        .post(url)
-        .header("x-github-event", "workflow_run")
-        .header("x-github-delivery", delivery.to_string())
-        .header("x-hub-signature-256", format!("sha256={signature}"))
-        .json(body)
 }
 
 impl Harness {
@@ -380,27 +345,41 @@ impl Harness {
         .await
     }
 
-    pub(crate) async fn with_ci_key(catalog_prefix: &str) -> Self {
-        Self::with_ci_dispatch(catalog_prefix, None).await
+    pub(crate) async fn with_pipelines<F, Fut>(configure: F) -> Self
+    where
+        F: FnOnce(Uuid) -> Fut + Send + 'static,
+        Fut: Future<Output = crate::api::Pipelines> + Send + 'static,
+    {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), [42_u8; 32]).unwrap();
+        let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+        let harness = Self::configured(
+            false,
+            false,
+            store,
+            "pipelines",
+            Some(TestAuthFiles {
+                state_key: Some(file.path().to_owned()),
+                ..Default::default()
+            }),
+            Some(Box::new(move |repository| Box::pin(configure(repository)))),
+            None,
+            None,
+        )
+        .await;
+        harness.initialize_directory().await;
+        harness
     }
 
-    pub(crate) async fn with_ci_dispatch(
-        catalog_prefix: &str,
-        github_actions: Option<TestGitHubActions>,
-    ) -> Self {
+    pub(crate) async fn with_ci_key(catalog_prefix: &str) -> Self {
         Self::with_ci_key_store(
             catalog_prefix,
-            github_actions,
             Store::new(Arc::new(object_store::memory::InMemory::new())),
         )
         .await
     }
 
-    pub(crate) async fn with_ci_key_store(
-        catalog_prefix: &str,
-        github_actions: Option<TestGitHubActions>,
-        store: Store,
-    ) -> Self {
+    pub(crate) async fn with_ci_key_store(catalog_prefix: &str, store: Store) -> Self {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), [42_u8; 32]).unwrap();
         let harness = Self::configured(
@@ -412,7 +391,7 @@ impl Harness {
                 state_key: Some(file.path().to_owned()),
                 ..Default::default()
             }),
-            github_actions,
+            None,
             None,
             None,
         )
@@ -519,7 +498,7 @@ impl Harness {
         store: Store,
         catalog_prefix: &str,
         auth_files: Option<TestAuthFiles>,
-        github_actions: Option<TestGitHubActions>,
+        pipelines: Option<TestPipelines>,
         email_endpoint: Option<Url>,
         webhook_endpoints: Option<(Vec<Url>, Option<Uuid>)>,
     ) -> Self {
@@ -701,7 +680,9 @@ impl Harness {
             let webhook_key = auth.as_ref().and_then(|auth| auth.webhook_key().copied());
             server.auth = auth;
             server.s3 = s3;
-            server.github_actions = github_actions.map(|configure| configure(record.id));
+            if let Some(configure) = pipelines {
+                server.pipelines = configure(record.id).await;
+            }
             server.webhook_sender = Some({
                 let destinations: Vec<_> = webhook_endpoints
                     .into_iter()

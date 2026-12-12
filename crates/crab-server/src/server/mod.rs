@@ -96,7 +96,7 @@ pub(crate) struct Server {
     pub(crate) huggingface: Option<crate::HuggingFaceConfig>,
     pub(crate) package_storage: Option<crate::packages::PackageStorageRoot>,
     pub(crate) oci_token_key: [u8; 32],
-    pub(crate) github_actions: Option<crate::api::GitHubActions>,
+    pub(crate) pipelines: crate::api::Pipelines,
     pub(crate) webhook_sender: Option<webhooks::Sender>,
     pub(crate) email: Option<email::Sender>,
     pub(crate) git_import: Option<git_import::ImportContext>,
@@ -161,7 +161,7 @@ impl Server {
             huggingface: None,
             package_storage,
             oci_token_key: *blake3::hash(b"crab/test-oci-token-key/v1").as_bytes(),
-            github_actions: None,
+            pipelines: Default::default(),
             webhook_sender: None,
             email: None,
             git_import: None,
@@ -391,11 +391,7 @@ pub async fn serve(config: Config) -> Result<()> {
         webhook_signing_key,
         allow_private_webhook_http,
     )?);
-    let github_actions = config
-        .github_actions
-        .as_ref()
-        .map(crate::api::GitHubActions::load)
-        .transpose()?;
+    let pipelines = crate::api::Pipelines::load(&config.pipelines).await?;
     std::fs::create_dir_all(&config.cells.data_dir)?;
     let capacity =
         CellCapacityReport::measure(&config.cells.data_dir, config.cells.local_disk_limit_bytes)?;
@@ -581,7 +577,7 @@ pub async fn serve(config: Config) -> Result<()> {
         huggingface: config.huggingface.clone(),
         package_storage,
         oci_token_key,
-        github_actions,
+        pipelines,
         webhook_sender,
         email,
         git_import: Some(git_import::ImportContext::new(&config, public_address)),
@@ -691,6 +687,9 @@ pub async fn serve(config: Config) -> Result<()> {
                   background.spawn(crate::repository::code_index::run(server.clone()));
                   background.spawn(crate::api::datasets::run(server.clone()));
                   background.spawn(crate::api::auto_merge::run(server.clone()));
+                  if server.auth.as_ref().and_then(|auth| auth.webhook_key()).is_some() {
+                      background.spawn(crate::api::pipelines::run(server.clone()));
+                  }
                   let attachments = server.clone();
                   background.spawn(async move { crate::api::discussion_attachments::sweep(attachments).await; Ok(()) });
                   let mentions = server.clone();

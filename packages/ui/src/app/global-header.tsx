@@ -65,6 +65,11 @@ import {
 import { NewIssueDialog, NewProjectDialog } from "@/app/create-new-dialogs";
 import { DiscussionRecovery } from "@/components/discussion/create/recovery";
 import { ProjectDraftRecovery } from "@/features/projects/draft-recovery";
+import { TeamDraftRecovery } from "@/features/organizations/teams/draft-recovery";
+import { FileRecovery } from "@/features/repository/files/recovery";
+import { ReleaseRecovery } from "@/features/releases/recovery";
+import { ForkRecovery } from "@/features/repository/fork-commands";
+import { CredentialRecovery } from "@/features/profile/credential-recovery";
 import { signInHref } from "@/features/auth/sign-in";
 import { NotificationLink } from "@/features/notifications";
 import { navigate, useRequest, type Repository } from "@/lib/api";
@@ -543,6 +548,11 @@ export function GlobalHeader({
 
           <DiscussionRecovery csrf={session.csrf ?? ""} />
           <ProjectDraftRecovery repositories={catalogRepositories} />
+          <TeamDraftRecovery />
+          <FileRecovery repositories={catalogRepositories} />
+          <ReleaseRecovery repositories={catalogRepositories} />
+          <ForkRecovery />
+          <CredentialRecovery />
 
           {session.user && <NotificationLink current={notificationsActive} />}
 

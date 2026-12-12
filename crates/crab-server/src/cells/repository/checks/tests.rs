@@ -57,6 +57,7 @@ fn maximum_check_results_fit_their_registered_output_bounds() {
             .map(|_| integrations::RequiredConnection {
                 id: uuid::Uuid::nil(),
                 name: escaped.name.clone(),
+                provider: integrations::Provider::GithubActions,
                 run: Some(required::Run::from_record(
                     escaped.clone(),
                     include_evidence,

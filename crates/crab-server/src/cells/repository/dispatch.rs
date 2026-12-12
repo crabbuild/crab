@@ -39,15 +39,18 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == file_commands::FreezeIceberg::ID
         || id == git_publication::Decide::ID
         || id == git_publication::Finish::ID;
-    // Check reports and Git push attribution have independent storage. They
-    // can commit while the discussion index is being prepared.
+    // Check reports, pipeline runs and Git push attribution have independent
+    // storage. They can commit while the discussion index is being prepared.
     let maintenance = maintenance
         || matches!(
             id,
             CreateCommitStatus::ID
                 | CreateCheckRun::ID
                 | UpdateCheckRun::ID
-                | integrations::Record::ID
+                | integrations::pipelines::Claim::ID
+                | integrations::pipelines::Save::ID
+                | integrations::pipelines::Review::ID
+                | integrations::pipelines::Confirm::ID
                 | push_attribution::Record::ID
         );
     #[cfg(test)]
@@ -364,14 +367,23 @@ pub(in crate::cells) fn dispatch_mutation(
         webhooks::BulkRetry::ID => invoke_mutation::<webhooks::BulkRetry>(context, input),
         webhooks::sync::Reserve::ID => invoke_mutation::<webhooks::sync::Reserve>(context, input),
         webhooks::sync::Advance::ID => invoke_mutation::<webhooks::sync::Advance>(context, input),
+        integrations::pipelines::Claim::ID => {
+            invoke_mutation::<integrations::pipelines::Claim>(context, input)
+        }
+        integrations::pipelines::Save::ID => {
+            invoke_mutation::<integrations::pipelines::Save>(context, input)
+        }
+        integrations::pipelines::Retry::ID => {
+            invoke_mutation::<integrations::pipelines::Retry>(context, input)
+        }
+        integrations::pipelines::Review::ID => {
+            invoke_mutation::<integrations::pipelines::Review>(context, input)
+        }
+        integrations::pipelines::Confirm::ID => {
+            invoke_mutation::<integrations::pipelines::Confirm>(context, input)
+        }
+        integrations::Configure::ID => invoke_mutation::<integrations::Configure>(context, input),
         integrations::Edit::ID => invoke_mutation::<integrations::Edit>(context, input),
-        integrations::Record::ID => invoke_mutation::<integrations::Record>(context, input),
-        integrations::dispatches::Reserve::ID => {
-            invoke_mutation::<integrations::dispatches::Reserve>(context, input)
-        }
-        integrations::dispatches::Confirm::ID => {
-            invoke_mutation::<integrations::dispatches::Confirm>(context, input)
-        }
         <UpdatePull as Mutation>::ID => invoke_mutation::<UpdatePull>(context, input),
         pull_base::Retarget::ID => invoke_mutation::<pull_base::Retarget>(context, input),
         pull_base::stacked::Apply::ID => {
@@ -703,14 +715,17 @@ pub(in crate::cells) fn dispatch_read(
         commit_closures::OpenStateVersion::ID => {
             invoke_read::<commit_closures::OpenStateVersion>(context, input)
         }
+        integrations::pipelines::Due::ID => {
+            invoke_read::<integrations::pipelines::Due>(context, input)
+        }
+        integrations::pipelines::Get::ID => {
+            invoke_read::<integrations::pipelines::Get>(context, input)
+        }
+        integrations::Configuration::ID => {
+            invoke_read::<integrations::Configuration>(context, input)
+        }
         integrations::List::ID => invoke_read::<integrations::List>(context, input),
-        integrations::dispatches::Get::ID => {
-            invoke_read::<integrations::dispatches::Get>(context, input)
-        }
-        integrations::Receipt::ID => invoke_read::<integrations::Receipt>(context, input),
-        integrations::DeliveryHistory::ID => {
-            invoke_read::<integrations::DeliveryHistory>(context, input)
-        }
+        integrations::RunHistory::ID => invoke_read::<integrations::RunHistory>(context, input),
         required_checks::Get::ID => invoke_read::<required_checks::Get>(context, input),
         <GetPullSubmission as Read>::ID => invoke_read::<GetPullSubmission>(context, input),
         <review_requests::GetReviewRequest as Read>::ID => {

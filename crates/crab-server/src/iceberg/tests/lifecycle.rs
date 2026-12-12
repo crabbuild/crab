@@ -383,17 +383,16 @@ async fn assert_scheduled_expiration(h: Harness) {
 async fn rustfs_table_lifecycle_preserves_file_access() {
     let fixture = crate::tests::http::rustfs_store;
     assert_rename_and_transfer(
-        Harness::with_ci_key_store("iceberg-lifecycle", None, fixture("iceberg-lifecycle")).await,
+        Harness::with_ci_key_store("iceberg-lifecycle", fixture("iceberg-lifecycle")).await,
     )
     .await;
     assert_scheduled_expiration(
-        Harness::with_ci_key_store("iceberg-expiration", None, fixture("iceberg-expiration")).await,
+        Harness::with_ci_key_store("iceberg-expiration", fixture("iceberg-expiration")).await,
     )
     .await;
     assert_browser_commands(
         Harness::with_ci_key_store(
             "iceberg-browser-commands",
-            None,
             fixture("iceberg-browser-commands"),
         )
         .await,

@@ -23,7 +23,7 @@ import {
 } from "@/lib/repository-roles";
 import { teamHref } from "../organizations/teams/model";
 import { TeamPicker } from "./team-picker";
-import { useSettingsCheckpoint } from "./checkpoint";
+import { proposalHref, useSettingsCheckpoint } from "./checkpoint";
 import { parseTeamAccessDraft, teamAccessDraftKey } from "./team-access-draft";
 
 function sameGrants(left: TeamGrant[], right: TeamGrant[]) {
@@ -346,10 +346,7 @@ function GrantEditor({
         <div className="notice error" role="alert">
           <p>{storageError}</p>
           {record && (
-            <a
-              download="crab-team-access.json"
-              href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(record))}`}
-            >
+            <a download="crab-team-access.json" href={proposalHref(record)}>
               Export current proposal
             </a>
           )}
@@ -392,6 +389,13 @@ function GrantEditor({
           <Button variant="outline" onClick={reload}>
             Reload grants
           </Button>
+          {record && (
+            <Button variant="outline" asChild>
+              <a download="crab-team-access.json" href={proposalHref(record)}>
+                Export proposal
+              </a>
+            </Button>
+          )}
         </div>
       )}
       {saved && <p role="status">Team access saved.</p>}

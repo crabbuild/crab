@@ -320,7 +320,7 @@ protected_branches = [
 Each rule accepts 0 to 20 approvals and up to 50 unique case-insensitive check contexts. Each context contains 1 to 100 characters.
 
 Select **Require branches to be up to date before merging** with at least one
-required check or GitHub Actions workflow. The head must contain the current
+required check or CI connection. The head must contain the current
 base commit, and the required checks must pass on that head. If the PR falls
 behind, choose **Update branch** and run the checks on the new commit. Crab
 checks this policy again with both refs leased at merge publication.

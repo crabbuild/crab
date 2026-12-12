@@ -199,13 +199,7 @@ test("organization owners can search teams and reconcile a stale grant edit", as
   await page.reload();
   await expect(save).toBeDisabled();
   expect(writes).toHaveLength(3);
-
-  owner = false;
-  await page.reload();
-  const proposal = page.getByRole("region", {
-    name: "Saved team access proposals",
-  });
-  const href = await proposal
+  const href = await page
     .getByRole("link", { name: "Export proposal" })
     .getAttribute("href");
   const exported = JSON.parse(decodeURIComponent(href!.split(",", 2)[1]));
@@ -215,6 +209,9 @@ test("organization owners can search teams and reconcile a stale grant edit", as
     grants: [{ team: engineers, access: "read" }],
     submitted: true,
   });
+
+  owner = false;
+  await page.reload();
   expect(writes).toHaveLength(3);
   await expect(page.getByRole("alert")).toContainText(
     "Unable to load this view",

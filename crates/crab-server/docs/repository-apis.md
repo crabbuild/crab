@@ -1023,10 +1023,11 @@ before receipt recovery; a later denial does not prove an earlier request had
 no effect.
 
 The browser checkpoints the original destination/source UUIDs and exact command
-in account-scoped session storage before HTTP. **Saved fork submission** supports
-manual recovery and export after reload or access loss. Retries never rebuild the
-command from current tips; no automatic replay occurs. Storage failure blocks a
-new request, and failed acknowledgement cleanup retains the original checkpoint.
+in account-scoped session storage before HTTP. The header's **Saved fork
+submission** panel supports manual recovery and export after reload or access
+loss. Retries never rebuild the command from current tips; no automatic replay
+occurs. Storage failure blocks a new request, and failed acknowledgement cleanup
+retains the original checkpoint.
 Unreadable records remain exportable until deliberate exact-byte discard; that
 action does not undo or disprove an earlier server-side effect.
 
@@ -1068,7 +1069,7 @@ methods, including merge commits, squash, rebase, and fast-forward. Publication
 checks both refs under leases and copies the required Git, LFS, and native Xet
 content. Squash and rebase transfer only dependencies reachable from their
 result, preserving the chosen upstream commit history. Fork pull requests can
-also receive [GitHub Actions results](checks.md#connect-github-actions) for their exact
+also receive [CI pipeline results](checks.md#connect-a-ci-pipeline) for their exact
 head through the upstream's configured connection.
 
 ## Discover and query datasets
@@ -1491,13 +1492,13 @@ requires an explicit, authorized bypass of each applicable freeze rule.
 The merge panel shows the restriction, and publication rechecks it under the
 same policy lease as ruleset changes. Branch rulesets can also
 require a pull request before an existing ref is updated, a minimum number of
-eligible approvals, code owner review, conversation resolution, named checks, and specific connected
-GitHub Actions workflows. Reviews and checks imply the pull request requirement.
+eligible approvals, code owner review, conversation resolution, named checks, and specific
+CI connections. Reviews and checks imply the pull request requirement.
 Matching rulesets and classic branch protection apply together. Crab applies
 the highest required approval count and includes every distinct required check
-and workflow. Any applicable rule can require the head to contain the current
+and connection. Any applicable rule can require the head to contain the current
 base commit or require the merge queue. Each setting requires at least one
-required check or workflow.
+required check or connection.
 
 In a repository or organization branch ruleset, **Force pushes** can allow or
 block non-fast-forward updates on matching branches. Use an active allow rule
@@ -1553,7 +1554,7 @@ organization**. Repository administrators can edit local policies. Organization
 rulesets combine with local rulesets and classic branch protection at ref
 publication, including organization Git imports. Approval counts use the
 strictest requirement. Named status checks apply across repositories.
-Individual GitHub Actions connections are configured per repository.
+CI connections are configured per repository.
 Organization rules can require the merge queue with a named status check.
 
 `GET /api/organizations/{id}/rulesets` returns `version` and `rulesets`. To
