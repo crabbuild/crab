@@ -609,22 +609,46 @@ supplies access to referenced tables.
   escaping cannot change applicability. V3 manifests must reference a known
   partition spec and their partition field IDs must match that spec, even
   when the decoded manifest comes from the dependency index.
-  A vector is limited to 32 MiB. Lineage snapshots must allocate space for
+  Lineage snapshots must allocate space for
   inherited rows, with non-overlapping file and manifest ranges. Publication
   rejects new position delete files with file sequences at or beyond the
   earliest retained lineage snapshot. Upgraded tables can retain older
   position deletes. Expired history limits proof of the original upgrade date.
+- **[Puffin files](https://iceberg.apache.org/puffin-spec/).** A deletion
+  vector is limited to 32 MiB. Publication checks the file and footer
+  signatures, flags and non-overlapping blob ranges. Each referenced
+  descriptor must name the same target, range and cardinality as its
+  manifest, use the uncompressed deletion vector type and set the
+  snapshot and sequence numbers to `-1`. A plain or single-frame LZ4 footer
+  payload is limited to 4 MiB both stored and decoded. Readers share the
+  footer for new vectors from the same file in a snapshot. Files up to
+  64 KiB need one GET. Larger files use the header, a 64 KiB tail and
+  additional ranges for missing footer bytes or vectors outside the tail.
+- **Delete migration.** The verifier reads legacy position deletes by field
+  ID, checks path and position ordering, and matches live targets by path,
+  partition spec, tuple and data sequence. When a vector and a shared
+  position file apply to the same data file, the vector must already cover
+  all applicable positions. A shared delete file may still serve other
+  targets. A retained file in a v3 child must keep its assigned first row
+  ID and all positions deleted in its parent. Moving a ref back to an
+  existing snapshot is a separate operation. The REST builder requires a
+  newly added v3 snapshot's declared parent to survive that commit.
+  Verification follows retained parent links in sequence order, keeping
+  up to 128 MiB of estimated parent evidence until the last child is
+  checked. It cannot compare expired parents or prove that an entirely
+  rewritten file preserves logical rows. Equality deletes require separate
+  value matching.
 - **Physical file checks.** For v3, including retained v2 snapshots, Crab
   checks each live data and non-vector delete file against its declarations
   across retained snapshots. Parquet footer, row group totals and
   scalar column counts must agree with the manifest. Crab rejects external
   column chunks and invalid ranges. It reads a 64 KiB tail, the file magic,
-  any missing footer bytes and the two stored lineage columns by Iceberg
-  field ID. Avro uses bounded full-file decoding. Explicit row IDs must be
+  any missing footer bytes and the lineage or position delete columns by
+  Iceberg field ID. Avro uses bounded full-file decoding. Explicit row IDs must be
   nonnegative and below the snapshot allocation ceiling. Update sequences
   must be nonnegative and no later than the file sequence. Missing and null
   values inherit as specified by [Iceberg](https://iceberg.apache.org/spec/#row-lineage).
-  The Parquet footer and each compressed or declared uncompressed lineage
+  The Parquet footer and each compressed or declared uncompressed projected
   chunk have a 32 MiB limit. Avro files have 32 MiB stored and decoded
   limits and a 100,000-record limit. Unsupported physical formats including
   ORC and unreadable encrypted files prevent v3 publication. Check existing

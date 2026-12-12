@@ -30,6 +30,11 @@ nothing about reading the corresponding data files.
   duplicate across manifests, corrupt payloads and invalid row allocations,
   then checks the Git head, schema-only change, deleted positions, unavailable
   snapshot response and idempotent restore.
+- **Upgrade shared deletes.** Run
+  `iceberg::tests::preview::positions::upgrade_and_vector_replacement_cannot_resurrect_deleted_positions`.
+  It upgrades a table with a position file shared by two targets, checks
+  both stages of conversion and rejects shifted or dropped positions
+  without advancing the branch.
 - **Exercise the browser.** Run `npm run test:browser -- iceberg-tables.e2e.ts`
   from `packages/ui`. The fixtures use real Parquet and DuckDB-WASM with mocked
   HTTP responses. Check the full-width snapshot ID, deleted rows, missing
@@ -53,7 +58,7 @@ record the revision, actual engine versions, provider and skipped cases.
 | Area | Current boundary | Required proof to expand it |
 | --- | --- | --- |
 | Creation and upgrade | V2 by default, v3 on request. Spark upgrades v2, folds a prior position delete into a new vector and reads the earlier snapshot. DuckDB checks the upgraded rows. | Upgrade tables carrying equality deletes, evolved partitions, tags and staged snapshots. Race the upgrade with a v2 writer. Reject downgrade and stale publication without moving the Git head. |
-| [Deletion vectors](https://iceberg.apache.org/spec/#deletion-vectors) | Publication checks target, uniqueness, partition field IDs and values, sequence, disjoint ranges, checksum, bitmap cardinality and positions against record counts reconciled with Parquet metadata or decoded Avro. | Verify Puffin footer descriptors and complete replacement of legacy position deletes. Exercise malformed vectors through every promotion path. Prove the upgrade boundary after history expiration. |
+| [Deletion vectors](https://iceberg.apache.org/spec/#deletion-vectors) | Publication checks target, uniqueness, partition field IDs and values, sequence, [Puffin descriptors](https://iceberg.apache.org/puffin-spec/), disjoint ranges, checksum, bitmap cardinality and positions against record counts reconciled with Parquet metadata or decoded Avro. Retained parent edges preserve prior position deletes on unchanged files. | Check rewritten targets and legacy equality deletes. Exercise malformed vectors through every promotion path. Prove the upgrade boundary after history expiration. |
 | [Row lineage](https://iceberg.apache.org/spec/#row-lineage) | Publication checks allocations, stored ID bounds, update sequences and effective ID uniqueness under each snapshot’s deletion vectors for Parquet and Avro. Spark checks stable row IDs and update sequences through MERGE and partitioned rewrites. | Check logical row preservation across files and legacy delete migration. Verify unchanged, updated, inserted and deleted IDs under both write modes, compaction, concurrent retries and rollback. |
 | Defaults and schema evolution | Spark reads initial defaults, DuckDB inserts with write defaults. Spark rewrites and aggregates nested structs, arrays, maps and decimals. The browser projects by field ID and distinguishes missing fields from stored nulls. Spark 4.0.3 has limitations on defaulted SQL writes. | Validate default types and immutability, required fields, nested lists/maps/structs, promotions and field ID reuse against Java. Test omitted values separately from explicit nulls. |
 | V3 logical types | Spark writes and reads variant. The suite includes DuckDB and Trino nanosecond values. Java and PyIceberg parse geometry, geography and unknown. The Java scan fixture checks geometry and geography as Avro WKB bytes. The pinned generic writer rejects spatial columns. | Round-trip real values across writers and readers, including time zones, precision, spatial reference systems and null-only unknown fields. Record unsupported combinations explicitly. |
@@ -68,7 +73,9 @@ record the revision, actual engine versions, provider and skipped cases.
    snapshot. The [physical reader](../../../crates/crab-server/src/iceberg/dependencies/physical.rs)
    checks Parquet counts and column ranges, decodes bounded Avro, and validates
    explicit lineage values by field ID. The [snapshot verifier](../../../crates/crab-server/src/iceberg/dependencies/lineage.rs)
-   reconciles stored IDs, inherited ranges and deleted positions. Ordinary
+   reconciles stored IDs, inherited ranges and deleted positions. The
+   [delete verifier](../../../crates/crab-server/src/iceberg/dependencies/deletes.rs)
+   checks retained files through branching and vector replacement. Ordinary
    Parquet data pages and identity preservation across snapshots still
    require independent checks. Drive malformed fixtures through registration,
    Git push and PR merge as well as REST. Check prior rows and Git heads.

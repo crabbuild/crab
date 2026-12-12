@@ -6,7 +6,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::path::Path;
 
 pub(super) fn key(bytes: &[u8], context: impl Serialize) -> serde_json::Result<[u8; 32]> {
-    let mut digest = blake3::Hasher::new_derive_key("crab/iceberg/manifest-index/v4");
+    let mut digest = blake3::Hasher::new_derive_key("crab/iceberg/manifest-index/v5");
     digest.update(blake3::hash(bytes).as_bytes());
     digest.update(&serde_json::to_vec(&context)?);
     Ok(*digest.finalize().as_bytes())

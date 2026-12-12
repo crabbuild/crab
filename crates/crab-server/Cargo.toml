@@ -58,6 +58,7 @@ rand = "0.9"
 regex = "1.12.3"
 regex-syntax = "0.8.10"
 pulldown-cmark = { version = "0.13.6", default-features = false }
+lz4_flex = "=0.14.2"
 parquet = { version = "=59.3.1", default-features = false, features = ["json", "snap", "lz4", "zstd", "brotli", "flate2-rust_backend"] }
 openidconnect = { version = "4.0.1", default-features = false, features = ["reqwest", "rustls-tls"] }
 object_store = { workspace = true }

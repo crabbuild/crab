@@ -104,7 +104,38 @@ async fn browser_rows_follow_the_pinned_manifest_and_refuse_delete_files() {
     h.close().await;
 }
 
-fn vector_manifest(target: &str, location: &str, size: i64) -> Vec<u8> {
+mod positions;
+
+fn vector_bytes(target: &str, position: u32) -> Vec<u8> {
+    let mut blob = vec![0xd1, 0xd3, 0x39, 0x64];
+    blob.extend_from_slice(&1_u64.to_le_bytes());
+    blob.extend_from_slice(&0_u32.to_le_bytes());
+    roaring::RoaringBitmap::from_iter([position])
+        .serialize_into(&mut blob)
+        .unwrap();
+    let mut crc = flate2::Crc::new();
+    crc.update(&blob);
+    let mut puffin = b"PFA1".to_vec();
+    puffin.extend_from_slice(&(blob.len() as u32).to_be_bytes());
+    puffin.extend(blob);
+    puffin.extend_from_slice(&crc.sum().to_be_bytes());
+    let metadata = serde_json::to_vec(&json!({"blobs":[{
+        "type":"deletion-vector-v1","fields":[2147483645],"snapshot-id":-1,
+        "sequence-number":-1,"offset":4,"length":puffin.len()-4,
+        "properties":{"referenced-data-file":target,"cardinality":"1"}
+    }]}))
+    .unwrap();
+    puffin.extend_from_slice(b"PFA1");
+    puffin.extend_from_slice(&metadata);
+    puffin.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
+    puffin.extend_from_slice(&[0; 4]);
+    puffin.extend_from_slice(b"PFA1");
+    puffin
+}
+
+fn vector_manifest(target: &str, location: &str, puffin: &[u8]) -> Vec<u8> {
+    let size = puffin.len() as i64;
+    let length = i64::from(u32::from_be_bytes(puffin[4..8].try_into().unwrap())) + 8;
     let schema = Schema::parse_str(
         r#"{
         "type":"record","name":"manifest_entry","fields":[
@@ -139,7 +170,7 @@ fn vector_manifest(target: &str, location: &str, size: i64) -> Vec<u8> {
                     ("file_size_in_bytes", Avro::Long(size)),
                     ("referenced_data_file", Avro::String(target.into())),
                     ("content_offset", Avro::Long(4)),
-                    ("content_size_in_bytes", Avro::Long(size - 4)),
+                    ("content_size_in_bytes", Avro::Long(length)),
                 ]),
             ),
         ]))
@@ -195,28 +226,22 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
         (&updated, 1, 0, updated_bytes.len() as i64),
     ]);
     let moved_entry = (moved.as_str(), moved_bytes.len() as i64, 0);
-    let mut blob = vec![0xd1, 0xd3, 0x39, 0x64];
-    blob.extend_from_slice(&1_u64.to_le_bytes());
-    blob.extend_from_slice(&0_u32.to_le_bytes());
-    roaring::RoaringBitmap::from_iter([0])
-        .serialize_into(&mut blob)
-        .unwrap();
-    let mut crc = flate2::Crc::new();
-    crc.update(&blob);
-    let mut puffin = b"PFA1".to_vec();
-    puffin.extend_from_slice(&(blob.len() as u32).to_be_bytes());
-    puffin.extend(blob);
-    puffin.extend_from_slice(&crc.sum().to_be_bytes());
+    let puffin = vector_bytes(&data, 0);
     let deletes = format!("{root}/data/deletes.puffin");
-    let vector = vector_manifest(&data, &deletes, puffin.len() as i64);
-    let aliased = vector_manifest(&updated, &deletes, puffin.len() as i64);
+    let vector = vector_manifest(&data, &deletes, &puffin);
+    let aliased = vector_manifest(&updated, &deletes, &puffin);
     let alias_path = format!("{root}/metadata/alias.avro");
     let alias_entry = (alias_path.as_str(), aliased.len() as i64, 1);
+    let mismatch = format!("{root}/data/mismatch.puffin");
+    let mismatched = vector_bytes(&updated, 0);
+    let mismatch_path = format!("{root}/metadata/mismatch.avro");
+    let mismatch_bytes = vector_manifest(&data, &mismatch, &mismatched);
+    let mismatch_entry = (mismatch_path.as_str(), mismatch_bytes.len() as i64, 1);
     let corrupt = format!("{root}/data/corrupt.puffin");
     let mut damaged = puffin.clone();
     damaged[10] ^= 1;
     let bad_path = format!("{root}/metadata/bad.avro");
-    let bad = vector_manifest(&data, &corrupt, damaged.len() as i64);
+    let bad = vector_manifest(&data, &corrupt, &damaged);
     let bad_entry = (bad_path.as_str(), bad.len() as i64, 1);
     let first = format!("{root}/metadata/dv1.avro");
     let second = format!("{root}/metadata/dv2.avro");
@@ -233,6 +258,8 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
         (&miscounted_manifest, wrong),
         (&manifest, entries),
         (&deletes, puffin),
+        (&mismatch, mismatched),
+        (&mismatch_path, mismatch_bytes),
         (&corrupt, damaged),
         (&bad_path, bad),
         (&first, vector.clone()),
@@ -249,6 +276,11 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
         (2, vec![dv], StatusCode::BAD_REQUEST),
         (3, vec![data_entry, dv, duplicate], StatusCode::BAD_REQUEST),
         (6, vec![data_entry, bad_entry], StatusCode::BAD_REQUEST),
+        (
+            16,
+            vec![data_entry, mismatch_entry],
+            StatusCode::BAD_REQUEST,
+        ),
         (7, vec![data_entry, dv], StatusCode::BAD_REQUEST),
         (8, vec![data_entry, dv], StatusCode::BAD_REQUEST),
         (9, vec![wrong_count], StatusCode::BAD_REQUEST),
@@ -328,6 +360,7 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
                         11 => "Duplicate live Iceberg row ID",
                         14 => "Unknown Iceberg partition spec ID",
                         15 => "Overlapping deletion vector ranges",
+                        16 => "Puffin deletion vector disagrees with manifest",
                         _ => "deletion vector",
                     }),
                 "{answer}"
@@ -508,6 +541,10 @@ fn manifest_list(
 }
 
 fn manifest_bytes(entries: &[(&str, i32, i32, i64)]) -> Vec<u8> {
+    manifest_records(entries, 1)
+}
+
+fn manifest_records(entries: &[(&str, i32, i32, i64)], rows: i64) -> Vec<u8> {
     let schema = Schema::parse_str(
         r#"{
         "type":"record","name":"manifest_entry","fields":[
@@ -536,7 +573,7 @@ fn manifest_bytes(entries: &[(&str, i32, i32, i64)]) -> Vec<u8> {
                         ("file_path", Avro::String((*path).to_owned())),
                         ("file_format", Avro::String("PARQUET".to_owned())),
                         ("partition", Avro::Record(Vec::new())),
-                        ("record_count", Avro::Long(1)),
+                        ("record_count", Avro::Long(rows)),
                         ("file_size_in_bytes", Avro::Long(*size)),
                     ]),
                 ),

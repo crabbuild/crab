@@ -293,6 +293,20 @@ impl Builder {
         if !self.changed {
             return Ok(None);
         }
+        // Publication reconciles v3 deletes with the actual parent. A
+        // newly submitted edge must still be provable after all updates.
+        for snapshot in &self.added {
+            if snapshot.first_row_id.is_some()
+                && let Some(parent) = snapshot.parent_snapshot_id
+                && !self
+                    .metadata
+                    .snapshots
+                    .iter()
+                    .any(|s| s.snapshot_id == parent)
+            {
+                return Err(invalid("New v3 snapshot requires its retained parent"));
+            }
+        }
         self.prune_snapshot_log();
         self.metadata.last_updated_ms = self.last_updated.unwrap_or(self.now_ms);
         Ok(Some(Built {

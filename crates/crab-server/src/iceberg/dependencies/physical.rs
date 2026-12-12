@@ -1,5 +1,5 @@
-//! Physical evidence for v3 publication. Read the footer and lineage columns,
-//! never ordinary Parquet column data outside the initial tail read.
+//! Project lineage and position delete columns by Iceberg field ID.
+//! Ordinary Parquet data outside the initial tail stays in storage.
 
 use std::{ops::Range, sync::Arc};
 
@@ -9,9 +9,9 @@ use crab_metadata::iceberg_avro::{self, ParseResult};
 use crab_storage::Store;
 use object_store::path::Path;
 use parquet::{
-    basic::Type,
+    basic::{ConvertedType, Type},
     column::reader::ColumnReaderImpl,
-    data_type::Int64Type,
+    data_type::{ByteArrayType, Int64Type},
     file::{
         metadata::{ColumnChunkMetaData, ParquetMetaDataReader},
         serialized_reader::SerializedPageReader,
@@ -21,10 +21,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{CatalogError, invalid, lineage::Rows, load_error};
 
+const FILE_PATH: i32 = 2147483546;
+const POSITION: i32 = 2147483545;
 const ROW_ID: i32 = 2147483540;
 const UPDATED: i32 = 2147483539;
 const LIMIT: u64 = 32 << 20;
-const TAIL: u64 = 64 << 10;
+pub(super) const TAIL: u64 = 64 << 10;
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(super) enum Format {
@@ -51,8 +53,34 @@ struct Chunk {
     column: ColumnChunkMetaData,
     range: Range<u64>,
     rows: usize,
-    maximum: i64,
-    row_offset: Option<u64>,
+}
+
+struct Group {
+    offset: u64,
+    columns: [Option<Chunk>; 2],
+}
+
+pub(super) async fn read(
+    store: &Store,
+    path: &Path,
+    location: &str,
+    size: u64,
+    range: Range<u64>,
+) -> Result<Bytes, CatalogError> {
+    let len = range.end - range.start;
+    let bytes = if range == (0..size) {
+        store
+            .get_with_etag_bounded(path, size)
+            .await
+            .map(|(bytes, _)| bytes)
+    } else {
+        store.range_get(path, range).await
+    }
+    .map_err(|e| load_error(location, e))?;
+    if bytes.len() as u64 != len {
+        return Err(invalid(location, "Truncated Iceberg file"));
+    }
+    Ok(bytes)
 }
 
 pub(super) async fn verify(
@@ -63,22 +91,7 @@ pub(super) async fn verify(
     upper: i64,
     mut lineage: Rows,
 ) -> Result<Rows, CatalogError> {
-    let read = |range: Range<u64>| async move {
-        let len = range.end - range.start;
-        let bytes = if range == (0..claim.size) {
-            store
-                .get_with_etag_bounded(path, claim.size)
-                .await
-                .map(|(bytes, _)| bytes)
-        } else {
-            store.range_get(path, range).await
-        }
-        .map_err(|e| load_error(location, e))?;
-        if bytes.len() as u64 != len {
-            return Err(invalid(location, "Truncated Iceberg file"));
-        }
-        Ok(bytes)
-    };
+    let read = |range| read(store, path, location, claim.size, range);
     if claim.format == Format::Avro {
         if claim.size == 0 || claim.size > LIMIT {
             return Err(invalid(location, "Invalid or oversized v3 Avro file"));
@@ -87,10 +100,16 @@ pub(super) async fn verify(
         return decode(location, move || {
             let mut rows = 0;
             iceberg_avro::visit_with_schema(&bytes, LIMIT as usize, |schema, value| {
-                if claim.content == 0
-                    && let Some(id) = validate_avro_row(schema, value, upper, claim.file_sequence)?
-                {
-                    lineage.record(rows, id)?;
+                match claim.content {
+                    0 => {
+                        if let Some(id) =
+                            validate_avro_row(schema, value, upper, claim.file_sequence)?
+                        {
+                            lineage.record(rows, id)?;
+                        }
+                    }
+                    1 => avro_delete(schema, value, &mut lineage)?,
+                    _ => {}
                 }
                 rows += 1;
                 Ok(())
@@ -130,16 +149,130 @@ pub(super) async fn verify(
     } else {
         tail.slice((offset - start) as usize..end)
     };
-    let chunks = decode(location, move || inspect(&footer, offset, claim, upper)).await?;
-    for chunk in chunks {
-        let bytes = if chunk.range.start >= start {
-            tail.slice((chunk.range.start - start) as usize..(chunk.range.end - start) as usize)
+    let groups = decode(location, move || inspect(&footer, offset, claim)).await?;
+    let chunk_bytes = |chunk: &Chunk| {
+        let range = chunk.range.clone();
+        let tail = &tail;
+        async move {
+            if range.start >= start {
+                Ok(tail.slice((range.start - start) as usize..(range.end - start) as usize))
+            } else {
+                read(range).await
+            }
+        }
+    };
+    for group in groups {
+        if claim.content == 1 {
+            let [Some(paths), Some(positions)] = group.columns else {
+                return Err(invalid(location, "Missing Parquet position delete columns"));
+            };
+            let names = chunk_bytes(&paths).await?;
+            let offsets = chunk_bytes(&positions).await?;
+            lineage = decode(location, move || {
+                parquet_deletes(paths, names, positions, offsets, lineage)
+            })
+            .await?;
         } else {
-            read(chunk.range.clone()).await?
-        };
-        lineage = decode(location, move || validate_column(bytes, chunk, lineage)).await?;
+            for (index, column) in group.columns.into_iter().enumerate() {
+                let Some(chunk) = column else {
+                    continue;
+                };
+                let bytes = chunk_bytes(&chunk).await?;
+                let maximum = if index == 0 {
+                    upper - 1
+                } else {
+                    claim.file_sequence
+                };
+                let row_offset = (index == 0).then_some(group.offset);
+                lineage = decode(location, move || {
+                    validate_column(bytes, chunk, maximum, row_offset, lineage)
+                })
+                .await?;
+            }
+        }
     }
     Ok(lineage)
+}
+
+fn avro_delete(schema: &Schema, row: Value, lineage: &mut Rows) -> ParseResult<()> {
+    let (Schema::Record(record), Value::Record(values)) = (schema, row) else {
+        return Err("Expected an Avro position delete record".into());
+    };
+    let mut path = None;
+    let mut position = None;
+    for (field, (_, value)) in record.fields.iter().zip(values) {
+        let id = field
+            .custom_attributes
+            .get("field-id")
+            .and_then(|id| id.as_i64());
+        if id == Some(i64::from(FILE_PATH)) && path.is_none() {
+            let Value::String(target) = value else {
+                return Err("Invalid Avro position delete path".into());
+            };
+            path = Some(target);
+        } else if id == Some(i64::from(POSITION)) && position.is_none() {
+            let Value::Long(pos) = value else {
+                return Err("Invalid Avro position delete offset".into());
+            };
+            position = Some(pos);
+        } else if id == Some(i64::from(FILE_PATH)) || id == Some(i64::from(POSITION)) {
+            return Err("Duplicate Avro position delete field".into());
+        }
+    }
+    lineage.positions.add(
+        &path.ok_or("Missing Avro position delete path")?,
+        position.ok_or("Missing Avro position delete offset")?,
+    )
+}
+
+fn parquet_deletes(
+    paths: Chunk,
+    names: Bytes,
+    positions: Chunk,
+    offsets: Bytes,
+    mut lineage: Rows,
+) -> ParseResult<Rows> {
+    let mut remaining = paths.rows;
+    let mut paths = ColumnReaderImpl::<ByteArrayType>::new(
+        paths.column.column_descr_ptr(),
+        Box::new(SerializedPageReader::new(
+            Arc::new(names),
+            &paths.column,
+            paths.rows,
+            None,
+        )?),
+    );
+    let mut positions = ColumnReaderImpl::<Int64Type>::new(
+        positions.column.column_descr_ptr(),
+        Box::new(SerializedPageReader::new(
+            Arc::new(offsets),
+            &positions.column,
+            positions.rows,
+            None,
+        )?),
+    );
+    let mut targets = Vec::new();
+    let mut values = Vec::new();
+    loop {
+        targets.clear();
+        values.clear();
+        let (count, _, _) = paths.read_records(4096, None, None, &mut targets)?;
+        let (other, _, _) = positions.read_records(4096, None, None, &mut values)?;
+        if count != other || targets.len() != count || values.len() != count || count > remaining {
+            return Err("Invalid Parquet position delete column lengths".into());
+        }
+        if count == 0 {
+            return if remaining == 0 {
+                Ok(lineage)
+            } else {
+                Err("Truncated Parquet position deletes".into())
+            };
+        }
+        for (path, &position) in targets.iter().zip(&values) {
+            lineage.positions.add(path.as_utf8()?, position)?;
+        }
+        remaining -= count;
+    }
 }
 
 fn validate_avro_row(
@@ -186,7 +319,7 @@ fn validate_avro_row(
     Ok(row_id)
 }
 
-async fn decode<T: Send + 'static>(
+pub(super) async fn decode<T: Send + 'static>(
     location: &str,
     work: impl FnOnce() -> ParseResult<T> + Send + 'static,
 ) -> Result<T, CatalogError> {
@@ -199,17 +332,17 @@ async fn decode<T: Send + 'static>(
         .map_err(|error| invalid(location, &format!("Invalid Iceberg file: {error}")))
 }
 
-fn inspect(footer: &[u8], offset: u64, claim: Claim, upper: i64) -> ParseResult<Vec<Chunk>> {
+fn inspect(footer: &[u8], offset: u64, claim: Claim) -> ParseResult<Vec<Group>> {
     let metadata = ParquetMetaDataReader::decode_metadata(footer)?;
     let file = metadata.file_metadata();
     let mut rows = 0_u64;
-    let mut chunks = Vec::new();
+    let mut groups = Vec::new();
     for group in metadata.row_groups() {
         let count = u64::try_from(group.num_rows())?;
         rows = rows
             .checked_add(count)
             .ok_or("Parquet row count overflow")?;
-        let mut seen = [false; 2];
+        let mut columns = [None, None];
         for column in group.columns() {
             // byte_range asserts on negative offsets, so validate untrusted
             // footer values before constructing a page reader.
@@ -234,22 +367,27 @@ fn inspect(footer: &[u8], offset: u64, claim: Claim, upper: i64) -> ParseResult<
                 return Err("Parquet column count or length disagrees with row group".into());
             }
             let info = desc.self_type().get_basic_info();
-            if claim.content != 0 || !info.has_id() {
+            if !info.has_id() {
                 continue;
             }
-            let (index, maximum) = match info.id() {
-                ROW_ID => (0, upper - 1),
-                UPDATED => (1, claim.file_sequence),
+            let (index, expected) = match (claim.content, info.id()) {
+                (0, ROW_ID) => (0, Type::INT64),
+                (0, UPDATED) | (1, POSITION) => (1, Type::INT64),
+                (1, FILE_PATH) => (0, Type::BYTE_ARRAY),
                 _ => continue,
             };
-            if std::mem::replace(&mut seen[index], true)
+            if columns[index].is_some()
                 || desc.path().parts().len() != 1
                 || desc.max_rep_level() != 0
-                || desc.physical_type() != Type::INT64
+                || desc.physical_type() != expected
+                || (claim.content == 1 && desc.max_def_level() != 0)
+                || (expected == Type::BYTE_ARRAY && desc.converted_type() != ConvertedType::UTF8)
                 || end - start > LIMIT
                 || u64::try_from(column.uncompressed_size())? > LIMIT
             {
-                return Err("Invalid or oversized Parquet lineage column".into());
+                return Err(
+                    "Invalid or oversized Parquet lineage or position delete column".into(),
+                );
             }
             // The reader receives just this chunk, with its dictionary (if any)
             // at byte zero. Preserve the relative offset of the first data page.
@@ -259,22 +397,32 @@ fn inspect(footer: &[u8], offset: u64, claim: Claim, upper: i64) -> ParseResult<
                 .set_dictionary_page_offset(dictionary.map(|_| 0))
                 .set_data_page_offset(data - start as i64)
                 .build()?;
-            chunks.push(Chunk {
+            columns[index] = Some(Chunk {
                 column,
                 range: start..end,
                 rows: usize::try_from(count)?,
-                maximum,
-                row_offset: (index == 0).then_some(rows - count),
+            });
+        }
+        if claim.content == 1 || columns.iter().any(Option::is_some) {
+            groups.push(Group {
+                offset: rows - count,
+                columns,
             });
         }
     }
     if rows != claim.rows || i64::try_from(rows)? != file.num_rows() {
         return Err("Parquet record count differs from manifest or row groups".into());
     }
-    Ok(chunks)
+    Ok(groups)
 }
 
-fn validate_column(bytes: Bytes, chunk: Chunk, mut lineage: Rows) -> ParseResult<Rows> {
+fn validate_column(
+    bytes: Bytes,
+    chunk: Chunk,
+    maximum: i64,
+    row_offset: Option<u64>,
+    mut lineage: Rows,
+) -> ParseResult<Rows> {
     let pages = SerializedPageReader::new(Arc::new(bytes), &chunk.column, chunk.rows, None)?;
     let mut reader =
         ColumnReaderImpl::<Int64Type>::new(chunk.column.column_descr_ptr(), Box::new(pages));
@@ -290,13 +438,10 @@ fn validate_column(bytes: Bytes, chunk: Chunk, mut lineage: Rows) -> ParseResult
             .checked_sub(rows)
             .ok_or("Excess Parquet lineage rows")?;
         // Nulls inherit from the manifest. Only explicit values are decoded.
-        if values
-            .iter()
-            .any(|&value| value < 0 || value > chunk.maximum)
-        {
+        if values.iter().any(|&value| value < 0 || value > maximum) {
             return Err("Parquet lineage value exceeds row allocation or file sequence".into());
         }
-        if let Some(first) = chunk.row_offset {
+        if let Some(first) = row_offset {
             // Definition levels retain null positions. Dense values alone
             // would shift a stored ID onto the wrong deletion-vector bit.
             let mut ids = values.iter();

@@ -1,5 +1,7 @@
+mod deletes;
 mod lineage;
 mod physical;
+mod puffin;
 
 use std::collections::BTreeMap;
 
@@ -33,7 +35,7 @@ struct References {
     claims: BTreeMap<String, physical::Claim>,
     preview_blocked: bool,
     manifests: BTreeMap<String, Manifest>,
-    data: BTreeMap<String, DataFile>,
+    records: BTreeMap<String, DataFile>,
     vectors: BTreeMap<String, (DataFile, Vector)>,
     inherited_rows: i64,
     partition_fields: Option<BTreeMap<String, i32>>,
@@ -44,16 +46,15 @@ struct VerifiedManifest {
     references: References,
 }
 
-// Read shared manifests once, but never use a different snapshot's files to
-// resolve deletes. A replacement vector is independent of earlier snapshots.
-fn check_snapshot(
+// Resolve delete applicability inside each snapshot before checking
+// whether its replacement vectors preserve the parent's deleted rows.
+fn check_snapshot<'a>(
     snapshot: &super::metadata::Snapshot,
     paths: &BTreeMap<String, Manifest>,
-    index: &BTreeMap<String, VerifiedManifest>,
+    index: &'a BTreeMap<String, VerifiedManifest>,
     upper: i64,
-) -> Result<BTreeMap<String, lineage::File>, CatalogError> {
+) -> Result<BTreeMap<String, lineage::File<'a>>, CatalogError> {
     let mut files = BTreeMap::new();
-    let mut data = BTreeMap::new();
     let mut vectors = BTreeMap::new();
     let mut ranges = Vec::new();
     for (path, descriptor) in paths {
@@ -74,32 +75,30 @@ fn check_snapshot(
         }
         for (location, &claim) in &entries.claims {
             let mut first = None;
-            if let Some(record) = entries.data.get(location) {
-                if data.insert(location, record).is_some() {
-                    return Err(invalid(location, "Duplicate live data file"));
-                }
-                if snapshot.first_row_id.is_some() && record.rows > 0 {
-                    let start = match record.start {
-                        Start::Explicit(base) => base,
-                        Start::Inherited(offset) => descriptor
-                            .first_row
-                            .ok_or_else(|| {
-                                invalid(path, "Data manifest is missing its first row ID")
-                            })?
-                            .checked_add(offset)
-                            .ok_or_else(|| invalid(path, "Invalid manifest row allocation"))?,
-                    };
-                    let end = start
-                        .checked_add(record.rows as i64)
-                        .filter(|end| *end <= upper)
-                        .ok_or_else(|| {
-                            invalid(location, "Data file exceeds snapshot row allocation")
-                        })?;
-                    ranges.push((start, end));
-                    first = Some(start as u64);
-                }
+            let record = entries
+                .records
+                .get(location)
+                .ok_or_else(|| invalid(location, "Missing Iceberg file declaration"))?;
+            if claim.content == 0 && snapshot.first_row_id.is_some() && record.rows > 0 {
+                let start = match record.start {
+                    Start::Explicit(base) => base,
+                    Start::Inherited(offset) => descriptor
+                        .first_row
+                        .ok_or_else(|| invalid(path, "Data manifest is missing its first row ID"))?
+                        .checked_add(offset)
+                        .ok_or_else(|| invalid(path, "Invalid manifest row allocation"))?,
+                };
+                let end = start
+                    .checked_add(record.rows as i64)
+                    .filter(|end| *end <= upper)
+                    .ok_or_else(|| {
+                        invalid(location, "Data file exceeds snapshot row allocation")
+                    })?;
+                ranges.push((start, end));
+                first = Some(start as u64);
             }
             let input = lineage::File {
+                record,
                 claim,
                 first,
                 vector: None,
@@ -125,18 +124,15 @@ fn check_snapshot(
     }
     let mut blobs = Vec::new();
     for (target, (delete, vector)) in vectors {
-        let Some(file) = data.get(target) else {
+        let Some(file) = files.get_mut(target).filter(|f| f.claim.content == 0) else {
             return Err(invalid(
                 target,
                 "A deletion vector targets a file outside its snapshot",
             ));
         };
-        applicable(file, delete, vector)?;
+        applicable(file.record, delete, vector)?;
         blobs.push((&vector.location, vector.range.start, vector.range.end));
-        files
-            .get_mut(target)
-            .ok_or_else(|| invalid(target, "Missing deletion vector target"))?
-            .vector = Some(vector.clone());
+        file.vector = Some(vector.clone());
     }
     // A Puffin file can hold many independent blobs, each for one target.
     blobs.sort_unstable();
@@ -181,7 +177,16 @@ pub(super) async fn verify(
         .filter(|snapshot| snapshot.first_row_id.is_some())
         .map(|snapshot| snapshot.sequence_number)
         .min();
-    for snapshot in &metadata.snapshots {
+    let mut snapshots: Vec<_> = metadata.snapshots.iter().collect();
+    let mut history = if vectors {
+        deletes::History::new(&snapshots)?
+    } else {
+        deletes::History::default()
+    };
+    if vectors {
+        snapshots.sort_by_key(|snapshot| snapshot.sequence_number);
+    }
+    for snapshot in snapshots {
         let location = &snapshot.manifest_list;
         let paths = indexed(
             layout.store(),
@@ -280,8 +285,9 @@ pub(super) async fn verify(
             };
             let live = check_snapshot(snapshot, &paths, &index, upper)?;
             verified
-                .check(repository, layout, &root, live, upper)
+                .check(repository, layout, &root, &live, upper)
                 .await?;
+            history.observe(snapshot, &live, &verified, &root)?;
         }
     }
     drop(index);
@@ -305,7 +311,7 @@ pub(super) async fn verify(
     }
 
     // A complete bounded GET proves the size as well as the contents.
-    // Retain the independent inventory check for partial reads and vectors.
+    // Retain the independent inventory check for partial reads.
     files.retain(|location, _| !verified.read_whole(location));
     inventory(repository, layout, metadata, &root, files).await
 }
@@ -440,6 +446,7 @@ enum Start {
 
 #[derive(Serialize, Deserialize)]
 struct DataFile {
+    target: Option<String>,
     start: Start,
     rows: u64,
     size: u64,
@@ -455,6 +462,7 @@ pub(super) struct PreviewFile {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Vector {
     location: String,
+    file_size: u64,
     range: std::ops::Range<u64>,
     pub(super) cardinality: u64,
 }
@@ -548,7 +556,7 @@ pub(super) async fn preview_files(
                 "The snapshot has legacy delete files or data outside the supported Parquet format",
             ));
         }
-        for (path, data) in entries.data {
+        for (path, data) in entries.records {
             if files.insert(path, data).is_some() {
                 return Err(super::preview::unsupported(
                     "The snapshot references a data file more than once",
@@ -610,6 +618,14 @@ fn key(
     root: &str,
     location: &str,
 ) -> Result<object_store::path::Path, CatalogError> {
+    validate_location(root, location)?;
+    let key = tree::storage_key(repository, location)
+        .filter(|key| key.len() <= 1024)
+        .ok_or_else(|| invalid(location, "Invalid Iceberg storage key"))?;
+    Ok(layout.table_path(&key))
+}
+
+fn validate_location(root: &str, location: &str) -> Result<(), CatalogError> {
     let relative = location
         .strip_prefix(root)
         .and_then(|value| value.strip_prefix('/'));
@@ -623,10 +639,7 @@ fn key(
             "Iceberg file is outside the table's storage",
         ));
     }
-    let key = tree::storage_key(repository, location)
-        .filter(|key| key.len() <= 1024)
-        .ok_or_else(|| invalid(location, "Invalid Iceberg storage key"))?;
-    Ok(layout.table_path(&key))
+    Ok(())
 }
 
 pub(super) async fn read(
@@ -992,7 +1005,17 @@ fn reference(
                     return Err("Incomplete Iceberg partition tuple".into());
                 }
             }
+            let target = if content == 1 && !is_vector {
+                match optional(file.get("referenced_data_file")) {
+                    None => None,
+                    Some(Value::String(target)) => Some(target.clone()),
+                    _ => return Err("Invalid Iceberg position delete target".into()),
+                }
+            } else {
+                None
+            };
             let data = DataFile {
+                target,
                 start,
                 size,
                 rows,
@@ -1007,6 +1030,7 @@ fn reference(
                 let (target, range) = deletion_vector(&file)?;
                 let vector = Vector {
                     location: path.clone(),
+                    file_size: size,
                     range,
                     cardinality: rows,
                 };
@@ -1019,13 +1043,11 @@ fn reference(
                         "Two deletion vectors in a manifest target the same data file".into(),
                     );
                 }
-            } else if content == 0 {
-                references.preview_blocked |= !is_parquet;
-                if references.data.insert(path.clone(), data).is_some() {
-                    return Err("Repeated Iceberg data file".into());
-                }
             } else {
-                references.preview_blocked = true;
+                references.preview_blocked |= content != 0 || !is_parquet;
+                if references.records.insert(path.clone(), data).is_some() {
+                    return Err("Repeated Iceberg content file".into());
+                }
             }
             Ok(Some((path, size)))
         }
@@ -1143,6 +1165,7 @@ mod tests {
     #[test]
     fn vector_applicability_includes_spec_partition_sequence_and_cardinality() {
         let file = |spec_id, part, sequence, rows| DataFile {
+            target: None,
             start: Start::Inherited(0),
             size: 1,
             sequence,
@@ -1164,6 +1187,7 @@ mod tests {
             let delete = file(spec, partition, sequence, cardinality);
             let vector = Vector {
                 location: "vector.puffin".to_owned(),
+                file_size: 8,
                 range: 4..8,
                 cardinality,
             };
