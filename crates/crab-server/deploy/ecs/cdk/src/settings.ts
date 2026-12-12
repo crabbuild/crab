@@ -105,6 +105,13 @@ export function deploymentUrls(hostname: unknown) {
   };
 }
 
+export function privateEcrImage(image: string) {
+  const match = /^(\d{12})\.dkr\.ecr\.([a-z0-9-]+)\.amazonaws\.com(?:\.cn)?\/(.+)@(sha256:[0-9a-f]{64})$/.exec(image);
+  if (!match) return undefined;
+  const [, account, region, repository, digest] = match;
+  return { account, region, repository, digest };
+}
+
 export function httpsUrl(value: unknown, name: string, allowQuery = false): string {
   const url = typeof value === "string" && /^https:\/\/[^\s\u0000-\u001f\u007f]+$/.test(value) ? URL.parse(value) : null;
   if (typeof value !== "string" || !url || url.username || url.password || url.hash || (!allowQuery && url.search)) {

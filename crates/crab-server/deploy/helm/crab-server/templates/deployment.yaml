@@ -204,15 +204,7 @@ spec:
                     {{- end }}
                     - key: {{ .Values.secrets.stateKeyKey }}
                       path: state-key
-              - secret:
-                  name: {{ required "cells.existingSecret is required" .Values.cells.existingSecret }}
-                  items:
-                    - key: {{ .Values.cells.certificateKey }}
-                      path: peer/tls.crt
-                    - key: {{ .Values.cells.privateKeyKey }}
-                      path: peer/tls.key
-                    - key: {{ .Values.cells.caKey }}
-                      path: peer/ca.crt
+              {{- include "crab-server.peerSecretProjection" . | nindent 14 }}
         - name: scratch
           emptyDir:
             sizeLimit: {{ .Values.scratch.sizeBytes | int64 | quote }}

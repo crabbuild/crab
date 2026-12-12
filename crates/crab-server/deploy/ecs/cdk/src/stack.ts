@@ -26,7 +26,7 @@ import {
   aws_secretsmanager as secretsmanager,
 } from "aws-cdk-lib";
 import { Construct } from "constructs";
-import { deploymentUrls, requireLocalArn, type Deployment } from "./settings";
+import { deploymentUrls, privateEcrImage, requireLocalArn, type Deployment } from "./settings";
 import { deploymentState } from "./state";
 import { attachAlbAlarms } from "./alarms";
 
@@ -97,17 +97,21 @@ export class CrabServerStack extends Stack {
     const importSecret = (id: string, arn: string, kmsKeyArn?: string) => {
       requireLocalArn(arn, this.account, this.region);
       if (kmsKeyArn) requireLocalArn(kmsKeyArn, this.account, this.region);
-      return ecs.Secret.fromSecretsManager(secretsmanager.Secret.fromSecretAttributes(this, id, {
+      const secret = secretsmanager.Secret.fromSecretAttributes(this, id, {
         secretCompleteArn: arn,
         encryptionKey: kmsKeyArn ? kms.Key.fromKeyArn(this, `${id}Key`, kmsKeyArn) : undefined,
-      }));
+      });
+      // ECS reads secrets at task start. Pinning a version updates the task
+      // definition on rotation and leaves a same-version deploy idempotent.
+      const version = new CfnParameter(this, `${id}Version`, { type: "String" });
+      return ecs.Secret.fromSecretsManagerVersion(secret, { versionId: version.valueAsString });
     };
     if (identity.provider !== "cognito" && identity.clientSecret) {
-      identityMaterials.CRAB_IDENTITY_CLIENT_SECRET = importSecret("IdentityClientSecret", identity.clientSecret.arn, identity.clientSecret.kmsKeyArn);
+      identityMaterials.CRAB_IDENTITY_CLIENT_SECRET = importSecret("OAuthCredential", identity.clientSecret.arn, identity.clientSecret.kmsKeyArn);
       authConfig.push(`client_secret_file = "${scratch}/identity-client-secret"`);
     }
     if (identity.provider === "oidc" && identity.scimToken) {
-      identityMaterials.CRAB_SCIM_TOKEN = importSecret("ScimToken", identity.scimToken.arn, identity.scimToken.kmsKeyArn);
+      identityMaterials.CRAB_SCIM_TOKEN = importSecret("ScimCredential", identity.scimToken.arn, identity.scimToken.kmsKeyArn);
       authConfig.push(`scim_token_file = "${scratch}/scim-token"`);
     }
     const organization = identity.provider === "cognito" ? undefined : identity.organization;
@@ -146,10 +150,10 @@ export class CrabServerStack extends Stack {
       actions: ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload"],
       resources: [bucket.arnForObjects(`${repositoryPrefix}/*`)],
     }));
-    const privateEcr = /^(\d{12})\.dkr\.ecr\.([a-z0-9-]+)\.amazonaws\.com(?:\.cn)?\/(.+)@(sha256:[0-9a-f]{64})$/.exec(image);
+    const privateEcr = privateEcrImage(image);
     let containerImage: ecs.ContainerImage = ecs.ContainerImage.fromRegistry(image);
     if (privateEcr) {
-      const [, account, region, repository, digest] = privateEcr;
+      const { account, region, repository, digest } = privateEcr;
       if (account !== this.account || region !== this.region) {
         throw new Error("Use a private ECR image in the deployment account and region.");
       }

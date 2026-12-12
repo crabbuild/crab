@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -38,11 +39,18 @@ function issuer(identity: EksIdentity) {
   return identity.provider === "github" ? "https://github.com" : identity.issuer;
 }
 
-export function helmValues(settings: Deployment & { identity: EksIdentity }, region: string, outputs: Outputs) {
+export function helmValues(
+  settings: Deployment & { identity: EksIdentity }, region: string, outputs: Outputs,
+  providerVersions: ReadonlyArray<readonly [arn: string, version: string]> = [],
+) {
   const { identity } = settings;
   const [repository, digest] = settings.image.split("@");
   return {
     fullnameOverride: workload.service,
+    // Crab reads credentials at startup. Version IDs trigger a rollout without
+    // making any credential values part of the pod template or Helm history.
+    rolloutToken: providerVersions.length
+      ? createHash("sha256").update(JSON.stringify(providerVersions)).digest("hex") : undefined,
     image: { repository, digest },
     config: {
       storageUrl: `s3://${outputs.RepositoryBucket}/${workload.prefix}`,
@@ -127,18 +135,26 @@ export async function deployEksWorkload(settings: Deployment, region: string, aw
     }
 
     const readSecret = (arn: string) => {
-      const { SecretString } = aws<{ SecretString?: string }>("secretsmanager", "get-secret-value", "--secret-id", arn);
-      if (!SecretString) throw new Error("The referenced Secrets Manager value must be a nonempty string.");
-      return SecretString;
+      const { SecretString, VersionId } = aws<{ SecretString?: string; VersionId?: string }>(
+        "secretsmanager", "get-secret-value", "--secret-id", arn, "--version-stage", "AWSCURRENT",
+      );
+      if (!SecretString || !VersionId) throw new Error("The referenced Secrets Manager version must contain a nonempty string.");
+      return { value: SecretString, version: VersionId };
     };
-    const state = JSON.parse(readSecret(outputs.StateSecretArn)) as Material;
+    const state = JSON.parse(readSecret(outputs.StateSecretArn).value) as Material;
     if (!state.stateKey || !state.peerCa || !state.peerCertificate || !state.peerPrivateKey
       || !["true", "false"].includes(state.storageInitialized)) {
       throw new Error("The stack's auth and peer state is incomplete.");
     }
     const auth: Record<string, string> = { "state-key": state.stateKey };
-    if (identity.clientSecret) auth["oidc-client-secret"] = readSecret(identity.clientSecret.arn);
-    if (identity.provider === "oidc" && identity.scimToken) auth["scim-token"] = readSecret(identity.scimToken.arn);
+    const providerVersions: [string, string][] = [];
+    const readProviderSecret = (arn: string) => {
+      const { value, version } = readSecret(arn);
+      providerVersions.push([arn, version]);
+      return value;
+    };
+    if (identity.clientSecret) auth["oidc-client-secret"] = readProviderSecret(identity.clientSecret.arn);
+    if (identity.provider === "oidc" && identity.scimToken) auth["scim-token"] = readProviderSecret(identity.scimToken.arn);
     const mountSecret = (name: string, fields: Record<string, string>) => apply({
       apiVersion: "v1", kind: "Secret", metadata: { name },
       // Server-side apply avoids the client-side last-applied annotation.
@@ -151,15 +167,19 @@ export async function deployEksWorkload(settings: Deployment, region: string, aw
       "ca.crt": pem(state.peerCa), "tls.crt": pem(state.peerCertificate), "tls.key": pem(state.peerPrivateKey),
     });
 
-    const pods = () => JSON.parse(namespaced(["get", "pods", "-l", `app.kubernetes.io/instance=${workload.service}`, "-o", "json"])) as {
-      items: { metadata: { name: string; deletionTimestamp?: string }; spec: { nodeName: string }; status: {
-        conditions?: { type: string; status: string }[];
-      } }[];
+    const readyPods = () => {
+      const { items } = JSON.parse(namespaced(["get", "pods", "-l",
+        `app.kubernetes.io/instance=${workload.service}`, "-o", "json"])) as {
+        items: { metadata: { name: string; deletionTimestamp?: string }; spec: { nodeName: string }; status: {
+          podIP?: string; conditions?: { type: string; status: string }[];
+        } }[];
+      };
+      return items.filter(({ metadata, status }) => !metadata.deletionTimestamp
+        && status.conditions?.some(({ type, status: value }) => type === "Ready" && value === "True"));
     };
-    const values = JSON.stringify(helmValues({ ...settings, identity }, region, outputs));
+    const values = JSON.stringify(helmValues({ ...settings, identity }, region, outputs, providerVersions));
     console.log(helm(["upgrade", "--install", workload.service, chart, "--values", "-", "--wait", "--timeout", "20m"], values));
-    const ready = pods().items.filter(({ metadata, status }) => !metadata.deletionTimestamp
-      && status.conditions?.some(({ type, status: value }) => type === "Ready" && value === "True"));
+    const ready = readyPods();
     const readyNodes = new Set(ready.map((pod) => pod.spec.nodeName));
     const nodes = JSON.parse(kubectl(["get", "nodes", "-o", "json"])) as {
       items: { metadata: { name: string; labels: Record<string, string> } }[];
@@ -194,15 +214,18 @@ export async function deployEksWorkload(settings: Deployment, region: string, aw
     apply(targetGroupBinding(outputs.TargetGroupArn));
 
     for (let attempt = 0; attempt < 60; attempt++) {
-      const health = aws<{ TargetHealthDescriptions: { TargetHealth: { State: string } }[] }>(
+      const health = aws<{ TargetHealthDescriptions: { Target: { Id: string }; TargetHealth: { State: string } }[] }>(
         "elbv2", "describe-target-health", "--target-group-arn", outputs.TargetGroupArn);
-      if (health.TargetHealthDescriptions.filter((target) => target.TargetHealth.State === "healthy").length >= 3) {
+      const healthy = new Set(health.TargetHealthDescriptions
+        .filter(({ TargetHealth }) => TargetHealth.State === "healthy").map(({ Target }) => Target.Id));
+      // A replaced pod may still appear healthy until the ALB observes its removal.
+      if (healthy.size >= 3 && readyPods().filter(({ status }) => status.podIP && healthy.has(status.podIP)).length >= 3) {
         console.log(`Crab's EKS targets are healthy. ${deploymentUrls(settings.hostname).origin}`);
         return;
       }
       await delay(10_000);
     }
-    throw new Error("Three targets did not become healthy. Inspect the EKS TargetGroupBinding and ALB target health.");
+    throw new Error("Three ready Crab pods did not become healthy ALB targets. Inspect the EKS TargetGroupBinding and ALB target health.");
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

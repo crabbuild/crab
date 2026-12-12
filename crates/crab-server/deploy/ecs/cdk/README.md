@@ -110,7 +110,8 @@ pool you manage can also serve as the external OIDC issuer.
   command uses for Kubernetes access. CDK grants that principal cluster access.
   Set `eks.assumeAdminRole` when the Kubernetes CLI assumes this role.
   Pass `--kube-profile` to the deploy command when Kubernetes uses a different
-  AWS CLI profile from CloudFormation.
+  AWS CLI profile from CloudFormation. The Kubernetes profile must use a
+  non-root identity in the same account.
 - `eks.publicApiCidrs` lists the IPv4 egress CIDRs from which those
   operators and pipelines connect. The cluster also exposes a private API
   endpoint inside the VPC.
@@ -121,13 +122,105 @@ EKS Auto Mode manages the compute nodes. Helm uses three AMD64 nodes across
 three zones, a disruption budget, and the existing chart's 630-second drain
 budget. The deploy command prepares the fresh root and first owner, runs
 `team-preflight` on the ready replicas, runs the Helm storage probe, then
-registers the service with the HTTPS ALB and waits for three healthy targets.
+registers the service with the HTTPS ALB and waits for three ready replicas
+to become healthy targets.
 
 The command can be rerun with the same settings after an interrupted deployment.
 Use the [coordinated upgrade and restore runbook](../../operations.md#replace-a-version-or-restore-a-deployment)
-to change the server image on an existing EKS deployment. To perform planned
-maintenance, drain one node at a time and verify a replacement and Git reads
-before moving to the next node.
+to change the server image on an existing EKS deployment. For a canonical
+hostname migration, stage DNS, TLS, and the new identity callbacks before
+draining the replicas. Preserve the existing state key, issuer, app client,
+and repository root through the cutover. A changed `hostname` alone fails the
+deployment's state binding check. To perform planned node maintenance, drain
+one node at a time and verify a replacement and Git reads before moving to
+the next node.
+
+## Email and social sign-in on EKS
+
+Keep Crab configured with `identity.provider: "oidc"` and the same Cognito
+user pool issuer and app client. Cognito issues the tokens Crab uses for
+repository access. Add the sign-in methods to the identity deployment so
+Git, provisioning, and existing memberships continue to use the same
+Cognito subjects.
+
+Configure the Cognito app client to allow the OAuth authorization code flow
+with `openid`, `email`, and `profile`. Use `https://<crab-host>/auth/callback`
+as the Crab callback. Google and the GitHub broker each redirect back to
+`https://<cognito-managed-login-host>/oauth2/idpresponse`. Keep the current
+app client ID when adding providers.
+
+Cognito supports Google directly. For GitHub, use an OIDC broker with a
+GitHub OAuth connection. Configure that broker's dedicated application to
+allow GitHub, request verified email when available, and use a stable
+provider subject. GitHub's OAuth user login cannot be configured as a
+Cognito OIDC issuer. See [Cognito social identity
+providers](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-social-idp.html)
+and [Authenticating with GitHub through Auth0](https://auth0.com/docs/authenticate/identity-providers/social-identity-providers/github).
+
+For a user pool and app client already managed by CDK, add the providers
+to the identity stack. This example uses the existing L1 app client
+construct. Store both upstream client secrets in Secrets Manager and
+resolve them only during deployment.
+
+```ts
+import { SecretValue, aws_cognito as cognito } from "aws-cdk-lib";
+
+const google = new cognito.CfnUserPoolIdentityProvider(stack, "GoogleLogin", {
+  userPoolId,
+  providerName: "Google",
+  providerType: "Google",
+  providerDetails: {
+    client_id: googleClientId,
+    client_secret: SecretValue.secretsManager(googleSecretArn).unsafeUnwrap(),
+    authorize_scopes: "openid email profile",
+  },
+  attributeMapping: { email: "email" },
+});
+
+const github = new cognito.CfnUserPoolIdentityProvider(stack, "GitHubLogin", {
+  userPoolId,
+  providerName: "GitHub",
+  providerType: "OIDC",
+  providerDetails: {
+    oidc_issuer: githubBrokerIssuer,
+    client_id: githubBrokerClientId,
+    client_secret: SecretValue.secretsManager(githubBrokerSecretArn).unsafeUnwrap(),
+    authorize_scopes: "openid email profile",
+    attributes_request_method: "GET",
+  },
+  attributeMapping: { email: "email" },
+});
+
+appClient.supportedIdentityProviders = [
+  ...new Set(["COGNITO", ...(appClient.supportedIdentityProviders ?? []), google.ref, github.ref]),
+];
+```
+
+For an externally managed app client, deploy the provider resources
+against the existing pool ID and add their names to the existing
+client's supported provider list through its owning deployment. Preserve
+its other allowed providers, callbacks, token validity, and security
+settings. [Cognito app client
+reference](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-cognito-userpoolclient.html).
+
+For a new email-first pool, configure `signInAliases: { email: true }`,
+`autoVerify: { email: true }`, and `selfSignUpEnabled: true`. Cognito's
+managed login can then provide email sign-in, password reset, and verified
+account creation. Sign-in aliases for an existing pool are fixed at
+creation. For an existing username-only pool, preserve the issuer and offer
+email-first registration through a broker identity provider, or plan a
+separate pool and subject migration. [Cognito sign-in
+attributes](https://docs.aws.amazon.com/cognito/latest/developerguide/user-pool-settings-attributes.html).
+
+Link a user's new federated identity to their current Cognito profile
+before their first social sign-in when they need to keep existing access.
+Use a verified provider identity and its stable subject for the link.
+A matching email address alone is insufficient to authorize account
+linking. Qualify email registration and verification, both social flows,
+password recovery, and sign-in by an existing repository owner. Check that
+a newly registered account has no access to another user's private
+repositories. [Cognito account
+linking](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-identity-federation-consolidate-users.html).
 
 ## Deploy and operate
 
@@ -144,19 +237,26 @@ Then run:
 npm run deploy -- --config "$CRAB_CONFIG" --region "$AWS_REGION"
 ```
 
-The command checks the selected AWS account, Route 53 delegation and CAA policy or an imported
-ACM certificate, identity discovery and secret references, and any configured
-backup or alarm integration, then runs CDK deploy. Use `--preflight-only` to
-run the checks without creating AWS resources. A pipeline can pass
+The command checks the pinned private ECR image, the selected AWS account,
+Route 53 delegation and CAA policy or an imported ACM certificate, identity
+discovery and secret references, and any configured backup or alarm
+integration, then runs CDK deploy. Use `--preflight-only` to
+run the checks without creating AWS resources. For private ECR, grant the
+deployment principal `ecr:BatchGetImage` on the image repository. A pipeline can pass
 `--require-approval never` after reviewing the stack changes. External DNS
 operators add the DNS record after receiving the load balancer output.
+Deployments to independent stacks can run from the same checkout.
 
 Open the stack's `Url`. Test browser sign-in, a private repository push and
 fetch, and an LFS round trip. For OIDC and SCIM, verify offboarding with both
-an existing browser session and Git credential. Secret rotation requires a
-new ECS task to pick up the new value. Keep the auth state key stable across
-replacements. Follow the preparation and backup procedures for image updates
-that change persistent formats.
+an existing browser session and Git credential. For OAuth client secret or SCIM
+token rotation, make the new value `AWSCURRENT` in Secrets Manager and rerun
+`npm run deploy` with the same config. ECS pins the version in the task
+definition and EKS rolls the Helm workload when a provider secret version changes.
+Allow for the profile's coordinated restart. Verify fresh sign-in or provisioning
+before retiring the previous provider credential. Keep the auth state key stable
+across replacements. Follow the preparation and backup procedures for image
+updates that change persistent formats.
 
 For ECS, the task role accesses the repository prefix through an S3 gateway
 endpoint. The execution role retrieves configured secrets. Management and peer
@@ -165,9 +265,30 @@ ECS Exec. For EKS, credentials come from Pod Identity, and management traffic
 is restricted to cluster peers. Treat Kubernetes access to the Crab namespace
 as privileged access to the application's Secrets Manager material.
 
-ALB, the selected compute and control plane, storage, NAT gateways in private
-mode, and enabled integrations incur AWS charges. Remove the serving infrastructure with
-`npm run cdk -- destroy -c "config=$CRAB_CONFIG"`. Remove external DNS separately.
-CloudFormation retains the versioned repository bucket, any managed Cognito
-pool, and the authentication state secret. Follow the restore runbook before
-pointing a replacement deployment at existing data.
+## Retire a deployment
+
+1. Inventory the deployment and any separate DNS, identity, backup, and
+   monitoring stacks. Complete verification and decide which repository
+   objects and recovery points to retain. Follow the
+   [coordinated restore runbook](../../operations.md#replace-a-version-or-restore-a-deployment)
+   before pointing a replacement deployment at retained data.
+2. Stop public ingress and wait for writers to shut down. On EKS, drain the
+   Crab workload and remove its `TargetGroupBinding` while the Kubernetes API
+   is still reachable. On ECS, scale the service to zero and wait for its
+   tasks to stop.
+3. Stop the deployment's scheduled backups. If EKS or ALB deletion protection
+   was enabled, disable it before running
+   `npm run cdk -- destroy -c "config=$CRAB_CONFIG"`.
+   Remove external DNS records and any parent NS delegation before deleting
+   the delegated hosted zone.
+4. CloudFormation retains the repository bucket, any managed Cognito pool,
+   and the authentication state secret. If you are permanently retiring the
+   data, remove all S3 object versions and delete markers, abort incomplete
+   multipart uploads, and delete the buckets. Remove only the identity pools,
+   secrets, ECR images, backup recovery points, and log groups owned by this
+   deployment. Leave shared resources in place.
+5. Check every region used by the deployment or its backup copies for
+   remaining recovery points, EBS volumes, NAT gateways, public IPv4
+   allocations, and load balancers. Include EKS-managed EC2 resources in
+   the inventory. A deleted stack can leave retained resources that continue
+   to accrue charges.

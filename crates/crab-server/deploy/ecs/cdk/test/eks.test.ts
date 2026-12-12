@@ -78,3 +78,15 @@ test("the workload and load balancer use the same Kubernetes service", () => {
   assert.equal(values.networkPolicy.publicIngressFrom.length, 3);
   assert.equal(binding.apiVersion, "eks.amazonaws.com/v1");
 });
+
+test("provider secret rotation changes the rollout token for the same secret ARN", () => {
+  const settings = { ...parseDeployment(inputs), identity: inputs.identity };
+  const outputs = {
+    ClusterName: "CrabEksTest", RepositoryBucket: "crab-storage", TargetGroupArn: "test-target",
+    AlbSubnetCidrs: "10.0.0.0/24,10.0.1.0/24,10.0.2.0/24", StateSecretArn: "test-state", InitializerName: "test-init",
+  };
+  const version = (id: string) => helmValues(settings, region, outputs, [[inputs.identity.clientSecret.arn, id]]).rolloutToken;
+  assert.match(version("original") ?? "", /^[a-f0-9]{64}$/);
+  assert.equal(version("original"), version("original"));
+  assert.notEqual(version("original"), version("rotated"));
+});

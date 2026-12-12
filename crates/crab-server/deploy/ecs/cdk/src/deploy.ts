@@ -1,11 +1,13 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { Resolver, resolve4, resolveCaa, resolveNs } from "node:dns/promises";
-import { resolve } from "node:path";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { checkAmazonCaa } from "./dns";
 import { checkEksTools, deployEksWorkload } from "./eks-workload";
 import { checkDiscovery, runCli } from "./onboarding";
-import { loadDeployment, requireLocalArn, type Deployment } from "./settings";
+import { loadDeployment, privateEcrImage, requireLocalArn, type Deployment } from "./settings";
 
 function aws<T>(region: string, ...args: string[]): T {
   try {
@@ -23,6 +25,19 @@ function covers(hostname: string, domain: string) {
 
 async function preflight(settings: Deployment, account: string, region: string) {
   const { dns, identity, hostname, alarmTopicArn, backup, eks } = settings;
+  const image = privateEcrImage(settings.image);
+  if (image) {
+    if (image.account !== account || image.region !== region) {
+      throw new Error("Use a private ECR image in the deployment account and region.");
+    }
+    // Check before creating infrastructure so a missing image cannot leave a
+    // new deployment waiting for tasks or pods that will never start.
+    const { images } = aws<{ images?: { imageId?: { imageDigest?: string } }[] }>(region,
+      "ecr", "batch-get-image", "--repository-name", image.repository, "--image-ids", `imageDigest=${image.digest}`);
+    if (!images?.some(({ imageId }) => imageId?.imageDigest === image.digest)) {
+      throw new Error("The pinned image digest is unavailable in the configured private ECR repository.");
+    }
+  }
   if (eks) {
     requireLocalArn(eks.adminPrincipalArn, account, "");
     const { AvailabilityZones } = aws<{ AvailabilityZones: unknown[] }>(
@@ -80,13 +95,14 @@ async function preflight(settings: Deployment, account: string, region: string) 
       throw new Error("Enable S3 in the regional AWS Backup service opt-in settings.");
     }
   }
-  if (identity.provider !== "cognito" && identity.clientSecret) {
-    checkSecret(identity.clientSecret, account, region);
-  }
+  const clientVersion = identity.provider !== "cognito" && identity.clientSecret
+    ? checkSecret(identity.clientSecret, account, region) : undefined;
+  let scimVersion: string | undefined;
   if (identity.provider === "oidc") {
     await checkDiscovery(identity.issuer);
-    if (identity.scimToken) checkSecret(identity.scimToken, account, region);
+    if (identity.scimToken) scimVersion = checkSecret(identity.scimToken, account, region);
   }
+  return { clientVersion, scimVersion };
 }
 
 function checkSecret(secretRef: { arn: string; kmsKeyArn?: string }, account: string, region: string) {
@@ -95,7 +111,8 @@ function checkSecret(secretRef: { arn: string; kmsKeyArn?: string }, account: st
   const secret = aws<{ DeletedDate?: string; KmsKeyId?: string; VersionIdsToStages?: Record<string, string[]> }>(
     region, "secretsmanager", "describe-secret", "--secret-id", arn,
   );
-  if (secret.DeletedDate || !Object.values(secret.VersionIdsToStages ?? {}).some((stages) => stages.includes("AWSCURRENT"))) {
+  const current = Object.entries(secret.VersionIdsToStages ?? {}).find(([, stages]) => stages.includes("AWSCURRENT"));
+  if (secret.DeletedDate || !current) {
     throw new Error("Provide an active Secrets Manager secret with an AWSCURRENT version.");
   }
   if (secret.KmsKeyId || kmsKeyArn) {
@@ -110,6 +127,7 @@ function checkSecret(secretRef: { arn: string; kmsKeyArn?: string }, account: st
       throw new Error("The supplied KMS key must be active and match the key that encrypts the secret.");
     }
   }
+  return current[0];
 }
 
 void runCli(async () => {
@@ -129,28 +147,47 @@ void runCli(async () => {
   const settings = loadDeployment(config);
   const kubeProfile = values["kube-profile"];
   if (kubeProfile && !settings.eks) throw new Error("The Kubernetes profile is specific to EKS.");
-  const { Account, Arn } = aws<{ Account: string; Arn: string }>(values.region, "sts", "get-caller-identity");
-  if (settings.eks && !kubeProfile && Arn.endsWith(":root")) {
-    throw new Error("Supply --kube-profile for EKS. Account root credentials cannot authenticate to Kubernetes or assume the operator role.");
+  type Caller = { Account: string; Arn: string };
+  const caller = aws<Caller>(values.region, "sts", "get-caller-identity");
+  if (settings.eks) {
+    const operator = kubeProfile
+      ? aws<Caller>(values.region, "sts", "get-caller-identity", "--profile", kubeProfile)
+      : caller;
+    if (operator.Arn.endsWith(":root")) {
+      throw new Error("Supply a non-root --kube-profile for EKS. Account root credentials cannot authenticate to Kubernetes or assume the operator role.");
+    }
+    if (operator.Account !== caller.Account) {
+      throw new Error("Use a Kubernetes AWS CLI profile in the deployment account.");
+    }
   }
-  await preflight(settings, Account, values.region);
+  const { clientVersion, scimVersion } = await preflight(settings, caller.Account, values.region);
   console.log("Crab deployment preflight passed.");
   if (values["preflight-only"]) return;
 
   if (settings.eks) checkEksTools();
   const args = ["deploy", "-c", `config=${config}`];
   if (approval) args.push("--require-approval", approval);
+  if (!settings.eks) {
+    if (clientVersion) args.push("--parameters", `OAuthCredentialVersion=${clientVersion}`);
+    if (scimVersion) args.push("--parameters", `ScimCredentialVersion=${scimVersion}`);
+  }
   if (settings.identity.provider === "cognito" && process.env.CRAB_FIRST_USER_EMAIL) {
     args.push("--parameters", `FirstUserEmail=${process.env.CRAB_FIRST_USER_EMAIL}`);
   }
-  const result = spawnSync(process.execPath, [require.resolve("aws-cdk/bin/cdk"), ...args], {
-    stdio: "inherit",
-    env: { ...process.env, AWS_REGION: values.region, AWS_DEFAULT_REGION: values.region },
-  });
-  if (result.error) throw result.error;
-  process.exitCode = result.status ?? 1;
-  if (result.status === 0 && settings.eks) {
-    const region = values.region;
-    await deployEksWorkload(settings, region, (...args) => aws(region, ...args), kubeProfile);
+  // Independent stacks share the checkout. Give every deploy its own CDK assembly.
+  const assembly = mkdtempSync(join(tmpdir(), "crab-cdk-"));
+  try {
+    const result = spawnSync(process.execPath, [require.resolve("aws-cdk/bin/cdk"), ...args, "--output", assembly], {
+      stdio: "inherit",
+      env: { ...process.env, AWS_REGION: values.region, AWS_DEFAULT_REGION: values.region },
+    });
+    if (result.error) throw result.error;
+    process.exitCode = result.status ?? 1;
+    if (result.status === 0 && settings.eks) {
+      const region = values.region;
+      await deployEksWorkload(settings, region, (...args) => aws(region, ...args), kubeProfile);
+    }
+  } finally {
+    rmSync(assembly, { recursive: true, force: true });
   }
 });

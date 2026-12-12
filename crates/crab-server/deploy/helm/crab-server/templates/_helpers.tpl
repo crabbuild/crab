@@ -36,6 +36,18 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 {{- end }}
 
+{{- define "crab-server.peerSecretProjection" -}}
+- secret:
+    name: {{ required "cells.existingSecret is required" .Values.cells.existingSecret }}
+    items:
+      - key: {{ .Values.cells.certificateKey }}
+        path: peer/tls.crt
+      - key: {{ .Values.cells.privateKeyKey }}
+        path: peer/tls.key
+      - key: {{ .Values.cells.caKey }}
+        path: peer/ca.crt
+{{- end }}
+
 {{- define "crab-server.image" -}}
 {{- $repository := required "image.repository is required" .Values.image.repository -}}
 {{- if contains "@" $repository -}}

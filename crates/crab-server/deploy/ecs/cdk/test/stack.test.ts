@@ -137,9 +137,13 @@ test("GitHub uses the requested origin, secret reference, and first-owner subjec
   }));
   template.resourceCountIs("AWS::Cognito::UserPool", 0);
   template.hasOutput("OAuthCallbackUrl", { Value: `https://${hostname}/auth/callback` });
+  template.hasParameter("OAuthCredentialVersion", { Type: "String" });
   template.hasResourceProperties("AWS::ECS::TaskDefinition", {
     ContainerDefinitions: [Match.objectLike({
-      Secrets: Match.arrayWith([{ Name: "CRAB_IDENTITY_CLIENT_SECRET", ValueFrom: clientSecret.arn }]),
+      Secrets: Match.arrayWith([{
+        Name: "CRAB_IDENTITY_CLIENT_SECRET",
+        ValueFrom: { "Fn::Join": ["", [`${clientSecret.arn}:::`, { Ref: "OAuthCredentialVersion" }]] },
+      }]),
       Environment: Match.arrayWith([{ Name: "CRAB_ORGANIZATION_INPUT", Value: JSON.stringify({
         owner: { issuer: "https://github.com", subject: organization.ownerSubject },
         handle: organization.handle,
@@ -173,12 +177,24 @@ test("enterprise inputs wire SCIM, a backup selection, and alarm routing", () =>
   }));
   template.hasOutput("OidcBackchannelLogoutUrl", { Value: `https://${hostname}/auth/backchannel-logout` });
   template.hasOutput("ScimBaseUrl", { Value: `https://${hostname}/scim/v2` });
+  template.hasParameter("ScimCredentialVersion", { Type: "String" });
   template.hasResourceProperties("AWS::ECS::TaskDefinition", {
     ContainerDefinitions: [Match.objectLike({
-      Secrets: Match.arrayWith([{ Name: "CRAB_SCIM_TOKEN", ValueFrom: tokenArn }]),
+      Secrets: Match.arrayWith([{
+        Name: "CRAB_SCIM_TOKEN",
+        ValueFrom: { "Fn::Join": ["", [`${tokenArn}:::`, { Ref: "ScimCredentialVersion" }]] },
+      }]),
     })],
   });
-  template.hasResourceProperties("AWS::CloudWatch::Alarm", { AlarmActions: [topic] });
+  template.hasResourceProperties("AWS::CloudWatch::Alarm", {
+    AlarmActions: [topic],
+    EvaluationPeriods: 3,
+    DatapointsToAlarm: 2,
+    Metrics: Match.arrayWith([
+      Match.objectLike({ Expression: "FILL(errors, 0)" }),
+      Match.objectLike({ MetricStat: Match.objectLike({ Period: 60, Stat: "Sum" }) }),
+    ]),
+  });
   template.hasResourceProperties("AWS::Backup::BackupSelection", {
     BackupPlanId: backup.planId,
     BackupSelection: Match.objectLike({ IamRoleArn: backup.roleArn }),
