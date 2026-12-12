@@ -1,476 +1,148 @@
-//! Advisory file locking backed by object storage.
+//! Product policy for direct-storage file locks.
 //!
-//! Manages file-level advisory locks in cloud object storage using
-//! compare-and-swap (CAS) operations to prevent race conditions.
-//! Lock records are stored as JSON at `{prefix}/{namespace}/{path-hash}`.
-//!
-//! Two namespaces are used:
-//! - `locks/files` — native crab locks (`crab lock/unlock`)
-//! - `lfs/locks`   — Git LFS compatibility (`crab lfs lock/unlock`)
+//! The public API in v2.0.0-alpha.1 accepts the CLI store and returns Crab
+//! errors. Keep that boundary while sharing all record operations with HTTP.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use bytes::Bytes;
-use futures_util::StreamExt;
-use object_store::path::Path;
-use serde::{Deserialize, Serialize};
-use tracing::debug;
+pub use crab_lfs::LockRecord;
+use crab_lfs::{LfsLockError, LfsLockManager, LockResult};
+use crab_storage::StoreLayout;
+use tokio_util::sync::CancellationToken;
 
 use crate::core::error::{CrabError, Result};
 use crate::storage::store::Store;
 
-const MAX_LOCK_READ_CONCURRENCY: usize = 32;
-
-/// JSON payload stored in the lock file in object storage.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct LockRecord {
-    /// The repository-relative path of the locked file.
-    pub path: String,
-    /// Identity of the lock owner (e.g. email or username).
-    pub owner: String,
-    /// Unix timestamp (seconds) when the lock was created.
-    pub locked_at: u64,
-    /// Unique lock identifier.
-    pub id: String,
-    /// Optional Unix timestamp (seconds) when the lock expires.
-    /// `None` means the lock never expires.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<u64>,
-    /// Unix timestamp when this record was released through a CAS transition.
-    /// Released records are tombstones and are not returned as active locks.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub released_at: Option<u64>,
-}
-
-/// Advisory file lock manager backed by object storage.
-///
-/// Lock records live at `{prefix}/{namespace}/{blake3-hash-of-path}`.
-/// Creation uses `PutMode::Create` (via [`Store::put`]) for atomicity;
-/// release reads the record and uses an etag-checked CAS tombstone so a
-/// stale unlock cannot delete a newer lock.
-///
-/// Use [`LockManager::native`] for `crab lock/unlock` (stores at
-/// `locks/files/`) or [`LockManager::lfs`] for LFS compatibility
-/// (stores at `lfs/locks/`).
+/// Advisory file locks with publication coordination for the Git LFS namespace.
 pub struct LockManager {
-    store: Store,
-    prefix: String,
-    /// The sub-path between prefix and the hash, e.g. "locks/files" or "lfs/locks".
-    namespace: String,
+    records: LfsLockManager,
+    publication: Option<StoreLayout<crab_storage::Store>>,
 }
 
 impl LockManager {
-    /// Creates a new lock manager with a custom namespace.
-    ///
-    /// Prefer [`LockManager::native`] or [`LockManager::lfs`] for
-    /// standard use cases.
+    /// Creates a file lock manager for a custom namespace.
     #[must_use]
     pub fn new(store: Store, prefix: &str, namespace: &str) -> Self {
+        let store = store.into_storage();
+        let namespace = namespace.trim_matches('/');
+        let publication =
+            (namespace == "lfs/locks").then(|| StoreLayout::new(store.clone(), prefix.into()));
         Self {
-            store,
-            prefix: prefix.to_string(),
-            namespace: namespace.to_string(),
+            records: LfsLockManager::new(store, prefix, namespace),
+            publication,
         }
     }
 
-    /// Creates a lock manager for native crab locks.
-    ///
-    /// Stores lock records at `{prefix}/locks/files/{hash}`.
+    /// Creates a manager for native Crab file locks.
     #[must_use]
     pub fn native(store: Store, prefix: &str) -> Self {
         Self::new(store, prefix, "locks/files")
     }
 
-    /// Creates a lock manager for Git LFS compatibility.
-    ///
-    /// Stores lock records at `{prefix}/lfs/locks/{hash}`.
+    /// Creates a manager for Git LFS locks shared with hosted publication.
     #[must_use]
     pub fn lfs(store: Store, prefix: &str) -> Self {
         Self::new(store, prefix, "lfs/locks")
     }
 
-    /// Creates an advisory lock for `path` owned by `owner`.
-    ///
-    /// If the path is already locked by the same owner, returns the
-    /// existing lock record. If locked by a different owner with a
-    /// non-expired lock, returns [`CrabError::LfsLockConflict`].
-    /// If locked by a different owner with an expired lock, the old
-    /// lock is replaced atomically.
-    ///
-    /// Uses CAS (create-if-not-exists via `PutMode::Create`) for mutual
-    /// exclusion between concurrent lock requests.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CrabError::LfsLockConflict`] if the file is locked
-    /// by another owner. Propagates storage errors.
+    async fn mutate<T>(&self, operation: impl Future<Output = LockResult<T>>) -> Result<T> {
+        let Some(layout) = &self.publication else {
+            return operation.await.map_err(CrabError::from);
+        };
+        // Hosted receive holds this lease between checking locks and committing refs.
+        crab_remote::publication::with_internal_lease(
+            layout.store(),
+            layout,
+            crab_coordination::LFS_LOCKS_RESOURCE,
+            Duration::from_secs(30),
+            &CancellationToken::new(),
+            |cancel| async move {
+                if cancel.is_cancelled() {
+                    return Err(CrabError::Cancelled);
+                }
+                // Drain an admitted CAS before releasing the lease, even on cancellation.
+                operation.await.map_err(CrabError::from)
+            },
+        )
+        .await
+    }
+
+    /// Acquires a non-expiring lock or returns the owner's existing lock.
     pub async fn lock(&self, path: &str, owner: &str) -> Result<LockRecord> {
         self.lock_with_expiry(path, owner, None).await
     }
 
-    /// Creates an advisory lock with an optional expiration duration.
-    ///
-    /// `expires_in` is the duration from now until the lock expires.
-    /// `None` means the lock never expires.
+    /// Acquires a lock with an optional lifetime.
     pub async fn lock_with_expiry(
         &self,
         path: &str,
         owner: &str,
         expires_in: Option<Duration>,
     ) -> Result<LockRecord> {
-        let key = self.lock_path(path);
-        let obj_path = Path::from(key.as_str());
-
-        let now = unix_now();
-        let expires_at = expires_in.map(|d| now.saturating_add(d.as_secs()));
-
-        let record = LockRecord {
-            path: path.to_string(),
-            owner: owner.to_string(),
-            locked_at: now,
-            id: generate_lock_id(path, owner),
-            expires_at,
-            released_at: None,
-        };
-
-        let body = serde_json::to_vec(&record)
-            .map_err(|e| CrabError::Internal(format!("lock serialize: {e}")))?;
-
-        match self.store.put(&obj_path, Bytes::from(body)).await {
-            Ok(()) => {
-                debug!(path = %path, owner = %owner, expires = ?expires_at, "LFS lock acquired");
-                Ok(record)
-            }
-            Err(CrabError::CasConflict { .. }) => {
-                // Object already exists — check if expired or same owner.
-                let (existing_body, etag) = self.store.get_with_etag(&obj_path).await?;
-                let existing: LockRecord = serde_json::from_slice(&existing_body)
-                    .map_err(|e| CrabError::Internal(format!("lock deserialize: {e}")))?;
-
-                // If the existing lock is expired, replace it.
-                if Self::is_expired(&existing) || Self::is_released(&existing) {
-                    debug!(path = %path, "replacing expired lock held by {}", existing.owner);
-                    let new_body = serde_json::to_vec(&record)
-                        .map_err(|e| CrabError::Internal(format!("lock serialize: {e}")))?;
-                    // The inspected expired record must still be current.
-                    // A delete/create gap could erase a racing new owner.
-                    self.store
-                        .update(&obj_path, Bytes::from(new_body), etag)
-                        .await?;
-                    return Ok(record);
-                }
-
-                if existing.owner == owner {
-                    debug!(path = %path, owner = %owner, "LFS lock already held by same owner");
-                    Ok(existing)
-                } else {
-                    Err(CrabError::LfsLockConflict {
-                        path: path.to_string(),
-                        owner: existing.owner,
-                    })
-                }
-            }
-            Err(e) => Err(e),
-        }
+        self.mutate(self.records.lock_with_expiry(path, owner, expires_in))
+            .await
     }
 
-    /// Removes the advisory lock for `path`, verifying that `owner` matches.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CrabError::LfsLockConflict`] if the lock is held by
-    /// a different owner. Returns [`CrabError::NotFound`] if no lock
-    /// exists for the path.
+    /// Releases an active lock owned by the caller.
     pub async fn unlock(&self, path: &str, owner: &str) -> Result<()> {
         self.unlock_with_id(path, owner, None).await
     }
 
-    /// Releases a lock through a holder-checked compare-and-swap transition.
-    ///
-    /// When `lock_id` is supplied it must match the current record as well as
-    /// the owner. The record becomes a tombstone instead of being deleted, so
-    /// a stale unlock cannot erase a newer lock that reused the same key.
+    /// Releases a lock after checking the owner and optional lock ID.
     pub async fn unlock_with_id(
         &self,
         path: &str,
         owner: &str,
         lock_id: Option<&str>,
     ) -> Result<()> {
-        let key = self.lock_path(path);
-        let obj_path = Path::from(key.as_str());
-
-        let (body, etag) = self.store.get_with_etag(&obj_path).await?;
-        let existing: LockRecord = serde_json::from_slice(&body)
-            .map_err(|e| CrabError::Internal(format!("lock deserialize: {e}")))?;
-
-        if Self::is_released(&existing) {
-            return Err(CrabError::NotFound {
-                path: format!("LFS lock for {path}"),
-            });
-        }
-        if existing.owner != owner {
-            return Err(CrabError::LfsLockConflict {
-                path: path.to_string(),
-                owner: existing.owner,
-            });
-        }
-        if lock_id.is_some_and(|lock_id| lock_id != existing.id) {
-            return Err(CrabError::Configuration {
-                key: "lfs unlock".to_owned(),
-                origin: format!("lock ID does not match the current lock for {path}"),
-            });
-        }
-
-        let mut released = existing;
-        released.released_at = Some(unix_now());
-        let body = serde_json::to_vec(&released)
-            .map_err(|e| CrabError::Internal(format!("lock serialize: {e}")))?;
-        self.store
-            .update(&obj_path, Bytes::from(body), etag)
+        self.mutate(self.records.unlock_with_id(path, owner, lock_id))
             .await?;
-        debug!(path = %path, owner = %owner, "LFS lock released");
         Ok(())
     }
 
-    /// Releases the advisory lock for `path` regardless of owner.
-    ///
-    /// # Errors
-    ///
-    /// Propagates storage errors. `NotFound` is treated as success
-    /// (lock already gone).
+    /// Releases a lock by path, treating an absent record as already released.
     pub async fn force_unlock(&self, path: &str) -> Result<()> {
-        let key = self.lock_path(path);
-        let obj_path = Path::from(key.as_str());
-
-        let (body, etag) = match self.store.get_with_etag(&obj_path).await {
-            Ok(result) => result,
-            Err(CrabError::NotFound { .. }) => {
-                debug!(path = %path, "LFS lock already gone on force-unlock");
-                return Ok(());
+        self.mutate(async {
+            match self.records.force_unlock(path).await {
+                Ok(_) | Err(LfsLockError::NotFound { .. }) => Ok(()),
+                Err(error) => Err(error),
             }
-            Err(error) => return Err(error),
-        };
-        let mut released: LockRecord = serde_json::from_slice(&body)
-            .map_err(|e| CrabError::Internal(format!("lock deserialize: {e}")))?;
-        if Self::is_released(&released) {
-            return Ok(());
-        }
-        released.released_at = Some(unix_now());
-        let body = serde_json::to_vec(&released)
-            .map_err(|e| CrabError::Internal(format!("lock serialize: {e}")))?;
-        self.store
-            .update(&obj_path, Bytes::from(body), etag)
+        })
+        .await
+    }
+
+    pub(crate) async fn force_unlock_with_id(&self, path: &str, id: &str) -> Result<()> {
+        self.mutate(self.records.force_unlock_with_id(path, id))
             .await?;
-        debug!(path = %path, "LFS lock force-released");
         Ok(())
     }
 
-    /// Lists all active (non-expired) lock records under this prefix.
-    ///
-    /// Expired locks are skipped. To list all locks including expired,
-    /// use [`Self::list_all`].
-    ///
-    /// # Errors
-    ///
-    /// Propagates storage errors from listing or reading individual
-    /// lock records.
+    /// Lists active locks.
     pub async fn list(&self) -> Result<Vec<LockRecord>> {
-        let all = self.list_all().await?;
-        Ok(all.into_iter().filter(|r| !Self::is_expired(r)).collect())
+        self.records.list().await.map_err(CrabError::from)
     }
 
-    /// Lists all lock records including expired ones.
-    ///
-    /// # Errors
-    ///
-    /// Propagates storage errors from listing or reading individual
-    /// lock records.
+    /// Lists unreleased locks, including expired records.
     pub async fn list_all(&self) -> Result<Vec<LockRecord>> {
-        let locks_prefix = Path::from(format!("{}/{}", self.prefix, self.namespace));
-        let stream = self.store.inner().list(Some(&locks_prefix));
-        let objects: Vec<_> = stream
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| {
-                CrabError::from(crab_storage::map_object_store_error(
-                    e,
-                    locks_prefix.as_ref(),
-                ))
-            })?;
-
-        let mut records = Vec::new();
-        let mut reads = futures_util::stream::iter(objects.into_iter().map(|meta| async move {
-            let key = meta.location.to_string();
-            let result: Result<Option<LockRecord>> =
-                match self.store.get_with_etag(&meta.location).await {
-                    Ok((body, _)) => match serde_json::from_slice::<LockRecord>(&body) {
-                        Ok(record) if !Self::is_released(&record) => Ok(Some(record)),
-                        Ok(_) | Err(_) => {
-                            debug!(key = %key, "lock record JSON deserialization failed");
-                            Ok(None)
-                        }
-                    },
-                    Err(CrabError::NotFound { .. }) => Ok(None),
-                    Err(error) => Err(error),
-                };
-            result
-        }))
-        .buffered(MAX_LOCK_READ_CONCURRENCY);
-        while let Some(result) = reads.next().await {
-            if let Some(record) = result? {
-                records.push(record);
-            }
-        }
-
-        Ok(records)
+        self.records.list_all().await.map_err(CrabError::from)
     }
 
-    /// Verifies all lock records by re-reading and validating JSON integrity.
-    ///
-    /// Returns a list of invalid lock keys that could not be deserialized.
-    /// Intact locks pass verification silently.
-    ///
-    /// # Errors
-    ///
-    /// Propagates storage errors from listing or reading.
+    /// Lists the keys of malformed lock records.
     pub async fn verify_locks(&self) -> Result<Vec<String>> {
-        let locks_prefix = Path::from(format!("{}/{}", self.prefix, self.namespace));
-        let stream = self.store.inner().list(Some(&locks_prefix));
-        let objects: Vec<_> = stream
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| {
-                CrabError::from(crab_storage::map_object_store_error(
-                    e,
-                    locks_prefix.as_ref(),
-                ))
-            })?;
-
-        let mut invalid = Vec::new();
-        let mut reads = futures_util::stream::iter(objects.into_iter().map(|meta| async move {
-            let key = meta.location.to_string();
-            let result: Result<Option<String>> =
-                match self.store.get_with_etag(&meta.location).await {
-                    Ok((body, _)) => Ok(serde_json::from_slice::<LockRecord>(&body)
-                        .is_err()
-                        .then_some(key)),
-                    Err(CrabError::NotFound { .. }) => Ok(None),
-                    Err(error) => Err(error),
-                };
-            result
-        }))
-        .buffered(MAX_LOCK_READ_CONCURRENCY);
-        while let Some(result) = reads.next().await {
-            if let Some(key) = result? {
-                invalid.push(key);
-            }
-        }
-
-        Ok(invalid)
+        self.records.verify_locks().await.map_err(CrabError::from)
     }
 
-    /// Checks whether a lock record has expired.
-    fn is_expired(record: &LockRecord) -> bool {
-        match record.expires_at {
-            Some(exp) => unix_now() >= exp,
-            None => false,
-        }
-    }
-
-    fn is_released(record: &LockRecord) -> bool {
-        record.released_at.is_some()
-    }
-
-    /// Returns locks held by other owners on the given paths.
-    ///
-    /// For each path, checks whether a lock exists and is owned by
-    /// someone other than `owner`. Paths that are unlocked or locked
-    /// by `owner` are excluded from the result.
-    ///
-    /// # Errors
-    ///
-    /// Propagates storage errors.
+    /// Returns active locks on the supplied paths held by another owner.
     pub async fn check_conflicts(&self, paths: &[String], owner: &str) -> Result<Vec<LockRecord>> {
-        let mut conflicts = Vec::new();
-        let mut reads = futures_util::stream::iter(paths.iter().cloned().map(|path| async move {
-            let key = self.lock_path(&path);
-            let obj_path = Path::from(key.as_str());
-
-            let result: Result<Option<LockRecord>> = match self.store.get_with_etag(&obj_path).await
-            {
-                Ok((body, _)) => {
-                    let record = serde_json::from_slice::<LockRecord>(&body).map_err(|error| {
-                        CrabError::CorruptObject {
-                            path: key.clone(),
-                            reason: format!("invalid LFS lock record: {error}"),
-                        }
-                    })?;
-                    Ok((!Self::is_expired(&record)
-                        && !Self::is_released(&record)
-                        && record.owner != owner)
-                        .then_some(record))
-                }
-                Err(CrabError::NotFound { .. }) => Ok(None),
-                Err(error) => Err(error),
-            };
-            result
-        }))
-        .buffered(MAX_LOCK_READ_CONCURRENCY);
-        while let Some(result) = reads.next().await {
-            if let Some(record) = result? {
-                conflicts.push(record);
-            }
-        }
-
-        Ok(conflicts)
+        self.records
+            .check_conflicts(paths, owner)
+            .await
+            .map_err(CrabError::from)
     }
-
-    /// Computes the object store path for a lock record.
-    fn lock_path(&self, path: &str) -> String {
-        let hash = blake3::hash(path.as_bytes());
-        let hex = hash.to_hex();
-        format!("{}/{}/{hex}", self.prefix, self.namespace)
-    }
-}
-
-/// Generates a unique lock ID from path, owner, timestamp, nanoseconds, and PID.
-fn generate_lock_id(path: &str, owner: &str) -> String {
-    let now = unix_now();
-    // Include nanosecond precision and process ID for uniqueness
-    // within the same second across concurrent processes.
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .subsec_nanos();
-    let pid = std::process::id();
-    let input = format!("{path}:{owner}:{now}:{nanos}:{pid}");
-    let hash = blake3::hash(input.as_bytes());
-    let hex = hash.to_hex();
-    // Format as UUID-like: 8-4-4-4-12
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32],
-    )
-}
-
-/// Current Unix timestamp in seconds.
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_secs()
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[expect(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use object_store::memory::InMemory;
@@ -483,28 +155,6 @@ mod tests {
 
     fn lock_manager(store: &Store) -> LockManager {
         LockManager::native(store.clone(), "repo")
-    }
-
-    #[tokio::test]
-    async fn lock_creates_record() {
-        let store = memory_store();
-        let mgr = lock_manager(&store);
-
-        let record = mgr.lock("models/large.bin", "alice").await.unwrap();
-        assert_eq!(record.path, "models/large.bin");
-        assert_eq!(record.owner, "alice");
-        assert!(!record.id.is_empty());
-        assert!(record.locked_at > 0);
-    }
-
-    #[tokio::test]
-    async fn lock_same_owner_returns_existing() {
-        let store = memory_store();
-        let mgr = lock_manager(&store);
-
-        let first = mgr.lock("models/large.bin", "alice").await.unwrap();
-        let second = mgr.lock("models/large.bin", "alice").await.unwrap();
-        assert_eq!(first, second);
     }
 
     #[tokio::test]
@@ -524,197 +174,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unlock_by_owner_succeeds() {
-        let store = memory_store();
-        let mgr = lock_manager(&store);
-
-        mgr.lock("models/large.bin", "alice").await.unwrap();
-        mgr.unlock("models/large.bin", "alice").await.unwrap();
-
-        // Lock should be gone.
-        let locks = mgr.list().await.unwrap();
-        assert!(locks.is_empty());
-    }
-
-    #[tokio::test]
-    async fn unlock_by_wrong_owner_fails() {
-        let store = memory_store();
-        let mgr = lock_manager(&store);
-
-        mgr.lock("models/large.bin", "alice").await.unwrap();
-        let err = mgr
-            .unlock("models/large.bin", "bob")
-            .await
-            .expect_err("wrong owner should fail");
-        assert!(
-            matches!(err, CrabError::LfsLockConflict { ref owner, .. } if owner == "alice"),
-            "expected LfsLockConflict, got {err:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn force_unlock_removes_regardless_of_owner() {
-        let store = memory_store();
-        let mgr = lock_manager(&store);
-
-        mgr.lock("models/large.bin", "alice").await.unwrap();
-        mgr.force_unlock("models/large.bin").await.unwrap();
-
-        let locks = mgr.list().await.unwrap();
-        assert!(locks.is_empty());
-    }
-
-    #[tokio::test]
     async fn force_unlock_nonexistent_is_ok() {
         let store = memory_store();
         let mgr = lock_manager(&store);
 
         mgr.force_unlock("no/such/file").await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn list_returns_all_locks() {
-        let store = memory_store();
-        let mgr = lock_manager(&store);
-
-        mgr.lock("a.bin", "alice").await.unwrap();
-        mgr.lock("b.bin", "bob").await.unwrap();
-        mgr.lock("c.bin", "alice").await.unwrap();
-
-        let mut locks = mgr.list().await.unwrap();
-        locks.sort_by(|a, b| a.path.cmp(&b.path));
-
-        assert_eq!(locks.len(), 3);
-        assert_eq!(locks[0].path, "a.bin");
-        assert_eq!(locks[1].path, "b.bin");
-        assert_eq!(locks[2].path, "c.bin");
-    }
-
-    #[tokio::test]
-    async fn check_conflicts_finds_other_owners() {
-        let store = memory_store();
-        let mgr = lock_manager(&store);
-
-        mgr.lock("a.bin", "alice").await.unwrap();
-        mgr.lock("b.bin", "bob").await.unwrap();
-        mgr.lock("c.bin", "alice").await.unwrap();
-
-        let paths = vec![
-            "a.bin".to_string(),
-            "b.bin".to_string(),
-            "c.bin".to_string(),
-            "d.bin".to_string(), // not locked
-        ];
-
-        let conflicts = mgr.check_conflicts(&paths, "alice").await.unwrap();
-        assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0].path, "b.bin");
-        assert_eq!(conflicts[0].owner, "bob");
-    }
-
-    #[tokio::test]
-    async fn check_conflicts_empty_when_all_owned() {
-        let store = memory_store();
-        let mgr = lock_manager(&store);
-
-        mgr.lock("a.bin", "alice").await.unwrap();
-        mgr.lock("b.bin", "alice").await.unwrap();
-
-        let paths = vec!["a.bin".to_string(), "b.bin".to_string()];
-        let conflicts = mgr.check_conflicts(&paths, "alice").await.unwrap();
-        assert!(conflicts.is_empty());
-    }
-
-    #[tokio::test]
-    async fn expired_lock_is_replaced_atomically() {
-        let store = memory_store();
-        let mgr = lock_manager(&store);
-        mgr.lock_with_expiry("model.bin", "alice", Some(Duration::ZERO))
-            .await
-            .unwrap();
-
-        let replacement = mgr.lock("model.bin", "bob").await.unwrap();
-
-        assert_eq!(replacement.owner, "bob");
-        assert_eq!(mgr.list().await.unwrap(), vec![replacement]);
-    }
-
-    #[tokio::test]
-    async fn expired_lock_is_not_a_push_conflict() {
-        let store = memory_store();
-        let mgr = lock_manager(&store);
-        mgr.lock_with_expiry("model.bin", "alice", Some(Duration::ZERO))
-            .await
-            .unwrap();
-
-        let conflicts = mgr
-            .check_conflicts(&["model.bin".to_owned()], "bob")
-            .await
-            .unwrap();
-
-        assert!(conflicts.is_empty());
-    }
-
-    #[tokio::test]
-    async fn missing_identity_does_not_bypass_active_lock() {
-        let store = memory_store();
-        let mgr = lock_manager(&store);
-        mgr.lock("model.bin", "alice").await.unwrap();
-
-        let conflicts = mgr
-            .check_conflicts(&["model.bin".to_owned()], "")
-            .await
-            .unwrap();
-
-        assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0].owner, "alice");
-    }
-
-    #[tokio::test]
-    async fn corrupt_lock_record_fails_conflict_check_closed() {
-        let store = memory_store();
-        let mgr = lock_manager(&store);
-        let path = object_store::path::Path::from(mgr.lock_path("model.bin"));
-        store
-            .put(&path, Bytes::from_static(b"invalid"))
-            .await
-            .unwrap();
-
-        let error = mgr
-            .check_conflicts(&["model.bin".to_owned()], "bob")
-            .await
-            .unwrap_err();
-
-        assert!(matches!(error, CrabError::CorruptObject { .. }));
-    }
-
-    #[tokio::test]
-    async fn lock_path_uses_blake3_hash() {
-        let mgr = LockManager::native(memory_store(), "repo");
-        let key = mgr.lock_path("models/large.bin");
-        let expected_hash = blake3::hash(b"models/large.bin").to_hex();
-        assert_eq!(key, format!("repo/locks/files/{expected_hash}"));
-    }
-
-    #[tokio::test]
-    async fn lfs_lock_path_uses_lfs_namespace() {
-        let mgr = LockManager::lfs(memory_store(), "repo");
-        let key = mgr.lock_path("models/large.bin");
-        let expected_hash = blake3::hash(b"models/large.bin").to_hex();
-        assert_eq!(key, format!("repo/lfs/locks/{expected_hash}"));
-    }
-
-    #[tokio::test]
-    async fn lock_unlock_lock_cycle() {
-        let store = memory_store();
-        let mgr = lock_manager(&store);
-
-        mgr.lock("file.bin", "alice").await.unwrap();
-        mgr.unlock("file.bin", "alice").await.unwrap();
-
-        // Should be able to re-lock after unlock.
-        let record = mgr.lock("file.bin", "bob").await.unwrap();
-        assert_eq!(record.owner, "bob");
     }
 
     #[tokio::test]
@@ -734,5 +198,47 @@ mod tests {
             .expect_err("stale owner and ID must not release replacement");
         assert!(matches!(error, CrabError::LfsLockConflict { .. }));
         assert_eq!(mgr.list().await.unwrap(), vec![replacement]);
+    }
+
+    #[tokio::test]
+    async fn direct_storage_mutations_respect_hosted_publication() {
+        let store = memory_store();
+        let manager = LockManager::lfs(store.clone(), "repo");
+        let shared = LfsLockManager::lfs(store.clone().into_storage(), "repo");
+        let saved = manager.lock("asset.bin", "alice").await.unwrap();
+        let lease = crab_coordination::PushLock::acquire_internal(
+            store.into_storage().inner(),
+            "repo",
+            crab_coordination::LFS_LOCKS_RESOURCE,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert!(manager.lock("other.bin", "bob").await.is_err());
+        assert!(manager.unlock("asset.bin", "alice").await.is_err());
+        assert!(manager.force_unlock("asset.bin").await.is_err());
+        assert!(
+            manager
+                .force_unlock_with_id("asset.bin", &saved.id)
+                .await
+                .is_err()
+        );
+        assert_eq!(shared.list().await.unwrap(), vec![saved]);
+        lease.release().await.unwrap();
+        manager.unlock("asset.bin", "alice").await.unwrap();
+        assert!(shared.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn force_by_id_cannot_release_a_replacement() {
+        let manager = LockManager::lfs(memory_store(), "repo");
+        let first = manager.lock("asset.bin", "alice").await.unwrap();
+        manager.force_unlock("asset.bin").await.unwrap();
+        let current = manager.lock("asset.bin", "bob").await.unwrap();
+        assert!(matches!(
+            manager.force_unlock_with_id("asset.bin", &first.id).await,
+            Err(CrabError::Configuration { .. })
+        ));
+        assert_eq!(manager.list().await.unwrap(), vec![current]);
     }
 }

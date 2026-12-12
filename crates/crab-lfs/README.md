@@ -146,16 +146,18 @@ ordinary receipt-aware path uses the same body verifier when a receipt misses.
 
 `LfsLockManager` provides the shared CAS-backed LFS lock record format at
 `{prefix}/lfs/locks/{blake3(path)}`. `crab-server` uses this manager for
-the Git LFS File Locking API. The CLI uses the same namespace through a
-separate lock manager, so changes here do not automatically reach that CLI
-surface.
+the Git LFS File Locking API. The CLI uses the same manager for LFS and
+the distinct native `locks/files` namespace. The `crab::lfs::lock` API from
+`v2.0.0-alpha.1` retains CLI store and error types. Direct CLI LFS mutations and
+hosted publication acquire the same repository lease.
 
-Malformed shared lock records retain their object key and typed
+CLI and HTTP listings report malformed records. Errors retain the object key and typed
 `serde_json::Error` source, including its category and location. Shared
 `unlock_with_id` and `force_unlock` return an exact existing tombstone unchanged
 so a caller can recover from a lost success response. Both report `NotFound`
-when the record is absent; the CLI's separate force-unlock treats absence as
-success.
+when the record is absent. A path-only owner unlock also reports `NotFound`
+on a tombstone. Both CLI force-by-path commands treat absence as success.
+Forced release by ID checks the ID again when writing the tombstone.
 
 ## Usage
 

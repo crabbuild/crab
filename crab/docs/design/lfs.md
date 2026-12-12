@@ -491,13 +491,13 @@ During `git push`, the pre-push hook checks whether any files being
 pushed are locked by another user. If conflicts are found, the push
 warns the user and requires `--force` to proceed.
 
-**Source:** `crab/src/lfs/lock.rs`
+**Source:** `crab/src/cmd/lfs/locks.rs`
 
-These are Crab CLI locks, not the Git LFS File Locking HTTP API. The
-standalone custom-transfer profile handles object upload and download only;
-stock `git lfs lock`, `git lfs unlock`, and `git lfs locks` require an
-external LFS server. Direct repositories should use the corresponding
-`crab lfs` commands.
+Direct repositories use `crab lfs` commands. The standalone custom-transfer
+protocol covers uploads and downloads. Hosted repositories expose the Git LFS
+File Locking API through `crab-server`. Direct LFS lock changes acquire the
+same repository lease as hosted publication. Forced unlock by ID rechecks
+that ID before writing the release tombstone.
 
 -----
 

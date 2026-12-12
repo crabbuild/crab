@@ -94,7 +94,12 @@ pub async fn run_lfs_unlock(options: LfsUnlockOptions) -> Result<()> {
     let path = normalize_lock_path(&path, "lfs unlock")?;
 
     if options.force {
-        mgr.force_unlock(&path).await?;
+        // The path can acquire a replacement lock after the ID lookup.
+        if let Some(id) = id.as_deref() {
+            mgr.force_unlock_with_id(&path, id).await?;
+        } else {
+            mgr.force_unlock(&path).await?;
+        }
     } else {
         validate_unlock_worktree_path(&path)?;
         let owner = git_user_identity()?;
