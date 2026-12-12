@@ -9,7 +9,7 @@
 {{- end }}
 {{- $namespace := .Release.Namespace }}
 {{- $podPattern := printf "%s-.+" (include "crab-server.fullname" .) }}
-{{- $billingSelector := printf "namespace=%q,pod=~%q" $namespace $podPattern }}
+{{- $billingSelector := printf "namespace=%q,crab_release=%q" $namespace .Release.Name }}
 {{- $billingFresh := printf "(time() - crab_server_billing_sample_timestamp_seconds{%s} < 120)" $billingSelector }}
 {{- $billingEnabled := printf "max by (namespace) (crab_server_billing_enabled{%s})" $billingSelector }}
 apiVersion: monitoring.coreos.com/v1
