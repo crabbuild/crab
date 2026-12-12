@@ -10,9 +10,16 @@ import type {
   BillingInvoicePage,
   BillingRepositoryUsagePage,
 } from "@/lib/contracts";
+import { isStaleRequest, useRequestLifetime } from "@/lib/request-lifetime";
+import { openStripe } from "./billing-stripe";
 import { date, money } from "./billing-format";
 
-export function BillingHistory({ endpoint }: { endpoint: string }) {
+type BillingActions = { endpoint: string; csrf: string; recheck: () => void };
+
+export function BillingHistory({
+  endpoint,
+  csrf,
+}: Omit<BillingActions, "recheck">) {
   const [after, setAfter] = useState<string | null>(null);
   const query = after ? `?${new URLSearchParams({ after })}` : "";
   const page = useRequest<BillingInvoicePage>(
@@ -39,7 +46,10 @@ export function BillingHistory({ endpoint }: { endpoint: string }) {
               {data.items.length ? (
                 <InvoiceList
                   invoices={data.items}
-                  history={{ endpoint, recheck: page.retry }}
+                  endpoint={endpoint}
+                  csrf={csrf}
+                  recheck={page.retry}
+                  history
                 />
               ) : (
                 <p className="m-0">No invoices in this period.</p>
@@ -67,9 +77,10 @@ export function BillingHistory({ endpoint }: { endpoint: string }) {
 export function InvoiceList({
   invoices,
   history,
-}: {
+  ...actions
+}: BillingActions & {
   invoices: BillingInvoice[];
-  history?: { endpoint: string; recheck: () => void };
+  history?: boolean;
 }) {
   const [period, setPeriod] = useState<number | null>(null);
   return (
@@ -115,6 +126,13 @@ export function InvoiceList({
             <Badge variant="secondary">{invoice.status}</Badge>
             <span>{money(invoice.total_cents)}</span>
           </span>
+          {invoice.status === "open" && (
+            <InvoicePayment
+              key={invoice.period_start}
+              invoice={invoice}
+              {...actions}
+            />
+          )}
           {history && (
             <div className="w-full">
               <Button
@@ -139,8 +157,8 @@ export function InvoiceList({
               {period === invoice.period_start && (
                 <RepositoryUsagePage
                   key={period}
-                  endpoint={`${history.endpoint}/usage`}
-                  recheck={history.recheck}
+                  endpoint={`${actions.endpoint}/usage`}
+                  recheck={actions.recheck}
                   period={period}
                 />
               )}
@@ -149,6 +167,57 @@ export function InvoiceList({
         </li>
       ))}
     </ul>
+  );
+}
+
+function InvoicePayment({
+  invoice,
+  endpoint,
+  csrf,
+  recheck,
+}: BillingActions & { invoice: BillingInvoice }) {
+  const capture = useRequestLifetime({ scope: endpoint, route: true });
+  const [pending, setPending] = useState(false);
+  const [failed, setFailed] = useState(false);
+  async function open() {
+    const lifetime = capture();
+    setPending(true);
+    setFailed(false);
+    try {
+      await openStripe(
+        lifetime,
+        endpoint,
+        csrf,
+        { period_start: invoice.period_start },
+        recheck,
+      );
+    } catch (error) {
+      if (!isStaleRequest(error)) setFailed(true);
+    } finally {
+      if (lifetime.current()) setPending(false);
+    }
+  }
+  return (
+    <div className="w-full">
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={pending}
+        onClick={() => void open()}
+      >
+        {pending
+          ? "Opening Stripe…"
+          : invoice.payment_issue
+            ? "Resolve payment"
+            : "View invoice on Stripe"}
+        <span className="sr-only"> for {date(invoice.period_start)} UTC</span>
+      </Button>
+      {failed && (
+        <p role="alert" className="mt-1 text-sm text-destructive">
+          Could not open this invoice. Try again.
+        </p>
+      )}
+    </div>
   );
 }
 

@@ -32,6 +32,10 @@ pub(crate) fn owner_routes() -> Router<Arc<Server>> {
         .route("/api/organizations/{id}/billing/portal", post(portal))
         .route("/api/organizations/{id}/billing/cancel", post(cancel))
         .route("/api/organizations/{id}/billing/invoices", get(invoices))
+        .route(
+            "/api/organizations/{id}/billing/invoices/payment",
+            post(invoice_payment),
+        )
         .route("/api/organizations/{id}/billing/usage", get(usage))
         .layer(DefaultBodyLimit::max(1024))
 }
@@ -238,6 +242,31 @@ async fn portal(
         Err(error) => return private(unavailable(error)),
     };
     return_url(&server, &principal, id, url, "billing.stripe.com").await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InvoicePayment {
+    period_start: i64,
+}
+
+async fn invoice_payment(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<InvoicePayment>,
+) -> Response {
+    if let Err(error) = owner(&server, &principal, id).await {
+        return private(error);
+    }
+    let Some(billing) = &server.billing else {
+        return private(StatusCode::NOT_FOUND);
+    };
+    let url = match billing.invoice_payment_url(id, input.period_start).await {
+        Ok(url) => url,
+        Err(error) => return private(unavailable(error)),
+    };
+    return_url(&server, &principal, id, url, "invoice.stripe.com").await
 }
 
 async fn cancel(

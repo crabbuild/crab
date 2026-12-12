@@ -74,6 +74,69 @@ impl Invoice {
 }
 
 #[derive(Deserialize)]
+pub(super) struct InvoiceSnapshot {
+    #[serde(flatten)]
+    pub invoice: Invoice,
+    pub hosted_invoice_url: Option<String>,
+    payments: Page<InvoicePayment>,
+}
+
+#[derive(Deserialize)]
+struct InvoicePayment {
+    invoice: String,
+    is_default: bool,
+    status: String,
+    livemode: bool,
+    payment: Payment,
+}
+
+#[derive(Deserialize)]
+struct Payment {
+    payment_intent: Option<PaymentIntent>,
+}
+
+#[derive(Deserialize)]
+struct PaymentIntent {
+    customer: Option<String>,
+    status: String,
+    livemode: bool,
+    last_payment_error: Option<serde::de::IgnoredAny>,
+}
+
+impl InvoiceSnapshot {
+    pub(super) fn payment_issue(&self) -> Result<Option<&'static str>, Error> {
+        if self.invoice.status != "open" {
+            return Ok(None);
+        }
+        // Only the default payment tracks this invoice's remaining balance.
+        // A new invoice can require a method before any payment was attempted.
+        let Some(payment) = self
+            .payments
+            .data
+            .iter()
+            .find(|p| p.is_default && p.status == "open")
+        else {
+            return Ok(None);
+        };
+        let Some(intent) = &payment.payment.payment_intent else {
+            return Ok(None);
+        };
+        if payment.livemode
+            || intent.livemode
+            || payment.invoice != self.invoice.id
+            || intent.customer.as_ref() != Some(&self.invoice.customer)
+        {
+            return Err(Error::StripeMismatch);
+        }
+        Ok(match intent.status.as_str() {
+            "requires_action" => Some("action_required"),
+            "requires_payment_method" if intent.last_payment_error.is_some() => Some("failed"),
+            _ => None,
+        })
+    }
+}
+
+#[derive(Deserialize)]
 pub(super) struct Page<T> {
     pub data: Vec<T>,
     pub has_more: bool,

@@ -79,62 +79,8 @@ async fn stripe_test_clock_collects_crab_invoice() {
         )
         .await
         .unwrap();
-    let card: Id = billing
-        .stripe
-        .post(
-            "payment_methods/pm_card_visa/attach",
-            None,
-            &[("customer", &customer.id)],
-        )
-        .await
-        .unwrap();
-    let _: Id = billing
-        .stripe
-        .post(
-            &format!("customers/{}", customer.id),
-            None,
-            &[("invoice_settings[default_payment_method]", &card.id)],
-        )
-        .await
-        .unwrap();
-
-    // Both workers certify this audited empty service window.
-    let current = Period::at(now).unwrap();
-    let previous =
-        Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
-    query(
-        "INSERT INTO crab_billing_accounts (organization, authorizing_actor, setup_attempt,
-           created_at, plan_revision, stripe_customer, payment_ready, activated_at)
-         VALUES ($1, $2, $3, $4, 1, $5, true, $4)",
-    )
-    .bind(organization)
-    .bind(actor)
-    .bind(Uuid::now_v7())
-    .bind(previous.start)
-    .bind(&customer.id)
-    .execute(&billing.pool)
-    .await
-    .unwrap();
-    certify_empty_storage(&harness, organization, previous).await;
-    billing
-        .approve_delivery_coverage(
-            organization,
-            Approval {
-                period_start: previous.start,
-                audit_digest: "a".repeat(64),
-            },
-        )
-        .await
-        .unwrap();
-    billing.certify_delivery_period().await.unwrap();
-    billing.seal_ready_period().await.unwrap();
-    billing.collect_next().await.unwrap();
-    let invoice: String =
-        query_scalar("SELECT stripe_invoice FROM crab_billing_periods WHERE organization = $1")
-            .bind(organization)
-            .fetch_one(&billing.pool)
-            .await
-            .unwrap();
+    let (_, invoice) =
+        issue_team_invoice(&harness, organization, actor, &customer.id, "pm_card_visa").await;
     let invoice_path = format!("invoices/{invoice}");
     let open: super::stripe::Invoice = billing.stripe.get(&invoice_path).await.unwrap();
     assert!(!open.livemode);
@@ -791,6 +737,73 @@ async fn submit_storage_audit(
         .await
         .unwrap()
         .status()
+}
+
+async fn issue_team_invoice(
+    harness: &crate::tests::http::Harness,
+    organization: Uuid,
+    actor: Uuid,
+    customer: &str,
+    method: &str,
+) -> (Period, String) {
+    let billing = harness.server.billing.as_ref().unwrap();
+    let card: Id = billing
+        .stripe
+        .post(
+            &format!("payment_methods/{method}/attach"),
+            None,
+            &[("customer", customer)],
+        )
+        .await
+        .unwrap();
+    let _: Id = billing
+        .stripe
+        .post(
+            &format!("customers/{customer}"),
+            None,
+            &[("invoice_settings[default_payment_method]", &card.id)],
+        )
+        .await
+        .unwrap();
+
+    // Both workers certify this audited empty service window.
+    let current = Period::at(OffsetDateTime::now_utc()).unwrap();
+    let previous =
+        Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
+    query(
+        "INSERT INTO crab_billing_accounts (organization, authorizing_actor, setup_attempt,
+           created_at, plan_revision, stripe_customer, payment_ready, activated_at)
+         VALUES ($1, $2, $3, $4, 1, $5, true, $4)",
+    )
+    .bind(organization)
+    .bind(actor)
+    .bind(Uuid::now_v7())
+    .bind(previous.start)
+    .bind(customer)
+    .execute(&billing.pool)
+    .await
+    .unwrap();
+    certify_empty_storage(harness, organization, previous).await;
+    billing
+        .approve_delivery_coverage(
+            organization,
+            Approval {
+                period_start: previous.start,
+                audit_digest: "a".repeat(64),
+            },
+        )
+        .await
+        .unwrap();
+    billing.certify_delivery_period().await.unwrap();
+    billing.seal_ready_period().await.unwrap();
+    billing.collect_next().await.unwrap();
+    let invoice: String =
+        query_scalar("SELECT stripe_invoice FROM crab_billing_periods WHERE organization = $1")
+            .bind(organization)
+            .fetch_one(&billing.pool)
+            .await
+            .unwrap();
+    (previous, invoice)
 }
 
 async fn certify_empty_storage(

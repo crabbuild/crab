@@ -34,6 +34,7 @@ import type {
   BillingCurrentUsage,
   BillingOverview,
 } from "@/lib/contracts";
+import { openStripe } from "./billing-stripe";
 import { InvoiceList, RepositoryUsage } from "./billing-history";
 import { date, money } from "./billing-format";
 import { isStaleRequest, useRequestLifetime } from "@/lib/request-lifetime";
@@ -174,36 +175,12 @@ function HostedBilling({
   const [error, setError] = useState("");
   const [showCancellation, setShowCancellation] = useState(false);
   const capture = useRequestLifetime({ scope: endpoint, route: true });
-  async function openStripe(action: "setup" | "portal") {
+  async function managePayment(action: "setup" | "portal") {
     const lifetime = capture();
     setPending(true);
     setError("");
     try {
-      const response = await lifetime.fetch(`${endpoint}/${action}`, {
-        method: "POST",
-        credentials: "same-origin",
-        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
-        body:
-          action === "setup"
-            ? JSON.stringify({ accepted_pilot_pricing: true })
-            : undefined,
-      });
-      if ([401, 403, 404].includes(response.status)) return refresh();
-      if (!response.ok) throw new Error("Stripe session unavailable");
-      const result = (await lifetime.read(() => response.json())) as {
-        url: string;
-      };
-      const destination = new URL(result.url);
-      const host =
-        action === "setup" ? "checkout.stripe.com" : "billing.stripe.com";
-      if (
-        destination.origin !== `https://${host}` ||
-        destination.username ||
-        destination.password
-      )
-        throw new Error("Invalid Stripe session address");
-      lifetime.check();
-      window.location.assign(destination.href);
+      await openStripe(lifetime, endpoint, csrf, action, refresh);
     } catch (failure) {
       if (!isStaleRequest(failure))
         setError("Could not open Stripe. Try again.");
@@ -273,7 +250,7 @@ function HostedBilling({
             {data.can_set_up && (
               <Button
                 disabled={pending}
-                onClick={() => void openStripe("setup")}
+                onClick={() => void managePayment("setup")}
               >
                 Set up Stripe test billing
               </Button>
@@ -281,7 +258,7 @@ function HostedBilling({
             {data.can_manage_payment && (
               <Button
                 disabled={pending}
-                onClick={() => void openStripe("portal")}
+                onClick={() => void managePayment("portal")}
               >
                 Manage payment details
               </Button>
@@ -413,7 +390,12 @@ function HostedBilling({
         </CardHeader>
         {data.invoices.length > 0 && (
           <CardContent>
-            <InvoiceList invoices={data.invoices} />
+            <InvoiceList
+              invoices={data.invoices}
+              endpoint={endpoint}
+              csrf={csrf}
+              recheck={refresh}
+            />
             <Button variant="outline" className="mt-3" asChild>
               <Link href="?tab=billing&view=invoices">
                 View invoice history

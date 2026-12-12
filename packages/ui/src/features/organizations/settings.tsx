@@ -133,7 +133,7 @@ export function OrganizationSettings({
     privileges: <RepositoryPolicySettings organization={id} csrf={csrf} />,
     billing:
       url.searchParams.get("view") === "invoices" ? (
-        <BillingHistory key={id} endpoint={`${endpoint}/billing`} />
+        <BillingHistory key={id} csrf={csrf} endpoint={`${endpoint}/billing`} />
       ) : (
         <OrganizationBilling
           key={id}

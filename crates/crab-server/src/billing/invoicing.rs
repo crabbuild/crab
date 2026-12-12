@@ -8,7 +8,7 @@ use crate::server::Server;
 use super::{
     Billing, Error,
     adjustments::Kind,
-    stripe::{Event, Id, Invoice, Session, SetupIntent, valid_id},
+    stripe::{Event, Id, Invoice, InvoiceSnapshot, Session, SetupIntent, valid_id},
 };
 
 impl Billing {
@@ -271,33 +271,90 @@ impl Billing {
         let Some((organization, start, customer, total)) = binding else {
             return Ok(());
         };
-        let invoice = self
-            .stripe
-            .get::<Invoice>(&format!("invoices/{id}"))
+        self.sync_payment(id, organization, start, &customer, total, issue)
             .await?;
-        verify_invoice(&invoice, &customer, &intent(organization, start))?;
-        if invoice.id != id || invoice.total != total || !issued(&invoice) {
+        self.reconcile_invoice_credits(id).await?;
+        self.reconcile_invoice_adjustments(id).await
+    }
+
+    pub(super) async fn invoice_payment_url(
+        &self,
+        organization: Uuid,
+        start: i64,
+    ) -> Result<String, Error> {
+        let (id, customer, total): (String, String, i64) = sqlx::query_as::query_as(
+            "SELECT p.stripe_invoice, a.stripe_customer, p.invoice_total_cents
+             FROM crab_billing_periods p JOIN crab_billing_accounts a USING (organization)
+             WHERE p.organization=$1 AND p.period_start=$2 AND p.invoice_status='open'",
+        )
+        .bind(organization)
+        .bind(start)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(Error::Conflict)?;
+        // Retrieve hosted links on demand. They expire and must stay out of
+        // the ledger and browser overview.
+        self.sync_payment(&id, organization, start, &customer, total, None)
+            .await?
+            .ok_or(Error::Conflict)
+    }
+
+    async fn sync_payment(
+        &self,
+        id: &str,
+        organization: Uuid,
+        start: i64,
+        customer: &str,
+        total: i64,
+        issue: Option<(&str, i64)>,
+    ) -> Result<Option<String>, Error> {
+        if !valid_id(id, "in_") {
             return Err(Error::StripeMismatch);
         }
-        sqlx::query::query(
+        let snapshot: InvoiceSnapshot = self
+            .stripe
+            .get(&format!(
+                "invoices/{id}?expand%5B%5D=payments.data.payment.payment_intent"
+            ))
+            .await?;
+        let invoice = &snapshot.invoice;
+        verify_invoice(invoice, customer, &intent(organization, start))?;
+        if invoice.id != id || invoice.total != total || !issued(invoice) {
+            return Err(Error::StripeMismatch);
+        }
+        // Stripe can send both failed and action-required for one attempt.
+        // Prefer the current intent and keep event ordering for signed hints.
+        let problem = snapshot
+            .payment_issue()?
+            .or_else(|| issue.map(|(kind, _)| kind));
+        let updated = sqlx::query::query(
             "UPDATE crab_billing_periods SET invoice_status = $2,
                 next_payment_at = $3, payment_issue = CASE WHEN $2 <> 'open' THEN NULL
+                    WHEN $5 = 0 THEN COALESCE($4, payment_issue)
                     WHEN $5 > payment_issue_at OR ($5 = payment_issue_at AND $4 = 'action_required')
                     THEN $4 ELSE payment_issue END,
                 payment_issue_at = GREATEST(payment_issue_at, $5)
-             WHERE stripe_invoice = $1 AND
+             WHERE stripe_invoice = $1 AND organization=$6 AND period_start=$7 AND
              (invoice_status IS NULL OR invoice_status IN ('draft', 'open') OR invoice_status = $2
                 OR (invoice_status = 'uncollectible' AND $2 IN ('paid', 'void')))",
         )
         .bind(id)
         .bind(&invoice.status)
         .bind(invoice.next_payment())
-        .bind(issue.map(|(kind, _)| kind))
+        .bind(problem)
         .bind(issue.map_or(0, |(_, created)| created))
+        .bind(organization)
+        .bind(start)
         .execute(&self.pool)
         .await?;
-        self.reconcile_invoice_credits(id).await?;
-        self.reconcile_invoice_adjustments(id).await
+        // A concurrent payment webhook can settle the invoice during the GET.
+        if invoice.status != "open" || updated.rows_affected() != 1 {
+            return Ok(None);
+        }
+        snapshot
+            .hosted_invoice_url
+            .map(Some)
+            .ok_or(Error::StripeMismatch)
     }
 
     pub(crate) async fn collection_paused(&self) -> Result<bool, Error> {

@@ -14,6 +14,12 @@ Billing identifies the oldest unresolved service month even when a later
 invoice has been paid. It separates incomplete or quarantined usage,
 verified months awaiting invoicing and Stripe reconciliation. The notice
 clears when that month has an invoice or a confirmed zero charge.
+Owners can resolve an open invoice from either list. Crab retrieves its
+[hosted payment page](https://docs.stripe.com/invoicing/hosted-invoice-page)
+only after checking the payer and current invoice. Reconciliation inspects
+the [default InvoicePayment](https://docs.stripe.com/api/invoice-payment/object)
+and its PaymentIntent so delayed notifications do not hide a decline or
+customer authentication request. Payment and service status remain separate.
 The overview shows current-month download and storage observations,
 remaining allowances and a provisional pre-tax subtotal when both meters have
 enough evidence. It shows the latest verified month separately. The
@@ -673,8 +679,8 @@ organizations come from the server's rating function.
 
 Implement `GET /api/organizations/{id}/billing` for the bounded overview,
 `GET .../billing/invoices` and `GET .../billing/usage` for cursor-based history,
-and owner-authorized `POST .../billing/setup`, `.../portal`, and
-`.../cancel` for actions. Return generated Rust/TypeScript contracts with
+and owner-authorized `POST .../billing/setup`, `.../portal`,
+`.../invoices/payment` and `.../cancel` for actions. Return generated Rust/TypeScript contracts with
 integer minor-unit amounts, exact decimal quantity strings, explicit period
 boundaries, and a server-assigned action set. Keep payment links out of the
 overview. Use owner-bound rechecks and private, non-cacheable responses.

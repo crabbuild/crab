@@ -11,6 +11,21 @@ to payment management. Open invoices refresh every 30 seconds while the page
 is visible. Once Stripe confirms payment, the previous payment warning and
 retry date disappear.
 
+On an open invoice, use **Resolve payment** for a failed attempt or a
+payment requiring authentication. **View invoice on Stripe** opens the
+same hosted page for other open invoices. Stripe collects the payment
+details. Use **Manage payment details** for the default method on future
+invoices. Neither a failed payment nor opening a payment page changes
+repository access.
+
+Both invoice lists call `POST /api/organizations/{id}/billing/invoices/payment`
+with the UTC `period_start` in seconds and the normal owner session and CSRF
+token. Crab checks the stored customer, invoice ID, intent, currency, total
+and Stripe mode against a fresh invoice. A settled invoice returns HTTP 409
+and the UI reloads the list. The link is private and uncacheable. It never
+appears in invoice history or the ledger. See the
+[Stripe hosted invoice page](https://docs.stripe.com/invoicing/hosted-invoice-page).
+
 **Pending billing** shows the oldest completed UTC month still awaiting
 resolution. It can appear alongside a later paid invoice. The notice
 distinguishes missing usage evidence, usage under review, verified usage
@@ -545,6 +560,21 @@ payment method saved before replaying the event to check deduplication.
 It verifies the automatic service start after
 deployment approval, both native baselines, and a drained shadow transfer.
 The owner sees the active state after returning to Billing.
+
+Use a fresh database for each payment recovery fixture. The first uses the
+same CLI and browser as the activation test. It forwards the failed and
+paid events and pays the original sandbox invoice with a Stripe test card.
+It checks the warning before consuming the failure event and verifies
+the paid result in invoice history. The second uses a method requiring
+authentication. It withholds the specific action event until after the
+invoice is paid and checks that a stale payment request refreshes the ledger.
+
+```sh
+cargo nextest run -p crab-server --lib --locked --run-ignored ignored-only \
+  -E 'test(stripe_hosted_invoice_recovers_a_declined_payment)'
+cargo nextest run -p crab-server --lib --locked --run-ignored ignored-only \
+  -E 'test(stripe_invoice_action_survives_misordered_notifications_and_stale_payment_link)'
+```
 
 The mid-month fixture creates a managed repository with an initial README,
 retries the same request, and renames the repository. It replays the native

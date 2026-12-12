@@ -460,11 +460,34 @@ test("invoice history recovers payments and keeps repository pages in the select
   await page.goto(`${root}?tab=billing&view=invoices`);
   await expect(page.getByText("Payment requires action")).toBeVisible();
   await expect(page.getByText(/Next payment/)).toBeVisible();
+  const resolve = page.getByRole("button", {
+    name: /Resolve payment for Nov 1/,
+  });
+  await page.route(
+    `**/api/organizations/${id}/billing/invoices/payment`,
+    (route) => {
+      expect(route.request().method()).toBe("POST");
+      expect(route.request().headers()["x-csrf-token"]).toBe("csrf");
+      expect(route.request().postDataJSON()).toEqual({
+        period_start: invoice.period_start,
+      });
+      return route.fulfill({
+        json: { url: "https://billing.stripe.com/not-an-invoice" },
+      });
+    },
+  );
+  await resolve.press("Enter");
+  await expect(
+    page.getByRole("alert").filter({ hasText: "Could not open this invoice" }),
+  ).toBeVisible();
+  await expectNoAccessibilityViolations(page);
   invoice.status = "paid";
   invoice.payment_issue = null;
   invoice.next_payment_at = null;
   await page.clock.fastForward(30_000);
   await expect(page.getByText("paid", { exact: true })).toBeVisible();
+  await expect(resolve).toHaveCount(0);
+  await expect(page.getByText(/Could not open this invoice/)).toHaveCount(0);
   await expect(page.getByText("Payment requires action")).toHaveCount(0);
   await expect(page.getByText(/Next payment/)).toHaveCount(0);
   await page.getByRole("button", { name: "Older invoices" }).click();
@@ -491,6 +514,39 @@ test("invoice history recovers payments and keeps repository pages in the select
   await expect(page.getByText("Unable to load this view")).toBeVisible();
   await expect(page.getByText("$44.00")).toHaveCount(0);
   await expect(page.getByText("old-repo")).toHaveCount(0);
+});
+
+test("a payment settled on Stripe refreshes the stale invoice before navigation", async ({
+  page,
+}) => {
+  await fixture(page);
+  let status = "open";
+  const invoices = `**/api/organizations/${id}/billing/invoices`;
+  await page.route(invoices, (route) => {
+    const item: BillingInvoice = {
+      period_start: 1793491200,
+      period_end: 1796083200,
+      status,
+      total_cents: 3900,
+      credited_cents: 0,
+      standalone_refund_cents: 0,
+      dispute_status: null,
+      disputed_cents: null,
+      next_payment_at: null,
+      payment_issue: null,
+    };
+    return route.fulfill({ json: { items: [item], next: null } });
+  });
+  await page.route(`${invoices}/payment`, (route) => {
+    status = "paid";
+    return route.fulfill({ status: 409 });
+  });
+  await page.goto(`${root}?tab=billing&view=invoices`);
+  const payment = page.getByRole("button", { name: /View invoice on Stripe/ });
+  await payment.click();
+  await expect(page.getByText("paid", { exact: true })).toBeVisible();
+  await expect(payment).toHaveCount(0);
+  await expect(page.getByText(/Could not open this invoice/)).toHaveCount(0);
 });
 
 test("billing displays service usage and issued invoice amounts separately", async ({

@@ -5,9 +5,7 @@ use crate::tests::http::{Harness, browser::Browser, organizations};
 
 use super::*;
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL, Stripe test credentials, Stripe CLI and agent-browser"]
-async fn stripe_checkout_activates_after_native_qualification() {
+async fn forwarding(events: &str) -> (Harness, tokio::process::Child, String) {
     let mut config = restoration::billing_config();
     let key = std::fs::read_to_string(&config.stripe_key_file).unwrap();
     assert!(key.starts_with("sk_test_") || key.starts_with("rk_test_"));
@@ -15,13 +13,7 @@ async fn stripe_checkout_activates_after_native_qualification() {
         let mut command = tokio::process::Command::new("stripe");
         command
             .env("STRIPE_API_KEY", key.trim())
-            .args([
-                "listen",
-                "--events-from",
-                "@self",
-                "--events",
-                "checkout.session.completed",
-            ])
+            .args(["listen", "--events-from", "@self", "--events", events])
             .kill_on_drop(true);
         command
     };
@@ -43,13 +35,71 @@ async fn stripe_checkout_activates_after_native_qualification() {
     std::fs::write(signing_file.path(), secret.trim()).unwrap();
     config.stripe_webhook_secret_file = signing_file.path().to_owned();
     let harness = Harness::with_billing(config).await;
-    let mut listener = listen()
+    let listener = listen()
         .arg("--forward-to")
         .arg(format!("{}/api/billing/stripe/webhook", harness.origin))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
+    (harness, listener, secret)
+}
+
+async fn forwarded(
+    harness: &Harness,
+    listener: &mut tokio::process::Child,
+    kind: &str,
+    object: &str,
+) {
+    let billing = harness.server.billing.as_ref().unwrap();
+    // Require the original Stripe delivery before any locally signed replay.
+    tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        loop {
+            assert!(
+                listener.try_wait().unwrap().is_none(),
+                "Stripe listener exited"
+            );
+            let received: bool = query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM crab_billing_webhooks
+                 WHERE kind=$2 AND stripe_object=$1 AND NOT processed)",
+            )
+            .bind(object)
+            .bind(kind)
+            .fetch_one(&billing.pool)
+            .await
+            .unwrap();
+            if received {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("Stripe CLI did not deliver {kind}"));
+    billing.consume_event(&harness.server).await.unwrap();
+}
+
+async fn owner_read(harness: &Harness, path: &str, owner: &str) -> Value {
+    let response = harness
+        .http
+        .get(format!("{}{path}", harness.origin))
+        .header(axum::http::header::COOKIE, owner)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        response.headers()[axum::http::header::CACHE_CONTROL],
+        "private, no-store"
+    );
+    response.json::<Value>().await.unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL, Stripe test credentials, Stripe CLI and agent-browser"]
+async fn stripe_checkout_activates_after_native_qualification() {
+    let (harness, mut listener, secret) = forwarding("checkout.session.completed").await;
     let billing = harness.server.billing.as_ref().unwrap();
     let (organization, actor, _) = organizations::bootstrap(&harness).await;
     let owner = harness.login().await;
@@ -62,22 +112,7 @@ async fn stripe_checkout_activates_after_native_qualification() {
     let repository: Uuid = serde_json::from_value(repository["id"].clone()).unwrap();
     let repo = harness.server.repositories.by_id(repository).unwrap();
     let billing_api = format!("/api/organizations/{organization}/billing");
-    let overview = || async {
-        let response = harness
-            .http
-            .get(format!("{}{billing_api}", harness.origin))
-            .header(axum::http::header::COOKIE, &owner)
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap();
-        assert_eq!(
-            response.headers()[axum::http::header::CACHE_CONTROL],
-            "private, no-store"
-        );
-        response.json::<Value>().await.unwrap()
-    };
+    let overview = || owner_read(&harness, &billing_api, &owner);
     let billing_page = format!(
         "{}/-/organizations/{organization}?tab=billing",
         harness.origin
@@ -100,36 +135,19 @@ async fn stripe_checkout_activates_after_native_qualification() {
         ])
         .await;
     let email = format!("crab-billing-{organization}@example.com");
-    enter_test_payment_method(&browser, &email).await;
+    enter_test_payment_method(&browser, Some(&email)).await;
     let account = billing.account(organization).await.unwrap().unwrap();
     let checkout = account.checkout_session.as_deref().unwrap();
     submit_test_checkout(&browser, billing, checkout).await;
     assert_eq!(account.authorizing_actor, actor);
-    // Require the original Stripe delivery before any locally signed replay.
-    tokio::time::timeout(std::time::Duration::from_secs(45), async {
-        loop {
-            assert!(
-                listener.try_wait().unwrap().is_none(),
-                "Stripe listener exited"
-            );
-            let received: bool = query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM crab_billing_webhooks
-                 WHERE kind='checkout.session.completed' AND stripe_object=$1 AND NOT processed)",
-            )
-            .bind(checkout)
-            .fetch_one(&billing.pool)
-            .await
-            .unwrap();
-            if received {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
-    })
-    .await
-    .expect("Stripe CLI did not deliver the hosted Checkout completion");
+    forwarded(
+        &harness,
+        &mut listener,
+        "checkout.session.completed",
+        checkout,
+    )
+    .await;
     listener.kill().await.unwrap();
-    billing.consume_event(&harness.server).await.unwrap();
     assert_eq!(overview().await["status"], "metering_pending");
     replay_stripe_event(
         &harness,
@@ -303,20 +321,31 @@ async fn stripe_checkout_activates_after_native_qualification() {
     harness.close().await;
 }
 
-async fn enter_test_payment_method(browser: &Browser, email: &str) {
+async fn enter_test_payment_method(browser: &Browser, email: Option<&str>) {
+    // The hosted invoice already identifies the customer. Checkout also
+    // collects an email and cardholder name when saving the first method.
     for (labels, action, value) in [
         (&["textbox \"Email\""][..], "fill", email),
-        (&["textbox \"Card number\""], "fill", "4242424242424242"),
-        (&["textbox \"Expiration"], "fill", "1230"),
-        (&["textbox \"Security code\""], "fill", "123"),
+        (
+            &["textbox \"Card number\""],
+            "fill",
+            Some("4242424242424242"),
+        ),
+        (&["textbox \"Expiration"], "fill", Some("1230")),
+        (&["textbox \"Security code\""], "fill", Some("123")),
         (
             &["textbox \"Name on card\""],
             "fill",
-            "Crab Billing Fixture",
+            email.map(|_| "Crab Billing Fixture"),
         ),
-        (&["combobox \"Country\""], "select", "US"),
-        (&["textbox \"ZIP", "textbox \"Postal"], "fill", "94103"),
+        (&["combobox \"Country\""], "select", Some("US")),
+        (
+            &["textbox \"ZIP", "textbox \"Postal"],
+            "fill",
+            Some("94103"),
+        ),
     ] {
+        let Some(value) = value else { continue };
         let reference = tokio::time::timeout(std::time::Duration::from_secs(25), async {
             loop {
                 let snapshot = browser.run(&["snapshot", "-i"]).await;
@@ -474,5 +503,205 @@ async fn activation_waits_for_a_current_owner_and_an_enabled_tenant() {
         .await
         .unwrap();
     assert!(activate().await.is_some());
+    harness.close().await;
+}
+
+async fn declined_payment(
+    harness: &Harness,
+    organization: Uuid,
+    actor: Uuid,
+    method: &str,
+) -> (Period, String, String) {
+    let billing = harness.server.billing.as_ref().unwrap();
+    let customer: Id = billing
+        .stripe
+        .post(
+            "customers",
+            None,
+            &[("metadata[crab_organization]", &organization.to_string())],
+        )
+        .await
+        .unwrap();
+    let (period, invoice) =
+        issue_team_invoice(harness, organization, actor, &customer.id, method).await;
+    let declined = billing
+        .stripe
+        .post::<Id>(&format!("invoices/{invoice}/pay"), None, &[])
+        .await;
+    assert!(matches!(
+        declined,
+        Err(super::super::Error::StripeStatus(402))
+    ));
+    (period, invoice, customer.id)
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+async fn stripe_invoice_action_survives_misordered_notifications_and_stale_payment_link() {
+    let config = restoration::billing_config();
+    let secret = std::fs::read_to_string(&config.stripe_webhook_secret_file).unwrap();
+    let harness = Harness::with_billing(config).await;
+    let billing = harness.server.billing.as_ref().unwrap();
+    let (organization, actor, _) = organizations::bootstrap(&harness).await;
+    let owner = harness.login().await;
+    let (period, invoice, customer) = declined_payment(
+        &harness,
+        organization,
+        actor,
+        "pm_card_threeDSecure2Required",
+    )
+    .await;
+    let invoices = format!("/api/organizations/{organization}/billing/invoices");
+    let read = || owner_read(&harness, &invoices, &owner);
+    // One challenge emits a generic failure as well as the action request.
+    // Withhold the specific event until after settlement.
+    replay_stripe_event(&harness, secret.trim(), "invoice.payment_failed", &invoice).await;
+    assert_eq!(read().await["items"][0]["payment_issue"], "action_required");
+    let card: Id = billing
+        .stripe
+        .post(
+            "payment_methods/pm_card_visa/attach",
+            None,
+            &[("customer", &customer)],
+        )
+        .await
+        .unwrap();
+    let _: Id = billing
+        .stripe
+        .post(
+            &format!("invoices/{invoice}/pay"),
+            None,
+            &[("payment_method", &card.id)],
+        )
+        .await
+        .unwrap();
+    let stale = harness
+        .write(
+            reqwest::Method::POST,
+            &format!("{invoices}/payment"),
+            &owner,
+            json!({"period_start": period.start}),
+        )
+        .await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(read().await["items"][0]["status"], "paid");
+    replay_stripe_event(
+        &harness,
+        secret.trim(),
+        "invoice.payment_action_required",
+        &invoice,
+    )
+    .await;
+    assert!(read().await["items"][0]["payment_issue"].is_null());
+    harness.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL, Stripe test credentials, Stripe CLI and agent-browser"]
+async fn stripe_hosted_invoice_recovers_a_declined_payment() {
+    let (harness, mut listener, secret) = forwarding("invoice.payment_failed,invoice.paid").await;
+    let billing = harness.server.billing.as_ref().unwrap();
+    let (organization, actor, _) = organizations::bootstrap(&harness).await;
+    let (other, _, _) = organizations::bootstrap(&harness).await;
+    let owner = harness.login().await;
+    let (period, invoice, _) =
+        declined_payment(&harness, organization, actor, "pm_card_chargeCustomerFail").await;
+    let invoices = format!("/api/organizations/{organization}/billing/invoices");
+    // Reconcile while the actual Stripe notification is still queued.
+    billing.refresh_invoice(&invoice).await.unwrap();
+    let observed = owner_read(&harness, &invoices, &owner).await;
+    assert_eq!(observed["items"][0]["payment_issue"], "failed");
+    forwarded(&harness, &mut listener, "invoice.payment_failed", &invoice).await;
+    let path = format!("{invoices}/payment");
+    let input = json!({"period_start": period.start});
+    let view = owner_read(&harness, &invoices, &owner).await;
+    assert_eq!(view["items"][0]["payment_issue"], "failed");
+    assert!(!view.to_string().contains("invoice.stripe.com"));
+    let missing_csrf = harness
+        .http
+        .post(format!("{}{path}", harness.origin))
+        .header("cookie", &owner)
+        .json(&input)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
+    for (payer, start, status) in [
+        (other, period.start, StatusCode::CONFLICT),
+        (organization, period.end, StatusCode::CONFLICT),
+        (organization, period.start, StatusCode::OK),
+    ] {
+        let response = harness
+            .write(
+                reqwest::Method::POST,
+                &format!("/api/organizations/{payer}/billing/invoices/payment"),
+                &owner,
+                json!({"period_start": start}),
+            )
+            .await;
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["cache-control"], "private, no-store");
+    }
+
+    let page = format!(
+        "{}/-/organizations/{organization}?tab=billing&view=invoices",
+        harness.origin
+    );
+    let browser = Browser::new("invoice-recovery");
+    browser.run(&["open", &page]).await;
+    browser.sign_in().await;
+    browser
+        .run(&["wait", "--text", "Payment attempt failed"])
+        .await;
+    browser
+        .run(&[
+            "find",
+            "role",
+            "button",
+            "click",
+            "--name",
+            "Resolve payment",
+        ])
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let snapshot = browser.run(&["snapshot", "-i"]).await;
+            if snapshot.contains("textbox \"Card number\"") {
+                break;
+            }
+            if let Some(card) = checkout_reference(&snapshot, &["button \"Card\""]) {
+                browser.run(&["click", &card]).await;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("Hosted invoice did not offer card payment");
+    enter_test_payment_method(&browser, None).await;
+    let snapshot = browser.run(&["snapshot", "-i"]).await;
+    let pay = checkout_reference(&snapshot, &["button \"Pay\""]).unwrap();
+    browser.run(&["focus", &pay]).await;
+    browser.run(&["press", "Enter"]).await;
+    browser.run(&["wait", "--text", "Invoice paid"]).await;
+    forwarded(&harness, &mut listener, "invoice.paid", &invoice).await;
+    listener.kill().await.unwrap();
+    replay_stripe_event(&harness, secret.trim(), "invoice.payment_failed", &invoice).await;
+    let settled = owner_read(&harness, &invoices, &owner).await;
+    assert_eq!(settled["items"].as_array().unwrap().len(), 1);
+    assert_eq!(settled["items"][0]["status"], "paid");
+    assert_eq!(settled["items"][0]["total_cents"], 3900);
+    assert!(settled["items"][0]["payment_issue"].is_null());
+    assert!(settled["items"][0]["next_payment_at"].is_null());
+    let stale = harness
+        .write(reqwest::Method::POST, &path, &owner, input)
+        .await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    browser.run(&["open", &page]).await;
+    browser.run(&["wait", "--text", "paid"]).await;
+    let snapshot = browser.run(&["snapshot"]).await;
+    assert!(snapshot.contains("$39.00"));
+    assert!(!snapshot.contains("Resolve payment") && !snapshot.contains("Payment attempt failed"));
+    drop(browser);
     harness.close().await;
 }
