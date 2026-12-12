@@ -70,6 +70,7 @@ pub fn retry_class(err: &CrabError) -> RetryClass {
         },
         CrabError::CasConflict { .. } => RetryClass::StateDependent,
         CrabError::CorruptObject { .. }
+        | CrabError::LfsLockMetadata(_)
         | CrabError::GitPackCorrupt(_)
         | CrabError::WorkflowMetadataCorrupt(_)
         | CrabError::PackIntegrity { .. } => RetryClass::FatalAfterOneRetry,

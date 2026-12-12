@@ -31,11 +31,11 @@ through `crates/crab-server/src/git/lfs/mod.rs`.
 | --- | --- | --- |
 | Transfer integrity | `crates/crab-lfs/src/object_store.rs` | `crab/src/lfs/transfer_agent.rs` |
 | Origin proof | `crates/crab-lfs/src/object_store/origin.rs` | `crates/crab-read/src/dependency_proof.rs` |
-| Lock/unlock races | `crates/crab-lfs/src/lock.rs` | `crab/src/lfs/lock.rs` (separate implementation) |
+| Lock/unlock races | `crates/crab-lfs/src/lock.rs` | `crab/src/lfs/lock.rs` and `crates/crab-server/src/git/lfs/locking.rs` |
 
-The HTTP server uses the shared `LfsLockManager` for the Git LFS File Locking
-API. The CLI retains a separate implementation in `crab/src/lfs/lock.rs`; a
-shared-lock fix reaches HTTP but does not automatically reach that CLI surface.
+The CLI and HTTP API use `LfsLockManager`. Keep owner resolution and the
+`LFS_LOCKS_RESOURCE` publication lease in product code. Native CLI commands
+use a separate `locks/files` namespace.
 
 ## Invariants
 

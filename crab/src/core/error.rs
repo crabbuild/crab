@@ -313,6 +313,9 @@ pub enum CrabError {
     #[error("file locked by {owner} [CRAB-E0103]: {path}")]
     LfsLockConflict { path: String, owner: String },
 
+    #[error("invalid file lock metadata [CRAB-E0020]: {0}")]
+    LfsLockMetadata(#[source] crab_lfs::LfsLockError),
+
     // LFS transfer agent protocol error.
     #[error("LFS transfer protocol error [CRAB-E0104]: {0}")]
     LfsTransferProtocol(String),
@@ -2013,6 +2016,24 @@ impl From<crab_remote::checkpoint::CheckpointError> for CrabError {
     }
 }
 
+impl From<crab_lfs::LfsLockError> for CrabError {
+    fn from(error: crab_lfs::LfsLockError) -> Self {
+        use crab_lfs::LfsLockError;
+        match error {
+            LfsLockError::Conflict { path, owner } => Self::LfsLockConflict { path, owner },
+            LfsLockError::NotFound { path } => Self::NotFound { path },
+            LfsLockError::IdMismatch { path } => Self::Configuration {
+                key: "lfs unlock".into(),
+                origin: format!("lock ID does not match the current lock for {path}"),
+            },
+            LfsLockError::Storage(source) => Self::from(source),
+            LfsLockError::Corrupt { .. } | LfsLockError::Serialization(_) => {
+                Self::LfsLockMetadata(error)
+            }
+        }
+    }
+}
+
 impl From<crab_remote::publication::Error> for CrabError {
     fn from(error: crab_remote::publication::Error) -> Self {
         match error {
@@ -2385,6 +2406,7 @@ impl CrabError {
             | Self::ConcurrentMaintenance { .. } => 3,
 
             Self::CorruptObject { .. }
+            | Self::LfsLockMetadata(_)
             | Self::GitPackCorrupt(_)
             | Self::WorkflowMetadataCorrupt(_)
             | Self::OriginIntegrity { .. }
@@ -2585,6 +2607,7 @@ impl CrabError {
             Self::PushLockHeld { .. } => "CRAB-E0012",
             Self::NonFastForward { .. } => "CRAB-E0017",
             Self::CorruptObject { .. }
+            | Self::LfsLockMetadata(_)
             | Self::GitPackCorrupt(_)
             | Self::WorkflowMetadataCorrupt(_)
             | Self::OriginIntegrity { .. } => "CRAB-E0020",
@@ -2794,6 +2817,7 @@ impl CrabError {
             | Self::FileChangedDuringStaging { .. } => ErrorCategory::Conflict,
 
             Self::CorruptObject { .. }
+            | Self::LfsLockMetadata(_)
             | Self::GitPackCorrupt(_)
             | Self::WorkflowMetadataCorrupt(_)
             | Self::OriginIntegrity { .. }
@@ -3011,6 +3035,7 @@ impl CrabError {
             | Self::PushIntegrationFailed { .. }
             | Self::FileChangedDuringStaging { .. }
             | Self::CorruptObject { .. }
+            | Self::LfsLockMetadata(_)
             | Self::GitPackCorrupt(_) | Self::WorkflowMetadataCorrupt(_)
             | Self::OriginIntegrity { .. }
             | Self::ChunkNotFound { .. }
@@ -3203,6 +3228,10 @@ impl CrabError {
                     "expires_at_unix": expires_at_unix,
                 })
             }
+            Self::LfsLockMetadata(crab_lfs::LfsLockError::Corrupt { path, source }) => {
+                serde_json::json!({ "path": path, "reason": source.to_string() })
+            }
+            Self::LfsLockMetadata(error) => serde_json::json!({ "reason": error.to_string() }),
             Self::CorruptObject { path, reason } => {
                 serde_json::json!({
                     "path": path,
@@ -4198,6 +4227,24 @@ mod tests {
             .expect("CLI conversion must preserve the task failure");
 
         assert!(source.is_panic());
+    }
+
+    #[test]
+    fn malformed_lock_preserves_object_path_and_json_source() {
+        use std::error::Error;
+
+        let path = "repo/lfs/locks/object";
+        let error = CrabError::from(crab_lfs::LfsLockError::Corrupt {
+            path: path.into(),
+            source: serde_json::from_slice::<crab_lfs::LockRecord>(b"{").unwrap_err(),
+        });
+        assert_eq!(error.category(), ErrorCategory::Integrity);
+        assert_eq!(error.code(), "CRAB-E0020");
+        assert_eq!(error.details_json()["path"], path);
+        assert!(
+            std::iter::successors(error.source(), |source| (*source).source())
+                .any(|source| source.downcast_ref::<serde_json::Error>().is_some())
+        );
     }
 
     #[test]

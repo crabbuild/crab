@@ -9,9 +9,8 @@ use crate::lfs::config::LfsConfig;
 use crate::lfs::coordinator::{
     TransferCoordinator, TransferDirection, TransferOutcome, TransferRequest,
 };
-use crate::lfs::lock::LockManager;
 use crab_git::lfs_pointer::{LfsPointer, hex_encode};
-use crab_lfs::{LfsError, LfsObjectStore};
+use crab_lfs::{LfsError, LfsLockManager, LfsObjectStore};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -228,7 +227,7 @@ async fn check_locks(
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    let manager = LockManager::lfs(crate::storage::Store::from_storage(store.clone()), prefix);
+    let manager = LfsLockManager::lfs(store.clone(), prefix);
     let conflicts = manager.check_conflicts(&paths, &owner).await?;
     let Some(conflict) = conflicts.first() else {
         return Ok(());
@@ -352,7 +351,7 @@ mod tests {
             "{}-other",
             crate::cmd::lfs::store_setup::git_user_identity().unwrap_or_default()
         );
-        LockManager::lfs(crate::storage::Store::from_storage(store.clone()), "repo")
+        LfsLockManager::lfs(store.clone(), "repo")
             .lock_with_expiry("asset.bin", &owner, None)
             .await
             .unwrap();

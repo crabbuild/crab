@@ -7,8 +7,8 @@
 //!
 //! # Serverless Architecture
 //!
-//! Crab has no servers — all LFS features work through the CLI ↔ git
-//! integration and the standalone transfer agent protocol over stdin/stdout:
+//! Direct repositories use CLI commands and the standalone transfer agent
+//! protocol over stdin/stdout. Hosted repositories also expose an HTTP API.
 //!
 //! - **Transfer agent** (`transfer_agent`): Communicates with git via
 //!   JSON-line protocol (init/upload/download/terminate), supporting
@@ -20,9 +20,8 @@
 //! - **Object store** (`crab-lfs`): Stores LFS objects in S3/GCS/Azure
 //!   with SHA-256 integrity verification, idempotent puts, and
 //!   two-level fan-out layout.
-//! - **Locks** (`lock`): Advisory file locking for Crab's CLI and pre-push
-//!   checks, backed by CAS in object storage; no HTTP locking endpoint is
-//!   exposed.
+//! - **Locks** (`crab-lfs`): Advisory file locking for CLI commands, pre-push
+//!   checks and the hosted Git LFS File Locking API.
 //! - **Lifecycle** (`lifecycle`): Legacy lifecycle helpers; canonical CLI
 //!   prune/fsck paths own user-facing maintenance behavior.
 //!
