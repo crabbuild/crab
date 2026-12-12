@@ -62,12 +62,30 @@ pub(in crate::api::integrations) fn routes() -> Router<Arc<Server>> {
         )
 }
 
+pub(super) fn organization_key(
+    root: &[u8; 32],
+    organization: Uuid,
+    binding: Uuid,
+    scope: &[u8],
+) -> Result<Hmac<Sha256>> {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(root).map_err(|_| Error::CellContract("Invalid CI key"))?;
+    mac.update(b"crab organization pipeline v1\0");
+    mac.update(organization.as_bytes());
+    mac.update(binding.as_bytes());
+    mac.update(scope);
+    Ok(mac)
+}
+
 fn key(
     root: &[u8; 32],
     repo: Uuid,
     row: &stored::Connection,
     scope: &[u8],
 ) -> Result<Hmac<Sha256>> {
+    if let Some(organization) = row.organization {
+        return organization_key(root, organization, row.pipeline.binding, scope);
+    }
     let mut mac =
         Hmac::<Sha256>::new_from_slice(root).map_err(|_| Error::CellContract("Invalid CI key"))?;
     mac.update(b"crab pipeline v1\0");
@@ -167,8 +185,7 @@ async fn authorized(
         .map_err(|_| Error::NotFound)?;
     let now = u64::try_from(crate::cells::unix_now_ms().map_err(Error::Cell)?)
         .map_err(|_| Error::CellContract("Cell clock is negative"))?;
-    if now.saturating_sub(run.created_at) >= cell::RUN_MS || !server.pipelines.active(repo.id, &row)
-    {
+    if now.saturating_sub(run.created_at) >= cell::RUN_MS || !active(server, &repo, &row).await? {
         return Err(Error::NotFound);
     }
     Ok((repo, run, row))
