@@ -29,11 +29,9 @@ import {
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { useRequest } from "@/lib/api";
-import type {
-  BillingCurrentUsage,
-  BillingOverview,
-  BillingRepositoryUsagePage,
-} from "@/lib/contracts";
+import type { BillingCurrentUsage, BillingOverview } from "@/lib/contracts";
+import { InvoiceList, RepositoryUsage } from "./billing-history";
+import { date, money } from "./billing-format";
 import { isStaleRequest, useRequestLifetime } from "@/lib/request-lifetime";
 
 type Plan = {
@@ -52,16 +50,6 @@ const preview: Plan = {
   downloadCents: 8,
 };
 
-const usd = new Intl.NumberFormat("en-US", {
-  style: "currency",
-  currency: "USD",
-});
-const money = (cents: number) => usd.format(cents / 100);
-const utcDate = new Intl.DateTimeFormat(undefined, {
-  dateStyle: "medium",
-  timeZone: "UTC",
-});
-const date = (seconds: number) => utcDate.format(seconds * 1000);
 const utcDateTime = new Intl.DateTimeFormat(undefined, {
   dateStyle: "medium",
   timeStyle: "short",
@@ -86,7 +74,8 @@ export function OrganizationBilling({
       return data.status === "active" ||
         data.status === "metering_pending" ||
         data.status === "export" ||
-        data.collection_paused
+        data.collection_paused ||
+        data.invoices.some((invoice) => invoice.status === "open")
         ? 30_000
         : null;
     },
@@ -186,6 +175,7 @@ function HostedBilling({
             ? JSON.stringify({ accepted_pilot_pricing: true })
             : undefined,
       });
+      if ([401, 403, 404].includes(response.status)) return refresh();
       if (!response.ok) throw new Error("Stripe session unavailable");
       const result = (await lifetime.read(() => response.json())) as {
         url: string;
@@ -219,6 +209,7 @@ function HostedBilling({
         credentials: "same-origin",
         headers: { "X-CSRF-Token": csrf },
       });
+      if ([401, 403, 404].includes(response.status)) return refresh();
       if (!response.ok) throw new Error("Could not schedule cancellation");
       lifetime.check();
       setShowCancellation(false);
@@ -385,7 +376,7 @@ function HostedBilling({
           </CardContent>
         </Card>
       )}
-      <RepositoryUsage endpoint={`${endpoint}/usage`} />
+      <RepositoryUsage endpoint={`${endpoint}/usage`} recheck={refresh} />
       <Card>
         <CardHeader>
           <CardTitle>Recent invoices</CardTitle>
@@ -397,172 +388,16 @@ function HostedBilling({
         </CardHeader>
         {data.invoices.length > 0 && (
           <CardContent>
-            <ul className="m-0 list-none divide-y p-0">
-              {data.invoices.map((invoice) => (
-                <li
-                  key={invoice.period_start}
-                  className="flex flex-wrap justify-between gap-2 py-2"
-                >
-                  <span>
-                    {date(invoice.period_start)} to{" "}
-                    {date(invoice.period_end - 1)} UTC
-                    {invoice.next_payment_at !== null && (
-                      <span className="block text-sm text-muted-foreground">
-                        Next payment {date(invoice.next_payment_at)} UTC
-                      </span>
-                    )}
-                    {invoice.payment_issue !== null && (
-                      <span className="block text-sm text-destructive">
-                        {invoice.payment_issue === "action_required"
-                          ? "Payment requires action"
-                          : "Payment attempt failed"}
-                      </span>
-                    )}
-                    {invoice.credited_cents > 0 && (
-                      <span className="block text-sm text-muted-foreground">
-                        {money(invoice.credited_cents)} credited
-                      </span>
-                    )}
-                    {invoice.standalone_refund_cents > 0 ? (
-                      <span className="block text-sm text-muted-foreground">
-                        {money(invoice.standalone_refund_cents)} refunded
-                      </span>
-                    ) : null}
-                    {invoice.disputed_cents !== null &&
-                    invoice.dispute_status !== null ? (
-                      <span className="block text-sm text-muted-foreground">
-                        {money(invoice.disputed_cents)} dispute ·{" "}
-                        {invoice.dispute_status.replaceAll("_", " ")}
-                      </span>
-                    ) : null}
-                  </span>
-                  <span className="flex items-center gap-2 tabular-nums">
-                    <Badge variant="secondary">{invoice.status}</Badge>
-                    <span>{money(invoice.total_cents)}</span>
-                  </span>
-                </li>
-              ))}
-            </ul>
+            <InvoiceList invoices={data.invoices} />
+            <Button variant="outline" className="mt-3" asChild>
+              <Link href="?tab=billing&view=invoices">
+                View invoice history
+              </Link>
+            </Button>
           </CardContent>
         )}
       </Card>
     </>
-  );
-}
-
-function RepositoryUsage({ endpoint }: { endpoint: string }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <Card>
-      <CardContent>
-        <details onToggle={(event) => setOpen(event.currentTarget.open)}>
-          <summary className="cursor-pointer font-semibold">
-            Usage by repository
-          </summary>
-          {open && <RepositoryUsagePage endpoint={endpoint} />}
-        </details>
-      </CardContent>
-    </Card>
-  );
-}
-
-function RepositoryUsagePage({ endpoint }: { endpoint: string }) {
-  const [query, setQuery] = useState("");
-  const page = useRequest<BillingRepositoryUsagePage>(`${endpoint}${query}`);
-  const gib = (quantity: string | null) =>
-    quantity === null ? "Unavailable" : `${quantity} GiB`;
-  return (
-    <div className="mt-3">
-      <Result state={page} timingLabel="Repository usage">
-        {(data) => (
-          <div className="grid gap-3">
-            <p className="m-0 text-sm text-muted-foreground">
-              {date(data.period_start)} to {date(data.period_end - 1)} UTC.
-              Storage figures come from the latest native integrity scan during
-              this period.
-            </p>
-            {data.items.length ? (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-sm tabular-nums">
-                  <thead className="border-b text-muted-foreground">
-                    <tr>
-                      <th scope="col" className="p-2">
-                        Repository
-                      </th>
-                      <th scope="col" className="p-2">
-                        Downloads
-                      </th>
-                      <th scope="col" className="p-2">
-                        Git storage
-                      </th>
-                      <th scope="col" className="p-2">
-                        Xet storage
-                      </th>
-                      <th scope="col" className="p-2">
-                        LFS storage
-                      </th>
-                      <th scope="col" className="p-2">
-                        Storage measured
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y">
-                    {data.items.map((row) => (
-                      <tr key={row.repository}>
-                        <th scope="row" className="p-2 font-medium">
-                          {row.name ?? row.repository}
-                        </th>
-                        <td className="p-2">
-                          {gib(row.downloaded_gib)}
-                          {row.export_download_gib !== null ? (
-                            <span className="block text-muted-foreground">
-                              {row.export_download_gib} GiB free export
-                            </span>
-                          ) : null}
-                        </td>
-                        <td className="p-2">{gib(row.native_git_gib)}</td>
-                        <td className="p-2">{gib(row.native_xet_gib)}</td>
-                        <td className="p-2">{gib(row.native_lfs_gib)}</td>
-                        <td className="p-2">
-                          {row.storage_observed_at === null
-                            ? "Unavailable"
-                            : date(row.storage_observed_at)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            ) : (
-              <p className="m-0 text-sm">
-                No usage has been observed for this period.
-              </p>
-            )}
-            <div className="flex flex-wrap gap-2">
-              {query && (
-                <Button variant="outline" onClick={() => setQuery("")}>
-                  First page
-                </Button>
-              )}
-              {data.next && (
-                <Button
-                  variant="outline"
-                  onClick={() => {
-                    const params = new URLSearchParams({
-                      period_start: String(data.period_start),
-                      after: data.next ?? "",
-                    });
-                    setQuery(`?${params}`);
-                  }}
-                >
-                  Next page
-                </Button>
-              )}
-            </div>
-          </div>
-        )}
-      </Result>
-    </div>
   );
 }
 

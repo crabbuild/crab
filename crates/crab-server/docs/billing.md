@@ -4,6 +4,13 @@ Organization owners open **Settings → Billing overview** for payment setup,
 observed usage and issued invoices. **Plan** uses the server's hosted test
 terms when billing is configured. Unconfigured instances show the plan preview.
 
+Open **View invoice history** under Recent invoices to page through older
+charges. Select **View repository usage** on an invoice to inspect its UTC
+month. Each page stays bound to that month. Use **Back to billing** to return
+to payment management. Open invoices refresh every 30 seconds while the page
+is visible. Once Stripe confirms payment, the previous payment warning and
+retry date disappear.
+
 Set up a dedicated PostgreSQL database. The server applies the billing schema
 on startup. The sandbox qualification uses PostgreSQL 17. Set up a Stripe test
 account and a snapshot webhook destination

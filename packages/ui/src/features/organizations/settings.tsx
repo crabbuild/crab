@@ -40,6 +40,7 @@ import type {
 } from "@/lib/contracts";
 import { OrganizationAuditLog } from "./audit-log";
 import { OrganizationBilling } from "./billing";
+import { BillingHistory } from "./billing-history";
 import { DeletedRepositories } from "./deleted-repositories";
 import { OrganizationIntegrations } from "./integrations";
 import { OrganizationAutomation } from "./automation";
@@ -130,14 +131,17 @@ export function OrganizationSettings({
       />
     ),
     privileges: <RepositoryPolicySettings organization={id} csrf={csrf} />,
-    billing: (
-      <OrganizationBilling
-        key={id}
-        endpoint={`${endpoint}/billing`}
-        csrf={csrf}
-        planHref={organizationHref(organization, "?tab=billing-plan")}
-      />
-    ),
+    billing:
+      url.searchParams.get("view") === "invoices" ? (
+        <BillingHistory key={id} endpoint={`${endpoint}/billing`} />
+      ) : (
+        <OrganizationBilling
+          key={id}
+          endpoint={`${endpoint}/billing`}
+          csrf={csrf}
+          planHref={organizationHref(organization, "?tab=billing-plan")}
+        />
+      ),
     "billing-plan": (
       <OrganizationBilling
         key={id}

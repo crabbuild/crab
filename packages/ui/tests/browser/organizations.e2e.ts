@@ -6,6 +6,7 @@ import {
 } from "./accessibility";
 import type {
   AuditEvent,
+  BillingInvoice,
   Invitation,
   MemberRepositoryAccess,
   OrganizationMembership,
@@ -367,12 +368,10 @@ test("owners can open Billing and estimate the proposed plan", async ({
   expect(state.writes).toEqual([]);
 });
 
-test("members cannot open either organization billing view", async ({
-  page,
-}) => {
+test("members cannot open organization billing views", async ({ page }) => {
   const state = await fixture(page);
   state.role = "member";
-  for (const tab of ["billing", "billing-plan"]) {
+  for (const tab of ["billing", "billing-plan", "billing&view=invoices"]) {
     await page.goto(`${root}?tab=${tab}`);
     await expect(
       page.getByText("This organization page is unavailable."),
@@ -381,6 +380,115 @@ test("members cannot open either organization billing view", async ({
       page.getByRole("navigation", { name: "Organization settings" }),
     ).toHaveCount(0);
   }
+});
+
+test("invoice history recovers payments and keeps repository pages in the selected UTC month", async ({
+  page,
+}) => {
+  await fixture(page);
+  await page.clock.install();
+  await page.setViewportSize({ width: 390, height: 844 });
+  const invoice: BillingInvoice = {
+    period_start: 1793491200,
+    period_end: 1796083200,
+    status: "open",
+    total_cents: 3900,
+    credited_cents: 0,
+    standalone_refund_cents: 0,
+    dispute_status: null,
+    disputed_cents: null,
+    next_payment_at: 1796256000,
+    payment_issue: "action_required",
+  };
+  let denied = false;
+  await page.route(`**/api/organizations/${id}/billing/invoices*`, (route) => {
+    if (denied)
+      return route.fulfill({
+        status: 403,
+        json: { error: { message: "Access denied" } },
+      });
+    const after = new URL(route.request().url()).searchParams.get("after");
+    if (after === null)
+      return route.fulfill({ json: { items: [invoice], next: "older_1" } });
+    expect(after).toBe("older_1");
+    return route.fulfill({
+      json: {
+        items: [
+          {
+            ...invoice,
+            period_start: 1790812800,
+            period_end: 1793491200,
+            total_cents: 4400,
+          },
+        ],
+        next: null,
+      },
+    });
+  });
+  await page.route(`**/api/organizations/${id}/billing/usage*`, (route) => {
+    if (denied)
+      return route.fulfill({
+        status: 403,
+        json: { error: { message: "Access denied" } },
+      });
+    const params = new URL(route.request().url()).searchParams;
+    expect(params.get("period_start")).toBe("1790812800");
+    const after = params.get("after");
+    expect([null, "usage_1"]).toContain(after);
+    return route.fulfill({
+      json: {
+        period_start: 1790812800,
+        period_end: 1793491200,
+        items: [
+          {
+            repository: id,
+            name: after ? "older-assets" : "old-repo",
+            downloaded_gib: "1.000",
+            export_download_gib: null,
+            native_git_gib: null,
+            native_lfs_gib: null,
+            native_xet_gib: null,
+            storage_observed_at: null,
+          },
+        ],
+        next: after ? null : "usage_1",
+      },
+    });
+  });
+  await page.goto(`${root}?tab=billing&view=invoices`);
+  await expect(page.getByText("Payment requires action")).toBeVisible();
+  await expect(page.getByText(/Next payment/)).toBeVisible();
+  invoice.status = "paid";
+  invoice.payment_issue = null;
+  invoice.next_payment_at = null;
+  await page.clock.fastForward(30_000);
+  await expect(page.getByText("paid", { exact: true })).toBeVisible();
+  await expect(page.getByText("Payment requires action")).toHaveCount(0);
+  await expect(page.getByText(/Next payment/)).toHaveCount(0);
+  await page.getByRole("button", { name: "Older invoices" }).click();
+  await expect(page.getByText("$44.00")).toBeVisible();
+  await page
+    .getByRole("button", { name: /View repository usage/ })
+    .press("Enter");
+  await expect(page.getByText("old-repo")).toBeVisible();
+  await page.getByRole("button", { name: "Next page" }).click();
+  await expect(page.getByText("older-assets")).toBeVisible();
+  await page.getByRole("button", { name: "First page" }).click();
+  await expect(page.getByText("old-repo")).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+  await page.getByRole("button", { name: "Latest invoices" }).click();
+  await expect(page.getByText("$39.00")).toBeVisible();
+  await page.getByRole("button", { name: "Older invoices" }).click();
+  await page.getByRole("button", { name: /View repository usage/ }).click();
+  await expect(page.getByText("old-repo")).toBeVisible();
+  denied = true;
+  await page.getByRole("button", { name: "Next page" }).click();
+  await expect(page.getByText("Unable to load this view")).toBeVisible();
+  await expect(page.getByText("$44.00")).toHaveCount(0);
+  await expect(page.getByText("old-repo")).toHaveCount(0);
 });
 
 test("billing displays service usage and issued invoice amounts separately", async ({
@@ -475,6 +583,15 @@ test("billing displays service usage and issued invoice amounts separately", asy
   await expect(
     page.getByRole("button", { name: "Manage payment details" }),
   ).toBeVisible();
+  await page.route(`**/api/organizations/${id}/billing/invoices`, (route) =>
+    route.fulfill({ json: { items: [], next: null } }),
+  );
+  await page.getByRole("link", { name: "View invoice history" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Invoice history" }),
+  ).toBeVisible();
+  await page.getByRole("link", { name: "Back to billing" }).click();
+  await expect(page.getByText("$371.50", { exact: true })).toBeVisible();
   await page.route(`**/api/organizations/${id}/billing/usage`, (route) =>
     route.fulfill({
       json: {
