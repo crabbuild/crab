@@ -180,6 +180,14 @@ async fn disabling_a_bound_tenant_hides_organization_access_until_recovery() {
         assert_eq!(status, StatusCode::OK);
         revision = tenant["revision"].clone();
         assert_eq!(visible().await.unwrap().status(), expected);
+        let deleted = h
+            .http
+            .get(format!("{url}/deleted-repositories"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), expected);
         assert_eq!(
             h.json("/api/organizations", &cookie).await["items"]
                 .as_array()
@@ -187,6 +195,91 @@ async fn disabling_a_bound_tenant_hides_organization_access_until_recovery() {
                 .len(),
             usize::from(enabled)
         );
+    }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tenant_admission_observes_approval_and_revocation_of_issued_credentials() {
+    use crate::tests::{
+        http::{Harness, organizations},
+        s3,
+    };
+    use axum::http::{HeaderMap, header};
+    let h = Harness::with_ci_key("tenant-approvals").await;
+    let (organization, actor, _) = organizations::bootstrap(&h).await;
+    let cookie = h.login().await;
+    let session = h.json("/api/session", &cookie).await;
+    let issuance:Value=h.write(reqwest::Method::POST,"/api/personal-access-tokens",&cookie,json!({
+        "name":"Team read","scopes":["repo"],"expires_in_days":7,"request_id":Uuid::now_v7(),
+        "expected_sign_in_id":session["sign_in_id"]
+    })).await.error_for_status().unwrap().json().await.unwrap();
+    h.drain_account_audit().await;
+    let issued = &issuance["credential"];
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", issued["token"].as_str().unwrap())
+            .parse()
+            .unwrap(),
+    );
+    let auth = h.server.auth.as_ref().unwrap();
+    let pat = auth.api_principal(&headers).await.unwrap();
+    let key = s3::create_key(&h, &cookie, "read").await;
+    h.drain_account_audit().await;
+    let (_, s3) = auth.s3_credential(&key.id).await.unwrap().unwrap();
+    let tenant = Uuid::now_v7();
+    let root = format!("/internal/tenants/{tenant}");
+    let (status, created) = request(
+        &h.server,
+        "POST",
+        &root,
+        json!({
+            "owner":{"issuer":h.provider.issuer,"subject":"alice-id"},"name":"Team"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        request(
+            &h.server,
+            "POST",
+            &format!("{root}/organizations/{organization}"),
+            json!({"actor":actor})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let mut revision = created["tenant"]["revision"].clone();
+    for (current, other, credential) in [
+        (&pat, &s3, json!({"kind":"pat","id":issued["id"]})),
+        (&s3, &pat, json!({"kind":"s3","access_key_id":key.id})),
+    ] {
+        assert!(
+            !crate::auth::tenant_access::organization(&h.server, current, organization)
+                .await
+                .unwrap()
+        );
+        for approved in [true, false] {
+            let (status,result)=request(&h.server,"PUT",&format!("{root}/approvals"),json!({
+                "actor":actor,"account":actor,"expected_revision":revision,"credential":credential,
+                "approved":approved,"reason":"Release window"
+            })).await;
+            assert_eq!(status, StatusCode::OK);
+            revision = result["revision"].clone();
+            assert_eq!(
+                crate::auth::tenant_access::organization(&h.server, current, organization)
+                    .await
+                    .unwrap(),
+                approved
+            );
+            assert!(
+                !crate::auth::tenant_access::organization(&h.server, other, organization)
+                    .await
+                    .unwrap()
+            );
+        }
     }
     h.close().await;
 }

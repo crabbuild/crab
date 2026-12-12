@@ -27,10 +27,7 @@ pub(crate) async fn organization(
     let Some(binding) = binding(&cells, organization).await? else {
         return Ok(true);
     };
-    if principal.is_deploy()
-        || principal.automation_credential().is_some()
-        || principal.import_grant().is_some()
-    {
+    if principal.is_service() {
         return app::query_output(
             cells
                 .query::<tenant::availability::Get>(Address::Tenant(binding.tenant), None, ())
@@ -106,4 +103,26 @@ pub(crate) async fn repository(
         }
     }
     Ok(true)
+}
+
+// Background decisions recheck the account captured at submission. A user
+// request must use organization() so its own credential is checked as well.
+pub(crate) async fn enrolled(
+    server: &Server,
+    organization: Uuid,
+    actor: Uuid,
+) -> app::Result<bool> {
+    let cells = server.cells().ok_or(Error::CellUnavailable)?;
+    let Some(binding) = binding(&cells, organization).await? else {
+        return Ok(true);
+    };
+    app::query_output(
+        cells
+            .query::<tenant::GetEligibility>(
+                Address::Tenant(binding.tenant),
+                None,
+                tenant::Caller { actor },
+            )
+            .await,
+    )
 }

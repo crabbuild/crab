@@ -51,6 +51,7 @@ struct Status {
 
 async fn access(
     server: &Server,
+    principal: &Principal,
     record: &CatalogRecord,
     actor: &MembershipActor,
 ) -> Result<SourceAccess> {
@@ -64,6 +65,7 @@ async fn access(
         record,
         record.baseline(),
         actor,
+        Some(principal),
         Management::Visibility,
     )
     .await?
@@ -87,7 +89,7 @@ async fn read(
     let record = document
         .repository_by_id(repository)
         .ok_or(Error::NotFound)?;
-    let allowed = access(&server, record, &actor).await?;
+    let allowed = access(&server, &principal, record, &actor).await?;
     let forks = document
         .repositories
         .iter()
@@ -125,7 +127,7 @@ async fn write(
     let record = document
         .repository_by_id(repository)
         .ok_or(Error::NotFound)?;
-    if access(&server, record, &actor).await? != SourceAccess::Allowed {
+    if access(&server, &principal, record, &actor).await? != SourceAccess::Allowed {
         return Err(Error::RepositoryVisibilityRestricted);
     }
     let runtime = source_repository(&server, &document, record).await?;
@@ -144,7 +146,7 @@ async fn write(
         {
             return Err(Error::Conflict);
         }
-        if access(service, record, &actor).await? != SourceAccess::Allowed {
+        if access(service, &principal, record, &actor).await? != SourceAccess::Allowed {
             return Err(Error::RepositoryVisibilityRestricted);
         }
         if input.confirmation != format!("{}/{}", record.owner, record.name) {
