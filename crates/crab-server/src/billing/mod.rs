@@ -195,6 +195,7 @@ pub(crate) struct BillingOverview {
     pub invoices: Vec<BillingInvoice>,
     pub can_manage_payment: bool,
     pub can_set_up: bool,
+    pub collection_paused: bool,
     pub cancellation_at: Option<i64>,
     pub export_ends_at: Option<i64>,
     pub accepted_plan_revision: Option<i32>,
@@ -249,6 +250,7 @@ impl BillingOverview {
             invoices: Vec::new(),
             can_manage_payment: false,
             can_set_up: false,
+            collection_paused: false,
             cancellation_at: None,
             export_ends_at: None,
             accepted_plan_revision: None,
@@ -795,6 +797,10 @@ impl Billing {
         .map(UsageRow::summarize)
         .transpose()?;
         let invoices = self.invoice_history(organization, None, 12).await?;
+        let collection_paused = account
+            .as_ref()
+            .is_some_and(|account| account.activated_at.is_some())
+            && self.collection_paused().await?;
         Ok(BillingOverview {
             can_set_up: matches!(
                 status,
@@ -807,6 +813,7 @@ impl Billing {
             can_manage_payment: account
                 .as_ref()
                 .is_some_and(|account| account.payment_ready),
+            collection_paused,
             cancellation_at: account.as_ref().and_then(|account| account.cancellation_at),
             export_ends_at: account.as_ref().and_then(|account| account.export_ends_at),
             accepted_plan_revision: account.as_ref().map(|account| account.plan_revision),

@@ -386,7 +386,7 @@ export type BillingUsage = { period_start: number, period_end: number, measured_
 export type BillingInvoice = { period_start: number, period_end: number, status: string, total_cents: number, credited_cents: number, standalone_refund_cents: number, dispute_status: string | null, disputed_cents: number | null, next_payment_at: number | null, payment_issue: string | null, };
 
 // prettier-ignore
-export type BillingOverview = { status: BillingStatus, plan: BillingPlan | null, usage: BillingUsage | null, invoices: Array<BillingInvoice>, can_manage_payment: boolean, can_set_up: boolean, cancellation_at: number | null, export_ends_at: number | null, accepted_plan_revision: number | null, activated_at: number | null, current_usage: BillingCurrentUsage | null, export_download_gib: string | null, };
+export type BillingOverview = { status: BillingStatus, plan: BillingPlan | null, usage: BillingUsage | null, invoices: Array<BillingInvoice>, can_manage_payment: boolean, can_set_up: boolean, collection_paused: boolean, cancellation_at: number | null, export_ends_at: number | null, accepted_plan_revision: number | null, activated_at: number | null, current_usage: BillingCurrentUsage | null, export_download_gib: string | null, };
 
 // prettier-ignore
 export type BillingRepositoryUsage = { repository: string, name: string | null, downloaded_gib: string | null, export_download_gib: string | null, native_git_gib: string | null, native_xet_gib: string | null, native_lfs_gib: string | null, storage_observed_at: number | null, };

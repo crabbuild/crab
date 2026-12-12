@@ -104,6 +104,8 @@ clock after acquiring that lock, and closing checks terminal delivery evidence
 again after acquiring it. Owners can schedule cancellation at the UTC cutoff.
 Private management can pause or resume Stripe draft collection. The pause
 waits for active draft reconciliation and leaves usage ingestion running.
+Billing shows the deployment's collection hold to owners with activated
+billing while preserving their usage and issued invoice history.
 Delivery attempts carry the metered surface, version, and placement generation.
 Private management records the independent delivery-route audit for an exact
 payer and past service window. The worker freezes admission to that window

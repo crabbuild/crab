@@ -365,6 +365,10 @@ payment on an already finalized invoice. Keep billing configured while
 recovering publications that already hold a billing receipt.
 [Stripe invoice finalization](https://docs.stripe.com/api/invoices/finalize)
 
+Owners of organizations with an active or previously active billing period
+see **New invoices are on hold** on Billing while collection is paused.
+Usage and issued invoices remain visible during the hold.
+
 The invoice journal commits before each Stripe draft, line, and finalization
 request. It preserves the first-attempt time and exact request digest while
 the worker verifies the result in Stripe. A verified Stripe draft ID stays

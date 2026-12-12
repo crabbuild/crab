@@ -136,6 +136,7 @@ async function fixture(page: Page) {
           invoices: [],
           can_manage_payment: false,
           can_set_up: false,
+          collection_paused: false,
           cancellation_at: null,
           export_ends_at: null,
           accepted_plan_revision: null,
@@ -388,6 +389,7 @@ test("billing displays service usage and issued invoice amounts separately", asy
   await fixture(page);
   let cancellationAt: number | null = null;
   let storageReady = true;
+  let collectionPaused = true;
   let status: "active" | "export" | "canceled" = "active";
   await page.route(`**/api/organizations/${id}/billing`, (route) =>
     route.fulfill({
@@ -425,6 +427,7 @@ test("billing displays service usage and issued invoice amounts separately", asy
         ],
         can_manage_payment: true,
         can_set_up: false,
+        collection_paused: collectionPaused,
         cancellation_at: cancellationAt,
         export_ends_at:
           cancellationAt === null ? null : cancellationAt + 30 * 86400,
@@ -448,7 +451,11 @@ test("billing displays service usage and issued invoice amounts separately", asy
       },
     }),
   );
+  await page.clock.install();
   await page.goto(`${root}?tab=billing`);
+  await expect(
+    page.getByRole("alert").filter({ hasText: "New invoices are on hold" }),
+  ).toBeVisible();
   await expect(page.getByText("Latest verified month")).toBeVisible();
   await expect(page.getByText("1000.000 GiB-month")).toBeVisible();
   await expect(page.getByText("12.000 GiB", { exact: true })).toBeVisible();
@@ -519,10 +526,15 @@ test("billing displays service usage and issued invoice amounts separately", asy
   await expect(page.getByText("12.000 GiB", { exact: true })).toBeVisible();
   await expect(page.getByText("$371.50", { exact: true })).toBeVisible();
   await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByText("New invoices are on hold")).toBeVisible();
   await expectNoAccessibilityViolations(page);
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(390);
+  collectionPaused = false;
+  await page.clock.fastForward(30_000);
+  await expect(page.getByText("New invoices are on hold")).toHaveCount(0);
+  await expect(page.getByText("$371.50", { exact: true })).toBeVisible();
   status = "export";
   await page.goto(`${root}?tab=billing`);
   await expect(page.getByText("Read-only export")).toBeVisible();

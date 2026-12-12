@@ -85,7 +85,8 @@ export function OrganizationBilling({
       if (data.status === "setup_pending") return 5_000;
       return data.status === "active" ||
         data.status === "metering_pending" ||
-        data.status === "export"
+        data.status === "export" ||
+        data.collection_paused
         ? 30_000
         : null;
     },
@@ -233,6 +234,16 @@ function HostedBilling({
   return (
     <>
       <h2 className="m-0 font-semibold tracking-tight">Billing overview</h2>
+      {data.collection_paused && (
+        <Alert>
+          <InfoIcon aria-hidden="true" />
+          <AlertTitle>New invoices are on hold</AlertTitle>
+          <AlertDescription>
+            Crab continues recording usage. Issued invoices follow their
+            existing payment schedule.
+          </AlertDescription>
+        </Alert>
+      )}
       <Card>
         <CardHeader>
           <CardTitle>Crab Team</CardTitle>
