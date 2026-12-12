@@ -173,7 +173,58 @@ def spark_gate(root):
     print("Spark staged create, all v2 DELETE types, time travel, evolution, MERGE and overwrite passed", flush=True)
 
 
+def spark_v3_changes(spark):
+    table = "crab.qualification.v3_changes"
+    spark.sql(f"CREATE TABLE {table} USING iceberg TBLPROPERTIES "
+              "('format-version'='3','write.delete.mode'='merge-on-read','write.merge.mode'='merge-on-read') "
+              "AS SELECT /*+ COALESCE(1) */ id, 'original' AS label FROM range(8)")
+
+    def lineage():
+        rows = spark.sql(f"SELECT id, _row_id, _last_updated_sequence_number FROM {table}").collect()
+        assert all(row[1] is not None and row[2] is not None for row in rows)
+        assert len({row[1] for row in rows}) == len(rows)
+        return {row[0]: (row[1], row[2]) for row in rows}
+
+    initial = lineage()
+    assert set(initial) == set(range(8))
+    spark.sql(f"DELETE FROM {table} WHERE id = 1")
+    before = catalog("dev").load_table("qualification.v3_changes").current_snapshot().snapshot_id
+    spark.sql(f"DELETE FROM {table} WHERE id = 2")
+    vectors = spark.sql(f"SELECT file_format, record_count FROM {table}.files WHERE content = 1").collect()
+    assert [tuple(row) for row in vectors] == [("PUFFIN", 2)]
+    assert spark.sql(f"SELECT id FROM {table} VERSION AS OF {before} WHERE id IN (1, 2)").collect() == [(2,)]
+    spark.sql(f"MERGE INTO {table} t USING (SELECT 3L AS id, 'updated' AS label UNION ALL "
+              "SELECT 8L, 'new') s ON t.id=s.id WHEN MATCHED THEN UPDATE SET * "
+              "WHEN NOT MATCHED THEN INSERT *")
+    after = lineage()
+    assert set(after) == {0, 3, 4, 5, 6, 7, 8}
+    assert all(after[key] == initial[key] for key in (0, 4, 5, 6, 7))
+    assert after[3][0] == initial[3][0] and after[3][1] > initial[3][1]
+    assert after[8][0] not in {row_id for row_id, _ in initial.values()}
+    print("Spark v3 replacement vectors, historical deletes and MERGE lineage passed", flush=True)
+
+    # Keep the same physical file across the upgrade. Its first vector must
+    # incorporate the position already deleted by the v2 writer.
+    table = "crab.qualification.upgraded_deletes"
+    spark.sql(f"CREATE TABLE {table} USING iceberg TBLPROPERTIES "
+              "('format-version'='2','write.delete.mode'='merge-on-read') "
+              "AS SELECT /*+ COALESCE(1) */ id FROM range(4)")
+    spark.sql(f"DELETE FROM {table} WHERE id = 1")
+    before = catalog("dev").load_table("qualification.upgraded_deletes").current_snapshot().snapshot_id
+    assert spark.sql(f"SELECT file_format FROM {table}.files WHERE content = 1").collect() == [("PARQUET",)]
+    spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('format-version'='3')")
+    spark.sql(f"DELETE FROM {table} WHERE id = 2")
+    vectors = spark.sql(f"SELECT file_format, record_count FROM {table}.files WHERE content = 1").collect()
+    assert [tuple(row) for row in vectors] == [("PUFFIN", 2)]
+    assert spark.sql(f"SELECT id FROM {table} ORDER BY id").collect() == [(0,), (3,)]
+    assert spark.sql(f"SELECT id FROM {table} VERSION AS OF {before} ORDER BY id").collect() == [
+        (0,), (2,), (3,),
+    ]
+    print("Spark upgraded a v2 position delete into a v3 vector and retained the v2 rows", flush=True)
+
+
 def spark_v3(spark):
+    spark_v3_changes(spark)
     spark.sql("CREATE NAMESPACE source.qualification")
     spark.sql("CREATE TABLE source.qualification.events USING iceberg "
               "TBLPROPERTIES ('format-version'='2') AS SELECT id FROM range(4)")
@@ -405,6 +456,13 @@ def duckdb_gate():
         """)
         assert db.execute("SELECT id FROM crab.qualification.events ORDER BY id").fetchall() == [
             (0,), (1,), (2,), (3,),
+        ]
+        assert db.execute("SELECT id FROM crab.qualification.upgraded_deletes ORDER BY id").fetchall() == [
+            (0,), (3,),
+        ]
+        assert db.execute("SELECT id, label FROM crab.qualification.v3_changes ORDER BY id").fetchall() == [
+            (0, "original"), (3, "updated"), (4, "original"), (5, "original"),
+            (6, "original"), (7, "original"), (8, "new"),
         ]
         assert db.execute("SELECT id, event FROM crab.qualification.v3_events ORDER BY id").fetchall() == [
             (id, "previous") for id in (0, 2, 3, 4, 5)

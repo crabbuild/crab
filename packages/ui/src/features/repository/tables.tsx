@@ -38,13 +38,22 @@ export default function RepositoryTables({
 }: Props) {
   const namespace = url.searchParams.get("namespace") ?? undefined;
   const table = url.searchParams.get("table") ?? undefined;
+  const snapshot = table
+    ? (url.searchParams.get("snapshot") ?? undefined)
+    : undefined;
   const cursor = table
     ? undefined
     : url.searchParams.get("cursor") || undefined;
   const params = { view: "tables", rev: revision };
   const firstPage = repoHref(repo, { ...params, namespace });
   const state = useRequest<IcebergBrowserView>(
-    endpoint(repo, "tables", { rev: revision, namespace, table, cursor }),
+    endpoint(repo, "tables", {
+      rev: revision,
+      namespace,
+      table,
+      cursor,
+      snapshot,
+    }),
     repo.id,
   );
   return (
@@ -102,6 +111,7 @@ export default function RepositoryTables({
               </nav>
               {account &&
                 !cursor &&
+                snapshot === undefined &&
                 repo.access === "write" &&
                 !repo.archived &&
                 commit &&
@@ -128,10 +138,29 @@ export default function RepositoryTables({
                   />
                 )}
               {detail ? (
-                <TableDetails table={detail}>
+                <TableDetails
+                  table={detail}
+                  selected={snapshot}
+                  snapshotLink={(id) =>
+                    repoHref(repo, {
+                      view: "tables",
+                      rev: commit ?? revision,
+                      namespace,
+                      table,
+                      snapshot: id,
+                    })
+                  }
+                >
                   {commit && namespace && table && (
                     <TableRows
-                      key={`${repo.id}:${commit}:${namespace}:${table}`}
+                      key={JSON.stringify([
+                        repo.id,
+                        commit,
+                        namespace,
+                        table,
+                        snapshot,
+                      ])}
+                      snapshot={snapshot}
                       repo={repo}
                       commit={commit}
                       namespace={namespace}
@@ -281,6 +310,13 @@ export default function RepositoryTables({
           )
         }
       </Result>
+      {snapshot !== undefined && state.error && (
+        <Button asChild variant="outline" size="sm">
+          <Link href={repoHref(repo, { ...params, namespace, table })}>
+            Back to current table
+          </Link>
+        </Button>
+      )}
       {cursor && state.error && (
         <Button asChild variant="outline" size="sm">
           <Link href={firstPage}>Back to first page</Link>
@@ -319,9 +355,13 @@ function CatalogEntry({
 
 function TableDetails({
   table,
+  selected,
+  snapshotLink,
   children,
 }: {
   table: IcebergTableView;
+  selected?: string;
+  snapshotLink: (id?: string) => string;
   children: ReactNode;
 }) {
   const recent = table.snapshots.length;
@@ -334,9 +374,21 @@ function TableDetails({
           {table.location}
         </code>
       </div>
+      {selected !== undefined && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/40 px-3 py-2 text-sm">
+          <span>
+            Viewing snapshot <code className="break-all">{selected}</code>
+          </span>
+          <Link className="underline" href={snapshotLink()}>
+            Back to current table
+          </Link>
+        </div>
+      )}
       {children}
       <section className="space-y-2">
-        <h3 className="text-sm font-semibold">Current schema</h3>
+        <h3 className="text-sm font-semibold">
+          {selected === undefined ? "Current schema" : "Snapshot schema"}
+        </h3>
         {schema.length > 0 && (
           <div className="overflow-x-auto rounded-md border">
             <table className="w-full text-left text-sm">
@@ -403,7 +455,14 @@ function TableDetails({
                   className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-2 text-sm"
                   key={snapshot.id}
                 >
-                  <code>{snapshot.id}</code>
+                  <Link
+                    href={snapshotLink(snapshot.id)}
+                    aria-current={selected === snapshot.id ? "page" : undefined}
+                    aria-label={`View snapshot ${snapshot.id}`}
+                    className="font-mono underline underline-offset-4 aria-[current=page]:font-semibold"
+                  >
+                    {snapshot.id}
+                  </Link>
                   <span>{snapshot.operation}</span>
                   <span>
                     {new Date(snapshot.timestamp_ms).toLocaleString()}

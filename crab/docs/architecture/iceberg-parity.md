@@ -1,0 +1,129 @@
+# Crab Tables and Apache Iceberg v3
+
+Crab can already publish versioned tables through Git and serve selected v3
+workloads to external engines. The largest remaining risks are accepting data
+that engines interpret differently, rewriting it during maintenance, and
+scanning more metadata on every commit as history grows. Keep the
+[preview designation](iceberg-tables.md#preview-status) until the correctness
+and recovery tests below pass on the target deployment.
+
+## What to compare
+
+Treat format correctness, managed operations and query service as separate
+release decisions. Specify the engine, version, operation, storage provider and
+table features for each supported combination. A catalog round trip proves
+nothing about reading the corresponding data files.
+
+| Reference capability | Implication for Crab |
+| --- | --- |
+| [Apache Iceberg format](https://iceberg.apache.org/spec/) and [REST catalog](https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml) | Use the specified snapshot, delete, lineage and commit semantics as the correctness baseline. Advertise optional REST endpoints only when implemented and exercised by clients. |
+| [Amazon S3 Tables](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance.html) automates compaction, expiration and file cleanup. Its default target is 512 MB with a configurable 64–512 MB range. | Compare file sizing, delete application, sorted layouts, maintenance cost and time to reclaim eligible bytes. A Git tag can legitimately prevent reclamation indefinitely. |
+| [Databricks managed Iceberg](https://docs.databricks.com/aws/en/iceberg) automates optimization and documents copy-on-write or v3 vectors for external row changes. | Test both write modes and multiple writers. Publish client-specific DML limits. |
+| [Snowflake v3](https://docs.snowflake.com/en/user-guide/tables-iceberg-v3-specification-support) documents row lineage and feature-specific ingest restrictions. | Verify identity through rewrites before offering incremental change queries or replication based on row IDs. |
+| [BigQuery managed Iceberg](https://docs.cloud.google.com/bigquery/docs/biglake-iceberg-tables-in-bigquery) combines SQL with adaptive file sizing, clustering and metadata optimization. | Measure selected bytes, latency and total object-store cost for a workload before and after maintenance. |
+
+## Reproduce the high-risk workflows
+
+- **Publish invalid deletes.** Run the `crab-server` library test
+  `iceberg::tests::preview::v3_vectors_and_time_travel_are_scoped_to_each_snapshot`.
+  It uploads through S3, commits through REST, rejects an absent target and a
+  duplicate across manifests, then checks the Git head, schema-only change,
+  deleted positions and unavailable snapshot response.
+- **Exercise the browser.** Run `npm run test:browser -- iceberg-tables.e2e.ts`
+  from `packages/ui`. The fixtures use real Parquet and DuckDB-WASM with mocked
+  HTTP responses. Check the full-width snapshot ID, deleted rows, missing
+  field IDs and query reset when changing snapshots.
+- **Cross-check Spark output.** In the RustFS engine gate, open
+  `qualification.v3_changes` on the dev branch after the Spark phase. In
+  **Rows and SQL**, run `SELECT id, label FROM data ORDER BY id`. Current IDs
+  should be `0,3,4,5,6,7,8` with the update on 3 and insert on 8. Select the
+  first delete snapshot using the same Git commit. Expect `0,2,3,4,5,6,7`
+  with the original labels. The interactive browser step is a separate smoke
+  test. The automated engine gate checks the current result with DuckDB.
+
+## Format coverage
+
+The [engine suite](../../../crates/crab-server/tests/qualify_iceberg.py) and
+[architecture workflow](../../../.github/workflows/architecture.yml) pin
+Spark 4.0.3 with Iceberg Java 1.11.0, PyIceberg 0.12.0, DuckDB 1.5.4 and Trino
+484. Each row describes what the code and fixtures cover. A passing run must
+record the revision, actual engine versions, provider and skipped cases.
+
+| Area | Current boundary | Required proof to expand it |
+| --- | --- | --- |
+| Creation and upgrade | V2 by default, v3 on request. Spark upgrades v2, folds a prior position delete into a new vector and reads the earlier snapshot. DuckDB checks the upgraded rows. | Upgrade tables carrying equality deletes, evolved partitions, tags and staged snapshots. Race the upgrade with a v2 writer. Reject downgrade and stale publication without moving the Git head. |
+| [Deletion vectors](https://iceberg.apache.org/spec/#deletion-vectors) | Publication checks target, declared range and one vector per live file per snapshot across manifests. Browser reads check partition, sequence, checksum, cardinality and positions within preview limits. | Enforce applicability and payload integrity before publication. Cover shared Puffin files, bad offsets, mismatched partition specs, stale sequence, corrupt bytes, invalid positions and replacement of earlier deletes. Distinguish inherited position deletes from new v3 writes. |
+| [Row lineage](https://iceberg.apache.org/spec/#row-lineage) | The metadata builder checks snapshot ranges against the next row ID. Spark replaces a vector after repeated deletes, checks old rows, then verifies stable IDs and update sequences through MERGE. DuckDB reads the result. | Reconcile manifest and file inheritance with snapshot allocations. Verify unchanged, updated, inserted and deleted IDs under both write modes, compaction, concurrent retries and rollback. |
+| Defaults and schema evolution | Spark reads initial defaults, DuckDB inserts with write defaults. The browser projects by field ID and distinguishes missing fields from stored nulls. Spark 4.0.3 has limitations on defaulted SQL writes. | Validate default types and immutability, required fields, nested lists/maps/structs, promotions and field ID reuse against Java. Test omitted values separately from explicit nulls. |
+| V3 logical types | Spark writes and reads variant. The suite includes DuckDB and Trino nanosecond values. Java and PyIceberg parse additional schema types including geometry, geography and unknown. | Round-trip real values across writers and readers, including time zones, precision, spatial reference systems and null-only unknown fields. Record unsupported combinations explicitly. |
+| Encryption | Wrapped key metadata round-trips through Java. The catalog refuses active manifest encryption. | Define key ownership, rotation, revocation and restore. Decrypt and validate under bounded resources before publication and GC. Prove inaccessible keys fail safely on every replica. |
+| Layouts and statistics | Spark exercises partition evolution. The server verifies referenced statistics objects and sizes. Browser SQL and native compaction require compatible Parquet. | Test evolved transforms, sort orders, partition statistics and column bounds under nulls, NaNs and truncation. Qualify Avro and ORC data separately from the Avro manifest reader. |
+
+## P0 — Protect published results and scale publication
+
+1. **Unify delete validation.** Extend the shared publication check in
+   `crates/crab-server/src/iceberg/dependencies.rs`. Decode each immutable
+   manifest once and evaluate it in each owning snapshot. Carry inherited
+   sequence numbers and spec IDs from the manifest list. Validate vector
+   ranges against physical records without assuming the preview's 100,000-row
+   bound applies to production data. Drive malformed fixtures through REST,
+   registration, Git push and PR merge. Verify unchanged heads, readable
+   prior rows and no success receipt on rejection.
+2. **Make validation proportional to the change.** A commit currently walks
+   retained lists and manifests and issues up to 16 concurrent object HEADs.
+   It caps distinct manifests and referenced files at 100,000 each. Persist
+   verified immutable dependencies scoped by repository, table, object
+   identity and validation version. Recheck membership per snapshot and
+   invalidate on GC or restore. Compare incremental results with a full walk
+   after every injected crash, including missing objects. A cache hit alone
+   cannot establish that an object still exists.
+3. **Prove recovery and retention together.** Reuse the
+   [two-replica fixture](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs).
+   It covers owner loss around publication, branch review, pinned reads and
+   restore. Add concurrent maintenance, interrupted multipart completion,
+   replay after failover and GC racing a long scan. Require exactly one commit
+   for a replayed key, no partial transaction, identical old tag results and
+   zero reachable objects collected. Run separate S3, GCS and Azure jobs
+   before claiming backend support. RustFS exercises the S3-compatible path.
+
+## P1 — Operate and query large tables
+
+| Deliverable | Current constraint | Acceptance test |
+| --- | --- | --- |
+| Delete-aware v3 compaction | Daily branch policy. Native v2 compaction combines one compatible, unsorted, unpartitioned Parquet group up to 128 files and 128 MiB. | Rewrite one partition at a time with bounded memory, apply applicable deletes, preserve lineage and sort guarantees, publish conditionally, then compare old tag and new rows in independent engines. Include 512 MB targets, cancellation, conflicting writes and owner loss. |
+| Fair scheduling and cost visibility | A poll considers eight repositories with two running concurrently. Runs have a 120-second budget, 256-table and 256-namespace limits and 20 recent results. | Persist resumable per-table progress, expose backlog and skipped reasons, allow retry and cancellation. A large repository must not starve small ones. Report files, bytes, requests, retained bytes by root and failures per run. |
+| Query planning | Preview requires the entire snapshot within 64 manifests, 64 files, 16 MiB stored, 32 MiB expanded, 128 columns and 100,000 rows. SQL returns up to 1,000 rows. | Keep preview bounded. Add snapshot-pinned REST scan planning with projection, partition and statistics pruning, residual filters, delete association, paged tasks and cancellation. Compare every pruned result with a full scan through partition evolution. |
+| Managed SQL | DuckDB-WASM runs locally on flat boolean, numeric and string fields. Position/equality delete files and complex schemas require external engines. | Offer an isolated engine for joins, aggregations, nested types, decimal/time values, views and historical reads. Enforce per-identity quotas, statement deadlines, cancellation and result expiry. Show bytes scanned, elapsed time, resolved revision and an engine handoff for unsupported queries. |
+| Governance | SigV4 and short-lived table credentials use repository permissions. DuckDB and Trino fixtures disable credential vending. | Exercise expiry, refresh, revocation and simultaneous identities in real engines. Add workload identity and audit reads, changes and maintenance. Resolve direct object access before promising row filters or column masking. |
+| Catalog and migration | Paged catalogs, SQL views and registration are available. Registration requires managed storage. CTAS imports one snapshot into a new history. | Test cross-engine view dialects, long listings under concurrent changes and resumable migration of full histories including deletes, refs and statistics. Verify a manifest-by-manifest inventory before cutover. |
+| Git and table UX | The browser pins history links to a commit and lists 50 recent snapshots. Conflicting edits to the same pointer need resolution. | Add searchable, paged history and named refs, snapshot comparison, file and delete counts, policy dry runs and restore by a reviewed commit. Show the exact ref retaining storage. Qualify safe append replay independently from destructive changes. |
+
+## P2 — Broaden integration after correctness
+
+- Add incremental reads with a durable cursor over table UUID, Git commit and
+  snapshot. Define behavior for rewrites, branch divergence, reset and
+  expiration before offering change feeds or streaming checkpoints.
+- Evaluate the remaining REST capabilities, including metrics, remote signing
+  and functions, against the clients that need them. Keep an optional
+  [AWS S3 Tables control plane](https://docs.aws.amazon.com/AmazonS3/latest/API/API_Operations_Amazon_S3_Tables.html)
+  behind the same publication and permission checks. Bucket identity, policy,
+  maintenance and metadata version tokens need independent SDK tests.
+- Publish an operator runbook for regional recovery, backup retention, legal
+  holds and explicit purge. Prove recovery objectives from actual restore
+  drills with pinned Git and Iceberg refs.
+
+## Proposed release measurements
+
+Run the same seeded workload cold and warm with one and two replicas. Start
+with 1, 8 and 32 writers on one hot table and on independent tables, then
+repeat with 64 range readers and 16 simultaneous uploads. Sweep history depth
+and file count up to the admission boundary and one step beyond. Include a
+small-file workload, a partition-selective query and a delete-heavy rewrite.
+Capture p50/p95/p99 commit and query latency, conflicts, retries, peak memory,
+temporary disk, provider calls and bytes, and recovery time. Report cost per
+successful commit and per scanned GiB. Set service targets from these results.
+
+Any wrong result, duplicate publication, partial transaction or deletion of a
+reachable object blocks release regardless of throughput. Above a documented
+limit require an actionable error without a partial result. Keep the
+provider and engine results separate so a skipped combination remains visible.

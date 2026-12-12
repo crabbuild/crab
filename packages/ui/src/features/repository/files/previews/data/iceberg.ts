@@ -50,7 +50,7 @@ function icebergColumns(schema: unknown): IcebergColumn[] {
       !field ||
       typeof field.id !== "number" ||
       !Number.isSafeInteger(field.id) ||
-      field.id < 1 ||
+      field.id < 0 ||
       ids.has(field.id) ||
       typeof field.name !== "string" ||
       !field.name ||
@@ -174,12 +174,14 @@ export async function loadIcebergSource(
     const physical = new Map<number, (typeof fields)[number]>();
     const names = new Set<string>();
     for (const field of fields.slice(1)) {
-      const id = Number(field.field_id);
+      // Spark can assign ID zero. Coercing a missing Parquet ID with
+      // Number(null) would silently map an unrelated column to it.
+      const id = field.field_id == null ? NaN : Number(field.field_id);
       const name = String(field.name).replace(/[A-Z]/g, (letter) =>
         letter.toLowerCase(),
       );
       if (
-        id <= 0 ||
+        id < 0 ||
         !Number.isSafeInteger(id) ||
         physical.has(id) ||
         names.has(name) ||

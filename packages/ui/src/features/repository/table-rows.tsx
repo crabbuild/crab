@@ -13,14 +13,20 @@ type Props = {
   commit: string;
   namespace: string;
   table: string;
+  snapshot?: string;
 };
 
 type State = { bytes: Uint8Array } | { error: string };
 
-export function TableRows({ repo, commit, namespace, table }: Props) {
+export function TableRows({ repo, commit, namespace, table, snapshot }: Props) {
   const [attempt, setAttempt] = useState(0);
   const [result, setResult] = useState<State>();
-  const url = endpoint(repo, "tables/rows", { rev: commit, namespace, table });
+  const url = endpoint(repo, "tables/rows", {
+    rev: commit,
+    namespace,
+    table,
+    snapshot,
+  });
 
   useEffect(() => {
     if (!attempt) return;

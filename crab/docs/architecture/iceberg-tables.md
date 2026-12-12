@@ -16,7 +16,8 @@ decision, and the delivery milestones. It builds on
 The preview serves one workflow: an engine creates a table on a branch,
 appends to it, and reads any snapshot, and every catalog change is a Git
 commit on that branch. It needs `[s3]`; without it the catalog answers 404.
-It is not for production data.
+It is not for production data. See the [parity assessment](iceberg-parity.md)
+for engine coverage, operational limits, and proposed release criteria.
 
 What runs:
 
@@ -61,31 +62,39 @@ What runs:
   table pointers. The browser submits the displayed commit as a precondition
   and retries recover through the native publication receipt. A table pointer
   in a pull request shows schema and snapshot changes between its two revisions.
-  **Rows and SQL** opens the current snapshot at the displayed Git commit.
+  **Rows and SQL** opens the current snapshot with the current schema by default.
+  Select one of the 50 recent snapshot IDs to pin the Git commit and query
+  that snapshot with its recorded schema. Both the table detail and rows
+  endpoints accept an optional decimal `snapshot` ID. IDs stay strings in the
+  browser to preserve all 64 bits. A missing snapshot returns 404. Only a
+  snapshot without a recorded schema ID uses the current schema during time
+  travel, following [Iceberg Java](https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/util/SnapshotUtil.java#L336-L351).
   The server resolves that snapshot's live files and the browser runs read-only
   DuckDB SQL against them, without exposing object credentials. The browser
   supports flat v2 and v3 Parquet schemas with boolean, integer, long, float,
   double, and string columns. It projects by Iceberg field ID across adds,
   drops, reorders, renames, and compatible integer or float promotions. A
   field missing from an older file uses its initial default. A stored null
-  stays null. V3 Puffin deletion vectors remove file-local row positions
-  before any SQL runs. Snapshots with legacy position or equality delete
-  files, encrypted manifests, or incompatible schemas use an external
-  Iceberg engine. The complete snapshot must fit
-  within 64 manifests, 64 data files, 16 MiB of stored data, 32 MiB of
+  stays null. [Spark](https://github.com/apache/iceberg/blob/main/spark/v4.0/spark/src/main/java/org/apache/iceberg/spark/SparkTypeToType.java)
+  can assign field ID zero. An absent Parquet field ID is never treated as zero.
+  V3 Puffin deletion vectors remove file-local row positions before SQL runs.
+  Snapshots with legacy position or equality delete files, encrypted manifests,
+  or incompatible schemas use an external Iceberg engine. The complete snapshot
+  must fit within 64 manifests, 64 data files, 16 MiB of stored data, 32 MiB of
   uncompressed Parquet data, 128 columns, and 100,000 rows. The server also
   bounds manifest decoding. SQL results are
   capped at 1,000 rows.
-- **Maintenance.** Administrators can schedule daily snapshot expiration on an
-  existing branch or follow the repository default. The Tables tab shows the
-  retention policy, run status, and recent results. Older Git revisions
-  still retain the earlier snapshots.
+- **Maintenance.** Administrators can schedule daily snapshot expiration and
+  bounded v2 Parquet compaction on a selected branch or the repository default.
+  The Tables tab shows policy, run status, and recent results. Repository GC
+  collects eligible orphans while retaining files reachable from Git history
+  and restore checkpoints. See [Maintenance and cleanup](#maintenance-and-cleanup).
 
 Not yet:
 
 - Branch turns hold within the owning server process only.
-- Physical cleanup and managed compaction. Unreferenced table files and
-  superseded metadata stay in storage.
+- Compaction for partitioned, sorted, delete-bearing or v3 tables.
+- History retention windows, administrative purge and incremental GC indexing.
 - Maintenance metrics and audit events.
 - Full v3 engine qualification, encrypted manifest publication, OAuth2, and
   the S3 Tables control plane.
@@ -161,7 +170,7 @@ Non-goals for the first release:
 | File I/O | S3 API against the table location | Vended STS credentials, S3 only | Crab's S3 listener, with the account's S3 key |
 | Object deletes | The documented data permissions cover reads, writes, and multipart uploads. None covers deletes. | Engine expiration and orphan removal must stay disabled | Refused |
 | Merging | Not applicable | Whole-table conflict. Tagged compaction commits can resolve automatically. | Whole-table conflict through Git merge. Append-only replay comes later. |
-| Maintenance | Managed compaction, snapshot management, and unreferenced file removal | Tables Cleanup Spark job | Crab-owned expiration and file removal. Managed compaction comes later. |
+| Maintenance | Managed compaction, snapshot management, and unreferenced file removal | Tables Cleanup Spark job | Crab-owned expiration and file removal. Scheduled v2 Parquet compaction within one unpartitioned table. |
 | Authentication | SigV4 with the signing name `s3tables` | OAuth2 with lakeFS access keys | SigV4 with Crab S3 access keys. OAuth2 sign-in with the same keys comes in Milestone 5. |
 
 Sources: [S3 Tables Iceberg REST endpoint](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-integrating-open-source.html),
@@ -535,11 +544,15 @@ supplies access to referenced tables.
   manifests. Live data files, position and equality delete files, and
   statistics must resolve inside that table's storage with matching sizes.
   Deleted manifest entries do not add files to a snapshot's reachability.
+  Each v3 deletion vector must target a live data file in the same snapshot.
+  Two live vectors cannot target the same file there, even across manifests.
+  Successive snapshots can replace a vector. Publication checks declared
+  byte ranges. The browser also decodes and checks the selected vector bytes.
 - **`remove-snapshots`** from a client is accepted. It edits metadata and
   deletes no file.
-- **Formats.** Format version 2 is supported first. Version 3 follows
-  qualification of the metadata engine's row lineage and deletion vectors, and
-  encryption keys answer 400 until then.
+- **Formats.** Tables default to v2. Clients can create v3 tables or upgrade
+  v2 to v3. The catalog accepts wrapped key metadata, but rejects activating
+  manifest encryption because publication requires readable metadata.
 - **Dropping** a table removes its pointer. `purgeRequested` deletes nothing,
   because tags and history may still reach the files.
 
@@ -885,7 +898,9 @@ whole files. Crab's publication boundary needs independent limits on Avro
 blocks, expanded bytes, records, and referenced object ranges, even if the
 metadata builder is adopted later. The server keeps its bounded Avro reader
 and managed-storage policy. Spark covers v3 publication, variant values,
-and historical reads. DuckDB and Trino query Spark's v3 table with initial
+and historical reads. The gate verifies a v2 position delete carried into a
+v3 vector and checks replacement vectors and row identity after a merge.
+DuckDB and Trino query Spark's v3 table with initial
 defaults and deletion vectors, and both engines round-trip a nanosecond
 timestamp. DuckDB applies the write default on insert. Spark 4.0.3 reads the
 initial default for older rows and rejects inserts that omit the defaulted
@@ -903,13 +918,13 @@ SigV4 verification needs no new dependency. `crab-server` already depends on
 | **2. Native catalog** | `crab-iceberg`, SigV4 verification with S3 keys, the routes under [Endpoints](#endpoints), the table rules, the commit protocol with branch turns, idempotency, multi-table transactions, and limits. | PyIceberg and Spark create and append on `dev` with one S3 key each, and `main` does not see the table. Trino reads it. Spark CTAS lands through a staged create. A read-scoped key loads tables and is refused commits. Two writers race on one table: one gets 409 and succeeds after refreshing. Eight writers to eight tables on one branch all land. A server killed after publication answers the retried key with the published result, and the branch has one Git commit. A protected `main` refuses direct commits. A two-table transaction lands as one Git commit. A killed Spark write and a failed insert leave the table readable although their file deletes are refused. DuckDB attaches the catalog with SigV4, or the gap is recorded for Milestone 5. Commits per second per branch and the metadata bytes written per commit are measured. |
 | **3. Branch workflows** | Pull request table diffs, table conflicts in merges, the merge check for pointers outside the target's table storage, and repository-level warehouses with the ref as a namespace level. | A pull request shows a schema change and record counts, then merges code and table together. A tag reproduces the earlier rows after more commits. Trino reads two branches through one catalog. A fork's pull request that changes a pointer is refused with a reason. |
 | **4. Production operation** | Snapshot expiration, file removal in the GC engine with incremental reachability, history retention, table purge, history-preserving external imports, metrics and audit events, and replication and backup qualification. Benchmarks. | After expiration and removal on `main`, the old tag still reads its rows. Unpublished uploads and failed metadata disappear after the safety window. A purged table is gone from storage and says so on every ref. A restored backup and a replicated repository read their tables. Commit latency, scan throughput, and object-store request cost are measured against lakeFS and S3 Tables on one workload. |
-| **5. Reach** | OAuth2 sign-in with S3 keys, managed compaction, expanded browser table queries, and an S3 Tables control-plane adapter if AWS client compatibility becomes a product requirement. | Set by each design. |
+| **5. Reach** | OAuth2 sign-in with S3 keys, v3 compaction, expanded browser table queries, and an S3 Tables control-plane adapter if AWS client compatibility becomes a product requirement. | Set by each design. |
 
 The preview supports writing an Iceberg table on a branch, querying it
 with Trino, reviewing its schema and snapshots in a pull request, and
-reproducing earlier results from a tag. Storage grows until physical
-cleanup ships. The production gate must verify that tags still reproduce
-their results after cleanup.
+reproducing earlier results from a tag. Expiration alone does not reclaim
+bytes reachable from Git history. The RustFS gate exercises tagged reads
+after scheduled compaction and repository GC.
 
 The standalone gateway's ecosystem matrix already round-trips PyIceberg with
 a SQLite catalog through branch paths

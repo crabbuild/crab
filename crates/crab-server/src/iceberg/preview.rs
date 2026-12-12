@@ -38,6 +38,7 @@ pub(super) struct Selection {
     rev: String,
     namespace: String,
     table: String,
+    snapshot: Option<i64>,
 }
 
 pub(super) async fn fetch(
@@ -80,13 +81,9 @@ pub(super) async fn fetch(
         let result = async {
             let pointer = reader.table(&table).await?;
             let metadata = catalog.metadata(&pointer).await?;
-            let mut payload = projection(&metadata)?;
-            if let Some(current) = metadata.current_snapshot_id {
-                let snapshot = metadata
-                    .snapshots
-                    .iter()
-                    .find(|snapshot| snapshot.snapshot_id == current)
-                    .ok_or_else(|| unsupported("The current snapshot is missing"))?;
+            let (snapshot, schema_id) = metadata.browser_snapshot(selection.snapshot)?;
+            let mut payload = projection(&metadata, schema_id)?;
+            if let Some(snapshot) = snapshot {
                 let root = tree::table_location(repository.id, metadata.table_uuid);
                 let files = dependencies::preview_files(
                     repository.id,
@@ -185,12 +182,15 @@ pub(super) async fn fetch(
     }
 }
 
-fn projection(metadata: &super::metadata::TableMetadata) -> Result<Vec<u8>, CatalogError> {
+fn projection(
+    metadata: &super::metadata::TableMetadata,
+    schema_id: i32,
+) -> Result<Vec<u8>, CatalogError> {
     let error = || unsupported("The Iceberg schema is unavailable for browser queries");
     let mut schema = metadata
         .schemas
         .iter()
-        .find(|schema| schema["schema-id"].as_i64() == Some(i64::from(metadata.current_schema_id)))
+        .find(|schema| schema["schema-id"].as_i64() == Some(i64::from(schema_id)))
         .cloned()
         .ok_or_else(error)?;
     let fields = schema["fields"].as_array_mut().ok_or_else(error)?;

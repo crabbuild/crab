@@ -5,6 +5,7 @@ use bytes::Bytes;
 use crab_metadata::iceberg_avro::{self, ParseResult};
 use crab_storage::{StorageError, Store, StoreLayout};
 use futures_util::{StreamExt, TryStreamExt, stream};
+use roaring::RoaringBitmap;
 
 use super::{CatalogError, metadata::TableMetadata, tree};
 use uuid::Uuid;
@@ -29,66 +30,132 @@ struct References {
     preview_vectors: BTreeMap<String, (DataFile, Vector)>,
 }
 
+struct VerifiedManifest {
+    size: u64,
+    data: RoaringBitmap,
+    targets: RoaringBitmap,
+}
+
+// Intern paths once across retained snapshots. A shared manifest is read once,
+// but only files live in the same snapshot may satisfy a deletion vector.
+#[derive(Default)]
+struct ManifestIndex {
+    manifests: BTreeMap<String, VerifiedManifest>,
+    ids: BTreeMap<String, u32>,
+}
+
+impl ManifestIndex {
+    fn ids_for(&mut self, paths: BTreeSet<String>) -> Result<RoaringBitmap, CatalogError> {
+        let mut ids = RoaringBitmap::new();
+        for path in paths {
+            let next = self.ids.len() as u32;
+            ids.insert(*self.ids.entry(path).or_insert(next));
+            if self.ids.len() > MAX_REFERENCES {
+                return Err(CatalogError::BadRequest(
+                    "Too many Iceberg file references in one table".into(),
+                ));
+            }
+        }
+        Ok(ids)
+    }
+
+    fn check_snapshot(&self, paths: &Files) -> Result<(), CatalogError> {
+        let mut targets = RoaringBitmap::new();
+        let mut data = Vec::new();
+        for path in paths.keys() {
+            let Some(manifest) = self.manifests.get(path) else {
+                return Err(invalid(path, "Unverified Iceberg manifest"));
+            };
+            if !targets.is_disjoint(&manifest.targets) {
+                return Err(invalid(
+                    path,
+                    "Multiple deletion vectors target one file in the same snapshot",
+                ));
+            }
+            targets |= &manifest.targets;
+            data.push(&manifest.data);
+        }
+        if !targets.is_empty() {
+            for files in data {
+                targets -= files;
+                if targets.is_empty() {
+                    return Ok(());
+                }
+            }
+            return Err(CatalogError::BadRequest(
+                "A deletion vector targets a file outside its snapshot".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub(super) async fn verify(
     repository: Uuid,
     layout: &StoreLayout<Store>,
     metadata: &TableMetadata,
 ) -> Result<(), CatalogError> {
     let root = tree::table_location(repository, metadata.table_uuid);
-    let mut manifests = Files::new();
+    let mut index = ManifestIndex::default();
     let mut lists = BTreeSet::new();
-    for snapshot in &metadata.snapshots {
-        if lists.insert(&snapshot.manifest_list) {
-            let content = read(
-                repository,
-                layout,
-                &root,
-                &snapshot.manifest_list,
-                None,
-                MAX_AVRO_BYTES,
-            )
-            .await?;
-            for (path, size) in records(content, Record::Manifest { preview: false })
-                .await?
-                .files
-            {
-                insert(&mut manifests, path, size)?;
-            }
-        }
-    }
-
     let mut files = Files::new();
-    let mut data_files = BTreeSet::new();
-    let mut vector_targets = BTreeSet::new();
-    for (path, size) in manifests {
-        let content = read(repository, layout, &root, &path, Some(size), MAX_AVRO_BYTES).await?;
-        let references = records(
-            content,
-            Record::File {
-                vectors: metadata.format_version == 3,
-                preview: None,
-            },
+    let vectors = metadata.format_version == 3;
+    for snapshot in &metadata.snapshots {
+        if !lists.insert(&snapshot.manifest_list) {
+            continue;
+        }
+        let content = read(
+            repository,
+            layout,
+            &root,
+            &snapshot.manifest_list,
+            None,
+            MAX_AVRO_BYTES,
         )
         .await?;
-        for (path, size) in references.files {
-            insert(&mut files, path, size)?;
+        let paths = records(content, Record::Manifest { preview: false })
+            .await?
+            .files;
+        for (path, &size) in &paths {
+            if let Some(previous) = index.manifests.get(path) {
+                if previous.size != size {
+                    return Err(invalid(path, "Conflicting Iceberg file sizes"));
+                }
+                continue;
+            }
+            if index.manifests.len() >= MAX_REFERENCES {
+                return Err(CatalogError::BadRequest(
+                    "Too many Iceberg manifests in one table".into(),
+                ));
+            }
+            let content = read(repository, layout, &root, path, Some(size), MAX_AVRO_BYTES).await?;
+            let references = records(
+                content,
+                Record::File {
+                    vectors,
+                    preview: None,
+                },
+            )
+            .await?;
+            for (location, length) in references.files {
+                insert(&mut files, location, length)?;
+            }
+            let data = index.ids_for(references.data_files)?;
+            let targets = index.ids_for(references.vector_targets)?;
+            index.manifests.insert(
+                path.clone(),
+                VerifiedManifest {
+                    size,
+                    data,
+                    targets,
+                },
+            );
         }
-        data_files.extend(references.data_files);
-        vector_targets.extend(references.vector_targets);
-        if vector_targets.len() > MAX_REFERENCES {
-            return Err(CatalogError::BadRequest(
-                "Too many deletion vector targets in one table".into(),
-            ));
+        if vectors {
+            index.check_snapshot(&paths)?;
         }
     }
-    for target in vector_targets {
-        if !data_files.contains(&target) {
-            return Err(invalid(
-                &target,
-                "Deletion vector target is missing from the table manifests",
-            ));
-        }
-    }
+    drop(index);
     for statistics in metadata
         .statistics
         .iter()
@@ -271,7 +338,7 @@ pub(super) async fn preview_files(
     }
     if vectors.keys().any(|target| !files.contains_key(target)) {
         return Err(super::preview::unsupported(
-            "A deletion vector targets a file outside the current snapshot",
+            "A deletion vector targets a file outside the selected snapshot",
         ));
     }
     files
@@ -420,7 +487,7 @@ fn parse_container(bytes: &[u8], record: Record) -> ParseResult<References> {
     iceberg_avro::visit(bytes, limit, |value| {
         if let Some((path, size)) = reference(value, record, &mut references)?
             && let Some(existing) = references.files.insert(path, size)
-            && existing != size
+            && (existing != size || matches!(record, Record::Manifest { .. }))
         {
             return Err("Conflicting or repeated Avro file references".into());
         }

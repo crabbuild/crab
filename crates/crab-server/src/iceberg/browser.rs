@@ -18,7 +18,7 @@ use super::{
     Catalog, CatalogError,
     commit::Change,
     handlers::parse,
-    metadata::{CreateTable, TableMetadata},
+    metadata::{CreateTable, Snapshot, TableMetadata},
     names::{Namespace, TableName},
     pagination::{Item, List},
     replay::Key,
@@ -187,6 +187,7 @@ struct Selection {
     rev: Option<String>,
     namespace: Option<String>,
     table: Option<String>,
+    snapshot: Option<i64>,
     cursor: Option<String>,
     limit: Option<usize>,
 }
@@ -231,19 +232,52 @@ pub(crate) struct IcebergSnapshot {
     timestamp_ms: i64,
 }
 
+impl TableMetadata {
+    pub(super) fn browser_snapshot(
+        &self,
+        requested: Option<i64>,
+    ) -> Result<(Option<&Snapshot>, i32), CatalogError> {
+        let Some(id) = requested.or(self.current_snapshot_id) else {
+            return Ok((None, self.current_schema_id));
+        };
+        let snapshot = self
+            .snapshots
+            .iter()
+            .find(|snapshot| snapshot.snapshot_id == id)
+            .ok_or_else(|| {
+                CatalogError::NotFound(format!("Snapshot {id} is unavailable at this Git revision"))
+            })?;
+        // A schema-only commit does not advance the snapshot. Explicit time travel
+        // uses the recorded schema, while ordinary reads see the latest schema.
+        let schema_id = requested
+            .and(snapshot.schema_id)
+            .unwrap_or(self.current_schema_id);
+        Ok((Some(snapshot), schema_id))
+    }
+}
+
 impl IcebergTableView {
-    fn new(table: TableName, metadata: TableMetadata) -> Self {
-        let schema = metadata.schemas.into_iter().find(|schema| {
-            schema["schema-id"].as_i64() == Some(i64::from(metadata.current_schema_id))
-        });
-        let schema = schema.filter(|value| {
-            serde_json::to_vec(value).is_ok_and(|encoded| encoded.len() <= MAX_SCHEMA_BYTES)
-        });
+    fn new(
+        table: TableName,
+        metadata: TableMetadata,
+        requested: Option<i64>,
+    ) -> Result<Self, CatalogError> {
+        let (_, schema_id) = metadata.browser_snapshot(requested)?;
+        let schema = metadata
+            .schemas
+            .into_iter()
+            .find(|schema| schema["schema-id"].as_i64() == Some(i64::from(schema_id)))
+            .ok_or_else(|| {
+                CatalogError::BadRequest("The selected Iceberg schema is missing".into())
+            })?;
+        let schema = serde_json::to_vec(&schema)
+            .is_ok_and(|encoded| encoded.len() <= MAX_SCHEMA_BYTES)
+            .then_some(schema);
         let mut snapshots = metadata.snapshots;
         snapshots.sort_unstable_by_key(|snapshot| {
             std::cmp::Reverse((snapshot.timestamp_ms, snapshot.sequence_number))
         });
-        Self {
+        Ok(Self {
             name: table.to_string(),
             location: metadata.location,
             schema,
@@ -258,7 +292,7 @@ impl IcebergTableView {
                     timestamp_ms: snapshot.timestamp_ms,
                 })
                 .collect(),
-        }
+        })
     }
 }
 
@@ -296,6 +330,9 @@ async fn browse_view(
             .map(|(reference, _)| reference)
             .map_err(|_| CatalogError::BadRequest("Choose a Git branch, tag, or commit".into()))
     };
+    if selection.snapshot.is_some() && selection.table.is_none() {
+        return Err(CatalogError::BadRequest("Choose a table for the snapshot".into()).into());
+    }
     // Resolve the selected revision with the same grammar as engine configuration.
     let connection_ref = match selection.rev.as_deref() {
         Some(reference) => resolve(reference)?,
@@ -350,7 +387,7 @@ async fn browse_view(
             reader.namespace(&table.namespace).await?;
             let pointer = reader.table(&table).await?;
             let metadata = catalog.metadata(&pointer).await?;
-            Ok(IcebergTableView::new(table, metadata))
+            Ok(IcebergTableView::new(table, metadata, selection.snapshot)?)
         }
         .await;
         view.table = Some(reader.finish(result).await?);
