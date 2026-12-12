@@ -483,12 +483,17 @@ fn pipeline_bindings_are_tagged_by_provider_and_unique() {
         uuid::Uuid::from_u128(3),
     );
     let github = "app_id=7\nprivate_key_file='/run/secrets/app.pem'\ninstallation=42\nrepository='acme/ci'\nrepository_id=123\nworkflow=456\n";
+    let external = "label='Local CI'\nendpoint='https://ci.example/crab'\njob='checks'\nrevision='2026-12-01'\ntoken_file='/run/secrets/connector'\n";
     let binding = |provider: &str, fields: &str| {
+        let control = if provider == "external" {
+            String::new()
+        } else {
+            format!("branch='main'\ncommit='{}'\n", "a".repeat(40))
+        };
         format!(
-            "\n[[pipelines]]\nprovider='{provider}'\nid='{}'\ncrab_repository='{}'\nbranch='main'\ncommit='{}'\n{fields}",
+            "\n[[pipelines]]\nprovider='{provider}'\nid='{}'\ncrab_repository='{}'\n{control}{fields}",
             uuid::Uuid::from_u128(1),
             uuid::Uuid::from_u128(2),
-            "a".repeat(40),
         )
     };
     let parse = |pipelines: String| {
@@ -508,12 +513,14 @@ fn pipeline_bindings_are_tagged_by_provider_and_unique() {
         ("jenkins", buildkite.as_str()),
         ("buildkite", github),
         ("github_actions", &buildkite),
+        ("external", github),
     ] {
         assert!(parse(binding(provider, fields)).is_err(), "{provider}");
     }
     for (provider, fields) in [
         ("buildkite", buildkite.as_str()),
         ("github_actions", github),
+        ("external", external),
     ] {
         assert!(valid(binding(provider, fields)), "{provider}");
         assert!(!valid(binding(provider, fields).repeat(2)), "{provider}");
@@ -530,4 +537,18 @@ fn pipeline_bindings_are_tagged_by_provider_and_unique() {
         let fields = github.replace(field, invalid);
         assert!(!valid(binding("github_actions", &fields)), "{invalid}");
     }
+    for (endpoint, expected) in [
+        ("http://127.0.0.1:8787", true),
+        ("http://ci.example/crab", false),
+        ("https://user@ci.example/crab", false),
+        ("https://ci.example/crab?token=query", false),
+        ("https://ci.example/crab#fragment", false),
+    ] {
+        let fields = external.replace("https://ci.example/crab", endpoint);
+        assert_eq!(valid(binding("external", &fields)), expected, "{endpoint}");
+    }
+    assert!(!valid(binding(
+        "external",
+        &external.replace("revision='2026-12-01'", "revision=''")
+    )));
 }

@@ -85,6 +85,7 @@ pub struct NotificationEmailConfig {
 pub enum PipelineBinding {
     Buildkite(BuildkiteBinding),
     GithubActions(GitHubActionsBinding),
+    External(ExternalBinding),
 }
 
 impl PipelineBinding {
@@ -93,6 +94,7 @@ impl PipelineBinding {
         match self {
             Self::Buildkite(binding) => (binding.id, binding.crab_repository),
             Self::GithubActions(binding) => (binding.id, binding.crab_repository),
+            Self::External(binding) => (binding.id, binding.crab_repository),
         }
     }
 
@@ -100,6 +102,7 @@ impl PipelineBinding {
         let (branch, commit, provider) = match self {
             Self::Buildkite(binding) => (&binding.branch, &binding.commit, binding.valid()),
             Self::GithubActions(binding) => (&binding.branch, &binding.commit, binding.valid()),
+            Self::External(binding) => return binding.valid(),
         };
         // Each run uses the control branch at this exact reviewed commit.
         provider
@@ -110,6 +113,37 @@ impl PipelineBinding {
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
             && commit.bytes().any(|byte| byte != b'0')
+    }
+}
+
+/// An operator-approved job served by an external CI connector.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalBinding {
+    pub id: uuid::Uuid,
+    pub crab_repository: uuid::Uuid,
+    pub label: String,
+    pub endpoint: Url,
+    pub job: String,
+    pub revision: String,
+    pub token_file: PathBuf,
+}
+
+impl ExternalBinding {
+    fn valid(&self) -> bool {
+        !self.label.is_empty()
+            && self.label.len() <= 100
+            && self.label.trim() == self.label
+            && !self.label.chars().any(char::is_control)
+            && self.endpoint.as_str().len() <= 2048
+            && self.endpoint.query().is_none()
+            && validate_identity_url(&self.endpoint, true).is_ok()
+            && [&self.job, &self.revision].into_iter().all(|value| {
+                !value.is_empty()
+                    && value.len() <= 128
+                    && value.bytes().all(|byte| byte.is_ascii_graphic())
+            })
+            && !self.token_file.as_os_str().is_empty()
     }
 }
 

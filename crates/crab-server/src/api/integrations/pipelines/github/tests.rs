@@ -137,14 +137,16 @@ async fn github_actions_runs_and_confirms_a_required_crab_checkout() {
 
     let (adapter, github, task, _key) = fixture().await;
     let binding = adapter.config.id;
-    let h = Harness::with_pipelines(Box::new(move |repository| Pipelines {
-        bindings: vec![Binding {
-            id: binding,
-            repository,
-            revision: adapter.revision(),
-            adapter: Box::new(adapter),
-        }],
-    }))
+    let h = Harness::with_pipelines(move |repository| async move {
+        Pipelines {
+            bindings: vec![Binding {
+                id: binding,
+                repository,
+                revision: adapter.revision(),
+                adapter: Box::new(adapter),
+            }],
+        }
+    })
     .await;
     let alice = h.login().await;
     let connection = Uuid::now_v7();
@@ -224,10 +226,10 @@ async fn github_actions_dispatches_the_run_contract_and_accepts_only_its_runs() 
     };
     let started = adapter.start(&request).await.ok().unwrap();
     assert_eq!(
-        (started.number, started.url.as_str(), started.status),
+        (started.id, started.url.as_deref(), started.status),
         (
-            RUN,
-            "https://github.com/example/ci/actions/runs/9001",
+            BuildId::Number(RUN),
+            Some("https://github.com/example/ci/actions/runs/9001"),
             CheckStatus::Queued
         )
     );
@@ -250,7 +252,7 @@ async fn github_actions_dispatches_the_run_contract_and_accepts_only_its_runs() 
     let observe = async |run: Value| {
         *github.runs.lock().await = vec![run];
         adapter
-            .read(dispatch, RUN)
+            .read(dispatch, &BuildId::Number(RUN))
             .await
             .map(|observed| (observed.status, observed.conclusion))
             .map_err(|error| matches!(error, ProviderError::Rejected))
@@ -305,10 +307,10 @@ async fn github_actions_dispatches_the_run_contract_and_accepts_only_its_runs() 
     *github.runs.lock().await = vec![passed.clone()];
     github.expire_token.store(true, Ordering::SeqCst);
     assert!(matches!(
-        adapter.read(dispatch, RUN).await,
+        adapter.read(dispatch, &BuildId::Number(RUN)).await,
         Err(ProviderError::Unconfirmed)
     ));
-    assert!(adapter.read(dispatch, RUN).await.is_ok());
+    assert!(adapter.read(dispatch, &BuildId::Number(RUN)).await.is_ok());
     assert_eq!(minted().await, 2);
 
     // A lost dispatch reply recovers the run by its title, never a twin.
@@ -324,8 +326,8 @@ async fn github_actions_dispatches_the_run_contract_and_accepts_only_its_runs() 
             .await
             .ok()
             .flatten()
-            .map(|observed| observed.number),
-        Some(RUN)
+            .map(|observed| observed.id),
+        Some(BuildId::Number(RUN))
     );
     *github.runs.lock().await = vec![other];
     assert!(matches!(adapter.find(dispatch).await, Ok(None)));

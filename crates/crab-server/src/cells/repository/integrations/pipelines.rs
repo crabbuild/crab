@@ -55,6 +55,25 @@ fn check_key(connection: Uuid, credential: Uuid, pull: u64, oid: &str, candidate
     format!("ci/v1/pipeline-check/{connection}/{credential}/{pull}/{oid}/{candidate}")
 }
 
+/// The ID assigned by the provider. Built-in providers use numeric IDs.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+pub(crate) enum BuildId {
+    Number(u64),
+    Opaque(String),
+}
+
+impl BuildId {
+    pub(crate) fn valid(&self) -> bool {
+        match self {
+            Self::Number(number) => validate_number(*number).is_ok(),
+            Self::Opaque(id) => {
+                !id.is_empty() && id.len() <= 128 && id.bytes().all(|byte| byte.is_ascii_graphic())
+            }
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Run {
     pub id: Uuid,
@@ -62,7 +81,7 @@ pub(crate) struct Run {
     pub credential: Uuid,
     pub created_at: u64,
     pub action_at: u64,
-    pub build: Option<u64>,
+    pub build: Option<BuildId>,
     pub attempts: u8,
     /// The trusted CI step reported testing exactly `target.oid`.
     pub confirmed: bool,
@@ -223,7 +242,7 @@ struct ResultIndex {
 pub(crate) struct SaveInput {
     pub id: Uuid,
     pub lease: u64,
-    pub build: Option<u64>,
+    pub build: Option<BuildId>,
     pub report: CheckReportInput,
 }
 
@@ -243,20 +262,24 @@ impl Mutation for Save {
             return Ok(Rejected(false));
         };
         if run.action_at != input.lease
-            || run.build.is_some_and(|saved| input.build != Some(saved))
+            || run
+                .build
+                .as_ref()
+                .is_some_and(|saved| input.build.as_ref() != Some(saved))
             || run.check.as_ref().is_some_and(|check| check.status == 2)
         {
             return Ok(Rejected(false));
         }
-        if let Some(number) = input.build {
-            validate_number(number)?;
+        if input.build.as_ref().is_some_and(|build| !build.valid()) {
+            return Err(crate::cells::Error::Invalid("invalid pipeline build ID"));
         }
+        let discovered_build = run.build.is_none() && input.build.is_some();
         run.build = input.build;
-        // Recovery can discover the provider link while both reports are queued.
+        // Recovery can discover the provider ID or link while both reports are queued.
         if run.check.as_ref().is_none_or(|check| {
             check.status < input.report.status
                 || (check.status == input.report.status
-                    && check.details_url != input.report.details_url)
+                    && (discovered_build || check.details_url != input.report.details_url))
         }) {
             let check = save_check(
                 context,
@@ -289,7 +312,7 @@ impl Mutation for Save {
                     id: run.id,
                     updated_at_ms: check.updated_at_ms,
                     oid: check.oid.clone(),
-                    build: run.build,
+                    build: run.build.clone(),
                     attempt: u64::from(run.attempts),
                     status: check.status,
                     conclusion: check.conclusion,

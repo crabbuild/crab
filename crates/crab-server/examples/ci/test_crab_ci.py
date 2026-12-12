@@ -12,11 +12,14 @@ RUN = "https://crab.example/ci/runs/01900000-0000-7000-8000-000000000001/0190000
 
 class RunContractTests(unittest.TestCase):
     def test_run_endpoints_stay_under_the_trusted_origin(self):
+        local = RUN.replace("https://crab.example", "http://127.0.0.1:8000")
         for origin, run, expected in [
             ("https://crab.example", RUN, f"{RUN}/confirm"),
             ("https://crab.example/", RUN, f"{RUN}/confirm"),
             ("https://other.example", RUN, None),
             ("http://crab.example", RUN.replace("https:", "http:"), None),
+            ("http://127.0.0.1:8000", local, f"{local}/confirm"),
+            ("http://127.0.0.1:8001", local, None),
             ("https://crab.example", f"{RUN}/review", None),
             ("https://crab.example", f"{RUN}?next=1", None),
         ]:

@@ -61,7 +61,8 @@ struct TestAuthFiles {
     download_url: Option<Url>,
 }
 
-type TestPipelines = Box<dyn FnOnce(Uuid) -> crate::api::Pipelines + Send>;
+type TestPipelines =
+    Box<dyn FnOnce(Uuid) -> futures_util::future::BoxFuture<'static, crate::api::Pipelines> + Send>;
 
 pub(crate) struct Harness {
     pub(crate) origin: String,
@@ -344,7 +345,11 @@ impl Harness {
         .await
     }
 
-    pub(crate) async fn with_pipelines(configure: TestPipelines) -> Self {
+    pub(crate) async fn with_pipelines<F, Fut>(configure: F) -> Self
+    where
+        F: FnOnce(Uuid) -> Fut + Send + 'static,
+        Fut: Future<Output = crate::api::Pipelines> + Send + 'static,
+    {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), [42_u8; 32]).unwrap();
         let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
@@ -357,7 +362,7 @@ impl Harness {
                 state_key: Some(file.path().to_owned()),
                 ..Default::default()
             }),
-            Some(configure),
+            Some(Box::new(move |repository| Box::pin(configure(repository)))),
             None,
             None,
         )
@@ -676,7 +681,7 @@ impl Harness {
             server.auth = auth;
             server.s3 = s3;
             if let Some(configure) = pipelines {
-                server.pipelines = configure(record.id);
+                server.pipelines = configure(record.id).await;
             }
             server.webhook_sender = Some({
                 let destinations: Vec<_> = webhook_endpoints

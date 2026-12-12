@@ -191,7 +191,10 @@ fn validate_markdown(value: &str, maximum: usize, required: bool) -> Result<()> 
     Ok(())
 }
 
-fn validate_state(status: CheckStatus, conclusion: Option<CheckConclusion>) -> Result<()> {
+pub(super) fn validate_state(
+    status: CheckStatus,
+    conclusion: Option<CheckConclusion>,
+) -> Result<()> {
     if (status == CheckStatus::Completed) != conclusion.is_some() {
         return Err(Error::Invalid(
             "Completed checks require a conclusion; queued and in-progress checks cannot have one",

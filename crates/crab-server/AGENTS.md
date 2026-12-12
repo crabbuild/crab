@@ -332,7 +332,7 @@ submissions before HTTP effects.
 | `cells/repository/integrations.rs` | CI connections, their `Provider` and `Reviewer` identity, credential versions, bounded run history, and required connections. |
 | `cells/repository/integrations/pipelines.rs` | Crab-dispatched pipeline runs: target leases, claim attempts, provider build binding, exact-SHA confirmation, and check and advisory review reports. |
 | `api/integrations/` | CI connection settings, credentials, run history, and retry. `outbound.rs` owns outbound webhook settings. |
-| `api/integrations/pipelines/` | Provider-neutral pipeline engine: operator bindings, dispatch IDs, lost-reply recovery, the `CRAB_*` run contract, and `/ci/runs/` checkout, confirm, and review endpoints. Each provider is one `Adapter` (`buildkite.rs`, `github.rs`). |
+| `api/integrations/pipelines/` | Provider-neutral pipeline engine: operator bindings, dispatch IDs, lost-reply recovery, the `CRAB_*` run contract, and `/ci/runs/` checkout, confirm, and review endpoints. `external.rs` dispatches to an operator-configured connector over the versioned HTTP contract. |
 | `cells/repository/webhooks.rs` | Destination-bound subscriptions, leased deliveries, and bounded completed history. |
 | `webhooks/events.rs` | Typed event operations. |
 | `webhooks/catalog.rs` | The UI and validation event catalog. |
@@ -689,7 +689,7 @@ These are the cross-path rules. Read them before changing any owner above.
 | Fork pull request merges | `crates/crab-server/src/api/pulls/merge/mod.rs` | `src/git/receive/fork_merge.rs` (exact fork dependencies), `src/git/receive/publish.rs` (upstream policy and both ref leases) |
 | Commit review suggestions | `crates/crab-server/src/api/pulls/review_threads/suggestions.rs` | `src/git/receive/publish.rs` (target lease and fresh review checks), `packages/ui/src/features/pull-requests/reviews/suggestion.tsx` (destination and commit dialog) |
 | Browse APIs | `crates/crab-server/src/api/mod.rs` | `src/api/query.rs` (Git queries), `src/api/representation.rs` (encoding/ranges) |
-| Add a CI pipeline provider | `crates/crab-server/src/api/integrations/pipelines/mod.rs` (`Adapter`, `Pipelines::load`) | `src/config/mod.rs` (`PipelineBinding` variant), `src/cells/repository/integrations.rs` (`Provider` variant, plus `Reviewer` and an `examples/ci/crab_ci.py` review backend for an advisory reviewer), `src/api/integrations/pipelines/buildkite.rs` and `github.rs` (reference adapters), `packages/ui/src/lib/integrations.ts` (display name), `docs/checks.md` (provider setup) |
+| Add a CI pipeline provider | `crates/crab-server/docs/checks.md#external-ci-connectors` | Implement the HTTP contract in an external service. Use `examples/ci/external_connector.py` for local qualification. Configure an `external` binding for the repository. |
 | GitHub API and gh compatibility | `crates/crab-server/src/github/mod.rs` | `src/github/schema.graphql` (served schema), `src/github/objects/` (resolvers), `src/github/rest.rs` (REST shapes), `src/auth/personal_tokens/mod.rs` (credentials), `src/github/tests/` (gh documents and the real-CLI test) |
 
 ## Features and platform

@@ -231,8 +231,8 @@ impl GitHubActions {
         }
         let (status, conclusion) = state(run.status.as_deref(), run.conclusion.as_deref());
         Ok(Observed {
-            number: run.id,
-            url: self.url(run.id),
+            id: BuildId::Number(run.id),
+            url: Some(self.url(run.id)),
             status,
             conclusion,
         })
@@ -284,8 +284,8 @@ impl Adapter for GitHubActions {
         let number =
             app::number(dispatched.workflow_run_id).map_err(|_| ProviderError::Unconfirmed)?;
         Ok(Observed {
-            number,
-            url: self.url(number),
+            id: BuildId::Number(number),
+            url: Some(self.url(number)),
             status: CheckStatus::Queued,
             conclusion: None,
         })
@@ -322,14 +322,17 @@ impl Adapter for GitHubActions {
     async fn read(
         &self,
         dispatch: Uuid,
-        number: u64,
+        id: &BuildId,
     ) -> std::result::Result<Observed, ProviderError> {
+        let BuildId::Number(number) = id else {
+            return Err(ProviderError::Rejected);
+        };
         let path = format!("actions/runs/{number}");
         let run: Run = self
             .api(reqwest::Method::GET, &path, |builder| builder)
             .await?;
         let observed = self.verify(run, dispatch).await?;
-        if observed.number != number {
+        if &observed.id != id {
             return Err(ProviderError::Rejected);
         }
         Ok(observed)

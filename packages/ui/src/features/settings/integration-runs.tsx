@@ -22,7 +22,7 @@ type Run = {
   id: string;
   updated_at_ms: number;
   oid: string;
-  build: number | null;
+  build: number | string | null;
   attempt: number;
   status: string;
   conclusion: string | null;
@@ -103,8 +103,10 @@ export function IntegrationRuns({
                 {items.map((item) => (
                   <li key={item.id} className="grid gap-2 p-3">
                     <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-                      <strong>
-                        {item.build ? `Run #${item.build}` : "Dispatch pending"}{" "}
+                      <strong className="min-w-0 break-words">
+                        {item.build === null
+                          ? "Dispatch pending"
+                          : `Run ${typeof item.build === "number" ? "#" : ""}${item.build}`}{" "}
                         · Attempt {item.attempt}
                       </strong>
                       <time

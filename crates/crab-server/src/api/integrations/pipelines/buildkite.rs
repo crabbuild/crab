@@ -54,12 +54,12 @@ impl Buildkite {
         }
         let (status, conclusion) = state(&build.state, build.blocked);
         Ok(Observed {
-            number: build.number,
-            url: format!(
+            id: BuildId::Number(build.number),
+            url: Some(format!(
                 "https://buildkite.com/{}/builds/{}",
                 self.label(),
                 build.number
-            ),
+            )),
             status,
             conclusion,
         })
@@ -127,8 +127,11 @@ impl Adapter for Buildkite {
     async fn read(
         &self,
         dispatch: Uuid,
-        number: u64,
+        id: &BuildId,
     ) -> std::result::Result<Observed, ProviderError> {
+        let BuildId::Number(number) = id else {
+            return Err(ProviderError::Rejected);
+        };
         let build: Build = self
             .api(
                 self.client
@@ -137,7 +140,7 @@ impl Adapter for Buildkite {
             )
             .await?;
         let observed = self.verify(build, dispatch)?;
-        if observed.number != number {
+        if &observed.id != id {
             return Err(ProviderError::Rejected);
         }
         Ok(observed)

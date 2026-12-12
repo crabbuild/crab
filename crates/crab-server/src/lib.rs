@@ -38,9 +38,10 @@ pub use cells::repository::search::index::{
 };
 pub use config::{
     AuthProvider, BranchProtection, BuildkiteBinding, CellDurabilityMode, CellsConfig, Config,
-    DownloadConfig, GitHubActionsBinding, GitHubConfig, HuggingFaceConfig, ImportConfig,
-    NotificationEmailConfig, OidcConfig, PipelineBinding, RepositoryAccess, RepositoryConfig,
-    RepositoryGroup, RepositoryMember, S3Config, StorageConfig, WebhookDestination,
+    DownloadConfig, ExternalBinding, GitHubActionsBinding, GitHubConfig, HuggingFaceConfig,
+    ImportConfig, NotificationEmailConfig, OidcConfig, PipelineBinding, RepositoryAccess,
+    RepositoryConfig, RepositoryGroup, RepositoryMember, S3Config, StorageConfig,
+    WebhookDestination,
 };
 pub use server::organization_membership::OrganizationMembershipStatus;
 pub use server::serve;

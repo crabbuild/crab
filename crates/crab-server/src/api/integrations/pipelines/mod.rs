@@ -8,8 +8,10 @@ use crate::cells::repository::{
     CheckOutputRecord, CheckReportInput, ListPulls, SearchInput,
     integrations::{Provider, pipelines as cell},
 };
+use cell::BuildId;
 
 mod buildkite;
+mod external;
 mod github;
 mod http;
 mod transport;
@@ -42,7 +44,7 @@ trait Adapter: Send + Sync {
     async fn read(
         &self,
         dispatch: Uuid,
-        build: u64,
+        build: &BuildId,
     ) -> std::result::Result<Observed, ProviderError>;
 }
 
@@ -69,10 +71,10 @@ impl Request {
 /// A provider build in Crab check terms.
 struct Observed {
     /// The provider's ID for the build, which Crab passes back to `read`.
-    number: u64,
+    id: BuildId,
     /// The build page. Providers that queue builds before numbering them
     /// link the queued build somewhere else than the started one.
-    url: String,
+    url: Option<String>,
     status: CheckStatus,
     conclusion: Option<CheckConclusion>,
 }
@@ -108,6 +110,9 @@ impl Pipelines {
                 }
                 crate::PipelineBinding::GithubActions(config) => {
                     Box::new(github::GitHubActions::load(config).await?)
+                }
+                crate::PipelineBinding::External(config) => {
+                    Box::new(external::External::load(config).await?)
                 }
             };
             let (id, repository) = binding.scope();
@@ -196,12 +201,12 @@ async fn observe(
     run: &cell::Run,
     request: impl FnOnce() -> Request,
 ) -> std::result::Result<Observed, ProviderError> {
-    if let Some(number) = run.build {
-        return adapter.read(run.id, number).await;
+    if let Some(build) = &run.build {
+        return adapter.read(run.id, build).await;
     }
     if run.attempts > 1 {
-        // Providers have no idempotent create. After a lost reply, an empty
-        // search does not prove that no build exists, so never start another.
+        // An empty search after a lost reply cannot prove that no build exists.
+        // Lookup only, so providers without idempotent create cannot duplicate it.
         return adapter
             .find(run.id)
             .await?
@@ -212,7 +217,7 @@ async fn observe(
 
 #[derive(Debug, PartialEq)]
 struct Outcome {
-    build: Option<u64>,
+    build: Option<BuildId>,
     url: Option<String>,
     status: CheckStatus,
     conclusion: Option<CheckConclusion>,
@@ -238,20 +243,20 @@ fn outcome(
         // Only the trusted pipeline step can confirm which commit it tested.
         Ok(build) if build.conclusion == Some(CheckConclusion::Success) && !run.confirmed => {
             blocked(
-                Some(build.number),
-                Some(build.url),
+                Some(build.id),
+                build.url,
                 format!("{name} passed without confirming the exact Crab checkout."),
             )
         }
         Ok(build) => Outcome {
-            build: Some(build.number),
-            url: Some(build.url),
+            build: Some(build.id),
+            url: build.url,
             status: build.status,
             conclusion: build.conclusion,
             summary: format!("{name} result for the exact Crab checkout."),
         },
         Err(ProviderError::Rejected) => blocked(
-            run.build,
+            run.build.clone(),
             saved(),
             format!("{name} rejected the request or returned a run outside this connection."),
         ),
@@ -267,7 +272,7 @@ fn outcome(
             )
         }
         Err(ProviderError::Unconfirmed) => Outcome {
-            build: run.build,
+            build: run.build.clone(),
             url: saved(),
             status: CheckStatus::Queued,
             conclusion: None,
@@ -327,7 +332,7 @@ async fn advance(
         .map_err(|_| Error::CellContract("Cell clock is negative"))?;
     let outcome = if now.saturating_sub(run.created_at) >= cell::RUN_MS {
         Outcome {
-            build: run.build,
+            build: run.build.clone(),
             url: run.details_url().map(str::to_owned),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::TimedOut),

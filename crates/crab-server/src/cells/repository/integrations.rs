@@ -17,10 +17,16 @@ pub(crate) enum Provider {
     GithubActions,
     Buildkite,
     CodeRabbit,
+    External,
 }
 
 impl Provider {
-    const ALL: [Self; 3] = [Self::GithubActions, Self::Buildkite, Self::CodeRabbit];
+    const ALL: [Self; 4] = [
+        Self::GithubActions,
+        Self::Buildkite,
+        Self::CodeRabbit,
+        Self::External,
+    ];
 
     /// Stable identifier used by stored connections and API responses.
     pub(crate) fn id(self) -> &'static str {
@@ -28,6 +34,7 @@ impl Provider {
             Self::GithubActions => "github_actions",
             Self::Buildkite => "buildkite",
             Self::CodeRabbit => "coderabbit",
+            Self::External => "external",
         }
     }
 
@@ -36,6 +43,7 @@ impl Provider {
             Self::GithubActions => "GitHub Actions",
             Self::Buildkite => "Buildkite",
             Self::CodeRabbit => "CodeRabbit",
+            Self::External => "External CI",
         }
     }
 
@@ -44,6 +52,7 @@ impl Provider {
             Self::GithubActions => "urn:crab:integration:github-actions",
             Self::Buildkite => "urn:crab:integration:buildkite",
             Self::CodeRabbit => "urn:crab:integration:coderabbit",
+            Self::External => "urn:crab:integration:external",
         }
     }
 
@@ -283,7 +292,7 @@ pub(crate) struct RunSummary {
     pub id: Uuid,
     pub updated_at_ms: u64,
     pub oid: String,
-    pub build: Option<u64>,
+    pub build: Option<pipelines::BuildId>,
     pub attempt: u64,
     pub status: u8,
     pub conclusion: Option<u8>,

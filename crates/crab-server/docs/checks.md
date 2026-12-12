@@ -364,13 +364,14 @@ Crab can start an operator-authorized CI pipeline for each ready pull request,
 including open PRs when a connection is first enabled. It also tests a merge
 candidate when the target branch requires the connection, both in the merge
 queue and when a writer prepares the candidate. Crab starts a build of a pinned
-control commit, and the trusted steps fetch the exact Crab SHA over Git HTTP. A
+control revision, and the trusted steps fetch the exact Crab SHA over Git HTTP. A
 private PR or a PR from a private organization fork needs no copy on another
 Git host. For fork PRs, connect the pipeline to the upstream repository. Each
-result links to its provider build on the PR **Checks** tab. **Settings →
-Integrations → Recent runs** shows dispatch IDs and results. Buildkite and
-GitHub Actions are the supported pipeline providers, and CodeRabbit is the
-supported advisory reviewer. A repository can have up to 16 CI connections.
+result can link to its provider build on the PR **Checks** tab. **Settings →
+Integrations → Recent runs** shows dispatch IDs and results. Crab supports
+Buildkite, GitHub Actions, and [external CI connectors](#external-ci-connectors)
+for pipelines, and CodeRabbit for advisory reviews. A repository can have up to
+16 CI connections.
 
 CI platforms that already schedule their own jobs can subscribe to signed
 [`pull_request` webhooks](#send-repository-webhooks), fetch the reported head
@@ -384,8 +385,9 @@ use the current fork-head SHA.
 The operator binds each pipeline to one Crab repository. Add the same
 `[[pipelines]]` entries to every serving replica and configure the same shared
 `auth.state_key_file` used for the other integrations. Each entry names its
-`provider`, a unique `id`, the `crab_repository`, the control `branch` and
-pinned `commit`, and the provider settings shown below. Changing the pipeline
+`provider`, a unique `id`, the `crab_repository`, and the provider settings
+shown below. Buildkite and GitHub Actions pin a control `branch` and `commit`.
+External connectors pin a `job` and `revision`. Changing the pipeline
 identity or control revision requires reconnecting it before new results can
 satisfy policy. When using it as a required check, update the branch rule to
 select the new connection.
@@ -606,6 +608,89 @@ review runs on PR heads, and candidate builds skip it. Enabling the review
 sends the selected source changes to CodeRabbit.
 [CodeRabbit headless CLI](https://docs.coderabbit.ai/cli/headless-cli-integration)
 
+### External CI connectors
+
+An external connector is an HTTP service you run alongside your CI platform.
+It translates Crab's versioned dispatch and lookup requests into that
+platform's jobs. Add a provider by deploying its connector, adding a binding,
+and restarting the serving replicas with the updated configuration. The same
+Crab Server binary can load any binding that implements this protocol.
+
+```toml
+[[pipelines]]
+provider = "external"
+id = "01900000-0000-7000-8000-000000000030"
+crab_repository = "01900000-0000-7000-8000-000000000002"
+label = "Internal CI"
+endpoint = "https://ci.example.com/crab"
+job = "repository-checks"
+revision = "ci-control-v4"
+token_file = "/run/secrets/ci-connector-token"
+```
+
+The connector's Bearer token authenticates Crab Server to the connector. The
+CI token you get from **Settings → Integrations** authenticates the trusted
+job to Crab's checkout and confirmation endpoints. Store those tokens
+separately. The endpoint requires HTTPS, with loopback HTTP available for
+development. Crab declines redirects and accepts response bodies up to 2 MiB.
+
+- `POST {endpoint}/v1/runs` starts the configured job. The JSON request
+  contains `dispatch_id` (UUID), `job`, `revision`, and `inputs` (the four
+  `CRAB_*` variables above, using uppercase keys). Verify the requested job and
+  revision against an operator-approved definition before you start it. Use
+  the dispatch UUID as the idempotency key.
+- `GET {endpoint}/v1/runs/{dispatch_id}` returns the current run. Return `404`
+  if the connector has no run for that dispatch. Persist the association so
+  that lookups still work after a restart or a lost start reply. An ambiguous
+  start causes Crab to look up the dispatch without starting another job. An
+  explicit refusal uses a `4xx` response. Use `429` or `503` for temporary
+  failures.
+
+Both operations return a `2xx` JSON document with the same dispatch, job,
+revision, and stable run ID. `run_id` is a string of 1–128 visible ASCII
+characters and can be a UUID. `details_url` is optional. `status` is `queued`,
+`in_progress`, or `completed`. Only `completed` takes a conclusion. Use
+`success`, `failure`, `cancelled`, `timed_out`, `action_required`, `neutral`,
+or `skipped`.
+
+```json
+{
+  "dispatch_id": "01900000-0000-7000-8000-000000000031",
+  "job": "repository-checks",
+  "revision": "ci-control-v4",
+  "run_id": "1940711b-7802-46e1-940d-130378ff6daa",
+  "status": "completed",
+  "conclusion": "success",
+  "details_url": "https://ci.example.com/builds/1940711b-7802-46e1-940d-130378ff6daa"
+}
+```
+
+The trusted job checks out the requested SHA, runs its tests, and confirms the
+SHA before the connector reports success. Changing the endpoint, job, or
+revision requires reconnecting the binding and updating its branch rules.
+
+The [example connector](../examples/ci/external_connector.py) runs a single
+operator-pinned command in a separate process. It listens on `127.0.0.1`, keeps
+run state in memory, and is intended for local qualification. With Python
+3.9+ and Git installed, you can start it with your own trusted job command:
+
+```sh
+python3 crates/crab-server/examples/ci/external_connector.py \
+  --job repository-checks --revision ci-control-v4 \
+  --token-file /run/secrets/ci-connector-token -- /path/to/trusted-ci-command
+```
+
+For this local setup use `endpoint = "http://127.0.0.1:8787"` in the binding.
+To run the full server qualification from the workspace root:
+
+```sh
+cargo nextest run -p crab-server --lib --locked --run-ignored only -E 'test(external_runner_tests_and_gates_the_exact_merge_candidate)'
+```
+
+The test launches the connector, adds its binding through TOML, connects the
+job, and requires its result. The job fetches and tests the pull request head
+and merge candidate. The test checks that Crab publishes the tested candidate.
+
 ### Require a pipeline result
 
 To require CI, select the connection under **Required CI connections** in the
@@ -626,8 +711,9 @@ edited.
 
 Keep dispatch, run lookup, and status translation in the adapter. The server
 supplies the same run inputs and owns Git scope, confirmation, and branch
-policy. The current adapter contract uses positive, JSON-safe integer build
-IDs. Verify these cases before making the connection required:
+policy. Built-in adapters use positive, JSON-safe integer build IDs and
+external connectors use opaque string IDs. Verify these cases before making
+the connection required:
 
 - One ready PR starts one build of the pinned control revision. The trusted
   step fetches the reported SHA and confirms after the tests pass.

@@ -1,9 +1,14 @@
 /** External services whose check runs belong to a repository CI connection. */
-export type IntegrationProvider = "github_actions" | "buildkite" | "coderabbit";
+export type IntegrationProvider =
+  | "github_actions"
+  | "buildkite"
+  | "coderabbit"
+  | "external";
 
 const names: Record<IntegrationProvider, string> = {
   github_actions: "GitHub Actions",
   buildkite: "Buildkite",
+  external: "External CI",
   coderabbit: "CodeRabbit",
 };
 

@@ -111,7 +111,7 @@ struct RunView {
     id: Uuid,
     updated_at_ms: u64,
     oid: String,
-    build: Option<u64>,
+    build: Option<stored::pipelines::BuildId>,
     attempt: u64,
     status: CheckStatus,
     conclusion: Option<CheckConclusion>,

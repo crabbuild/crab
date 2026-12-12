@@ -25,10 +25,12 @@ def run_url(endpoint):
     """Returns an endpoint of this build's Crab run under the trusted origin."""
     origin = urlsplit(os.environ["CRAB_ORIGIN"])
     target = urlsplit(os.environ["CRAB_RUN_URL"])
+    loopback_http = origin.scheme == "http" and origin.hostname in ("127.0.0.1", "::1")
     if (
-        origin.scheme != "https"
+        (origin.scheme != "https" and not loopback_http)
         or origin.path not in ("", "/")
-        or origin.username
+        or origin.username is not None
+        or origin.password is not None
         or origin.query
         or origin.fragment
         or (target.scheme, target.netloc) != (origin.scheme, origin.netloc)
@@ -36,7 +38,7 @@ def run_url(endpoint):
         or target.fragment
         or not RUN_PATH.fullmatch(target.path)
     ):
-        raise SystemExit("Crab run URL is outside the configured HTTPS origin.")
+        raise SystemExit("Crab run URL is outside the configured HTTPS or loopback origin.")
     return f"{origin.scheme}://{origin.netloc}{target.path}/{endpoint}"
 
 

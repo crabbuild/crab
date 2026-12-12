@@ -15,7 +15,7 @@ use tokio::sync::Mutex;
 
 pub(super) const SETTINGS: &str = "/api/repos/team/private/settings/integrations";
 const ROOT: &str = "/api/repos/team/private";
-const PULL: &str = "/api/repos/team/private/pulls/1";
+pub(super) const PULL: &str = "/api/repos/team/private/pulls/1";
 const CONTROL_SHA: &str = "013daa72080c3ab4c97781608257c9055ebf78f1";
 const BINDING: Uuid = Uuid::from_u128(0x100);
 const PIPELINE: Uuid = Uuid::from_u128(0x200);
@@ -98,7 +98,7 @@ impl Fake {
             .route("/builds", post(create).get(find))
             .with_state(self.clone());
         let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let h = Harness::with_pipelines(Box::new(move |fixture| {
+        let h = Harness::with_pipelines(move |fixture| async move {
             let repo = repository.unwrap_or(fixture);
             let config = crate::BuildkiteBinding {
                 id: BINDING,
@@ -118,7 +118,7 @@ impl Fake {
                     adapter: Box::new(buildkite::Buildkite::fixture(config, builds)),
                 }],
             }
-        }))
+        })
         .await;
         (h, task)
     }
@@ -871,8 +871,8 @@ fn only_a_confirmed_exact_checkout_can_pass() {
     };
     let observed = |conclusion| -> std::result::Result<_, ProviderError> {
         Ok(Observed {
-            number: 7,
-            url: "https://ci.example/builds/7".into(),
+            id: BuildId::Number(7),
+            url: Some("https://ci.example/builds/7".into()),
             status: CheckStatus::Completed,
             conclusion: Some(conclusion),
         })
@@ -919,7 +919,7 @@ fn only_a_confirmed_exact_checkout_can_pass() {
         let outcome = outcome(Provider::Buildkite, &run, observed);
         assert_eq!(
             (outcome.build, outcome.url.as_deref(), outcome.conclusion),
-            expected,
+            (expected.0.map(BuildId::Number), expected.1, expected.2),
             "{}",
             outcome.summary
         );
