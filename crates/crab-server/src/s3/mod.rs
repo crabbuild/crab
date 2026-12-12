@@ -280,7 +280,7 @@ impl S3Access for SharedKeys {
     async fn check(&self, cx: &mut S3AccessContext<'_>) -> S3Result<()> {
         // The parsed S3 path covers both addressing styles and every object
         // operation, including vended credentials and peer-forwarded requests.
-        if self.0.server.billing.is_some()
+        if self.0.billing.is_some()
             && matches!(
                 cx.s3_path(),
                 s3s::path::S3Path::Bucket { bucket } | s3s::path::S3Path::Object { bucket, .. }
