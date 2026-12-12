@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use url::{Host, Url};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
 
@@ -99,21 +99,28 @@ impl PipelineBinding {
     }
 
     fn valid(&self) -> bool {
-        let (branch, commit, provider) = match self {
-            Self::Buildkite(binding) => (&binding.branch, &binding.commit, binding.valid()),
-            Self::GithubActions(binding) => (&binding.branch, &binding.commit, binding.valid()),
-            Self::External(binding) => return binding.valid(),
-        };
-        // Each run uses the control branch at this exact reviewed commit.
-        provider
-            && branch.len() <= 255
-            && valid_repository_branch(branch)
-            && commit.len() == 40
-            && commit
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            && commit.bytes().any(|byte| byte != b'0')
+        match self {
+            Self::Buildkite(binding) => {
+                binding.settings.valid() && !binding.token_file.as_os_str().is_empty()
+            }
+            Self::GithubActions(binding) => {
+                binding.settings.valid() && !binding.private_key_file.as_os_str().is_empty()
+            }
+            Self::External(binding) => {
+                binding.settings.valid() && !binding.token_file.as_os_str().is_empty()
+            }
+        }
     }
+}
+
+fn pinned(branch: &str, commit: &str) -> bool {
+    branch.len() <= 255
+        && valid_repository_branch(branch)
+        && commit.len() == 40
+        && commit
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && commit.bytes().any(|byte| byte != b'0')
 }
 
 /// An operator-approved job served by an external CI connector.
@@ -122,15 +129,23 @@ impl PipelineBinding {
 pub struct ExternalBinding {
     pub id: uuid::Uuid,
     pub crab_repository: uuid::Uuid,
+    pub token_file: PathBuf,
+    #[serde(flatten)]
+    pub settings: ExternalJob,
+}
+
+/// Job identity shared by operator and repository configurations.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalJob {
     pub label: String,
     pub endpoint: Url,
     pub job: String,
     pub revision: String,
-    pub token_file: PathBuf,
 }
 
-impl ExternalBinding {
-    fn valid(&self) -> bool {
+impl ExternalJob {
+    pub(crate) fn valid(&self) -> bool {
         !self.label.is_empty()
             && self.label.len() <= 100
             && self.label.trim() == self.label
@@ -143,7 +158,6 @@ impl ExternalBinding {
                     && value.len() <= 128
                     && value.bytes().all(|byte| byte.is_ascii_graphic())
             })
-            && !self.token_file.as_os_str().is_empty()
     }
 }
 
@@ -153,16 +167,24 @@ impl ExternalBinding {
 pub struct BuildkiteBinding {
     pub id: uuid::Uuid,
     pub crab_repository: uuid::Uuid,
+    pub token_file: PathBuf,
+    #[serde(flatten)]
+    pub settings: BuildkiteJob,
+}
+
+/// Job identity shared by operator and repository configurations.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildkiteJob {
     pub organization: String,
     pub pipeline: String,
     pub pipeline_id: uuid::Uuid,
     pub branch: String,
     pub commit: String,
-    pub token_file: PathBuf,
 }
 
-impl BuildkiteBinding {
-    fn valid(&self) -> bool {
+impl BuildkiteJob {
+    pub(crate) fn valid(&self) -> bool {
         !self.pipeline_id.is_nil()
             && [&self.organization, &self.pipeline]
                 .into_iter()
@@ -173,7 +195,7 @@ impl BuildkiteBinding {
                             .bytes()
                             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
                 })
-            && !self.token_file.as_os_str().is_empty()
+            && pinned(&self.branch, &self.commit)
     }
 }
 
@@ -184,8 +206,16 @@ impl BuildkiteBinding {
 pub struct GitHubActionsBinding {
     pub id: uuid::Uuid,
     pub crab_repository: uuid::Uuid,
-    pub app_id: u64,
     pub private_key_file: PathBuf,
+    #[serde(flatten)]
+    pub settings: GitHubActionsJob,
+}
+
+/// Job identity shared by operator and repository configurations.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitHubActionsJob {
+    pub app_id: u64,
     pub installation: u64,
     /// `owner/name` of the GitHub repository that holds the workflow.
     pub repository: String,
@@ -195,8 +225,8 @@ pub struct GitHubActionsBinding {
     pub commit: String,
 }
 
-impl GitHubActionsBinding {
-    fn valid(&self) -> bool {
+impl GitHubActionsJob {
+    pub(crate) fn valid(&self) -> bool {
         [
             self.app_id,
             self.installation,
@@ -211,7 +241,7 @@ impl GitHubActionsBinding {
                 .is_some_and(|(owner, name)| {
                     [owner, name].into_iter().all(valid_repository_component)
                 })
-            && !self.private_key_file.as_os_str().is_empty()
+            && pinned(&self.branch, &self.commit)
     }
 }
 

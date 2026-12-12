@@ -167,8 +167,7 @@ async fn authorized(
         .map_err(|_| Error::NotFound)?;
     let now = u64::try_from(crate::cells::unix_now_ms().map_err(Error::Cell)?)
         .map_err(|_| Error::CellContract("Cell clock is negative"))?;
-    if now.saturating_sub(run.created_at) >= cell::RUN_MS
-        || server.pipelines.binding(repo.id, &row.pipeline).is_none()
+    if now.saturating_sub(run.created_at) >= cell::RUN_MS || !server.pipelines.active(repo.id, &row)
     {
         return Err(Error::NotFound);
     }

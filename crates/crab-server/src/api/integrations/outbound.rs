@@ -373,17 +373,6 @@ enum Change {
     },
 }
 
-async fn require_admin(server: &Server, principal: &Principal, repo: &Repository) -> Result<()> {
-    if !app::membership(server, principal, repo)
-        .await?
-        .principal
-        .can_admin(repo.id)
-    {
-        return Err(Error::NotFound);
-    }
-    Ok(())
-}
-
 fn resolve_operator_destination(
     selection: Option<String>,
     approved: Option<&BTreeMap<String, url::Url>>,

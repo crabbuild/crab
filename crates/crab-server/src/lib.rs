@@ -38,11 +38,11 @@ pub use cells::repository::search::index::{
     RebuildSearchInput, SearchIndexPhase, SearchIndexProgress, SearchIndexStatus,
 };
 pub use config::{
-    AuthProvider, BranchProtection, BuildkiteBinding, CellDurabilityMode, CellsConfig, Config,
-    DownloadConfig, ExternalBinding, GitHubActionsBinding, GitHubConfig, HuggingFaceConfig,
-    ImportConfig, NotificationEmailConfig, OidcConfig, PipelineBinding, RepositoryAccess,
-    RepositoryConfig, RepositoryGroup, RepositoryMember, S3Config, StorageConfig,
-    WebhookDestination,
+    AuthProvider, BranchProtection, BuildkiteBinding, BuildkiteJob, CellDurabilityMode,
+    CellsConfig, Config, DownloadConfig, ExternalBinding, ExternalJob, GitHubActionsBinding,
+    GitHubActionsJob, GitHubConfig, HuggingFaceConfig, ImportConfig, NotificationEmailConfig,
+    OidcConfig, PipelineBinding, RepositoryAccess, RepositoryConfig, RepositoryGroup,
+    RepositoryMember, S3Config, StorageConfig, WebhookDestination,
 };
 pub use server::organization_membership::OrganizationMembershipStatus;
 pub use server::serve;

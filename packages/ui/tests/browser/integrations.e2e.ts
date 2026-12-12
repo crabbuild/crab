@@ -351,11 +351,11 @@ test("a pipeline can be connected, required by a branch, rotated, and disconnect
   ).toBeChecked();
 });
 
-test("a Buildkite pipeline exposes separate CI and review credentials", async ({
+test("a fresh repository can configure Buildkite and receive separate CI and review credentials", async ({
   page,
 }) => {
   const { lifecycle } = await mockPullRequest(page);
-  const binding = "01900000-0000-7000-8000-000000000101";
+  const pipelineId = "01900000-0000-7000-8000-000000000101";
   let connection: Connection | undefined;
   let retried = false;
   const dispatch = "01900000-0000-7000-8000-000000000102";
@@ -422,24 +422,42 @@ test("a Buildkite pipeline exposes separate CI and review credentials", async ({
   );
   await page.route(
     (url) => url.pathname === "/api/repos/team/project/settings/integrations",
+    (route) =>
+      route.fulfill({
+        json: {
+          available: true,
+          items: connection ? [connection] : [],
+          pipelines: [],
+          reviewers: ["coderabbit"],
+        },
+      }),
+  );
+  await page.route(
+    (url) =>
+      url.pathname ===
+      "/api/repos/team/project/settings/integrations/configure",
     (route) => {
-      if (route.request().method() === "GET") {
-        return route.fulfill({
-          json: {
-            available: true,
-            items: connection ? [connection] : [],
-            pipelines: [
-              { id: binding, provider: "buildkite", label: "example/crab-ci" },
-            ],
-            reviewers: ["coderabbit"],
-          },
-        });
-      }
+      expect(route.request().method()).toBe("POST");
+      expect(route.request().headers()["x-crab-repository-id"]).toBe(
+        lifecycle.repositoryId,
+      );
+      expect(route.request().headers()["x-csrf-token"]).toBe("fixture-csrf");
       const request = route.request().postDataJSON();
-      expect(request).toMatchObject({
-        kind: "connect",
+      expect(request).toEqual({
+        id: expect.any(String),
         name: "Build",
-        pipeline: { provider: "buildkite", binding, reviewer: "coderabbit" },
+        reviewer: "coderabbit",
+        configuration: {
+          job: {
+            provider: "buildkite",
+            organization: "example",
+            pipeline: "crab-ci",
+            pipeline_id: pipelineId,
+            branch: "main",
+            commit: "a".repeat(40),
+          },
+          secret: "fixture-provider-token",
+        },
       });
       connection = {
         id: request.id,
@@ -447,7 +465,7 @@ test("a Buildkite pipeline exposes separate CI and review credentials", async ({
         provider: "buildkite",
         credential_version: request.id,
         pipeline: {
-          binding,
+          binding: request.id,
           label: "example/crab-ci",
           reviewer: "coderabbit",
         },
@@ -463,14 +481,21 @@ test("a Buildkite pipeline exposes separate CI and review credentials", async ({
   );
 
   await page.goto("/team/project/settings/integrations");
-  const form = page.getByRole("form", { name: "Connect pipeline" });
-  await form.getByLabel("Pipeline").selectOption(binding);
+  await page.getByRole("button", { name: "Add integration" }).click();
+  const form = page.getByRole("form", { name: "Add integration" });
+  await form.getByLabel("Provider", { exact: true }).selectOption("buildkite");
   await form.getByLabel("Check name").fill("Build");
+  await form.getByLabel("Organization slug").fill("example");
+  await form.getByLabel("Pipeline slug").fill("crab-ci");
+  await form.getByLabel("Pipeline UUID").fill(pipelineId);
+  await form.getByLabel("Control branch").fill("main");
+  await form.getByLabel("Control commit SHA").fill("a".repeat(40));
+  await form.getByLabel("Buildkite API token").fill("fixture-provider-token");
   await form.getByLabel("Advisory review").selectOption("coderabbit");
   await expect(
     form.getByText("The review step sends pull request changes to CodeRabbit."),
   ).toBeVisible();
-  await form.getByRole("button", { name: "Connect pipeline" }).click();
+  await form.getByRole("button", { name: "Save integration" }).click();
   await expect(page.getByLabel("CI token", { exact: true })).toHaveValue(
     "fixture-buildkite-ci",
   );

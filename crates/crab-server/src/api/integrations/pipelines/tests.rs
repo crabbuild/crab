@@ -100,15 +100,12 @@ impl Fake {
         let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let h = Harness::with_pipelines(move |fixture| async move {
             let repo = repository.unwrap_or(fixture);
-            let config = crate::BuildkiteBinding {
-                id: BINDING,
-                crab_repository: repo,
+            let config = crate::config::BuildkiteJob {
                 organization: "org".into(),
                 pipeline: "ci".into(),
                 pipeline_id: PIPELINE,
                 branch: "main".into(),
                 commit: CONTROL_SHA.into(),
-                token_file: Default::default(),
             };
             Pipelines {
                 bindings: vec![Binding {

@@ -45,7 +45,7 @@ fn replies_are_bound_to_the_dispatch_job_and_control_revision() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "external provider qualification requires Python 3.9+ and Git"]
+#[ignore = "external provider qualification requires built UI, Playwright Chromium, Python 3.9+ and Git"]
 async fn external_runner_tests_and_gates_the_exact_merge_candidate() {
     use super::super::tests::{PULL, SETTINGS, open_pull, require, required_check};
 
@@ -55,6 +55,7 @@ async fn external_runner_tests_and_gates_the_exact_merge_candidate() {
 import os
 from pathlib import Path
 import tempfile
+import time
 from crab_ci import checkout, confirm
 
 os.environ['CRAB_CI_TOKEN'] = Path(os.environ['CI_TOKEN_FILE']).read_text()
@@ -64,6 +65,12 @@ with tempfile.TemporaryDirectory() as root:
     checkout(source, comparison=False)
     if (source / 'README.md').read_text() != 'base\nfeature\n':
         raise SystemExit('Unexpected checkout contents')
+    # Keep both checks pending until the fixture observes the merge gate.
+    deadline = time.monotonic() + 90
+    while not Path(os.environ['ALLOW_CONFIRM']).exists():
+        if time.monotonic() >= deadline:
+            raise SystemExit('Candidate was never prepared')
+        time.sleep(0.1)
     confirm()
 "#;
     let root = tempfile::tempdir().unwrap();
@@ -88,6 +95,7 @@ with tempfile.TemporaryDirectory() as root:
         .args(["--", python, "-c", JOB])
         .env("PYTHONPATH", example)
         .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("ALLOW_CONFIRM", root.path().join("allow-confirm"))
         .env("CI_TOKEN_FILE", &ci_token)
         .env("CRAB_ORIGIN_FILE", &origin)
         .stdout(Stdio::piped())
@@ -101,40 +109,31 @@ with tempfile.TemporaryDirectory() as root:
         .unwrap()
         .unwrap();
     let port: u16 = port.trim().parse().unwrap();
-    let binding = Uuid::now_v7();
-    let h = Harness::with_pipelines(move |repository| async move {
-        let config: crate::PipelineBinding = toml::from_str(&format!(
-            "provider='external'\nid='{binding}'\ncrab_repository='{repository}'\nlabel='Local runner'\nendpoint='http://127.0.0.1:{port}'\njob='checkout'\nrevision='fixture-v1'\ntoken_file={}",
-            serde_json::to_string(connector_token.to_str().unwrap()).unwrap(),
-        )).unwrap();
-        Pipelines::load(&[config]).await.unwrap()
-    }).await;
+    let h = Harness::with_pipelines(|_| async { Pipelines::default() }).await;
     std::fs::write(origin, &h.origin).unwrap();
     let session = h.login().await;
-    let connection = Uuid::now_v7();
-    assert_eq!(
-        h.json(SETTINGS, &session).await["pipelines"],
-        json!([
-            {"id": binding, "provider": "external", "label": "Local runner"}
-        ])
-    );
-    let connected: Value = h
-        .write(
-            Method::POST,
-            SETTINGS,
-            &session,
-            json!({
-                "kind": "connect", "id": connection, "name": "Runner CI",
-                "pipeline": {"provider": "external", "binding": binding, "reviewer": null},
-            }),
+    assert_eq!(h.json(SETTINGS, &session).await["pipelines"], json!([]));
+    let poller = tokio::spawn(run(Arc::clone(&h.server)));
+    let browser = Command::new("node")
+        .arg(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../packages/ui/tests/qualification/configure-integration.mjs"),
         )
-        .await
-        .error_for_status()
-        .unwrap()
-        .json()
+        .arg(&h.origin)
+        .arg(format!("http://127.0.0.1:{port}"))
+        .arg(&connector_token)
+        .arg(&ci_token)
+        .kill_on_drop(true)
+        .status()
         .await
         .unwrap();
-    std::fs::write(ci_token, connected["ci_token"].as_str().unwrap()).unwrap();
+    assert!(
+        browser.success(),
+        "Browser could not configure the external runner"
+    );
+    let settings = h.json(SETTINGS, &session).await;
+    let connection = Uuid::parse_str(settings["items"][0]["id"].as_str().unwrap()).unwrap();
+    assert!(!settings.to_string().contains("connector-fixture"));
     let (_source, _write, head, base) = open_pull(&h, &session).await;
     require(&h, &session, connection, false).await;
     let repo = &h.server.repositories.values()[0];
@@ -154,7 +153,7 @@ with tempfile.TemporaryDirectory() as root:
         h.json(&candidate_route, &session).await["candidate"]["promotion"],
         "pull_blocked"
     );
-    let poller = tokio::spawn(run(Arc::clone(&h.server)));
+    std::fs::write(root.path().join("allow-confirm"), []).unwrap();
     timeout(Duration::from_secs(75), async {
         loop {
             let state = h.json(&candidate_route, &session).await["candidate"]["promotion"].clone();

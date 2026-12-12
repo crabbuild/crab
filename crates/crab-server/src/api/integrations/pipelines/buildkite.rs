@@ -4,7 +4,7 @@ use super::*;
 
 /// Buildkite REST adapter for one operator-pinned pipeline.
 pub(super) struct Buildkite {
-    config: crate::BuildkiteBinding,
+    config: crate::config::BuildkiteJob,
     client: reqwest::Client,
     token: String,
     builds: String,
@@ -12,6 +12,13 @@ pub(super) struct Buildkite {
 
 impl Buildkite {
     pub(super) async fn load(config: &crate::BuildkiteBinding) -> crate::Result<Self> {
+        Self::new(
+            &config.settings,
+            http::token_file(&config.token_file).await?,
+        )
+    }
+
+    pub(super) fn new(config: &crate::config::BuildkiteJob, token: String) -> crate::Result<Self> {
         Ok(Self {
             builds: format!(
                 "https://api.buildkite.com/v2/organizations/{}/pipelines/{}/builds",
@@ -19,12 +26,12 @@ impl Buildkite {
             ),
             config: config.clone(),
             client: http::client()?,
-            token: http::token_file(&config.token_file).await?,
+            token,
         })
     }
 
     #[cfg(test)]
-    pub(super) fn fixture(config: crate::BuildkiteBinding, builds: String) -> Self {
+    pub(super) fn fixture(config: crate::config::BuildkiteJob, builds: String) -> Self {
         Self {
             config,
             client: reqwest::Client::new(),

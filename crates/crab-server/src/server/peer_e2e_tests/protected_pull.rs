@@ -267,8 +267,37 @@ async fn rustfs_protected_pull_enforces_exact_review_and_check_then_recovers_on_
     })
     .await
     .expect("peer must advertise the committed merge");
+    // Both replicas are live. The second must see the newly saved connection
+    // immediately, and recover the exact submission after the owner hands off.
+    let settings = format!("{ROOT}/settings/integrations");
+    let configure = format!("{settings}/configure");
+    let id = Uuid::now_v7();
+    let setup = json!({"id":id, "name":"Hosted runner", "configuration":{
+        "job":{"provider":"external","label":"Hosted CI","endpoint":"https://ci.example.com",
+            "job":"checks","revision":"pinned"}, "secret":"fixture-connector-token"
+    }});
+    let saved = json_response(
+        alice
+            .write(a, Method::POST, &configure, setup.clone())
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        alice.get(b, &settings).await["items"],
+        json!([saved["connection"]])
+    );
     fixture.handoff(first, first_process).await;
 
+    let recovered_setup = json_response(
+        alice.write(b, Method::POST, &configure, setup).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(
+        recovered_setup == saved,
+        "The peer must recover the same connection and CI credential"
+    );
     let recovered = json_response(
         alice.write(b, Method::POST, MERGE, merge.clone()).await,
         StatusCode::OK,

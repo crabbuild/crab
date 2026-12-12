@@ -687,7 +687,7 @@ pub async fn serve(config: Config) -> Result<()> {
                   background.spawn(crate::repository::code_index::run(server.clone()));
                   background.spawn(crate::api::datasets::run(server.clone()));
                   background.spawn(crate::api::auto_merge::run(server.clone()));
-                  if !server.pipelines.is_empty() {
+                  if server.auth.as_ref().and_then(|auth| auth.webhook_key()).is_some() {
                       background.spawn(crate::api::pipelines::run(server.clone()));
                   }
                   let attachments = server.clone();

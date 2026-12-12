@@ -14,6 +14,7 @@ mod buildkite;
 mod external;
 mod github;
 mod http;
+pub(super) mod managed;
 mod transport;
 pub(crate) use transport::machine_path;
 pub(super) use transport::{credentials, routes};
@@ -126,8 +127,8 @@ impl Pipelines {
         Ok(Self { bindings })
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.bindings.is_empty()
+    fn active(&self, repo: Uuid, row: &stored::Connection) -> bool {
+        row.managed_label.is_some() || self.binding(repo, &row.pipeline).is_some()
     }
 
     /// Bindings and revisions whose results count for required checks.
@@ -288,9 +289,7 @@ async fn advance(
     target: cell::Target,
 ) -> Result<()> {
     let pipeline = &row.pipeline;
-    let Some(binding) = server.pipelines.binding(repo.id, pipeline) else {
-        return Ok(());
-    };
+
     let Some(auth) = &server.auth else {
         return Ok(());
     };
@@ -310,6 +309,18 @@ async fn advance(
     )? {
         return Ok(());
     }
+    let managed;
+    let adapter = if row.managed_label.is_some() {
+        let Some(value) = managed::adapter(server, repo, row).await? else {
+            return Ok(());
+        };
+        managed = value;
+        managed.as_ref()
+    } else if let Some(binding) = server.pipelines.binding(repo.id, pipeline) {
+        binding.adapter.as_ref()
+    } else {
+        return Ok(());
+    };
     let Some(mut run) = app::command_output(
         routed
             .client
@@ -342,7 +353,7 @@ async fn advance(
             ),
         }
     } else {
-        let observed = observe(binding.adapter.as_ref(), &run, || {
+        let observed = observe(adapter, &run, || {
             request(&auth.origin(), repo.id, &run, pipeline.reviewer.is_some())
         })
         .await;
@@ -401,7 +412,7 @@ pub(in crate::api) async fn candidate(
     oid: &str,
     required: &[Uuid],
 ) -> Result<()> {
-    if server.pipelines.installed(repo.id).is_empty() {
+    if required.is_empty() {
         return Ok(());
     }
     for row in connections(server, repo)
@@ -460,7 +471,7 @@ pub(super) async fn retry(
         return Ok(Json(json!({"queued":true})));
     }
     let (run, row) = get(previous).await?.ok_or(Error::NotFound)?;
-    if row.id != connection || server.pipelines.binding(repo.id, &row.pipeline).is_none() {
+    if row.id != connection || !server.pipelines.active(repo.id, &row) {
         return Err(Error::NotFound);
     }
     let Some(live) = transport::live_head(&server, &repo, run.target.pull).await? else {
@@ -497,7 +508,7 @@ async fn sweep(
     let rows = connections(server, repo).await?;
     let rows: Vec<_> = rows
         .iter()
-        .filter(|row| server.pipelines.binding(repo.id, &row.pipeline).is_some())
+        .filter(|row| server.pipelines.active(repo.id, row))
         .collect();
     if rows.is_empty() {
         return Ok(None);
@@ -552,6 +563,7 @@ async fn sweep(
 
 pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
     let mut cursors = BTreeMap::new();
+    let mut offset = 0;
     let mut interval = tokio::time::interval(INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -559,20 +571,24 @@ pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
             () = server.cancellation.cancelled() => return Ok(()),
             _ = interval.tick() => {}
         }
-        let repositories: std::collections::BTreeSet<_> = server
-            .pipelines
-            .bindings
-            .iter()
-            .map(|binding| binding.repository)
-            .collect();
-        for id in repositories {
-            let Some(repo) = server.repositories.by_id(id) else {
-                continue;
-            };
+        let mut repos = server.repositories.values();
+        if repos.is_empty() {
+            continue;
+        }
+        repos.sort_unstable_by_key(|repo| repo.id);
+        cursors.retain(|id, _| repos.binary_search_by_key(id, |repo| repo.id).is_ok());
+        // Rotate through the catalog so a freshly configured repository is
+        // discovered on every replica with bounded work per reconciliation.
+        let start = offset % repos.len();
+        let count = repos.len().min(16);
+        offset = (start + count) % repos.len();
+        for index in 0..count {
+            let repo = &repos[(start + index) % repos.len()];
+            let id = repo.id;
             let before = cursors.remove(&id);
             let result = tokio::select! {
                 () = server.cancellation.cancelled() => return Ok(()),
-                result = sweep(&server, &repo, before) => result,
+                result = sweep(&server, repo, before) => result,
             };
             match result {
                 Ok(Some(next)) => {

@@ -360,7 +360,7 @@ A `2xx` response confirms delivery.
 
 ## Connect a CI pipeline
 
-Crab can start an operator-authorized CI pipeline for each ready pull request,
+Crab can start a configured CI pipeline for each ready pull request,
 including open PRs when a connection is first enabled. It also tests a merge
 candidate when the target branch requires the connection, both in the merge
 queue and when a writer prepares the candidate. Crab starts a build of a pinned
@@ -378,11 +378,31 @@ CI platforms that already schedule their own jobs can subscribe to signed
 through ordinary Git with repository-scoped read credentials, and use the
 [status](#report-a-commit-status) or [check run](#create-and-update-a-check-run)
 API to report the exact SHA. Configure a required check by name for this path.
-Use an operator pipeline adapter for **Required CI connections** and automatic
+Use a connected pipeline for **Required CI connections** and automatic
 testing of merge candidates. To report a fork head, pass `?pull={number}` and
 use the current fork-head SHA.
 
-The operator binds each pipeline to one Crab repository. Add the same
+On a server with sign-in and a shared `auth.state_key_file`, open **Settings →
+Integrations → Add integration** as a repository administrator. Choose a provider,
+name the check, and enter the trusted job and its credential.
+
+| Provider | Job settings | Credential |
+| --- | --- | --- |
+| GitHub Actions | Control repository name and ID, workflow ID, branch, commit SHA, App ID and installation ID | GitHub App private key (PEM) |
+| Buildkite | Organization and pipeline slugs, pipeline UUID, branch and commit SHA | Buildkite API token |
+| External CI | Connector label, existing public HTTPS endpoint, job and revision | Connector Bearer token |
+
+Choose **Save integration**, then copy the issued Crab CI token into the trusted
+provider job as `CRAB_CI_TOKEN`. Set `CRAB_ORIGIN` to Crab's canonical HTTPS
+origin. The server encrypts the provider configuration with a key derived from
+the shared state key and saves it alongside the connection in the Repository
+Cell. All serving replicas read the same connection. The running worker picks
+it up without a server configuration change or restart. Disconnecting removes
+the active configuration and revokes the job's access to Crab. To replace a
+provider credential or pinned job, add the replacement, update any required
+branch rules, then disconnect the old connection.
+
+Operators can also preconfigure pipelines for a repository. Add the same
 `[[pipelines]]` entries to every serving replica and configure the same shared
 `auth.state_key_file` used for the other integrations. Each entry names its
 `provider`, a unique `id`, the `crab_repository`, and the provider settings
@@ -396,7 +416,7 @@ If you used the earlier `[github_actions]` configuration, replace it with a
 `[[pipelines]]` entry, reconnect it in **Settings → Integrations**, and select
 the new connection in each branch rule that required the old check.
 
-In **Settings → Integrations**, select the pipeline, name the check, and
+For an operator-configured pipeline, select it in **Settings → Integrations**, name the check, and
 optionally choose an **Advisory review**. Save the displayed CI token as
 `CRAB_CI_TOKEN` for the pipeline's trusted steps, and set `CRAB_ORIGIN` there to
 the canonical Crab HTTPS origin. Every provider passes each build the same
@@ -443,7 +463,7 @@ access.
 Use a private Buildkite pipeline whose control repository and pipeline
 configuration can be edited only by trusted maintainers. Give the server a
 Buildkite API token for the organization with `read_builds` and `write_builds`
-scopes, and store it in a private file mounted on each replica:
+scopes. Enter it in **Add integration**. For operator provisioning, mount the token on each replica and configure the binding in TOML.
 
 ```toml
 [[pipelines]]
@@ -479,7 +499,7 @@ python3 crab_ci.py confirm
 Use a private GitHub.com repository as the control repository, and let only trusted
 maintainers push to it. Register a private GitHub App with the **Actions: Read
 and write** repository permission and no webhook. Install it only on the
-control repository, and mount its private key on each replica:
+control repository. Enter its private key in **Add integration**. For operator provisioning, mount the key on each replica and configure the binding in TOML.
 
 ```toml
 [[pipelines]]
@@ -509,8 +529,7 @@ Actions in the control repository. It accepts only runs that the App
 dispatched from the pinned `commit` with the dispatch ID in the run name.
 GitHub runs a dispatched workflow from the branch tip, and only when the
 workflow file exists on the default branch. Bind the default branch and keep it
-at the pinned commit. To change the workflow, push the new commit, update
-`commit` on every replica, and reconnect.
+at the pinned commit. To change the workflow, push the new commit, connect the new pinned revision and update the required connection in branch rules.
 
 Store `CRAB_ORIGIN` as an Actions variable and `CRAB_CI_TOKEN` as an Actions
 secret of the control repository. Commit `crab_ci.py` and a workflow like the
@@ -612,9 +631,10 @@ sends the selected source changes to CodeRabbit.
 
 An external connector is an HTTP service you run alongside your CI platform.
 It translates Crab's versioned dispatch and lookup requests into that
-platform's jobs. Add a provider by deploying its connector, adding a binding,
-and restarting the serving replicas with the updated configuration. The same
-Crab Server binary can load any binding that implements this protocol.
+platform's jobs. To connect an existing service, select **External CI** in
+**Add integration** and enter its public HTTPS endpoint, job, revision and
+Bearer token. Crab applies its public outbound destination policy when it
+connects. Operators can also provision a trusted endpoint using TOML.
 
 ```toml
 [[pipelines]]
@@ -700,8 +720,7 @@ also return `503`. Keep provider API credentials in the connector environment.
 
 The reference listener binds to `127.0.0.1`. Use a loopback binding for a
 co-located server, or put an HTTPS reverse proxy in front of the listener.
-Give each installation its own binding ID and label. Repository admins select
-the label under **Settings → Integrations**.
+Give each connection a recognizable label in repository settings.
 
 #### Qualify the connector
 
@@ -716,14 +735,13 @@ python3 crates/crab-server/examples/ci/external_connector.py \
 ```
 
 For this local setup use `endpoint = "http://127.0.0.1:8787"` in the binding.
-To run the full server qualification from the workspace root:
+The native qualification uses the built repository UI and Playwright Chromium. Install the UI dependencies, build the UI and install Chromium before running the test from the workspace root.
 
 ```sh
 cargo nextest run -p crab-server --lib --locked --run-ignored only -E 'test(external_runner_tests_and_gates_the_exact_merge_candidate)'
 ```
 
-The test launches the connector, adds its binding through TOML, connects the
-job, and requires its result. The job fetches and tests the pull request head
+The test launches the connector and starts Crab with an empty pipeline list. A browser signs in, connects the job in repository settings and reloads the page. The test then requires the new connection. The job fetches and tests the pull request head
 and merge candidate. The test checks that Crab publishes the tested candidate.
 
 ### Require a pipeline result

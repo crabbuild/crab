@@ -101,14 +101,16 @@ async fn fixture() -> (
     let config = crate::GitHubActionsBinding {
         id: Uuid::from_u128(1),
         crab_repository: Uuid::from_u128(2),
-        app_id: 7,
         private_key_file: key.clone(),
-        installation: 42,
-        repository: "example/ci".into(),
-        repository_id: 123,
-        workflow: 456,
-        branch: "main".into(),
-        commit: COMMIT.into(),
+        settings: crate::config::GitHubActionsJob {
+            app_id: 7,
+            installation: 42,
+            repository: "example/ci".into(),
+            repository_id: 123,
+            workflow: 456,
+            branch: "main".into(),
+            commit: COMMIT.into(),
+        },
     };
     // The operator's key file loads. Requests go to the API double instead.
     let loaded = GitHubActions::load(&config).await.unwrap();
@@ -136,7 +138,7 @@ async fn github_actions_runs_and_confirms_a_required_crab_checkout() {
     use super::super::tests::{SETTINGS, fetch, open_pull, require, required_check};
 
     let (adapter, github, task, _key) = fixture().await;
-    let binding = adapter.config.id;
+    let binding = Uuid::from_u128(1);
     let h = Harness::with_pipelines(move |repository| async move {
         Pipelines {
             bindings: vec![Binding {

@@ -382,6 +382,7 @@ pub(in crate::cells) fn dispatch_mutation(
         integrations::pipelines::Confirm::ID => {
             invoke_mutation::<integrations::pipelines::Confirm>(context, input)
         }
+        integrations::Configure::ID => invoke_mutation::<integrations::Configure>(context, input),
         integrations::Edit::ID => invoke_mutation::<integrations::Edit>(context, input),
         <UpdatePull as Mutation>::ID => invoke_mutation::<UpdatePull>(context, input),
         pull_base::Retarget::ID => invoke_mutation::<pull_base::Retarget>(context, input),
@@ -719,6 +720,9 @@ pub(in crate::cells) fn dispatch_read(
         }
         integrations::pipelines::Get::ID => {
             invoke_read::<integrations::pipelines::Get>(context, input)
+        }
+        integrations::Configuration::ID => {
+            invoke_read::<integrations::Configuration>(context, input)
         }
         integrations::List::ID => invoke_read::<integrations::List>(context, input),
         integrations::RunHistory::ID => invoke_read::<integrations::RunHistory>(context, input),

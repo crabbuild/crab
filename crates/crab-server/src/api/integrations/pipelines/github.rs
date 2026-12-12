@@ -14,7 +14,7 @@ const TOKEN_RENEW_MS: u64 = 50 * 60 * 1000;
 /// GitHub Actions adapter for one operator-pinned workflow, which Crab
 /// dispatches with the operator's GitHub App.
 pub(super) struct GitHubActions {
-    config: crate::GitHubActionsBinding,
+    config: crate::config::GitHubActionsJob,
     key: EncodingKey,
     http: reqwest::Client,
     api: Url,
@@ -90,14 +90,25 @@ impl GitHubActions {
                 "GitHub App key file exceeds its size limit",
             ));
         }
-        let key = EncodingKey::from_rsa_pem(&pem)
+        Self::from_pem(&config.settings, &pem)
+    }
+
+    pub(super) fn from_pem(
+        config: &crate::config::GitHubActionsJob,
+        pem: &[u8],
+    ) -> crate::Result<Self> {
+        let key = EncodingKey::from_rsa_pem(pem)
             .map_err(|_| crate::Error::Config("GitHub App key file contains an invalid key"))?;
         let api = Url::parse("https://api.github.com/")
             .map_err(|_| crate::Error::Config("GitHub API address is invalid"))?;
         Self::new(config.clone(), key, api)
     }
 
-    fn new(config: crate::GitHubActionsBinding, key: EncodingKey, api: Url) -> crate::Result<Self> {
+    fn new(
+        config: crate::config::GitHubActionsJob,
+        key: EncodingKey,
+        api: Url,
+    ) -> crate::Result<Self> {
         Ok(Self {
             config,
             key,

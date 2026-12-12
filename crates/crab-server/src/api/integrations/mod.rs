@@ -43,6 +43,11 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
             "/api/repos/{owner}/{name}/settings/integrations/{connection}/runs/{run}/retry",
             axum::routing::post(pipelines::retry).layer(DefaultBodyLimit::max(2048)),
         )
+        .route(
+            "/api/repos/{owner}/{name}/settings/integrations/configure",
+            axum::routing::post(pipelines::managed::configure)
+                .layer(DefaultBodyLimit::max(32 * 1024)),
+        )
         .merge(pipelines::routes())
         .merge(outbound::routes())
         .route_layer(middleware::from_fn_with_state(server, app::admit))
@@ -76,10 +81,21 @@ fn view(server: &Server, repo: &Repository, connection: &stored::Connection) -> 
         "id": connection.id, "name": connection.name, "provider": pipeline.provider,
         "credential_version": connection.credential,
         "pipeline": {
-            "binding": pipeline.binding, "label": server.pipelines.label(repo.id, pipeline),
+            "binding": pipeline.binding, "label": connection.managed_label.clone().or_else(|| server.pipelines.label(repo.id, pipeline)),
             "reviewer": pipeline.reviewer,
         },
     })
+}
+
+async fn require_admin(server: &Server, principal: &Principal, repo: &Repository) -> Result<()> {
+    if !app::membership(server, principal, repo)
+        .await?
+        .principal
+        .can_admin(repo.id)
+    {
+        return Err(Error::NotFound);
+    }
+    Ok(())
 }
 
 async fn settings(
@@ -89,13 +105,7 @@ async fn settings(
 ) -> Result<Json<Value>> {
     let repo = admin(&server, &principal, &key)?;
     let rows = connections(&server, &repo).await?;
-    if !app::membership(&server, &principal, &repo)
-        .await?
-        .principal
-        .can_admin(repo.id)
-    {
-        return Err(Error::NotFound);
-    }
+    require_admin(&server, &principal, &repo).await?;
     let items = rows
         .iter()
         .map(|row| view(&server, &repo, row))
@@ -133,13 +143,7 @@ async fn run_history(
             .await,
     )?
     .ok_or(Error::NotFound)?;
-    if !app::membership(&server, &principal, &repo)
-        .await?
-        .principal
-        .can_admin(repo.id)
-    {
-        return Err(Error::NotFound);
-    }
+    require_admin(&server, &principal, &repo).await?;
     let items = recent
         .into_iter()
         .map(|row| {
@@ -176,13 +180,7 @@ async fn edit(
             "CI connections require a shared authentication state key",
         ));
     }
-    if !app::membership(&server, &principal, &repo)
-        .await?
-        .principal
-        .can_admin(repo.id)
-    {
-        return Err(Error::NotFound);
-    }
+    require_admin(&server, &principal, &repo).await?;
     if let stored::Change::Connect { pipeline, .. } = &mut change
         && !server.pipelines.authorize(repo.id, pipeline)
     {
@@ -196,12 +194,17 @@ async fn edit(
             .command::<stored::Edit>(cell.target, app::mutation_identity()?, change)
             .await,
     )?;
+    changed(&server, &repo, outcome)
+}
+
+fn changed(server: &Server, repo: &Repository, outcome: stored::Changed) -> Result<Json<Value>> {
+    let key = shared_key(server);
     match outcome {
         stored::Changed::Saved(row) => {
             let key = key.ok_or(Error::CellContract("CI credential root is missing"))?;
             let (ci, review) = pipelines::credentials(key, repo.id, &row)?;
             Ok(Json(json!({
-                "connection":view(&server, &repo, &row), "ci_token":ci, "review_token":review,
+                "connection":view(server, repo, &row), "ci_token":ci, "review_token":review,
             })))
         }
         stored::Changed::Disconnected => Ok(Json(json!({"disconnected":true}))),

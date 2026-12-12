@@ -9,7 +9,21 @@ const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 /// A provider API client that never repeats a request on its own: a repeated
 /// create would start a second build.
 pub(super) fn client() -> crate::Result<reqwest::Client> {
-    reqwest::Client::builder()
+    build(reqwest::Client::builder())
+}
+
+pub(super) fn managed_client(private: bool) -> crate::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().no_proxy();
+    if !private {
+        builder = builder.dns_resolver(std::sync::Arc::new(
+            crate::server::webhooks::PublicDnsResolver,
+        ));
+    }
+    build(builder)
+}
+
+fn build(builder: reqwest::ClientBuilder) -> crate::Result<reqwest::Client> {
+    builder
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .user_agent("crab-server")
@@ -66,14 +80,17 @@ pub(super) async fn send<T: DeserializeOwned>(
     json(response).await
 }
 
+pub(super) fn valid_token(token: &str) -> bool {
+    !token.is_empty() && token.len() <= 1024 && token.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
 /// Reads the API token an operator stored for a binding.
 pub(super) async fn token_file(path: &Path) -> crate::Result<String> {
     let token = tokio::fs::read_to_string(path)
         .await
         .map_err(|_| crate::Error::Config("CI token file could not be read"))?;
     let token = token.trim();
-    if token.is_empty() || token.len() > 1024 || !token.bytes().all(|byte| byte.is_ascii_graphic())
-    {
+    if !valid_token(token) {
         return Err(crate::Error::Config(
             "CI token file contains an invalid token",
         ));

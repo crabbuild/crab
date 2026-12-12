@@ -11,14 +11,26 @@ pub(super) struct External {
 
 impl External {
     pub(super) async fn load(config: &crate::ExternalBinding) -> crate::Result<Self> {
-        Ok(Self {
-            client: http::client()?,
+        Ok(Self::new(
+            &config.settings,
+            http::token_file(&config.token_file).await?,
+            http::client()?,
+        ))
+    }
+
+    pub(super) fn new(
+        config: &crate::config::ExternalJob,
+        token: String,
+        client: reqwest::Client,
+    ) -> Self {
+        Self {
+            client,
             runs: format!("{}/v1/runs", config.endpoint.as_str().trim_end_matches('/')),
             job: config.job.clone(),
             revision: config.revision.clone(),
             label: config.label.clone(),
-            token: http::token_file(&config.token_file).await?,
-        })
+            token,
+        }
     }
 
     fn verify(&self, run: Reply, dispatch: Uuid) -> std::result::Result<Observed, ProviderError> {

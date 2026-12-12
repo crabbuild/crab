@@ -34,7 +34,7 @@ const CIRCUIT_MAX_COOLDOWN_MS: u64 = 600_000;
 const DISCOVERY_SWEEP_BATCH: usize = 16;
 const DISCOVERY_SWEEP_INTERVAL: Duration = Duration::from_secs(10);
 
-struct PublicDnsResolver;
+pub(crate) struct PublicDnsResolver;
 
 impl reqwest::dns::Resolve for PublicDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {

@@ -8,6 +8,7 @@ import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
 import { providerName, type IntegrationProvider } from "@/lib/integrations";
+import { ConfigureIntegration, ReviewField } from "./configure-integration";
 import { IntegrationRuns } from "./integration-runs";
 
 export interface Connection {
@@ -67,11 +68,11 @@ export function IntegrationSettings({
   const [copied, setCopied] = useState("");
   const [copyError, setCopyError] = useState("");
 
-  async function edit(change: object) {
+  async function edit(change: object, url = path) {
     setCopied("");
     setCopyError("");
     const result = await mutation.run<Credentials | { disconnected: boolean }>(
-      path,
+      url,
       "POST",
       change,
     );
@@ -129,7 +130,8 @@ export function IntegrationSettings({
               </>
             )}
             . Use these secrets in trusted{" "}
-            {providerName(credentials.connection.provider)} steps.
+            {providerName(credentials.connection.provider)} steps. Set{" "}
+            <code>CRAB_ORIGIN</code> to this server’s public origin.
           </p>
           {[
             { id: "ci-token", label: "CI token", value: credentials.ci_token },
@@ -191,7 +193,10 @@ export function IntegrationSettings({
             <header>
               <div>
                 <h3 id="ci-connections-title">CI connections</h3>
-                <p>Connect a pipeline the server operator authorized.</p>
+                <p>
+                  Configure the jobs that test pull requests and merge
+                  candidates.
+                </p>
               </div>
             </header>
             {!available ? (
@@ -200,15 +205,27 @@ export function IntegrationSettings({
                 server.
               </p>
             ) : !repo.archived ? (
-              <PipelineForm
-                options={pipelines.filter(
-                  ({ id }) =>
-                    !items.some((item) => item.pipeline.binding === id),
-                )}
-                reviewers={reviewers}
-                pending={mutation.pending}
-                onConnect={edit}
-              />
+              <>
+                <ConfigureIntegration
+                  pending={mutation.pending}
+                  reviewers={reviewers}
+                  onSave={(body) =>
+                    edit(
+                      body,
+                      endpoint(repo, "settings/integrations/configure"),
+                    )
+                  }
+                />
+                <PipelineForm
+                  options={pipelines.filter(
+                    ({ id }) =>
+                      !items.some((item) => item.pipeline.binding === id),
+                  )}
+                  reviewers={reviewers}
+                  pending={mutation.pending}
+                  onConnect={edit}
+                />
+              </>
             ) : null}
             {items.length ? (
               <ul className="divide-y border-t">
@@ -324,10 +341,8 @@ function PipelineForm({
 }) {
   const [binding, setBinding] = useState("");
   const [name, setName] = useState("");
-  const [reviewer, setReviewer] = useState("");
   const receipt = useSubmission();
   const option = options.find(({ id }) => id === binding);
-  const selected = reviewers.find((item) => item === reviewer);
   if (!options.length) return null;
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -339,13 +354,12 @@ function PipelineForm({
       pipeline: {
         provider: option.provider,
         binding,
-        reviewer: selected ?? null,
+        reviewer: new FormData(event.currentTarget).get("reviewer") || null,
       },
     };
     if (await onConnect({ ...change, id: receipt(change) })) {
       setBinding("");
       setName("");
-      setReviewer("");
     }
   }
 
@@ -382,29 +396,7 @@ function PipelineForm({
           required
         />
       </Field>
-      {reviewers.length > 0 && (
-        <Field>
-          <FieldLabel htmlFor="pipeline-reviewer">Advisory review</FieldLabel>
-          <select
-            id="pipeline-reviewer"
-            className="rounded-md border bg-background p-2"
-            value={reviewer}
-            onChange={(event) => setReviewer(event.target.value)}
-          >
-            <option value="">None</option>
-            {reviewers.map((item) => (
-              <option key={item} value={item}>
-                {providerName(item)}
-              </option>
-            ))}
-          </select>
-        </Field>
-      )}
-      {selected && (
-        <p className="text-sm text-muted-foreground">
-          {`The review step sends pull request changes to ${providerName(selected)}.`}
-        </p>
-      )}
+      <ReviewField key={binding} id="pipeline-reviewer" reviewers={reviewers} />
       <Button
         type="submit"
         className="w-fit"

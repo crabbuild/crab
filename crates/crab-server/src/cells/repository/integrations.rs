@@ -127,6 +127,8 @@ pub(crate) struct Connection {
     pub name: String,
     pub credential: Uuid,
     pub pipeline: pipelines::Pipeline,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_label: Option<String>,
 }
 
 fn connections(context: &Transaction<'_>) -> crate::cells::Result<Vec<Connection>> {
@@ -189,7 +191,18 @@ impl Mutation for Edit {
         let mut rows = connections(context)?;
         let saved = match input {
             Change::Connect { id, name, pipeline } => {
-                return connect(context, rows, id, name, pipeline);
+                return connect(
+                    context,
+                    rows,
+                    Connection {
+                        id,
+                        name,
+                        credential: id,
+                        pipeline,
+                        managed_label: None,
+                    },
+                    None,
+                );
             }
             Change::Rotate {
                 id,
@@ -226,6 +239,9 @@ impl Mutation for Edit {
                 }
                 context.put_document(&revoked(id), &true)?;
                 context.delete_document(&history_key(id))?;
+                if rows[index].managed_label.is_some() {
+                    context.delete_document(&configuration_key(id))?;
+                }
                 rows.remove(index);
                 Changed::Disconnected
             }
@@ -239,18 +255,12 @@ impl Mutation for Edit {
 fn connect(
     context: &mut Transaction<'_>,
     mut rows: Vec<Connection>,
-    id: Uuid,
-    name: String,
-    pipeline: pipelines::Pipeline,
+    row: Connection,
+    sealed: Option<&str>,
 ) -> crate::cells::Result<MutationResult<Changed>> {
     use MutationResult::{Rejected, Success};
-    checks::validate_name(&name)?;
-    let row = Connection {
-        id,
-        name,
-        credential: id,
-        pipeline,
-    };
+    let id = row.id;
+    checks::validate_name(&row.name)?;
     if let Some(current) = rows.iter().find(|current| current.id == id) {
         return Ok(if *current == row {
             Success(Changed::Saved(row))
@@ -272,9 +282,46 @@ fn connect(
     if rows.len() >= MAX_CONNECTIONS {
         return Ok(Rejected(Changed::AtCapacity));
     }
+    // Publish the configuration and its connection in the same Cell transaction.
+    // Keep each encrypted job separate so listing 16 connections stays bounded.
+    if let Some(sealed) = sealed {
+        context.put_document(&configuration_key(id), &sealed)?;
+    }
     rows.push(row.clone());
     context.put_document(ACTIVE, &rows)?;
     Ok(Success(Changed::Saved(row)))
+}
+
+fn configuration_key(id: Uuid) -> String {
+    format!("ci/v1/configurations/{id}")
+}
+
+pub(crate) struct Configure;
+impl Mutation for Configure {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 760;
+    type Input = (Connection, String);
+    type Output = Changed;
+
+    fn execute(
+        context: &mut Transaction<'_>,
+        (row, sealed): Self::Input,
+    ) -> crate::cells::Result<MutationResult<Changed>> {
+        let rows = connections(context)?;
+        connect(context, rows, row, Some(&sealed))
+    }
+}
+
+pub(crate) struct Configuration;
+impl Read for Configuration {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 760;
+    type Input = Uuid;
+    type Output = Option<String>;
+
+    fn execute(context: &mut Transaction<'_>, id: Uuid) -> crate::cells::Result<Self::Output> {
+        context.document(&configuration_key(id))
+    }
 }
 
 fn revoked(id: Uuid) -> String {
@@ -356,9 +403,10 @@ pub(super) fn required_connections(
             let pipeline = &row.pipeline;
             // A pipeline whose operator binding changed or was removed cannot
             // satisfy the rule with results it reported earlier.
-            let run = if input
-                .pipelines
-                .contains(&(pipeline.binding, pipeline.revision))
+            let run = if row.managed_label.is_some()
+                || input
+                    .pipelines
+                    .contains(&(pipeline.binding, pipeline.revision))
             {
                 pipelines::required_result(
                     context,
