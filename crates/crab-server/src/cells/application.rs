@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::{
     Address, Error, Result, catalog, directory, organization, package_registry,
-    package_registry_catalog, repository, xet_index,
+    package_registry_catalog, repository, tenant, xet_index,
 };
 
 mod catalog_recovery;
@@ -486,6 +486,7 @@ impl Cell for ApplicationCell {
                     Address::Organization(id) => {
                         organization::initialize(&transaction, id, create)?
                     }
+                    Address::Tenant(id) => tenant::initialize(&transaction, id, create)?,
                     Address::Directory => directory::initialize(
                         &transaction,
                         create,
@@ -569,6 +570,14 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
             &request.input,
         )?;
     }
+    if matches!(request.target, Address::Tenant(_)) && request.operation != INITIALIZE {
+        tenant::authorize(
+            context,
+            request.operation,
+            request.mutation.is_some(),
+            &request.input,
+        )?;
+    }
     let Some(identity) = request.mutation else {
         if request.operation == INITIALIZE {
             return Ok(Reply {
@@ -587,6 +596,9 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
             }
             Address::Organization(_) => {
                 organization::dispatch_read(context, request.operation, request.input.clone())?
+            }
+            Address::Tenant(_) => {
+                tenant::dispatch_read(context, request.operation, request.input.clone())?
             }
             Address::Directory => {
                 directory::dispatch_read(context, request.operation, request.input.clone())?
@@ -625,6 +637,7 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
         Address::Repository(_) => "repository_command_receipts",
         Address::Directory => "directory_command_receipts",
         Address::Organization(_) => "organization_command_receipts",
+        Address::Tenant(_) => "tenant_command_receipts",
         Address::Catalog(_) => "catalog_command_receipts",
         Address::XetIndex(_) => "xet_index_command_receipts",
         Address::PackageRegistryCatalog => "package_registry_catalog_command_receipts",
@@ -670,6 +683,9 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
         }
         Address::Organization(_) => {
             organization::dispatch_mutation(application, request.operation, request.input.clone())
+        }
+        Address::Tenant(_) => {
+            tenant::dispatch_mutation(application, request.operation, request.input.clone())
         }
         Address::Directory => {
             directory::dispatch_mutation(application, request.operation, request.input.clone())
@@ -723,6 +739,7 @@ fn revision(context: &Transaction<'_>, target: Address) -> Result<u64> {
         Address::Organization(_) => {
             "SELECT app_revision FROM organization_identity WHERE singleton = 1"
         }
+        Address::Tenant(_) => "SELECT app_revision FROM tenant_identity WHERE singleton = 1",
         Address::Catalog(_) => return catalog::revision(context),
         Address::XetIndex(_) => return xet_index::revision(context),
         Address::PackageRegistryCatalog => {

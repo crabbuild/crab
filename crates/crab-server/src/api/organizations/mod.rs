@@ -102,8 +102,28 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
         .merge(rulesets::routes())
         .merge(properties::organization_routes())
         .merge(issue_types::routes().layer(axum::extract::DefaultBodyLimit::max(32 * 1024)))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&server),
+            admit_tenant,
+        ))
         .route_layer(middleware::from_fn_with_state(server, app::admit))
 }
+async fn admit_tenant(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(params): Path<std::collections::HashMap<String, String>>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Result<axum::response::Response> {
+    if let Some(id) = params.get("id") {
+        let organization = Uuid::parse_str(id).map_err(|_| Error::NotFound)?;
+        if !crate::auth::tenant_access::organization(&server, &principal, organization).await? {
+            return Err(Error::NotFound);
+        }
+    }
+    Ok(next.run(request).await)
+}
+
 async fn load_own(server: &Server, principal: &Principal, id: Uuid) -> Result<OrganizationView> {
     let actor = actor(server, principal).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
@@ -157,6 +177,9 @@ async fn own_by_handle(
     else {
         return Err(Error::NotFound);
     };
+    if !crate::auth::tenant_access::organization(&server, &principal, id).await? {
+        return Err(Error::NotFound);
+    }
     Ok(Json(load_own(&server, &principal, id).await?))
 }
 
