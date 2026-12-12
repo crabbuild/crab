@@ -16,6 +16,7 @@ const EVENTS: &str = "tenant/v1/events/";
 mod dispatch;
 pub(in crate::cells) use dispatch::{authorize, dispatch_mutation, dispatch_read};
 
+pub(crate) mod approvals;
 pub(crate) mod availability;
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -85,6 +86,10 @@ pub(crate) enum Change<T> {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Action {
+    CredentialChanged {
+        approval: approvals::Approval,
+        reason: String,
+    },
     Created,
     AccountChanged {
         account: Account,

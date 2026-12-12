@@ -60,6 +60,30 @@ pub(crate) async fn organization(
         },
     )
     .await?;
+    use tenant::approvals::{Check, CheckInput, Credential};
+    let credential = if let Some(pat) = principal.personal_token() {
+        Some(Credential::Pat {
+            id: pat.grant_identity().0,
+        })
+    } else {
+        principal.account_s3_key().map(|key| Credential::S3 {
+            access_key_id: key.access_key_id().to_owned(),
+        })
+    };
+    if let Some(credential) = credential {
+        let Some(actor) = actor else {
+            return Ok(false);
+        };
+        return app::query_output(
+            cells
+                .query::<Check>(
+                    Address::Tenant(binding.tenant),
+                    None,
+                    CheckInput { actor, credential },
+                )
+                .await,
+        );
+    }
     eligible(&cells, binding.tenant, actor).await
 }
 

@@ -463,3 +463,21 @@ user and the original requester's current enrollment. Public anonymous reads ret
 existing policy. Service credentials check tenant availability and retain their
 separate repository permissions. Background jobs and other adapters require
 separate qualification before relying on tenant isolation.
+
+### Approve personal credentials
+
+Bound organizations require approval in addition to existing credential and
+repository permissions. Use `tenants set-approval --tenant UUID --input-file approval.json`
+with the current tenant revision, target account and public credential identifier.
+
+```json
+{"actor":"ADMIN","account":"ACCOUNT","expected_revision":3,"credential":{"kind":"pat","id":"TOKEN_UUID"},"approved":true,"reason":"Release job"}
+```
+
+For S3 use `{"kind":"s3","access_key_id":"ACCESS_KEY_ID"}`. Never supply the
+secret. To revoke, submit the same identifier with the current revision,
+`approved` set to false and an audit reason. Inspect the tenant audit after
+a lost reply. An approval does not issue credentials or override expiration,
+revocation or repository policy. Reactivating a deactivated member requires
+fresh approvals. These controls apply at tenant admission. Qualify each
+transport before rollout.
