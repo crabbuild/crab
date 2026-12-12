@@ -18,6 +18,7 @@ pub(in crate::cells) use dispatch::{authorize, dispatch_mutation, dispatch_read}
 
 pub(crate) mod approvals;
 pub(crate) mod availability;
+pub(crate) mod sso;
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Tenant {
@@ -86,6 +87,13 @@ pub(crate) enum Change<T> {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Action {
+    SsoChanged {
+        operation: sso::Operation,
+        reason: String,
+    },
+    SsoAuthorized {
+        expires_at: u64,
+    },
     CredentialChanged {
         approval: approvals::Approval,
         reason: String,

@@ -1,3 +1,4 @@
+pub(super) mod tenant_sso;
 use super::{
     AuthError, Authentication, Destination, FLOW_LIFETIME, Flow, GROUP_SESSION_LIFETIME, Identity,
     Principal, SESSION_LIFETIME, Session, cookie_value, key, now_epoch,
@@ -127,6 +128,16 @@ async fn login_oidc(
 ) -> Result<Response, AuthError> {
     let _permit = auth.admission.try_acquire().map_err(|_| AuthError::Busy)?;
     let oidc = auth.login_metadata().await?;
+    redirect_oidc(auth, oidc, return_to, notification_email, sign_up).await
+}
+
+async fn redirect_oidc(
+    auth: &Authentication,
+    oidc: &super::transport::DiscoveredOidc,
+    return_to: Destination,
+    notification_email: bool,
+    sign_up: bool,
+) -> Result<Response, AuthError> {
     if sign_up && !oidc.can_sign_up {
         return Err(AuthError::Invalid);
     }
@@ -294,6 +305,30 @@ async fn finish_login(
     };
     let mut stage = SignInStage::Request;
     let verified = async {
+        if let Destination::Tenant {
+            tenant,
+            sign_in,
+            selection,
+        } = &claim.flow.return_to
+        {
+            let selected =
+                tenant_sso::current(server, &headers, *tenant, *sign_in, *selection).await?;
+            let config = tenant_sso::configuration(auth, &selected)?;
+            let verified = verify_oidc_login(
+                server,
+                &claim.flow,
+                query.code.ok_or(AuthError::Invalid)?,
+                &mut stage,
+                Some(config),
+            )
+            .await?;
+            if verified.identity.subject != selected.link.identity.subject
+                || verified.identity.issuer != selected.link.identity.issuer
+            {
+                return Err(AuthError::Forbidden);
+            }
+            return Ok(verified);
+        }
         if claim.flow.provider != auth.config.provider {
             return Err(AuthError::Invalid);
         }
@@ -306,7 +341,9 @@ async fn finish_login(
         }
         let code = query.code.ok_or(AuthError::Invalid)?;
         match auth.config.provider {
-            AuthProvider::Oidc => verify_oidc_login(server, &claim.flow, code, &mut stage).await,
+            AuthProvider::Oidc => {
+                verify_oidc_login(server, &claim.flow, code, &mut stage, None).await
+            }
             AuthProvider::GitHub => {
                 verify_github_login(server, &claim.flow, code, &mut stage).await
             }
@@ -321,6 +358,21 @@ async fn finish_login(
         Ok(verified) => {
             let flow = claim.admit(auth).await?;
             match flow.return_to {
+                Destination::Tenant {
+                    tenant,
+                    sign_in,
+                    selection,
+                } => {
+                    tenant_sso::finish(
+                        server,
+                        &headers,
+                        tenant,
+                        sign_in,
+                        selection,
+                        verified.lifetime,
+                    )
+                    .await
+                }
                 Destination::Login(target) => {
                     establish_session(server, &headers, target, verified).await
                 }
@@ -339,19 +391,22 @@ async fn verify_oidc_login(
     flow: &Flow,
     code: String,
     stage: &mut crate::cells::directory::security_audit::SignInStage,
+    secondary: Option<crate::OidcConfig>,
 ) -> Result<VerifiedLogin, AuthError> {
     use crate::cells::directory::security_audit::SignInStage;
     let auth = server.auth.as_ref().ok_or(AuthError::Invalid)?;
     *stage = SignInStage::Discovery;
     // Discover fresh signing keys at every callback so provider rotation does not require a restart.
-    let client = discover(&auth.config, auth.secret.clone(), &auth.http)
-        .await?
-        .client;
+    let (config, secret) = match &secondary {
+        Some(config) => (config, None),
+        None => (&auth.config, auth.secret.clone()),
+    };
+    let client = discover(config, secret, &auth.http).await?.client;
     let transport = |request| {
         bounded_http(
             auth.http.clone(),
             request,
-            auth.config.public_url.scheme() == "http",
+            config.public_url.scheme() == "http",
         )
     };
     *stage = SignInStage::Exchange;
@@ -374,7 +429,7 @@ async fn verify_oidc_login(
     // to this relying party so a token issued to another client cannot start a session.
     if claims
         .authorized_party()
-        .is_some_and(|party| party.as_str() != auth.config.client_id)
+        .is_some_and(|party| party.as_str() != config.client_id)
         || (claims.audiences().len() > 1 && claims.authorized_party().is_none())
     {
         return Err(AuthError::Invalid);
@@ -429,7 +484,7 @@ async fn verify_oidc_login(
         .map(|address| address.as_str().to_owned());
     Ok(VerifiedLogin {
         identity: Identity {
-            issuer: auth.config.issuer.as_str().to_owned(),
+            issuer: config.issuer.as_str().to_owned(),
             subject,
             name,
         },

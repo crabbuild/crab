@@ -18,21 +18,6 @@ async fn binding(
         .map_err(crate::server::organization_membership::read_error)
 }
 
-async fn eligible(cells: &CellClient, tenant: Uuid, account: Option<Uuid>) -> app::Result<bool> {
-    let Some(actor) = account else {
-        return Ok(false);
-    };
-    app::query_output(
-        cells
-            .query::<tenant::GetEligibility>(
-                Address::Tenant(tenant),
-                None,
-                tenant::Caller { actor },
-            )
-            .await,
-    )
-}
-
 pub(crate) async fn organization(
     server: &Server,
     principal: &super::Principal,
@@ -87,7 +72,21 @@ pub(crate) async fn organization(
                 .await,
         );
     }
-    eligible(&cells, binding.tenant, actor).await
+    let Some(actor) = actor else {
+        return Ok(false);
+    };
+    app::query_output(
+        cells
+            .query::<tenant::sso::Admit>(
+                Address::Tenant(binding.tenant),
+                None,
+                tenant::sso::Session {
+                    actor,
+                    sign_in: principal.tenant_sign_in(),
+                },
+            )
+            .await,
+    )
 }
 
 pub(crate) async fn repository(

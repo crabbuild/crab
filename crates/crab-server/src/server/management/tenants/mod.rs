@@ -30,6 +30,7 @@ pub(super) fn routes() -> Router<Arc<Server>> {
             get(account).put(set_account),
         )
         .route("/internal/tenants/{id}/approvals", put(set_approval))
+        .route("/internal/tenants/{id}/sso", put(set_sso))
         .route("/internal/tenants/{id}/audit", get(audit))
         .route("/internal/tenants/{id}/availability", put(set_availability))
         .route(
@@ -37,6 +38,37 @@ pub(super) fn routes() -> Router<Arc<Server>> {
             post(bind_organization).get(organization_binding),
         )
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
+}
+
+async fn set_sso(
+    State(server): State<Arc<Server>>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<tenant::sso::ChangeInput>,
+) -> Result<Json<Value>> {
+    let _permit = super::admit(&server)?;
+    let auth = server
+        .auth
+        .as_ref()
+        .ok_or(Error::Invalid("Sign-in is not configured"))?;
+    if let tenant::sso::Operation::Provision {
+        link: Some(link), ..
+    } = &input.operation
+    {
+        let url = url::Url::parse(&link.identity.issuer)
+            .map_err(|_| Error::Invalid("Invalid issuer URL"))?;
+        crate::config::validate_identity_url(&url, auth.origin().starts_with("http://"))
+            .map_err(|_| Error::Invalid("Invalid issuer URL"))?;
+        if url.query().is_some() {
+            return Err(Error::Invalid("Issuer URL must not contain a query"));
+        }
+    }
+    let cells = server.cells().ok_or(Error::CellUnavailable)?;
+    let result = app::command_output(
+        cells
+            .command::<tenant::sso::Update>(Address::Tenant(id), app::mutation_identity()?, input)
+            .await,
+    )?;
+    Ok(Json(json!({"revision":changed(result)?})))
 }
 
 async fn set_approval(
