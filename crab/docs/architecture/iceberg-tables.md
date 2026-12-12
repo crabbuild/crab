@@ -717,7 +717,9 @@ no branch is selected. The scheduling account must retain its administrator
 grant, and branch rules apply at publication. A Repository Cell lease captures
 the policy, branch, and actor. A replacement worker reconciles the same native
 publication receipt before finishing the run. The repository shows the latest
-20 results. Settings bind to the repository's ownership and storage placement.
+20 results. The Tables tab refreshes due and running jobs while visible.
+Each server polls up to eight repositories in name order per batch and runs
+maintenance on up to two of them concurrently. Settings bind to the repository's ownership and storage placement.
 
 - **Snapshot expiration** uses `remove-snapshots` to publish a new table pointer.
   It preserves the head snapshot, every named Iceberg ref, and any longer

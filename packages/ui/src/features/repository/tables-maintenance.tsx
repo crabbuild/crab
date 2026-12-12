@@ -16,7 +16,13 @@ export function TableMaintenance({
   refs: Refs;
 }) {
   const path = endpoint(repo, "tables/maintenance");
-  const state = useRequest<IcebergMaintenanceView>(path, repo.id);
+  const state = useRequest<IcebergMaintenanceView>(path, repo.id, undefined, {
+    interval: (status) => {
+      if (status.running_since_ms !== null) return 10_000;
+      if (status.due_ms === null) return null;
+      return Math.max(10_000, status.due_ms - Date.now());
+    },
+  });
   const mutation = useMutation(csrf, repo);
   const [minimum, setMinimum] = useState<string>();
   const [hours, setHours] = useState<string>();
@@ -58,12 +64,14 @@ export function TableMaintenance({
       <Result state={state} timingLabel="Table maintenance">
         {(status) => (
           <div className="space-y-3 text-sm">
-            <p>
+            <p role="status">
               {status.running_since_ms !== null
                 ? `Running since ${new Date(status.running_since_ms).toLocaleString()}`
-                : status.due_ms !== null
-                  ? `Next run ${new Date(status.due_ms).toLocaleString()}`
-                  : "Scheduled maintenance is off."}
+                : status.due_ms === null
+                  ? "Scheduled maintenance is off."
+                  : status.due_ms <= Date.now()
+                    ? "Maintenance is due."
+                    : `Next run ${new Date(status.due_ms).toLocaleString()}`}
             </p>
             {repo.can_admin && !repo.archived ? (
               <form
@@ -224,7 +232,10 @@ export function TableMaintenance({
                         {new Date(run.finished_ms).toLocaleString()} ·{" "}
                         {run.reference.replace(/^refs\/heads\//, "")}
                       </span>
-                      <span>
+                      <span className="min-w-0 break-words">
+                        <strong>
+                          {run.error !== null ? "Failed" : "Completed"}
+                        </strong>{" "}
                         {run.error ??
                           [
                             run.expired_snapshots !== null &&

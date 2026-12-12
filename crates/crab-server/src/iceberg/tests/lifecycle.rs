@@ -262,6 +262,78 @@ async fn assert_rename_and_transfer(h: Harness) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn maintenance_finishes_another_repository_while_one_branch_is_busy() {
+    use std::time::Duration;
+
+    let h = Harness::with_ci_key("").await;
+    h.add_repository("second").await;
+    let alice = h.login().await;
+    let key = create_key(&h, &alice, "write").await;
+    let s3 = serve(&h).await;
+    let session = h.json("/api/session", &alice).await;
+    for repo in h.server.repositories.values() {
+        let name = &repo.config.name;
+        let url = format!("{}/team/{name}/dev/README.md", s3.endpoint);
+        let (status, body) = text(signed(&h, Method::PUT, &url, b"tables", &key)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        h.http
+            .put(format!(
+                "{}/api/repos/team/{name}/tables/maintenance",
+                h.origin
+            ))
+            .header("cookie", &alice)
+            .header("origin", &h.origin)
+            .header("x-csrf-token", session["csrf"].as_str().unwrap())
+            .header("x-crab-repository-id", repo.id.to_string())
+            .json(&json!({"compact":true, "reference":"refs/heads/dev"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let turn = h
+        .server
+        .iceberg
+        .turn(repo.id, "refs/heads/dev")
+        .await
+        .unwrap();
+    let worker = tokio::spawn(maintenance::run(h.server.clone()));
+    let wait_for_result = |path: &'static str| {
+        let h = &h;
+        let alice = &alice;
+        async move {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    let view = h.json(path, alice).await;
+                    if let Some(run) = view["history"].get(0) {
+                        assert_eq!(run["compacted_files"], 0, "{view}");
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    };
+    wait_for_result("/api/repos/team/second/tables/maintenance").await;
+    let first = "/api/repos/team/private/tables/maintenance";
+    let view = h.json(first, &alice).await;
+    assert!(view["running_since_ms"].is_number(), "{view}");
+    drop(turn);
+    wait_for_result(first).await;
+    h.server.cancellation.cancel();
+    worker.await.unwrap().unwrap();
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn scheduled_expiration_keeps_iceberg_refs_and_prior_git_snapshots() {
     assert_scheduled_expiration(Harness::with_ci_key("iceberg-expiration").await).await;
 }

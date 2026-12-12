@@ -195,6 +195,75 @@ test("table browsing pins later pages and recovers from an invalid cursor", asyn
   ).toBeVisible();
 });
 
+test("maintenance updates from due to running to a recorded failure", async ({
+  page,
+}) => {
+  const { lifecycle } = await mockPullRequest(page);
+  const now = Date.now();
+  await page.clock.install({ time: now });
+  let reads = 0;
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/tables",
+    (route) =>
+      route.fulfill({
+        json: {
+          connection: {
+            warehouse: "team/project/refs/heads/main",
+            reference: "refs/heads/main",
+            region: "us-east-1",
+          },
+          commit: lifecycle.head,
+          namespaces: [],
+          tables: [],
+          next_cursor: null,
+          table: null,
+        },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/tables/maintenance",
+    (route) => {
+      reads += 1;
+      return route.fulfill({
+        json: {
+          reference: null,
+          retention: null,
+          compact: true,
+          due_ms: reads < 3 ? now : now + 86_400_000,
+          running_since_ms: reads === 2 ? now : null,
+          history:
+            reads < 3
+              ? []
+              : [
+                  {
+                    id: "run-1",
+                    started_ms: now,
+                    finished_ms: now + 20_000,
+                    reference: "refs/heads/main",
+                    expired_snapshots: null,
+                    compacted_files: null,
+                    error:
+                      "The scheduling account needs current administrator access",
+                  },
+                ],
+        },
+      });
+    },
+  );
+  await page.goto("/team/project/tables/main");
+  await expect(page.getByText("Maintenance is due.")).toBeVisible();
+  await page.clock.fastForward(10_000);
+  await expect(page.getByText(/Running since/)).toBeVisible();
+  await page.clock.fastForward(10_000);
+  const result = page.getByRole("listitem").filter({ hasText: "Failed" });
+  await expect(result).toContainText(
+    "The scheduling account needs current administrator access",
+  );
+  await expect(page.getByText(/Next run /)).toBeVisible();
+  await page.clock.fastForward(60_000);
+  expect(reads).toBe(3);
+});
+
 // PyArrow files with Iceberg field IDs. The first has a dropped column,
 // the second uses an older name and type, and the third has stored nulls.
 const previewFiles = [

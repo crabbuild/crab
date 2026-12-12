@@ -9,6 +9,7 @@ use crate::{
 use crab_remote_git::RepositoryIdentity;
 use std::{
     collections::{BTreeMap, HashMap},
+    ops::Bound::{Excluded, Unbounded},
     sync::{Arc, RwLock},
 };
 use uuid::Uuid;
@@ -66,6 +67,37 @@ impl RepositorySet {
             .values()
             .cloned()
             .collect()
+    }
+
+    /// Advance a background scan by name without retaining the catalog lock across I/O.
+    pub(crate) fn next_batch(
+        &self,
+        after: &mut Option<(String, String)>,
+        limit: usize,
+    ) -> Vec<Arc<Repository>> {
+        let current = self
+            .current
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut remaining = current
+            .by_name
+            .range((after.as_ref().map_or(Unbounded, Excluded), Unbounded));
+        let mut last = None;
+        let page = remaining
+            .by_ref()
+            .take(limit)
+            .map(|(key, repo)| {
+                last = Some(key);
+                Arc::clone(repo)
+            })
+            .collect();
+        // Resume by key even if a refresh removes or renames the last repository.
+        *after = if remaining.next().is_some() {
+            last.cloned()
+        } else {
+            None
+        };
+        page
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -289,6 +321,54 @@ pub(crate) async fn materialize_record(
 mod tests {
     use super::*;
     use crab_storage::Store;
+
+    #[tokio::test]
+    async fn background_scan_continues_after_catalog_replacement_and_wraps() {
+        let catalog = CatalogStore::new(crate::storage_root::StorageRoot::memory(
+            Store::new(Arc::new(object_store::memory::InMemory::new())),
+            "catalog-scan",
+        ));
+        for name in ["a", "b", "c"] {
+            let record = catalog
+                .create_repository(
+                    "team".into(),
+                    name.into(),
+                    format!("team/{name}"),
+                    "main".into(),
+                    String::new(),
+                    Vec::new(),
+                )
+                .await
+                .unwrap();
+            catalog.mark_cell_ready(record.id).await.unwrap();
+        }
+        let (mut document, _) = catalog.load().await.unwrap();
+        let repositories =
+            RepositorySet::from(materialize(&catalog, document.clone()).await.unwrap());
+        let mut cursor = None;
+        let page = repositories.next_batch(&mut cursor, 2);
+        assert_eq!(
+            page.iter()
+                .map(|repo| repo.config.name.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        document.repositories.retain(|record| record.name != "b");
+        document.version += 1;
+        repositories.replace(materialize(&catalog, document).await.unwrap());
+        let page = repositories.next_batch(&mut cursor, 2);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].config.name, "c");
+        assert!(cursor.is_none());
+        let page = repositories.next_batch(&mut cursor, 2);
+        assert_eq!(
+            page.iter()
+                .map(|repo| repo.config.name.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "c"]
+        );
+        assert!(cursor.is_none());
+    }
 
     #[tokio::test]
     async fn catalog_refresh_reuses_unchanged_repositories() {
