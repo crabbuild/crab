@@ -306,6 +306,9 @@ jobs:
           run_test cargo test -p crab-server --locked --lib \
             api::members::tests::rustfs_delayed_catalog_materialization_cannot_restore_revoked_http_access \
             -- --ignored --exact --nocapture
+          run_test cargo test -p crab-server --locked --lib \
+            api::integrations::pipelines::external::tests::external_runner_tests_and_gates_the_exact_merge_candidate \
+            -- --ignored --exact --nocapture
           run_test cargo test -p crab-server --locked --lib
           run_test cargo test -p crab-server --locked --bin crab-server
           cargo build -p crab-server --locked --bin crab-server
