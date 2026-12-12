@@ -172,11 +172,34 @@ async fn list(
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Replacement {
+    Subjects(AccessUpdate),
+    Accounts(AccountUpdate),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccountUpdate {
+    expected_revision: u64,
+    accounts: Vec<AccountGrant>,
+    groups: Vec<RepositoryGroup>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccountGrant {
+    account: uuid::Uuid,
+    name: String,
+    access: crate::RepositoryAccess,
+}
+
 async fn replace(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path((owner, name)): Path<(String, String)>,
-    input: Result<Json<AccessUpdate>, JsonRejection>,
+    input: Result<Json<Replacement>, JsonRejection>,
 ) -> Response {
     let (catalog, document) = match authorized(&server, &principal, &owner, &name).await {
         Ok(value) => value,
@@ -243,7 +266,7 @@ async fn replace_authorized(
     owner: &str,
     name: &str,
     (catalog, document): (CatalogStore, CatalogDocument),
-    input: Result<Json<AccessUpdate>, JsonRejection>,
+    input: Result<Json<Replacement>, JsonRejection>,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Response {
     if document.repositories.iter().any(|record| {
@@ -259,7 +282,38 @@ async fn replace_authorized(
         );
     }
     let input = match input {
-        Ok(Json(input)) => input,
+        Ok(Json(Replacement::Subjects(input))) => input,
+        Ok(Json(Replacement::Accounts(input))) => {
+            // The catalog still keys grants by configured-provider subject. Only
+            // an authorized editor may resolve UUIDs, and only in that namespace.
+            let ids: Vec<_> = input.accounts.iter().map(|m| m.account).collect();
+            let subjects = match server.account_subjects(&ids).await {
+                Ok(subjects) => subjects,
+                Err(app::Error::NotFound | app::Error::Invalid(_)) => {
+                    return error(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid_membership",
+                        "Membership is invalid.",
+                    );
+                }
+                Err(failure) => return *membership_error(failure),
+            };
+            let members = input
+                .accounts
+                .into_iter()
+                .zip(subjects)
+                .map(|(grant, subject)| RepositoryMember {
+                    subject,
+                    name: grant.name,
+                    access: grant.access,
+                })
+                .collect();
+            AccessUpdate {
+                expected_revision: input.expected_revision,
+                members,
+                groups: input.groups,
+            }
+        }
         Err(_) => {
             return error(
                 StatusCode::UNPROCESSABLE_ENTITY,
