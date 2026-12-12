@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1021" role="img" aria-labelledby="title description">
   <title id="title">Partitioned Cellar catalog lookups and renames</title>
-  <desc id="description">This proposal hashes a normalized public name to a route partition and uses the returned repository UUID to find the metadata partition. To rename team/alpha to team/beta, the metadata partition records an intent, the destination route partition durably reserves team/beta, and the metadata partition durably commits the new canonical name. Route partitions finalize later. If an owner dies before the commit reaches object storage, team/alpha remains canonical. If the commit is recovered, team/beta is canonical and team/alpha redirects, even if finalization still needs replay.</desc>
+  <desc id="description">Crab resolves a normalized name through the name partition and reads repository metadata by UUID. A rename begins at a Decision Cell keyed by transaction UUID. Its name and repository participants prepare changes at their captured generations. After every prepare is durable, the Decision Cell commits. Beta becomes canonical and alpha becomes an alias before participants finish installing the committed values. Following owner loss, participant alarms install a committed update or release an expired preparation after the Decision Cell aborts it. A repository create also reserves its storage prefix before Git initialization.</desc>
   <defs>
     <style>
       text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
@@ -30,7 +30,7 @@
   <rect width="1200" height="1021" rx="18" fill="#0f172a"/>
   <rect width="1200" height="1021" rx="18" fill="url(#grid)"/>
   <text x="36" y="48" class="title">Partitioned Cellar catalog lookups and renames</text>
-  <text x="36" y="75" class="subtitle">Proposed object-storage design with separate name and repository metadata partitions</text>
+  <text x="36" y="75" class="subtitle">Name, UUID, and prefix partitions own independent catalog state.</text>
 
   <rect x="36" y="104" width="1128" height="200" rx="12" class="panel"/>
   <text x="56" y="133" class="region">LOOKUP BY PUBLIC NAME</text>
@@ -42,9 +42,9 @@
   <text x="73" y="182" class="name">Crab Server</text>
   <text x="73" y="205" class="detail code">GET /team/alpha</text>
   <text x="73" y="226" class="detail">Normalize owner and repository name</text>
-  <text x="454" y="182" class="name">Route partition</text>
+  <text x="454" y="182" class="name">Name partition</text>
   <text x="454" y="205" class="detail">Hash of normalized owner and name</text>
-  <text x="454" y="226" class="detail">Find the UUID or pending reservation</text>
+  <text x="454" y="226" class="detail">Resolve the UUID and name claim</text>
   <text x="836" y="182" class="name">Repository metadata partition</text>
   <text x="836" y="205" class="detail">Hash of the repository UUID</text>
   <text x="836" y="226" class="detail">Read name, grants, and placement</text>
@@ -59,40 +59,40 @@
   <rect x="337" y="388" width="244" height="128" rx="10" class="route"/>
   <rect x="619" y="388" width="244" height="128" rx="10" class="commit"/>
   <rect x="901" y="388" width="244" height="128" rx="10" class="route"/>
-  <text x="72" y="418" class="name">Record rename intent</text>
-  <text x="72" y="444" class="detail">The metadata partition binds</text>
-  <text x="72" y="465" class="detail">the UUID, operation ID, and</text>
-  <text x="72" y="486" class="detail">expected name version.</text>
-  <text x="354" y="418" class="name">Reserve beta</text>
-  <text x="354" y="444" class="detail">The destination partition</text>
-  <text x="354" y="465" class="detail">claims the name and keeps</text>
-  <text x="354" y="486" class="detail">any prior mapping visible.</text>
-  <text x="636" y="418" class="name">Commit canonical name</text>
-  <text x="636" y="444" class="detail">Metadata sets beta as the</text>
-  <text x="636" y="465" class="detail">canonical name and publishes</text>
-  <text x="636" y="486" class="detail">the decision to object storage.</text>
-  <text x="918" y="418" class="name">Finalize both routes</text>
-  <text x="918" y="444" class="detail">The route partitions publish</text>
-  <text x="918" y="465" class="detail">beta and record alpha as</text>
-  <text x="918" y="486" class="detail">an alias to the same UUID.</text>
-  <text x="56" y="550" class="detail">The metadata commit controls what lookups return while route finalization is pending.</text>
+  <text x="72" y="418" class="name">Begin transaction</text>
+  <text x="72" y="444" class="detail">The Decision Cell records</text>
+  <text x="72" y="465" class="detail">Pending under the</text>
+  <text x="72" y="486" class="detail">transaction UUID.</text>
+  <text x="354" y="418" class="name">Prepare names and row</text>
+  <text x="354" y="444" class="detail">Name and UUID partitions</text>
+  <text x="354" y="465" class="detail">prepare at their captured</text>
+  <text x="354" y="486" class="detail">generations.</text>
+  <text x="636" y="418" class="name">Commit decision</text>
+  <text x="636" y="444" class="detail">All prepares must be durable</text>
+  <text x="636" y="465" class="detail">before the Decision Cell</text>
+  <text x="636" y="486" class="detail">commits the rename.</text>
+  <text x="918" y="418" class="name">Install committed values</text>
+  <text x="918" y="444" class="detail">Participants install the</text>
+  <text x="918" y="465" class="detail">canonical row and both</text>
+  <text x="918" y="486" class="detail">name claims.</text>
+  <text x="56" y="550" class="detail">The durable decision exposes beta as canonical and alpha as an alias, even before installation finishes.</text>
 
   <rect x="36" y="598" width="1128" height="387" rx="12" class="panel"/>
-  <text x="56" y="627" class="region">RECOVERY AFTER THE METADATA OWNER DIES</text>
+  <text x="56" y="627" class="region">RECOVERY AFTER PARTICIPANT OWNER LOSS</text>
   <rect x="359" y="648" width="482" height="76" rx="10" class="metadata"/>
-  <text x="600" y="678" class="name" text-anchor="middle">Cellar restores the metadata partition</text>
-  <text x="600" y="701" class="detail" text-anchor="middle">The replacement owner reads the recovered rename decision</text>
+  <text x="600" y="678" class="name" text-anchor="middle">Cellar restores the prepared state</text>
+  <text x="600" y="701" class="detail" text-anchor="middle">The participant alarm reads the exact decision</text>
   <path d="M600 724V750H316V773" class="arrow before"/>
   <path d="M600 750H883V773" class="arrow after"/>
   <rect x="55" y="773" width="523" height="145" rx="10" class="recovery"/>
   <rect x="622" y="773" width="523" height="145" rx="10" class="metadata"/>
   <text x="75" y="804" class="name">Crash before durable commit</text>
   <text x="75" y="833" class="detail">Alpha stays canonical. Beta keeps its previous mapping.</text>
-  <text x="75" y="858" class="detail">Resume the intent after checking current authority.</text>
-  <text x="75" y="883" class="detail">On abort, fence the operation before releasing beta.</text>
+  <text x="75" y="858" class="detail">The Decision Cell aborts an unfinished transaction at expiry.</text>
+  <text x="75" y="883" class="detail">The participant releases the exact preparation after abort.</text>
   <text x="642" y="804" class="name">Crash after durable commit</text>
   <text x="642" y="833" class="detail">Beta resolves through the committed decision.</text>
   <text x="642" y="858" class="detail">Alpha redirects to beta after current access checks.</text>
-  <text x="642" y="883" class="detail">Replay unfinished updates to the route partitions.</text>
-  <text x="56" y="957" class="detail">If the decision is unavailable, a pending name lookup stays unresolved until Crab can read the recovered state.</text>
+  <text x="642" y="883" class="detail">The participant installs its committed values.</text>
+  <text x="56" y="957" class="detail">A create also claims its storage prefix before Git initialization. Parent and child prefixes share an authority.</text>
 </svg>

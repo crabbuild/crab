@@ -67,7 +67,11 @@ partition commits can proceed concurrently.
 [Metadata edit](../src/catalog/description.rs),
 [HTTP handler](../src/api/repository_metadata/mod.rs)
 
+![Two description edits commit in separate UUID partitions. Each partition checks its own generation.](../../../diagram/crab-server/catalog-concurrent-writes.svg)
+
 ### Atomic rename, prefix ownership, and grants
+
+![A rename prepares its name claims and UUID row, then becomes visible at the Decision Cell. Participant alarms resolve prepared changes after owner loss.](../../../diagram/crab-server/catalog-cellar-partitions.svg)
 
 A rename stages the canonical row and the affected name claims. The old
 address becomes an alias for the same UUID. Claiming an address already used
@@ -120,17 +124,18 @@ historical copies in object storage.
 
 #### End-to-end read and write path
 
-![Any of ten Crab nodes can receive a request. In the example, Node 2 reads the route and metadata partitions and Cellar forwards the repository request to Node 7, the Repository Cell owner. Node 7 checks access, executes the operation, and returns the response through Node 2. The lower panels show pull request and organization project workflows.](../../../diagram/crab-server/catalog-cellar-request-path.svg)
+![Any of ten Crab nodes can receive a request. The catalog resolves the name and UUID. Node 2 forwards the request to Node 7, the Repository Cell owner, over private mTLS. Node 7 checks access, executes the operation, and returns the response through Node 2. The lower panels show pull request and organization project workflows.](../../../diagram/crab-server/catalog-cellar-request-path.svg)
 
-**Proposed fleet routing.** Every Crab node can accept public requests. Cellar's
+Every Crab node can accept public requests. Cellar's
 lease for `Repository(UUID)` selects the Crab node that executes that
 repository's reads and writes. Catalog route and metadata partitions have their
 own Cellar owners. The catalog stores the repository's identity, placement, and
 grants. Cellar resolves live node ownership from the repository UUID.
 
 1. **Accept and resolve.** The ingress node authenticates the client and
-   checks the public protocol boundary. For a named route it reads the route
-   partition by normalized `owner/name`, then the metadata partition by UUID.
+   checks the public protocol boundary. It uses the materialized catalog view
+   for warm routes. Name and alias resolution reads the name partition by
+   normalized `owner/name` and checks repository metadata by UUID.
    The resolved request carries the stable UUID and the relevant name and
    ownership versions. Browser mutations retain their expected repository UUID.
    [HTTP admission](../src/server/http/boundary.rs), [Repository Cell address](../src/cells/address.rs)
@@ -139,9 +144,9 @@ grants. Cellar resolves live node ownership from the repository UUID.
    when it owns the Cell or forwards over private mTLS to the owner node. The
    private dispatch binds the authenticated principal and operation to the
    target UUID. The owner checks that binding, its live Cell authority, and
-   current credential and access policy before executing. A forwarded request
-   enters the owner handler directly, so it cannot loop through public
-   routing. [Grant composition](../src/app.rs), [Pinned Cellar dispatch](https://github.com/crabbuild/cellar/blob/db71523cbd22ad5c71d09dce97029b07d90abcef/crates/cellar/runtime/cells/dispatch.rs)
+   current credential and access policy before executing. Private dispatch
+   re-enters the same admission boundary and accepts a forwarded request only
+   on the owner. [Grant composition](../src/app.rs), [Pinned Cellar dispatch](https://github.com/crabbuild/cellar/blob/db71523cbd22ad5c71d09dce97029b07d90abcef/crates/cellar/runtime/cells/dispatch.rs)
 3. **Execute and relay.** The repository owner runs the scoped Crab handlers
    for collaboration, browser reads, Git, LFS, and the repository-specific
    S3 API. It uses the Repository Cell for collaboration transactions and the

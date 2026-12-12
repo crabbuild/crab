@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" role="img" aria-labelledby="title description">
+  <title id="title">Concurrent catalog writes in Cellar</title>
+  <desc id="description">Crab handles two description edits for repositories that hash to different UUID partitions. Each request checks access against its captured catalog state, stages the changed pages, and commits only if its own partition generation still matches. Both commits can succeed independently. If two writes share a partition, Crab can retry a rejected generation check after refreshing access and retaining the submitted field version.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .title { fill: #f8fafc; font-size: 27px; font-weight: 700; }
+      .subtitle { fill: #b5c3d6; font-size: 16px; }
+      .name { fill: #f8fafc; font-size: 17px; font-weight: 700; }
+      .detail, .edge { fill: #d0daea; font-size: 15px; }
+      .edge { font-weight: 500; }
+      .life { fill: none; stroke: #52647e; stroke-width: 1; stroke-dasharray: 5 6; }
+      .arrow { fill: none; stroke-width: 1.7; }
+      .request { stroke: #22d3ee; marker-end: url(#cyan); }
+      .accepted { stroke: #34d399; marker-end: url(#green); stroke-dasharray: 7 5; }
+      .crab { fill: #102c3b; stroke: #22d3ee; }
+      .partition { fill: #102e2e; stroke: #34d399; }
+    </style>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#1a2940" stroke-width=".6"/>
+    </pattern>
+    <marker id="cyan" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#22d3ee"/></marker>
+    <marker id="green" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#34d399"/></marker>
+  </defs>
+
+  <rect width="1200" height="540" rx="18" fill="#0f172a"/>
+  <rect width="1200" height="540" rx="18" fill="url(#grid)"/>
+  <text x="36" y="48" class="title">Concurrent catalog writes in Cellar</text>
+  <text x="36" y="75" class="subtitle">Two description edits can commit independently when their repository UUIDs map to different partitions.</text>
+
+  <rect x="36" y="105" width="545" height="287" rx="12" fill="#101b2e" stroke="#31425c"/>
+  <rect x="619" y="105" width="545" height="287" rx="12" fill="#101b2e" stroke="#31425c"/>
+  <path d="M155 195V367 M462 195V367 M738 195V367 M1045 195V367" class="life"/>
+  <rect x="54" y="128" width="202" height="67" rx="10" class="crab"/>
+  <rect x="361" y="128" width="202" height="67" rx="10" class="partition"/>
+  <rect x="637" y="128" width="202" height="67" rx="10" class="crab"/>
+  <rect x="944" y="128" width="202" height="67" rx="10" class="partition"/>
+  <g text-anchor="middle">
+    <text x="155" y="155" class="name">Crab Server A</text>
+    <text x="155" y="179" class="detail">Edit alpha</text>
+    <text x="462" y="155" class="name">UUID partition A</text>
+    <text x="462" y="179" class="detail">Generation 17</text>
+    <text x="738" y="155" class="name">Crab Server B</text>
+    <text x="738" y="179" class="detail">Edit beta</text>
+    <text x="1045" y="155" class="name">UUID partition B</text>
+    <text x="1045" y="179" class="detail">Generation 42</text>
+
+    <path d="M162 246H455" class="arrow request"/>
+    <path d="M745 246H1038" class="arrow request"/>
+    <text x="308" y="235" class="edge">Stage alpha’s changed pages</text>
+    <text x="891" y="235" class="edge">Stage beta’s changed pages</text>
+    <path d="M162 294H455" class="arrow request"/>
+    <path d="M745 294H1038" class="arrow request"/>
+    <text x="308" y="283" class="edge">Commit if generation is 17</text>
+    <text x="891" y="283" class="edge">Commit if generation is 42</text>
+    <path d="M455 346H162" class="arrow accepted"/>
+    <path d="M1038 346H745" class="arrow accepted"/>
+    <text x="308" y="335" class="edge">Accepted at generation 18</text>
+    <text x="891" y="335" class="edge">Accepted at generation 43</text>
+  </g>
+
+  <rect x="36" y="418" width="1128" height="94" rx="10" fill="#17243a" stroke="#344660"/>
+  <text x="56" y="449" class="name">If two writes share a partition</text>
+  <text x="56" y="474" class="detail">Crab refreshes authorization before retrying a rejected generation check and keeps the submitted field version.</text>
+  <text x="56" y="496" class="detail">An outdated field version or exhausted retry budget returns HTTP 409.</text>
+</svg>
