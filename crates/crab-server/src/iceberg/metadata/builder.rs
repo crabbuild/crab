@@ -1,6 +1,6 @@
 //! Applies table updates the way Iceberg Java's metadata builder does.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 use uuid::Uuid;
@@ -611,6 +611,32 @@ impl Builder {
             ));
         }
         Ok(())
+    }
+}
+
+impl TableMetadata {
+    pub(in crate::iceberg) fn partition_ids(
+        &self,
+    ) -> Result<BTreeMap<i32, BTreeSet<i32>>, CatalogError> {
+        let mut specs = BTreeMap::new();
+        for spec in &self.partition_specs {
+            let spec_id = id_of(spec, "spec-id")
+                .filter(|id| *id >= 0)
+                .ok_or_else(|| invalid("Invalid Iceberg partition spec ID"))?;
+            let mut ids = BTreeSet::new();
+            for field in fields(spec)? {
+                let id = id_of(field, "field-id")
+                    .filter(|id| *id >= 0)
+                    .ok_or_else(|| invalid("Invalid Iceberg partition field ID"))?;
+                if !ids.insert(id) {
+                    return Err(invalid("Duplicate Iceberg partition field ID"));
+                }
+            }
+            if specs.insert(spec_id, ids).is_some() {
+                return Err(invalid("Duplicate Iceberg partition spec ID"));
+            }
+        }
+        Ok(specs)
     }
 }
 

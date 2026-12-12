@@ -601,17 +601,22 @@ supplies access to referenced tables.
   Deleted manifest entries do not add files to a snapshot's reachability.
   Each v3 deletion vector must target a live data file in the same snapshot.
   Two live vectors cannot target the same file there, even across manifests.
-  Successive snapshots can replace a vector. Publication checks its partition
-  spec and tuple, inherited sequence, byte range, checksum, bitmap ordering,
-  cardinality and positions against the target's declared record count.
+  Successive snapshots can replace a vector. Within a snapshot, vector
+  ranges in a shared Puffin file must be disjoint. Publication checks
+  partition spec and tuple, inherited sequence, byte range, checksum,
+  bitmap ordering, cardinality and positions against the target record
+  count. Crab compares partition values by Iceberg field ID so Avro name
+  escaping cannot change applicability. V3 manifests must reference a known
+  partition spec and their partition field IDs must match that spec, even
+  when the decoded manifest comes from the dependency index.
   A vector is limited to 32 MiB. Lineage snapshots must allocate space for
   inherited rows, with non-overlapping file and manifest ranges. Publication
   rejects new position delete files with file sequences at or beyond the
   earliest retained lineage snapshot. Upgraded tables can retain older
   position deletes. Expired history limits proof of the original upgrade date.
 - **Physical file checks.** For v3, including retained v2 snapshots, Crab
-  checks each distinct live data or non-vector delete file once against
-  the strictest retained declaration. Parquet footer, row group totals and
+  checks each live data and non-vector delete file against its declarations
+  across retained snapshots. Parquet footer, row group totals and
   scalar column counts must agree with the manifest. Crab rejects external
   column chunks and invalid ranges. It reads a 64 KiB tail, the file magic,
   any missing footer bytes and the two stored lineage columns by Iceberg
@@ -619,13 +624,26 @@ supplies access to referenced tables.
   nonnegative and below the snapshot allocation ceiling. Update sequences
   must be nonnegative and no later than the file sequence. Missing and null
   values inherit as specified by [Iceberg](https://iceberg.apache.org/spec/#row-lineage).
-  Checking these bounds cannot prove uniqueness across all live rows or
-  the preservation of individual identities during a rewrite.
   The Parquet footer and each compressed or declared uncompressed lineage
   chunk have a 32 MiB limit. Avro files have 32 MiB stored and decoded
   limits and a 100,000-record limit. Unsupported physical formats including
   ORC and unreadable encrypted files prevent v3 publication. Check existing
   files before upgrading. V2 tables keep the storage inventory checks.
+- **Live row identity.** For each snapshot with a lineage allocation, Crab
+  assigns inherited file IDs in manifest entry order. Missing or null IDs
+  use the file base plus the physical row position, including across
+  Parquet row groups. Each stored ID replaces the inherited ID at that
+  position. A deletion vector removes the position from both checks.
+  Duplicate live IDs within or across files reject publication. Older
+  position and equality deletes alone never authorize reusing an ID.
+  This proves uniqueness under the vector mask. Preserving the identity
+  of a specific logical row through a rewrite still needs engine evidence.
+  Unchanged file and vector pairs reuse their results within a table walk.
+  A changed vector requires a fresh mask and a rescan of any stored IDs.
+  Inherited ranges stay compact. The verifier estimates bitmap storage
+  from Roaring containers with a 128 MiB budget for retained summaries,
+  discards inactive summaries under pressure and rejects an oversized live
+  set. Concurrent reads and the temporary union need additional memory.
 - **Dependency index.** The receive observer reads each distinct manifest
   once per table validation. A disposable SQLite index in the server Cell
   data directory caches decoded summaries by source digest, parser version

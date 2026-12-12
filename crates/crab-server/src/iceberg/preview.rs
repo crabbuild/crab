@@ -230,7 +230,7 @@ fn projection(
 
 fn positions(bytes: &[u8], cardinality: u64) -> Option<roaring::RoaringBitmap> {
     let mut positions = roaring::RoaringBitmap::new();
-    decode_vector(bytes, cardinality, u64::from(MAX_ROWS), |bitmap| {
+    decode_vector(bytes, cardinality, u64::from(MAX_ROWS), |_, bitmap| {
         positions = bitmap
     })?;
     Some(positions)
@@ -242,7 +242,7 @@ pub(super) fn decode_vector(
     bytes: &[u8],
     cardinality: u64,
     rows: u64,
-    mut visit: impl FnMut(roaring::RoaringBitmap),
+    mut visit: impl FnMut(u32, roaring::RoaringBitmap),
 ) -> Option<()> {
     let (length, rest) = bytes.split_at_checked(4)?;
     let length = u32::from_be_bytes(length.try_into().ok()?) as usize;
@@ -270,7 +270,7 @@ pub(super) fn decode_vector(
         if last >= rows || total > cardinality {
             return None;
         }
-        visit(decoded);
+        visit(high, decoded);
     }
     (bitmap.is_empty() && total == cardinality).then_some(())
 }
@@ -299,8 +299,8 @@ mod tests {
             [0, 1, 70_000]
         );
         assert!(positions(&blob, 2).is_none());
-        assert!(super::decode_vector(&blob, 3, 70_000, |_| {}).is_none());
-        assert!(super::decode_vector(&blob, 3, 70_001, |_| {}).is_some());
+        assert!(super::decode_vector(&blob, 3, 70_000, |_, _| {}).is_none());
+        assert!(super::decode_vector(&blob, 3, 70_001, |_, _| {}).is_some());
         let mut corrupt = blob;
         corrupt[9] ^= 1;
         assert!(positions(&corrupt, 3).is_none());

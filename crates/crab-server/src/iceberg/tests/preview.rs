@@ -182,6 +182,19 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
     let manifest = format!("{root}/metadata/data.avro");
     let entries = manifest_bytes(&[(&data, 1, 0, parquet.len() as i64)]);
     let data_entry = (manifest.as_str(), entries.len() as i64, 0);
+    // The replacement sorts before the original but is second in the
+    // manifest. Its stored ID collides with the first file's inherited ID.
+    let updated = format!("{root}/data/0.parquet");
+    let updated_bytes = parquet_columns(
+        "message table { REQUIRED INT64 id = 1; REQUIRED INT64 _row_id = 2147483540; }",
+        &[&[18], &[0]],
+    );
+    let moved = format!("{root}/metadata/moved.avro");
+    let moved_bytes = manifest_bytes(&[
+        (&data, 1, 0, parquet.len() as i64),
+        (&updated, 1, 0, updated_bytes.len() as i64),
+    ]);
+    let moved_entry = (moved.as_str(), moved_bytes.len() as i64, 0);
     let mut blob = vec![0xd1, 0xd3, 0x39, 0x64];
     blob.extend_from_slice(&1_u64.to_le_bytes());
     blob.extend_from_slice(&0_u32.to_le_bytes());
@@ -196,6 +209,9 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
     puffin.extend_from_slice(&crc.sum().to_be_bytes());
     let deletes = format!("{root}/data/deletes.puffin");
     let vector = vector_manifest(&data, &deletes, puffin.len() as i64);
+    let aliased = vector_manifest(&updated, &deletes, puffin.len() as i64);
+    let alias_path = format!("{root}/metadata/alias.avro");
+    let alias_entry = (alias_path.as_str(), aliased.len() as i64, 1);
     let corrupt = format!("{root}/data/corrupt.puffin");
     let mut damaged = puffin.clone();
     damaged[10] ^= 1;
@@ -207,6 +223,9 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
     let dv = (first.as_str(), vector.len() as i64, 1);
     let duplicate = (second.as_str(), vector.len() as i64, 1);
     for (location, bytes) in [
+        (&updated, updated_bytes),
+        (&alias_path, aliased),
+        (&moved, moved_bytes),
         (&positions, parquet.clone()),
         (&position_path, position_files),
         (&data, parquet),
@@ -234,6 +253,13 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
         (8, vec![data_entry, dv], StatusCode::BAD_REQUEST),
         (9, vec![wrong_count], StatusCode::BAD_REQUEST),
         (10, vec![new_delete], StatusCode::BAD_REQUEST),
+        (11, vec![moved_entry], StatusCode::BAD_REQUEST),
+        (14, vec![moved_entry], StatusCode::BAD_REQUEST),
+        (
+            15,
+            vec![moved_entry, dv, alias_entry],
+            StatusCode::BAD_REQUEST,
+        ),
         (4, vec![data_entry, dv], StatusCode::OK),
         (5, vec![data_entry, duplicate], StatusCode::OK),
     ] {
@@ -255,6 +281,7 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
                 &manifests,
                 !matches!(id, 1 | 7),
                 if id == 10 { id } else { 1 },
+                i32::from(id == 14),
             ),
             &key,
         ))
@@ -264,7 +291,11 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
             let snapshot = &mut change["updates"][0]["snapshot"];
             // The first v3 snapshot assigns row IDs to the reused v2 manifest.
             snapshot["first-row-id"] = json!(i64::from(id == 5));
-            snapshot["added-rows"] = json!(i64::from(!matches!(id, 5 | 8)));
+            snapshot["added-rows"] = json!(match id {
+                5 | 8 => 0,
+                11 | 15 => 2,
+                _ => 1,
+            });
             snapshot["summary"]["operation"] = json!("delete");
             if id != 5 {
                 change["updates"].as_array_mut().unwrap().insert(
@@ -294,6 +325,9 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
                         8 => "row allocation",
                         9 => "Parquet record count",
                         10 => "New v3 position deletes",
+                        11 => "Duplicate live Iceberg row ID",
+                        14 => "Unknown Iceberg partition spec ID",
+                        15 => "Overlapping deletion vector ranges",
                         _ => "deletion vector",
                     }),
                 "{answer}"
@@ -382,14 +416,61 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
             .count(),
         1
     );
+    // A deleted original can share its ID with its replacement. Removing
+    // that mask in the following snapshot would expose both rows again.
+    let mut head = restored["commit"].clone();
+    for (id, parent, manifests) in [(12, 1, vec![moved_entry, dv]), (13, 12, vec![moved_entry])] {
+        let mut change = append(&table, id, Some(parent));
+        let snapshot = &mut change["updates"][0]["snapshot"];
+        snapshot["first-row-id"] = json!(if id == 12 { 1 } else { 2 });
+        snapshot["added-rows"] = json!(i64::from(id == 12));
+        snapshot["summary"]["operation"] = json!("overwrite");
+        let url = snapshot["manifest-list"].as_str().unwrap().replacen(
+            "s3://",
+            &format!("{}/", s3.endpoint),
+            1,
+        );
+        let bytes = manifest_list(&manifests, true, 1, 0);
+        let (status, answer) = text(signed(&h, Method::PUT, &url, &bytes, &key)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let (status, answer) = call(
+            &h,
+            &key,
+            Method::POST,
+            &format!("{path}/events"),
+            Some(change),
+        )
+        .await;
+        let visible = h.json(browse, &alice).await;
+        if id == 12 {
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(visible["table"]["current_snapshot"], "12");
+            head = visible["commit"].clone();
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+            assert!(
+                answer["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Duplicate live Iceberg row ID"),
+                "{answer}"
+            );
+            assert_eq!(visible["commit"], head);
+        }
+    }
     h.close().await;
 }
 
 fn manifest_list_bytes(path: &str, size: i64, content: i32) -> Vec<u8> {
-    manifest_list(&[(path, size, content)], false, 1)
+    manifest_list(&[(path, size, content)], false, 1, 0)
 }
 
-fn manifest_list(entries: &[(&str, i64, i32)], lineage: bool, sequence: i64) -> Vec<u8> {
+fn manifest_list(
+    entries: &[(&str, i64, i32)],
+    lineage: bool,
+    sequence: i64,
+    spec_id: i32,
+) -> Vec<u8> {
     let schema = Schema::parse_str(
         r#"{
         "type":"record","name":"manifest_file","fields":[
@@ -410,7 +491,7 @@ fn manifest_list(entries: &[(&str, i64, i32)], lineage: bool, sequence: i64) -> 
                 ("manifest_path", Avro::String(path.to_owned())),
                 ("manifest_length", Avro::Long(size)),
                 ("content", Avro::Int(content)),
-                ("partition_spec_id", Avro::Int(0)),
+                ("partition_spec_id", Avro::Int(spec_id)),
                 ("sequence_number", Avro::Long(sequence)),
                 (
                     "first_row_id",
@@ -475,20 +556,26 @@ fn record<const N: usize>(fields: [(&str, Avro); N]) -> Avro {
 }
 
 fn parquet_rows(ids: &[i64]) -> Vec<u8> {
+    parquet_columns("message table { REQUIRED INT64 id = 1; }", &[ids])
+}
+
+fn parquet_columns(schema: &str, columns: &[&[i64]]) -> Vec<u8> {
     use parquet::{
         data_type::Int64Type, file::writer::SerializedFileWriter,
         schema::parser::parse_message_type,
     };
-    let schema = parse_message_type("message table { REQUIRED INT64 id = 1; }").unwrap();
+    let schema = parse_message_type(schema).unwrap();
     let mut writer =
         SerializedFileWriter::new(Vec::new(), Arc::new(schema), Default::default()).unwrap();
     let mut group = writer.next_row_group().unwrap();
-    let mut column = group.next_column().unwrap().unwrap();
-    column
-        .typed::<Int64Type>()
-        .write_batch(ids, None, None)
-        .unwrap();
-    column.close().unwrap();
+    for values in columns {
+        let mut column = group.next_column().unwrap().unwrap();
+        column
+            .typed::<Int64Type>()
+            .write_batch(values, None, None)
+            .unwrap();
+        column.close().unwrap();
+    }
     group.close().unwrap();
     writer.into_inner().unwrap()
 }

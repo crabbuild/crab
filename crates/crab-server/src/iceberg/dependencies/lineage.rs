@@ -1,0 +1,340 @@
+//! Resolve stored and inherited IDs with the delete mask of the owning snapshot.
+
+use std::{collections::BTreeMap, sync::Arc};
+
+use crab_metadata::iceberg_avro::ParseResult;
+use crab_storage::{Store, StoreLayout};
+use futures_util::{StreamExt, TryStreamExt, stream};
+use roaring::RoaringTreemap;
+use uuid::Uuid;
+
+use super::{super::preview, CatalogError, MAX_AVRO_BYTES, Vector, invalid, key, physical};
+
+pub(super) struct File {
+    pub claim: physical::Claim,
+    pub first: Option<u64>,
+    pub vector: Option<Vector>,
+}
+
+#[derive(Default, Debug)]
+pub(super) struct Rows {
+    // A deleted or explicitly identified position cannot inherit its ID.
+    masked: RoaringTreemap,
+    stored: RoaringTreemap,
+    maximum: Option<u64>,
+    recorded: u64,
+}
+
+impl Rows {
+    pub(super) fn record(&mut self, position: u64, id: u64) -> ParseResult<()> {
+        self.maximum = Some(self.maximum.map_or(id, |max| max.max(id)));
+        if self.masked.insert(position) && !self.stored.insert(id) {
+            return Err("Duplicate live Iceberg row ID in one file".into());
+        }
+        // Bound sparse inputs as well as dense columns. A different high
+        // word for every value costs much more than a sequential rewrite.
+        self.recorded += 1;
+        if self.recorded.is_multiple_of(65536) && self.weight() > LIMIT {
+            return Err("Iceberg lineage bitmap budget exceeded".into());
+        }
+        Ok(())
+    }
+
+    fn weight(&self) -> u64 {
+        [&self.masked, &self.stored]
+            .into_iter()
+            .flat_map(|map| map.bitmaps())
+            .map(|(_, bitmap)| {
+                let s = bitmap.statistics();
+                128 + u64::from(s.n_containers) * 64
+                    + s.n_bytes_array_containers
+                    + s.n_bytes_run_containers
+                    + s.n_bytes_bitset_containers
+            })
+            .sum()
+    }
+}
+
+const LIMIT: u64 = 128 << 20;
+
+#[derive(Default)]
+pub(super) struct Verifier {
+    files: BTreeMap<String, Verified>,
+    weight: u64,
+}
+
+struct Verified {
+    claim: physical::Claim,
+    result: Option<(Option<Vector>, Arc<Rows>)>,
+    weight: u64,
+}
+
+impl Verifier {
+    pub(super) fn read_whole(&self, location: &str) -> bool {
+        self.files
+            .get(location)
+            .is_some_and(|file| file.claim.read_whole())
+    }
+
+    pub(super) async fn check(
+        &mut self,
+        repository: Uuid,
+        layout: &StoreLayout<Store>,
+        root: &str,
+        live: BTreeMap<String, File>,
+        upper: i64,
+    ) -> Result<(), CatalogError> {
+        let mut pending = Vec::new();
+        for (location, file) in &live {
+            let mut read_data = true;
+            if let Some(previous) = self.files.get(location) {
+                if previous.claim != file.claim {
+                    return Err(invalid(location, "Conflicting physical file metadata"));
+                }
+                // The identical data bytes can expose different live IDs
+                // after MERGE replaces (or rollback removes) the vector.
+                if let Some((vector, rows)) = &previous.result {
+                    if rows.maximum.is_some_and(|id| id >= upper as u64) {
+                        return Err(invalid(
+                            location,
+                            "Parquet or Avro row ID exceeds snapshot allocation",
+                        ));
+                    }
+                    if vector == &file.vector {
+                        continue;
+                    }
+                    // Without physical IDs only the new delete mask changes.
+                    read_data = rows.maximum.is_some();
+                }
+            }
+            pending.push((location.clone(), file.claim, file.vector.clone(), read_data));
+        }
+
+        let mut reads = stream::iter(pending)
+            .map(|(location, claim, vector, read_data)| async move {
+                let path = key(repository, layout, root, &location)?;
+                let mut rows = Rows::default();
+                if let Some(vector) = &vector {
+                    if vector.size() > MAX_AVRO_BYTES {
+                        return Err(invalid(&vector.location, "Deletion vector exceeds 32 MiB"));
+                    }
+                    let bytes = vector.read(repository, layout, root).await?;
+                    let cardinality = vector.cardinality;
+                    rows.masked = tokio::task::spawn_blocking(move || {
+                        let mut masks = Vec::new();
+                        preview::decode_vector(&bytes, cardinality, claim.rows, |high, bitmap| {
+                            masks.push((high, bitmap))
+                        })?;
+                        Some(RoaringTreemap::from_bitmaps(masks))
+                    })
+                    .await
+                    .map_err(|_| CatalogError::Internal("Deletion vector reader failed".into()))?
+                    .ok_or_else(|| {
+                        invalid(
+                            &vector.location,
+                            "Corrupt deletion vector or position outside the data file",
+                        )
+                    })?;
+                }
+                if read_data {
+                    rows = physical::verify(layout.store(), &path, &location, claim, upper, rows)
+                        .await?;
+                }
+                let weight = rows.weight();
+                Ok((
+                    location,
+                    Verified {
+                        claim,
+                        result: Some((vector, Arc::new(rows))),
+                        weight,
+                    },
+                ))
+            })
+            .buffer_unordered(4);
+        while let Some((location, checked)) = reads.try_next().await? {
+            self.weight += checked.weight;
+            if let Some(previous) = self.files.insert(location, checked) {
+                self.weight -= previous.weight;
+            }
+            if self.weight > LIMIT {
+                // Old snapshots are already proven. Re-read their files if
+                // needed again instead of charging the entire history.
+                for (location, file) in &mut self.files {
+                    if file.weight != 0 && !live.contains_key(location) {
+                        file.result = None;
+                        self.weight -= file.weight;
+                        file.weight = 0;
+                    }
+                }
+                if self.weight > LIMIT {
+                    return Err(CatalogError::BadRequest(
+                        "Iceberg lineage bitmap budget exceeded".into(),
+                    ));
+                }
+            }
+        }
+        let mut ranges = Vec::new();
+        let mut has_stored = false;
+        for (location, file) in live {
+            if let Some(first) = file.first {
+                let Some((_, rows)) = self
+                    .files
+                    .get(&location)
+                    .and_then(|item| item.result.as_ref())
+                else {
+                    return Err(invalid(&location, "Unverified Iceberg row IDs"));
+                };
+                has_stored |= !rows.stored.is_empty();
+                ranges.push((first, file.claim.rows, Arc::clone(rows)));
+            }
+        }
+        if has_stored {
+            tokio::task::spawn_blocking(move || unique(ranges))
+                .await
+                .map_err(|_| {
+                    CatalogError::Internal("Iceberg lineage verification failed".into())
+                })??;
+        }
+        Ok(())
+    }
+}
+
+// Allocation ranges are already disjoint. Only explicit IDs can introduce
+// duplicates. Walk them once against the sorted ranges, without enumerating
+// the positions of an append-only file.
+fn unique(mut ranges: Vec<(u64, u64, Arc<Rows>)>) -> Result<(), CatalogError> {
+    let duplicate = || CatalogError::BadRequest("Duplicate live Iceberg row ID in snapshot".into());
+    let mut stored = RoaringTreemap::new();
+    for (_, _, rows) in &ranges {
+        if rows.stored.is_empty() {
+            continue;
+        }
+        if !rows.stored.is_disjoint(&stored) {
+            return Err(duplicate());
+        }
+        stored |= &rows.stored;
+    }
+    ranges.sort_unstable_by_key(|(first, _, _)| *first);
+    let mut ranges = ranges.into_iter().peekable();
+    for id in stored {
+        while let Some((first, count, rows)) = ranges.peek() {
+            if id < *first {
+                break;
+            }
+            let pos = id - first;
+            if pos < *count {
+                if !rows.masked.contains(pos) {
+                    return Err(duplicate());
+                }
+                break;
+            }
+            ranges.next();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compressed_check_matches_enumerating_live_rows() {
+        // Four rows across two files. Each position inherits or carries
+        // one of four explicit IDs and may independently be deleted.
+        for encoded in 0..625 {
+            for deletes in 0..16 {
+                let mut choices = encoded;
+                let mut ids = std::collections::BTreeSet::new();
+                let mut expected = true;
+                let mut actual = true;
+                let mut files = Vec::new();
+                for base in [0_u64, 2] {
+                    let mut file = Rows::default();
+                    for pos in 0..2 {
+                        let choice = choices % 5;
+                        choices /= 5;
+                        let id = (choice != 4).then_some(choice);
+                        if deletes & (1 << (base + pos)) != 0 {
+                            file.masked.insert(pos);
+                        } else {
+                            expected &= ids.insert(id.unwrap_or(base + pos));
+                        }
+                        if let Some(id) = id {
+                            actual &= file.record(pos, id).is_ok();
+                        }
+                    }
+                    files.push((base, 2, Arc::new(file)));
+                }
+                files.reverse();
+                actual &= unique(files).is_ok();
+                assert_eq!(actual, expected, "ids={encoded} deleted={deletes}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn deletion_mask_uses_absolute_positions_across_row_groups_batches_and_nulls() {
+        use object_store::{memory::InMemory, path::Path};
+        use parquet::{
+            data_type::Int64Type, file::writer::SerializedFileWriter,
+            schema::parser::parse_message_type,
+        };
+        let schema = parse_message_type("message t { OPTIONAL INT64 a = 2147483540; }").unwrap();
+        let mut writer =
+            SerializedFileWriter::new(Vec::new(), Arc::new(schema), Default::default()).unwrap();
+        for nulls in [0, 8193] {
+            let mut group = writer.next_row_group().unwrap();
+            let mut column = group.next_column().unwrap().unwrap();
+            let mut levels = vec![0; nulls];
+            levels.push(1);
+            column
+                .typed::<Int64Type>()
+                .write_batch(&[0], Some(&levels), None)
+                .unwrap();
+            column.close().unwrap();
+            group.close().unwrap();
+        }
+        let bytes = writer.into_inner().unwrap();
+        let store = Store::new(Arc::new(InMemory::new()));
+        let path = Path::from("groups.parquet");
+        let claim = physical::Claim {
+            format: physical::Format::Parquet,
+            rows: 8195,
+            size: bytes.len() as u64,
+            file_sequence: 1,
+            content: 0,
+        };
+        store.put(&path, bytes.into()).await.unwrap();
+        for (position, valid) in [(8193, false), (8194, true), (0, true)] {
+            let mut rows = Rows::default();
+            rows.masked.insert(position);
+            let result = physical::verify(&store, &path, path.as_ref(), claim, 8195, rows).await;
+            assert_eq!(
+                result.is_ok(),
+                valid,
+                "deleted position {position}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_high_deleted_position_releases_only_its_own_inherited_id() {
+        let high = (1_u64 << 32) + 7;
+        let mut old = Rows::default();
+        old.masked.insert(high);
+        let old = Arc::new(old);
+        for (id, valid) in [(high, true), (7, false)] {
+            let mut replacement = Rows::default();
+            replacement.record(0, id).unwrap();
+            assert_eq!(
+                unique(vec![
+                    (0, high + 1, old.clone()),
+                    (high + 1, 1, Arc::new(replacement))
+                ])
+                .is_ok(),
+                valid
+            );
+        }
+    }
+}

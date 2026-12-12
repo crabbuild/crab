@@ -19,7 +19,7 @@ use parquet::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{CatalogError, invalid, load_error};
+use super::{CatalogError, invalid, lineage::Rows, load_error};
 
 const ROW_ID: i32 = 2147483540;
 const UPDATED: i32 = 2147483539;
@@ -52,6 +52,7 @@ struct Chunk {
     range: Range<u64>,
     rows: usize,
     maximum: i64,
+    row_offset: Option<u64>,
 }
 
 pub(super) async fn verify(
@@ -60,7 +61,8 @@ pub(super) async fn verify(
     location: &str,
     claim: Claim,
     upper: i64,
-) -> Result<(), CatalogError> {
+    mut lineage: Rows,
+) -> Result<Rows, CatalogError> {
     let read = |range: Range<u64>| async move {
         let len = range.end - range.start;
         let bytes = if range == (0..claim.size) {
@@ -85,8 +87,10 @@ pub(super) async fn verify(
         return decode(location, move || {
             let mut rows = 0;
             iceberg_avro::visit_with_schema(&bytes, LIMIT as usize, |schema, value| {
-                if claim.content == 0 {
-                    validate_avro_row(schema, value, upper, claim.file_sequence)?;
+                if claim.content == 0
+                    && let Some(id) = validate_avro_row(schema, value, upper, claim.file_sequence)?
+                {
+                    lineage.record(rows, id)?;
                 }
                 rows += 1;
                 Ok(())
@@ -94,7 +98,7 @@ pub(super) async fn verify(
             if rows != claim.rows {
                 return Err("Avro record count differs from manifest".into());
             }
-            Ok(())
+            Ok(lineage)
         })
         .await;
     }
@@ -133,12 +137,18 @@ pub(super) async fn verify(
         } else {
             read(chunk.range.clone()).await?
         };
-        decode(location, move || validate_column(bytes, chunk)).await?;
+        lineage = decode(location, move || validate_column(bytes, chunk, lineage)).await?;
     }
-    Ok(())
+    Ok(lineage)
 }
 
-fn validate_avro_row(schema: &Schema, row: Value, upper: i64, sequence: i64) -> ParseResult<()> {
+fn validate_avro_row(
+    schema: &Schema,
+    row: Value,
+    upper: i64,
+    sequence: i64,
+) -> ParseResult<Option<u64>> {
+    let mut row_id = None;
     let (Schema::Record(record), Value::Record(values)) = (schema, row) else {
         return Err("Expected an Iceberg Avro record".into());
     };
@@ -165,11 +175,15 @@ fn validate_avro_row(schema: &Schema, row: Value, upper: i64, sequence: i64) -> 
         };
         match value {
             Value::Null => {}
-            Value::Long(v) if (0..=maximum).contains(&v) => {}
+            Value::Long(v) if (0..=maximum).contains(&v) => {
+                if index == 0 {
+                    row_id = Some(v as u64);
+                }
+            }
             _ => return Err("Invalid Avro lineage value".into()),
         }
     }
-    Ok(())
+    Ok(row_id)
 }
 
 async fn decode<T: Send + 'static>(
@@ -250,6 +264,7 @@ fn inspect(footer: &[u8], offset: u64, claim: Claim, upper: i64) -> ParseResult<
                 range: start..end,
                 rows: usize::try_from(count)?,
                 maximum,
+                row_offset: (index == 0).then_some(rows - count),
             });
         }
     }
@@ -259,7 +274,7 @@ fn inspect(footer: &[u8], offset: u64, claim: Claim, upper: i64) -> ParseResult<
     Ok(chunks)
 }
 
-fn validate_column(bytes: Bytes, chunk: Chunk) -> ParseResult<()> {
+fn validate_column(bytes: Bytes, chunk: Chunk, mut lineage: Rows) -> ParseResult<Rows> {
     let pages = SerializedPageReader::new(Arc::new(bytes), &chunk.column, chunk.rows, None)?;
     let mut reader =
         ColumnReaderImpl::<Int64Type>::new(chunk.column.column_descr_ptr(), Box::new(pages));
@@ -270,6 +285,7 @@ fn validate_column(bytes: Bytes, chunk: Chunk) -> ParseResult<()> {
         levels.clear();
         values.clear();
         let (rows, _, _) = reader.read_records(8192, Some(&mut levels), None, &mut values)?;
+        let offset = chunk.rows - remaining;
         remaining = remaining
             .checked_sub(rows)
             .ok_or("Excess Parquet lineage rows")?;
@@ -280,9 +296,28 @@ fn validate_column(bytes: Bytes, chunk: Chunk) -> ParseResult<()> {
         {
             return Err("Parquet lineage value exceeds row allocation or file sequence".into());
         }
+        if let Some(first) = chunk.row_offset {
+            // Definition levels retain null positions. Dense values alone
+            // would shift a stored ID onto the wrong deletion-vector bit.
+            let mut ids = values.iter();
+            for index in 0..rows {
+                if chunk.column.column_descr().max_def_level() > 0 {
+                    match levels.get(index) {
+                        Some(0) => continue,
+                        Some(1) => {}
+                        _ => return Err("Invalid Parquet lineage definition level".into()),
+                    }
+                }
+                let id = *ids.next().ok_or("Missing Parquet row ID")?;
+                lineage.record(first + (offset + index) as u64, id as u64)?;
+            }
+            if ids.next().is_some() {
+                return Err("Excess Parquet row IDs".into());
+            }
+        }
         if rows == 0 {
             return if remaining == 0 {
-                Ok(())
+                Ok(lineage)
             } else {
                 Err("Truncated Parquet lineage column".into())
             };
@@ -330,7 +365,7 @@ mod tests {
                 file_sequence,
                 content: 0,
             };
-            let result = verify(&store, &path, path.as_ref(), claim, upper).await;
+            let result = verify(&store, &path, path.as_ref(), claim, upper, Rows::default()).await;
             assert_eq!(
                 result.is_ok(),
                 valid,
@@ -382,7 +417,7 @@ mod tests {
             assert!(matches!(kind, StorageReadKind::Range));
             counted.fetch_add(1, Ordering::Relaxed);
         }));
-        verify(&store, &path, path.as_ref(), claim, 20_000)
+        verify(&store, &path, path.as_ref(), claim, 20_000, Rows::default())
             .await
             .unwrap();
         assert_eq!(reads.load(Ordering::Relaxed), 3);
@@ -425,7 +460,7 @@ mod tests {
                 content: 0,
             };
             store.put(&path, bytes.into()).await.unwrap();
-            let result = verify(&store, &path, path.as_ref(), claim, 2).await;
+            let result = verify(&store, &path, path.as_ref(), claim, 2, Rows::default()).await;
             assert_eq!(result.is_ok(), valid, "{id} {sequence}: {result:?}");
         }
     }
