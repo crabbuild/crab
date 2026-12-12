@@ -42,6 +42,8 @@ mod restoration;
 mod s3_clock;
 #[path = "tests/transfer.rs"]
 mod transfer;
+#[path = "tests/uploads.rs"]
+mod uploads;
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
@@ -136,7 +138,7 @@ async fn stripe_test_clock_collects_crab_invoice() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
-async fn expired_legacy_invoice_without_a_stripe_match_stays_on_hold() {
+async fn expired_draft_attempt_without_a_stripe_match_stays_on_hold() {
     let harness = restoration::billing_harness().await;
     let billing = harness.server.billing.as_ref().unwrap();
     let (organization, actor, _) = crate::tests::http::organizations::bootstrap(&harness).await;
@@ -172,9 +174,29 @@ async fn expired_legacy_invoice_without_a_stripe_match_stays_on_hold() {
         .unwrap();
     billing.certify_delivery_period().await.unwrap();
     billing.seal_ready_period().await.unwrap();
+    // A crash after durable intent but before dispatch leaves no Stripe
+    // invoice to find. Age that exact journal entry past the retry window.
+    billing
+        .stripe
+        .interrupt_next_post
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        billing.collect_next().await,
+        Err(super::Error::LostStripeReply)
+    ));
     let started = now() - 2 * 86_400;
-    query("UPDATE crab_billing_periods SET legacy_stripe_started_at=$3 WHERE organization=$1 AND period_start=$2")
-        .bind(organization).bind(period.start).bind(started).execute(&billing.pool).await.unwrap();
+    query(
+        "UPDATE crab_billing_invoice_operations SET started_at=to_timestamp($3::bigint)
+           WHERE organization=$1 AND period_start=$2 AND step='draft'",
+    )
+    .bind(organization)
+    .bind(period.start)
+    .bind(started)
+    .execute(&billing.pool)
+    .await
+    .unwrap();
+    query("UPDATE crab_billing_periods SET collection_retry_after=now() WHERE organization=$1 AND period_start=$2")
+        .bind(organization).bind(period.start).execute(&billing.pool).await.unwrap();
 
     let mut owner = billing.pool.begin().await.unwrap();
     query("SELECT 1 FROM crab_billing_periods WHERE organization=$1 AND period_start=$2 FOR NO KEY UPDATE")

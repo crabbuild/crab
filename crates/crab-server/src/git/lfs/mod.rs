@@ -686,8 +686,7 @@ pub(crate) async fn upload_object(
         let _permit = permit;
         let work = async {
             let directory = worker_server
-                .local_staging
-                .create(pointer.size, &cancel)
+                .stage_upload(&entry, pointer.size, &cancel)
                 .await?;
             let path = directory.path().join("lfs");
             let mut file = tokio::fs::File::create(&path).await?;

@@ -28,6 +28,36 @@ fn billing_collection_defaults_to_status() {
 }
 
 #[test]
+fn billing_upload_limits_require_both_positive_values_or_neither() {
+    let payer = uuid::Uuid::now_v7().to_string();
+    let base = [
+        "crab-server",
+        "--config",
+        "server.toml",
+        "billing",
+        "uploads",
+        "--organization",
+        &payer,
+    ];
+    assert!(Arguments::try_parse_from(base).is_ok());
+    for (args, valid) in [
+        (vec!["--max-concurrent", "1"], false),
+        (vec!["--staging-bytes", "10"], false),
+        (
+            vec!["--max-concurrent", "0", "--staging-bytes", "10"],
+            false,
+        ),
+        (vec!["--max-concurrent", "2", "--staging-bytes", "0"], false),
+        (vec!["--max-concurrent", "2", "--staging-bytes", "10"], true),
+    ] {
+        assert_eq!(
+            Arguments::try_parse_from(base.into_iter().chain(args)).is_ok(),
+            valid
+        );
+    }
+}
+
+#[test]
 fn billing_egress_inspects_or_sets_a_positive_rate() {
     let payer = uuid::Uuid::now_v7().to_string();
     let base = [

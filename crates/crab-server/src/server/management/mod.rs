@@ -75,6 +75,12 @@ pub(crate) fn router(server: Arc<Server>, peers: Router) -> Router {
             post(recover_invoice).layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
         .route(
+            "/internal/organizations/{organization}/billing/uploads",
+            get(upload_limits)
+                .put(set_upload_limits)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/internal/organizations/{organization}/billing/egress",
             get(egress_limit)
                 .put(set_egress_limit)
@@ -209,6 +215,35 @@ async fn set_collection_status(
 #[serde(deny_unknown_fields)]
 struct EgressLimit {
     bytes_per_second: i64,
+}
+
+async fn upload_limits(
+    State(server): State<Arc<Server>>,
+    axum::extract::Path(organization): axum::extract::Path<Uuid>,
+) -> crate::app::Result<Json<Option<crate::billing::uploads::Status>>> {
+    let billing = server.billing.as_ref().ok_or(crate::app::Error::NotFound)?;
+    billing
+        .upload_limits(organization)
+        .await
+        .map(Json)
+        .map_err(coverage_error)
+}
+
+async fn set_upload_limits(
+    State(server): State<Arc<Server>>,
+    axum::extract::Path(organization): axum::extract::Path<Uuid>,
+    Json(limits): Json<crate::billing::uploads::Limits>,
+) -> crate::app::Result<Json<crate::billing::uploads::Limits>> {
+    let _permit = admit(&server)?;
+    if limits.max_concurrent <= 0 || limits.staging_bytes <= 0 {
+        return Err(crate::app::Error::Invalid("Upload limits must be positive"));
+    }
+    let billing = server.billing.as_ref().ok_or(crate::app::Error::NotFound)?;
+    billing
+        .set_upload_limits(organization, &limits)
+        .await
+        .map_err(coverage_error)?;
+    Ok(Json(limits))
 }
 
 async fn egress_limit(

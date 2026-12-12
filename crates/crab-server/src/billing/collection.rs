@@ -15,7 +15,6 @@ struct Close {
     organization: Uuid,
     stripe_customer: String,
     stripe_invoice: Option<String>,
-    legacy_stripe_started_at: Option<i64>,
     usage: UsageRow,
 }
 
@@ -75,7 +74,7 @@ impl Billing {
             "SELECT p.organization, p.period_start, p.period_end, p.active_start, p.active_end,
                     p.stored_byte_seconds::text AS stored_byte_seconds, p.downloaded_bytes,
                     p.measured_through, COALESCE(p.stripe_invoice, op.stripe_draft) AS stripe_invoice,
-                    p.legacy_stripe_started_at, a.stripe_customer
+                    a.stripe_customer
              FROM crab_billing_periods p JOIN crab_billing_accounts a USING (organization)
              LEFT JOIN crab_billing_invoice_operations op ON op.organization=p.organization
                   AND op.period_start=p.period_start AND op.step='draft'
@@ -175,7 +174,7 @@ impl Billing {
             "SELECT p.organization, p.period_start, p.period_end, p.active_start, p.active_end,
                     p.stored_byte_seconds::text AS stored_byte_seconds, p.downloaded_bytes,
                     p.measured_through, COALESCE(p.stripe_invoice, op.stripe_draft) AS stripe_invoice,
-                    p.legacy_stripe_started_at, a.stripe_customer
+                    a.stripe_customer
              FROM crab_billing_periods p JOIN crab_billing_accounts a USING (organization)
              LEFT JOIN crab_billing_invoice_operations op ON op.organization=p.organization
                   AND op.period_start=p.period_start AND op.step='draft'
@@ -426,7 +425,7 @@ impl Close {
         .bind(self.usage.period_start)
         .bind(step)
         .bind(digest)
-        .bind(self.legacy_stripe_started_at.or(created))
+        .bind(created)
         .bind(draft_id)
         .bind(item_id)
         .bind(RECOVERY_SECONDS)
@@ -571,7 +570,6 @@ impl FromRow<'_, PgRow> for Close {
             organization: row.try_get("organization")?,
             stripe_customer: row.try_get("stripe_customer")?,
             stripe_invoice: row.try_get("stripe_invoice")?,
-            legacy_stripe_started_at: row.try_get("legacy_stripe_started_at")?,
             usage: UsageRow::from_row(row)?,
         })
     }

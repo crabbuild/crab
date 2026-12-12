@@ -20,6 +20,8 @@ pub(super) struct Stripe {
     account_verified: tokio::sync::OnceCell<()>,
     #[cfg(test)]
     lost_reply_key: std::sync::Mutex<Option<String>>,
+    #[cfg(test)]
+    pub(super) interrupt_next_post: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Deserialize)]
@@ -206,6 +208,8 @@ impl Stripe {
             account_verified: Default::default(),
             #[cfg(test)]
             lost_reply_key: Default::default(),
+            #[cfg(test)]
+            interrupt_next_post: Default::default(),
         })
     }
 
@@ -239,6 +243,13 @@ impl Stripe {
         form: &[(&str, &str)],
     ) -> Result<T, Error> {
         self.verify_account().await?;
+        #[cfg(test)]
+        if self
+            .interrupt_next_post
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Error::LostStripeReply);
+        }
         self.request(Method::POST, path, key, form).await
     }
 

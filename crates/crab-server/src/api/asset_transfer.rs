@@ -53,11 +53,14 @@ pub(super) fn staging_bytes(headers: &HeaderMap, maximum: u64) -> Result<u64, Er
 
 pub(super) async fn stage(
     server: &Server,
+    repository: &crate::repository::Repository,
     request: Request,
     staging_bytes: u64,
     cancel: &CancellationToken,
 ) -> Result<StagedUpload, Error> {
-    let directory = server.local_staging.create(staging_bytes, cancel).await?;
+    let directory = server
+        .stage_upload(repository, staging_bytes, cancel)
+        .await?;
     let path = directory.path().join("upload");
     let mut file = tokio::fs::File::create(&path).await?;
     let mut stream = request.into_body().into_data_stream();

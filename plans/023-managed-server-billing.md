@@ -127,8 +127,13 @@ checks the database service cutoff before sending, including after a wait.
 Only emitted payload reaches delivery checkpoints. Free exports share the
 rate without contributing to charges. Test accounts with no configured
 rate remain unshaped. See [outgoing traffic limits](../crates/crab-server/docs/billing.md#limit-outgoing-traffic-for-an-organization).
-Storage, staging and upload limits and a deployed multi-replica exercise
-remain open.
+[Shared upload limits](../crates/crab-server/docs/billing.md#limit-uploads-for-an-organization)
+bound active body reservations and concurrent uploads for Git receive,
+LFS, release assets, discussion attachments and catalog S3. Multipart
+parts retain their allocation between requests until provider cleanup.
+Reservations survive a worker crash until reviewed. Retained storage,
+generated publication scratch, provider lifecycle policies and deployed multi-replica
+qualification remain open.
 Delivery attempts carry the metered surface, version, and placement generation.
 Private management records the independent delivery-route audit for an exact
 payer and past service window. The worker freezes admission to that window
@@ -223,7 +228,7 @@ The Stripe sandbox fixture discards the reply after each of the five accepted
 mutations and replaces the worker between attempts. It ages each ambiguous
 journal entry and verifies that one invoice with the expected three lines
 reaches the owner's Billing page. A separate fixture verifies that an expired
-legacy attempt with no matching Stripe invoice stays on hold.
+journaled draft request with no matching Stripe invoice stays on hold.
 Private management can reconcile a finalized Stripe invoice or a held draft
 after a ledger restore. The command checks the restored payer's sealed period,
 the original Stripe invoice intent and exact lines before restoring the
@@ -722,6 +727,21 @@ and [HTTP body lifetime tests](../crates/crab-server/src/metrics/tests.rs#L51).
 The new release proof is an authenticated write and download in two organizations,
 verified independent storage and egress totals, owner-visible billing, and two
 correct Stripe sandbox invoices. Stage fault tests for exact-commit builds in CI.
+
+### Fresh hosted v2 release
+
+Start with an empty database and a dedicated storage root. No customer
+backfill, historical invoice conversion or old schema support is planned.
+Install one schema on the empty database and keep it across process restarts.
+Recovery of new data, including ambiguous Stripe requests, remains required.
+
+The first release candidate is local and uses Stripe test mode. Exercise
+two internal organizations, set their upload and egress limits before intake,
+and leave live collection disabled. Keep the sandbox ledger and customer
+IDs out of the live deployment. Qualify the exact source and image under
+the [native deployment contract](../crates/crab-server/deploy/operations.md)
+before releasing a server image. The existing release workflow blocks
+publication until that evidence is available.
 
 ### Live pilot gates
 

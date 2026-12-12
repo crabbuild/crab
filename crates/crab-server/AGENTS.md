@@ -674,6 +674,12 @@ These are the cross-path rules. Read them before changing any owner above.
   capture records after replay under exclusive GC admission. The separate sweep
   persists its fence before publication, observes provider grace and keeps
   exclusive admission through admitted deletes and native fence release.
+- `src/billing/uploads.rs` owns per-organization active upload slots and
+  staging reservations. Keep tickets through worker cleanup. Its multipart
+  module keeps staged part bytes reserved across requests. Fence writes
+  before deleting parts and release only after provider cleanup. Never expire
+  a ticket by age or add its reserved bytes to usage. See private
+  `billing uploads` and the recovery procedure in `docs/billing.md`.
 - `src/billing/egress.rs` reserves outgoing capacity for the shared delivery
   observer. Keep reservations distinct from confirmed bytes. Recheck the
   segment cutoff after waiting, including when switching to free export.

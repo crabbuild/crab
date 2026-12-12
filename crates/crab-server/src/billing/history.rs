@@ -81,7 +81,7 @@ impl Billing {
                    EXISTS (SELECT 1 FROM crab_billing_period_sources s
                            WHERE (s.organization,s.period_start)=(m.organization,m.period_start)
                              AND s.quarantined_at IS NOT NULL),
-                   p.legacy_stripe_started_at IS NOT NULL OR p.stripe_invoice IS NOT NULL OR
+                   p.stripe_invoice IS NOT NULL OR
                    EXISTS (SELECT 1 FROM crab_billing_invoice_operations o
                            WHERE (o.organization,o.period_start)=(m.organization,m.period_start))
             FROM months m LEFT JOIN crab_billing_periods p USING (organization,period_start)

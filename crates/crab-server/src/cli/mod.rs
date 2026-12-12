@@ -132,6 +132,15 @@ enum BillingCommand {
         #[arg(long, requires = "fingerprint")]
         audit_digest: Option<String>,
     },
+    /// Inspect shared upload capacity or set both organization limits.
+    Uploads {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long, requires = "staging_bytes", value_parser = clap::value_parser!(i32).range(1..))]
+        max_concurrent: Option<i32>,
+        #[arg(long, requires = "max_concurrent", value_parser = clap::value_parser!(i64).range(1..))]
+        staging_bytes: Option<i64>,
+    },
     /// Inspect or set the organization's shared outgoing payload rate.
     Egress {
         #[arg(long)]
@@ -687,27 +696,26 @@ pub(super) async fn run() -> crab_server::Result<()> {
         }
         Command::Billing {
             command:
+                BillingCommand::Uploads {
+                    organization,
+                    max_concurrent,
+                    staging_bytes,
+                },
+        } => {
+            let input = max_concurrent.zip(staging_bytes).map(
+                |(count, bytes)| serde_json::json!({"max_concurrent":count,"staging_bytes":bytes}),
+            );
+            billing_limits(&config, organization, "uploads", input).await
+        }
+        Command::Billing {
+            command:
                 BillingCommand::Egress {
                     organization,
                     bytes_per_second,
                 },
         } => {
-            let path = format!("/internal/organizations/{organization}/billing/egress");
-            let input = bytes_per_second.map(|rate| serde_json::json!({"bytes_per_second": rate}));
-            let method = if input.is_some() {
-                reqwest::Method::PUT
-            } else {
-                reqwest::Method::GET
-            };
-            let response = management_request(&config, method, &path, input.as_ref()).await?;
-            println!(
-                "{}",
-                response
-                    .text()
-                    .await
-                    .map_err(|source| crab_server::Error::Healthcheck { source })?
-            );
-            Ok(())
+            let input = bytes_per_second.map(|rate| serde_json::json!({"bytes_per_second":rate}));
+            billing_limits(&config, organization, "egress", input).await
         }
         Command::Billing {
             command:
@@ -1176,6 +1184,29 @@ async fn management_body(config: &crab_server::Config, path: &str) -> crab_serve
         .await
         .map_err(|source| crab_server::Error::Healthcheck { source })?
         .to_vec())
+}
+
+async fn billing_limits(
+    config: &crab_server::Config,
+    organization: uuid::Uuid,
+    resource: &str,
+    input: Option<serde_json::Value>,
+) -> crab_server::Result<()> {
+    let path = format!("/internal/organizations/{organization}/billing/{resource}");
+    let method = if input.is_some() {
+        reqwest::Method::PUT
+    } else {
+        reqwest::Method::GET
+    };
+    let response = management_request(config, method, &path, input.as_ref()).await?;
+    println!(
+        "{}",
+        response
+            .text()
+            .await
+            .map_err(|source| crab_server::Error::Healthcheck { source })?
+    );
+    Ok(())
 }
 
 async fn management_request(

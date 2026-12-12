@@ -33,8 +33,11 @@ awaiting invoicing and a Stripe request awaiting reconciliation. It shows
 no amount. A reconciled invoice or a confirmed zero-charge month clears
 that period. A deployment-wide collection hold appears separately.
 
-Set up a dedicated PostgreSQL database. The server applies the billing schema
-on startup. The sandbox qualification uses PostgreSQL 17. Set up a Stripe test
+For a new hosted v2 release, start with an empty, dedicated PostgreSQL
+database. The server installs [the billing schema](../src/billing/schema.sql)
+on first startup. Use the same ledger on every replica and restart. The
+unreleased development schemas have no upgrade path. Keep sandbox and live
+ledgers separate and retain backups once the service accepts writes. The sandbox qualification uses PostgreSQL 17. Set up a Stripe test
 account and a snapshot webhook destination
 for `/api/billing/stripe/webhook`. Use a separate database and secrets for
 each Stripe test account. Configure the Stripe Customer Portal for test mode.
@@ -333,6 +336,84 @@ cargo nextest run -p crab-server --lib --locked --run-ignored ignored-only \
   --test-threads 1 -E 'test(billing::tests::egress::)'
 ```
 
+### Limit uploads for an organization
+
+Inspect or set both limits for an existing test billing account over private
+management. The read returns `null` before configuration. Drain uploads on all
+replicas before first enabling limits. Configure each payer before opening
+intake. Requests admitted before configuration have no reservation.
+Multipart sessions must start under the policy.
+
+```sh
+crab-server --config server.toml billing uploads --organization "$organization"
+crab-server --config server.toml billing uploads --organization "$organization" \
+  --max-concurrent "$uploads" --staging-bytes "$bytes"
+```
+
+The read reports `max_concurrent`, `staging_bytes`, `active` and
+`reserved_bytes`, plus `stored_part_bytes` already included in that total.
+All replicas share one PostgreSQL budget per organization.
+Keep the database at Read Committed. A policy change preserves active
+reservations. Lowering a limit can temporarily leave usage above the new
+limit. Existing requests can shrink or finish. New reservations require
+room under both limits. A full budget or unavailable ledger refuses intake.
+These reservations never contribute to invoice quantities.
+
+| Operation | Reservation |
+| --- | --- |
+| Git receive | The node's initial body reservation (2 GiB for a normal push), then growth before writing and shrinkage at end of input. Git pack expansion reserves scratch before growing files. |
+| Git LFS | Declared object size. The worker keeps its reservation through storage completion or abort. |
+| Release asset or discussion attachment | Content length or the route maximum for unknown lengths. Completed release replays skip intake. |
+| Catalog S3 | PUT, cross-repository copy, part upload and part copy reserve the body size or the operation maximum. Multipart completion reserves the assembled size. Xet preparation adds its scratch allocation. |
+
+Size the budget for the largest supported operation and its temporary
+copies. Local disk and service-wide transfer admission still apply.
+Each multipart part consumes an active slot during upload. Its bytes stay
+reserved while the part sits in storage. An identical retry needs temporary
+headroom, then shares the original reservation. A replacement with a new
+digest leaves both objects reserved. Allow room for both staged parts and
+the assembled upload. If the budget fills, abort abandoned sessions to
+recover capacity. Completion, abort and the seven-day sweep fence new part
+writers before cleanup. Failed writes with uncertain outcomes stay reserved
+until cleanup. Recheck the balance after cleanup retries.
+
+The budget measures payload, excluding object metadata and noncurrent
+provider versions. Verify the bucket lifecycle for noncurrent versions and
+abandoned provider uploads. Internal generated packs and retained repository payloads need separate
+capacity controls.
+Server-side links to existing content do not stream a body.
+
+Reservations have no time-based expiry. A stalled worker could still write
+after an arbitrary timeout. A disconnected client can see temporary
+backpressure while the owning worker drains. For an unexpected reservation
+after a crash or ledger restore, keep intake paused and inspect the database.
+
+```sql
+SELECT organization, repository, worker, attempt, started_at, reserved_bytes,
+       multipart, part_key
+FROM crab_billing_uploads WHERE NOT stored ORDER BY started_at;
+```
+
+Match the worker UUID to the billing startup logs. Fence that process and
+verify local scratch and remote multipart cleanup before releasing its
+exact attempt. Record the evidence with the incident. For a non-multipart
+attempt a database operator can then delete the single row matching
+organization, worker and attempt with `multipart IS NULL`, verify the returned
+bytes against the review and recheck private status. For a bound multipart
+attempt, keep the bytes reserved. Once the writer is fenced and provider I/O
+has drained, mark that exact attempt `stored=true` and run abort or sweep
+to remove its parts. Never release by age alone. Drain all writers before restoring a ledger
+so active uploads cannot outlive their reservations.
+
+On the disposable Stripe test fixture below, exercise independent pools,
+resizing under contention, an interrupted LFS request, signed catalog S3
+writes, multipart replacement and abort, and a browser attachment.
+
+```sh
+cargo nextest run -p crab-server --lib --locked --run-ignored ignored-only \
+  --test-threads 1 -E 'test(billing::tests::uploads::)'
+```
+
 ### Review an interrupted delivery
 
 A delivery without a checkpoint for 15 minutes can be fenced by the billing
@@ -616,7 +697,7 @@ available for the owner Billing and Plan smoke check. Give
 
 ```sh
 cargo nextest run -p crab-server --lib --locked --run-ignored ignored-only --test-threads 1 \
-  -E 'test(transfer_divides_certified_storage_and_delivery_between_payers) | test(immediate_restore_replays_both_epochs_after_new_writes) | test(deletion_replays_unprojected_git_and_assets_while_tombstoned) | test(stripe_checkout_activates_after_native_qualification) | test(stripe_test_checkout_shadow_delivery_and_settled_invoice) | test(stripe_test_clock_collects_crab_invoice) | test(expired_legacy_invoice_without_a_stripe_match_stays_on_hold) | test(stripe_checkout_uses_the_native_owner_session) | test(mid_month_creation_rates_the_first_native_publication) | test(restored_storage_resumes_at_the_catalog_cutover) | test(retained_payload_baseline) | test(managed_import_bills_from_catalog_publication_and_replays_later_writes)'
+  -E 'test(transfer_divides_certified_storage_and_delivery_between_payers) | test(immediate_restore_replays_both_epochs_after_new_writes) | test(deletion_replays_unprojected_git_and_assets_while_tombstoned) | test(stripe_checkout_activates_after_native_qualification) | test(stripe_test_checkout_shadow_delivery_and_settled_invoice) | test(stripe_test_clock_collects_crab_invoice) | test(expired_draft_attempt_without_a_stripe_match_stays_on_hold) | test(stripe_checkout_uses_the_native_owner_session) | test(mid_month_creation_rates_the_first_native_publication) | test(restored_storage_resumes_at_the_catalog_cutover) | test(retained_payload_baseline) | test(managed_import_bills_from_catalog_publication_and_replays_later_writes)'
 ```
 
 Use a fresh database for the tenant test. Both activation fixtures approve
@@ -733,7 +814,7 @@ checks both terminal byte counts. During collection, it discards successful
 Stripe replies for the draft, all three lines, and finalization. A fresh
 worker checks Stripe after each simulated expiry and recovers the same
 invoice, which settles for $371.50 and appears in the owner's Billing page.
-A separate sandbox fixture verifies that an expired legacy attempt without
+A separate sandbox fixture verifies that an expired journaled draft request without
 a matching Stripe invoice stays on hold.
 
 The invoice fixture also repairs a Git publication

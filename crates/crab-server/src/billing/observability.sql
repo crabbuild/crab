@@ -34,13 +34,9 @@ WITH clock AS (
          WHERE incomplete AND NOT export)
     ) AS checkpointed_at
 ), oldest_invoice AS (
-    SELECT min(LEAST(to_timestamp(p.legacy_stripe_started_at), j.started_at)) AS started_at
+    SELECT min(o.started_at) AS started_at
     FROM crab_billing_periods p
-    LEFT JOIN LATERAL (
-        SELECT min(o.started_at) AS started_at
-        FROM crab_billing_invoice_operations o
-        WHERE (o.organization, o.period_start) = (p.organization, p.period_start)
-    ) j ON true
+    JOIN crab_billing_invoice_operations o USING (organization, period_start)
     WHERE p.invoice_status IS NULL
 )
 SELECT floor(extract(epoch FROM clock.sampled_at))::bigint,

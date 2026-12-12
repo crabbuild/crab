@@ -47,6 +47,7 @@ mod stripe;
 #[cfg(test)]
 mod tests;
 mod transfer_capture;
+pub(crate) mod uploads;
 
 pub(crate) use current_usage::BillingCurrentUsage;
 use rating::{Charges, GIB, Period};
@@ -147,6 +148,7 @@ impl Error {
 }
 
 pub(crate) struct Billing {
+    worker: Uuid,
     pool: PgPool,
     stripe: Stripe,
     public_url: Url,
@@ -287,371 +289,13 @@ impl Billing {
             .connect(&database_url)
             .await?;
         Migrator {
-            migrations: vec![
-                Migration::new(
-                    202612110001,
-                    "billing".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!("migrations/202612110001_billing.sql")),
-                    false,
-                ),
-                Migration::new(
-                    202612110002,
-                    "native storage observations".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!("migrations/202612110002_native_storage.sql")),
-                    false,
-                ),
-                Migration::new(
-                    202612110003,
-                    "billing usage integrity".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110003_usage_integrity.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110004,
-                    "monthly native storage observations".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110004_storage_history.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110005,
-                    "certified billing period sources".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!("migrations/202612110005_period_sources.sql")),
-                    false,
-                ),
-                Migration::new(
-                    202612110006,
-                    "native Git billing receipts".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110006_git_publications.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110007,
-                    "Stripe invoice payment status".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110007_invoice_payment_status.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110008,
-                    "retained object reference intervals".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110008_retained_objects.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110009,
-                    "native asset retention receipts".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110009_asset_retention.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110010,
-                    "Stripe credit note evidence".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!("migrations/202612110010_credit_notes.sql")),
-                    false,
-                ),
-                Migration::new(
-                    202612110011,
-                    "native Git activation observations".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110011_git_activations.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110012,
-                    "native Git activation frontiers".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!("migrations/202612110012_git_frontiers.sql")),
-                    false,
-                ),
-                Migration::new(
-                    202612110013,
-                    "Stripe refund and dispute evidence".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!("migrations/202612110013_adjustments.sql")),
-                    false,
-                ),
-                Migration::new(
-                    202612110014,
-                    "managed export access and waived delivery".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!("migrations/202612110014_exports.sql")),
-                    false,
-                ),
-                Migration::new(
-                    202612110015,
-                    "native asset retention baselines".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110015_asset_baselines.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110016,
-                    "retained Git Xet and LFS baselines".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110016_payload_baselines.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110017,
-                    "asset retained reference intervals".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110017_asset_intervals.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110018,
-                    "catalog repository lifecycle for storage evidence".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110018_repository_lifecycle.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110019,
-                    "native Git position for retained payload baselines".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110019_payload_source_anchor.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110020,
-                    "Git publication payload intervals".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110020_payload_intervals.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110021,
-                    "provider evidence for Git root transitions".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110021_root_transitions.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110022,
-                    "ordered Git and checkpoint payload replay".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110022_payload_root_replay.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110023,
-                    "superseded managed root decisions".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!("migrations/202612110023_root_decisions.sql")),
-                    false,
-                ),
-                Migration::new(
-                    202612110024,
-                    "managed Git history retirement".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110024_history_retirement.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110025,
-                    "audited delivery period coverage".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110025_delivery_coverage.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110026,
-                    "audited retained-storage coverage".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110026_storage_coverage.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110027,
-                    "managed billing activation".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110027_billing_activation.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110028,
-                    "empty managed repository inception".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110028_repository_inception.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110029,
-                    "prepublication repository restoration".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110029_restoration_capture.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110030,
-                    "verified managed repository retirement".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110030_repository_retirement.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110031,
-                    "managed import publication cutover".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!("migrations/202612110031_import_cutover.sql")),
-                    false,
-                ),
-                Migration::new(
-                    202612110032,
-                    "managed repository payer transfer".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!("migrations/202612110032_payer_transfer.sql")),
-                    false,
-                ),
-                Migration::new(
-                    202612110033,
-                    "durable source clock observation bounds".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110033_source_clock_bounds.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110034,
-                    "managed history capture cleanup".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110034_history_capture_cleanup.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110035,
-                    "restartable managed repository sweeps".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!("migrations/202612110035_history_sweeps.sql")),
-                    false,
-                ),
-                Migration::new(
-                    202612110036,
-                    "managed LFS upload protection".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110036_lfs_upload_protection.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110037,
-                    "bounded unlinked LFS upload expiry".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110037_lfs_upload_expiry.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110038,
-                    "applied payload clock view".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110038_payload_clock_view.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110039,
-                    "durable Stripe invoice operations".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110039_invoice_operations.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110040,
-                    "billing monitoring ages".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110040_billing_monitoring.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110041,
-                    "recovered Stripe invoice items".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110041_invoice_line_recovery.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110042,
-                    "reviewed delivery tail waivers".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!(
-                        "migrations/202612110042_delivery_waivers.sql"
-                    )),
-                    false,
-                ),
-                Migration::new(
-                    202612110043,
-                    "shared organization egress budgets".into(),
-                    MigrationType::Simple,
-                    SqlStr::from_static(include_str!("migrations/202612110043_egress.sql")),
-                    false,
-                ),
-            ]
+            migrations: vec![Migration::new(
+                1,
+                "managed billing".into(),
+                MigrationType::Simple,
+                SqlStr::from_static(include_str!("schema.sql")),
+                false,
+            )]
             .into(),
             ..Migrator::DEFAULT
         }
@@ -682,7 +326,10 @@ impl Billing {
                 "billing database belongs to another Stripe account",
             ));
         }
+        let worker = Uuid::now_v7();
+        tracing::info!(%worker, "Started managed billing worker");
         Ok(Self {
+            worker,
             pool,
             stripe,
             public_url: config.public_url.clone(),

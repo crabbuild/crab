@@ -497,12 +497,11 @@ async fn upload_asset(
 ) -> Result<impl IntoResponse> {
     let key = (owner, name);
     let repo = app::repository(&server, &principal, &key)?;
-    let repo = repo.as_ref();
     if !principal.can_write(repo.id) {
         return Err(Error::ReleasePermission);
     }
     let actor = app::actor(&principal)?;
-    if crate::repository::settings::load_lifecycle(&server, repo)
+    if crate::repository::settings::load_lifecycle(&server, &repo)
         .await?
         .archived
     {
@@ -542,7 +541,7 @@ async fn upload_asset(
         size: input.size,
         sha256,
     };
-    let reservation = match storage::reserve_asset(&server, repo, reservation).await? {
+    let reservation = match storage::reserve_asset(&server, &repo, reservation).await? {
         storage::AssetReservationOutcome::Attached(release) => {
             return Ok((StatusCode::OK, Json(view(&release))));
         }
@@ -565,13 +564,18 @@ async fn upload_asset(
     server.receives.spawn(async move {
         let _permit = permit;
         let work = async {
-            let staged = asset_transfer::stage(&worker_server, request, staging_bytes, &cancel)
-                .await
-                .map_err(upload_error)?;
+            let staged =
+                asset_transfer::stage(&worker_server, &repo, request, staging_bytes, &cancel)
+                    .await
+                    .map_err(upload_error)?;
             asset_transfer::verify(&staged, reservation.size, &reservation.sha256)
                 .map_err(upload_error)?;
-            let repo = app::repository(&worker_server, &principal, &key)?;
-            let repo = repo.as_ref();
+            let current = app::repository(&worker_server, &principal, &key)?;
+            if current.id != repo.id || current.owning_organization() != repo.owning_organization()
+            {
+                return Err(Error::NotFound);
+            }
+            let repo = current.as_ref();
             app::actor(&principal)?;
             if crate::repository::settings::load_lifecycle(&worker_server, repo)
                 .await?

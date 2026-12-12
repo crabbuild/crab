@@ -154,7 +154,7 @@ async fn upload(
     server.receives.spawn(async move {
         let _permit = permit;
         let work = async {
-            let staged = asset_transfer::stage(&worker, request, staging_bytes, &cancel)
+            let staged = asset_transfer::stage(&worker, &repo, request, staging_bytes, &cancel)
                 .await
                 .map_err(Error::AttachmentTransfer)?;
             asset_transfer::verify(&staged, input.size, &sha256)
