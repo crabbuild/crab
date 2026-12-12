@@ -6,17 +6,50 @@ use crate::tests::http::{Harness, browser::Browser, organizations};
 use super::*;
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL, Stripe test credentials, and agent-browser"]
+#[ignore = "requires disposable PostgreSQL, Stripe test credentials, Stripe CLI and agent-browser"]
 async fn stripe_checkout_activates_after_native_qualification() {
-    let root = PathBuf::from(std::env::var_os("CRAB_BILLING_TEST_SECRETS").unwrap());
-    let harness = Harness::with_billing(BillingConfig {
-        database_url_file: root.join("database-url"),
-        stripe_key_file: root.join("stripe-key"),
-        stripe_webhook_secret_file: root.join("webhook-secret"),
-        stripe_account: std::env::var("CRAB_BILLING_TEST_ACCOUNT").unwrap(),
-        public_url: "http://localhost:8788".parse().unwrap(),
-    })
-    .await;
+    let mut config = restoration::billing_config();
+    let key = std::fs::read_to_string(&config.stripe_key_file).unwrap();
+    assert!(key.starts_with("sk_test_") || key.starts_with("rk_test_"));
+    let listen = || {
+        let mut command = tokio::process::Command::new("stripe");
+        command
+            .env("STRIPE_API_KEY", key.trim())
+            .args([
+                "listen",
+                "--events-from",
+                "@self",
+                "--events",
+                "checkout.session.completed",
+            ])
+            .kill_on_drop(true);
+        command
+    };
+    // The CLI uses a stable signing secret across listener restarts. Never
+    // write its readiness output or forwarded event payloads to test logs.
+    let signing = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        listen().arg("--print-secret").output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        signing.status.success(),
+        "Stripe CLI signing configuration unavailable"
+    );
+    let secret = String::from_utf8(signing.stdout).unwrap();
+    let signing_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(signing_file.path(), secret.trim()).unwrap();
+    config.stripe_webhook_secret_file = signing_file.path().to_owned();
+    let harness = Harness::with_billing(config).await;
+    let mut listener = listen()
+        .arg("--forward-to")
+        .arg(format!("{}/api/billing/stripe/webhook", harness.origin))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
     let billing = harness.server.billing.as_ref().unwrap();
     let (organization, actor, _) = organizations::bootstrap(&harness).await;
     let owner = harness.login().await;
@@ -72,7 +105,32 @@ async fn stripe_checkout_activates_after_native_qualification() {
     let checkout = account.checkout_session.as_deref().unwrap();
     submit_test_checkout(&browser, billing, checkout).await;
     assert_eq!(account.authorizing_actor, actor);
-    let secret = std::fs::read_to_string(root.join("webhook-secret")).unwrap();
+    // Require the original Stripe delivery before any locally signed replay.
+    tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        loop {
+            assert!(
+                listener.try_wait().unwrap().is_none(),
+                "Stripe listener exited"
+            );
+            let received: bool = query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM crab_billing_webhooks
+                 WHERE kind='checkout.session.completed' AND stripe_object=$1 AND NOT processed)",
+            )
+            .bind(checkout)
+            .fetch_one(&billing.pool)
+            .await
+            .unwrap();
+            if received {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("Stripe CLI did not deliver the hosted Checkout completion");
+    listener.kill().await.unwrap();
+    billing.consume_event(&harness.server).await.unwrap();
+    assert_eq!(overview().await["status"], "metering_pending");
     replay_stripe_event(
         &harness,
         secret.trim(),

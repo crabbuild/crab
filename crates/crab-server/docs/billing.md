@@ -528,9 +528,14 @@ cargo nextest run -p crab-server --lib --locked --run-ignored ignored-only \
   -E 'test(activation_waits_for_a_current_owner_and_an_enabled_tenant)'
 ```
 
-The activation fixture starts Checkout from the owner Billing page, completes
-Stripe's hosted test form, and submits the actual completion event with the
-fixture's webhook signature. It verifies the automatic service start after
+For the hosted activation fixture, put the native Stripe CLI on PATH
+(tested with 1.56.3). Use an isolated sandbox that allows CLI event
+forwarding. The fixture starts a listener scoped to that test account
+and `checkout.session.completed`. It captures the CLI signing secret in a
+private temporary file. The owner opens Billing and completes Stripe's
+hosted form. The test requires the matching event in the ledger and the
+payment method saved before replaying the event to check deduplication.
+It verifies the automatic service start after
 deployment approval, both native baselines, and a drained shadow transfer.
 The owner sees the active state after returning to Billing.
 
