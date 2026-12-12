@@ -1402,7 +1402,7 @@ pub(crate) async fn membership_for_config(
     let issuer = server.auth.as_ref().ok_or(Error::NotFound)?.issuer();
     let mut organizations = std::collections::HashMap::new();
     if !principal.is_anonymous()
-        && !principal.is_deploy()
+        && principal.deploy_credential().is_none()
         && principal.automation_credential().is_none()
     {
         if let Some(source) = &snapshot.organization {
@@ -1434,6 +1434,9 @@ pub(crate) async fn membership_for_config(
             )
             .await?
     } else {
+        if let Some(credential) = principal.deploy_credential() {
+            credential.authorize(server, snapshot.repository_id).await?;
+        }
         principal
             .with_catalog_membership(
                 snapshot.repository_id,

@@ -95,6 +95,17 @@ async fn deploy_token_survives_logout_and_revokes_git_and_lfs_checkout_individua
         .await
         .unwrap();
     let other = second["token"].as_str().unwrap();
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let admitted = super::verify(&h.server, token).await.unwrap();
+    let independent = super::verify(&h.server, other).await.unwrap();
+    let admitted = crate::app::membership(&h.server, &admitted, &repo)
+        .await
+        .unwrap()
+        .principal;
     let logout = h
         .write(Method::POST, "/auth/logout", &alice, json!({}))
         .await;
@@ -175,6 +186,18 @@ async fn deploy_token_survives_logout_and_revokes_git_and_lfs_checkout_individua
     assert_eq!(
         h.write(Method::POST, PATH, &alice, create).await.status(),
         StatusCode::CONFLICT
+    );
+    // Refresh credentials captured before revocation, without a new login.
+    assert!(matches!(
+        crate::app::membership(&h.server, &admitted, &repo).await,
+        Err(crate::app::Error::NotFound)
+    ));
+    assert!(
+        crate::app::membership(&h.server, &independent, &repo)
+            .await
+            .unwrap()
+            .principal
+            .can_read(repo.id)
     );
     assert!(!git_command(work.path(), token, &["ls-remote", &remote]).await);
     assert_eq!(
