@@ -1,5 +1,5 @@
 import { ChevronRightIcon, FolderIcon, Table2Icon } from "lucide-react";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Badge } from "@/components/ui/badge";
@@ -122,6 +122,9 @@ export default function RepositoryTables({
                     csrf={csrf}
                     reference={connection.reference}
                     expectedHead={commit}
+                    snapshots={detail?.snapshots.filter(
+                      (item) => item.id !== detail.current_snapshot,
+                    )}
                     namespace={namespace}
                     table={table}
                     onRefresh={state.retry}
@@ -384,6 +387,7 @@ function TableDetails({
           </Link>
         </div>
       )}
+      <SnapshotStats table={table} selected={selected} />
       {children}
       <section className="space-y-2">
         <h3 className="text-sm font-semibold">
@@ -514,4 +518,123 @@ function topLevelColumns(schema: unknown) {
       },
     ];
   });
+}
+
+const snapshotMetrics = [
+  ["total-data-files", "Data files"],
+  ["total-delete-files", "Delete files"],
+  ["total-records", "Physical records"],
+  ["total-position-deletes", "Position deletes"],
+  ["total-equality-deletes", "Equality deletes"],
+  ["total-files-size", "File bytes"],
+] as const;
+
+function SnapshotStats({
+  table,
+  selected,
+}: {
+  table: IcebergTableView;
+  selected?: string;
+}) {
+  const [rate, setRate] = useState("");
+  const current = table.snapshots.find(
+    (item) => item.id === table.current_snapshot,
+  );
+  const snapshot =
+    selected === undefined
+      ? current
+      : table.snapshots.find((item) => item.id === selected);
+  if (!snapshot?.totals) return null;
+  const compare = current && current.id !== snapshot.id ? current : undefined;
+  const metrics = snapshotMetrics.filter(
+    ([key]) =>
+      snapshot.totals[key] !== undefined || compare?.totals[key] !== undefined,
+  );
+  if (!metrics.length) return null;
+  const bytes = snapshot.totals["total-files-size"];
+  const price = Number(rate);
+  const estimate =
+    bytes && rate && price >= 0
+      ? (Number(bytes) / 1024 ** 3) * price
+      : undefined;
+  return (
+    <section aria-label="Snapshot statistics" className="space-y-2">
+      <h3 className="text-sm font-semibold">
+        {compare ? "Compare with current snapshot" : "Snapshot statistics"}
+      </h3>
+      <div className="overflow-x-auto rounded-md border">
+        <table className="w-full text-right text-sm tabular-nums">
+          <thead className="bg-muted/40">
+            <tr>
+              <th className="p-2 text-left">Metric</th>
+              <th className="p-2">{compare ? "Selected" : "Reported total"}</th>
+              {compare && (
+                <>
+                  <th className="p-2">Current</th>
+                  <th className="p-2">Change to current</th>
+                </>
+              )}
+            </tr>
+          </thead>
+          <tbody>
+            {metrics.map(([key, label]) => {
+              const a = snapshot.totals[key];
+              const b = compare?.totals[key];
+              const delta = a && b ? BigInt(b) - BigInt(a) : undefined;
+              return (
+                <tr className="border-t" key={key}>
+                  <th scope="row" className="p-2 text-left font-normal">
+                    {label}
+                  </th>
+                  <td className="p-2">
+                    {a ? BigInt(a).toLocaleString() : "—"}
+                  </td>
+                  {compare && (
+                    <>
+                      <td className="p-2">
+                        {b ? BigInt(b).toLocaleString() : "—"}
+                      </td>
+                      <td className="p-2">
+                        {delta !== undefined && delta > 0n ? "+" : ""}
+                        {delta?.toLocaleString() ?? "—"}
+                      </td>
+                    </>
+                  )}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      {bytes && (
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <label>
+            Storage rate (USD per GiB per month){" "}
+            <input
+              className="w-24 rounded-md border bg-background px-2 py-1"
+              type="number"
+              min="0"
+              step="any"
+              value={rate}
+              onChange={(event) => setRate(event.currentTarget.value)}
+            />
+          </label>
+          {estimate !== undefined && Number.isFinite(estimate) && (
+            <output>
+              {estimate.toLocaleString("en-US", {
+                style: "currency",
+                currency: "USD",
+                maximumFractionDigits: 4,
+              })}{" "}
+              per month
+            </output>
+          )}
+        </div>
+      )}
+      <p className="text-xs text-muted-foreground">
+        Writer-reported totals. Estimates cover files in this snapshot only.
+        Shared files, retained history and request charges affect the bill.
+      </p>
+    </section>
+  );
 }

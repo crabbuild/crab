@@ -64,6 +64,11 @@ enum TableChange {
         name: String,
         destination: String,
     },
+    RestoreSnapshot {
+        namespace: String,
+        name: String,
+        snapshot: String,
+    },
     DropTable {
         namespace: String,
         name: String,
@@ -108,6 +113,16 @@ impl TableChange {
                     destination: TableName::new(folder, &destination)?,
                 })
             }
+            Self::RestoreSnapshot {
+                namespace: folder,
+                name,
+                snapshot,
+            } => Ok(Change::Restore {
+                table: TableName::new(namespace(&folder)?, &name)?,
+                snapshot: snapshot
+                    .parse()
+                    .map_err(|_| CatalogError::BadRequest("Choose a retained snapshot".into()))?,
+            }),
             Self::DropTable {
                 namespace: folder,
                 name,
@@ -229,6 +244,7 @@ pub(crate) struct IcebergTableView {
 pub(crate) struct IcebergSnapshot {
     id: String,
     operation: String,
+    totals: BTreeMap<String, String>,
     timestamp_ms: i64,
 }
 
@@ -289,6 +305,22 @@ impl IcebergTableView {
                 .map(|snapshot| IcebergSnapshot {
                     id: snapshot.snapshot_id.to_string(),
                     operation: snapshot.operation().to_owned(),
+                    totals: [
+                        "total-data-files",
+                        "total-delete-files",
+                        "total-records",
+                        "total-files-size",
+                        "total-position-deletes",
+                        "total-equality-deletes",
+                    ]
+                    .into_iter()
+                    .filter_map(|key| {
+                        Some((
+                            key.to_owned(),
+                            snapshot.summary.get(key)?.parse::<u64>().ok()?.to_string(),
+                        ))
+                    })
+                    .collect(),
                     timestamp_ms: snapshot.timestamp_ms,
                 })
                 .collect(),

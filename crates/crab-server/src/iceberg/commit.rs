@@ -70,6 +70,10 @@ pub(super) enum Change {
         compact: bool,
         as_of_ms: i64,
     },
+    Restore {
+        table: TableName,
+        snapshot: i64,
+    },
     DropTable(TableName),
     Rename {
         source: TableName,
@@ -223,6 +227,18 @@ impl Catalog {
         if let Err(error) = lease.release().await {
             tracing::warn!(%error, "Table publication admission release failed");
         }
+        let operation = match change {
+            Change::Maintain { .. } => "maintenance",
+            Change::Restore { .. } => "restore_snapshot",
+            Change::Transaction(_) => "transaction",
+            _ => "catalog_change",
+        };
+        let table = match &result {
+            Ok(Outcome::Tables(tables)) if tables.len() == 1 => Some(tables[0].metadata.table_uuid),
+            Ok(Outcome::Staged(metadata)) => Some(metadata.table_uuid),
+            _ => None,
+        };
+        self.audit(operation, table, result.is_ok());
         result
     }
 
@@ -554,6 +570,37 @@ impl Catalog {
                     "Expire Iceberg snapshots"
                 };
                 Ok((edit, outcome, message.into()))
+            }
+            Change::Restore { table, snapshot } => {
+                let pointer = reader.table(table).await?;
+                let base = self.metadata(&pointer).await?;
+                if base.current_snapshot_id == Some(*snapshot) {
+                    return Err(
+                        CatalogError::BadRequest("Snapshot is already current".into()).into(),
+                    );
+                }
+                // Restore only the data head. The current schema, named refs,
+                // branch retention policy and monotonic row allocator survive.
+                let policy = base.refs.get("main");
+                let request = TableCommit {
+                    table: table.clone(),
+                    requirements: Vec::new(),
+                    updates: vec![Update::SetSnapshotRef {
+                        ref_name: "main".into(),
+                        kind: metadata::RefKind::Branch,
+                        snapshot_id: *snapshot,
+                        min_snapshots_to_keep: policy.and_then(|v| v.min_snapshots_to_keep),
+                        max_snapshot_age_ms: policy.and_then(|v| v.max_snapshot_age_ms),
+                        max_ref_age_ms: policy.and_then(|v| v.max_ref_age_ms),
+                    }],
+                };
+                self.commit_table(reader, &request, written, now_ms, &mut edit)
+                    .await?;
+                Ok((
+                    edit,
+                    Outcome::Done,
+                    format!("Restore Iceberg table {table} to snapshot {snapshot}"),
+                ))
             }
             Change::DropTable(table) => {
                 let path = tree::pointer_path(table);

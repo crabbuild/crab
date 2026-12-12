@@ -601,7 +601,7 @@ pub async fn serve(config: Config) -> Result<()> {
         receives: tokio_util::task::TaskTracker::new(),
         auth,
         s3: config.s3.clone(),
-        iceberg: Default::default(),
+        iceberg: crate::iceberg::State::new(&config.cells.data_dir),
         huggingface: config.huggingface.clone(),
         package_storage,
         oci_token_key,

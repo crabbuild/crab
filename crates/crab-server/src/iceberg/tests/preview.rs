@@ -187,6 +187,12 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
     puffin.extend_from_slice(&crc.sum().to_be_bytes());
     let deletes = format!("{root}/data/deletes.puffin");
     let vector = vector_manifest(&data, &deletes, puffin.len() as i64);
+    let corrupt = format!("{root}/data/corrupt.puffin");
+    let mut damaged = puffin.clone();
+    damaged[10] ^= 1;
+    let bad_path = format!("{root}/metadata/bad.avro");
+    let bad = vector_manifest(&data, &corrupt, damaged.len() as i64);
+    let bad_entry = (bad_path.as_str(), bad.len() as i64, 1);
     let first = format!("{root}/metadata/dv1.avro");
     let second = format!("{root}/metadata/dv2.avro");
     let dv = (first.as_str(), vector.len() as i64, 1);
@@ -195,6 +201,8 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
         (&data, parquet),
         (&manifest, entries),
         (&deletes, puffin),
+        (&corrupt, damaged),
+        (&bad_path, bad),
         (&first, vector.clone()),
         (&second, vector),
     ] {
@@ -208,6 +216,9 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
         (1, vec![data_entry], StatusCode::OK),
         (2, vec![dv], StatusCode::BAD_REQUEST),
         (3, vec![data_entry, dv, duplicate], StatusCode::BAD_REQUEST),
+        (6, vec![data_entry, bad_entry], StatusCode::BAD_REQUEST),
+        (7, vec![data_entry, dv], StatusCode::BAD_REQUEST),
+        (8, vec![data_entry, dv], StatusCode::BAD_REQUEST),
         (4, vec![data_entry, dv], StatusCode::OK),
         (5, vec![data_entry, duplicate], StatusCode::OK),
     ] {
@@ -225,15 +236,16 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
             &h,
             Method::PUT,
             &url,
-            &manifest_list(&manifests),
+            &manifest_list(&manifests, !matches!(id, 1 | 7)),
             &key,
         ))
         .await;
         assert_eq!(status, StatusCode::OK, "{answer}");
         if id > 1 {
             let snapshot = &mut change["updates"][0]["snapshot"];
-            snapshot["first-row-id"] = json!(0);
-            snapshot["added-rows"] = json!(0);
+            // The first v3 snapshot assigns row IDs to the reused v2 manifest.
+            snapshot["first-row-id"] = json!(i64::from(id == 5));
+            snapshot["added-rows"] = json!(i64::from(!matches!(id, 5 | 8)));
             snapshot["summary"]["operation"] = json!("delete");
             if id != 5 {
                 change["updates"].as_array_mut().unwrap().insert(
@@ -258,7 +270,11 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
                 answer["error"]["message"]
                     .as_str()
                     .unwrap()
-                    .contains("deletion vector"),
+                    .contains(match id {
+                        7 => "missing its first row ID",
+                        8 => "row allocation",
+                        _ => "deletion vector",
+                    }),
                 "{answer}"
             );
             assert_eq!(h.json(browse, &alice).await["commit"], original["commit"]);
@@ -320,14 +336,39 @@ async fn v3_vectors_and_time_travel_are_scoped_to_each_snapshot() {
         .await
         .unwrap();
     assert_eq!(absent.status(), StatusCode::NOT_FOUND);
+    let restore = json!({"request_id":Uuid::now_v7(),"reference":"refs/heads/dev","expected_head":commit,
+        "change":{"kind":"restore_snapshot","namespace":"analytics","name":"events","snapshot":"1"}});
+    for _ in 0..2 {
+        h.write(
+            Method::POST,
+            "/api/repos/team/private/tables",
+            &alice,
+            restore.clone(),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+    }
+    let restored = h.json(browse, &alice).await;
+    assert_eq!(restored["table"]["current_snapshot"], "1");
+    assert_eq!(restored["table"]["schema"]["fields"][0]["name"], "event_id");
+    assert_eq!(restored["table"]["snapshot_count"], 3);
+    assert_eq!(
+        history(&h, &alice, "dev")
+            .await
+            .iter()
+            .filter(|message| message.starts_with("Restore Iceberg table"))
+            .count(),
+        1
+    );
     h.close().await;
 }
 
 fn manifest_list_bytes(path: &str, size: i64, content: i32) -> Vec<u8> {
-    manifest_list(&[(path, size, content)])
+    manifest_list(&[(path, size, content)], false)
 }
 
-fn manifest_list(entries: &[(&str, i64, i32)]) -> Vec<u8> {
+fn manifest_list(entries: &[(&str, i64, i32)], lineage: bool) -> Vec<u8> {
     let schema = Schema::parse_str(
         r#"{
         "type":"record","name":"manifest_file","fields":[
@@ -335,7 +376,8 @@ fn manifest_list(entries: &[(&str, i64, i32)]) -> Vec<u8> {
             {"name":"manifest_length","type":"long"},
             {"name":"content","type":"int"},
             {"name":"partition_spec_id","type":"int"},
-            {"name":"sequence_number","type":"long"}
+            {"name":"sequence_number","type":"long"},
+            {"name":"first_row_id","type":["null","long"]}
         ]
     }"#,
     )
@@ -349,6 +391,14 @@ fn manifest_list(entries: &[(&str, i64, i32)]) -> Vec<u8> {
                 ("content", Avro::Int(content)),
                 ("partition_spec_id", Avro::Int(0)),
                 ("sequence_number", Avro::Long(1)),
+                (
+                    "first_row_id",
+                    if lineage && content == 0 {
+                        Avro::Union(1, Box::new(Avro::Long(0)))
+                    } else {
+                        Avro::Union(0, Box::new(Avro::Null))
+                    },
+                ),
             ]))
             .unwrap();
     }
@@ -570,10 +620,14 @@ async fn assert_scheduled_compaction(h: Harness) {
     .await
     .error_for_status()
     .unwrap();
-    super::super::maintenance::run_repository(&h.server, &repo)
-        .await
-        .unwrap();
+    let (one, two) = tokio::join!(
+        super::super::maintenance::run_repository(&h.server, &repo),
+        super::super::maintenance::run_repository(&h.server, &repo),
+    );
+    one.unwrap();
+    two.unwrap();
     let status = h.json(settings, &alice).await;
+    assert_eq!(status["history"].as_array().unwrap().len(), 1);
     assert_eq!(status["history"][0]["compacted_files"], 2, "{status}");
     assert_eq!(compacted_rows(&h, &alice, "dev").await, (1, vec![7, 13]));
     assert_eq!(

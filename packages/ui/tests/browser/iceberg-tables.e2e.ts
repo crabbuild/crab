@@ -42,6 +42,19 @@ test("table creation pins the displayed branch and retries the same request", as
           lifecycle.repositoryId,
         );
         const input = request.postDataJSON();
+        if (input.change.kind === "restore_snapshot") {
+          expect(input).toMatchObject({
+            reference: branch,
+            expected_head: lifecycle.head,
+            change: {
+              kind: "restore_snapshot",
+              namespace: "analytics",
+              name: "events",
+              snapshot: "9007199254740995",
+            },
+          });
+          return route.fulfill({ json: { committed: true } });
+        }
         writes.push(input);
         expect(input).toMatchObject({
           reference: branch,
@@ -81,9 +94,22 @@ test("table creation pins the displayed branch and retries the same request", as
                 schema: {
                   fields: [{ name: "id", type: "long", required: true }],
                 },
-                current_snapshot: null,
-                snapshot_count: 0,
-                snapshots: [],
+                current_snapshot: "712",
+                snapshot_count: 2,
+                snapshots: [
+                  {
+                    id: "712",
+                    operation: "append",
+                    timestamp_ms: 1700000001000,
+                    totals: {},
+                  },
+                  {
+                    id: "9007199254740995",
+                    operation: "append",
+                    timestamp_ms: 1700000000000,
+                    totals: {},
+                  },
+                ],
               }
             : null,
         },
@@ -114,6 +140,16 @@ test("table creation pins the displayed branch and retries the same request", as
   await expect(
     page.getByRole("button", { name: "Rename table" }),
   ).toBeVisible();
+  await page.getByRole("button", { name: "Restore snapshot" }).click();
+  const restore = page.getByRole("dialog", { name: "Restore snapshot" });
+  const confirm = restore.getByRole("button", { name: "Restore snapshot" });
+  await expect(confirm).toBeDisabled();
+  await restore
+    .getByLabel("Snapshot to restore")
+    .selectOption("9007199254740995");
+  await restore.getByLabel("Type events to confirm").fill("events");
+  await confirm.click();
+  await expect(restore).toHaveCount(0);
   await page.goto(
     `/team/project/tables/${lifecycle.head}?namespace=analytics&table=events`,
     { waitUntil: "domcontentloaded" },
@@ -334,11 +370,25 @@ async function mockSnapshots(page: Page, schema: typeof previewSchema) {
             current_snapshot: "712",
             snapshot_count: 2,
             snapshots: [
-              { id: "712", operation: "delete", timestamp_ms: 1700000001000 },
+              {
+                id: "712",
+                operation: "delete",
+                timestamp_ms: 1700000001000,
+                totals: {
+                  "total-records": "9007199254740993",
+                  "total-data-files": "3",
+                  "total-files-size": "2147483648",
+                },
+              },
               {
                 id: "9007199254740995",
                 operation: "append",
                 timestamp_ms: 1700000000000,
+                totals: {
+                  "total-records": "9007199254740992",
+                  "total-data-files": "2",
+                  "total-files-size": "1073741824",
+                },
               },
             ],
           },
@@ -450,6 +500,12 @@ test("queries the complete pinned Iceberg snapshot in the browser", async ({
     page.getByRole("heading", { name: "Snapshot schema" }),
   ).toBeVisible();
   await expect(workbench).toHaveCount(0);
+  const stats = page.getByRole("region", { name: "Snapshot statistics" });
+  await expect(
+    stats.getByRole("row", { name: /Physical records/ }),
+  ).toContainText("+1");
+  await stats.getByLabel(/Storage rate/).fill("0.125");
+  await expect(stats.getByRole("status")).toContainText("$0.125 per month");
   await page.getByRole("button", { name: "Open rows and SQL" }).click();
   await expect(
     workbench.getByRole("cell", { name: "deleted-row" }),

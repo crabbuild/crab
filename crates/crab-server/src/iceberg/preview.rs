@@ -78,8 +78,10 @@ pub(super) async fn fetch(
             reference: revision.to_string(),
         };
         let reader = catalog.read().await?;
+        let mut table_id = None;
         let result = async {
             let pointer = reader.table(&table).await?;
+            table_id = Some(pointer.table_uuid);
             let metadata = catalog.metadata(&pointer).await?;
             let (snapshot, schema_id) = metadata.browser_snapshot(selection.snapshot)?;
             let mut payload = projection(&metadata, schema_id)?;
@@ -150,8 +152,14 @@ pub(super) async fn fetch(
             Ok(payload)
         }
         .await;
-        let payload = reader.finish(result).await?;
-        super::admit(&server, &principal, &repository).await?;
+        let result = async {
+            let payload = reader.finish(result).await?;
+            super::admit(&server, &principal, &repository).await?;
+            Ok::<_, CatalogError>(payload)
+        }
+        .await;
+        catalog.audit("preview", table_id, result.is_ok());
+        let payload = result?;
         Ok::<_, CatalogError>(
             (
                 [
@@ -221,30 +229,50 @@ fn projection(
 }
 
 fn positions(bytes: &[u8], cardinality: u64) -> Option<roaring::RoaringBitmap> {
+    let mut positions = roaring::RoaringBitmap::new();
+    decode_vector(bytes, cardinality, u64::from(MAX_ROWS), |bitmap| {
+        positions = bitmap
+    })?;
+    Some(positions)
+}
+
+// Each 32-bit bitmap is independent. Validate one at a time so a sparse
+// vector on a large file never expands into a list of row numbers.
+pub(super) fn decode_vector(
+    bytes: &[u8],
+    cardinality: u64,
+    rows: u64,
+    mut visit: impl FnMut(roaring::RoaringBitmap),
+) -> Option<()> {
     let (length, rest) = bytes.split_at_checked(4)?;
     let length = u32::from_be_bytes(length.try_into().ok()?) as usize;
     let (body, checksum) = rest.split_at_checked(length)?;
     let mut crc = flate2::Crc::new();
     crc.update(body);
-    if crc.sum().to_be_bytes() != checksum || cardinality > u64::from(MAX_ROWS) {
+    if crc.sum().to_be_bytes() != checksum || cardinality > rows {
         return None;
     }
     let bitmap = body.strip_prefix(&[0xd1, 0xd3, 0x39, 0x64])?;
-    let (count, bitmap) = bitmap.split_at_checked(8)?;
-    match (u64::from_le_bytes(count.try_into().ok()?), cardinality) {
-        (0, 0) if bitmap.is_empty() => Some(roaring::RoaringBitmap::new()),
-        (1, _) => {
-            // Browser previews cannot contain positions outside the first
-            // 32-bit partition of the portable Roaring vector.
-            let mut bitmap = bitmap.strip_prefix(&[0; 4])?;
-            let decoded = roaring::RoaringBitmap::deserialize_from(&mut bitmap).ok()?;
-            (bitmap.is_empty()
-                && decoded.len() == cardinality
-                && decoded.max().is_none_or(|position| position < MAX_ROWS))
-            .then_some(decoded)
+    let (count, mut bitmap) = bitmap.split_at_checked(8)?;
+    let mut previous = None;
+    let mut total = 0_u64;
+    for _ in 0..u64::from_le_bytes(count.try_into().ok()?) {
+        let (key, rest) = bitmap.split_at_checked(4)?;
+        bitmap = rest;
+        let high = u32::from_le_bytes(key.try_into().ok()?);
+        if previous.is_some_and(|last| last >= high) {
+            return None;
         }
-        _ => None,
+        previous = Some(high);
+        let decoded = roaring::RoaringBitmap::deserialize_from(&mut bitmap).ok()?;
+        let last = (u64::from(high) << 32) | u64::from(decoded.max()?);
+        total = total.checked_add(decoded.len())?;
+        if last >= rows || total > cardinality {
+            return None;
+        }
+        visit(decoded);
     }
+    (bitmap.is_empty() && total == cardinality).then_some(())
 }
 
 pub(super) fn unsupported(reason: &str) -> CatalogError {
@@ -271,6 +299,8 @@ mod tests {
             [0, 1, 70_000]
         );
         assert!(positions(&blob, 2).is_none());
+        assert!(super::decode_vector(&blob, 3, 70_000, |_| {}).is_none());
+        assert!(super::decode_vector(&blob, 3, 70_001, |_| {}).is_some());
         let mut corrupt = blob;
         corrupt[9] ^= 1;
         assert!(positions(&corrupt, 3).is_none());

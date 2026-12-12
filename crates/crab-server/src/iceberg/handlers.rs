@@ -119,14 +119,21 @@ async fn credentials(
     } else {
         false
     };
-    delegation::issue(
+    let result = delegation::issue(
         &catalog.server,
         &catalog.principal,
         catalog.repository.id,
         metadata.table_uuid,
         &metadata.location,
         write,
-    )
+    );
+    let operation = if write {
+        "issue_write_credentials"
+    } else {
+        "issue_read_credentials"
+    };
+    catalog.audit(operation, Some(metadata.table_uuid), result.is_ok());
+    result
 }
 
 async fn load_result(
@@ -516,13 +523,15 @@ pub(super) async fn load_table(
     let _permit = server.iceberg.admit()?;
     let (catalog, pointer) = table_pointer(server, &principal, &prefix, &namespace, &name).await?;
     let metadata = catalog.metadata(&pointer).await?;
-    load_result(
+    let result = load_result(
         &catalog,
         &headers,
         Some(&pointer.metadata_location),
         &metadata,
     )
-    .await
+    .await;
+    catalog.audit("load_table", Some(metadata.table_uuid), result.is_ok());
+    result
 }
 
 pub(super) async fn load_credentials(

@@ -20,6 +20,7 @@ mod dependencies;
 mod error;
 mod handlers;
 pub(crate) mod maintenance;
+mod manifest_cache;
 mod metadata;
 mod names;
 mod pagination;
@@ -84,6 +85,7 @@ type Turns = HashMap<(Uuid, String), Arc<tokio::sync::Mutex<()>>>;
 
 /// Catalog state shared by every request.
 pub(crate) struct State {
+    cache: Option<std::path::PathBuf>,
     /// One catalog commit at a time per branch, so commits to one branch
     /// queue here instead of racing publication.
     turns: std::sync::Mutex<Turns>,
@@ -96,6 +98,7 @@ pub(crate) struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            cache: None,
             turns: std::sync::Mutex::default(),
             requests: Arc::new(Semaphore::new(REQUEST_CAPACITY)),
             previews: Arc::new(Semaphore::new(4)),
@@ -106,6 +109,13 @@ impl Default for State {
 }
 
 impl State {
+    pub(crate) fn new(root: &std::path::Path) -> Self {
+        Self {
+            cache: Some(root.join("iceberg-manifests.sqlite")),
+            ..Self::default()
+        }
+    }
+
     fn admit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, CatalogError> {
         Arc::clone(&self.requests)
             .try_acquire_owned()
@@ -382,6 +392,22 @@ pub(super) struct Catalog {
 }
 
 impl Catalog {
+    // Correlate admitted requests without exposing credentials, account names,
+    // ref names or table paths in operator logs. Scope the actor to one repository.
+    fn audit(&self, operation: &'static str, table: Option<Uuid>, success: bool) {
+        let actor = self.principal.identity().map(|identity| {
+            let mut id = blake3::Hasher::new_derive_key("Crab Iceberg audit actor v1");
+            id.update(self.repository.id.as_bytes());
+            id.update(&(identity.issuer.len() as u64).to_be_bytes());
+            id.update(identity.issuer.as_bytes());
+            id.update(identity.subject.as_bytes());
+            id.finalize().to_hex().to_string()
+        });
+        tracing::info!(target: "crab_server::iceberg::audit",
+            repository = %self.repository.id, actor = actor.as_deref(), table = ?table,
+            operation, success, "Iceberg request");
+    }
+
     async fn open(
         server: Arc<Server>,
         principal: &Principal,
@@ -710,11 +736,13 @@ async fn read_metadata(
 
 /// Verifies the reserved catalog tree before a native ref mutation becomes visible.
 pub(crate) fn publication_observer(
+    server: &Server,
     repository: &Repository,
 ) -> crab_git::receive_plan::SubtreeObserver {
     let runtime = tokio::runtime::Handle::current();
     let layout = repository.layout.clone();
     let repository_id = repository.id;
+    let cache = server.iceberg.cache.clone();
     let mut verified = std::collections::HashSet::new();
     crab_git::receive_plan::SubtreeObserver {
         root: tree::ROOT.as_bytes(),
@@ -760,7 +788,7 @@ pub(crate) fn publication_observer(
                 let pointer = Pointer::parse(repository_id, path, data)?;
                 runtime.block_on(async {
                     let metadata = read_metadata(repository_id, &layout, &pointer).await?;
-                    dependencies::verify(repository_id, &layout, &metadata).await
+                    dependencies::verify(repository_id, &layout, &metadata, cache.as_deref()).await
                 })?;
             }
             Ok(())
