@@ -495,7 +495,12 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
     harness.close().await;
 }
 
-async fn download(harness: &Harness, owner: &str, repository: &Repository, path: &str) -> Bytes {
+pub(super) async fn download(
+    harness: &Harness,
+    owner: &str,
+    repository: &Repository,
+    path: &str,
+) -> Bytes {
     harness
         .http
         .get(format!(

@@ -24,6 +24,7 @@ mod current_usage;
 pub(crate) mod delivery;
 pub(crate) mod delivery_coverage;
 pub(crate) mod delivery_waiver;
+mod egress;
 pub(crate) mod history;
 pub(crate) mod history_retirement;
 pub(crate) mod http;
@@ -641,6 +642,13 @@ impl Billing {
                     SqlStr::from_static(include_str!(
                         "migrations/202612110042_delivery_waivers.sql"
                     )),
+                    false,
+                ),
+                Migration::new(
+                    202612110043,
+                    "shared organization egress budgets".into(),
+                    MigrationType::Simple,
+                    SqlStr::from_static(include_str!("migrations/202612110043_egress.sql")),
                     false,
                 ),
             ]

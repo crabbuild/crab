@@ -292,6 +292,47 @@ incomplete attempts, unsupported meter revisions and ambiguous activation
 overlaps pending. Export attempts stay outside the charged total. An audited
 month with zero eligible attempts records an explicit zero certificate.
 
+### Limit outgoing traffic for an organization
+
+Use private management to inspect or set a positive byte rate for an existing
+billing account. Choose the rate from qualified service capacity. An unset
+test account returns `null` and has no rate limit. Check each payer before
+pilot enrollment. The included monthly download allowance is independent
+of this operational limit.
+
+```sh
+crab-server --config server.toml billing egress --organization "$organization"
+crab-server --config server.toml billing egress --organization "$organization" \
+  --bytes-per-second "$bytes_per_second"
+```
+
+All replicas using this ledger share one allocation per payer per PostgreSQL
+UTC second. Git pack responses, LFS downloads, browser payloads and catalog
+S3 downloads consume it together, including free exports. A fixed window can
+allow two bursts on opposite sides of a second boundary. The rate measures
+payload leaving Crab, excluding protocol overhead and internal origin reads.
+It does not impose a monthly spend cap.
+
+The response waits for the next window after exhausting capacity. Reservations
+are bounded by the next 8 MiB checkpoint and expire at the second boundary.
+A rate change preserves existing reservations. Allow one window for it to
+take full effect. A dropped stream can waste capacity until the next second,
+but its invoice only counts confirmed output. If the ledger is unavailable,
+Crab cannot grant more capacity. A client may need to resume a partial download.
+
+On a disposable ledger with the Stripe test setup below, run the shared
+rate tests. They use an authenticated browser API download and signed S3
+range read through local listeners, plus a Git data stream at the common
+delivery boundary on a second PostgreSQL pool.
+Another test holds the payer row across cancellation and verifies that
+traffic resumes as free export and ends at expiry. Repeat the exercise
+through the deployed listeners on separate replicas.
+
+```sh
+cargo nextest run -p crab-server --lib --locked --run-ignored ignored-only \
+  --test-threads 1 -E 'test(billing::tests::egress::)'
+```
+
 ### Review an interrupted delivery
 
 A delivery without a checkpoint for 15 minutes can be fenced by the billing

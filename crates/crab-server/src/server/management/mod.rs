@@ -75,6 +75,12 @@ pub(crate) fn router(server: Arc<Server>, peers: Router) -> Router {
             post(recover_invoice).layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
         .route(
+            "/internal/organizations/{organization}/billing/egress",
+            get(egress_limit)
+                .put(set_egress_limit)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/internal/organizations/{organization}/billing/delivery-waiver/{period}",
             get(pending_delivery)
                 .post(waive_delivery_tail)
@@ -197,6 +203,45 @@ async fn set_collection_status(
         "Stripe collection state set by private management"
     );
     Ok(Json(status))
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct EgressLimit {
+    bytes_per_second: i64,
+}
+
+async fn egress_limit(
+    State(server): State<Arc<Server>>,
+    axum::extract::Path(organization): axum::extract::Path<Uuid>,
+) -> crate::app::Result<Json<Option<EgressLimit>>> {
+    let billing = server.billing.as_ref().ok_or(crate::app::Error::NotFound)?;
+    let rate = billing
+        .egress_limit(organization)
+        .await
+        .map_err(coverage_error)?;
+    Ok(Json(
+        rate.map(|bytes_per_second| EgressLimit { bytes_per_second }),
+    ))
+}
+
+async fn set_egress_limit(
+    State(server): State<Arc<Server>>,
+    axum::extract::Path(organization): axum::extract::Path<Uuid>,
+    Json(limit): Json<EgressLimit>,
+) -> crate::app::Result<Json<EgressLimit>> {
+    let _permit = admit(&server)?;
+    if limit.bytes_per_second <= 0 {
+        return Err(crate::app::Error::Invalid(
+            "Egress bytes per second must be positive",
+        ));
+    }
+    let billing = server.billing.as_ref().ok_or(crate::app::Error::NotFound)?;
+    billing
+        .set_egress_limit(organization, limit.bytes_per_second)
+        .await
+        .map_err(coverage_error)?;
+    Ok(Json(limit))
 }
 
 async fn pending_delivery(

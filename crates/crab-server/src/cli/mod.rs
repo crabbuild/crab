@@ -132,6 +132,13 @@ enum BillingCommand {
         #[arg(long, requires = "fingerprint")]
         audit_digest: Option<String>,
     },
+    /// Inspect or set the organization's shared outgoing payload rate.
+    Egress {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        bytes_per_second: Option<i64>,
+    },
     /// Inspect the oldest fenced download or waive its unconfirmed tail after review.
     DeliveryWaiver {
         #[arg(long)]
@@ -669,6 +676,30 @@ pub(super) async fn run() -> crab_server::Result<()> {
                 reqwest::Method::GET
             };
             let response = management_request(&config, method, path, input.as_ref()).await?;
+            println!(
+                "{}",
+                response
+                    .text()
+                    .await
+                    .map_err(|source| crab_server::Error::Healthcheck { source })?
+            );
+            Ok(())
+        }
+        Command::Billing {
+            command:
+                BillingCommand::Egress {
+                    organization,
+                    bytes_per_second,
+                },
+        } => {
+            let path = format!("/internal/organizations/{organization}/billing/egress");
+            let input = bytes_per_second.map(|rate| serde_json::json!({"bytes_per_second": rate}));
+            let method = if input.is_some() {
+                reqwest::Method::PUT
+            } else {
+                reqwest::Method::GET
+            };
+            let response = management_request(&config, method, &path, input.as_ref()).await?;
             println!(
                 "{}",
                 response

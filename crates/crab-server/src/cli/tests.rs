@@ -28,6 +28,32 @@ fn billing_collection_defaults_to_status() {
 }
 
 #[test]
+fn billing_egress_inspects_or_sets_a_positive_rate() {
+    let payer = uuid::Uuid::now_v7().to_string();
+    let base = [
+        "crab-server",
+        "--config",
+        "server.toml",
+        "billing",
+        "egress",
+        "--organization",
+        &payer,
+    ];
+    assert!(Arguments::try_parse_from(base).is_ok());
+    for (rate, valid) in [
+        ("1", true),
+        ("0", false),
+        ("-1", false),
+        ("9223372036854775808", false),
+    ] {
+        assert_eq!(
+            Arguments::try_parse_from(base.into_iter().chain(["--bytes-per-second", rate])).is_ok(),
+            valid
+        );
+    }
+}
+
+#[test]
 fn delivery_waiver_requires_a_complete_review_or_reads_the_oldest_gap() {
     let organization = uuid::Uuid::now_v7().to_string();
     let attempt = uuid::Uuid::now_v7().to_string();

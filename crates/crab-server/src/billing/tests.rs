@@ -26,6 +26,8 @@ use super::{
 mod activation;
 #[path = "tests/delivery_waiver.rs"]
 mod delivery_waiver;
+#[path = "tests/egress.rs"]
+mod egress;
 #[path = "tests/import_cutover.rs"]
 mod import_cutover;
 #[path = "tests/inception.rs"]

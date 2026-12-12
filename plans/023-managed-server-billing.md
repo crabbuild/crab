@@ -120,6 +120,15 @@ Private management can pause or resume Stripe draft collection. The pause
 waits for active draft reconciliation and leaves usage ingestion running.
 Billing shows the deployment's collection hold to owners with activated
 billing while preserving their usage and issued invoice history.
+Private management can set a shared outgoing byte rate for each billing
+account. PostgreSQL serializes reservations per organization in fixed UTC
+seconds. A grant expires by the end of that second. The metered response
+checks the database service cutoff before sending, including after a wait.
+Only emitted payload reaches delivery checkpoints. Free exports share the
+rate without contributing to charges. Test accounts with no configured
+rate remain unshaped. See [outgoing traffic limits](../crates/crab-server/docs/billing.md#limit-outgoing-traffic-for-an-organization).
+Storage, staging and upload limits and a deployed multi-replica exercise
+remain open.
 Delivery attempts carry the metered surface, version, and placement generation.
 Private management records the independent delivery-route audit for an exact
 payer and past service window. The worker freezes admission to that window

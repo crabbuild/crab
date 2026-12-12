@@ -10,12 +10,11 @@ use axum::{
 };
 use futures_util::{StreamExt, stream};
 use sqlx_core::query::query;
-use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{Billing, Error};
+use super::{Billing, Error, egress::Grant};
 
-const CHECKPOINT_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const CHECKPOINT_BYTES: usize = 8 * 1024 * 1024;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
 const IDLE_HEARTBEAT: Duration = Duration::from_secs(60);
 pub(crate) const GIT_PACK_RESPONSE: &str = "x-crab-internal-git-pack";
@@ -125,7 +124,7 @@ impl Billing {
         let placement = i64::try_from(target.placement_generation).map_err(|_| Error::Reconcile)?;
         // Take the payer lock before sampling time. A request waiting behind a
         // period close must enter the new period, even if its SQL started earlier.
-        let opened: Option<(Option<Uuid>, bool, i64, bool)> =
+        let opened: Option<(Option<Uuid>, bool, i64, bool, i64)> =
             sqlx_core::query_as::query_as(
             "WITH account AS MATERIALIZED (
                 SELECT organization, cancellation_at, export_ends_at
@@ -134,6 +133,7 @@ impl Billing {
                 SELECT account.*, clock_timestamp() AS admitted FROM account
              ), admission AS (
                 SELECT floor(EXTRACT(epoch FROM admitted))::bigint AS admitted_at,
+                    (EXTRACT(epoch FROM admitted) * 1000000)::bigint AS admitted_micros,
                     organization, export_ends_at, cancellation_at,
                     EXTRACT(epoch FROM (month AT TIME ZONE 'UTC'))::bigint AS period_start,
                     EXTRACT(epoch FROM ((month + INTERVAL '1 month') AT TIME ZONE 'UTC'))::bigint AS month_end,
@@ -150,7 +150,7 @@ impl Billing {
              )
              SELECT (SELECT attempt FROM opened), expired,
                     LEAST(month_end, CASE WHEN export THEN export_ends_at ELSE cancellation_at END),
-                    COALESCE(export AND export_ends_at <= month_end, false)
+                    COALESCE(export AND export_ends_at <= month_end, false), admitted_micros
              FROM admission",
         )
         .bind(attempt)
@@ -163,15 +163,23 @@ impl Billing {
         .bind(surface.name())
         .fetch_optional(&self.pool)
         .await?;
-        let Some((attempt, expired, end, expires)) = opened else {
+        let Some((attempt, expired, end, expires, admitted)) = opened else {
             return Ok(None);
         };
         if expired {
             return Err(Error::ExportExpired);
         }
+        // Use a monotonic timer to seal an idle stream. A busy stream also
+        // checks the database cutoff on each grant, even after a lock wait.
+        let remaining = end
+            .checked_mul(1_000_000)
+            .and_then(|value| value.checked_sub(admitted))
+            .and_then(|micros| u64::try_from(micros).ok())
+            .ok_or(Error::InvalidPeriod)?;
         Ok(Some(Segment {
             attempt: attempt.ok_or(Error::Conflict)?,
-            end: OffsetDateTime::from_unix_timestamp(end).map_err(|_| Error::InvalidPeriod)?,
+            end,
+            deadline: Instant::now() + Duration::from_micros(remaining),
             expires,
         }))
     }
@@ -208,6 +216,8 @@ impl Billing {
             target,
             surface,
             segment,
+            remaining_hint: http_body::Body::size_hint(&body).lower(),
+            grant: None,
             source: body.into_data_stream(),
             remainder: Bytes::new(),
             emitted: 0,
@@ -258,7 +268,8 @@ fn raw_browser_download_routes_are_payloads_but_metadata_and_head_are_not() {
 
 struct Segment {
     attempt: Uuid,
-    end: OffsetDateTime,
+    end: i64,
+    deadline: Instant,
     expires: bool,
 }
 
@@ -268,6 +279,8 @@ struct Transfer {
     surface: Surface,
     segment: Segment,
     source: BodyDataStream,
+    remaining_hint: u64,
+    grant: Option<Grant>,
     remainder: Bytes,
     emitted: i64,
     checkpointed: i64,
@@ -276,24 +289,24 @@ struct Transfer {
 }
 
 impl Transfer {
+    fn checkpoint_deadline(&self) -> Instant {
+        let interval = if self.emitted == self.checkpointed {
+            IDLE_HEARTBEAT
+        } else {
+            CHECKPOINT_INTERVAL
+        };
+        self.last_checkpoint + interval
+    }
+
     async fn next(&mut self) -> Result<Option<Bytes>, Box<dyn std::error::Error + Send + Sync>> {
         while self.remainder.is_empty() {
-            let pending = self.emitted != self.checkpointed;
-            let interval = if pending {
-                CHECKPOINT_INTERVAL
-            } else {
-                IDLE_HEARTBEAT
-            };
-            let limit = self.last_checkpoint + interval;
-            let remaining = Duration::try_from(self.segment.end - OffsetDateTime::now_utc())
-                .unwrap_or_default();
-            let end = Instant::now() + remaining;
+            let limit = self.checkpoint_deadline().min(self.segment.deadline);
             let frame = tokio::select! {
                 frame = self.source.next() => frame,
-                () = tokio::time::sleep_until(limit.min(end).into()), if !self.closed => {
+                () = tokio::time::sleep_until(limit.into()), if !self.closed => {
                     // Flush an emitted tail even while the origin stalls. At
                     // rollover, waiting for the next frame must not wedge the old period.
-                    let rollover = OffsetDateTime::now_utc() >= self.segment.end;
+                    let rollover = Instant::now() >= self.segment.deadline;
                     self.checkpoint(rollover).await?;
                     if rollover && self.segment.expires {
                         return Err(Error::ExportExpired.into());
@@ -317,8 +330,8 @@ impl Transfer {
                 }
             }
         }
-        loop {
-            if OffsetDateTime::now_utc() >= self.segment.end {
+        let room = loop {
+            if Instant::now() >= self.segment.deadline {
                 if !self.closed {
                     self.checkpoint(true).await?;
                 }
@@ -330,26 +343,55 @@ impl Transfer {
                     .begin_delivery(&self.target, self.surface)
                     .await?
                     .ok_or(Error::Conflict)?;
+                self.grant = None;
                 self.emitted = 0;
                 self.checkpointed = 0;
                 self.last_checkpoint = Instant::now();
                 self.closed = false;
-                if OffsetDateTime::now_utc() >= self.segment.end {
+                if Instant::now() >= self.segment.deadline {
                     return Err(Error::Conflict.into());
                 }
             }
             let pending = self.emitted - self.checkpointed;
-            if pending >= CHECKPOINT_BYTES as i64
-                || self.last_checkpoint.elapsed() >= IDLE_HEARTBEAT
-                || pending > 0 && self.last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL
-            {
+            let due = self.checkpoint_deadline();
+            if pending >= CHECKPOINT_BYTES as i64 || Instant::now() >= due {
                 self.checkpoint(false).await?;
                 continue;
             }
-            break;
-        }
-        let room = CHECKPOINT_BYTES - (self.emitted - self.checkpointed) as usize;
-        let bytes = self.remainder.split_to(self.remainder.len().min(room));
+            let room = CHECKPOINT_BYTES - pending as usize;
+            if let Some(grant) = &mut self.grant
+                && grant.available()
+            {
+                let count = room.min(grant.remaining).min(self.remainder.len());
+                grant.remaining -= count;
+                break count;
+            }
+            // Reserve only known payload. After waiting, recheck the segment,
+            // export deadline and checkpoint before yielding even one byte.
+            let wanted = self
+                .remaining_hint
+                .max(self.remainder.len() as u64)
+                .min(room as u64);
+            let grant = Grant::reserve(
+                &self.billing,
+                self.target.organization,
+                wanted as usize,
+                self.segment.end,
+            );
+            // A busy payer must not delay the last emitted checkpoint. An
+            // abandoned allocation expires without creating billable usage.
+            let Ok(result) =
+                tokio::time::timeout_at(due.min(self.segment.deadline).into(), grant).await
+            else {
+                continue;
+            };
+            self.grant = result?;
+            if self.grant.is_none() {
+                self.segment.deadline = Instant::now();
+            }
+        };
+        let bytes = self.remainder.split_to(room);
+        self.remaining_hint = self.remaining_hint.saturating_sub(bytes.len() as u64);
         self.emitted = self
             .emitted
             .checked_add(bytes.len() as i64)

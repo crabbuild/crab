@@ -674,6 +674,10 @@ These are the cross-path rules. Read them before changing any owner above.
   capture records after replay under exclusive GC admission. The separate sweep
   persists its fence before publication, observes provider grace and keeps
   exclusive admission through admitted deletes and native fence release.
+- `src/billing/egress.rs` reserves outgoing capacity for the shared delivery
+  observer. Keep reservations distinct from confirmed bytes. Recheck the
+  segment cutoff after waiting, including when switching to free export.
+  `billing egress` is a private management command.
 - `src/billing/delivery_coverage.rs` owns the delivery-month audit binding,
   admission freeze, and certificate. Freeze under the payer lock and compute
   the certificate from immutable terminal attempts outside that lock.
