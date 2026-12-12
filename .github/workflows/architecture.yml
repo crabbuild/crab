@@ -356,6 +356,7 @@ jobs:
           modes=(default)
           if [[ "$QUALIFY_HUB_LARGE" == true ]]; then
             modes=(warm 1)
+            export RUST_LOG="info,crab_server::huggingface::staging=debug"
             export HUB_CGROUP_ROOT="/sys/fs/cgroup/crab-hub-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
             export HUB_SERVER_BINARY="$CRAB_HTTP_CELL_TEST_BINARY"
             # Move the launcher before exec so the fixture can signal the real server PID.

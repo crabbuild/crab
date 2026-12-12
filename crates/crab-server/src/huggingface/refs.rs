@@ -96,7 +96,7 @@ pub(super) async fn commits(
         .transpose()
         .map_err(|_| HubError::bad_request("The commit history cursor is invalid"))?;
     let request = PageRequest::new(100, after).map_err(HubError::read)?;
-    let revision = hub::revision(&revision)?;
+    let revision = super::pulls::revision(&hub, &repository, &revision).await?;
     let pinned = hub.pin(&repository, OperationKind::History).await?;
     let revision = pinned.hub_revision(&repository, revision);
     let read = async {
@@ -194,7 +194,8 @@ pub(super) async fn create_tag(
     let (repository, writer) = hub.writer(&principal, &kind, &owner, &name).await?;
     let reference = tag_ref(&input.tag)?;
     let pinned = hub.pin(&repository, OperationKind::Resolve).await?;
-    let revision = pinned.hub_revision(&repository, hub::revision(&revision)?);
+    let revision = super::pulls::revision(&hub, &repository, &revision).await?;
+    let revision = pinned.hub_revision(&repository, revision);
     let exists = pinned.git.refs().find(&reference).is_some();
     let resolved = if exists {
         Ok(None)

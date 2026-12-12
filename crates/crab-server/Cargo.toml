@@ -30,6 +30,7 @@ crab-xet = { workspace = true, features = ["chunker"] }
 gix-attributes = { workspace = true }
 gix-glob = { workspace = true }
 gix-hash = { workspace = true }
+gix-ignore = { workspace = true }
 gix-diff = { workspace = true, features = ["blob"] }
 gix-merge = { workspace = true }
 gix-object = { workspace = true }

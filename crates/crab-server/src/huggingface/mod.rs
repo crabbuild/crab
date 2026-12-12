@@ -41,6 +41,8 @@ mod copies;
 mod dedup;
 mod hub;
 mod lfs;
+mod management;
+mod pulls;
 mod refs;
 mod repos;
 mod staging;
@@ -92,6 +94,19 @@ pub(crate) fn router(server: Arc<Server>, public: Router) -> Router {
         .route("/livez", get(crate::server::http::livez))
         .route("/api/whoami-v2", get(hub::whoami))
         .route("/api/repos/create", post(repos::create_repository))
+        .route(
+            "/api/repos/delete",
+            axum::routing::delete(management::delete_repository),
+        )
+        .route("/api/repos/move", post(management::move_repository))
+        .route(
+            "/{owner}/{name}/discussions/{number}",
+            get(pulls::model_url),
+        )
+        .route(
+            "/{kind}/{owner}/{name}/discussions/{number}",
+            get(pulls::typed_url),
+        )
         .route("/api/validate-yaml", post(repos::validate_yaml))
         .route("/api/{kind}/{owner}/{name}", get(hub::repository))
         .route("/api/{kind}/{owner}/{name}/refs", get(refs::list))
@@ -137,8 +152,12 @@ pub(crate) fn router(server: Arc<Server>, public: Router) -> Router {
             post(copies::duplicate),
         )
         .route(
-            "/api/{kind}/{owner}/{name}/branch/{branch}",
-            post(repos::create_branch),
+            "/api/{kind}/{owner}/{name}/branch/{*branch}",
+            post(repos::create_branch).delete(management::delete_branch),
+        )
+        .route(
+            "/api/{kind}/{owner}/{name}/settings",
+            axum::routing::put(management::update_settings),
         )
         .route(
             "/{owner}/{name}/info/lfs/objects/batch",

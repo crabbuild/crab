@@ -378,6 +378,22 @@ def copy_native(api: HfApi, work: Path) -> None:
 
 
 
+def pull_request(api: HfApi, work: Path) -> None:
+    repo = "alice/pull-upload"
+    api.create_repo(repo, private=True)
+    before = api.repo_info(repo).sha
+    review = api.upload_file(repo_id=repo, path_in_repo="review.txt", path_or_fileobj=b"review",
+                             commit_message="Review this upload", create_pr=True)
+    check(review.pr_revision, f"refs/pr/{review.pr_num}", "stock pull revision")
+    check(api.repo_info(repo).sha, before, "base head remains unchanged")
+    path = hf_hub_download(repo, "review.txt", cache_dir=work, revision=review.pr_revision)
+    check(Path(path).read_bytes(), b"review", "download from pull revision")
+    api.upload_file(repo_id=repo, revision=review.pr_revision, path_in_repo="review.txt",
+                    path_or_fileobj=b"updated")
+    path = hf_hub_download(repo, "review.txt", cache_dir=work, revision=review.pr_revision)
+    check(Path(path).read_bytes(), b"updated", "resume upload to pull revision")
+
+
 def shared_seed(api: HfApi, work: Path) -> None:
     api.create_repo("alice/shared-seed", private=True)
     api.create_repo("alice/shared-target", private=True)
@@ -401,5 +417,5 @@ def shared_reuse(api: HfApi, work: Path) -> None:
 if __name__ == "__main__":
     phase, work = sys.argv[1], Path(sys.argv[2])
     phases = {"upload": upload, "reupload": reupload, "lfs": lfs, "download": download, "copy": copy_native,
-              "shared-seed": shared_seed, "shared-reuse": shared_reuse}
+              "pull-request": pull_request, "shared-seed": shared_seed, "shared-reuse": shared_reuse}
     phases[phase](HfApi(), work)
