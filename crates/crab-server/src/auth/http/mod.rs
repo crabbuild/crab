@@ -1,6 +1,6 @@
 use super::{
-    AuthError, Authentication, FLOW_LIFETIME, Flow, GROUP_SESSION_LIFETIME, Identity, Principal,
-    SESSION_LIFETIME, Session, cookie_value, key, now_epoch,
+    AuthError, Authentication, Destination, FLOW_LIFETIME, Flow, GROUP_SESSION_LIFETIME, Identity,
+    Principal, SESSION_LIFETIME, Session, cookie_value, key, now_epoch,
     transport::{bounded_http, discover},
 };
 use crate::{
@@ -46,15 +46,54 @@ pub(crate) async fn login(
     let auth = server.auth.as_ref().ok_or(AuthError::Invalid)?;
     let return_to = query.return_to.unwrap_or_else(|| "/".into());
     validate_return_to(auth, &return_to)?;
+    start(
+        auth,
+        Destination::Login(return_to),
+        server.email.is_some(),
+        query.sign_up,
+    )
+    .await
+}
+
+fn configuration(auth: &Authentication) -> Result<[u8; 32], AuthError> {
+    let config = &auth.config;
+    let github = config.github.as_ref();
+    let registration = serde_json::to_vec(&(
+        config.provider,
+        auth.issuer(),
+        &config.client_id,
+        config.public_url.as_str(),
+        github.map(|g| (&g.authorize_url, &g.token_url, &g.api_url)),
+    ))?;
+    let mut hash = blake3::Hasher::new_derive_key("crab provider qualification v1");
+    hash.update(&registration);
+    if let Some(secret) = &auth.secret {
+        hash.update(secret.secret().as_bytes());
+    }
+    Ok(*hash.finalize().as_bytes())
+}
+
+pub(super) async fn qualify(State(server): State<Arc<Server>>) -> Result<Response, AuthError> {
+    let auth = server.auth.as_ref().ok_or(AuthError::Disabled)?;
+    let target = Destination::ProviderCheck {
+        configuration: configuration(auth)?,
+    };
+    start(auth, target, false, false).await
+}
+
+async fn start(
+    auth: &Authentication,
+    return_to: Destination,
+    notification_email: bool,
+    sign_up: bool,
+) -> Result<Response, AuthError> {
     match auth.config.provider {
-        AuthProvider::Oidc => {
-            login_oidc(auth, return_to, server.email.is_some(), query.sign_up).await
-        }
+        AuthProvider::Oidc => login_oidc(auth, return_to, notification_email, sign_up).await,
         AuthProvider::GitHub => {
-            if query.sign_up {
+            if sign_up {
                 return Err(AuthError::Invalid);
             }
-            login_github(auth, return_to, server.email.is_some()).await
+            login_github(auth, return_to, notification_email).await
         }
     }
 }
@@ -82,7 +121,7 @@ fn validate_return_to(auth: &Authentication, return_to: &str) -> Result<(), Auth
 
 async fn login_oidc(
     auth: &Authentication,
-    return_to: String,
+    return_to: Destination,
     notification_email: bool,
     sign_up: bool,
 ) -> Result<Response, AuthError> {
@@ -148,7 +187,7 @@ async fn login_oidc(
 
 async fn login_github(
     auth: &Authentication,
-    return_to: String,
+    return_to: Destination,
     notification_email: bool,
 ) -> Result<Response, AuthError> {
     let github = auth.config.github.clone().unwrap_or_default();
@@ -258,6 +297,13 @@ async fn finish_login(
         if claim.flow.provider != auth.config.provider {
             return Err(AuthError::Invalid);
         }
+        if let Destination::ProviderCheck {
+            configuration: expected,
+        } = &claim.flow.return_to
+            && *expected != configuration(auth)?
+        {
+            return Err(AuthError::Invalid);
+        }
         let code = query.code.ok_or(AuthError::Invalid)?;
         match auth.config.provider {
             AuthProvider::Oidc => verify_oidc_login(server, &claim.flow, code, &mut stage).await,
@@ -274,7 +320,16 @@ async fn finish_login(
         }
         Ok(verified) => {
             let flow = claim.admit(auth).await?;
-            establish_session(server, &headers, flow.return_to, verified).await
+            match flow.return_to {
+                Destination::Login(target) => {
+                    establish_session(server, &headers, target, verified).await
+                }
+                Destination::ProviderCheck { .. } => Ok((
+                    [(header::SET_COOKIE, auth.cookie(true, "", Duration::ZERO)?)],
+                    Json(serde_json::json!({"provider":flow.provider,"verified":true})),
+                )
+                    .into_response()),
+            }
         }
     }
 }
