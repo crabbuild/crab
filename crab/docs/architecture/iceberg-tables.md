@@ -51,8 +51,12 @@ What runs:
   table format is v2. V3 accepts row lineage, deletion vector references,
   schema defaults, and wrapped encryption key metadata. Managed tables
   require `gc.enabled=false`.
-- **Repository UI.** The Tables tab lists tables at the selected Git revision
-  and shows catalog connection settings. On a branch, signed-in writers can
+- **Repository UI.** The Tables tab browses namespaces and tables in bounded
+  pages at the selected Git revision and shows catalog connection settings.
+  Continuation cursors retain the first page's commit. Links on later pages
+  open the pinned revision, and returning to the first page refreshes the
+  branch. Opening a table reads its pointer without listing its siblings.
+  On a branch, signed-in writers can
   create namespaces and tables, rename tables within their namespace, and drop
   table pointers. The browser submits the displayed commit as a precondition
   and retries recover through the native publication receipt. A table pointer

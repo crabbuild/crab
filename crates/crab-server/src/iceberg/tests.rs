@@ -115,6 +115,66 @@ async fn catalog_pages_keep_the_first_commit_and_reject_other_scopes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn browser_pages_stay_pinned_when_a_namespace_changes() {
+    let h = Harness::with_ci_key("iceberg-browser-pages").await;
+    let alice = h.login().await;
+    let key = create_key(&h, &alice, "write").await;
+    let s3 = serve(&h).await;
+    let prefix = catalog(&h, &s3, &key, "dev").await;
+    let namespaces = format!("{prefix}/namespaces");
+    for levels in [&["analytics"][..], &["analytics", "archive"], &["other"]] {
+        let (status, answer) = call(
+            &h,
+            &key,
+            Method::POST,
+            &namespaces,
+            Some(json!({"namespace": levels})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+    let tables = format!("{namespaces}/analytics/tables");
+    let (status, answer) = call(&h, &key, Method::POST, &tables, Some(create("events"))).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+
+    let path = "/api/repos/team/private/tables?rev=dev";
+    let browse = format!("{path}&namespace=analytics&limit=1");
+    let first = h.json(&browse, &alice).await;
+    assert_eq!(first["namespaces"], json!(["analytics.archive"]));
+    assert_eq!(first["tables"], json!([]));
+    let cursor = first["next_cursor"].as_str().unwrap();
+
+    let (status, answer) = call(&h, &key, Method::POST, &tables, Some(create("backfill"))).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+
+    let scoped = h
+        .http
+        .get(format!(
+            "{}{path}&namespace=other&cursor={cursor}",
+            h.origin
+        ))
+        .header(reqwest::header::COOKIE, &alice)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(scoped.status(), StatusCode::BAD_REQUEST);
+
+    let last = h.json(&format!("{browse}&cursor={cursor}"), &alice).await;
+    assert_eq!(last["commit"], first["commit"]);
+    assert_eq!(last["tables"], json!(["events"]));
+    assert!(last["next_cursor"].is_null());
+
+    let detail = h
+        .json(&format!("{path}&namespace=analytics&table=events"), &alice)
+        .await;
+    assert_ne!(detail["commit"], first["commit"]);
+    assert_eq!(detail["table"]["name"], "analytics.events");
+    assert_eq!(detail["namespaces"], json!([]));
+    assert_eq!(detail["tables"], json!([]));
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn registration_adopts_only_verified_managed_metadata() {
     let h = Harness::with_ci_key("iceberg").await;
     let alice = h.login().await;
