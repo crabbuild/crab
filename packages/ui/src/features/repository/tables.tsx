@@ -1,7 +1,9 @@
+import { ChevronRightIcon, FolderIcon, Table2Icon } from "lucide-react";
 import type { ReactNode } from "react";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import {
   endpoint,
   navigate,
@@ -36,9 +38,13 @@ export default function RepositoryTables({
 }: Props) {
   const namespace = url.searchParams.get("namespace") ?? undefined;
   const table = url.searchParams.get("table") ?? undefined;
+  const cursor = table
+    ? undefined
+    : url.searchParams.get("cursor") || undefined;
   const params = { view: "tables", rev: revision };
+  const firstPage = repoHref(repo, { ...params, namespace });
   const state = useRequest<IcebergBrowserView>(
-    endpoint(repo, "tables", { rev: revision, namespace, table }),
+    endpoint(repo, "tables", { rev: revision, namespace, table, cursor }),
     repo.id,
   );
   return (
@@ -61,7 +67,14 @@ export default function RepositoryTables({
         )}
       </div>
       <Result state={state} timingLabel="Iceberg tables">
-        {({ connection, commit, namespaces, tables, table: detail }) =>
+        {({
+          connection,
+          commit,
+          namespaces,
+          tables,
+          next_cursor,
+          table: detail,
+        }) =>
           connection ? (
             <div className="space-y-5">
               <nav
@@ -88,6 +101,7 @@ export default function RepositoryTables({
                 {table && <span aria-current="page">/ {table}</span>}
               </nav>
               {account &&
+                !cursor &&
                 repo.access === "write" &&
                 !repo.archived &&
                 commit &&
@@ -126,48 +140,90 @@ export default function RepositoryTables({
                   )}
                 </TableDetails>
               ) : (
-                <>
-                  {namespaces.length + tables.length === 0 && (
+                <section className="space-y-3" aria-label="Catalog entries">
+                  {namespaces.length + tables.length === 0 ? (
                     <p className="rounded-md border px-4 py-6 text-sm text-muted-foreground">
-                      {namespace
-                        ? "This namespace is empty."
-                        : "This revision has no Iceberg namespaces."}
+                      {cursor || next_cursor
+                        ? "No catalog entries on this page."
+                        : namespace
+                          ? "This namespace is empty."
+                          : "This revision has no Iceberg namespaces."}
                     </p>
-                  )}
-                  {namespaces.length + tables.length > 0 && (
+                  ) : (
                     <ul className="divide-y rounded-md border">
                       {namespaces.map((name) => (
-                        <li key={name}>
-                          <Link
-                            className="flex items-center justify-between gap-3 px-4 py-2 hover:bg-muted"
-                            href={repoHref(repo, {
-                              ...params,
-                              namespace: name,
-                            })}
-                          >
-                            <span>{name.split(".").at(-1)}</span>
-                            <Badge variant="outline">Namespace</Badge>
-                          </Link>
-                        </li>
+                        <CatalogEntry
+                          key={`namespace:${name}`}
+                          label={name.split(".").at(-1) ?? name}
+                          kind="Namespace"
+                          href={repoHref(repo, {
+                            ...params,
+                            rev: cursor && commit ? commit : revision,
+                            namespace: name,
+                          })}
+                        />
                       ))}
                       {tables.map((name) => (
-                        <li key={name}>
-                          <Link
-                            className="flex items-center justify-between gap-3 px-4 py-2 hover:bg-muted"
-                            href={repoHref(repo, {
-                              ...params,
-                              namespace,
-                              table: name,
-                            })}
-                          >
-                            <span>{name}</span>
-                            <Badge variant="outline">Table</Badge>
-                          </Link>
-                        </li>
+                        <CatalogEntry
+                          key={`table:${name}`}
+                          label={name}
+                          kind="Table"
+                          href={repoHref(repo, {
+                            ...params,
+                            rev: cursor && commit ? commit : revision,
+                            namespace,
+                            table: name,
+                          })}
+                        />
                       ))}
                     </ul>
                   )}
-                </>
+                  {(cursor || next_cursor) && (
+                    <nav
+                      aria-label="Catalog pages"
+                      className="flex flex-wrap items-center justify-between gap-3"
+                    >
+                      {commit && (
+                        <p className="text-xs text-muted-foreground">
+                          Pinned to{" "}
+                          <Link
+                            className="font-mono underline-offset-4 hover:underline"
+                            href={repoHref(repo, {
+                              view: "commit",
+                              rev: commit,
+                            })}
+                          >
+                            {short(commit)}
+                          </Link>
+                        </p>
+                      )}
+                      <div className="ml-auto flex flex-wrap items-center gap-2">
+                        {cursor && (
+                          <Button asChild variant="ghost" size="sm">
+                            <Link href={firstPage}>Back to first page</Link>
+                          </Button>
+                        )}
+                        {next_cursor && (
+                          <Button asChild variant="outline" size="sm">
+                            <Link
+                              href={repoHref(repo, {
+                                ...params,
+                                namespace,
+                                cursor: next_cursor,
+                              })}
+                            >
+                              Next page
+                              <ChevronRightIcon
+                                data-icon="inline-end"
+                                aria-hidden="true"
+                              />
+                            </Link>
+                          </Button>
+                        )}
+                      </div>
+                    </nav>
+                  )}
+                </section>
               )}
               <details className="rounded-md border px-4 py-3">
                 <summary className="cursor-pointer font-medium">
@@ -225,7 +281,39 @@ export default function RepositoryTables({
           )
         }
       </Result>
+      {cursor && state.error && (
+        <Button asChild variant="outline" size="sm">
+          <Link href={firstPage}>Back to first page</Link>
+        </Button>
+      )}
     </section>
+  );
+}
+
+function CatalogEntry({
+  href,
+  kind,
+  label,
+}: {
+  href: string;
+  kind: "Namespace" | "Table";
+  label: string;
+}) {
+  const Icon = kind === "Namespace" ? FolderIcon : Table2Icon;
+  return (
+    <li>
+      <Link
+        className="flex min-w-0 items-center gap-3 px-4 py-2.5 text-sm hover:bg-muted focus-visible:bg-muted"
+        href={href}
+      >
+        <Icon
+          className="size-4 shrink-0 text-muted-foreground"
+          aria-hidden="true"
+        />
+        <span className="min-w-0 grow break-all font-medium">{label}</span>
+        <span className="shrink-0 text-xs text-muted-foreground">{kind}</span>
+      </Link>
+    </li>
   );
 }
 

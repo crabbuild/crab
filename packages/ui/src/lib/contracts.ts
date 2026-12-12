@@ -62,7 +62,7 @@ export type IcebergSnapshot = { id: string, operation: string, timestamp_ms: num
 export type IcebergTableView = { name: string, location: string, schema: unknown, current_snapshot: string | null, snapshot_count: number, snapshots: Array<IcebergSnapshot>, };
 
 // prettier-ignore
-export type IcebergBrowserView = { connection: IcebergConnection | null, commit: string | null, namespaces: Array<string>, tables: Array<string>, table: IcebergTableView | null, };
+export type IcebergBrowserView = { connection: IcebergConnection | null, commit: string | null, namespaces: Array<string>, tables: Array<string>, next_cursor: string | null, table: IcebergTableView | null, };
 
 // prettier-ignore
 export type IcebergRetention = { min_snapshots: number, max_snapshot_age_hours: number, };

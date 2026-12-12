@@ -20,10 +20,12 @@ use super::{
     handlers::parse,
     metadata::{CreateTable, TableMetadata},
     names::{Namespace, TableName},
+    pagination::{Item, List},
     replay::Key,
 };
 use crate::{app, auth::Principal, server::Server};
 
+const BROWSE_PAGE_SIZE: usize = 100;
 const SNAPSHOT_LIMIT: usize = 50;
 const MAX_SCHEMA_BYTES: usize = 512 * 1024;
 
@@ -185,6 +187,8 @@ struct Selection {
     rev: Option<String>,
     namespace: Option<String>,
     table: Option<String>,
+    cursor: Option<String>,
+    limit: Option<usize>,
 }
 
 #[derive(Default, Serialize)]
@@ -194,6 +198,7 @@ pub(crate) struct IcebergBrowserView {
     commit: Option<String>,
     namespaces: Vec<String>,
     tables: Vec<String>,
+    next_cursor: Option<String>,
     table: Option<IcebergTableView>,
 }
 
@@ -315,6 +320,7 @@ async fn browse_view(
         ..IcebergBrowserView::default()
     };
     if selection.rev.is_none()
+        && selection.cursor.is_none()
         && repository
             .ref_oid(&connection_ref)
             .await
@@ -334,36 +340,45 @@ async fn browse_view(
         principal: membership.principal,
         reference: connection_ref,
     };
-    let reader = catalog.read().await?;
-    view.commit = Some(reader.snapshot.commit_oid().to_string());
-    let result = async {
-        if let Some(namespace) = namespace.as_ref() {
-            reader.namespace(namespace).await?;
-            view.tables = reader
-                .tables(namespace)
-                .await?
-                .into_iter()
-                .map(|table| table.name)
-                .collect();
-            if let Some(name) = selection.table.as_deref() {
-                let table = TableName::new(namespace.clone(), name)?;
-                let pointer = reader.table(&table).await?;
-                let metadata = catalog.metadata(&pointer).await?;
-                view.table = Some(IcebergTableView::new(table, metadata));
-            }
-        } else if selection.table.is_some() {
-            return Err(CatalogError::BadRequest("Choose a table namespace".into()).into());
+    if let Some(name) = selection.table.as_deref() {
+        let namespace =
+            namespace.ok_or_else(|| CatalogError::BadRequest("Choose a table namespace".into()))?;
+        let table = TableName::new(namespace, name)?;
+        let reader = catalog.read().await?;
+        view.commit = Some(reader.snapshot.commit_oid().to_string());
+        let result = async {
+            reader.namespace(&table.namespace).await?;
+            let pointer = reader.table(&table).await?;
+            let metadata = catalog.metadata(&pointer).await?;
+            Ok(IcebergTableView::new(table, metadata))
         }
-        view.namespaces = reader
-            .namespaces(namespace.as_ref())
-            .await?
-            .into_iter()
-            .map(|namespace| namespace.to_string())
-            .collect();
-        Ok(view)
+        .await;
+        view.table = Some(reader.finish(result).await?);
+    } else {
+        let size = selection
+            .limit
+            .unwrap_or(BROWSE_PAGE_SIZE)
+            .min(BROWSE_PAGE_SIZE);
+        if size == 0 {
+            return Err(CatalogError::BadRequest("limit must be positive".into()).into());
+        }
+        let page = catalog
+            .page(
+                List::Children(namespace.as_ref()),
+                selection.cursor.as_deref(),
+                size,
+                true,
+            )
+            .await?;
+        view.commit = Some(page.commit);
+        view.next_cursor = page.next;
+        for item in page.items {
+            match item {
+                Item::Namespace(namespace) => view.namespaces.push(namespace.to_string()),
+                Item::Table(table) => view.tables.push(table.name),
+            }
+        }
     }
-    .await;
-    let view = reader.finish(result).await?;
     let current = app::membership(&server, &principal, &repository).await?;
     if !current.s3_access || !current.principal.can_read(repository.id) {
         return Err(app::Error::NotFound.into());

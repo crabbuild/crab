@@ -22,12 +22,35 @@ pub(super) enum List<'a> {
     Namespaces(Option<&'a Namespace>),
     Tables(&'a Namespace),
     Views(&'a Namespace),
+    Children(Option<&'a Namespace>),
+}
+
+pub(super) enum Item {
+    Namespace(Namespace),
+    Table(TableName),
+}
+
+impl Item {
+    fn rest_value(self) -> Value {
+        match self {
+            Self::Namespace(namespace) => json!(namespace.levels()),
+            Self::Table(table) => {
+                json!({"namespace": table.namespace.levels(), "name": table.name})
+            }
+        }
+    }
+}
+
+pub(super) struct Page {
+    pub(super) commit: String,
+    pub(super) items: Vec<Item>,
+    pub(super) next: Option<String>,
 }
 
 impl List<'_> {
     fn namespace(&self) -> Option<&Namespace> {
         match self {
-            Self::Namespaces(parent) => *parent,
+            Self::Namespaces(parent) | Self::Children(parent) => *parent,
             Self::Tables(namespace) | Self::Views(namespace) => Some(namespace),
         }
     }
@@ -36,25 +59,27 @@ impl List<'_> {
         match self {
             Self::Namespaces(_) => "namespaces",
             Self::Tables(_) | Self::Views(_) => "identifiers",
+            Self::Children(_) => "children",
         }
     }
 
-    async fn item(&self, reader: &Reader, entry: &TreeEntry) -> Result<Option<Value>, Failure> {
+    async fn item(&self, reader: &Reader, entry: &TreeEntry) -> Result<Option<Item>, Failure> {
         let table = match self {
-            Self::Namespaces(parent) => {
+            Self::Namespaces(parent) | Self::Children(parent) if entry.kind == EntryKind::Tree => {
                 return Ok(reader
                     .namespace_child(*parent, entry)
                     .await?
-                    .map(|namespace| json!(namespace.levels())));
+                    .map(Item::Namespace));
             }
+            Self::Children(parent) => parent.and_then(|namespace| table_entry(namespace, entry)),
             Self::Tables(namespace) => table_entry(namespace, entry),
             Self::Views(namespace) if entry.kind == EntryKind::Blob => {
                 tree::view_file_name(file_name(entry))
                     .and_then(|name| TableName::new((*namespace).clone(), name).ok())
             }
-            Self::Views(_) => None,
+            Self::Namespaces(_) | Self::Views(_) => None,
         };
-        Ok(table.map(|table| json!({"namespace": table.namespace.levels(), "name": table.name})))
+        Ok(table.map(Item::Table))
     }
 }
 
@@ -113,6 +138,25 @@ impl Catalog {
         } else {
             MAX_LISTED
         };
+        let field = list.field();
+        let page = self
+            .page(list, query.page_token.as_deref(), size, paginated)
+            .await?;
+        let items = page
+            .items
+            .into_iter()
+            .map(Item::rest_value)
+            .collect::<Vec<_>>();
+        Ok(json!({field: items, "next-page-token": page.next}))
+    }
+
+    pub(super) async fn page(
+        &self,
+        list: List<'_>,
+        token: Option<&str>,
+        size: usize,
+        paginated: bool,
+    ) -> Result<Page, CatalogError> {
         let folder = list
             .namespace()
             .map_or_else(|| tree::ROOT.to_owned(), tree::namespace_folder);
@@ -125,9 +169,7 @@ impl Catalog {
             folder,
         );
         let key = blake3::keyed_hash(&self.server.cursor_key, scope.as_bytes());
-        let token = query
-            .page_token
-            .as_deref()
+        let token = token
             .filter(|token| !token.is_empty())
             .map(|token| Token::decode(token, key.as_bytes()))
             .transpose()?;
@@ -140,6 +182,7 @@ impl Catalog {
             }
             None => self.read().await?,
         };
+        let commit = reader.snapshot.commit_oid().to_string();
         let result = async {
             if let Some(namespace) = list.namespace() {
                 reader.namespace(namespace).await?;
@@ -151,7 +194,11 @@ impl Catalog {
         .await;
         let (items, next) = reader.finish(result).await?;
         let next = next.map(|token| token.encode(key.as_bytes())).transpose()?;
-        Ok(json!({list.field(): items, "next-page-token": next}))
+        Ok(Page {
+            commit,
+            items,
+            next,
+        })
     }
 }
 
@@ -164,7 +211,7 @@ impl Reader {
         mut offset: usize,
         size: usize,
         paginated: bool,
-    ) -> Result<(Vec<Value>, Option<Token>), Failure> {
+    ) -> Result<(Vec<Item>, Option<Token>), Failure> {
         let path = git_path(folder)?;
         let mut items = Vec::new();
         loop {
@@ -182,24 +229,29 @@ impl Reader {
                         .into());
                     }
                     // Keep the first eligible entry of the next result page.
-                    let token = Token {
-                        commit: self.snapshot.commit_oid().to_string(),
-                        after: after
-                            .as_ref()
-                            .map(|cursor| URL_SAFE_NO_PAD.encode(cursor.as_bytes())),
-                        offset: index,
-                    };
-                    return Ok((items, Some(token)));
+                    return Ok((items, Some(self.list_token(after.as_ref(), index))));
                 }
                 items.push(item);
             }
             match page.next {
+                // Bound browser work even when most entries are unrelated to the catalog.
+                Some(next) if matches!(list, List::Children(_)) => {
+                    return Ok((items, Some(self.list_token(Some(&next), 0))));
+                }
                 Some(next) => {
                     after = Some(next);
                     offset = 0;
                 }
                 None => return Ok((items, None)),
             }
+        }
+    }
+
+    fn list_token(&self, after: Option<&PageCursor>, offset: usize) -> Token {
+        Token {
+            commit: self.snapshot.commit_oid().to_string(),
+            after: after.map(|cursor| URL_SAFE_NO_PAD.encode(cursor.as_bytes())),
+            offset,
         }
     }
 }

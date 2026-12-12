@@ -12,6 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use futures_util::{StreamExt as _, stream};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -34,6 +35,8 @@ use crate::{
 
 const POLL: Duration = Duration::from_secs(10);
 const RUN_TIMEOUT: Duration = Duration::from_secs(120);
+const REPOSITORIES_PER_POLL: usize = 8;
+const CONCURRENT_REPOSITORIES: usize = 2;
 const MAX_TABLES: usize = 256;
 const MAX_NAMESPACES: usize = 256;
 
@@ -147,29 +150,27 @@ async fn configure(
 }
 
 pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
-    let mut cursor = 0;
+    let mut cursor = None;
     loop {
         tokio::select! {
             () = server.cancellation.cancelled() => return Ok(()),
             () = tokio::time::sleep(POLL) => {}
         }
-        let repositories = server.repositories.values();
-        if repositories.is_empty() {
-            continue;
-        }
-        let first = cursor % repositories.len();
-        let count = repositories.len().min(8);
-        for offset in 0..count {
-            let repository = &repositories[(first + offset) % repositories.len()];
-            let result = tokio::select! {
-                () = server.cancellation.cancelled() => return Ok(()),
-                result = run_repository(&server, repository) => result,
-            };
-            if let Err(error) = result {
-                tracing::debug!(repository = %repository.id, %error, "Iceberg maintenance deferred");
+        let repositories = server
+            .repositories
+            .next_batch(&mut cursor, REPOSITORIES_PER_POLL);
+        let batch = stream::iter(repositories).for_each_concurrent(CONCURRENT_REPOSITORIES, |repository| {
+            let server = &server;
+            async move {
+                if let Err(error) = run_repository(server, &repository).await {
+                    tracing::debug!(repository = %repository.id, %error, "Iceberg maintenance deferred");
+                }
             }
+        });
+        tokio::select! {
+            () = server.cancellation.cancelled() => return Ok(()),
+            () = batch => {}
         }
-        cursor = (first + count) % repositories.len();
     }
 }
 

@@ -124,6 +124,146 @@ test("table creation pins the displayed branch and retries the same request", as
   await expect(page.getByRole("button", { name: "Drop table" })).toHaveCount(0);
 });
 
+test("table browsing pins later pages and recovers from an invalid cursor", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { lifecycle } = await mockPullRequest(page);
+  await page.route("**/api/repos/team/project/tables/maintenance", (route) =>
+    route.fulfill({
+      json: {
+        reference: null,
+        retention: null,
+        due_ms: null,
+        running_since_ms: null,
+        history: [],
+      },
+    }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/tables",
+    (route) => {
+      const cursor = new URL(route.request().url()).searchParams.get("cursor");
+      if (cursor === "invalid") {
+        return route.fulfill({
+          status: 400,
+          json: { error: { message: "Invalid Iceberg page token" } },
+        });
+      }
+      if (cursor !== null) expect(cursor).toBe("page-two");
+      return route.fulfill({
+        json: {
+          connection: {
+            warehouse: "team/project/refs/heads/feature/docs",
+            reference: "refs/heads/feature/docs",
+            region: "us-east-1",
+          },
+          commit: lifecycle.head,
+          namespaces: cursor ? [] : ["analytics.archive"],
+          tables: cursor ? ["events"] : [],
+          next_cursor: cursor ? null : "page-two",
+          table: null,
+        },
+      });
+    },
+  );
+  const path = "/team/project/tables/feature%2Fdocs?namespace=analytics";
+  await page.goto(path);
+  await expect(
+    page.getByRole("link", { name: "archive Namespace" }),
+  ).toBeVisible();
+  await page.getByRole("link", { name: "Next page" }).click();
+  await expect(page).toHaveURL(/cursor=page-two/);
+  await expect(
+    page.getByRole("link", { name: "events Table" }),
+  ).toHaveAttribute(
+    "href",
+    `/team/project/tables/${lifecycle.head}?namespace=analytics&table=events`,
+  );
+  await expect(
+    page.getByRole("navigation", { name: "Catalog pages" }),
+  ).toContainText("Pinned to");
+
+  await page.goto(`${path}&cursor=invalid`);
+  await expect(page.getByRole("alert")).toContainText(
+    "Invalid Iceberg page token",
+  );
+  await page.getByRole("link", { name: "Back to first page" }).click();
+  await expect(page).toHaveURL(new URL(path, page.url()).href);
+  await expect(
+    page.getByRole("link", { name: "archive Namespace" }),
+  ).toBeVisible();
+});
+
+test("maintenance updates from due to running to a recorded failure", async ({
+  page,
+}) => {
+  const { lifecycle } = await mockPullRequest(page);
+  const now = Date.now();
+  await page.clock.install({ time: now });
+  let reads = 0;
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/tables",
+    (route) =>
+      route.fulfill({
+        json: {
+          connection: {
+            warehouse: "team/project/refs/heads/main",
+            reference: "refs/heads/main",
+            region: "us-east-1",
+          },
+          commit: lifecycle.head,
+          namespaces: [],
+          tables: [],
+          next_cursor: null,
+          table: null,
+        },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/tables/maintenance",
+    (route) => {
+      reads += 1;
+      return route.fulfill({
+        json: {
+          reference: null,
+          retention: null,
+          compact: true,
+          due_ms: reads < 3 ? now : now + 86_400_000,
+          running_since_ms: reads === 2 ? now : null,
+          history:
+            reads < 3
+              ? []
+              : [
+                  {
+                    id: "run-1",
+                    started_ms: now,
+                    finished_ms: now + 20_000,
+                    reference: "refs/heads/main",
+                    expired_snapshots: null,
+                    compacted_files: null,
+                    error:
+                      "The scheduling account needs current administrator access",
+                  },
+                ],
+        },
+      });
+    },
+  );
+  await page.goto("/team/project/tables/main");
+  await expect(page.getByText("Maintenance is due.")).toBeVisible();
+  await page.clock.fastForward(10_000);
+  await expect(page.getByText(/Running since/)).toBeVisible();
+  await page.clock.fastForward(10_000);
+  const result = page.getByRole("listitem").filter({ hasText: "Failed" });
+  await expect(result).toContainText(
+    "The scheduling account needs current administrator access",
+  );
+  await expect(page.getByText(/Next run /)).toBeVisible();
+  await page.clock.fastForward(60_000);
+  expect(reads).toBe(3);
+});
+
 // PyArrow files with Iceberg field IDs. The first has a dropped column,
 // the second uses an older name and type, and the third has stored nulls.
 const previewFiles = [
