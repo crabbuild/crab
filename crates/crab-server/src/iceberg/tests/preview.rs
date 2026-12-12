@@ -372,8 +372,6 @@ async fn scheduled_compaction_rewrites_files_and_preserves_tagged_rows() {
 #[ignore = "requires an isolated RustFS bucket"]
 async fn rustfs_scheduled_compaction_rewrites_files_and_preserves_tagged_rows() {
     let store = crate::tests::http::rustfs_store("iceberg-compaction");
-    assert_scheduled_compaction(
-        Harness::with_ci_key_store("iceberg-compaction", None, store).await,
-    )
-    .await;
+    assert_scheduled_compaction(Harness::with_ci_key_store("iceberg-compaction", store).await)
+        .await;
 }
