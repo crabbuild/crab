@@ -20,7 +20,6 @@ pub mod inventory;
 pub mod journal;
 pub mod marks;
 pub mod parallel_enum;
-mod read_retention;
 
 #[cfg(test)]
 mod capsule_cleanup_tests;
@@ -37,6 +36,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+use crab_remote::repository_gc;
 #[cfg(test)]
 use futures_util::stream::FuturesUnordered;
 use futures_util::{StreamExt, TryStreamExt};
@@ -333,7 +333,7 @@ pub struct ShardListSnapshot {
 // ---------------------------------------------------------------------------
 
 /// Minimum allowed grace period (1 hour).
-const MIN_GRACE_PERIOD: Duration = Duration::from_secs(3600);
+const MIN_GRACE_PERIOD: Duration = repository_gc::MINIMUM_GRACE;
 
 /// Filter out objects that are within the grace period relative to T0.
 ///
@@ -613,38 +613,22 @@ impl ObjectDeleter for StoreObjectDeleter {
     {
         Box::pin(async move {
             let path = ObjectPath::from(object.key.clone());
-            let current = match self.store.head(&path).await {
-                Ok(current) => current,
-                Err(CrabError::NotFound { .. }) => return Ok(CandidateDelete::Deleted),
-                Err(error) => return Err(error),
-            };
-            let has_identity = object.e_tag.is_some() || object.version.is_some();
-            if !has_identity {
-                return Err(CrabError::Configuration {
-                    key: "gc.object_identity".to_owned(),
-                    origin: format!(
-                        "provider returned no stable ETag or version for {}",
-                        object.key
-                    ),
-                });
-            }
-            let identity_matches = object
-                .e_tag
-                .as_ref()
-                .is_none_or(|e_tag| current.e_tag.as_ref() == Some(e_tag))
-                && object
-                    .version
-                    .as_ref()
-                    .is_none_or(|version| current.version.as_ref() == Some(version));
-            let cutoff = policy.snapshot_at - policy.grace_period.max(MIN_GRACE_PERIOD);
-            if !identity_matches
-                || current.size != object.size
-                || (!policy.force && SystemTime::from(current.last_modified) >= cutoff)
-            {
-                return Ok(CandidateDelete::Retained);
-            }
-            self.store.delete(&path).await?;
-            Ok(CandidateDelete::Deleted)
+            let cutoff = (!policy.force)
+                .then(|| policy.snapshot_at - policy.grace_period.max(MIN_GRACE_PERIOD));
+            let deleted = repository_gc::revalidate_and_delete(
+                self.store.as_storage(),
+                &path,
+                object.size,
+                object.e_tag.as_deref(),
+                object.version.as_deref(),
+                cutoff,
+            )
+            .await?;
+            Ok(if deleted {
+                CandidateDelete::Deleted
+            } else {
+                CandidateDelete::Retained
+            })
         })
     }
 }
@@ -3079,14 +3063,15 @@ pub async fn run_repo_remote_gc(
     // Auth-issued view-local content has one repository owner. Its hint pages
     // need global admission before the repository sweep, matching publisher order.
     // An arbitrary explicit layout does not establish that ownership.
-    let global = if !args.dry_run && owns_scoped_hint_pages(store, router) {
-        Some(
-            crate::maintenance::GcSweepLease::acquire(store, router.global_prefix(), cancel)
-                .await?,
-        )
-    } else {
-        None
-    };
+    let global =
+        if !args.dry_run && repository_gc::owns_scoped_hint_pages(store.as_storage(), router) {
+            Some(
+                crate::maintenance::GcSweepLease::acquire(store, router.global_prefix(), cancel)
+                    .await?,
+            )
+        } else {
+            None
+        };
     let operation = run_capsule_gc(
         args,
         store,
@@ -3104,15 +3089,6 @@ pub async fn run_repo_remote_gc(
         (Ok(outcome), Ok(())) => Ok(outcome),
         (Err(error), _) | (Ok(_), Err(error)) => Err(error),
     }
-}
-
-fn owns_scoped_hint_pages<S>(store: &Store, layout: &crab_storage::StoreLayout<S>) -> bool {
-    store.storage_scope().is_some_and(|scope| {
-        !scope.repo_prefix.is_empty()
-            && scope.repo_prefix == layout.repo_prefix()
-            && scope.global_prefix == layout.global_prefix()
-            && scope.global_prefix == format!("{}/.crab", scope.repo_prefix)
-    })
 }
 
 async fn run_capsule_gc(
@@ -3190,7 +3166,6 @@ async fn run_capsule_gc(
             }
             sweep_capsule_objects(
                 args,
-                store,
                 &layout,
                 fenced.record().root(),
                 view.capsule_run_pointers(),
@@ -3233,7 +3208,6 @@ async fn run_capsule_gc(
 )]
 async fn sweep_capsule_objects(
     args: &GcArgs,
-    store: &Store,
     layout: &crab_storage::StoreLayout<crab_storage::Store>,
     root: &crab_metadata::capsule_protocol::RepositoryRoot,
     capsule_runs: &[crab_metadata::capsule_protocol::CapsulePointer],
@@ -3244,488 +3218,45 @@ async fn sweep_capsule_objects(
     grace_period: Duration,
     started: Instant,
     retirement_time: Option<i64>,
-    mut table_objects: Vec<object_store::ObjectMeta>,
+    table_objects: Vec<object_store::ObjectMeta>,
 ) -> Result<GcOutcome> {
-    let mut reachable = HashSet::new();
-    let mut verified_catalogs = HashSet::new();
-    if let Some(checkpoint) = root.checkpoint() {
-        reachable.insert(
-            layout
-                .capsule_checkpoint_path(checkpoint.hash())
-                .to_string(),
-        );
-        mark_layered_checkpoint_sources(layout, checkpoint, &mut reachable, &mut verified_catalogs)
-            .await?;
-    }
-    reachable.extend(
-        capsule_runs
-            .iter()
-            .map(|run| layout.capsule_path(run.hash()).to_string()),
-    );
-    let active_keys = reachable.clone();
-    if let Some(history) = root.history() {
-        let segments = crab_metadata::capsule_protocol::load_history_chain(
-            layout,
-            history,
-            crab_metadata::capsule_protocol::MAX_HISTORY_CHAIN_SEGMENTS,
-            crab_metadata::capsule_protocol::MAX_HISTORY_CHAIN_BYTES,
-        )
-        .await?;
-        for segment in segments {
-            reachable.insert(
-                layout
-                    .capsule_history_segment_path(segment.hash())
-                    .to_string(),
-            );
-            reachable.insert(
-                layout
-                    .capsule_checkpoint_path(segment.checkpoint().hash())
-                    .to_string(),
-            );
-            mark_layered_checkpoint_sources(
-                layout,
-                segment.checkpoint(),
-                &mut reachable,
-                &mut verified_catalogs,
-            )
-            .await?;
-            reachable.extend(
-                segment
-                    .capsule_runs()
-                    .iter()
-                    .map(|run| layout.capsule_path(run.hash()).to_string()),
-            );
-        }
-    }
-    reachable.extend(coordinator_protected_keys.iter().cloned());
-    mark_derived_index_objects(
-        store.as_storage(),
+    let plan = repository_gc::plan(
         layout,
-        manifest,
-        &mut reachable,
-        &mut verified_catalogs,
-    )
-    .await?;
-
-    let readers = store.list_prefix(&layout.read_retention_prefix()).await?;
-    let claims = read_retention::claims(layout, &readers, retirement_time).await?;
-    // A reader may have captured a dropped ref before this root was fenced.
-    // Until those captures retire, keep their table files even if no live ref names them.
-    if !claims.is_empty() {
-        table_objects.clear();
-    }
-    let reader_owners = claims.keys().cloned().collect::<HashSet<_>>();
-    let reader_prefix = format!("{}/", layout.read_retention_prefix());
-    for (owner, claim) in claims {
-        let mut capture = crab_metadata::capsule_protocol::RetainedReadCapture::open(
-            layout.clone(),
-            &owner,
-            root.repository_id(),
-            claim.hash(),
-            claim.size(),
-        )
-        .await?;
-        if let Some(checkpoint) = capture.checkpoint() {
-            reachable.insert(
-                layout
-                    .capsule_checkpoint_path(checkpoint.hash())
-                    .to_string(),
-            );
-            mark_layered_checkpoint_sources(
-                layout,
-                checkpoint,
-                &mut reachable,
-                &mut verified_catalogs,
-            )
-            .await?;
-        }
-        while let Some(runs) = capture.next_runs().await? {
-            reachable.extend(
-                runs.iter()
-                    .map(|run| layout.capsule_path(run.hash()).to_string()),
-            );
-        }
-    }
-    // A live claim protects its complete private descriptor chain. Unclaimed
-    // uploads and terminal claims remain subject to the immutable-object grace.
-    reachable.extend(
-        readers
-            .iter()
-            .filter(|object| {
-                object
-                    .location
-                    .as_ref()
-                    .strip_prefix(&reader_prefix)
-                    .and_then(|path| path.split_once('/'))
-                    .is_some_and(|(owner, _)| reader_owners.contains(owner))
-            })
-            .map(|object| object.location.to_string()),
-    );
-
-    let scoped_hints = owns_scoped_hint_pages(store, layout);
-    let hint_pages = if scoped_hints {
-        // Authenticate the entire current page closure before selecting garbage.
-        // Destructive sweeps hold global admission against hint-root publication.
-        let (_, live) = crab_metadata::capsule_protocol::CapsuleChunkIndex::new(layout)
-            .objects(layout.store(), u64::MAX)
-            .await?;
-        reachable.extend(live.into_iter().map(|(path, _)| path.to_string()));
-        store
-            .list_prefix(&layout.capsule_chunk_pages_prefix())
-            .await?
-    } else {
-        Vec::new()
-    };
-    check_cancelled(cancel)?;
-
-    let capsule_prefix = layout.repo_path("v2/capsules/");
-    let checkpoint_prefix = layout.repo_path("v2/checkpoints/");
-    let catalog_prefix = layout.capsule_catalog_prefix();
-    let pack_layer_prefix = layout.repo_path("v2/pack-layers/");
-    let history_prefix = layout.repo_path("v2/history/");
-    let metadata_prefix = layout.repo_path("metadata/");
-    let index_prefixes = ["path-state", "commit-graph", "git-object-index"]
-        .map(|kind| format!("{metadata_prefix}/{kind}/"));
-    let browse_root_prefix = layout.repo_path("v2/browse-roots/");
-    let manifests_prefix = layout.repo_path("manifests/");
-    let path_state_descriptor_prefix = layout.repo_path("manifests/path-state-");
-    let commit_graph_descriptor_prefix = layout.repo_path("manifests/commit-graph-");
-    let object_index_descriptor_prefix = layout.repo_path("manifests/git-object-index-");
-    let first_page_prefix = layout.repo_path("manifests/first-page-");
-    let (
-        capsules,
-        checkpoints,
-        catalogs,
-        pack_layers,
-        history,
-        metadata_objects,
-        browse_root_objects,
-        manifests,
-    ) = tokio::try_join!(
-        store.list_prefix(&capsule_prefix),
-        store.list_prefix(&checkpoint_prefix),
-        store.list_prefix(&catalog_prefix),
-        store.list_prefix(&pack_layer_prefix),
-        store.list_prefix(&history_prefix),
-        store.list_prefix(&metadata_prefix),
-        store.list_prefix(&browse_root_prefix),
-        store.list_prefix(&manifests_prefix),
-    )?;
-    let source_head_prefix = format!("{}/", layout.capsule_source_heads_prefix());
-    let source_heads = history
-        .iter()
-        .filter(|object| object.location.as_ref().starts_with(&source_head_prefix))
-        .map(|object| object.location.clone())
-        .collect::<Vec<_>>();
-    // Source lifetime is established by publishers, independent of optional
-    // browse readiness. Reuse the history enumeration rather than add another LIST.
-    let retained =
-        crab_metadata::capsule_protocol::load_retained_capsule_sources(layout, &source_heads)
-            .await?;
-    reachable.extend(retained.paths().iter().map(ToString::to_string));
-    // One metadata scan covers derived index bodies. Lifetime roots belong to
-    // protocol control; unrelated metadata never becomes a deletion candidate.
-    let derived_index_objects = metadata_objects
-        .into_iter()
-        .filter(|object| {
-            index_prefixes
-                .iter()
-                .any(|prefix| object.location.as_ref().starts_with(prefix))
-        })
-        .chain(browse_root_objects)
-        .chain(hint_pages)
-        .chain(manifests.into_iter().filter(|object| {
-            let key = object.location.as_ref();
-            key.starts_with(path_state_descriptor_prefix.as_ref())
-                || key.starts_with(commit_graph_descriptor_prefix.as_ref())
-                || key.starts_with(object_index_descriptor_prefix.as_ref())
-                || key.starts_with(first_page_prefix.as_ref())
-        }))
-        .collect::<Vec<_>>();
-    let derived_index_keys = derived_index_objects
-        .iter()
-        .map(|object| object.location.to_string())
-        .collect::<HashSet<_>>();
-    let cutoff = snapshot_at - grace_period.max(MIN_GRACE_PERIOD);
-    // Classify the same unique source objects used by the sweep, not members
-    // repeated across checkpoints. Provider sizes avoid extra payload reads.
-    let mut accounting = GcOutcome::default();
-    for object in capsules.iter().chain(&pack_layers) {
-        let bytes = if active_keys.contains(object.location.as_ref()) {
-            &mut accounting.active_pack_bytes
-        } else if reachable.contains(object.location.as_ref()) {
-            &mut accounting.retained_history_pack_bytes
-        } else if SystemTime::from(object.last_modified) >= cutoff {
-            &mut accounting.grace_period_pack_bytes
-        } else {
-            &mut accounting.collectible_pack_bytes
-        };
-        *bytes = bytes.saturating_add(object.size);
-    }
-    let table_keys = table_objects
-        .iter()
-        .map(|object| object.location.to_string())
-        .collect::<HashSet<_>>();
-    let candidates = capsules
-        .into_iter()
-        .chain(checkpoints)
-        .chain(catalogs)
-        .chain(pack_layers)
-        .chain(history)
-        .chain(derived_index_objects)
-        .chain(readers)
-        .chain(table_objects)
-        .filter(|object| !reachable.contains(object.location.as_ref()))
-        // Per-ref publications do not register in one shared writer object.
-        // Snapshot readers may still hold an older head, so even forced GC
-        // retains the immutable-object grace period instead of racing them.
-        .filter(|object| SystemTime::from(object.last_modified) < cutoff)
-        .collect::<Vec<_>>();
-    if args.dry_run {
-        accounting.derived_index_objects_deleted = candidates
-            .iter()
-            .filter(|object| derived_index_keys.contains(object.location.as_ref()))
-            .count() as u64;
-        accounting.table_objects_deleted = candidates
-            .iter()
-            .filter(|object| table_keys.contains(object.location.as_ref()))
-            .count() as u64;
-        accounting.packs_deleted = candidates.len() as u64
-            - accounting.derived_index_objects_deleted
-            - accounting.table_objects_deleted;
-        accounting.bytes_reclaimed = candidates
-            .iter()
-            .fold(0u64, |bytes, object| bytes.saturating_add(object.size));
-    } else {
-        let deleter = StoreObjectDeleter::new(store.clone());
-        let policy = DeletePolicy {
+        repository_gc::Snapshot {
+            root,
+            capsule_runs,
+            manifest,
+            protected_keys: coordinator_protected_keys,
             snapshot_at,
             grace_period,
-            // Keep the v2 reader grace at HEAD too: a same-content rewrite
-            // may refresh Last-Modified without changing its ETag or size.
-            force: false,
-        };
-        let concurrency = args.delete_concurrency.max(1);
-        let objects = candidates
-            .into_iter()
-            .map(|object| ObjectMeta {
-                key: object.location.to_string(),
-                size: object.size,
-                last_modified: SystemTime::from(object.last_modified),
-                e_tag: object.e_tag,
-                version: object.version,
-                storage_class: None,
-                transitioned_at: None,
-            })
-            .collect::<Vec<_>>();
-        let mut deleted = GcOutcome::default();
-        // A sent provider delete can finish after its request future is dropped.
-        // Keep admission until the shared executor drains every admitted result,
-        // including cancellation and returned errors.
-        let result = execute_deletes(
-            &objects,
-            cancel,
-            concurrency,
-            &deleter,
-            &mut deleted,
-            None,
-            Some(policy),
-        )
-        .await;
-        check_cancelled(cancel)?;
-        if let Some(error) = result.first_error {
-            return Err(error);
-        }
-        accounting.derived_index_objects_deleted = result
-            .deleted_keys
-            .iter()
-            .filter(|key| derived_index_keys.contains(key.as_str()))
-            .count() as u64;
-        accounting.table_objects_deleted = result
-            .deleted_keys
-            .iter()
-            .filter(|key| table_keys.contains(key.as_str()))
-            .count() as u64;
-        accounting.packs_deleted = result.deleted_count
-            - accounting.derived_index_objects_deleted
-            - accounting.table_objects_deleted;
-        // HEAD can retain objects whose identity or freshness changed after LIST.
-        // Their planned bytes never enter the executor's reclaimed-byte count.
-        accounting.bytes_reclaimed = deleted.bytes_reclaimed;
-    }
+            reader_retirement_time: retirement_time,
+            additional_objects: table_objects,
+        },
+        cancel,
+    )
+    .await?;
+    let list_requests = plan.list_requests;
+    let sources = plan.source_bytes;
+    let counts = if args.dry_run {
+        plan.preview()
+    } else {
+        plan.reclaim(args.delete_concurrency, cancel).await?
+    };
     Ok(GcOutcome {
-        list_requests: 9 + u64::from(scoped_hints),
+        packs_deleted: counts.repository_objects,
+        derived_index_objects_deleted: counts.derived_objects,
+        table_objects_deleted: counts.additional_objects,
+        bytes_reclaimed: counts.bytes,
+        active_pack_bytes: sources.active,
+        retained_history_pack_bytes: sources.retained_history,
+        grace_period_pack_bytes: sources.grace_period,
+        collectible_pack_bytes: sources.collectible,
+        list_requests,
         list_parallelism: 8,
         list_wall_seconds: started.elapsed().as_secs_f64(),
         dry_run: args.dry_run,
-        ..accounting
+        ..GcOutcome::default()
     })
-}
-
-async fn mark_derived_index_objects(
-    store: &crab_storage::Store,
-    layout: &crab_storage::StoreLayout<crab_storage::Store>,
-    manifest: &crab_metadata::manifests::Manifest,
-    reachable: &mut HashSet<String>,
-    verified_catalogs: &mut HashSet<String>,
-) -> Result<()> {
-    let current = crab_metadata::capsule_protocol::load_browse_indexes(layout).await?;
-    let roots = crab_metadata::capsule_protocol::load_retained_browse_indexes(layout).await?;
-    if current
-        .as_ref()
-        .is_some_and(|current| !roots.iter().any(|root| root.indexes() == current))
-    {
-        return Err(CrabError::CorruptObject {
-            path: layout.capsule_browse_indexes_path().to_string(),
-            reason: "published browse indexes have no retained capture; rebuild browse indexes before GC".to_owned(),
-        });
-    }
-    // Captured readers own original source ranges as well as cold index
-    // pages. Repacking cannot substitute a new source behind those ranges.
-    for root in roots {
-        reachable.insert(layout.browse_retained_root_path(root.hash()).to_string());
-        if let Some(pointer) = root.checkpoint() {
-            mark_layered_checkpoint_sources(layout, pointer, reachable, verified_catalogs).await?;
-        }
-        reachable.extend(
-            root.source_paths(layout)
-                .into_iter()
-                .map(|path| path.to_string()),
-        );
-        let indexes = root.indexes();
-        let graph_hash = indexes.commit_graph_hash();
-        let graph_path = layout.bulk_manifest_path("commit-graph", graph_hash);
-        let graph = crab_metadata::split_commit_graph::load_split_commit_graph_descriptor(
-            store,
-            layout,
-            graph_hash,
-            crab_metadata::split_commit_graph::DEFAULT_MAX_SPLIT_COMMIT_GRAPH_BYTES,
-        )
-        .await?;
-        reachable.insert(graph_path.to_string());
-        reachable.extend(
-            graph
-                .layers
-                .iter()
-                .map(|layer| layout.repo_path(&layer.path).to_string()),
-        );
-
-        if let Some(hash) = indexes.object_index_hash() {
-            let paths = crab_metadata::git_object_locator::PagedGitObjectIndex::retained_paths(
-                store,
-                layout,
-                hash,
-                indexes.state_digest(),
-                crab_metadata::split_commit_graph::DEFAULT_MAX_SPLIT_COMMIT_GRAPH_BYTES,
-            )
-            .await?;
-            reachable.extend(paths.into_iter().map(|path| path.to_string()));
-        }
-
-        if let Some(hash) = indexes.first_page_hash() {
-            reachable.insert(layout.bulk_manifest_path("first-page", hash).to_string());
-        }
-
-        if let Some(path_state_hash) = indexes.path_state_hash() {
-            let path_state_path = layout.bulk_manifest_path("path-state", path_state_hash);
-            let path_state = crab_metadata::path_state::load_path_state_descriptor(
-                store,
-                layout,
-                path_state_hash,
-                crab_metadata::path_state::DEFAULT_MAX_PATH_STATE_BYTES,
-            )
-            .await?;
-            reachable.insert(path_state_path.to_string());
-            reachable.extend(
-                path_state
-                    .layers
-                    .iter()
-                    .map(|layer| layout.repo_path(&layer.path).to_string()),
-            );
-        }
-    }
-
-    if let Some(checkpoint) = crab_metadata::path_state::load_path_state_checkpoint_record(
-        store,
-        layout,
-        &manifest.git_validation_digest,
-    )
-    .await?
-        && checkpoint.generation == manifest.generation
-        && checkpoint.pack_index_hash == manifest.pack_index_hash
-        && checkpoint.git_validation_digest == manifest.git_validation_digest
-    {
-        let descriptor_path = layout.bulk_manifest_path("path-state", &checkpoint.descriptor_hash);
-        let descriptor = crab_metadata::path_state::load_path_state_descriptor(
-            store,
-            layout,
-            &checkpoint.descriptor_hash,
-            crab_metadata::path_state::DEFAULT_MAX_PATH_STATE_BYTES,
-        )
-        .await?;
-        if descriptor.generation == manifest.generation
-            && descriptor.pack_index_hash == manifest.pack_index_hash
-            && descriptor.git_validation_digest == manifest.git_validation_digest
-            && descriptor.commit_count == checkpoint.commit_count
-        {
-            reachable.insert(
-                layout
-                    .repo_path(&crab_metadata::path_state::path_state_checkpoint_path(
-                        &manifest.git_validation_digest,
-                    ))
-                    .to_string(),
-            );
-            reachable.insert(descriptor_path.to_string());
-            reachable.extend(
-                descriptor
-                    .layers
-                    .iter()
-                    .map(|layer| layout.repo_path(&layer.path).to_string()),
-            );
-        }
-    }
-    Ok(())
-}
-
-async fn mark_layered_checkpoint_sources(
-    layout: &crab_storage::StoreLayout<crab_storage::Store>,
-    pointer: &crab_metadata::capsule_protocol::CheckpointPointer,
-    reachable: &mut HashSet<String>,
-    verified_catalogs: &mut HashSet<String>,
-) -> Result<()> {
-    let checkpoint =
-        crab_metadata::capsule_protocol::load_layered_checkpoint_control(layout, pointer)
-            .await
-            .map_err(CrabError::from)?;
-    if let Some(catalog) = checkpoint.catalog() {
-        let path = layout.capsule_catalog_path(catalog.hash()).to_string();
-        // Checkpoints and captured readers share immutable catalog subtrees.
-        // Authenticate each root's complete closure before sweeping page objects.
-        reachable.insert(path.clone());
-        // Coordinator protection may have marked only the descriptor key.
-        // Reachability alone does not prove its children were traversed.
-        if verified_catalogs.insert(path) {
-            reachable.extend(
-                checkpoint
-                    .catalog_objects(layout, u64::MAX)
-                    .await?
-                    .into_iter()
-                    .map(|(path, _)| path.to_string()),
-            );
-        }
-    }
-    for source in checkpoint.sources() {
-        let path = match source.kind() {
-            crab_metadata::capsule_protocol::PackSourceKind::CapsuleRun => {
-                layout.capsule_path(source.object_hash())
-            }
-            crab_metadata::capsule_protocol::PackSourceKind::PackLayer => {
-                layout.capsule_pack_layer_path(source.object_hash())
-            }
-        };
-        reachable.insert(path.to_string());
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -5646,87 +5177,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn protected_catalog_descriptor_still_requires_verified_page_closure() {
-        use bytes::Bytes;
-        use crab_metadata::capsule_protocol::{
-            CapsuleGitPack, FileCatalogEntry, LayeredCheckpoint, PackLayer, PointerCatalog,
-            ShardCatalogEntry,
-        };
-        let store =
-            crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
-        let layout = crab_storage::StoreLayout::new(store, "catalog-protection".to_owned());
-        let pack = CapsuleGitPack::new(
-            Bytes::from_static(b"pack"),
-            Bytes::from_static(b"index"),
-            Bytes::from_static(b"reverse"),
-            Bytes::from_static(b"locator"),
-            "1".repeat(40),
-            1,
-        )
-        .unwrap();
-        let source = PackLayer::build(&pack)
-            .unwrap()
-            .source_descriptor()
-            .unwrap();
-        let mut catalog = PointerCatalog::new();
-        catalog
-            .insert_shard("a".repeat(64), ShardCatalogEntry::new(1, vec![]))
-            .unwrap();
-        catalog
-            .insert_file("b".repeat(64), FileCatalogEntry::new(1, "a".repeat(64)))
-            .unwrap();
-        let checkpoint =
-            LayeredCheckpoint::build(1, &"c".repeat(64), vec![source], catalog, None).unwrap();
-        checkpoint.publish_catalog(&layout).await.unwrap();
-        layout
-            .store()
-            .put_overwrite(
-                &layout.capsule_checkpoint_path(checkpoint.hash()),
-                checkpoint.bytes().clone(),
-            )
-            .await
-            .unwrap();
-        let root = layout
-            .capsule_catalog_path(checkpoint.catalog().unwrap().hash())
-            .to_string();
-        let expected = checkpoint
-            .catalog_objects(&layout, 1024 * 1024)
-            .await
-            .unwrap();
-        let mut reachable = HashSet::from([root.clone()]);
-        let mut verified = HashSet::new();
-        mark_layered_checkpoint_sources(
-            &layout,
-            &checkpoint.pointer().unwrap(),
-            &mut reachable,
-            &mut verified,
-        )
-        .await
-        .unwrap();
-        assert!(
-            expected
-                .iter()
-                .all(|(path, _)| reachable.contains(&path.to_string()))
-        );
-
-        let (child, _) = expected
-            .iter()
-            .find(|(path, _)| path.to_string() != root)
-            .unwrap();
-        layout.store().delete(child).await.unwrap();
-        assert!(
-            mark_layered_checkpoint_sources(
-                &layout,
-                &checkpoint.pointer().unwrap(),
-                &mut reachable,
-                &mut HashSet::new()
-            )
-            .await
-            .is_err()
-        );
-    }
-
-    #[tokio::test]
     async fn capsule_protocol_gc_retains_layered_checkpoint_history_and_sources() {
         use bytes::Bytes;
         use crab_metadata::capsule_protocol::{
@@ -5851,7 +5301,6 @@ mod tests {
                     force,
                     ..GcArgs::default()
                 },
-                &store,
                 &layout,
                 root.record().root(),
                 &[],
@@ -5880,7 +5329,6 @@ mod tests {
 
         let outcome = sweep_capsule_objects(
             &GcArgs::default(),
-            &store,
             &layout,
             root.record().root(),
             &[],
@@ -6136,19 +5584,25 @@ mod tests {
         let mut index_etag = None;
         // Production publishes graph readiness, then the early first page, then
         // complete path state, retaining each record before it becomes current.
-        for indexes in [
-            graph_ready.clone(),
-            graph_ready
-                .with_first_page(first_page_hash.clone())
+        for (named_first_page, indexes) in [
+            (false, graph_ready.clone()),
+            (
+                true,
+                graph_ready
+                    .with_first_page(first_page_hash.clone())
+                    .unwrap(),
+            ),
+            (
+                true,
+                BrowseIndexes::new(
+                    state_digest.clone(),
+                    current_graph_hash.clone(),
+                    Some(current_path_state_hash.clone()),
+                )
+                .unwrap()
+                .with_object_index(physical_hash.clone())
                 .unwrap(),
-            BrowseIndexes::new(
-                state_digest.clone(),
-                current_graph_hash.clone(),
-                Some(current_path_state_hash.clone()),
-            )
-            .unwrap()
-            .with_object_index(physical_hash.clone())
-            .unwrap(),
+            ),
         ] {
             crab_metadata::capsule_protocol::retain_browse_indexes(
                 &layout,
@@ -6168,26 +5622,28 @@ mod tests {
                     .await
                     .unwrap(),
             });
-            let mut retained = HashSet::new();
-            mark_derived_index_objects(
-                store.as_storage(),
+            let preview = repository_gc::plan(
                 &layout,
-                &manifest,
-                &mut retained,
-                &mut HashSet::new(),
+                repository_gc::Snapshot {
+                    root: root.record().root(),
+                    capsule_runs: &[],
+                    manifest: &manifest,
+                    protected_keys: &HashSet::new(),
+                    snapshot_at: SystemTime::now() + Duration::from_secs(7200),
+                    grace_period: MIN_GRACE_PERIOD,
+                    reader_retirement_time: None,
+                    additional_objects: Vec::new(),
+                },
+                &CancellationToken::new(),
             )
             .await
-            .unwrap();
-            assert!(
-                retained.contains(
-                    &layout
-                        .bulk_manifest_path("commit-graph", &current_graph_hash)
-                        .to_string()
-                ) && retained.contains(
-                    &layout
-                        .repo_path(&current_graph.descriptor.layers[0].path)
-                        .to_string()
-                )
+            .unwrap()
+            .preview();
+            // Both uploaded first pages start as orphaned, then readiness
+            // pins the named page without dropping the graph or its layers.
+            assert_eq!(
+                preview.derived_objects,
+                if named_first_page { 1 } else { 2 }
             );
         }
 
@@ -6303,7 +5759,6 @@ mod tests {
                 dry_run: true,
                 ..GcArgs::default()
             },
-            &store,
             &layout,
             root.record().root(),
             &[],
@@ -6322,7 +5777,6 @@ mod tests {
 
         let outcome = sweep_capsule_objects(
             &GcArgs::default(),
-            &store,
             &layout,
             root.record().root(),
             &[],

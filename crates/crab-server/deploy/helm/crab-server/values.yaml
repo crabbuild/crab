@@ -26,6 +26,10 @@ config:
     clientId: ""
     publicUrl: ""
 
+billing:
+  existingSecret: ""
+  stripeAccount: ""
+
 secrets:
   existingSecret: ""
   oidcClientSecretKey: oidc-client-secret

@@ -2043,6 +2043,26 @@ impl From<crab_remote::publication::Error> for CrabError {
     }
 }
 
+impl From<crab_remote::repository_gc::Error> for CrabError {
+    fn from(error: crab_remote::repository_gc::Error) -> Self {
+        use crab_remote::repository_gc::Error;
+        match error {
+            Error::Cancelled => Self::Cancelled,
+            Error::Storage(source) => source.into(),
+            Error::Metadata(source) => source.into(),
+            Error::Coordination(
+                source @ crab_coordination::CoordinationError::Serialize { .. },
+            ) => Self::Io(std::io::Error::other(source)),
+            Error::Coordination(source) => source.into(),
+            Error::Corrupt { path, reason } => Self::CorruptObject { path, reason },
+            error @ Error::MissingIdentity { .. } => Self::Configuration {
+                key: "gc.object_identity".to_owned(),
+                origin: error.to_string(),
+            },
+        }
+    }
+}
+
 impl From<crab_write::WriteError> for CrabError {
     fn from(error: crab_write::WriteError) -> Self {
         match error {

@@ -475,6 +475,7 @@ mod tests {
             initiator: MembershipInitiator::Provisioning(source.clone()),
             retired_forks: 1,
             occurred_at_ms: 1,
+            lifecycle: Vec::new(),
         });
         let expected = format!(
             "Provisioning group {} / {} revision 7 · 1 personal forks retired · Direct grants revoked · 0 grants · 0 repositories",
@@ -508,6 +509,7 @@ mod tests {
                 }),
                 retired_forks: 0,
                 occurred_at_ms: 1,
+                lifecycle: Vec::new(),
             });
             assert_eq!(raw.event.operator, issuer == "urn:crab:local");
             assert_eq!(

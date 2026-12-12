@@ -8089,6 +8089,7 @@ async fn apply_active_active_repair_action(
                 &target_layout,
                 root,
                 descriptor,
+                None,
             )
             .await?;
             if let Some(plan_id) = transaction.plan_id() {

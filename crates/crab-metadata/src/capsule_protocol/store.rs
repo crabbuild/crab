@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use bytes::Bytes;
 use crab_storage::{ETag, Store, StoreLayout};
 use futures_util::{StreamExt, TryStreamExt};
 use object_store::ObjectMeta;
@@ -29,6 +30,17 @@ pub struct RootSnapshot {
 }
 
 impl RootSnapshot {
+    /// Decode a root together with the provider token observed for those exact bytes.
+    ///
+    /// The caller supplies bytes and the token from the same authenticated read
+    /// or committed CAS receipt. A historical token confers no current write authority.
+    pub fn from_provider_observation(bytes: Bytes, etag: ETag) -> Result<Self> {
+        Ok(Self {
+            record: RootRecord::decode(bytes)?,
+            etag,
+        })
+    }
+
     /// Return the immutable generation and ref state captured by this snapshot.
     #[must_use]
     pub fn record(&self) -> &RootRecord {
@@ -277,10 +289,7 @@ pub async fn load_root(router: &StoreLayout<Store>) -> Result<RootSnapshot> {
         .store()
         .get_with_etag_bounded(&router.capsule_root_path(), MAX_ROOT_BYTES)
         .await?;
-    Ok(RootSnapshot {
-        record: RootRecord::decode(bytes)?,
-        etag,
-    })
+    RootSnapshot::from_provider_observation(bytes, etag)
 }
 
 /// Load and verify one immutable history segment against its authenticated pointer.

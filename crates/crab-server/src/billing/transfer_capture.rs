@@ -1,0 +1,314 @@
+use crab_metadata::capsule_protocol::{RootSnapshot, load_root};
+use crab_read::capsule_protocol::{CapsuleReadLimits, CapsuleRepositoryCapture};
+use crab_storage::ETag;
+use sqlx_core::{query::query, query_as::query_as, query_scalar::query_scalar, row::Row};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::{
+    catalog::{CatalogRecord, CatalogStore},
+    cells::repository::{asset_retention, git_publication::BillingPosition},
+    integrity,
+    repository::{Repository, catalog::materialize_record},
+    server::Server,
+};
+
+use super::{
+    Billing, Error,
+    assets::matches_placement,
+    payloads::{check_cancel, frontier_digest},
+    restoration_capture::verify_custody,
+    retirement_capture::RetirementCut,
+    storage_coverage::has_origin_token,
+};
+
+impl Billing {
+    pub(crate) async fn accounts_can_transfer(
+        &self,
+        organizations: &[Uuid],
+    ) -> Result<bool, Error> {
+        let count: i64 = query_scalar(
+            "SELECT COUNT(*) FROM crab_billing_accounts
+             WHERE organization=ANY($1) AND payment_ready
+               AND activated_at <= EXTRACT(epoch FROM statement_timestamp())
+               AND (cancellation_at IS NULL OR cancellation_at > EXTRACT(epoch FROM statement_timestamp()))",
+        ).bind(organizations).fetch_one(&self.pool).await?;
+        Ok(count as usize == organizations.len())
+    }
+
+    pub(crate) async fn prepare_transfer(
+        &self,
+        server: &Server,
+        catalog: &CatalogStore,
+        repository: &Repository,
+        destination: Uuid,
+    ) -> Result<Uuid, Error> {
+        let source = repository.owning_organization().ok_or(Error::Conflict)?;
+        let record = catalog
+            .current_repository(repository.id)
+            .await
+            .map_err(Error::AssetCatalog)?;
+        if !matches_placement(catalog, &record, repository)
+            || record.visibility.value.is_public()
+            || !self.accounts_can_transfer(&[source, destination]).await?
+        {
+            return Err(Error::Conflict);
+        }
+        let epoch = i64::from(record.ownership_epoch);
+        let next = i64::from(
+            record
+                .name_version()
+                .checked_add(1)
+                .ok_or(Error::Reconcile)?,
+        );
+        let generation =
+            i64::try_from(record.placement_generation).map_err(|_| Error::Reconcile)?;
+        let provider = &catalog.root().provider_namespace;
+        let layout = &repository.layout;
+        let old: Option<(Uuid, Uuid)> = query_as(
+            "SELECT p.id,a.id FROM crab_billing_payload_baselines p
+             JOIN crab_billing_asset_baselines a USING (repository,organization,ownership_epoch,placement_generation,provider_namespace,prefix)
+             WHERE (p.repository,p.organization,p.ownership_epoch,p.placement_generation,p.provider_namespace,p.prefix)
+                 =($1,$2,$3,$4,$5,$6)
+               AND p.completed_at IS NOT NULL AND a.completed_at IS NOT NULL
+               AND p.source_sequence IS NOT NULL AND p.retirement_event IS NULL AND a.retirement_event IS NULL",
+        ).bind(repository.id).bind(source).bind(epoch).bind(generation).bind(provider)
+         .bind(layout.repo_prefix()).fetch_optional(&self.pool).await?;
+        let (old_payload, old_asset) = old.ok_or(Error::Conflict)?;
+        let cells = server.cells().ok_or(crate::cells::Error::Unavailable)?;
+        let position = || cells.query::<BillingPosition>(repository.id, None, ());
+        let git = position().await?.output.ok_or(Error::Reconcile)?;
+        let root = load_root(layout).await.map_err(Error::PublicationRecord)?;
+        let token = root.etag().clone();
+        if !has_origin_token(token.e_tag.as_deref(), token.version.as_deref()) {
+            return Err(Error::Reconcile);
+        }
+        let capture = CapsuleRepositoryCapture::from_root(layout.clone(), root).await?;
+        let frontier = frontier_digest(&capture)?;
+        let view = capture
+            .metadata_view(CapsuleReadLimits {
+                max_capsule_bytes: integrity::MAX_CONTROL_BYTES,
+                max_frontier_bytes: integrity::MAX_CONTROL_BYTES,
+            })
+            .await?;
+        let (names, heads): (Vec<String>, Vec<Vec<u8>>) = capture
+            .committed_ref_heads()
+            .map(|head| {
+                let head = head?;
+                Ok((
+                    head.ref_name().to_owned(),
+                    head.encode().map_err(Error::PublicationRecord)?.to_vec(),
+                ))
+            })
+            .collect::<Result<_, Error>>()?;
+        let sequence = cells
+            .query::<asset_retention::List>(repository.id, None, 0)
+            .await?
+            .output
+            .head;
+        let assets = cells
+            .query::<asset_retention::List>(repository.id, None, sequence)
+            .await?
+            .output;
+        let after = load_root(layout).await.map_err(Error::PublicationRecord)?;
+        if assets.head != sequence
+            || !assets.receipts.is_empty()
+            || (sequence == 0) != assets.anchor.is_none()
+            || after.record().digest() != view.root().digest()
+            || after.etag() != &token
+            || position().await?.output != Some(git)
+        {
+            return Err(Error::Reconcile);
+        }
+
+        let event = Uuid::now_v7();
+        // The catalog uses this ID only if its ownership CAS commits. A
+        // failed acceptance may replace its uncommitted pin on the next try.
+        let prepared = query(
+            "INSERT INTO crab_billing_repository_transfers AS prepared
+                (event,repository,source,destination,outgoing_epoch,incoming_epoch,placement_generation,provider_namespace,
+                 prefix,old_payload,old_asset,git_sequence,root_record,view_digest,frontier_digest,
+                 root_etag,root_version,ref_names,ref_records,asset_sequence,asset_digest)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+             ON CONFLICT (repository,incoming_epoch) DO UPDATE SET
+                 (event,source,destination,outgoing_epoch,placement_generation,provider_namespace,prefix,old_payload,old_asset,
+                  git_sequence,root_record,view_digest,frontier_digest,root_etag,root_version,ref_names,ref_records,asset_sequence,asset_digest)
+                 =(EXCLUDED.event,EXCLUDED.source,EXCLUDED.destination,EXCLUDED.outgoing_epoch,EXCLUDED.placement_generation,
+                   EXCLUDED.provider_namespace,EXCLUDED.prefix,EXCLUDED.old_payload,EXCLUDED.old_asset,EXCLUDED.git_sequence,
+                   EXCLUDED.root_record,EXCLUDED.view_digest,EXCLUDED.frontier_digest,EXCLUDED.root_etag,
+                   EXCLUDED.root_version,EXCLUDED.ref_names,EXCLUDED.ref_records,EXCLUDED.asset_sequence,EXCLUDED.asset_digest)
+             WHERE prepared.new_payload IS NULL AND NOT EXISTS (
+                 SELECT 1 FROM crab_billing_repository_lifecycle l WHERE l.event=prepared.event
+                   AND l.repository=prepared.repository AND l.organization=prepared.source AND l.action='transferred_out'
+             )",
+        ).bind(event).bind(repository.id).bind(source).bind(destination).bind(epoch).bind(next).bind(generation)
+         .bind(provider).bind(layout.repo_prefix()).bind(old_payload).bind(old_asset).bind(git)
+         .bind(view.root().bytes().as_ref()).bind(view.state_digest()).bind(&frontier)
+         .bind(&token.e_tag).bind(&token.version).bind(&names).bind(&heads)
+         .bind(sequence).bind(&assets.anchor).execute(&self.pool).await?;
+        if prepared.rows_affected() != 1 {
+            return Err(Error::Conflict);
+        }
+        Ok(event)
+    }
+
+    pub(super) async fn complete_transfer(
+        &self,
+        server: &Server,
+        catalog: &CatalogStore,
+        record: &CatalogRecord,
+        through_epoch: i64,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, Error> {
+        let Some(cutover) = record
+            .billing_transfer
+            .filter(|cutover| i64::from(cutover.epoch) <= through_epoch)
+        else {
+            return Ok(true);
+        };
+        let destination = record.organization_id().ok_or(Error::Reconcile)?;
+        let layout = catalog.root().repository_layout(
+            catalog
+                .root()
+                .repository_prefix(&record.prefix)
+                .map_err(|error| Error::InceptionPlacement(Box::new(error)))?,
+        );
+        let generation =
+            i64::try_from(record.placement_generation).map_err(|_| Error::Reconcile)?;
+        let event = cutover.event;
+        let row = query(
+            "SELECT t.source,t.outgoing_epoch,t.old_payload,t.old_asset,t.git_sequence,t.root_record,t.root_etag,t.root_version,
+                    t.asset_sequence,t.asset_digest,t.new_payload
+             FROM crab_billing_repository_transfers t
+             JOIN crab_billing_repository_lifecycle o ON
+               (o.event,o.organization,o.repository,o.ownership_epoch)=(t.event,t.source,t.repository,t.outgoing_epoch)
+             JOIN crab_billing_repository_lifecycle n ON
+               (n.event,n.organization,n.repository,n.ownership_epoch)=(t.event,t.destination,t.repository,t.incoming_epoch)
+             WHERE (t.event,t.repository,t.destination,t.incoming_epoch,t.placement_generation,t.provider_namespace,t.prefix)
+                 = ($1,$2,$3,$4,$5,$6,$7)
+               AND o.action='transferred_out' AND n.action='transferred_in'
+               AND o.catalog_revision=n.catalog_revision AND o.recorded_at_ms=n.recorded_at_ms",
+        ).bind(event).bind(record.id).bind(destination).bind(i64::from(cutover.epoch)).bind(generation)
+         .bind(&catalog.root().provider_namespace).bind(layout.repo_prefix()).fetch_optional(&self.pool).await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        if row.try_get::<Option<Uuid>, _>("new_payload")?.is_some() {
+            return Ok(true);
+        }
+        let source: Uuid = row.try_get("source")?;
+        let mut outgoing = record.clone();
+        outgoing.ownership_epoch = u32::try_from(row.try_get::<i64, _>("outgoing_epoch")?)
+            .map_err(|_| Error::Reconcile)?;
+        outgoing.organization = Some(crate::catalog::OrganizationAccess {
+            id: source,
+            teams: Vec::new(),
+        });
+        let repo = materialize_record(catalog, &outgoing)
+            .await
+            .map_err(|error| Error::InceptionPlacement(Box::new(error)))?;
+        let raw: Vec<u8> = row.try_get("root_record")?;
+        let root = RootSnapshot::from_provider_observation(
+            raw.into(),
+            ETag {
+                e_tag: row.try_get("root_etag")?,
+                version: row.try_get("root_version")?,
+            },
+        )
+        .map_err(Error::PublicationRecord)?;
+        let cut = RetirementCut {
+            event,
+            root,
+            git: row.try_get("git_sequence")?,
+            assets: row.try_get("asset_sequence")?,
+            asset_digest: row.try_get("asset_digest")?,
+        };
+        self.replay_retired_cut(server, catalog, &repo, &cut, cancellation)
+            .await?;
+        check_cancel(cancellation)?;
+
+        let old_payload: Uuid = row.try_get("old_payload")?;
+        let old_asset: Uuid = row.try_get("old_asset")?;
+        let mut tx = self.pool.begin().await?;
+        super::lifecycle::lock_lifecycle(destination, &mut tx).await?;
+        let new: Option<Uuid> = query_scalar(
+            "SELECT new_payload FROM crab_billing_repository_transfers WHERE event=$1 FOR UPDATE",
+        )
+        .bind(event)
+        .fetch_one(&mut *tx)
+        .await?;
+        if new.is_some() {
+            return Ok(true);
+        }
+        if !cut.record_verified(&mut tx, old_payload, old_asset).await? {
+            return Ok(false);
+        }
+        let old_step: i64 =
+            query_scalar("SELECT projected_step FROM crab_billing_payload_baselines WHERE id=$1")
+                .bind(old_payload)
+                .fetch_one(&mut *tx)
+                .await?;
+        let payload = Uuid::now_v7();
+        let asset = Uuid::now_v7();
+        let retirement: Option<Uuid> = query_scalar(
+            "SELECT event FROM crab_billing_repository_lifecycle
+             WHERE organization=$1 AND repository=$2 AND ownership_epoch=$3 AND action IN ('deleted','transferred_out')
+             ORDER BY catalog_revision LIMIT 1",
+        ).bind(destination).bind(record.id).bind(i64::from(cutover.epoch)).fetch_optional(&mut *tx).await?;
+        query(
+            "WITH payload AS (
+                INSERT INTO crab_billing_payload_baselines
+                    (id,repository,organization,ownership_epoch,placement_generation,provider_namespace,prefix,
+                     root_digest,view_digest,source_sequence,root_record,frontier_digest,completed_at,
+                     projected_sequence,projected_step,projected_root_digest,retirement_event)
+                SELECT $1,repository,destination,incoming_epoch,placement_generation,provider_namespace,prefix,
+                    $4,view_digest,git_sequence,root_record,frontier_digest,statement_timestamp(),
+                    git_sequence,git_sequence,$4,$5 FROM crab_billing_repository_transfers WHERE event=$3
+                RETURNING id
+             ), asset AS (
+                INSERT INTO crab_billing_asset_baselines
+                    (id,repository,organization,ownership_epoch,placement_generation,provider_namespace,prefix,
+                     head_sequence,head_digest,completed_at,retirement_event)
+                SELECT $2,repository,destination,incoming_epoch,placement_generation,provider_namespace,prefix,
+                    asset_sequence,asset_digest,statement_timestamp(),$5 FROM crab_billing_repository_transfers WHERE event=$3
+             )
+             INSERT INTO crab_billing_payload_baseline_heads (baseline,ref_name,head_record)
+             SELECT payload.id,head.* FROM payload CROSS JOIN crab_billing_repository_transfers t
+             CROSS JOIN LATERAL UNNEST(t.ref_names,t.ref_records) AS head(ref_name,head_record) WHERE t.event=$3",
+        ).bind(payload).bind(asset).bind(event).bind(cut.root.record().digest()).bind(retirement)
+         .execute(&mut *tx).await?;
+        query(include_str!("restoration_capture.sql"))
+            .bind(old_payload)
+            .bind(old_asset)
+            .bind(payload)
+            .bind(asset)
+            .execute(&mut *tx)
+            .await?;
+        let identical: bool = query_scalar(include_str!("storage_coverage/restored_inventory.sql"))
+            .bind(old_payload)
+            .bind(old_asset)
+            .bind(payload)
+            .bind(asset)
+            .bind(old_step)
+            .bind(cut.assets)
+            .bind(0_i64)
+            .bind(event)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !identical {
+            return Err(Error::Reconcile);
+        }
+        verify_custody(&mut tx, &layout, payload, asset, cut.git).await?;
+        query("UPDATE crab_billing_repository_transfers SET new_payload=$2,new_asset=$3 WHERE event=$1")
+            .bind(event).bind(payload).bind(asset).execute(&mut *tx).await?;
+        tx.commit().await?;
+        if let Some(live) = server.repositories.by_id(record.id)
+            && retirement.is_none()
+            && cutover.epoch == record.ownership_epoch
+            && matches_placement(catalog, record, &live)
+        {
+            self.project_asset_retention(catalog, &live, None).await?;
+        }
+        Ok(true)
+    }
+}

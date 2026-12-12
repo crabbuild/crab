@@ -1,4 +1,25 @@
+use super::super::asset_retention::{self, Asset};
 use super::*;
+
+impl ReleaseAssetRecord {
+    pub(super) fn record_retention(
+        &self,
+        context: &Transaction<'_>,
+        release: u64,
+        retained: bool,
+    ) -> crate::cells::Result<()> {
+        asset_retention::record(
+            context,
+            Asset::Release {
+                release,
+                id: uuid::Uuid::from_bytes(self.request_id),
+                retained,
+            },
+            &self.digest,
+            self.size,
+        )
+    }
+}
 
 pub(crate) struct ReserveReleaseAsset;
 
@@ -227,6 +248,7 @@ impl Mutation for AttachReleaseAsset {
             &asset,
             webhooks::CrudAction::Created,
         )?;
+        asset.record_retention(context, release.number, true)?;
         release.assets.push(asset);
         release
             .assets
@@ -353,6 +375,7 @@ impl Mutation for DeleteReleaseAsset {
             &asset,
             webhooks::CrudAction::Deleted,
         )?;
+        asset.record_retention(context, release.number, false)?;
         Ok(MutationResult::Success(DeleteReleaseAssetOutcome::Deleted(
             Box::new(release),
         )))

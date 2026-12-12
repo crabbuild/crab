@@ -156,6 +156,7 @@ async fn commit(
         return Err(Error::PageChanged);
     }
     if change.name != current.name {
+        crate::billing::history_retirement::require_idle(server, repository).await?;
         if change.version != current.name_version() {
             return Err(Error::PageChanged);
         }

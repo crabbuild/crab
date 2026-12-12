@@ -44,7 +44,7 @@ async fn seed(catalog: &CatalogStore) -> Fixture {
         .await
         .unwrap();
     let source = catalog
-        .publish_cell(source.id, RepositoryBaseline::Organization)
+        .publish_cell(source.id, RepositoryBaseline::Organization, false)
         .await
         .unwrap();
     assert_eq!(source.application, RepositoryApplicationState::CellReady);
@@ -402,6 +402,7 @@ async fn original_human_audit_and_deletion_actor_wires_roundtrip_unchanged() {
                 expected_version: 0,
                 actor: actor(),
                 now: 1_000,
+                capture_lifecycle: false,
             },
         )
         .await

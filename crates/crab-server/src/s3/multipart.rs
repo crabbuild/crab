@@ -811,6 +811,9 @@ async fn sweep_once(server: &Server) -> S3Result<()> {
             uploads.delete(&upload).await?;
         }
     }
+    if server.billing.is_some() {
+        return Ok(());
+    }
     for repository in server.repositories.values() {
         let prefix = repository.layout.table_upload_prefix();
         if let Some(objects) = repository

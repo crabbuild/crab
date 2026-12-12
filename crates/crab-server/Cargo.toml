@@ -77,6 +77,8 @@ serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 sha2 = "0.10"
 hmac = "0.12.1"
+sqlx-core = { version = "=0.9.0", features = ["_rt-tokio", "_tls-rustls-aws-lc-rs", "migrate"] }
+sqlx-postgres = { version = "=0.9.0", features = ["migrate", "uuid"] }
 md-5 = { workspace = true }
 sysinfo = "0.38.4"
 thiserror = { workspace = true }

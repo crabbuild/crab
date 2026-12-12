@@ -1,0 +1,173 @@
+use axum::{body::to_bytes, http::Request};
+use tower::ServiceExt as _;
+
+use crate::metrics::CaptureSource;
+
+use super::*;
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+async fn billing_monitoring_reports_durable_lag_on_private_metrics() {
+    let harness = restoration::billing_harness().await;
+    let billing = harness.server.billing.as_ref().unwrap();
+    let organization = Uuid::now_v7();
+    let current = Period::at(OffsetDateTime::now_utc()).unwrap();
+    let previous =
+        Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
+    query(
+        "INSERT INTO crab_billing_accounts
+           (organization,authorizing_actor,setup_attempt,created_at,plan_revision,payment_ready,activated_at)
+         VALUES ($1,$2,$3,$4,1,true,$4)",
+    )
+    .bind(organization)
+    .bind(Uuid::now_v7())
+    .bind(Uuid::now_v7())
+    .bind(previous.start)
+    .execute(&billing.pool)
+    .await
+    .unwrap();
+    query(
+        "INSERT INTO crab_billing_period_sources
+           (organization,period_start,source,measured_through,active_start,active_end,quantity,
+            evidence_digest,quarantined_at)
+         VALUES ($1,$2,'delivery',$3,$2,$3,0,repeat('a',64),NULL),
+                ($1,$2,'retention',$3,$2,$3,0,repeat('a',64),NOW())",
+    )
+    .bind(organization)
+    .bind(previous.start)
+    .bind(previous.end)
+    .execute(&billing.pool)
+    .await
+    .unwrap();
+    query(
+        "INSERT INTO crab_billing_deliveries
+           (attempt,organization,repository,ownership_epoch,period_start,checkpointed_at,incomplete,export)
+         VALUES ($1,$3,$4,1,$5,NOW()-interval '45 minutes',true,false),
+                ($2,$3,$4,1,$5,NOW()-interval '2 days',true,true)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(Uuid::now_v7())
+    .bind(organization)
+    .bind(Uuid::now_v7())
+    .bind(current.start)
+    .execute(&billing.pool)
+    .await
+    .unwrap();
+    query(
+        "INSERT INTO crab_billing_webhooks (event,kind,stripe_object,processed,retry_after,received_at)
+         VALUES ($1,'invoice.paid','in_fixture',false,NOW()+interval '3 days',NOW()-interval '20 minutes'),
+                ($2,'invoice.paid','in_fixture',true,NOW(),NOW()-interval '3 days')",
+    )
+    .bind(Uuid::now_v7().to_string())
+    .bind(Uuid::now_v7().to_string())
+    .execute(&billing.pool)
+    .await
+    .unwrap();
+    query(
+        "INSERT INTO crab_billing_periods
+           (organization,period_start,period_end,active_start,active_end,stored_byte_seconds,
+            downloaded_bytes,measured_through,coverage_digest)
+         VALUES ($1,$2,$3,$2,$3,0,0,$3,repeat('b',64))",
+    )
+    .bind(organization)
+    .bind(previous.start)
+    .bind(previous.end)
+    .execute(&billing.pool)
+    .await
+    .unwrap();
+    query(
+        "INSERT INTO crab_billing_invoice_operations (organization,period_start,step,request_digest,started_at)
+         VALUES ($1,$2,'draft',repeat('c',64),NOW()-interval '2 hours')",
+    )
+    .bind(organization)
+    .bind(previous.start)
+    .execute(&billing.pool)
+    .await
+    .unwrap();
+
+    let server = harness.server.clone();
+    server.metrics.billing().invoice_mismatch();
+    server
+        .metrics
+        .billing()
+        .capture_failure(CaptureSource::Asset);
+    let worker = tokio::spawn({
+        let server = server.clone();
+        async move {
+            server
+                .billing
+                .as_ref()
+                .unwrap()
+                .run_monitoring(&server)
+                .await
+        }
+    });
+    let router = crate::server::management::router(server.clone(), axum::Router::new());
+    let scrape = || async {
+        let response = router
+            .clone()
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        String::from_utf8(
+            to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap()
+    };
+    let metrics = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let metrics = scrape().await;
+            if value(&metrics, "sample_timestamp_seconds") > 0 {
+                break metrics;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(value(&metrics, "enabled"), 1);
+    assert_eq!(value(&metrics, "delivery_coverage_age_seconds"), 0);
+    assert_eq!(
+        value(&metrics, "retention_coverage_age_seconds"),
+        value(&metrics, "sample_timestamp_seconds") - previous.end
+    );
+    assert!((2700..2720).contains(&value(&metrics, "stalled_delivery_age_seconds")));
+    assert!((1200..1220).contains(&value(&metrics, "pending_webhook_age_seconds")));
+    assert!((7200..7220).contains(&value(&metrics, "unresolved_invoice_age_seconds")));
+    assert_eq!(value(&metrics, "invoice_mismatches_total"), 1);
+    assert_eq!(
+        value(&metrics, "storage_capture_failures_total{source=\"asset\"}"),
+        1
+    );
+    assert!(!metrics.contains(&organization.to_string()));
+
+    query("UPDATE crab_billing_periods SET invoice_status='paid' WHERE organization=$1")
+        .bind(organization)
+        .execute(&billing.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        billing
+            .monitoring_snapshot()
+            .await
+            .unwrap()
+            .unresolved_invoice_age_seconds,
+        0
+    );
+    harness.close().await;
+    worker.await.unwrap();
+}
+
+fn value(metrics: &str, sample: &str) -> i64 {
+    let prefix = format!("crab_server_billing_{sample} ");
+    metrics
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("missing billing metric {sample}"))
+        .parse::<f64>()
+        .unwrap() as i64
+}

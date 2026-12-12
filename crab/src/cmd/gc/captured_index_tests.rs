@@ -311,7 +311,6 @@ async fn cold_capture_after_gc(replace_readiness: bool) -> crab_metadata::error:
     let current_snapshot = current.git_snapshot().unwrap();
     sweep_capsule_objects(
         &GcArgs::default(),
-        &store,
         &layout,
         current.root().root(),
         current.capsule_run_pointers(),
@@ -465,7 +464,6 @@ async fn gc_preserves_cold_catalog_sessions_without_browse_indexes() {
     let snapshot = current.git_snapshot().unwrap();
     sweep_capsule_objects(
         &GcArgs::default(),
-        &store,
         &layout,
         current.root().root(),
         current.capsule_run_pointers(),
@@ -509,7 +507,6 @@ async fn capsule_gc_lists_each_candidate_namespace_once() {
     backend.list_calls.lock().unwrap().clear();
     let outcome = sweep_capsule_objects(
         &GcArgs::default(),
-        &store,
         &layout,
         root.record().root(),
         &[],
@@ -579,7 +576,6 @@ async fn capsule_gc_preserves_metadata_outside_owned_index_directories() {
     manifest.seal_git_validation();
     sweep_capsule_objects(
         &GcArgs::default(),
-        &store,
         &layout,
         root.record().root(),
         &[],
@@ -728,7 +724,6 @@ async fn checkpoint_catalog_gc_preserves_roots_and_grace_period() {
     let snapshot = current.git_snapshot().unwrap();
     sweep_capsule_objects(
         &GcArgs::default(),
-        &store,
         &layout,
         current.root().root(),
         current.capsule_run_pointers(),

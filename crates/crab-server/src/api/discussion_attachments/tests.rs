@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::tests::http::Harness;
+use crate::{cells::repository::asset_retention, tests::http::Harness};
 
 const ROOT: &str = "/api/repos/team/private";
 
@@ -106,6 +106,14 @@ async fn raster_draft_is_visible_only_to_uploader_until_native_issue_create() {
         download(&h, &bob, &url).await.status(),
         StatusCode::NOT_FOUND
     );
+    let routed = crate::app::repository_cell(&h.server, repository).unwrap();
+    let draft_retention = routed
+        .client
+        .query::<asset_retention::List>(&routed.target, None, 0)
+        .await
+        .unwrap()
+        .output;
+    assert!(draft_retention.receipts.is_empty());
     let issue = h
         .write(
             Method::POST,
@@ -116,6 +124,18 @@ async fn raster_draft_is_visible_only_to_uploader_until_native_issue_create() {
         .await;
     assert_eq!(issue.status(), StatusCode::CREATED);
     assert_eq!(issue.json::<Value>().await.unwrap()["body"], issue_body);
+    let published = routed
+        .client
+        .query::<asset_retention::List>(&routed.target, None, 0)
+        .await
+        .unwrap()
+        .output;
+    let [receipt] = published.receipts.as_slice() else {
+        panic!("The published attachment must own one retention receipt");
+    };
+    assert_eq!(receipt.asset, asset_retention::Asset::Discussion { id });
+    assert_eq!(receipt.sha256, format!("{:x}", Sha256::digest(&png)));
+    assert_eq!(receipt.size, png.len() as u64);
     let reader = download(&h, &bob, &url).await;
     assert_eq!(reader.status(), StatusCode::OK);
     assert_eq!(reader.bytes().await.unwrap().as_ref(), png.as_slice());

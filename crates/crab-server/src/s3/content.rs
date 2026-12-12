@@ -387,11 +387,42 @@ impl Content {
     }
 
     /// Uploads this content as the repository's Git LFS object. The object is
-    /// content-addressed and precedes its pointer's publication; Crab's GC
-    /// grace period protects it until then and collects it if none follows.
-    pub(super) async fn upload_lfs(&self, repository: &Repository) -> S3Result<()> {
+    /// content-addressed and precedes its pointer's publication.
+    pub(super) async fn upload_lfs(
+        &self,
+        server: &Server,
+        repository: &Repository,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> S3Result<()> {
         crate::git::lfs::validate_size(self.size, &repository.store)
             .map_err(|_| too_large(self.size))?;
+        let _gc_admission = crate::git::lfs::LfsGcAdmission::acquire(server, repository, cancel)
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "S3 LFS upload admission deferred");
+                s3_error!(
+                    ServiceUnavailable,
+                    "Repository LFS upload is temporarily unavailable"
+                )
+            })?;
+        if cancel.is_cancelled() {
+            return Err(s3_error!(RequestTimeout));
+        }
+        if let Some(billing) = &server.billing
+            && repository.owning_organization().is_some()
+        {
+            // The S3 representation publishes its ref after this upload.
+            billing
+                .protect_lfs_uploads(repository, &[self.sha256])
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, "S3 LFS upload protection unavailable");
+                    s3_error!(
+                        ServiceUnavailable,
+                        "Repository LFS upload is temporarily unavailable"
+                    )
+                })?;
+        }
         let store =
             crab_lfs::LfsObjectStore::new(repository.store.clone(), &repository.config.prefix);
         let uploaded = match &self.source {
@@ -427,7 +458,8 @@ impl Content {
         uploaded.map_err(|error| {
             tracing::error!(error = ?error, "S3 LFS object upload failed");
             s3_error!(InternalError, "The object could not be stored")
-        })
+        })?;
+        Ok(())
     }
 
     /// Stores this content as one object, such as a multipart part.

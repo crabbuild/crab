@@ -138,6 +138,15 @@ fn typescript() -> String {
         crate::auth::scim::groups::ProvisioningRetryOutcome::decl(&config),
         organizations::teams::LinkIdentityGroup::decl(&config),
         crate::auth::scim::groups::ConfigureOutcome::decl(&config),
+        crate::billing::BillingStatus::decl(&config),
+        crate::billing::BillingPlan::decl(&config),
+        crate::billing::BillingCurrentUsage::decl(&config),
+        crate::billing::BillingUsage::decl(&config),
+        crate::billing::BillingInvoice::decl(&config),
+        crate::billing::BillingOverview::decl(&config),
+        crate::billing::history::BillingRepositoryUsage::decl(&config),
+        crate::billing::history::BillingRepositoryUsagePage::decl(&config),
+        crate::billing::history::BillingInvoicePage::decl(&config),
     ];
     let mut source = String::from(
         "// Generated from server HTTP types; do not edit by hand.\n\

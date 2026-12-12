@@ -980,7 +980,8 @@ pub(super) async fn publish_updates(
             if cancel.is_cancelled() {
                 return Err(ImportError::Cancelled);
             }
-            let authorize = fence.map(|fence| fence.authorizer(server, repository, &writers));
+            let authority =
+                fence.map(|fence| fence.publication_authority(server, repository, &writers));
             match indexed {
                 Some((pack, hasher, prefix, staged, path)) => {
                     let run = run(&transaction, staged, pack, hasher, sections)?;
@@ -999,7 +1000,7 @@ pub(super) async fn publish_updates(
                         &run,
                         body,
                         &cancel,
-                        authorize.as_deref(),
+                        authority,
                     )
                     .await?;
                 }
@@ -1018,7 +1019,7 @@ pub(super) async fn publish_updates(
                     crab_write::capsule_protocol::publish_prepared_authorized(
                         &repository.layout,
                         prepared,
-                        authorize.as_deref(),
+                        authority,
                     )
                     .await?;
                 }

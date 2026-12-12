@@ -42,6 +42,8 @@ pub(super) async fn copy(
     if objects.is_empty() {
         return Ok(());
     }
+    let _source_admission =
+        crate::git::lfs::LfsGcAdmission::acquire(server, source, cancel).await?;
     let upstream = LfsObjectStore::new(source.store.clone(), &source.config.prefix);
     let fork = LfsObjectStore::new(destination.store.clone(), &destination.config.prefix);
     for (oid, (blob, size)) in objects {

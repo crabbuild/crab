@@ -1,6 +1,9 @@
 import { useRequestLifetime } from "@/lib/request-lifetime";
 import { useState } from "react";
 import {
+  ArrowLeftIcon,
+  ChecklistIcon,
+  CreditCardIcon,
   GearIcon,
   HubotIcon,
   IssueOpenedIcon,
@@ -12,6 +15,7 @@ import {
   TableIcon,
   TagIcon,
 } from "@primer/octicons-react";
+import { Link } from "@/components/navigation/link";
 import { SettingsNav } from "@/components/navigation/settings-nav";
 import { Result } from "@/components/request/result";
 import { useMutation } from "@/components/discussion/mutations";
@@ -28,12 +32,14 @@ import { Textarea } from "@/components/ui/textarea";
 import { ProfileAvatarPicker } from "@/features/profile/avatar-picker";
 import { OrganizationRulesets } from "@/features/settings/rulesets";
 import { navigate, useRequest } from "@/lib/api";
+import { cn } from "@/lib/utils";
 import type {
   AvatarConfig,
   Organization,
   OrganizationView,
 } from "@/lib/contracts";
 import { OrganizationAuditLog } from "./audit-log";
+import { OrganizationBilling } from "./billing";
 import { DeletedRepositories } from "./deleted-repositories";
 import { OrganizationIntegrations } from "./integrations";
 import { OrganizationAutomation } from "./automation";
@@ -50,6 +56,8 @@ import { OrganizationRepositoryProperties } from "./repository-properties";
 const sections = {
   settings: ["General", GearIcon],
   privileges: ["Member privileges", PeopleIcon],
+  billing: ["Billing overview", CreditCardIcon],
+  "billing-plan": ["Plan", ChecklistIcon],
   rulesets: ["Rulesets", ShieldLockIcon],
   properties: ["Repository properties", TagIcon],
   "issue-types": ["Issue types", IssueOpenedIcon],
@@ -66,6 +74,7 @@ type Section = keyof typeof sections;
 const groups: { label?: string; items: Section[] }[] = [
   { items: ["settings"] },
   { label: "Access", items: ["privileges"] },
+  { label: "Billing", items: ["billing", "billing-plan"] },
   {
     label: "Code, planning, and automation",
     items: [
@@ -100,6 +109,16 @@ export function OrganizationSettings({
   onProfileSaved: () => void;
 }) {
   const id = organization.id;
+  const billing = tab === "billing" || tab === "billing-plan";
+  const navigation = groups.map(({ label, items }) => ({
+    label,
+    items: items.map((id) => ({
+      id,
+      label: sections[id][0],
+      Icon: sections[id][1],
+      href: organizationHref(organization, `?tab=${id}`),
+    })),
+  }));
   const content = {
     settings: (
       <ProfileSettings
@@ -111,6 +130,22 @@ export function OrganizationSettings({
       />
     ),
     privileges: <RepositoryPolicySettings organization={id} csrf={csrf} />,
+    billing: (
+      <OrganizationBilling
+        key={id}
+        endpoint={`${endpoint}/billing`}
+        csrf={csrf}
+        planHref={organizationHref(organization, "?tab=billing-plan")}
+      />
+    ),
+    "billing-plan": (
+      <OrganizationBilling
+        key={id}
+        endpoint={`${endpoint}/billing`}
+        csrf={csrf}
+        plan
+      />
+    ),
     "project-policy": <ProjectPolicySettings organization={id} />,
     rulesets: <OrganizationRulesets key={id} organization={id} csrf={csrf} />,
     properties: (
@@ -132,19 +167,30 @@ export function OrganizationSettings({
   };
   return (
     <div className="account-settings-body">
-      <SettingsNav
-        label="Organization settings"
-        active={tab}
-        groups={groups.map(({ label, items }) => ({
-          label,
-          items: items.map((id) => ({
-            id,
-            label: sections[id][0],
-            Icon: sections[id][1],
-            href: organizationHref(organization, `?tab=${id}`),
-          })),
-        }))}
-      />
+      <div className={cn("min-w-0", billing && "hidden md:block")}>
+        <SettingsNav
+          label="Organization settings"
+          active={tab}
+          groups={navigation}
+        />
+      </div>
+      {billing && (
+        <div className="grid gap-2 md:hidden">
+          <div>
+            <Button variant="ghost" asChild>
+              <Link href={organizationHref(organization, "?tab=settings")}>
+                <ArrowLeftIcon data-icon="inline-start" aria-hidden="true" />
+                Organization settings
+              </Link>
+            </Button>
+          </div>
+          <SettingsNav
+            label="Billing settings"
+            active={tab}
+            groups={navigation.filter(({ label }) => label === "Billing")}
+          />
+        </div>
+      )}
       <section
         aria-label={sections[tab][0]}
         className="settings-content min-w-0"

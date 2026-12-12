@@ -1,4 +1,4 @@
-use std::{cmp::Reverse, sync::Arc};
+use std::{cmp::Reverse, sync::Arc, time::Duration};
 
 use axum::{
     Extension, Json, Router,
@@ -248,6 +248,7 @@ async fn delete(
             }
             let repository = source_repository(service, document, related).await?;
             settings::require_no_issue_reservations(service, &repository).await?;
+            crate::billing::history_retirement::require_idle(service, repository.id).await?;
         }
         account(&principal)?;
         if cancel.is_cancelled() {
@@ -263,6 +264,7 @@ async fn delete(
                     expected_version: input.version,
                     actor,
                     now: now()?,
+                    capture_lifecycle: service.billing.is_some(),
                 },
             )
             .await
@@ -360,14 +362,34 @@ async fn restore(
             if cancel.is_cancelled() {
                 return Err(Error::MergeBusy);
             }
+            let mut restore = Restore {
+                repository,
+                organization,
+                operation: input.deletion_id,
+                actor,
+                now: now()?,
+                capture_lifecycle: service.billing.is_some(),
+            };
+            if let Some(billing) = &service.billing {
+                let (snapshot, _) = catalog.load_snapshot().await.map_err(catalog_error)?;
+                // An origin scan must not keep the organization policy
+                // lease occupied while an owner waits to recover access.
+                let captured = tokio::select! {
+                    () = cancel.cancelled() => return Err(Error::MergeBusy),
+                    captured = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        billing.capture_restoration(service, &catalog, &snapshot, &restore),
+                    ) => captured,
+                };
+                match captured {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::warn!(%repository, %error, "Pre-restore billing capture deferred"),
+                    Err(_) => tracing::warn!(%repository, "Pre-restore billing capture exceeded its request budget"),
+                }
+                restore.now = now()?;
+            }
             catalog
-                .restore_repository(Restore {
-                    repository,
-                    organization,
-                    operation: input.deletion_id,
-                    actor,
-                    now: now()?,
-                })
+                .restore_repository(restore)
                 .await
                 .map_err(catalog_error)
         },

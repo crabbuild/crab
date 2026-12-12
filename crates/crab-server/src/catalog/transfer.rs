@@ -64,11 +64,19 @@ pub(crate) struct Proposal {
     pub version: u32,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BillingTransfer {
+    pub(crate) event: Uuid,
+    pub(crate) epoch: u32,
+}
+
 pub(crate) enum Decision {
     Accept {
         actor: MembershipActor,
         display_name: String,
         property_seed: Option<Uuid>,
+        billing_event: Option<Uuid>,
     },
     Cancel,
     Decline,
@@ -284,12 +292,14 @@ impl CatalogStore {
             actor,
             display_name,
             property_seed,
+            billing_event,
         } = decision
         {
             document.allow_transfer(record)?;
             let outgoing =
                 super::audit::Scope::for_record(record, super::audit::Action::TransferredOut);
             let previous = record.membership_digest()?;
+            let outgoing_epoch = record.ownership_epoch;
             let offer = offer.clone();
             if let Recipient::Account { identity } = &offer.recipient
                 && identity != &actor
@@ -352,10 +362,27 @@ impl CatalogStore {
             let digest = new.membership_digest()?;
             let incoming =
                 super::audit::Scope::for_record(new, super::audit::Action::TransferredIn);
+            let lifecycle = if let Some(event) = billing_event {
+                if outgoing.is_none() || incoming.is_none() || event.is_nil() {
+                    return Err(CatalogError::Conflict);
+                }
+                new.billing_transfer = Some(BillingTransfer {
+                    event,
+                    epoch: new.ownership_epoch,
+                });
+                vec![
+                    super::audit::RepositoryEpoch(repository, outgoing_epoch),
+                    super::audit::RepositoryEpoch(repository, new.ownership_epoch),
+                ]
+            } else {
+                new.billing_transfer = None;
+                Vec::new()
+            };
             document.advance_transfer()?;
             document.queue_membership_audit(MembershipAuditEvent {
-                id: Uuid::now_v7(),
+                id: billing_event.unwrap_or_else(Uuid::now_v7),
                 outside_grants: None,
+                lifecycle,
                 repository_id: Some(repository),
                 actor,
                 previous_members_digest: previous,

@@ -134,7 +134,11 @@ impl Fixture {
             .unwrap();
         let ready = f
             .catalog
-            .publish_cell(record.id, crate::catalog::RepositoryBaseline::Organization)
+            .publish_cell(
+                record.id,
+                crate::catalog::RepositoryBaseline::Organization,
+                false,
+            )
             .await
             .unwrap();
         assert_eq!(

@@ -76,7 +76,13 @@ pub fn map_object_store_error(err: object_store::Error, path: &str) -> StorageEr
 
         err @ object_store::Error::Generic { .. } => {
             let msg = err.to_string().to_lowercase();
-            if is_throttling_message(&msg) {
+            if msg.contains("<code>expiredtoken</code>") {
+                // S3's expired-token response can echo the credential in its
+                // body. Keep the typed error without retaining that response.
+                StorageError::AuthExpired {
+                    path: path.to_owned(),
+                }
+            } else if is_throttling_message(&msg) {
                 StorageError::Throttled {
                     retry_after: None,
                     source: Some(err),
@@ -211,6 +217,21 @@ mod tests {
             map_object_store_error(err, "repo/objects/x"),
             StorageError::NetworkTransient { .. }
         ));
+    }
+
+    #[test]
+    fn s3_expired_token_response_is_classified_without_preserving_its_body() {
+        let failure = map_object_store_error(
+            object_store::Error::Generic {
+                store: "S3",
+                source: boxed(
+                    "<Error><Code>ExpiredToken</Code><Token-0>fixture-token</Token-0></Error>",
+                ),
+            },
+            "repo/v2/root",
+        );
+        assert!(matches!(&failure, StorageError::AuthExpired { path } if path == "repo/v2/root"));
+        assert!(!format!("{failure:?}").contains("fixture-token"));
     }
 
     #[test]

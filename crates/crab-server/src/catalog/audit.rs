@@ -46,6 +46,9 @@ pub(crate) enum Action {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct RepositoryEpoch(pub(crate) Uuid, pub(crate) u32);
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct OutsideGrantChange {
@@ -90,6 +93,15 @@ impl MembershipAuditEvent {
             revision: self.repository_version,
             id: self.id,
         }
+    }
+
+    fn billing_transfer_epochs(&self) -> bool {
+        matches!(
+            (self.organizations.as_slice(), self.lifecycle.as_slice()),
+            ([Scope { action: Action::TransferredOut, .. }, Scope { action: Action::TransferredIn, .. }],
+             [RepositoryEpoch(before,before_epoch), RepositoryEpoch(after,after_epoch)])
+                if before == after && Some(*before) == self.repository_id && before_epoch < after_epoch
+        )
     }
 
     pub(super) fn valid(&self) -> bool {
@@ -149,6 +161,21 @@ impl MembershipAuditEvent {
         };
         self.position().valid(u64::MAX)
             && target_valid
+            && (self.lifecycle.is_empty()
+                || self.billing_transfer_epochs()
+                || (self.organizations.len() == 1
+                    && matches!(
+                        self.organizations[0].action,
+                        Action::Deleted | Action::Restored
+                    )
+                    && self.lifecycle.len() <= MAX_REPOSITORIES
+                    && self.lifecycle.iter().all(|entry| !entry.0.is_nil())
+                    && self.lifecycle.windows(2).all(|pair| pair[0].0 < pair[1].0)
+                    && self
+                        .lifecycle
+                        .iter()
+                        .any(|entry| Some(entry.0) == self.repository_id)
+                    && serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= MAX_AUDIT_BYTES)))
             && self.occurred_at > 0
             && self.occurred_at <= 9_007_199_254_740
             && valid_actor(&self.actor)
@@ -340,7 +367,20 @@ impl AccessAudit {
 
     pub(super) fn validate_catalog(&self, document: &CatalogDocument) -> Result<(), CatalogError> {
         let matches = match self {
-            Self::Repository(event) => event.digest(document)? == event.new_members_digest,
+            Self::Repository(event) => {
+                let transfer_matches = !event.billing_transfer_epochs()
+                    || event
+                        .repository_id
+                        .and_then(|id| document.repository_by_id(id))
+                        .is_some_and(|record| {
+                            record.billing_transfer.is_some_and(|transfer| {
+                                transfer.event == event.id
+                                    && Some(transfer.epoch)
+                                        == event.lifecycle.last().map(|epoch| epoch.1)
+                            })
+                        });
+                transfer_matches && event.digest(document)? == event.new_members_digest
+            }
             Self::ManagedProjection(event) => event.validate_catalog(document)?,
             Self::OutsideRemoval(event) => {
                 super::outside_removal::audit_digest(
@@ -417,6 +457,7 @@ pub(crate) struct Entry {
     pub(crate) initiator: MembershipInitiator,
     pub(crate) retired_forks: usize,
     pub(crate) occurred_at_ms: u64,
+    pub(crate) lifecycle: Vec<RepositoryEpoch>,
 }
 
 impl CatalogStore {
@@ -471,6 +512,7 @@ impl CatalogStore {
     ) -> Result<Entry, CatalogError> {
         match self.audit_record(snapshot, position).await? {
             AccessAudit::Repository(event) => {
+                let billing_transfer = event.billing_transfer_epochs();
                 let scope = event
                     .organizations
                     .into_iter()
@@ -485,6 +527,12 @@ impl CatalogStore {
                     initiator: MembershipInitiator::Human(event.actor),
                     retired_forks: 0,
                     occurred_at_ms: event.occurred_at * 1000,
+                    lifecycle: if billing_transfer {
+                        let side = usize::from(scope.action == Action::TransferredIn);
+                        event.lifecycle.into_iter().skip(side).take(1).collect()
+                    } else {
+                        event.lifecycle
+                    },
                 })
             }
             AccessAudit::OutsideRemoval(event) if event.organization == organization => Ok(Entry {
@@ -500,6 +548,7 @@ impl CatalogStore {
                 initiator: MembershipInitiator::Human(event.actor),
                 retired_forks: 0,
                 occurred_at_ms: event.occurred_at * 1000,
+                lifecycle: Vec::new(),
             }),
             AccessAudit::ManagedProjection(event) if event.organization == organization => {
                 Ok(Entry {
@@ -511,6 +560,7 @@ impl CatalogStore {
                     initiator: MembershipInitiator::Provisioning(event.initiator),
                     retired_forks: event.retired_forks.len(),
                     occurred_at_ms: event.occurred_at * 1000,
+                    lifecycle: Vec::new(),
                 })
             }
             _ => Err(CatalogError::Invalid("organization audit scope is invalid")),

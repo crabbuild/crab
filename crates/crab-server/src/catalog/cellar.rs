@@ -555,6 +555,26 @@ impl CatalogStore {
         Err(CatalogError::Conflict)
     }
 
+    pub(super) async fn cellar_current_repository(
+        &self,
+        client: &CellClient,
+        repository: Uuid,
+    ) -> Result<CatalogRecord, CatalogError> {
+        let partition = Partition::rows(repository);
+        for _ in 0..super::MAX_CAS_ATTEMPTS {
+            let head = read_head(client, partition).await?;
+            let Some(row) = self.read_row(client, partition, &head).await? else {
+                continue;
+            };
+            return row
+                .repositories
+                .into_iter()
+                .find(|record| record.id == repository)
+                .ok_or(CatalogError::NotFound);
+        }
+        Err(CatalogError::Conflict)
+    }
+
     pub(super) async fn cellar_membership(
         &self,
         client: &CellClient,

@@ -173,6 +173,19 @@ impl BrowseRepository {
 }
 
 impl Repository {
+    pub(crate) fn matches_catalog_origin(
+        &self,
+        root: &crate::storage_root::StorageRoot,
+        placement_generation: u64,
+        relative_prefix: &str,
+    ) -> bool {
+        self.identity.placement_generation() == placement_generation
+            && root
+                .repository_prefix(relative_prefix)
+                .is_ok_and(|prefix| prefix == self.layout.repo_prefix())
+            && root.store.bucket_identity() == self.layout.store().bucket_identity()
+    }
+
     pub(crate) fn is_personal(&self) -> bool {
         self.personal_namespace.is_some()
             || (self.organization.is_none()
@@ -333,6 +346,7 @@ impl Repository {
             Some(permit),
             server.cancellation.clone(),
             maintenance::Pass::BackgroundMaintenance,
+            crate::billing::root_transitions::observer(server, self)?,
             Some(maintenance::ProjectionContext {
                 repository_id: self.id,
                 client: server.cells().map(|router| (*router).clone()),
@@ -367,6 +381,7 @@ impl Repository {
             None,
             cancellation.clone(),
             crate::repository::maintenance::Pass::ForegroundCheckpoint,
+            crate::billing::root_transitions::observer(server, self)?,
             None,
         )
         .await

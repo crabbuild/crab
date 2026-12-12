@@ -1991,9 +1991,9 @@ async fn commit_authorized(
     }
     let lease_ttl = mutation.publication.lease_ttl();
     let outcome = if let Some(fence) = mutation.fence {
-        let decide = fence.authorizer(server, entry, mutation.writers);
+        let authority = fence.publication_authority(server, entry, mutation.writers);
         let outcome = artifacts
-            .commit_authorized(plan_id, lease_ttl, cancel, Some(decide.as_ref()))
+            .commit_authorized(plan_id, lease_ttl, cancel, Some(authority))
             .await;
         if matches!(
             &outcome,

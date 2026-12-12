@@ -59,6 +59,8 @@ struct TestAuthFiles {
     state_key: Option<std::path::PathBuf>,
     scim_token: Option<std::path::PathBuf>,
     download_url: Option<Url>,
+    billing: Option<crate::BillingConfig>,
+    storage_root: Option<crate::storage_root::StorageRoot>,
 }
 
 type TestPipelines =
@@ -81,6 +83,42 @@ pub(crate) struct Harness {
 }
 
 impl Harness {
+    pub(crate) async fn with_billing(billing: crate::BillingConfig) -> Self {
+        let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+        Self::with_billing_on_root(
+            billing,
+            crate::storage_root::StorageRoot::memory(store, "billing-fixture"),
+        )
+        .await
+    }
+
+    pub(crate) async fn with_billing_on_root(
+        billing: crate::BillingConfig,
+        root: crate::storage_root::StorageRoot,
+    ) -> Self {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), [42_u8; 32]).unwrap();
+        let prefix = root.prefix.clone();
+        let harness = Self::configured(
+            false,
+            false,
+            root.store.clone(),
+            &prefix,
+            Some(TestAuthFiles {
+                state_key: Some(file.path().to_owned()),
+                billing: Some(billing),
+                storage_root: Some(root),
+                ..Default::default()
+            }),
+            None,
+            None,
+            None,
+        )
+        .await;
+        harness.prepare_account_credentials().await;
+        harness
+    }
+
     pub(crate) async fn deliver_notifications(&self, owner: &str, name: &str) {
         let repo = self
             .server
@@ -397,10 +435,14 @@ impl Harness {
         )
         .await;
         harness.initialize_directory().await;
+        harness.prepare_account_credentials().await;
+        harness
+    }
+
+    async fn prepare_account_credentials(&self) {
         for frame in 0..100 {
             let state = serde_json::to_value(
-                harness
-                    .server
+                self.server
                     .auth
                     .as_ref()
                     .unwrap()
@@ -417,7 +459,6 @@ impl Harness {
                 "credential source fixture preparation did not finish"
             );
         }
-        harness
     }
 
     pub(crate) async fn with_notification_email(github: bool, endpoint: Url) -> Self {
@@ -512,7 +553,13 @@ impl Harness {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let origin = format!("http://{address}");
-        let root = crate::storage_root::StorageRoot::memory(store.clone(), catalog_prefix);
+        let mut auth_files = auth_files;
+        let root = auth_files
+            .as_mut()
+            .and_then(|files| files.storage_root.take())
+            .unwrap_or_else(|| {
+                crate::storage_root::StorageRoot::memory(store.clone(), catalog_prefix)
+            });
         // A shared state key is what S3 access needs; tests serve S3 themselves.
         let s3 = auth_files
             .as_ref()
@@ -527,6 +574,15 @@ impl Harness {
         let unprepared_directory = auth_files
             .as_ref()
             .is_some_and(|files| files.unprepared_directory);
+        let billing = match auth_files.as_ref().and_then(|files| files.billing.clone()) {
+            Some(mut config) => {
+                config.public_url = Url::parse(&origin).unwrap();
+                Some(Arc::new(
+                    crate::billing::Billing::open(&config).await.unwrap(),
+                ))
+            }
+            None => None,
+        };
         let auth = if let Some(auth_files) = auth_files {
             let auth_config = if github {
                 crate::OidcConfig {
@@ -638,6 +694,18 @@ impl Harness {
             .unwrap();
         // Match the deployed catalog boundary before exposing the ready repository.
         catalog.mark_cell_ready(repository.id).await.unwrap();
+        let billing_owner_node = if billing.is_some() {
+            Some(
+                cells
+                    .client
+                    .repository_owner(repository.id)
+                    .await
+                    .unwrap()
+                    .node,
+            )
+        } else {
+            None
+        };
         if let Some(auth) = &auth {
             use crate::cells::{Address, directory::security_audit};
             if !unprepared_directory {
@@ -680,6 +748,12 @@ impl Harness {
             let webhook_key = auth.as_ref().and_then(|auth| auth.webhook_key().copied());
             server.auth = auth;
             server.s3 = s3;
+            server.billing = billing;
+            if let Some(node) = billing_owner_node {
+                // The billing fixture must take the same owner admission and
+                // publication fence as a managed write in a deployed server.
+                server.route_test_repository_owners(node);
+            }
             if let Some(configure) = pipelines {
                 server.pipelines = configure(record.id).await;
             }

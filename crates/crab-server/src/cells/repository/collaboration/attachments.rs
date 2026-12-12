@@ -9,7 +9,9 @@ use crate::cells::{
     Error, Result,
     application::{Mutation, MutationResult, Read, SqlValue, Transaction},
     repository::{
-        self, RepositoryAuthor, advance_revision, same_author, settings, validate_author,
+        self, RepositoryAuthor, advance_revision,
+        asset_retention::{self, Asset, PAGE_SIZE, Reference},
+        same_author, settings, validate_author,
     },
 };
 
@@ -102,6 +104,44 @@ enum Record {
 
 fn record_key(id: Uuid) -> String {
     format!("{RECORD_PREFIX}{id}")
+}
+
+pub(crate) fn retained_page(
+    context: &Transaction<'_>,
+    after: Option<Uuid>,
+) -> Result<(Vec<Reference>, Option<Uuid>)> {
+    let after = after.map(record_key);
+    let records = context.documents_after::<Record>(RECORD_PREFIX, after.as_deref(), PAGE_SIZE)?;
+    let mut references = Vec::new();
+    let mut next = None;
+    let full = records.len() == PAGE_SIZE;
+    for (key, record) in records {
+        let id = key
+            .strip_prefix(RECORD_PREFIX)
+            .and_then(|key| Uuid::parse_str(key).ok())
+            .ok_or(Error::Invalid("invalid retained discussion attachment ID"))?;
+        if let Record::Live {
+            upload,
+            state: State::Published { .. },
+            ..
+        } = record
+        {
+            if upload.id != id {
+                return Err(Error::Invalid(
+                    "discussion attachment does not match its key",
+                ));
+            }
+            references.push(Reference {
+                asset: Asset::Discussion { id },
+                sha256: upload.digest,
+                size: upload.size,
+            });
+        }
+        if full {
+            next = Some(id);
+        }
+    }
+    Ok((references, next))
 }
 
 fn expiry_key(expires: i64, id: Uuid) -> String {
@@ -522,6 +562,12 @@ pub(in crate::cells::repository) fn publish_transfer(
                 state: State::Transferring { request: recorded },
                 ..
             }) if recorded == request => {
+                asset_retention::record(
+                    context,
+                    Asset::Discussion { id },
+                    &upload.digest,
+                    upload.size,
+                )?;
                 context.put_document(
                     &key,
                     &Record::Live {
@@ -592,6 +638,12 @@ pub(in crate::cells::repository) fn claim(
                 state: State::Ready,
             }) if expires > context.now_ms() && same_author(&upload.owner, actor) => {
                 // The body and draft-to-published transition commit together.
+                asset_retention::record(
+                    context,
+                    Asset::Discussion { id },
+                    &upload.digest,
+                    upload.size,
+                )?;
                 context.put_document(
                     &key,
                     &Record::Live {

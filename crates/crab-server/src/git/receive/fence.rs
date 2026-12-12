@@ -2,8 +2,8 @@ use crab_coordination::PublicationPin;
 use crab_metadata::capsule_protocol::{prepare_capsule_plan, publish_capsule_plan_repair_receipt};
 use crab_remote::publication::GcWriters;
 use crab_write::capsule_protocol::{
-    PublicationDecision, RootSnapshot, coordinated_transaction, materialize_coordinated_repair,
-    open_root, retarget_head,
+    ActivationObserver, PublicationAuthority, PublicationDecision, RootSnapshot,
+    coordinated_transaction, materialize_coordinated_repair, open_root, retarget_head,
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -29,7 +29,7 @@ impl Fence {
         cancel: &CancellationToken,
     ) -> Result<Option<Self>> {
         #[cfg(test)]
-        if server.catalog().is_none_or(|catalog| catalog.is_fixture()) {
+        if server.billing.is_none() && server.catalog().is_none_or(|catalog| catalog.is_fixture()) {
             return Ok(None);
         }
         let client = server.cells().ok_or_else(unavailable)?;
@@ -69,6 +69,18 @@ impl Fence {
         })
     }
 
+    pub(crate) fn publication_authority<'a>(
+        &'a self,
+        server: &'a Server,
+        repo: &'a Repository,
+        writers: &'a GcWriters,
+    ) -> PublicationAuthority<'a> {
+        PublicationAuthority {
+            decide: self.authorizer(server, repo, writers),
+            observe_activation: activation_observer(server, repo, self.attempt),
+        }
+    }
+
     /// Pin this attempt, then ask the Repository Cell to decide it.
     ///
     /// `writers` must be the admission of the lease scope publishing to `repo`.
@@ -86,6 +98,21 @@ impl Fence {
             .ok_or_else(|| authority(CellError::Unavailable))?;
         let pin = self.pin(repo);
         let identity = crate::app::mutation_identity().map_err(authority)?;
+        let billing_owner = match (&server.billing, repo.owning_organization()) {
+            (Some(billing), Some(organization)) => {
+                let enrolled = billing
+                    .require_writable(organization)
+                    .await
+                    .map_err(authority)?;
+                (enrolled && matches!(&update, git_publication::Update::Capsule(_))).then_some(
+                    git_publication::BillingOwner {
+                        organization,
+                        ownership_epoch: repo.ownership_epoch,
+                    },
+                )
+            }
+            _ => None,
+        };
         if let Err(error) = writers.pin_publication(pin).await {
             retire_fenced_pin(repo, pin).await;
             return Err(authority(error));
@@ -100,6 +127,10 @@ impl Fence {
                     placement: repo.identity.placement_generation(),
                     update,
                     materialized: false,
+                    billing_owner,
+                    billing_acknowledged_at_ms: None,
+                    billing_sequence: None,
+                    billing_activation: None,
                 },
             )
             .await
@@ -111,7 +142,7 @@ impl Fence {
     }
 
     pub(crate) async fn finished(&self, server: &Server, repo: &Repository) {
-        if let Err(error) = finish(server, repo, self.pin(repo)).await {
+        if let Err(error) = finish(server, repo, self.pin(repo), None).await {
             tracing::warn!(repository = %repo.id, %error, "Git publication acknowledgement will be recovered");
         }
     }
@@ -205,6 +236,14 @@ pub(crate) async fn recover(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let client = server.cells().ok_or_else(unavailable)?;
+    if let Some(billing) = &server.billing
+        && repo.owning_organization().is_some()
+    {
+        billing
+            .recover_root_transition(server, repo)
+            .await
+            .map_err(authority)?;
+    }
     let Some(pending) = client
         .query::<git_publication::Get>(repo.id, None, ())
         .await
@@ -225,6 +264,7 @@ pub(crate) async fn recover(
                 epoch: pending.epoch,
                 attempt: pending.attempt,
             },
+            None,
         )
         .await;
     }
@@ -295,8 +335,14 @@ pub(crate) async fn recover(
                         } else {
                             None
                         };
-                        let outcome =
-                            materialize_coordinated_repair(&repo.layout, base, capsule).await?;
+                        let observer = activation_observer(server, repo, pending.attempt);
+                        let outcome = materialize_coordinated_repair(
+                            &repo.layout,
+                            base,
+                            capsule,
+                            observer.as_deref(),
+                        )
+                        .await?;
                         if let Some(intent) = intent {
                             publish_capsule_plan_repair_receipt(
                                 &repo.store,
@@ -306,9 +352,9 @@ pub(crate) async fn recover(
                             )
                             .await?;
                         }
-                        Ok(())
+                        Ok(outcome)
                     };
-                    if changes_namespace {
+                    let outcome = if changes_namespace {
                         crab_write::with_ref_namespaces(
                             &repo.store,
                             &repo.layout,
@@ -317,10 +363,10 @@ pub(crate) async fn recover(
                             &scoped,
                             repair,
                         )
-                        .await?;
+                        .await?
                     } else {
-                        repair(scoped).await?;
-                    }
+                        repair(scoped).await?
+                    };
                     finish(
                         server,
                         repo,
@@ -329,6 +375,7 @@ pub(crate) async fn recover(
                             epoch: pending.epoch,
                             attempt: pending.attempt,
                         },
+                        Some(outcome.activation_id()),
                     )
                     .await
                 },
@@ -402,6 +449,7 @@ async fn recover_head(
                     epoch: pending.epoch,
                     attempt: pending.attempt,
                 },
+                None,
             )
             .await
         },
@@ -409,16 +457,34 @@ async fn recover_head(
     .await
 }
 
-async fn finish(server: &Server, repo: &Repository, pin: PublicationPin) -> Result<()> {
+async fn finish(
+    server: &Server,
+    repo: &Repository,
+    pin: PublicationPin,
+    repaired_activation: Option<&str>,
+) -> Result<()> {
     let client = server.cells().ok_or_else(unavailable)?;
-    client
-        .command::<git_publication::Finish>(
-            repo.id,
-            crate::app::mutation_identity()?,
-            git_publication::Completion::Materialized(pin.attempt),
-        )
+    let completion = match repaired_activation {
+        Some(activation) => git_publication::Completion::Repaired {
+            attempt: pin.attempt,
+            activation: activation.to_owned(),
+        },
+        None => git_publication::Completion::Materialized(pin.attempt),
+    };
+    let committed = client
+        .command::<git_publication::Finish>(repo.id, crate::app::mutation_identity()?, completion)
         .await
-        .map_err(authority)?;
+        .map_err(authority)?
+        .output;
+    if let Some(committed) = committed {
+        // Keep native recovery authority until the payer-bound receipt is
+        // durable. A retry against the same pending attempt is idempotent.
+        let billing = server.billing.as_ref().ok_or_else(unavailable)?;
+        billing
+            .record_git_publication(repo.id, &repo.layout, &committed)
+            .await
+            .map_err(authority)?;
+    }
     retire_pin(repo, pin).await.map_err(authority)?;
     client
         .command::<git_publication::Finish>(
@@ -429,6 +495,48 @@ async fn finish(server: &Server, repo: &Repository, pin: PublicationPin) -> Resu
         .await
         .map_err(authority)?;
     Ok(())
+}
+
+fn activation_observer(
+    server: &Server,
+    repo: &Repository,
+    attempt: Uuid,
+) -> Option<Box<ActivationObserver<'static>>> {
+    let billing = server.billing.as_ref()?.clone();
+    let client = server.cells()?;
+    let repository = repo.id;
+    let placement = repo.identity.placement_generation();
+    Some(Box::new(move |frontier| {
+        let billing = billing.clone();
+        let client = client.clone();
+        Box::pin(async move {
+            // The pending Cell decision supplies the original payer even if
+            // enrollment changes while the provider write is being recovered.
+            let pending = client
+                .query::<git_publication::Get>(repository, None, ())
+                .await
+                .map_err(authority)?
+                .output
+                .filter(|pending| {
+                    pending.attempt == attempt
+                        && pending.placement == placement
+                        && !pending.materialized
+                        && matches!(
+                            &pending.update,
+                            git_publication::Update::Capsule(capsule)
+                                if capsule.transaction_id == frontier.transaction
+                        )
+                })
+                .ok_or(crab_write::WriteError::Cancelled)?;
+            if let Some(owner) = pending.billing_owner {
+                billing
+                    .record_git_frontier(repository, owner, placement, frontier)
+                    .await
+                    .map_err(authority)?;
+            }
+            Ok(())
+        })
+    }))
 }
 
 async fn retire_fenced_pin(repo: &Repository, pin: PublicationPin) {

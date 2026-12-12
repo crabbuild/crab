@@ -192,6 +192,17 @@ pub async fn publish_capsule_checkpoint_with_receipt(
     maximum_bytes: u64,
     cancel: &CancellationToken,
 ) -> Result<CheckpointPublication, CheckpointError> {
+    publish_capsule_checkpoint_observed(layout, threshold, maximum_bytes, cancel, None).await
+}
+
+/// Publish one logical checkpoint with evidence at its exact root CAS.
+pub async fn publish_capsule_checkpoint_observed(
+    layout: &StoreLayout<Store>,
+    threshold: u32,
+    maximum_bytes: u64,
+    cancel: &CancellationToken,
+    observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
+) -> Result<CheckpointPublication, CheckpointError> {
     check_cancelled(cancel)?;
     let started = Instant::now();
     let root = crab_write::capsule_protocol::open_root(layout).await?;
@@ -210,7 +221,8 @@ pub async fn publish_capsule_checkpoint_with_receipt(
     };
     let view = capture.metadata_view(limits).await?;
     checkpoint_phase("capture", started);
-    checkpoint_publication_from_view(layout, &view, threshold, maximum_bytes, cancel).await
+    checkpoint_publication_from_view(layout, &view, threshold, maximum_bytes, cancel, observer)
+        .await
 }
 
 /// Run logical checkpointing followed by independently pinned physical maintenance.
@@ -224,6 +236,17 @@ pub async fn maintain_capsule_repository(
     maximum_bytes: u64,
     cancel: &CancellationToken,
 ) -> Result<CheckpointOutcome, CheckpointError> {
+    maintain_capsule_repository_observed(layout, threshold, maximum_bytes, cancel, None).await
+}
+
+/// Observe each logical or physical root replacement in a maintenance pass.
+pub async fn maintain_capsule_repository_observed(
+    layout: &StoreLayout<Store>,
+    threshold: u32,
+    maximum_bytes: u64,
+    cancel: &CancellationToken,
+    observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
+) -> Result<CheckpointOutcome, CheckpointError> {
     check_cancelled(cancel)?;
     let root = crab_write::capsule_protocol::open_root(layout).await?;
     let view = crab_read::capsule_protocol::open_view_from_root_with_metadata(
@@ -236,8 +259,7 @@ pub async fn maintain_capsule_repository(
     )
     .await?;
     let outcome =
-        maintain_capsule_repository_from_view(layout, &view, threshold, maximum_bytes, cancel)
-            .await?;
+        maintain_from_view(layout, &view, threshold, maximum_bytes, cancel, observer).await?;
     outcome.checkpointed.combine(outcome.repacked)
 }
 
@@ -252,6 +274,17 @@ pub async fn maintain_capsule_repository_from_view(
     threshold: u32,
     maximum_bytes: u64,
     cancel: &CancellationToken,
+) -> Result<MaintenanceOutcome, CheckpointError> {
+    maintain_from_view(layout, view, threshold, maximum_bytes, cancel, None).await
+}
+
+async fn maintain_from_view(
+    layout: &StoreLayout<Store>,
+    view: &crab_read::capsule_protocol::CapsuleRepositoryView,
+    threshold: u32,
+    maximum_bytes: u64,
+    cancel: &CancellationToken,
+    observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
 ) -> Result<MaintenanceOutcome, CheckpointError> {
     check_cancelled(cancel)?;
     let count = view.capsule_count()?;
@@ -268,6 +301,7 @@ pub async fn maintain_capsule_repository_from_view(
             ),
             maximum_bytes,
             cancel,
+            observer,
         )
         .await?
     } else {
@@ -296,7 +330,7 @@ pub async fn maintain_capsule_repository_from_view(
         .transpose()?;
     let physical = match compacted.as_ref() {
         Some(compacted) => {
-            repack_checkpoint_from_view(layout, compacted, maximum_bytes, cancel).await?
+            repack_checkpoint_from_view(layout, compacted, maximum_bytes, cancel, observer).await?
         }
         None => CheckpointPublication::default(),
     };
@@ -371,6 +405,7 @@ pub async fn repack_capsule_repository_from_view(
                 ),
                 maximum_bytes,
                 cancel,
+                None,
             )
             .await?;
             publication.work = consolidation.work.combine(publication.work)?;
@@ -385,6 +420,7 @@ pub async fn repack_capsule_repository_from_view(
                 ),
                 maximum_bytes,
                 cancel,
+                None,
             )
             .await?;
         }
@@ -425,7 +461,7 @@ pub async fn publish_capsule_checkpoint_from_view(
     cancel: &CancellationToken,
 ) -> Result<CheckpointOutcome, CheckpointError> {
     Ok(
-        checkpoint_publication_from_view(layout, view, threshold, maximum_bytes, cancel)
+        checkpoint_publication_from_view(layout, view, threshold, maximum_bytes, cancel, None)
             .await?
             .work,
     )
@@ -437,6 +473,7 @@ async fn checkpoint_publication_from_view(
     threshold: u32,
     maximum_bytes: u64,
     cancel: &CancellationToken,
+    observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
 ) -> Result<CheckpointPublication, CheckpointError> {
     check_cancelled(cancel)?;
     if view.capsule_count()? < u64::from(threshold) {
@@ -449,7 +486,7 @@ async fn checkpoint_publication_from_view(
             .map(Box::new),
     );
     checkpoint_phase("catalog", started);
-    publish_checkpoint(layout, view, catalog, maximum_bytes, cancel).await
+    publish_checkpoint(layout, view, catalog, maximum_bytes, cancel, observer).await
 }
 
 /// Publish one checkpoint from a pinned view with a replacement pointer catalog.
@@ -473,6 +510,7 @@ pub async fn publish_capsule_checkpoint_with_catalog_from_view(
         CatalogInput::New(catalog),
         maximum_bytes,
         cancel,
+        None,
     )
     .await?
     .work)
@@ -497,6 +535,7 @@ pub async fn publish_capsule_checkpoint_with_catalog_root_from_view(
         CatalogInput::Durable(catalog.map(Box::new)),
         maximum_bytes,
         cancel,
+        None,
     )
     .await?
     .work)
@@ -552,6 +591,7 @@ async fn publish_checkpoint(
     catalog: CatalogInput,
     maximum_bytes: u64,
     cancel: &CancellationToken,
+    observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
 ) -> Result<CheckpointPublication, CheckpointError> {
     view.root().root().require_current_format()?;
     check_cancelled(cancel)?;
@@ -595,6 +635,7 @@ async fn publish_checkpoint(
         catalog,
         maximum_bytes,
         cancel,
+        observer,
     )
     .await?;
     publication.work = work.combine(publication.work)?;
@@ -646,7 +687,7 @@ pub async fn repack_capsule_checkpoint_from_root(
     )
     .await?;
     Ok(
-        repack_checkpoint_from_view(layout, &view, maximum_bytes, cancel)
+        repack_checkpoint_from_view(layout, &view, maximum_bytes, cancel, None)
             .await?
             .work,
     )
@@ -657,6 +698,7 @@ async fn repack_checkpoint_from_view(
     view: &crab_read::capsule_protocol::CapsuleRepositoryView,
     maximum_bytes: u64,
     cancel: &CancellationToken,
+    observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
 ) -> Result<CheckpointPublication, CheckpointError> {
     check_cancelled(cancel)?;
     let checkpoint = view.layered_checkpoint().ok_or_else(|| {
@@ -684,6 +726,7 @@ async fn repack_checkpoint_from_view(
         catalog,
         maximum_bytes,
         cancel,
+        observer,
     )
     .await?;
     publication.work = consolidation.work.combine(publication.work)?;
@@ -698,6 +741,7 @@ async fn publish_layered_sources(
     catalog: CatalogInput,
     maximum_bytes: u64,
     cancel: &CancellationToken,
+    observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
 ) -> Result<CheckpointPublication, CheckpointError> {
     publish_layered_sources_with_policy(
         layout,
@@ -710,6 +754,7 @@ async fn publish_layered_sources(
             cancel,
             allow_footer_consolidation: true,
             upgrade_epoch: None,
+            observer,
         },
     )
     .await
@@ -720,6 +765,7 @@ struct PublicationPolicy<'a> {
     cancel: &'a CancellationToken,
     allow_footer_consolidation: bool,
     upgrade_epoch: Option<&'a str>,
+    observer: Option<&'a dyn crab_write::capsule_protocol::RootTransitionObserver>,
 }
 
 async fn publish_layered_sources_with_policy(
@@ -735,6 +781,7 @@ async fn publish_layered_sources_with_policy(
         cancel,
         allow_footer_consolidation,
         upgrade_epoch,
+        observer,
     } = policy;
     if upgrade_epoch.is_none() {
         view.root().root().require_current_format()?;
@@ -820,22 +867,21 @@ async fn publish_layered_sources_with_policy(
             epoch.to_owned(),
         )
         .await
-    } else if view.visible_ref_transactions().is_empty() {
-        crab_write::capsule_protocol::publish_layered_checkpoint(
-            layout,
-            view.root_snapshot().clone(),
-            &checkpoint,
-        )
-        .await
     } else {
-        crab_write::capsule_protocol::publish_ref_layered_checkpoint(
+        let frontier = (!view.visible_ref_transactions().is_empty()).then(|| {
+            crab_write::capsule_protocol::CheckpointFrontier {
+                refs: view.refs().clone(),
+                peeled_refs: view.peeled_refs().clone(),
+                compacted_ref_transactions: view.visible_ref_transactions().clone(),
+                capsule_runs: view.capsule_run_pointers().to_vec(),
+            }
+        });
+        crab_write::capsule_protocol::publish_checkpoint_observed(
             layout,
             view.root_snapshot().clone(),
             &checkpoint,
-            view.refs().clone(),
-            view.peeled_refs().clone(),
-            view.visible_ref_transactions().clone(),
-            view.capsule_run_pointers().to_vec(),
+            frontier,
+            observer,
         )
         .await
     };

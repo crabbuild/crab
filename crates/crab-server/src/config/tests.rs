@@ -25,6 +25,44 @@ fn signing_region_is_explicit_and_s3_only() {
 }
 
 #[test]
+fn billing_rejects_unqualified_content_listeners() {
+    let billing = crate::BillingConfig {
+        database_url_file: "/run/secrets/billing/postgres".into(),
+        stripe_key_file: "/run/secrets/billing/stripe".into(),
+        stripe_webhook_secret_file: "/run/secrets/billing/webhook".into(),
+        stripe_account: "acct_fixture".into(),
+        public_url: "https://git.example".parse().unwrap(),
+    };
+    let mut config = local_config("s3://bucket/repositories");
+    config.billing = Some(billing);
+    config.auth = Some(toml::from_str(
+        "issuer='https://identity.example'\nclient_id='browser'\npublic_url='https://git.example'\nstate_key_file='/run/secrets/state'",
+    ).unwrap());
+    config.s3 = Some(S3Config {
+        listen: "127.0.0.1:8790".parse().unwrap(),
+        url: None,
+    });
+    assert!(config.validate().is_ok());
+    let mut hub = config.clone();
+    hub.huggingface = Some(HuggingFaceConfig {
+        listen: "127.0.0.1:8791".parse().unwrap(),
+        url: None,
+    });
+    let mut cdn = config.clone();
+    cdn.downloads = Some(DownloadConfig {
+        url: "https://downloads.example".parse().unwrap(),
+    });
+    let mut gateway = config;
+    gateway.s3_gateway = Some("/run/crab/s3-gateway.toml".into());
+    for unqualified in [hub, cdn, gateway] {
+        assert!(matches!(
+            unqualified.validate(),
+            Err(Error::Config(message)) if message.starts_with("Managed billing requires")
+        ));
+    }
+}
+
+#[test]
 fn browser_cdn_requires_a_distinct_https_origin_and_durable_session_key() {
     let config = |url: &str, key: &str| -> Config {
         toml::from_str(&format!(

@@ -79,6 +79,25 @@ impl Tenants {
         if !writer.can_write(repository.id) {
             return Err(denied());
         }
+        if let (Some(billing), Some(organization)) =
+            (&self.server.billing, repository.owning_organization())
+            && let Err(error) = billing.require_writable(organization).await
+        {
+            return Err(
+                if matches!(
+                    error,
+                    crate::billing::Error::ReadOnly | crate::billing::Error::ExportExpired
+                ) {
+                    denied()
+                } else {
+                    tracing::warn!(%error, "S3 billing write admission unavailable");
+                    s3_error!(
+                        ServiceUnavailable,
+                        "Repository write admission is temporarily unavailable"
+                    )
+                },
+            );
+        }
         Ok((repository, writer))
     }
 
@@ -418,7 +437,9 @@ impl Tenants {
             if built.lfs && !uploaded {
                 for edit in &edits {
                     if let Change::Put { content, .. } = &edit.change {
-                        content.upload_lfs(repository).await?;
+                        content
+                            .upload_lfs(&self.server, repository, &cancellation)
+                            .await?;
                     }
                 }
                 uploaded = true;

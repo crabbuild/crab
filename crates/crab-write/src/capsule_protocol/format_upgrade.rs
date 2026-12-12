@@ -21,13 +21,14 @@ pub async fn publish_format_upgrade_checkpoint(
         router,
         base,
         checkpoint,
-        Some(CheckpointRefState {
+        Some(CheckpointFrontier {
             refs,
             peeled_refs,
             compacted_ref_transactions,
             capsule_runs,
-            upgrade_epoch: Some(ref_epoch),
         }),
+        Some(ref_epoch),
+        None,
     )
     .await
 }

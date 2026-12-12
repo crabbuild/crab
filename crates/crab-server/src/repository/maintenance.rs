@@ -2,6 +2,7 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use crab_remote_git::{RemoteGitRuntime, RepositoryIdentity, RepositoryOptions};
 use crab_storage::{Store, StoreLayout};
+use crab_write::capsule_protocol::RootTransitionObserver;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -35,30 +36,56 @@ async fn publish(
     layout: &StoreLayout<Store>,
     pass: Pass,
     cancel: &CancellationToken,
-) -> Result<()> {
+    observer: Option<&dyn RootTransitionObserver>,
+) -> Result<bool> {
     let result = match pass {
-        Pass::ForegroundCheckpoint => {
-            crab_remote::checkpoint::publish_capsule_checkpoint(
-                layout,
-                CAPSULE_THRESHOLD,
-                CHECKPOINT_BYTES,
-                cancel,
-            )
-            .await
-        }
+        Pass::ForegroundCheckpoint => crab_remote::checkpoint::publish_capsule_checkpoint_observed(
+            layout,
+            CAPSULE_THRESHOLD,
+            CHECKPOINT_BYTES,
+            cancel,
+            observer,
+        )
+        .await
+        .map(|result| result.work),
         Pass::BackgroundMaintenance => {
-            crab_remote::checkpoint::maintain_capsule_repository(
+            crab_remote::checkpoint::maintain_capsule_repository_observed(
                 layout,
                 CAPSULE_THRESHOLD,
                 CHECKPOINT_BYTES,
                 cancel,
+                observer,
             )
             .await
         }
     };
+    finish_checkpoint(result, pass)
+}
+
+fn finish_checkpoint(
+    result: std::result::Result<
+        crab_remote::checkpoint::CheckpointOutcome,
+        crab_remote::checkpoint::CheckpointError,
+    >,
+    pass: Pass,
+) -> Result<bool> {
+    use crab_remote::checkpoint::CheckpointError;
+
     match result {
-        Ok(_) => Ok(()),
-        Err(crab_remote::checkpoint::CheckpointError::Cancelled) => Err(Error::Cancelled),
+        Ok(_) => Ok(true),
+        Err(CheckpointError::Cancelled) => Err(Error::Cancelled),
+        // A competing Git publication or root mutation still owns its Cell
+        // reservation. A background pass can defer while foreground publishes
+        // must continue to report why they could not free the frontier.
+        Err(CheckpointError::Write(crab_write::WriteError::PublicationAuthority(source)))
+            if matches!(pass, Pass::BackgroundMaintenance)
+                && matches!(
+                    source.downcast_ref::<crate::billing::Error>(),
+                    Some(crate::billing::Error::RootPublicationBusy)
+                ) =>
+        {
+            Ok(false)
+        }
         Err(error) => Err(Error::Checkpoint(error)),
     }
 }
@@ -79,6 +106,7 @@ pub(crate) async fn run(
     initial_permit: Option<OwnedSemaphorePermit>,
     parent: CancellationToken,
     pass: Pass,
+    observer: Option<Box<dyn RootTransitionObserver>>,
     projection: Option<ProjectionContext>,
 ) -> Result<Option<SourceIdentity>> {
     let has_projection = projection.is_some();
@@ -93,8 +121,8 @@ pub(crate) async fn run(
                 permit = admission.acquire_owned() => permit.map_err(|_| Error::Cancelled)?,
             },
         };
-        let result = publish(&layout, pass, &cancel).await;
-        if result.is_ok()
+        let can_project = publish(&layout, pass, &cancel, observer.as_deref()).await?;
+        if can_project
             && !cancel.is_cancelled()
             && let Some(projection) = projection
         {
@@ -151,7 +179,7 @@ pub(crate) async fn run(
                 ),
             }
         }
-        result
+        Ok(())
     };
     await_pass(
         operation,
@@ -215,6 +243,25 @@ fn finish_budgeted_pass(result: Result<()>, parent_cancelled: bool, pass: Pass) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_billing_publication_defers_only_background_checkpointing() {
+        let busy = || {
+            Err(crab_remote::checkpoint::CheckpointError::Write(
+                crab_write::WriteError::PublicationAuthority(Box::new(
+                    crate::billing::Error::RootPublicationBusy,
+                )),
+            ))
+        };
+        assert!(matches!(
+            finish_checkpoint(busy(), Pass::BackgroundMaintenance),
+            Ok(false)
+        ));
+        assert!(matches!(
+            finish_checkpoint(busy(), Pass::ForegroundCheckpoint),
+            Err(Error::Checkpoint(_))
+        ));
+    }
 
     #[test]
     fn budget_cancellation_is_retryable_but_parent_cancellation_is_terminal() {

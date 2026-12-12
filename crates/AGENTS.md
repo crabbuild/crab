@@ -37,6 +37,7 @@ Scoped rules for `crates/`. Root `AGENTS.md` also applies.
 - `crab-read` — fetch admission, ref advertisement, selection, term resolution, and verified hydration across cache, metadata, storage, and Xet.
 - `crab-remote-git` — bounded filesystem-free Git object reads from immutable packs using the committed object locator and object-store ranges.
 - `crab-remote` — internal remote-operation orchestration under construction; publication ref leases and GC fences are shared with HTTP receive. `prepare::prepare_native_content` chunks files into Xet artifacts for every publisher (SDK edits and pushes, crab-server S3 writes). Authorization stays in callers; follow the SDK plan for remaining lifecycle extraction and qualification.
+  `repository_gc` owns repository-local v2 reachability, grace and provider identity checks. Callers own exclusive admission, root fences and any extra storage reachability sources.
 - `crab-vfs` — FUSE/NFS mounts, overlays, snapshots, hydration, daemon/control IPC, leases, and mount lifecycle.
 
 ### Authentication and Protected Services

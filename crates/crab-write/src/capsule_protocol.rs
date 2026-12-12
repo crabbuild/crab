@@ -4,12 +4,13 @@ use std::{future::Future, pin::Pin, time::Instant};
 
 use bytes::Bytes;
 use crab_metadata::capsule_protocol::{
-    Capsule, CapsulePointer, CapsuleRun, CapsuleTransaction, HistorySegment, HistorySegmentState,
-    LayeredCheckpoint, RepositoryRoot, RootRecord, create_root, load_root,
+    Capsule, CapsulePointer, CapsuleRefHead, CapsuleRun, CapsuleTransaction, HistorySegment,
+    HistorySegmentState, LayeredCheckpoint, RepositoryRoot, RootRecord, create_root, load_root,
 };
 use crab_storage::{ETag, StorageError, Store, StoreLayout};
 use futures_util::future::try_join_all;
 use futures_util::{StreamExt, TryStreamExt};
+use object_store::path::Path;
 
 use crate::{Result, WriteError};
 
@@ -401,22 +402,49 @@ pub type PublicationDecision<'a> = dyn Fn(
     + Sync
     + 'a;
 
+/// Record exact ref successors after their CASes and before they become visible.
+pub type ActivationObserver<'a> = dyn for<'b> Fn(ActivationFrontier<'b>) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'b>>
+    + Send
+    + Sync
+    + 'a;
+
+/// Prepared input for the ref activation's visibility operation.
+pub struct ActivationFrontier<'a> {
+    pub activation: &'a str,
+    pub transaction: &'a str,
+    pub base: &'a RootRecord,
+    written: &'a [ref_commit::WrittenHead],
+}
+
+impl ActivationFrontier<'_> {
+    /// Return the exact installed heads, each carrying both visible and prepared state.
+    pub fn heads(&self) -> impl ExactSizeIterator<Item = &CapsuleRefHead> {
+        self.written.iter().map(|(_, successor, _)| successor)
+    }
+}
+
+/// Authority and optional pre-visibility evidence sink for a coordinated write.
+pub struct PublicationAuthority<'a> {
+    pub decide: Box<PublicationDecision<'a>>,
+    pub observe_activation: Option<Box<ActivationObserver<'static>>>,
+}
+
 /// Publish ref heads only after an external authority durably decides the capsule.
 pub async fn publish_prepared_authorized(
     router: &StoreLayout<Store>,
     prepared: PreparedCapsulePublication,
-    authorize: Option<&PublicationDecision<'_>>,
+    authority: Option<PublicationAuthority<'_>>,
 ) -> Result<RootSnapshot> {
-    let Some(authorize) = authorize else {
+    let Some(authority) = authority else {
         return publish_prepared(router, prepared).await;
     };
-    if !authorize(prepared.coordinated_publication()?).await? {
+    if !(authority.decide)(prepared.coordinated_publication()?).await? {
         return Err(WriteError::Cancelled);
     }
     // The intent and materialization can both be recovered after the decision.
     async {
         let publication = coordinate_prepared_publication(router, prepared).await?;
-        materialize_coordinated_publication(router, publication).await
+        materialize_coordinated(router, publication, authority.observe_activation.as_deref()).await
     }
     .await
     .map_err(|error| WriteError::PublicationAuthority(Box::new(error)))
@@ -466,7 +494,7 @@ pub async fn publish_streamed_authorized(
     run: &crab_metadata::capsule_protocol::StreamedLeafRun,
     body: std::sync::Arc<dyn crab_storage::MultipartUploadSource>,
     cancel: &tokio_util::sync::CancellationToken,
-    authorize: Option<&PublicationDecision<'_>>,
+    authority: Option<PublicationAuthority<'_>>,
 ) -> Result<RootSnapshot> {
     base.record().root().require_current_format()?;
     if let Some(fence) = base.record().root().gc_fence() {
@@ -582,7 +610,7 @@ pub async fn publish_streamed_authorized(
         return Err(WriteError::Cancelled);
     }
     let refs = prepared.into_iter().map(|(prepared, _)| prepared).collect();
-    let Some(authorize) = authorize else {
+    let Some(authority) = authority else {
         return publish_refs(router, base, transaction, refs, None).await;
     };
     let descriptor = coordinated_publication_descriptor(
@@ -591,12 +619,21 @@ pub async fn publish_streamed_authorized(
         run.hash(),
         run.size(),
     );
-    if !authorize(descriptor.clone()).await? {
+    if !(authority.decide)(descriptor.clone()).await? {
         return Err(WriteError::Cancelled);
     }
     async {
         let intent = coordinated_plan(router, transaction, &descriptor).await?;
-        materialize_authorized_refs(router, base, transaction, refs, &descriptor, intent).await
+        materialize_authorized_refs(
+            router,
+            base,
+            transaction,
+            refs,
+            &descriptor,
+            intent,
+            authority.observe_activation.as_deref(),
+        )
+        .await
     }
     .await
     .map_err(|error| WriteError::PublicationAuthority(Box::new(error)))
@@ -646,7 +683,8 @@ async fn publish_refs(
         None => None,
     };
     let started = Instant::now();
-    let committed = commit_multi_ref(router, &transaction_id, &activation_id, refs, check).await;
+    let committed =
+        commit_multi_ref(router, &transaction_id, &activation_id, refs, check, None).await;
     tracing::info!(
         phase = "ref_transaction",
         %transaction_id,
@@ -780,6 +818,14 @@ pub async fn materialize_coordinated_publication(
     router: &StoreLayout<Store>,
     publication: CoordinatedPreparedCapsulePublication,
 ) -> Result<RootSnapshot> {
+    materialize_coordinated(router, publication, None).await
+}
+
+async fn materialize_coordinated(
+    router: &StoreLayout<Store>,
+    publication: CoordinatedPreparedCapsulePublication,
+    observer: Option<&ActivationObserver<'_>>,
+) -> Result<RootSnapshot> {
     let CoordinatedPreparedCapsulePublication {
         prepared,
         descriptor,
@@ -791,7 +837,16 @@ pub async fn materialize_coordinated_publication(
         refs,
         ..
     } = prepared;
-    materialize_authorized_refs(router, base, &transaction, refs, &descriptor, plan_intent).await
+    materialize_authorized_refs(
+        router,
+        base,
+        &transaction,
+        refs,
+        &descriptor,
+        plan_intent,
+        observer,
+    )
+    .await
 }
 
 async fn materialize_authorized_refs(
@@ -801,6 +856,7 @@ async fn materialize_authorized_refs(
     refs: Vec<PreparedRefHead>,
     descriptor: &crab_coordination::write_coordinator::CoordinatedCapsulePublication,
     plan_intent: Option<crab_metadata::capsule_protocol::CapsulePlanReceipt>,
+    observer: Option<&ActivationObserver<'_>>,
 ) -> Result<RootSnapshot> {
     let transaction_id = transaction.id()?;
     if transaction_id != descriptor.transaction_id
@@ -817,6 +873,7 @@ async fn materialize_authorized_refs(
         &descriptor.activation_id,
         refs,
         None,
+        observer.map(|save| (base.record(), save)),
     )
     .await?;
     if let Some(intent) = plan_intent {
@@ -835,6 +892,7 @@ pub async fn materialize_coordinated_repair(
     router: &StoreLayout<Store>,
     base: RootSnapshot,
     descriptor: &crab_coordination::write_coordinator::CoordinatedCapsulePublication,
+    observer: Option<&ActivationObserver<'_>>,
 ) -> Result<CoordinatedRepairOutcome> {
     base.record().root().require_current_format()?;
     let (run, _, transaction) = load_coordinated_publication(router, descriptor).await?;
@@ -906,6 +964,7 @@ pub async fn materialize_coordinated_repair(
         &activation_id,
         refs,
         None,
+        observer.map(|save| (base.record(), save)),
     )
     .await?;
     let root = verify_ref_epoch(router, &base).await?;
@@ -1256,6 +1315,22 @@ async fn read_ref_head_from_capture(
         active.insert(activation_id.to_owned());
     }
     let visible = head.visible(&active).clone();
+    let visible = ref_state_at_checkpoint(root, ref_name, visible, &path)?;
+    Ok(RefHeadSnapshot {
+        head,
+        visible,
+        etag,
+    })
+}
+
+/// Resolve a verified visible ref state against the root's checkpoint.
+/// Reject a frontier that does not extend the compacted ref position.
+pub fn ref_state_at_checkpoint(
+    root: &RepositoryRoot,
+    ref_name: &str,
+    visible: crab_metadata::capsule_protocol::CapsuleRefState,
+    path: &Path,
+) -> Result<crab_metadata::capsule_protocol::CapsuleRefState> {
     let visible = match root.compacted_ref_transactions().get(ref_name) {
         Some(compacted) => {
             let position = visible
@@ -1307,11 +1382,7 @@ async fn read_ref_head_from_capture(
             });
         }
     };
-    Ok(RefHeadSnapshot {
-        head,
-        visible,
-        etag,
-    })
+    Ok(visible)
 }
 
 async fn resolve_prepared_activation(
@@ -1549,6 +1620,7 @@ async fn commit_multi_ref(
     activation_id: &str,
     prepared: Vec<PreparedRefHead>,
     check: Option<&VisibilityCheck<'_>>,
+    observer: Option<(&RootRecord, &ActivationObserver<'_>)>,
 ) -> Result<()> {
     let conflict_ref = prepared
         .first()
@@ -1578,6 +1650,17 @@ async fn commit_multi_ref(
     let (written, error) = ref_commit::write_heads(router, activation_id, prepared).await;
     let error = match (error, check) {
         (None, Some(check)) => check().await.err(),
+        (error, _) => error,
+    };
+    let error = match (error, observer) {
+        (None, Some((base, save))) => save(ActivationFrontier {
+            activation: activation_id,
+            transaction: transaction_id,
+            base,
+            written: &written,
+        })
+        .await
+        .err(),
         (error, _) => error,
     };
     if let Some(error) = error {
@@ -1802,7 +1885,7 @@ pub async fn publish_layered_checkpoint(
     base: RootSnapshot,
     checkpoint: &LayeredCheckpoint,
 ) -> Result<RootSnapshot> {
-    publish_checkpoint_inner(router, base, checkpoint, None).await
+    publish_checkpoint_observed(router, base, checkpoint, None, None).await
 }
 
 /// Publish a layered checkpoint and fold exact captured per-ref positions.
@@ -1818,38 +1901,64 @@ pub async fn publish_ref_layered_checkpoint(
     compacted_ref_transactions: std::collections::BTreeMap<String, String>,
     capsule_runs: Vec<CapsulePointer>,
 ) -> Result<RootSnapshot> {
-    publish_checkpoint_inner(
+    publish_checkpoint_observed(
         router,
         base,
         checkpoint,
-        Some(CheckpointRefState {
+        Some(CheckpointFrontier {
             refs,
             peeled_refs,
             compacted_ref_transactions,
             capsule_runs,
-            upgrade_epoch: None,
         }),
+        None,
     )
     .await
 }
 
-struct CheckpointRefState {
-    refs: std::collections::BTreeMap<String, String>,
-    peeled_refs: std::collections::BTreeMap<String, String>,
-    compacted_ref_transactions: std::collections::BTreeMap<String, String>,
-    capsule_runs: Vec<CapsulePointer>,
-    upgrade_epoch: Option<String>,
+/// The exact ref values, transaction positions and runs folded into a checkpoint.
+pub struct CheckpointFrontier {
+    pub refs: std::collections::BTreeMap<String, String>,
+    pub peeled_refs: std::collections::BTreeMap<String, String>,
+    pub compacted_ref_transactions: std::collections::BTreeMap<String, String>,
+    pub capsule_runs: Vec<CapsulePointer>,
+}
+
+/// Observe the exact candidate before a root CAS and acknowledge its committed version.
+pub trait RootTransitionObserver: Send + Sync {
+    fn prepare<'a>(
+        &'a self,
+        before: &'a RootSnapshot,
+        candidate: &'a RootRecord,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+
+    fn committed<'a>(
+        &'a self,
+        before: &'a RootSnapshot,
+        after: &'a RootSnapshot,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+}
+
+/// Publish a verified checkpoint with optional durable evidence at the root CAS.
+pub async fn publish_checkpoint_observed(
+    router: &StoreLayout<Store>,
+    base: RootSnapshot,
+    checkpoint: &LayeredCheckpoint,
+    frontier: Option<CheckpointFrontier>,
+    observer: Option<&dyn RootTransitionObserver>,
+) -> Result<RootSnapshot> {
+    publish_checkpoint_inner(router, base, checkpoint, frontier, None, observer).await
 }
 
 async fn publish_checkpoint_inner(
     router: &StoreLayout<Store>,
     base: RootSnapshot,
     checkpoint: &LayeredCheckpoint,
-    ref_state: Option<CheckpointRefState>,
+    ref_state: Option<CheckpointFrontier>,
+    upgrade_epoch: Option<String>,
+    observer: Option<&dyn RootTransitionObserver>,
 ) -> Result<RootSnapshot> {
-    let format_upgrade = ref_state
-        .as_ref()
-        .is_some_and(|state| state.upgrade_epoch.is_some());
+    let format_upgrade = upgrade_epoch.is_some();
     if format_upgrade {
         if base.record().root().format() != 1 {
             return Err(WriteError::Internal(
@@ -1937,7 +2046,7 @@ async fn publish_checkpoint_inner(
                     "ref checkpoint did not retain its compacted history".to_owned(),
                 )
             })?;
-            match state.upgrade_epoch {
+            match upgrade_epoch {
                 Some(epoch) => base.record().root().upgrade_ref_checkpoint(
                     base.record().digest(),
                     pointer,
@@ -1985,7 +2094,10 @@ async fn publish_checkpoint_inner(
             .await?;
     }
     let root_path = router.capsule_root_path();
-    match router
+    if let Some(observer) = observer {
+        observer.prepare(&base, &candidate).await?;
+    }
+    let committed = match router
         .store()
         .update(&root_path, candidate.bytes().clone(), base.etag().clone())
         .await
@@ -2000,7 +2112,11 @@ async fn publish_checkpoint_inner(
             reconcile_checkpoint_update(router, base.record(), candidate, checkpoint.hash(), source)
                 .await
         }
+    }?;
+    if let Some(observer) = observer {
+        observer.committed(&base, &committed).await;
     }
+    Ok(committed)
 }
 
 /// Atomically fence a root for one exclusive GC sweep.
@@ -2009,12 +2125,30 @@ pub async fn begin_gc(
     base: RootSnapshot,
     fence: crab_metadata::capsule_protocol::GcFence,
 ) -> Result<RootSnapshot> {
+    begin_gc_observed(router, base, fence, None).await
+}
+
+/// Install a GC fence and observe the exact conditional root transition.
+pub async fn begin_gc_observed(
+    router: &StoreLayout<Store>,
+    base: RootSnapshot,
+    fence: crab_metadata::capsule_protocol::GcFence,
+    observer: Option<&dyn RootTransitionObserver>,
+) -> Result<RootSnapshot> {
     let fence_id = fence.id().to_owned();
     let next = base
         .record()
         .root()
         .begin_gc(base.record().digest(), fence)?;
-    update_maintenance_root(router, base, RootRecord::encode(next)?, &fence_id).await
+    update_maintenance_root(
+        router,
+        base,
+        RootRecord::encode(next)?,
+        &fence_id,
+        observer,
+        RootSnapshot::committed_maintenance,
+    )
+    .await
 }
 
 /// Fence a restore and atomically invalidate every prior ref-head authority.
@@ -2163,11 +2297,29 @@ pub async fn end_gc(
     base: RootSnapshot,
     fence_id: &str,
 ) -> Result<RootSnapshot> {
+    end_gc_observed(router, base, fence_id, None).await
+}
+
+/// Clear the exact GC fence and observe the conditional root transition.
+pub async fn end_gc_observed(
+    router: &StoreLayout<Store>,
+    base: RootSnapshot,
+    fence_id: &str,
+    observer: Option<&dyn RootTransitionObserver>,
+) -> Result<RootSnapshot> {
     let next = base
         .record()
         .root()
         .end_gc(base.record().digest(), fence_id)?;
-    update_maintenance_root(router, base, RootRecord::encode(next)?, fence_id).await
+    update_maintenance_root(
+        router,
+        base,
+        RootRecord::encode(next)?,
+        fence_id,
+        observer,
+        RootSnapshot::committed_maintenance,
+    )
+    .await
 }
 
 /// Publish a rebuilt retained-history chain and atomically replace its root pointer.
@@ -2175,6 +2327,36 @@ pub async fn replace_history(
     router: &StoreLayout<Store>,
     base: RootSnapshot,
     segments: &[HistorySegment],
+) -> Result<RootSnapshot> {
+    replace_history_observed(router, base, segments, None).await
+}
+
+/// Rebuild the selected newest-first history as a self-contained chain.
+pub fn rebuild_history_chain(retained: &[HistorySegment]) -> Result<Vec<HistorySegment>> {
+    let mut previous = None;
+    let mut rebuilt = Vec::with_capacity(retained.len());
+    for segment in retained.iter().rev() {
+        let state = crab_metadata::capsule_protocol::HistorySegmentState::new(
+            segment.refs().clone(),
+            segment.peeled_refs().clone(),
+            segment.head().to_owned(),
+            segment.compacted_ref_transactions().clone(),
+            segment.capsule_runs().to_vec(),
+        );
+        let replacement = HistorySegment::build(segment.checkpoint().clone(), previous, state)?;
+        previous = Some(replacement.pointer()?);
+        rebuilt.push(replacement);
+    }
+    rebuilt.reverse();
+    Ok(rebuilt)
+}
+
+/// Replace retained history and observe the candidate and its exact committed root.
+pub async fn replace_history_observed(
+    router: &StoreLayout<Store>,
+    base: RootSnapshot,
+    segments: &[HistorySegment],
+    observer: Option<&dyn RootTransitionObserver>,
 ) -> Result<RootSnapshot> {
     base.record().root().require_current_format()?;
     let fence = base.record().root().gc_fence().ok_or_else(|| {
@@ -2206,51 +2388,38 @@ pub async fn replace_history(
             reason: "rebuilt history chain does not terminate".to_owned(),
         });
     }
-    futures_util::stream::iter(segments.iter().map(|segment| async move {
-        let path = router.capsule_history_segment_path(segment.hash());
-        router
-            .store()
-            .put_if_absent_verified(&path, segment.bytes().clone())
-            .await
-    }))
-    .buffer_unordered(16)
-    .try_collect::<Vec<_>>()
-    .await?;
+    let writes: Vec<_> = segments
+        .iter()
+        .map(|segment| {
+            (
+                router.capsule_history_segment_path(segment.hash()),
+                segment.bytes().clone(),
+            )
+        })
+        .collect();
+    let store = router.store().clone();
+    futures_util::stream::iter(writes)
+        .map(move |(path, bytes)| {
+            let store = store.clone();
+            async move { store.put_if_absent_verified(&path, bytes).await }
+        })
+        .buffer_unordered(16)
+        .try_collect::<Vec<_>>()
+        .await?;
     let next = base
         .record()
         .root()
         .replace_history(base.record().digest(), newest.pointer()?)?;
-    let candidate = RootRecord::encode(next)?;
-    let root_path = router.capsule_root_path();
-    match router
-        .store()
-        .update(&root_path, candidate.bytes().clone(), base.etag().clone())
-        .await
-    {
-        Ok(etag) => Ok(base.committed_history(candidate, etag)?),
-        Err(StorageError::StateConflict { .. }) => Err(WriteError::CapsuleRootChanged {
-            path: root_path.to_string(),
-        }),
-        Err(source) => {
-            let verification = open_root(router).await;
-            match verification {
-                Ok(snapshot) if snapshot.record().digest() == candidate.digest() => Ok(snapshot),
-                Ok(snapshot) if snapshot.record().digest() == base.record().digest() => {
-                    Err(source.into())
-                }
-                Ok(_) => Err(WriteError::CapsuleMaintenanceCommitUncertain {
-                    fence_id: fence.id().to_owned(),
-                    source: Box::new(source),
-                    verification: None,
-                }),
-                Err(verification) => Err(WriteError::CapsuleMaintenanceCommitUncertain {
-                    fence_id: fence.id().to_owned(),
-                    source: Box::new(source),
-                    verification: Some(Box::new(verification)),
-                }),
-            }
-        }
-    }
+    let fence_id = fence.id().to_owned();
+    update_maintenance_root(
+        router,
+        base,
+        RootRecord::encode(next)?,
+        &fence_id,
+        observer,
+        RootSnapshot::committed_history,
+    )
+    .await
 }
 
 async fn update_maintenance_root(
@@ -2258,14 +2427,19 @@ async fn update_maintenance_root(
     base: RootSnapshot,
     candidate: RootRecord,
     fence_id: &str,
+    observer: Option<&dyn RootTransitionObserver>,
+    bind: fn(&RootSnapshot, RootRecord, ETag) -> crab_metadata::error::Result<RootSnapshot>,
 ) -> Result<RootSnapshot> {
     let root_path = router.capsule_root_path();
-    match router
+    if let Some(observer) = observer {
+        observer.prepare(&base, &candidate).await?;
+    }
+    let committed = match router
         .store()
         .update(&root_path, candidate.bytes().clone(), base.etag().clone())
         .await
     {
-        Ok(etag) => Ok(base.committed_maintenance(candidate, etag)?),
+        Ok(etag) => Ok(bind(&base, candidate, etag)?),
         Err(StorageError::StateConflict { .. }) => Err(WriteError::CapsuleRootChanged {
             path: root_path.to_string(),
         }),
@@ -2288,7 +2462,11 @@ async fn update_maintenance_root(
                 }),
             }
         }
+    }?;
+    if let Some(observer) = observer {
+        observer.committed(&base, &committed).await;
     }
+    Ok(committed)
 }
 
 fn validate_capsule_binding(
@@ -2971,10 +3149,10 @@ mod tests {
             .await
             .unwrap();
 
-        materialize_coordinated_repair(&target, target_base.clone(), &descriptor)
+        materialize_coordinated_repair(&target, target_base.clone(), &descriptor, None)
             .await
             .unwrap();
-        materialize_coordinated_repair(&target, target_base.clone(), &descriptor)
+        materialize_coordinated_repair(&target, target_base.clone(), &descriptor, None)
             .await
             .unwrap();
 
@@ -3037,7 +3215,7 @@ mod tests {
             materialize_coordinated_publication(&source, prepared)
                 .await
                 .unwrap();
-            materialize_coordinated_repair(&target, target_base.clone(), &descriptor)
+            materialize_coordinated_repair(&target, target_base.clone(), &descriptor, None)
                 .await
                 .unwrap();
             previous = Some(next);
@@ -3118,15 +3296,16 @@ mod tests {
             .await
             .unwrap();
 
-        let repaired = materialize_coordinated_repair(&target, target_base.clone(), &descriptor)
-            .await
-            .unwrap();
+        let repaired =
+            materialize_coordinated_repair(&target, target_base.clone(), &descriptor, None)
+                .await
+                .unwrap();
         assert_ne!(repaired.activation_id(), descriptor.activation_id);
         let later = transaction(&target_base, Some(&"2".repeat(40)), &"3".repeat(40));
         publish(&target, target_base.clone(), &later, capsule(&later))
             .await
             .unwrap();
-        let recovered = materialize_coordinated_repair(&target, target_base, &descriptor)
+        let recovered = materialize_coordinated_repair(&target, target_base, &descriptor, None)
             .await
             .unwrap();
         assert_eq!(recovered.activation_id(), repaired.activation_id());
@@ -4468,7 +4647,7 @@ mod tests {
             &"4".repeat(64),
             100,
         );
-        let repair = materialize_coordinated_repair(&layout, base, &descriptor).await;
+        let repair = materialize_coordinated_repair(&layout, base, &descriptor, None).await;
         assert!(matches!(
             repair,
             Err(WriteError::Metadata(

@@ -17,6 +17,7 @@ use std::{
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
+use uuid::Uuid;
 
 mod accounts;
 mod assignments;
@@ -58,12 +59,223 @@ pub(crate) fn router(server: Arc<Server>, peers: Router) -> Router {
         .route("/integrityz", get(integrity_status))
         .route("/metrics", get(render_metrics))
         .route(
+            "/internal/billing/collection",
+            get(collection_status)
+                .put(set_collection_status)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/internal/billing/deployment",
+            get(billing_deployment)
+                .put(approve_billing_deployment)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/internal/organizations/{organization}/billing/recover-invoice/{period}",
+            post(recover_invoice).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/internal/organizations/{organization}/billing/delivery-coverage",
+            post(approve_delivery_coverage).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/internal/organizations/{organization}/billing/delivery-coverage/{period}",
+            get(delivery_coverage_status),
+        )
+        .route(
+            "/internal/organizations/{organization}/billing/storage-coverage",
+            post(approve_storage_coverage).layer(axum::extract::DefaultBodyLimit::max(1_048_576)),
+        )
+        .route(
+            "/internal/organizations/{organization}/billing/storage-coverage/{period}",
+            get(storage_coverage_status),
+        )
+        .route(
+            "/internal/repositories/{repository}/history-retirement",
+            get(history_retirement_status)
+                .post(queue_history_retirement)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/internal/repositories/{owner}/{name}/cell",
             get(cell_status),
         )
         .route("/internal/cells/v1/scale-down", post(perform_scale_down))
         .with_state(server)
         .fallback_service(peers)
+}
+
+fn coverage_error(error: crate::billing::Error) -> crate::app::Error {
+    match error {
+        crate::billing::Error::InvalidPeriod => {
+            crate::app::Error::Invalid("A UTC month start and a valid audit digest are required")
+        }
+        crate::billing::Error::Conflict => crate::app::Error::Conflict,
+        error => crate::app::Error::RepositoryBilling(Box::new(error)),
+    }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct CollectionStatus {
+    paused: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InvoiceRecovery {
+    invoice: String,
+}
+
+async fn recover_invoice(
+    State(server): State<Arc<Server>>,
+    axum::extract::Path((organization, period)): axum::extract::Path<(Uuid, i64)>,
+    Json(input): Json<InvoiceRecovery>,
+) -> crate::app::Result<StatusCode> {
+    let _permit = admit(&server)?;
+    let billing = server.billing.as_ref().ok_or(crate::app::Error::NotFound)?;
+    billing
+        .recover_invoice(organization, period, &input.invoice)
+        .await
+        .map_err(coverage_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn billing_deployment(
+    State(server): State<Arc<Server>>,
+) -> crate::app::Result<Json<crate::billing::activation::Deployment>> {
+    let billing = server.billing.as_ref().ok_or(crate::app::Error::NotFound)?;
+    Ok(Json(
+        billing.deployment(&server).await.map_err(coverage_error)?,
+    ))
+}
+
+async fn approve_billing_deployment(
+    State(server): State<Arc<Server>>,
+    Json(input): Json<crate::billing::activation::Approval>,
+) -> crate::app::Result<Json<crate::billing::activation::Deployment>> {
+    let _permit = admit(&server)?;
+    let billing = server.billing.as_ref().ok_or(crate::app::Error::NotFound)?;
+    Ok(Json(
+        billing
+            .approve_deployment(&server, input)
+            .await
+            .map_err(coverage_error)?,
+    ))
+}
+
+async fn collection_status(
+    State(server): State<Arc<Server>>,
+) -> crate::app::Result<Json<CollectionStatus>> {
+    let billing = server.billing.as_ref().ok_or(crate::app::Error::NotFound)?;
+    Ok(Json(CollectionStatus {
+        paused: billing
+            .collection_paused()
+            .await
+            .map_err(|error| crate::app::Error::RepositoryBilling(Box::new(error)))?,
+    }))
+}
+
+async fn set_collection_status(
+    State(server): State<Arc<Server>>,
+    Json(status): Json<CollectionStatus>,
+) -> crate::app::Result<Json<CollectionStatus>> {
+    let _permit = admit(&server)?;
+    let billing = server.billing.as_ref().ok_or(crate::app::Error::NotFound)?;
+    billing
+        .set_collection_paused(status.paused)
+        .await
+        .map_err(|error| crate::app::Error::RepositoryBilling(Box::new(error)))?;
+    tracing::info!(
+        paused = status.paused,
+        "Stripe collection state set by private management"
+    );
+    Ok(Json(status))
+}
+
+async fn approve_delivery_coverage(
+    State(server): State<Arc<Server>>,
+    axum::extract::Path(organization): axum::extract::Path<Uuid>,
+    Json(input): Json<crate::billing::delivery_coverage::Approval>,
+) -> crate::app::Result<Json<crate::billing::delivery_coverage::Coverage>> {
+    let _permit = admit(&server)?;
+    let billing = server.billing.as_ref().ok_or(crate::app::Error::NotFound)?;
+    Ok(Json(
+        billing
+            .approve_delivery_coverage(organization, input)
+            .await
+            .map_err(coverage_error)?,
+    ))
+}
+
+async fn delivery_coverage_status(
+    State(server): State<Arc<Server>>,
+    axum::extract::Path((organization, period)): axum::extract::Path<(Uuid, i64)>,
+) -> crate::app::Result<Json<crate::billing::delivery_coverage::Coverage>> {
+    let billing = server.billing.as_ref().ok_or(crate::app::Error::NotFound)?;
+    let status = billing
+        .delivery_coverage(organization, period)
+        .await
+        .map_err(coverage_error)?;
+    Ok(Json(status.ok_or(crate::app::Error::NotFound)?))
+}
+
+async fn approve_storage_coverage(
+    State(server): State<Arc<Server>>,
+    axum::extract::Path(organization): axum::extract::Path<Uuid>,
+    Json(input): Json<crate::billing::storage_coverage::Approval>,
+) -> crate::app::Result<Json<crate::billing::storage_coverage::Coverage>> {
+    let _permit = admit(&server)?;
+    let billing = server.billing.as_ref().ok_or(crate::app::Error::NotFound)?;
+    let coverage = billing
+        .approve_storage_coverage(&server, organization, input)
+        .await
+        .map_err(coverage_error)?;
+    Ok(Json(coverage))
+}
+
+async fn storage_coverage_status(
+    State(server): State<Arc<Server>>,
+    axum::extract::Path((organization, period)): axum::extract::Path<(Uuid, i64)>,
+) -> crate::app::Result<Json<crate::billing::storage_coverage::Coverage>> {
+    let billing = server.billing.as_ref().ok_or(crate::app::Error::NotFound)?;
+    let status = billing
+        .storage_coverage(organization, period)
+        .await
+        .map_err(coverage_error)?;
+    Ok(Json(status.ok_or(crate::app::Error::NotFound)?))
+}
+
+async fn history_retirement_status(
+    State(server): State<Arc<Server>>,
+    axum::extract::Path(repository): axum::extract::Path<Uuid>,
+) -> crate::app::Result<Json<crate::billing::history_retirement::Status>> {
+    let billing = server.billing.as_ref().ok_or(crate::app::Error::NotFound)?;
+    let repo = server
+        .repositories
+        .by_id(repository)
+        .ok_or(crate::app::Error::NotFound)?;
+    Ok(Json(billing.history_retirement_status(&repo).await?))
+}
+
+async fn queue_history_retirement(
+    State(server): State<Arc<Server>>,
+    axum::extract::Path(repository): axum::extract::Path<Uuid>,
+    Json(request): Json<crate::billing::history_retirement::Request>,
+) -> crate::app::Result<(
+    StatusCode,
+    Json<crate::billing::history_retirement::JobStatus>,
+)> {
+    let _permit = admit(&server)?;
+    let billing = server.billing.as_ref().ok_or(crate::app::Error::NotFound)?;
+    let repo = server
+        .repositories
+        .by_id(repository)
+        .ok_or(crate::app::Error::NotFound)?;
+    let status = billing
+        .queue_history_retirement(&server, &repo, request)
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(status)))
 }
 
 async fn perform_scale_down(State(server): State<Arc<Server>>) -> Response {

@@ -38,7 +38,9 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == file_commands::Freeze::ID
         || id == file_commands::FreezeIceberg::ID
         || id == git_publication::Decide::ID
-        || id == git_publication::Finish::ID;
+        || id == git_publication::Finish::ID
+        || id == git_publication::ReserveRoot::ID
+        || id == git_publication::ReleaseRoot::ID;
     // Check reports, pipeline runs and Git push attribution have independent
     // storage. They can commit while the discussion index is being prepared.
     let maintenance = maintenance
@@ -81,6 +83,12 @@ pub(in crate::cells) fn dispatch_mutation(
     let result = match id {
         git_publication::Decide::ID => invoke_mutation::<git_publication::Decide>(context, input),
         git_publication::Finish::ID => invoke_mutation::<git_publication::Finish>(context, input),
+        git_publication::ReserveRoot::ID => {
+            invoke_mutation::<git_publication::ReserveRoot>(context, input)
+        }
+        git_publication::ReleaseRoot::ID => {
+            invoke_mutation::<git_publication::ReleaseRoot>(context, input)
+        }
         stars::Set::ID => invoke_mutation::<stars::Set>(context, input),
         <issues::transfer::Stage as Mutation>::ID => {
             invoke_mutation::<issues::transfer::Stage>(context, input)
@@ -456,7 +464,15 @@ pub(in crate::cells) fn dispatch_read(
     input: serde_json::Value,
 ) -> crate::cells::Result<serde_json::Value> {
     match id {
+        asset_retention::List::ID => invoke_read::<asset_retention::List>(context, input),
+        asset_retention::Baseline::ID => invoke_read::<asset_retention::Baseline>(context, input),
         git_publication::Get::ID => invoke_read::<git_publication::Get>(context, input),
+        git_publication::BillingPosition::ID => {
+            invoke_read::<git_publication::BillingPosition>(context, input)
+        }
+        git_publication::ReservedRoot::ID => {
+            invoke_read::<git_publication::ReservedRoot>(context, input)
+        }
         stars::Get::ID => invoke_read::<stars::Get>(context, input),
         recent_pushes::List::ID => invoke_read::<recent_pushes::List>(context, input),
         push_attribution::Verify::ID => invoke_read::<push_attribution::Verify>(context, input),

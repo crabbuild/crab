@@ -159,6 +159,7 @@ impl CatalogStore {
         document.queue_membership_audit(MembershipAuditEvent {
             id: Uuid::now_v7(),
             outside_grants: None,
+            lifecycle: Vec::new(),
             repository_id: Some(repository),
             actor,
             previous_members_digest: digest.clone(),

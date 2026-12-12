@@ -57,7 +57,7 @@ struct View {
     inline: bool,
 }
 
-fn object_path(repo: &Repository, id: Uuid) -> object_store::path::Path {
+pub(crate) fn object_path(repo: &Repository, id: Uuid) -> object_store::path::Path {
     repo.layout
         .repo_path(&format!("discussion-attachments/v1/{}/{id}", repo.id))
 }

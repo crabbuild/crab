@@ -404,10 +404,21 @@ async fn current(
     if access == SourceAccess::None {
         return Err(Error::NotFound);
     }
+    let mut can_transfer = access == SourceAccess::Allowed;
+    if can_transfer
+        && let (Some(billing), Some(source)) = (&server.billing, record.organization_id())
+        && !record.is_personal_repository()
+    {
+        can_transfer = !record.visibility.value.is_public()
+            && billing
+                .accounts_can_transfer(&[source])
+                .await
+                .map_err(billing_error)?;
+    }
     let now = now()?;
     Ok(Json(Current {
         version: record.name_version(),
-        can_transfer: access == SourceAccess::Allowed,
+        can_transfer,
         offer: record
             .transfer
             .as_ref()
@@ -443,6 +454,7 @@ async fn propose(
     if let Some(id) = destination {
         destination_organization(server, id, Some(&principal), &requester, renaming).await?;
     }
+    require_current_payer(server, record, source.owning_organization(), destination).await?;
     let (published, now) = settings::with_transfer_ownership_leases(
         server,
         source,
@@ -655,6 +667,7 @@ async fn accept(
             }
         }
         settings::require_no_issue_reservations(server, source).await?;
+        crate::billing::history_retirement::require_idle(server, source.id).await?;
         if renaming {
             // The source administrator requested the name change. A
             // destination owner cannot lend them a ruleset bypass.
@@ -665,6 +678,9 @@ async fn accept(
                 crab_remote::publication::Error::Cancelled,
             ));
         }
+        let transfer_payer =
+            require_current_payer(server, record, source.owning_organization(), destination)
+                .await?;
         let signed = app::actor(principal)?;
         if let Some(destination) = destination {
             if catalog
@@ -709,6 +725,22 @@ async fn accept(
                 ));
             }
         }
+        let billing_event =
+            if let (Some(billing), Some(destination)) = (&server.billing, transfer_payer) {
+                Some(
+                    billing
+                        .prepare_transfer(server, catalog, source, destination)
+                        .await
+                        .map_err(billing_error)?,
+                )
+            } else {
+                None
+            };
+        if cancel.is_cancelled() {
+            return Err(Error::TransferPublication(
+                crab_remote::publication::Error::Cancelled,
+            ));
+        }
         catalog
             .decide_transfer(
                 document.version,
@@ -717,6 +749,7 @@ async fn accept(
                     actor,
                     display_name: signed.name,
                     property_seed,
+                    billing_event,
                 },
                 now()?,
             )
@@ -724,6 +757,36 @@ async fn accept(
             .map_err(catalog_error)
     })
     .await
+}
+
+fn billing_error(error: crate::billing::Error) -> Error {
+    Error::RepositoryBilling(Box::new(error))
+}
+
+async fn require_current_payer(
+    server: &Server,
+    record: &CatalogRecord,
+    source: Option<Uuid>,
+    destination: Option<Uuid>,
+) -> Result<Option<Uuid>> {
+    let Some(billing) = &server.billing else {
+        return Ok(None);
+    };
+    if source == destination {
+        return Ok(None);
+    }
+    if let (Some(source), Some(destination)) = (source, destination)
+        && !record.visibility.value.is_public()
+        && billing
+            .accounts_can_transfer(&[source, destination])
+            .await
+            .map_err(billing_error)?
+    {
+        return Ok(Some(destination));
+    }
+    Err(Error::Invalid(
+        "Managed transfers require private repositories and active billing in both organizations",
+    ))
 }
 
 pub(super) async fn source_repository(

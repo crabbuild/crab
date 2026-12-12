@@ -192,6 +192,7 @@ impl CatalogDocument {
         self.version = self.version.checked_add(1).ok_or(CatalogError::Conflict)?;
         self.queue_membership_audit(MembershipAuditEvent {
             id: Uuid::now_v7(),
+            lifecycle: Vec::new(),
             repository_id: None,
             actor,
             previous_members_digest: previous,

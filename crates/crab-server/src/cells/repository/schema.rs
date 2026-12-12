@@ -48,6 +48,8 @@ pub(in crate::cells) fn initialize(
     let maintenance = matches!(
         (operation, mutation),
         (crate::cells::application::INITIALIZE, false)
+            | (asset_retention::List::ID, false)
+            | (asset_retention::Baseline::ID, false)
             | (assignments::GetAssignmentBatch::ID, false)
             | (assignments::MigrateAssignments::ID, true)
             | (issues::lifecycle::GetIssueLifecycleStatus::ID, false)

@@ -89,6 +89,7 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
         .merge(repository_access::routes())
         .merge(repository_policy::routes())
         .merge(teams::routes())
+        .merge(crate::billing::http::owner_routes())
         .route("/api/organizations", get(discovery::list).post(create))
         .route("/api/organizations/by-handle/{handle}", get(own_by_handle))
         .route("/api/organizations/{id}", get(own).patch(edit))

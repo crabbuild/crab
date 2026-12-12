@@ -135,6 +135,18 @@ impl CapsuleRepositoryCapture {
         &self.layout
     }
 
+    /// Return the captured ref heads with only their verified visible state.
+    /// These heads can be retained without depending on mutable activation records.
+    pub fn committed_ref_heads(
+        &self,
+    ) -> impl ExactSizeIterator<Item = Result<crab_metadata::capsule_protocol::CapsuleRefHead>> + '_
+    {
+        self.heads.heads().iter().map(|head| {
+            head.commit(head.visible(self.heads.active()).clone())
+                .map_err(metadata_control_error)
+        })
+    }
+
     /// Count distinct uncheckpointed transactions without loading immutable bodies.
     pub fn capsule_count(&self) -> Result<u64> {
         Ok(materialize_visible_ref_heads(
@@ -4370,6 +4382,38 @@ pub async fn open_view_from_root(
         .await?
         .full_view(limits, CheckpointLoad::Complete)
         .await
+}
+
+/// Verify immutable sources for an already authenticated committed ref frontier.
+///
+/// The caller authenticates the root and proves the ordered ref transitions.
+/// This reader resolves the captured sources without consulting mutable heads.
+pub async fn open_view_from_committed_frontier(
+    router: &StoreLayout<Store>,
+    snapshot: crab_metadata::capsule_protocol::RootSnapshot,
+    heads: &[crab_metadata::capsule_protocol::CapsuleRefHead],
+    limits: CapsuleReadLimits,
+) -> Result<CapsuleRepositoryView> {
+    if heads.len() > crab_metadata::capsule_protocol::MAX_CAPSULE_REF_HEADS
+        || heads
+            .windows(2)
+            .any(|pair| pair[0].ref_name() >= pair[1].ref_name())
+        || heads.iter().any(|head| {
+            head.ref_epoch() != snapshot.record().root().ref_epoch()
+                || head.prepared_activation_id().is_some()
+        })
+    {
+        return Err(ReadError::internal("invalid committed ref frontier"));
+    }
+    assemble_layered_control_view(
+        router,
+        snapshot,
+        limits,
+        heads,
+        &BTreeSet::new(),
+        ControlRead::Complete,
+    )
+    .await
 }
 
 /// Open pinned repack controls without fetch-transition copies.

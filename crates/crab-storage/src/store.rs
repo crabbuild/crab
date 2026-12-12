@@ -1188,15 +1188,58 @@ impl Store {
         path: &Path,
         max_bytes: u64,
     ) -> Result<(Bytes, ETag)> {
+        let (body, meta) = self.get_bounded(path, None, max_bytes).await?;
+        let token = ETag {
+            e_tag: meta.e_tag,
+            version: meta.version,
+        };
+        Ok((body, token))
+    }
+
+    /// Reads a bounded object body and verifies the exact provider version.
+    pub async fn get_version_bounded(
+        &self,
+        path: &Path,
+        version: &str,
+        max_bytes: u64,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        self.get_bounded(path, Some(version), max_bytes).await
+    }
+
+    async fn get_bounded(
+        &self,
+        path: &Path,
+        version: Option<&str>,
+        max_bytes: u64,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        let kind = if version.is_some() {
+            StorageReadKind::GetVersion
+        } else {
+            StorageReadKind::Get
+        };
         retry(&self.retry, || {
             let path = path.clone();
             async move {
                 let read_inner = self.read_inner_for(&path);
-                self.record_read_request(StorageReadKind::Get);
+                self.record_read_request(kind);
                 let got = read_inner
-                    .get(&path)
+                    .get_opts(
+                        &path,
+                        GetOptions {
+                            version: version.map(str::to_owned),
+                            ..GetOptions::default()
+                        },
+                    )
                     .await
                     .map_err(|e| map_object_store_error(e, path.as_ref()))?;
+                if let Some(version) = version
+                    && got.meta.version.as_deref() != Some(version)
+                {
+                    return Err(StorageError::CorruptObject {
+                        path: path.to_string(),
+                        reason: "provider did not return the requested object version".to_owned(),
+                    });
+                }
                 let expected_size = got.meta.size;
                 if expected_size > max_bytes {
                     return Err(StorageError::CorruptObject {
@@ -1206,10 +1249,7 @@ impl Store {
                         ),
                     });
                 }
-                let etag = ETag {
-                    e_tag: got.meta.e_tag.clone(),
-                    version: got.meta.version.clone(),
-                };
+                let meta = got.meta.clone();
                 let capacity = usize::try_from(expected_size).map_err(|_| {
                     StorageError::Internal(format!(
                         "object size {expected_size} cannot be represented on this platform"
@@ -1243,7 +1283,7 @@ impl Store {
                 }
                 ensure_complete_body(&path, expected_size, body.len() as u64)?;
                 self.record_read_bytes(body.len() as u64);
-                Ok((Bytes::from(body), etag))
+                Ok((Bytes::from(body), meta))
             }
         })
         .await
@@ -4227,6 +4267,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got, body);
+    }
+
+    #[tokio::test]
+    async fn bounded_version_read_requires_the_provider_to_prove_the_version() {
+        let store = memory_store();
+        let path = Path::from("blobs/versioned");
+        store.put(&path, Bytes::from_static(b"data")).await.unwrap();
+        let error = store
+            .get_version_bounded(&path, "requested", 64)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StorageError::CorruptObject { .. }));
     }
 
     #[tokio::test]

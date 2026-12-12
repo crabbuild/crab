@@ -233,7 +233,7 @@ fn asset_name(value: &str) -> Result<String> {
     Ok(value.to_owned())
 }
 
-fn asset_path(digest: &str) -> String {
+pub(crate) fn asset_path(digest: &str) -> String {
     format!("release-assets/v1/sha256/{}/{digest}", &digest[..2])
 }
 

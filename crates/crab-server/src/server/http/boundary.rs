@@ -111,6 +111,17 @@ pub(super) async fn protect(
 }
 
 async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next) -> Response {
+    let observe_payload = if server.billing.is_some()
+        && !super::owner::is_forwarded(&request)
+        && request
+            .extensions()
+            .get::<crate::github::Delegated>()
+            .is_none()
+    {
+        crate::billing::delivery::payload(request.method(), request.uri().path())
+    } else {
+        None
+    };
     let host = request
         .headers()
         .get("host")
@@ -156,8 +167,9 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     let github_request = delegated.is_none() && crate::github::is_api_path(request.uri().path());
     // The Iceberg catalog verifies its own SigV4 signatures and answers in
     // the Iceberg REST error format.
-    let catalog_request =
-        delegated.is_none() && crate::iceberg::is_catalog_path(request.uri().path());
+    let catalog_request = server.billing.is_none()
+        && delegated.is_none()
+        && crate::iceberg::is_catalog_path(request.uri().path());
     let git_request = crate::git::transport_tail(request.uri().path()).is_some();
     let machine_request =
         crate::api::pipelines::machine_path(request.method(), request.uri().path())
@@ -316,6 +328,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     };
     let mut admitted_public_repository = false;
     let mut resolved_repository_id = None;
+    let mut delivery = None;
     if authentication_refusal.is_none()
         && !denied
         && !rejected_mutation
@@ -357,7 +370,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                 && authorization_error.is_none()
                 && let Some(repository) = repository
             {
-                let current = if principal.is_local() {
+                let current = if principal.is_local() && server.billing.is_none() {
                     true
                 } else {
                     match app::membership(&server, &principal, &repository).await {
@@ -376,6 +389,12 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                     admitted_public_repository = principal.is_public_reader(repository.id);
                     resolved_repository_id = Some(repository.id);
                     principal = principal.scoped_to_repository(Some(repository.id));
+                    if let Some(surface) = observe_payload
+                        && principal.import_grant().is_none()
+                    {
+                        delivery = crate::billing::delivery::Delivery::for_repository(&repository)
+                            .map(|target| (target, surface));
+                    }
                 } else if !needs_lookup
                     && authorization_error.is_none()
                     && let Some(kind) = redirect_kind
@@ -428,6 +447,10 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                 Ok(current) => {
                     resolved_repository_id = Some(repository.id);
                     principal = current.principal.scoped_to_repository(Some(repository.id));
+                    if let Some(surface) = observe_payload {
+                        delivery = crate::billing::delivery::Delivery::for_repository(&repository)
+                            .map(|target| (target, surface));
+                    }
                 }
                 Err(error) => authorization_error = Some(error.into_response()),
             }
@@ -475,6 +498,27 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         // captured UUID; absent/invalid identity denies repository access.
         principal = principal.scoped_to_repository(requested_repository);
     }
+    let writes_repository = unsafe_method
+        && !matches!(
+            crate::git::transport_tail(request.uri().path()),
+            Some("git-upload-pack" | "info/lfs/objects/batch")
+        )
+        && !public_account_action(request.method(), request.uri());
+    if (writes_repository || principal.is_local())
+        && !denied
+        && !rejected_mutation
+        && authorization_error.is_none()
+        && let (Some(billing), Some(id)) = (&server.billing, resolved_repository_id)
+        && let Some(organization) = server
+            .repositories
+            .by_id(id)
+            .and_then(|repo| repo.owning_organization())
+        && let Err(error) = billing
+            .require_repository_access(organization, writes_repository)
+            .await
+    {
+        return crate::billing::http::repository_rejection(error);
+    }
     if !bad_credentials
         && authentication_refusal.is_none()
         && !denied
@@ -501,7 +545,9 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                 );
                 request = local;
             }
-            super::owner::Dispatch::Response(response) => return response,
+            super::owner::Dispatch::Response(response) => {
+                return observe_delivery(&server, delivery, response, forwarded).await;
+            }
         }
     }
     let check_archive = authentication_refusal.is_none()
@@ -593,9 +639,43 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
             ("x-content-type-options", "nosniff"),
             ("referrer-policy", "same-origin"),
         ],
-        response,
+        observe_delivery(&server, delivery, response, forwarded).await,
     )
         .into_response()
+}
+
+async fn observe_delivery(
+    server: &Server,
+    delivery: Option<(
+        crate::billing::delivery::Delivery,
+        crate::billing::delivery::Surface,
+    )>,
+    mut response: Response,
+    forwarded: bool,
+) -> Response {
+    if forwarded {
+        return response;
+    }
+    // The verified peer response carries the same classification as local Git.
+    // Strip the internal marker before passing the result to a customer.
+    let pack = response
+        .headers_mut()
+        .remove(crate::billing::delivery::GIT_PACK_RESPONSE)
+        .is_some();
+    if !pack
+        && response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .is_some_and(|value| value == "application/x-git-upload-pack-result")
+    {
+        return response;
+    }
+    match (&server.billing, delivery) {
+        (Some(billing), Some((target, surface))) => {
+            billing.observe(target, surface, response).await
+        }
+        _ => response,
+    }
 }
 
 fn public_account_action(method: &axum::http::Method, uri: &axum::http::Uri) -> bool {

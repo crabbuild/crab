@@ -8,6 +8,77 @@ fn command_line_contract_is_valid() {
 }
 
 #[test]
+fn billing_collection_defaults_to_status() {
+    let arguments = Arguments::try_parse_from([
+        "crab-server",
+        "--config",
+        "server.toml",
+        "billing",
+        "collection",
+    ])
+    .unwrap();
+    assert!(matches!(
+        arguments.command,
+        Some(Command::Billing {
+            command: BillingCommand::Collection {
+                action: CollectionAction::Status
+            }
+        })
+    ));
+}
+
+#[test]
+fn storage_coverage_accepts_an_audit_manifest_file() {
+    let organization = uuid::Uuid::now_v7();
+    let id = organization.to_string();
+    let arguments = Arguments::try_parse_from([
+        "crab-server",
+        "--config",
+        "server.toml",
+        "billing",
+        "storage-coverage",
+        "--organization",
+        &id,
+        "--period-start",
+        "1764547200",
+        "--audit-manifest",
+        "audit.json",
+    ])
+    .unwrap();
+    assert!(matches!(arguments.command,
+        Some(Command::Billing { command: BillingCommand::StorageCoverage { organization: payer, period_start: 1764547200, audit_manifest: Some(path) } })
+        if payer == organization && path == std::path::Path::new("audit.json")
+    ));
+}
+
+#[test]
+fn history_retirement_requires_root_and_retention_count_together() {
+    let repository = uuid::Uuid::now_v7();
+    let id = repository.to_string();
+    let base = [
+        "crab-server",
+        "--config",
+        "server.toml",
+        "repository",
+        "retire-history",
+        "--repository",
+        &id,
+    ];
+    assert!(matches!(Arguments::try_parse_from(base).unwrap().command,
+        Some(Command::Repository { command: RepositoryCommand::RetireHistory { repository: candidate, expect_root: None, keep_last: None } })
+        if candidate == repository
+    ));
+    let digest = "a".repeat(64);
+    let queue = base
+        .into_iter()
+        .chain(["--expect-root", digest.as_str(), "--keep-last", "2"]);
+    assert!(matches!(Arguments::try_parse_from(queue).unwrap().command,
+        Some(Command::Repository { command: RepositoryCommand::RetireHistory { expect_root: Some(root), keep_last: Some(2), .. } }) if root == digest
+    ));
+    assert!(Arguments::try_parse_from(base.into_iter().chain(["--keep-last", "2"])).is_err());
+}
+
+#[test]
 fn repository_format_upgrade_requires_only_a_catalog_address() {
     let arguments = Arguments::try_parse_from([
         "crab-server",
@@ -210,6 +281,7 @@ fn healthcheck_uses_the_stable_tls_name_against_the_local_listener() {
         s3_gateway: None,
         s3: None,
         huggingface: None,
+        billing: None,
     };
 
     let (url, resolution) = management_target(&config, "/readyz").unwrap();

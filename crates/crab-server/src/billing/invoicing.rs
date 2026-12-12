@@ -1,0 +1,350 @@
+use std::{sync::Arc, time::Duration};
+
+use sqlx_core as sqlx;
+use uuid::Uuid;
+
+use crate::server::{Server, organization_membership};
+
+use super::{
+    Billing, Error,
+    adjustments::Kind,
+    stripe::{Event, Id, Invoice, Session, SetupIntent, valid_id},
+};
+
+impl Billing {
+    pub(crate) async fn run(&self, server: &Arc<Server>) {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                () = server.cancellation.cancelled() => return,
+                _ = interval.tick() => {}
+            }
+            if let Err(error) = self.consume_event(server).await {
+                tracing::warn!(%error, "Stripe event processing deferred");
+            }
+            if let Err(error) = self.reconcile_setup(server).await {
+                tracing::warn!(%error, "Stripe payment setup reconciliation deferred");
+            }
+            if let Err(error) = self.fence_stale_deliveries().await {
+                tracing::warn!(%error, "Stale billing delivery reconciliation deferred");
+            }
+            if let Err(error) = self.seal_ready_period().await {
+                tracing::warn!(%error, "Billing period sealing deferred");
+            }
+            if let Err(error) = self.collect_next().await {
+                if matches!(error, Error::StripeMismatch) {
+                    server.metrics.billing().invoice_mismatch();
+                }
+                tracing::warn!(%error, "Billing draft reconciliation deferred");
+            }
+            if let Err(error) = self.reconcile_issued_invoice().await {
+                if matches!(error, Error::StripeMismatch) {
+                    server.metrics.billing().invoice_mismatch();
+                }
+                tracing::warn!(%error, "Billing payment reconciliation deferred");
+            }
+        }
+    }
+
+    async fn reconcile_setup(&self, server: &Server) -> Result<(), Error> {
+        let session = sqlx::query_scalar::query_scalar::<_, String>(
+            "UPDATE crab_billing_accounts SET setup_refresh_after = NOW() + INTERVAL '1 minute'
+             WHERE organization = (
+                SELECT organization FROM crab_billing_accounts WHERE NOT payment_ready
+                  AND checkout_session IS NOT NULL AND setup_refresh_after <= NOW()
+                ORDER BY setup_refresh_after, organization LIMIT 1 FOR UPDATE SKIP LOCKED
+             ) RETURNING checkout_session",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some(session) = session {
+            self.complete_setup(server, &session).await?;
+        }
+        Ok(())
+    }
+
+    async fn reconcile_issued_invoice(&self) -> Result<(), Error> {
+        let invoice = sqlx::query_scalar::query_scalar::<_, String>(
+            "UPDATE crab_billing_periods SET invoice_refresh_after = NOW() + CASE
+                WHEN invoice_status IN ('open', 'uncollectible') THEN INTERVAL '5 minutes'
+                ELSE INTERVAL '1 day' END
+             WHERE stripe_invoice = (
+                SELECT stripe_invoice FROM crab_billing_periods
+                WHERE stripe_invoice IS NOT NULL AND invoice_refresh_after <= NOW()
+                ORDER BY invoice_refresh_after, stripe_invoice
+                LIMIT 1 FOR UPDATE SKIP LOCKED
+             ) RETURNING stripe_invoice",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some(invoice) = invoice {
+            self.refresh_invoice(&invoice).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn enqueue(&self, header: &str, body: &[u8]) -> Result<(), Error> {
+        let event: Event = self.stripe.event(header, body)?;
+        let expected = match event.kind.as_str() {
+            "checkout.session.completed" => "cs_test_",
+            "credit_note.created" | "credit_note.updated" | "credit_note.voided" => "cn_",
+            "invoice.paid"
+            | "invoice.payment_failed"
+            | "invoice.payment_action_required"
+            | "invoice.voided"
+            | "invoice.marked_uncollectible"
+            | "invoice.finalized" => "in_",
+            _ => match Kind::from_event(&event.kind) {
+                Some(kind) => kind.prefix(),
+                None => return Ok(()),
+            },
+        };
+        if !valid_id(&event.data.object.id, expected) {
+            return Err(Error::StripeMismatch);
+        }
+        sqlx::query::query(
+            "INSERT INTO crab_billing_webhooks (event, kind, stripe_object, event_created_at)
+             VALUES ($1, $2, $3, $4) ON CONFLICT (event) DO NOTHING",
+        )
+        .bind(event.id)
+        .bind(event.kind)
+        .bind(event.data.object.id)
+        .bind(event.created)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn consume_event(&self, server: &Server) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        let event: Option<(String, String, String, i64)> = sqlx::query_as::query_as(
+            "SELECT event, kind, stripe_object, event_created_at FROM crab_billing_webhooks
+                WHERE NOT processed AND retry_after <= NOW()
+                ORDER BY retry_after, event LIMIT 1 FOR UPDATE SKIP LOCKED",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((event, kind, object, created)) = event else {
+            return Ok(());
+        };
+        let result = match kind.as_str() {
+            "checkout.session.completed" => self.complete_setup(server, &object).await,
+            "credit_note.created" | "credit_note.updated" | "credit_note.voided" => {
+                self.refresh_credit_note(&object).await
+            }
+            kind => {
+                if let Some(adjustment) = Kind::from_event(kind) {
+                    self.refresh_adjustment(adjustment, &object, None).await
+                } else {
+                    let issue = match kind {
+                        "invoice.payment_failed" => Some(("failed", created)),
+                        "invoice.payment_action_required" => Some(("action_required", created)),
+                        _ => None,
+                    };
+                    self.refresh_invoice_status(&object, issue).await
+                }
+            }
+        };
+        if kind != "checkout.session.completed" && matches!(result, Err(Error::StripeMismatch)) {
+            server.metrics.billing().invoice_mismatch();
+        }
+        if result.is_ok() {
+            sqlx::query::query(
+                "UPDATE crab_billing_webhooks SET processed = true WHERE event = $1",
+            )
+            .bind(&event)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query::query(
+                "UPDATE crab_billing_webhooks SET retry_after = NOW() + INTERVAL '1 minute' WHERE event = $1",
+            )
+            .bind(&event)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        result
+    }
+
+    async fn complete_setup(&self, server: &Server, session_id: &str) -> Result<(), Error> {
+        let Some(organization) = sqlx::query_scalar::query_scalar::<_, Uuid>(
+            "SELECT organization FROM crab_billing_accounts WHERE checkout_session = $1",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await?
+        else {
+            // The same Stripe account can have unrelated test activity.
+            return Ok(());
+        };
+        let account = self.account(organization).await?.ok_or(Error::Conflict)?;
+        if account.payment_ready {
+            return Ok(());
+        }
+        let customer = account.stripe_customer.ok_or(Error::StripeMismatch)?;
+        let session: Session = self
+            .stripe
+            .get(&format!("checkout/sessions/{session_id}"))
+            .await?;
+        if session.id != session_id
+            || session.livemode
+            || session.mode != "setup"
+            || session.customer != customer
+        {
+            return Err(Error::StripeMismatch);
+        }
+        match session.status.as_str() {
+            "open" => return Ok(()),
+            "expired" => {
+                sqlx::query::query(
+                    "UPDATE crab_billing_accounts SET setup_refresh_after = 'infinity'
+                     WHERE organization = $1 AND checkout_session = $2 AND NOT payment_ready",
+                )
+                .bind(organization)
+                .bind(session_id)
+                .execute(&self.pool)
+                .await?;
+                return Ok(());
+            }
+            "complete" => {}
+            _ => return Err(Error::StripeMismatch),
+        }
+        let setup = session
+            .setup_intent
+            .filter(|id| valid_id(id, "seti_"))
+            .ok_or(Error::StripeMismatch)?;
+        let intent: SetupIntent = self.stripe.get(&format!("setup_intents/{setup}")).await?;
+        if intent.livemode
+            || intent.status != "succeeded"
+            || intent.customer != customer
+            || !valid_id(&intent.payment_method, "pm_")
+        {
+            return Err(Error::StripeMismatch);
+        }
+        let cells = server.cells().ok_or(Error::Conflict)?;
+        organization_membership::require_owner(
+            &cells,
+            crate::cells::Address::Organization(organization),
+            account.authorizing_actor,
+        )
+        .await
+        .map_err(|_| Error::Conflict)?;
+        let updated: Id = self
+            .stripe
+            .post(
+                &format!("customers/{customer}"),
+                Some(&format!("crab-payment-method-{}", account.setup_attempt)),
+                &[(
+                    "invoice_settings[default_payment_method]",
+                    &intent.payment_method,
+                )],
+            )
+            .await?;
+        if updated.id != customer {
+            return Err(Error::StripeMismatch);
+        }
+        sqlx::query::query(
+            "UPDATE crab_billing_accounts SET payment_ready = true, payment_ready_at = clock_timestamp()
+             WHERE organization = $1 AND checkout_session = $2 AND stripe_customer = $3 AND NOT payment_ready",
+        )
+        .bind(organization)
+        .bind(session_id)
+        .bind(customer)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn refresh_invoice(&self, id: &str) -> Result<(), Error> {
+        self.refresh_invoice_status(id, None).await
+    }
+
+    async fn refresh_invoice_status(
+        &self,
+        id: &str,
+        issue: Option<(&str, i64)>,
+    ) -> Result<(), Error> {
+        let binding: Option<(Uuid, i64, String, i64)> = sqlx::query_as::query_as(
+            "SELECT p.organization, p.period_start, a.stripe_customer, p.invoice_total_cents FROM crab_billing_periods p
+             JOIN crab_billing_accounts a USING (organization) WHERE stripe_invoice = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((organization, start, customer, total)) = binding else {
+            return Ok(());
+        };
+        let invoice = self
+            .stripe
+            .get::<Invoice>(&format!("invoices/{id}"))
+            .await?;
+        verify_invoice(&invoice, &customer, &intent(organization, start))?;
+        if invoice.id != id || invoice.total != total || !issued(&invoice) {
+            return Err(Error::StripeMismatch);
+        }
+        sqlx::query::query(
+            "UPDATE crab_billing_periods SET invoice_status = $2,
+                next_payment_at = $3, payment_issue = CASE WHEN $2 <> 'open' THEN NULL
+                    WHEN $5 > payment_issue_at OR ($5 = payment_issue_at AND $4 = 'action_required')
+                    THEN $4 ELSE payment_issue END,
+                payment_issue_at = GREATEST(payment_issue_at, $5)
+             WHERE stripe_invoice = $1 AND
+             (invoice_status IS NULL OR invoice_status IN ('draft', 'open') OR invoice_status = $2
+                OR (invoice_status = 'uncollectible' AND $2 IN ('paid', 'void')))",
+        )
+        .bind(id)
+        .bind(&invoice.status)
+        .bind(invoice.next_payment())
+        .bind(issue.map(|(kind, _)| kind))
+        .bind(issue.map_or(0, |(_, created)| created))
+        .execute(&self.pool)
+        .await?;
+        self.reconcile_invoice_credits(id).await?;
+        self.reconcile_invoice_adjustments(id).await
+    }
+
+    pub(crate) async fn collection_paused(&self) -> Result<bool, Error> {
+        Ok(
+            sqlx::query_scalar::query_scalar("SELECT collection_paused FROM crab_billing_merchant")
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    pub(crate) async fn set_collection_paused(&self, paused: bool) -> Result<(), Error> {
+        // The merchant row's shared collection lock drains any Stripe draft
+        // mutation already in progress before acknowledging a pause.
+        sqlx::query::query("UPDATE crab_billing_merchant SET collection_paused = $1")
+            .bind(paused)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}
+
+pub(super) fn intent(organization: Uuid, start: i64) -> String {
+    format!("crab-billing-test-{organization}-{start}")
+}
+
+pub(super) fn verify_invoice(invoice: &Invoice, customer: &str, intent: &str) -> Result<(), Error> {
+    if !valid_id(&invoice.id, "in_")
+        || invoice.customer != customer
+        || invoice.livemode
+        || invoice.currency != "usd"
+        || invoice.created <= 0
+        || invoice.collection_method != "charge_automatically"
+        || invoice.metadata.get("crab_intent").map(String::as_str) != Some(intent)
+    {
+        return Err(Error::StripeMismatch);
+    }
+    Ok(())
+}
+
+pub(super) fn issued(invoice: &Invoice) -> bool {
+    matches!(
+        invoice.status.as_str(),
+        "open" | "paid" | "void" | "uncollectible"
+    )
+}

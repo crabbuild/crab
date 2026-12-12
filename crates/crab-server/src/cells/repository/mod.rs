@@ -111,6 +111,7 @@ const MAX_STATUS_CONTEXTS: u64 = 128;
 const MAX_STATUS_SUBMISSIONS: u64 = 1_000;
 const MAX_LIST_OUTPUT_BYTES: usize = 1024 * 1024;
 
+pub(crate) mod asset_retention;
 pub(crate) mod assignments;
 mod checks;
 pub(crate) mod collaboration;

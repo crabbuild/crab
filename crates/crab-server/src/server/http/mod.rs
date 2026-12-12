@@ -33,9 +33,13 @@ pub(crate) fn router(server: Arc<Server>) -> Router {
             ))
             .with_state(Arc::clone(&server)),
     );
-    native
-        .merge(github::routes(dispatch))
-        .merge(crate::iceberg::routes())
+    let application = native.merge(github::routes(dispatch));
+    let application = if server.billing.is_some() {
+        application
+    } else {
+        application.merge(crate::iceberg::routes())
+    };
+    let application = application
         .route("/livez", get(livez))
         .fallback(assets::serve)
         // Wrap every domain router and fallback in the same identity/mutation
@@ -44,8 +48,12 @@ pub(crate) fn router(server: Arc<Server>) -> Router {
             Arc::clone(&server),
             boundary::protect,
         ))
-        // Native OCI and package-manager protocol endpoints keep their own
-        // auth challenges, errors, and streaming upload limits outside browser CSRF.
+        .merge(crate::billing::http::webhook_route());
+    if server.billing.is_some() {
+        return application.with_state(server);
+    }
+    // Native package protocols own their auth challenges and upload limits.
+    application
         .merge(crate::packages::oci::router(Arc::clone(&server)))
         .merge(crate::packages::protocols::router(Arc::clone(&server)))
         .with_state(server)

@@ -8,6 +8,8 @@ use crate::cells::{
 };
 
 const PENDING: &str = "git/publication/pending";
+const PENDING_ROOT: &str = "git/publication/pending-root";
+const BILLING_SEQUENCE: &str = "git/publication/billing-sequence";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -17,6 +19,33 @@ pub(crate) struct Decision {
     pub(crate) placement: u64,
     pub(crate) update: Update,
     pub(crate) materialized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) billing_owner: Option<BillingOwner>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) billing_acknowledged_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) billing_sequence: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) billing_activation: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BillingOwner {
+    pub(crate) organization: Uuid,
+    pub(crate) ownership_epoch: u32,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BillingCommit {
+    pub(crate) owner: BillingOwner,
+    pub(crate) placement: u64,
+    pub(crate) acknowledged_at_ms: i64,
+    pub(crate) sequence: i64,
+    pub(crate) capsule: CoordinatedCapsulePublication,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) activation: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -46,11 +75,19 @@ impl Mutation for Decide {
         if decision.attempt.is_nil()
             || decision.placement == 0
             || decision.materialized
+            || decision.billing_acknowledged_at_ms.is_some()
+            || decision.billing_sequence.is_some()
+            || decision.billing_activation.is_some()
+            || decision
+                .billing_owner
+                .is_some_and(|owner| owner.organization.is_nil())
             || matches!(&decision.update, Update::Capsule(capsule) if capsule.run_size == 0)
         {
             return Err(Error::Invalid("invalid Git publication decision"));
         }
-        if context.owner_epoch()? != decision.epoch {
+        if context.owner_epoch()? != decision.epoch
+            || context.document::<RootReservation>(PENDING_ROOT)?.is_some()
+        {
             return Ok(MutationResult::Rejected(false));
         }
         if let Some(pending) = context.document::<Decision>(PENDING)? {
@@ -73,6 +110,7 @@ pub(crate) struct Finish;
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Completion {
     Materialized(Uuid),
+    Repaired { attempt: Uuid, activation: String },
     PinsRetired(Uuid),
 }
 
@@ -80,24 +118,84 @@ impl Mutation for Finish {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 491;
     type Input = Completion;
-    type Output = ();
+    type Output = Option<BillingCommit>;
 
-    fn execute(context: &mut Transaction<'_>, input: Completion) -> Result<MutationResult<()>> {
+    fn execute(
+        context: &mut Transaction<'_>,
+        input: Completion,
+    ) -> Result<MutationResult<Self::Output>> {
         if let Some(mut pending) = context.document::<Decision>(PENDING)? {
+            let (attempt, repaired_activation) = match input {
+                Completion::Materialized(attempt) => (attempt, None),
+                Completion::Repaired {
+                    attempt,
+                    activation,
+                } => (attempt, Some(activation)),
+                Completion::PinsRetired(attempt) => {
+                    if pending.attempt == attempt && pending.materialized {
+                        context.delete_document(PENDING)?;
+                    }
+                    return Ok(MutationResult::Success(None));
+                }
+            };
+            if pending.attempt != attempt {
+                return Ok(MutationResult::Success(None));
+            }
             // Persist visibility proof before touching retention. Recovery can
             // then finish cleaning pins even if the committed run was compacted.
-            match input {
-                Completion::Materialized(id) if pending.attempt == id && !pending.materialized => {
-                    pending.materialized = true;
-                    context.put_document(PENDING, &pending)?;
+            if !pending.materialized {
+                pending.materialized = true;
+                if pending.billing_owner.is_some()
+                    && let Update::Capsule(capsule) = &pending.update
+                {
+                    let activation =
+                        repaired_activation.unwrap_or_else(|| capsule.activation_id.clone());
+                    crab_metadata::capsule_protocol::CapsuleTransactionRecord::preparing(
+                        activation.clone(),
+                        capsule.transaction_id.clone(),
+                    )
+                    .map_err(|_| Error::Invalid("invalid Git publication activation"))?;
+                    let sequence = context
+                        .document::<i64>(BILLING_SEQUENCE)?
+                        .unwrap_or(0)
+                        .checked_add(1)
+                        .ok_or(Error::Invalid("Git billing source sequence overflowed"))?;
+                    context.put_document(BILLING_SEQUENCE, &sequence)?;
+                    pending.billing_sequence = Some(sequence);
+                    pending.billing_acknowledged_at_ms = Some(context.now_ms());
+                    pending.billing_activation = Some(activation);
                 }
-                Completion::PinsRetired(id) if pending.attempt == id && pending.materialized => {
-                    context.delete_document(PENDING)?;
-                }
-                _ => {}
+                context.put_document(PENDING, &pending)?;
+            } else if let (Some(repaired), Some(saved)) =
+                (&repaired_activation, &pending.billing_activation)
+                && repaired != saved
+            {
+                return Err(Error::Invalid(
+                    "Git publication activation changed after acknowledgement",
+                ));
+            }
+            if let (
+                Some(owner),
+                Some(acknowledged_at_ms),
+                Some(sequence),
+                Update::Capsule(capsule),
+            ) = (
+                pending.billing_owner,
+                pending.billing_acknowledged_at_ms,
+                pending.billing_sequence,
+                pending.update,
+            ) {
+                return Ok(MutationResult::Success(Some(BillingCommit {
+                    owner,
+                    placement: pending.placement,
+                    acknowledged_at_ms,
+                    sequence,
+                    capsule,
+                    activation: pending.billing_activation,
+                })));
             }
         }
-        Ok(MutationResult::Success(()))
+        Ok(MutationResult::Success(None))
     }
 }
 
@@ -111,5 +209,133 @@ impl Read for Get {
 
     fn execute(context: &mut Transaction<'_>, (): ()) -> Result<Option<Decision>> {
         context.document(PENDING)
+    }
+}
+
+pub(crate) struct BillingPosition;
+
+impl Read for BillingPosition {
+    const CLASS: &'static str = super::CLASS;
+    const ID: u32 = 507;
+    type Input = ();
+    type Output = Option<i64>;
+
+    fn execute(context: &mut Transaction<'_>, (): ()) -> Result<Self::Output> {
+        // Native visibility can precede receipt acknowledgement, including when
+        // recovery has to finish a prepared activation on another replica.
+        if context.document::<Decision>(PENDING)?.is_some()
+            || context.document::<RootReservation>(PENDING_ROOT)?.is_some()
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            context.document::<i64>(BILLING_SEQUENCE)?.unwrap_or(0),
+        ))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RootChange {
+    pub(crate) owner: BillingOwner,
+    pub(crate) placement: i64,
+    pub(crate) before_digest: String,
+    pub(crate) after_digest: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RootReservation {
+    pub(crate) attempt: Uuid,
+    pub(crate) change: RootChange,
+    pub(crate) sequence: i64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RootRequest {
+    pub(crate) attempt: Uuid,
+    pub(crate) change: RootChange,
+}
+
+pub(crate) struct ReserveRoot;
+
+impl Mutation for ReserveRoot {
+    const CLASS: &'static str = super::CLASS;
+    const ID: u32 = 508;
+    type Input = RootRequest;
+    type Output = Option<RootReservation>;
+
+    fn execute(
+        context: &mut Transaction<'_>,
+        input: RootRequest,
+    ) -> Result<MutationResult<Self::Output>> {
+        let digest = |value: &str| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        };
+        let RootRequest { attempt, change } = input;
+        if attempt.is_nil()
+            || change.owner.organization.is_nil()
+            || change.placement <= 0
+            || !digest(&change.before_digest)
+            || !digest(&change.after_digest)
+            || change.before_digest == change.after_digest
+        {
+            return Err(Error::Invalid("invalid Git billing root reservation"));
+        }
+        if let Some(pending) = context.document::<RootReservation>(PENDING_ROOT)? {
+            return Ok(if pending.change == change {
+                MutationResult::Success(Some(pending))
+            } else {
+                MutationResult::Rejected(None)
+            });
+        }
+        if context.document::<Decision>(PENDING)?.is_some() {
+            return Ok(MutationResult::Rejected(None));
+        }
+        // The checkpoint CAS and Git activation have independent storage keys.
+        // Their native decisions must share an authority to order both effects.
+        let pending = RootReservation {
+            attempt,
+            change,
+            sequence: context.document::<i64>(BILLING_SEQUENCE)?.unwrap_or(0),
+        };
+        context.put_document(PENDING_ROOT, &pending)?;
+        Ok(MutationResult::Success(Some(pending)))
+    }
+}
+
+pub(crate) struct ReservedRoot;
+
+impl Read for ReservedRoot {
+    const CLASS: &'static str = super::CLASS;
+    const ID: u32 = 509;
+    type Input = ();
+    type Output = Option<RootReservation>;
+
+    fn execute(context: &mut Transaction<'_>, (): ()) -> Result<Self::Output> {
+        context.document(PENDING_ROOT)
+    }
+}
+
+pub(crate) struct ReleaseRoot;
+
+impl Mutation for ReleaseRoot {
+    const CLASS: &'static str = super::CLASS;
+    const ID: u32 = 510;
+    type Input = RootReservation;
+    type Output = ();
+
+    fn execute(
+        context: &mut Transaction<'_>,
+        reservation: RootReservation,
+    ) -> Result<MutationResult<()>> {
+        if context.document::<RootReservation>(PENDING_ROOT)?.as_ref() == Some(&reservation) {
+            context.delete_document(PENDING_ROOT)?;
+        }
+        Ok(MutationResult::Success(()))
     }
 }
