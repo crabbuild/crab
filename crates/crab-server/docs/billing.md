@@ -57,11 +57,16 @@ crab-server --config server.toml billing deployment \
 
 The fingerprint binds the build revision and features, meter revision,
 public origin, storage root, and catalog S3 listener. A changed fingerprint
-requires fresh approval before new enrollments can activate. After verified
-Stripe setup, the worker rechecks the consenting owner's authority and the
-current private repository placements. It requires completed Git/Xet/LFS and
-asset baselines projected through their native heads. It waits for open
-shadow downloads to finish, then records the service start and source cuts
+requires fresh approval before new enrollments can activate. Before setting
+the Stripe customer's default payment method and again before activation,
+the worker checks the original owner's role, account suspension and active
+membership in an enabled tenant when the organization is bound to one.
+Lost eligibility blocks pending enrollment. The worker retries after access
+returns. These checks leave existing invoices intact.
+
+The worker rechecks the current private repository placements. It requires
+completed Git/Xet/LFS and asset baselines projected through their native heads.
+It waits for open shadow downloads to finish, then records the service start and source cuts
 in one database transaction. The UTC start cannot predate either payment
 confirmation or the deployment approval. The first invoice prorates from
 that start.
@@ -511,6 +516,16 @@ available for the owner Billing and Plan smoke check. Give
 ```sh
 cargo nextest run -p crab-server --lib --locked --run-ignored ignored-only --test-threads 1 \
   -E 'test(transfer_divides_certified_storage_and_delivery_between_payers) | test(immediate_restore_replays_both_epochs_after_new_writes) | test(deletion_replays_unprojected_git_and_assets_while_tombstoned) | test(stripe_checkout_activates_after_native_qualification) | test(stripe_test_checkout_shadow_delivery_and_settled_invoice) | test(stripe_test_clock_collects_crab_invoice) | test(expired_legacy_invoice_without_a_stripe_match_stays_on_hold) | test(stripe_checkout_uses_the_native_owner_session) | test(mid_month_creation_rates_the_first_native_publication) | test(restored_storage_resumes_at_the_catalog_cutover) | test(retained_payload_baseline) | test(managed_import_bills_from_catalog_publication_and_replays_later_writes)'
+```
+
+Use a fresh database for the tenant test. Both activation fixtures approve
+the same deployment with different evidence. The tenant fixture disables
+the tenant, restores it, suspends the consenting owner and verifies that
+enrollment waits until both the tenant and account are eligible.
+
+```sh
+cargo nextest run -p crab-server --lib --locked --run-ignored ignored-only \
+  -E 'test(activation_waits_for_a_current_owner_and_an_enabled_tenant)'
 ```
 
 The activation fixture starts Checkout from the owner Billing page, completes

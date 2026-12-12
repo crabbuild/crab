@@ -8,7 +8,9 @@ are pilot proposals.
 
 Crab Server has an opt-in Stripe test-mode integration, PostgreSQL storage,
 owner-only billing views and payment actions, and pageable invoice and usage
-APIs. The overview shows current-month download and storage observations,
+APIs. Owners can page through invoice history and expand the repository
+breakdown for a specific UTC month. Open invoices refresh while visible.
+The overview shows current-month download and storage observations,
 remaining allowances and a provisional pre-tax subtotal when both meters have
 enough evidence. It shows the latest verified month separately. The
 read-only estimate uses projected payload and asset lifetimes and the same
@@ -18,7 +20,9 @@ release assets, attachments and catalog S3 delivery observations complement
 point-in-time Git/Xet/LFS observations from native integrity scans. The
 delivery meter records successful payloads and excludes preparation responses.
 Private management binds an independent enrollment audit to a deployment
-fingerprint. After Stripe confirms a payment method, the activation worker
+fingerprint. Checkout completion and activation both require the authorizing
+owner to remain eligible in the bound tenant with an unsuspended account.
+After Stripe confirms a payment method, the activation worker
 revalidates the consenting owner's authority, private catalog placement,
 and both native storage baselines. It binds the initial source cuts and
 service start in one ledger transaction at a drained delivery boundary.
@@ -213,11 +217,16 @@ Stripe invoice for each customer.
 The managed billing worker samples durable coverage, delivery, webhook and
 invoice ages for private Prometheus metrics. The Helm chart includes alerts
 for these backlogs, storage capture failures, Stripe evidence conflicts and
-stale sampler replicas. Rule tests verify release-level deduplication and
-stale-replica suppression. A PostgreSQL 17 fixture verifies the sampled ages
-on the private management endpoint and confirms that a reconciled invoice
-clears the unresolved operation age. Routing these alerts in the intended
-deployment remains part of the cutover drill.
+stale sampler replicas. Rule tests verify release-level deduplication, isolation
+of overlapping Helm release names and stale-replica suppression. A PostgreSQL
+17 fixture verifies the sampled ages on the private management endpoint and
+confirms that reconciliation clears the unresolved operation age.
+The native process drill on build
+`579b4bdf9b2` restored a pending locally signed Checkout fixture and collection
+hold after forced shutdown. The retried event produced one ledger row.
+Prometheus scraped over mutual TLS and Alertmanager delivered both firing
+and resolved notifications for that backlog to a loopback receiver.
+Repeat on the release build with cluster discovery and the on-call route.
 The Helm chart can render Stripe test billing against a dedicated Secret.
 It uses the deployment's browser URL for Stripe returns and mounts only the
 three billing credential files in the server container.

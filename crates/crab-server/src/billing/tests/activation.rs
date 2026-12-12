@@ -307,3 +307,114 @@ fn checkout_reference(snapshot: &str, labels: &[&str]) -> Option<String> {
             .then(|| format!("@{}", tail.split([']', ' ']).next().unwrap()))
     })
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+async fn activation_waits_for_a_current_owner_and_an_enabled_tenant() {
+    let harness = restoration::billing_harness().await;
+    let billing = harness.server.billing.as_ref().unwrap();
+    let (organization, actor, _) = organizations::bootstrap(&harness).await;
+    let cookie = harness.login().await;
+    let tenant = Uuid::now_v7();
+    let root = format!("/internal/tenants/{tenant}");
+    let management = crate::server::management::router(harness.server.clone(), axum::Router::new());
+    let change = |method: &'static str, path: String, input: Value| {
+        let router = management.clone();
+        async move {
+            let response = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from(input.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            serde_json::from_slice::<Value>(
+                &response.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap()
+        }
+    };
+    let created = change(
+        "POST",
+        root.clone(),
+        json!({
+            "owner": {"issuer": harness.provider.issuer, "subject": "alice-id"},
+            "name": "Managed tenant"
+        }),
+    )
+    .await;
+    change(
+        "POST",
+        format!("{root}/organizations/{organization}"),
+        json!({"actor": actor}),
+    )
+    .await;
+    let deployment = billing.deployment(&harness.server).await.unwrap();
+    change(
+        "PUT",
+        "/internal/billing/deployment".into(),
+        json!({
+            "fingerprint": serde_json::to_value(deployment).unwrap()["fingerprint"],
+            "audit_digest": "c".repeat(64)
+        }),
+    )
+    .await;
+    query("INSERT INTO crab_billing_accounts
+        (organization,authorizing_actor,setup_attempt,created_at,plan_revision,payment_ready,payment_ready_at)
+        VALUES ($1,$2,$3,$4,1,true,clock_timestamp())")
+        .bind(organization).bind(actor).bind(Uuid::now_v7()).bind(now())
+        .execute(&billing.pool).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
+    let activate = || async {
+        query("UPDATE crab_billing_accounts SET activation_retry_after=clock_timestamp() WHERE organization=$1")
+            .bind(organization).execute(&billing.pool).await.unwrap();
+        billing.activate_next(&harness.server).await.unwrap();
+        billing
+            .account(organization)
+            .await
+            .unwrap()
+            .unwrap()
+            .activated_at
+    };
+    let url = format!(
+        "{}/api/organizations/{organization}/billing",
+        harness.origin
+    );
+    let read = || harness.http.get(&url).header("cookie", &cookie).send();
+    let mut revision = created["tenant"]["revision"].clone();
+    for (enabled, expected) in [(false, StatusCode::NOT_FOUND), (true, StatusCode::OK)] {
+        let updated = change(
+            "PUT",
+            format!("{root}/availability"),
+            json!({
+                "actor": actor, "enabled": enabled, "expected_revision": revision,
+                "reason": "maintenance"
+            }),
+        )
+        .await;
+        revision = updated["revision"].clone();
+        assert_eq!(read().await.unwrap().status(), expected);
+        if !enabled {
+            assert!(activate().await.is_none());
+        }
+    }
+    let auth = harness.server.auth.as_ref().unwrap();
+    let current = auth.account_state("alice-id").await.unwrap();
+    let suspended = auth
+        .set_account_suspended([7; 32], "alice-id", current.revision, true)
+        .await
+        .unwrap();
+    assert!(activate().await.is_none());
+    // Account reactivation requires acknowledgement of the suspension audit.
+    harness.drain_account_audit().await;
+    auth.set_account_suspended([7; 32], "alice-id", suspended.revision, false)
+        .await
+        .unwrap();
+    assert!(activate().await.is_some());
+    harness.close().await;
+}

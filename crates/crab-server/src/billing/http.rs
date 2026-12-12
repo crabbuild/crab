@@ -73,7 +73,7 @@ async fn invoices(
         .last()
         .filter(|_| more)
         .map(|row| cursor.encode(&row.period_start.to_be_bytes()));
-    if let Err(error) = owner(&server, &principal, id).await {
+    if let Err(error) = recheck_owner(&server, &principal, id).await {
         return private(error);
     }
     private(Json(BillingInvoicePage { items, next }))
@@ -134,7 +134,7 @@ async fn usage(
         .last()
         .filter(|_| more)
         .map(|row| cursor.encode(row.repository.as_bytes()));
-    if let Err(error) = owner(&server, &principal, id).await {
+    if let Err(error) = recheck_owner(&server, &principal, id).await {
         return private(error);
     }
     private(Json(BillingRepositoryUsagePage {
@@ -152,12 +152,20 @@ pub(crate) fn webhook_route() -> Router<Arc<Server>> {
 }
 
 async fn owner(server: &Server, principal: &Principal, id: Uuid) -> app::Result<Uuid> {
-    app::account(principal)?;
     let actor = organization_membership::actor(server, principal).await?;
     let cells = server.cells().ok_or(AppError::CellUnavailable)?;
     organization_membership::require_owner(&cells, organization_membership::target(id)?, actor)
         .await?;
     Ok(actor)
+}
+
+// The organization router checks the credential on entry. A ledger or
+// Stripe round trip may outlive that tenant grant or the owner's role.
+async fn recheck_owner(server: &Server, principal: &Principal, id: Uuid) -> app::Result<()> {
+    if !crate::auth::tenant_access::organization(server, principal, id).await? {
+        return Err(AppError::NotFound);
+    }
+    owner(server, principal, id).await.map(|_| ())
 }
 
 fn private(response: impl IntoResponse) -> Response {
@@ -179,7 +187,7 @@ async fn overview(
         },
         None => BillingOverview::disabled(),
     };
-    if let Err(error) = owner(&server, &principal, id).await {
+    if let Err(error) = recheck_owner(&server, &principal, id).await {
         return private(error);
     }
     private(Json(value))
@@ -247,7 +255,7 @@ async fn cancel(
         Ok(date) => date,
         Err(error) => return private(unavailable(error)),
     };
-    if let Err(error) = owner(&server, &principal, id).await {
+    if let Err(error) = recheck_owner(&server, &principal, id).await {
         return private(error);
     }
     private(Json(
@@ -284,7 +292,7 @@ async fn return_url(
     url: String,
     host: &str,
 ) -> Response {
-    if let Err(error) = owner(server, principal, id).await {
+    if let Err(error) = recheck_owner(server, principal, id).await {
         return private(error);
     }
     if !UrlCheck::valid(&url, host) {

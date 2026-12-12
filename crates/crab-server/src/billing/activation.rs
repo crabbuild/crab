@@ -6,7 +6,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    cells::Address,
+    app,
+    auth::tenant_access,
+    cells::{Address, directory::LookupIdentities},
     server::{Server, organization_membership},
 };
 
@@ -183,17 +185,6 @@ impl Billing {
         lease: &CancellationToken,
     ) -> Result<(), Error> {
         let cells = server.cells().ok_or(crate::cells::Error::Unavailable)?;
-        match organization_membership::require_owner(
-            &cells,
-            Address::Organization(organization),
-            actor,
-        )
-        .await
-        {
-            Ok(()) => {}
-            Err(crate::app::Error::NotFound) => return Ok(()),
-            Err(error) => return Err(Error::ActivationAuthority(Box::new(error))),
-        }
         let catalog = server.catalog().ok_or(Error::Conflict)?;
         let (document, _) = catalog.load_snapshot().await.map_err(Error::AssetCatalog)?;
         let mut scopes = Vec::new();
@@ -266,6 +257,9 @@ impl Billing {
         if lease.is_cancelled() || latest.version != document.version {
             return Ok(());
         }
+        if !setup_owner(server, organization, actor).await? {
+            return Ok(());
+        }
         scopes.sort_by_key(|scope| scope.repository);
         let manifest = serde_json::to_string(&scopes).map_err(Error::ActivationEncoding)?;
         let mut tx = self.pool.begin().await?;
@@ -299,5 +293,41 @@ impl Billing {
             tx.commit().await?;
         }
         Ok(())
+    }
+}
+
+// A Checkout completion or a delayed activation can outlive both the browser
+// session and the owner's tenant access. Recheck the saved account at each step.
+pub(super) async fn setup_owner(
+    server: &Server,
+    organization: Uuid,
+    actor: Uuid,
+) -> Result<bool, Error> {
+    let check = async {
+        let auth = server.auth.as_ref().ok_or(app::Error::NotFound)?;
+        let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
+        organization_membership::require_owner(&cells, Address::Organization(organization), actor)
+            .await?;
+        if !tenant_access::enrolled(server, organization, actor).await? {
+            return Ok(false);
+        }
+        let identities = app::query_output(
+            cells
+                .query::<LookupIdentities>(Address::Directory, None, vec![actor])
+                .await,
+        )?;
+        let [Some(identity)] = identities.as_slice() else {
+            return Ok(false);
+        };
+        Ok(identity.issuer == auth.issuer()
+            && !auth
+                .account_state(&identity.subject)
+                .await
+                .map_err(|error| app::Error::IdentityAuthority(Box::new(error)))?
+                .suspended)
+    };
+    match check.await {
+        Err(app::Error::NotFound) => Ok(false),
+        result => result.map_err(|error| Error::ActivationAuthority(Box::new(error))),
     }
 }

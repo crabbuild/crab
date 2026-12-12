@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use sqlx_core as sqlx;
 use uuid::Uuid;
 
-use crate::server::{Server, organization_membership};
+use crate::server::Server;
 
 use super::{
     Billing, Error,
@@ -223,14 +223,9 @@ impl Billing {
         {
             return Err(Error::StripeMismatch);
         }
-        let cells = server.cells().ok_or(Error::Conflict)?;
-        organization_membership::require_owner(
-            &cells,
-            crate::cells::Address::Organization(organization),
-            account.authorizing_actor,
-        )
-        .await
-        .map_err(|_| Error::Conflict)?;
+        if !super::activation::setup_owner(server, organization, account.authorizing_actor).await? {
+            return Err(Error::Conflict);
+        }
         let updated: Id = self
             .stripe
             .post(
