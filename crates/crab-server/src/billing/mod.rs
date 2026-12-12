@@ -196,6 +196,7 @@ pub(crate) struct BillingOverview {
     pub can_manage_payment: bool,
     pub can_set_up: bool,
     pub collection_paused: bool,
+    pub pending_period: Option<history::BillingPendingPeriod>,
     pub cancellation_at: Option<i64>,
     pub export_ends_at: Option<i64>,
     pub accepted_plan_revision: Option<i32>,
@@ -251,6 +252,7 @@ impl BillingOverview {
             can_manage_payment: false,
             can_set_up: false,
             collection_paused: false,
+            pending_period: None,
             cancellation_at: None,
             export_ends_at: None,
             accepted_plan_revision: None,
@@ -797,10 +799,13 @@ impl Billing {
         .map(UsageRow::summarize)
         .transpose()?;
         let invoices = self.invoice_history(organization, None, 12).await?;
-        let collection_paused = account
-            .as_ref()
-            .is_some_and(|account| account.activated_at.is_some())
-            && self.collection_paused().await?;
+        let activated_at = account.as_ref().and_then(|account| account.activated_at);
+        let collection_paused = activated_at.is_some() && self.collection_paused().await?;
+        let pending_period = if activated_at.is_some_and(|start| start < period.start) {
+            self.pending_period(organization, period.start).await?
+        } else {
+            None
+        };
         Ok(BillingOverview {
             can_set_up: matches!(
                 status,
@@ -814,10 +819,11 @@ impl Billing {
                 .as_ref()
                 .is_some_and(|account| account.payment_ready),
             collection_paused,
+            pending_period,
             cancellation_at: account.as_ref().and_then(|account| account.cancellation_at),
             export_ends_at: account.as_ref().and_then(|account| account.export_ends_at),
             accepted_plan_revision: account.as_ref().map(|account| account.plan_revision),
-            activated_at: account.and_then(|account| account.activated_at),
+            activated_at,
             current_usage,
             export_download_gib,
         })

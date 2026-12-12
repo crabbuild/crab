@@ -1069,6 +1069,33 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
             .is_empty()
     );
 
+    let owner_billing = || async {
+        let response = harness
+            .http
+            .get(format!(
+                "{}/api/organizations/{organization}/billing",
+                harness.origin
+            ))
+            .header(axum::http::header::COOKIE, &owner)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(
+            response.headers()[axum::http::header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        response.json::<serde_json::Value>().await.unwrap()
+    };
+    assert_eq!(
+        owner_billing().await["pending_period"],
+        serde_json::json!({
+            "period_start": previous.start,
+            "period_end": previous.end,
+            "status": "verifying_usage"
+        })
+    );
     certify_storage_fixture(billing, organization, previous).await;
     let prior_attempt = Uuid::now_v7();
     query(
@@ -1236,26 +1263,9 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
     let state: serde_json::Value =
         serde_json::from_slice(&status.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(state["paused"], true);
-    let owner_billing = || async {
-        let response = harness
-            .http
-            .get(format!(
-                "{}/api/organizations/{organization}/billing",
-                harness.origin
-            ))
-            .header(axum::http::header::COOKIE, &owner)
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap();
-        assert_eq!(
-            response.headers()[axum::http::header::CACHE_CONTROL],
-            "private, no-store"
-        );
-        response.json::<serde_json::Value>().await.unwrap()
-    };
-    assert_eq!(owner_billing().await["collection_paused"], true);
+    let paused = owner_billing().await;
+    assert_eq!(paused["collection_paused"], true);
+    assert_eq!(paused["pending_period"]["status"], "awaiting_invoice");
     assert!(
         !billing
             .overview(&harness.server, Uuid::now_v7())
@@ -1300,6 +1310,11 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
             "SELECT stripe_invoice FROM crab_billing_periods WHERE organization=$1 AND period_start=$2",
         ).bind(organization).bind(previous.start).fetch_one(&worker.pool).await.unwrap();
         assert!(pending.is_none());
+        assert_eq!(
+            owner_billing().await["pending_period"]["status"],
+            "reconciling_invoice",
+            "{step}"
+        );
         let invoices: super::stripe::Page<super::stripe::Invoice> = worker
             .stripe
             .get(&format!("invoices?customer={customer}&limit=10"))
@@ -1346,6 +1361,7 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
             .unwrap();
     assert!(invoice.starts_with("in_"));
     assert_eq!(Some(&invoice), external_invoice.as_ref());
+    assert!(owner_billing().await["pending_period"].is_null());
     let retrieved: super::stripe::Invoice = billing
         .stripe
         .get(&format!("invoices/{invoice}"))

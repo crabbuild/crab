@@ -11,6 +11,13 @@ to payment management. Open invoices refresh every 30 seconds while the page
 is visible. Once Stripe confirms payment, the previous payment warning and
 retry date disappear.
 
+**Pending billing** shows the oldest completed UTC month still awaiting
+resolution. It can appear alongside a later paid invoice. The notice
+distinguishes missing usage evidence, usage under review, verified usage
+awaiting invoicing and a Stripe request awaiting reconciliation. It shows
+no amount. A reconciled invoice or a confirmed zero-charge month clears
+that period. A deployment-wide collection hold appears separately.
+
 Set up a dedicated PostgreSQL database. The server applies the billing schema
 on startup. The sandbox qualification uses PostgreSQL 17. Set up a Stripe test
 account and a snapshot webhook destination

@@ -10,6 +10,24 @@ pub(super) const PAGE: usize = 50;
 
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BillingCloseStatus {
+    VerifyingUsage,
+    UsageReview,
+    AwaitingInvoice,
+    ReconcilingInvoice,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct BillingPendingPeriod {
+    period_start: i64,
+    period_end: i64,
+    status: BillingCloseStatus,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct BillingRepositoryUsage {
     pub(super) repository: Uuid,
     name: Option<String>,
@@ -38,6 +56,58 @@ pub(crate) struct BillingInvoicePage {
 }
 
 impl Billing {
+    pub(super) async fn pending_period(
+        &self,
+        organization: Uuid,
+        current_start: i64,
+    ) -> Result<Option<BillingPendingPeriod>, Error> {
+        // An unsealed month may have no ledger row at all. Start with the
+        // payer's UTC service calendar so a later invoice cannot hide a gap.
+        let row: Option<(i64, i64, bool, bool, bool)> = sqlx_core::query_as::query_as(
+            "WITH months AS (
+                SELECT a.organization,
+                       extract(epoch FROM m.start_at)::bigint AS period_start,
+                       extract(epoch FROM m.start_at + interval '1 month')::bigint AS period_end
+                FROM crab_billing_accounts a
+                CROSS JOIN LATERAL generate_series(
+                    date_trunc('month', to_timestamp(a.activated_at) AT TIME ZONE 'UTC'),
+                    to_timestamp(LEAST(a.cancellation_at, $2::bigint) - 1) AT TIME ZONE 'UTC',
+                    interval '1 month'
+                ) m(start_at)
+                WHERE a.organization=$1 AND a.payment_ready
+                  AND a.activated_at < LEAST(a.cancellation_at, $2::bigint)
+            )
+            SELECT m.period_start, m.period_end, p.coverage_digest IS NOT NULL,
+                   EXISTS (SELECT 1 FROM crab_billing_period_sources s
+                           WHERE (s.organization,s.period_start)=(m.organization,m.period_start)
+                             AND s.quarantined_at IS NOT NULL),
+                   p.legacy_stripe_started_at IS NOT NULL OR p.stripe_invoice IS NOT NULL OR
+                   EXISTS (SELECT 1 FROM crab_billing_invoice_operations o
+                           WHERE (o.organization,o.period_start)=(m.organization,m.period_start))
+            FROM months m LEFT JOIN crab_billing_periods p USING (organization,period_start)
+            WHERE p.invoice_status IS NULL ORDER BY m.period_start LIMIT 1",
+        )
+        .bind(organization)
+        .bind(current_start)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(
+            row.map(|(period_start, period_end, sealed, quarantined, started)| {
+                let status = match (sealed, quarantined, started) {
+                    (_, true, _) => BillingCloseStatus::UsageReview,
+                    (false, _, _) => BillingCloseStatus::VerifyingUsage,
+                    (true, _, false) => BillingCloseStatus::AwaitingInvoice,
+                    (true, _, true) => BillingCloseStatus::ReconcilingInvoice,
+                };
+                BillingPendingPeriod {
+                    period_start,
+                    period_end,
+                    status,
+                }
+            }),
+        )
+    }
+
     pub(super) async fn invoice_history(
         &self,
         organization: Uuid,

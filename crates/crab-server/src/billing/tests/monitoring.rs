@@ -39,6 +39,14 @@ async fn billing_monitoring_reports_durable_lag_on_private_metrics() {
     .execute(&billing.pool)
     .await
     .unwrap();
+    let pending = billing
+        .pending_period(organization, current.start)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(pending).unwrap()["status"],
+        "usage_review"
+    );
     query(
         "INSERT INTO crab_billing_deliveries
            (attempt,organization,repository,ownership_epoch,period_start,checkpointed_at,incomplete,export)
@@ -170,4 +178,57 @@ fn value(metrics: &str, sample: &str) -> i64 {
         .unwrap_or_else(|| panic!("missing billing metric {sample}"))
         .parse::<f64>()
         .unwrap() as i64
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+async fn pending_month_survives_a_later_invoice_and_stops_at_cancellation() {
+    let harness = restoration::billing_harness().await;
+    let billing = harness.server.billing.as_ref().unwrap();
+    let payer = Uuid::now_v7();
+    let month = |year, month| {
+        time::Date::from_calendar_date(year, month, 1)
+            .unwrap()
+            .midnight()
+            .assume_utc()
+            .unix_timestamp()
+    };
+    let feb = month(2024, time::Month::February);
+    let mar = month(2024, time::Month::March);
+    let apr = month(2024, time::Month::April);
+    let may = month(2024, time::Month::May);
+    query(
+        "INSERT INTO crab_billing_accounts
+          (organization,authorizing_actor,setup_attempt,created_at,plan_revision,payment_ready,activated_at,cancellation_at,export_ends_at)
+         VALUES ($1,$2,$3,$4,1,true,$4,$5,$6)",
+    )
+    .bind(payer).bind(Uuid::now_v7()).bind(Uuid::now_v7()).bind(mar - 1).bind(apr)
+    .bind(may)
+    .execute(&billing.pool).await.unwrap();
+    let record = |start, end, active, status: &'static str| {
+        query(
+            "INSERT INTO crab_billing_periods
+             (organization,period_start,period_end,active_start,active_end,stored_byte_seconds,
+              downloaded_bytes,measured_through,coverage_digest,invoice_status,invoice_total_cents)
+             VALUES ($1,$2,$3,$4,$3,0,0,$3,repeat('b',64),$5,$6)",
+        )
+        .bind(payer)
+        .bind(start)
+        .bind(end)
+        .bind(active)
+        .bind(status)
+        .bind(if status == "paid" { 3900_i64 } else { 0 })
+        .execute(&billing.pool)
+    };
+    record(mar, apr, mar, "paid").await.unwrap();
+    let pending = billing.pending_period(payer, may).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(pending).unwrap(),
+        serde_json::json!({
+            "period_start": feb, "period_end": mar, "status": "verifying_usage"
+        })
+    );
+    record(feb, mar, mar - 1, "no_charge").await.unwrap();
+    assert!(billing.pending_period(payer, may).await.unwrap().is_none());
+    harness.close().await;
 }

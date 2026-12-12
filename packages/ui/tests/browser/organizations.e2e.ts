@@ -7,6 +7,7 @@ import {
 import type {
   AuditEvent,
   BillingInvoice,
+  BillingPendingPeriod,
   Invitation,
   MemberRepositoryAccess,
   OrganizationMembership,
@@ -138,6 +139,7 @@ async function fixture(page: Page) {
           can_manage_payment: false,
           can_set_up: false,
           collection_paused: false,
+          pending_period: null,
           cancellation_at: null,
           export_ends_at: null,
           accepted_plan_revision: null,
@@ -498,6 +500,11 @@ test("billing displays service usage and issued invoice amounts separately", asy
   let cancellationAt: number | null = null;
   let storageReady = true;
   let collectionPaused = true;
+  let pending: BillingPendingPeriod | null = {
+    period_start: 1790812800,
+    period_end: 1793491200,
+    status: "usage_review",
+  };
   let status: "active" | "export" | "canceled" = "active";
   await page.route(`**/api/organizations/${id}/billing`, (route) =>
     route.fulfill({
@@ -536,11 +543,12 @@ test("billing displays service usage and issued invoice amounts separately", asy
         can_manage_payment: true,
         can_set_up: false,
         collection_paused: collectionPaused,
+        pending_period: pending,
         cancellation_at: cancellationAt,
         export_ends_at:
           cancellationAt === null ? null : cancellationAt + 30 * 86400,
         accepted_plan_revision: 1,
-        activated_at: 1793491200,
+        activated_at: 1790812800,
         current_usage:
           status === "active"
             ? {
@@ -644,13 +652,24 @@ test("billing displays service usage and issued invoice amounts separately", asy
   await expect(page.getByText("$371.50", { exact: true })).toBeVisible();
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.getByText("New invoices are on hold")).toBeVisible();
+  await expect(
+    page.getByText(/Pending billing for Oct 1, 2026 to Oct 31, 2026 UTC/),
+  ).toBeVisible();
+  await expect(page.getByText(/review the usage records/)).toBeVisible();
   await expectNoAccessibilityViolations(page);
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(390);
   collectionPaused = false;
+  pending.status = "reconciling_invoice";
   await page.clock.fastForward(30_000);
   await expect(page.getByText("New invoices are on hold")).toHaveCount(0);
+  await expect(
+    page.getByText(/confirming the invoice with Stripe/),
+  ).toBeVisible();
+  pending = null;
+  await page.clock.fastForward(30_000);
+  await expect(page.getByText(/Pending billing for/)).toHaveCount(0);
   await expect(page.getByText("$371.50", { exact: true })).toBeVisible();
   status = "export";
   await page.goto(`${root}?tab=billing`);

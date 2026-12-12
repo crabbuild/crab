@@ -10,6 +10,10 @@ Crab Server has an opt-in Stripe test-mode integration, PostgreSQL storage,
 owner-only billing views and payment actions, and pageable invoice and usage
 APIs. Owners can page through invoice history and expand the repository
 breakdown for a specific UTC month. Open invoices refresh while visible.
+Billing identifies the oldest unresolved service month even when a later
+invoice has been paid. It separates incomplete or quarantined usage,
+verified months awaiting invoicing and Stripe reconciliation. The notice
+clears when that month has an invoice or a confirmed zero charge.
 The overview shows current-month download and storage observations,
 remaining allowances and a provisional pre-tax subtotal when both meters have
 enough evidence. It shows the latest verified month separately. The

@@ -143,6 +143,8 @@ fn typescript() -> String {
         crate::billing::BillingCurrentUsage::decl(&config),
         crate::billing::BillingUsage::decl(&config),
         crate::billing::BillingInvoice::decl(&config),
+        crate::billing::history::BillingCloseStatus::decl(&config),
+        crate::billing::history::BillingPendingPeriod::decl(&config),
         crate::billing::BillingOverview::decl(&config),
         crate::billing::history::BillingRepositoryUsage::decl(&config),
         crate::billing::history::BillingRepositoryUsagePage::decl(&config),

@@ -29,7 +29,11 @@ import {
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { useRequest } from "@/lib/api";
-import type { BillingCurrentUsage, BillingOverview } from "@/lib/contracts";
+import type {
+  BillingCloseStatus,
+  BillingCurrentUsage,
+  BillingOverview,
+} from "@/lib/contracts";
 import { InvoiceList, RepositoryUsage } from "./billing-history";
 import { date, money } from "./billing-format";
 import { isStaleRequest, useRequestLifetime } from "@/lib/request-lifetime";
@@ -75,6 +79,7 @@ export function OrganizationBilling({
         data.status === "metering_pending" ||
         data.status === "export" ||
         data.collection_paused ||
+        data.pending_period ||
         data.invoices.some((invoice) => invoice.status === "open")
         ? 30_000
         : null;
@@ -133,6 +138,14 @@ function BillingDisabled({ planHref }: { planHref?: string }) {
     </>
   );
 }
+
+const closeMessages: Record<BillingCloseStatus, string> = {
+  verifying_usage: "Crab is verifying storage and downloads for this month.",
+  usage_review:
+    "Crab needs to review the usage records before billing this month.",
+  awaiting_invoice: "Usage is verified. The invoice total is pending.",
+  reconciling_invoice: "Crab is confirming the invoice with Stripe.",
+};
 
 const statuses: Record<BillingOverview["status"], string> = {
   disabled: "Unavailable",
@@ -232,6 +245,18 @@ function HostedBilling({
           <AlertDescription>
             Crab continues recording usage. Issued invoices follow their
             existing payment schedule.
+          </AlertDescription>
+        </Alert>
+      )}
+      {data.pending_period && (
+        <Alert>
+          <InfoIcon aria-hidden="true" />
+          <AlertTitle>
+            Pending billing for {date(data.pending_period.period_start)} to{" "}
+            {date(data.pending_period.period_end - 1)} UTC
+          </AlertTitle>
+          <AlertDescription>
+            {closeMessages[data.pending_period.status]}
           </AlertDescription>
         </Alert>
       )}
