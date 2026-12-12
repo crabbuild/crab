@@ -251,6 +251,7 @@ pub struct PreparedContent {
     pub(crate) files: Vec<ContentFile>,
     pub(crate) lfs: Vec<ContentArtifact>,
     catalog: PointerCatalog,
+    reused: PointerCatalog,
 }
 
 impl PreparedContent {
@@ -455,6 +456,7 @@ impl PreparedContent {
             files,
             lfs: Vec::new(),
             catalog,
+            reused: PointerCatalog::new(),
         })
     }
 
@@ -481,6 +483,28 @@ impl PreparedContent {
         Ok(self)
     }
 
+    /// Add already published native files from an authorized shared content namespace.
+    ///
+    /// Callers must select the permitted source files. Publication selects the
+    /// actual incoming Git dependencies again and verifies their origin bodies.
+    pub fn with_shared_files(prepared: Option<Self>, reused: PointerCatalog) -> Result<Self> {
+        if !reused.literals().is_empty() {
+            return Err(Error::Request(
+                "Shared files cannot introduce literal Git intent",
+            ));
+        }
+        let mut prepared = prepared.unwrap_or_else(|| Self {
+            xorbs: Vec::new(),
+            shards: Vec::new(),
+            files: Vec::new(),
+            lfs: Vec::new(),
+            catalog: PointerCatalog::new(),
+            reused: PointerCatalog::new(),
+        });
+        prepared.reused.apply(&reused)?;
+        Ok(prepared)
+    }
+
     /// Prepare LFS payloads without introducing a Crab catalog delta.
     pub fn from_lfs(objects: Vec<ContentArtifact>, maximum_artifact_bytes: u64) -> Result<Self> {
         Self {
@@ -489,6 +513,7 @@ impl PreparedContent {
             files: Vec::new(),
             lfs: Vec::new(),
             catalog: PointerCatalog::new(),
+            reused: PointerCatalog::new(),
         }
         .with_lfs(objects, maximum_artifact_bytes)
     }

@@ -5266,7 +5266,7 @@ body:has([data-discussion-filter]) {
   width: 100%;
   max-width: 1200px;
   margin-inline: auto;
-  padding: var(--page-block) var(--page-gutter);
+  padding: var(--page-block) max(var(--page-gutter), --spacing(4));
 }
 .account-settings-header {
   display: flex;

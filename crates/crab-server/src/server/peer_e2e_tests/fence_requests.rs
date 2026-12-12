@@ -169,14 +169,14 @@ async fn push_decision_pins_through_the_receive_gc_admission() {
         );
         paths.iter().filter(|path| path.starts_with(&fence)).count()
     };
-    // Per domain: admission 8, the decision pin's liveness renewal 8, release 6.
-    // The decision pins through the receive scope's writers instead of its own claim.
+    // Both domains admit and renew the receive writers for the decision pin.
+    // The global domain also accounts for displaced-pin recovery.
     assert_eq!(
         (
             fence_requests(repo.layout.global_prefix()),
             fence_requests(repo.layout.repo_prefix())
         ),
-        (22, 22)
+        (22, 18)
     );
     drop(maintenance);
     host.stop(ShutdownMode::Preserve).await;

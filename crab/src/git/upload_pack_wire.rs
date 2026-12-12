@@ -1567,6 +1567,7 @@ async fn write_preplanned_cached_fetch_response<W: AsyncWrite + Unpin>(
                 "preplanned fetch unexpectedly changed shallow boundaries".to_owned(),
             ));
         }
+        let visible_object_count = proof.object_count_for_refs(visible_ref_names);
         tracing::info!(
             protocol_version = 2,
             request_class,
@@ -1575,9 +1576,11 @@ async fn write_preplanned_cached_fetch_response<W: AsyncWrite + Unpin>(
             haves = request.haves.len(),
             common_haves = plan.common_haves.len(),
             shallow = request.shallow.len(),
-            visible_objects = proof.object_count_for_refs(visible_ref_names),
+            visible_objects = visible_object_count,
             planned_objects = plan.object_ids.len(),
-            "protocol-v2 upload-pack preplanned cache producer selected"
+            omitted_objects = visible_object_count.saturating_sub(plan.object_ids.len()),
+            preplanned = true,
+            "protocol-v2 upload-pack plan selected"
         );
         repository
             .generate_pack(&plan.object_ids, cancellation)

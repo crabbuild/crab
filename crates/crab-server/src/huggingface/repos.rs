@@ -255,7 +255,11 @@ pub(super) async fn preupload(
             // Datasets releases its temporary Parquet after preupload, even
             // when the repository was provisioned without Hub attributes.
             let parquet = kind == "datasets" && file.path.ends_with(".parquet");
-            files.push(upload_mode(file, held.as_ref(), tracked || parquet));
+            let native = held.as_ref().and_then(|held| match &held.stored {
+                Stored::Crab { hash, .. } => Some((*hash, held.size)),
+                _ => None,
+            });
+            files.push((upload_mode(file, held.as_ref(), tracked || parquet), native));
         }
         Ok(files)
     }
@@ -265,6 +269,24 @@ pub(super) async fn preupload(
         .finish(read)
         .await
         .map_err(HubError::read)?;
+    let hashes = files
+        .iter()
+        .filter_map(|(_, native)| native.map(|(hash, _)| hash))
+        .collect();
+    let identities = super::dedup::file_identities(&hub.server, repository.id, hashes).await;
+    let files: Vec<_> = files
+        .into_iter()
+        .map(|(mut response, native)| {
+            if let Some((hash, size)) = native
+                && let Some(identity) = identities
+                    .get(&hash)
+                    .filter(|identity| identity.size == size)
+            {
+                response["oid"] = json!(hub::hex(&identity.sha256));
+            }
+            response
+        })
+        .collect();
     Ok(Json(json!({"files": files})))
 }
 

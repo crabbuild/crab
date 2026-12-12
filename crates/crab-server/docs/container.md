@@ -91,7 +91,8 @@ local build.
 
 The Compose `repository-init` service initializes application schema before its
 server starts. `directory-init` prepares the shared account Directory over
-private mTLS before the proxy admits browser traffic. Team deployments must
+private mTLS before the proxy admits browser traffic. The guided Compose profile
+gives this initializer its own writable Cell scratch mount. Team deployments must
 initialize cataloged repositories explicitly and provide a stable, node-specific
 advertised peer endpoint.
 

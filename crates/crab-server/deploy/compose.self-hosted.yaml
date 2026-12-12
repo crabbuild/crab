@@ -127,7 +127,7 @@ services:
         required: false
     tmpfs:
       - /var/lib/crab/tmp:rw,noexec,nosuid,nodev,size=2g,uid=10001,gid=10001,mode=0700
-      - /var/lib/crab/cells:rw,noexec,nosuid,nodev,size=32g,uid=10001,gid=10001,mode=0700
+      - &cell-scratch /var/lib/crab/cells:rw,noexec,nosuid,nodev,size=32g,uid=10001,gid=10001,mode=0700
     stop_grace_period: 10m
     restart: unless-stopped
     healthcheck:
@@ -163,6 +163,8 @@ services:
       - settings:/etc/crab/setup:ro
       - peer-state:/var/lib/crab/server:ro
       - bootstrap-state:/var/lib/crab/tmp
+    tmpfs:
+      - *cell-scratch
     depends_on:
       server:
         condition: service_healthy

@@ -33,9 +33,8 @@ RUN --mount=type=cache,id=crab-server-registry,target=/usr/local/cargo/registry,
 
 FROM caddy:2.11.9-builder-alpine@sha256:646fee578e680989ca5c7fd1ce6f1de574d19fd71ef2221810cc0510a9f40c86 AS proxy
 
-# Caddy 2.11.9 pins x/net before the upstream HTML parser security fix.
-# Remove the replacement when a tagged Caddy release includes x/net v0.62.0.
-RUN xcaddy build v2.11.9 --replace golang.org/x/net=golang.org/x/net@v0.62.0
+# Caddy's upstream security update includes patched x/net and compress.
+RUN xcaddy build 31f9f0cb99491fdd1a27f82793b78d216c5b2a76
 
 FROM debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
 
@@ -45,7 +44,17 @@ LABEL org.opencontainers.image.revision="$GIT_SHA"
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends \
         apt=2.6.2 \
+        bsdutils \
         libapt-pkg6.0=2.6.2 \
+        libblkid1 \
+        libc-bin \
+        libc6 \
+        libmount1 \
+        libsmartcols1 \
+        libuuid1 \
+        mount \
+        util-linux \
+        util-linux-extra \
         git \
         openssl \
         libpam-modules=1.5.2-6+deb12u3 \

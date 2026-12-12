@@ -13,6 +13,7 @@ pub(crate) enum Address {
     Directory,
     Organization(Uuid),
     Catalog(super::catalog::Partition),
+    XetIndex(super::xet_index::Partition),
     PackageRegistryCatalog,
     PackageRegistry(Uuid),
 }
@@ -24,6 +25,7 @@ impl Address {
             Self::Directory => "directory".into(),
             Self::Organization(id) => id.to_string(),
             Self::Catalog(partition) => partition.to_string(),
+            Self::XetIndex(partition) => partition.to_string(),
             Self::PackageRegistryCatalog => "package-registry-catalog".into(),
             Self::PackageRegistry(id) => id.to_string(),
         }
@@ -35,6 +37,7 @@ impl Address {
             Self::Directory => super::directory::CLASS,
             Self::Organization(_) => super::organization::CLASS,
             Self::Catalog(_) => super::catalog::CLASS,
+            Self::XetIndex(_) => super::xet_index::CLASS,
             Self::PackageRegistryCatalog => super::package_registry_catalog::CLASS,
             Self::PackageRegistry(_) => super::package_registry::CLASS,
         }
@@ -46,6 +49,7 @@ impl Address {
             Self::Directory => super::directory::NAMESPACE,
             Self::Organization(_) => super::organization::NAMESPACE,
             Self::Catalog(_) => super::catalog::NAMESPACE,
+            Self::XetIndex(_) => super::xet_index::NAMESPACE,
             Self::PackageRegistryCatalog => super::package_registry_catalog::NAMESPACE,
             Self::PackageRegistry(_) => super::package_registry::NAMESPACE,
         }
@@ -57,6 +61,7 @@ impl Address {
             Self::Directory => "/directory".into(),
             Self::Organization(id) => format!("/organizations/{id}"),
             Self::Catalog(partition) => format!("/catalog/{partition}"),
+            Self::XetIndex(partition) => format!("/xet-index/{partition}"),
             Self::PackageRegistryCatalog => "/package-registry-catalog".into(),
             Self::PackageRegistry(id) => format!("/package-registries/{id}"),
         }
@@ -68,6 +73,9 @@ impl Address {
         }
         if path == "/package-registry-catalog" {
             return Ok(Self::PackageRegistryCatalog);
+        }
+        if let Some(partition) = path.strip_prefix("/xet-index/") {
+            return super::xet_index::Partition::parse(partition).map(Self::XetIndex);
         }
         if let Some(partition) = path.strip_prefix("/catalog/") {
             return super::catalog::Partition::parse(partition).map(Self::Catalog);
