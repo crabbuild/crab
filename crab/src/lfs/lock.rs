@@ -45,9 +45,12 @@ impl LockManager {
         Self::new(store, prefix, "lfs/locks")
     }
 
-    async fn mutate<T>(&self, operation: impl Future<Output = LockResult<T>>) -> Result<T> {
+    async fn mutate<T>(
+        &self,
+        operation: impl AsyncFnOnce(&LfsLockManager) -> LockResult<T>,
+    ) -> Result<T> {
         let Some(layout) = &self.publication else {
-            return operation.await.map_err(CrabError::from);
+            return operation(&self.records).await.map_err(CrabError::from);
         };
         // Hosted receive holds this lease between checking locks and committing refs.
         crab_remote::publication::with_internal_lease(
@@ -57,11 +60,8 @@ impl LockManager {
             Duration::from_secs(30),
             &CancellationToken::new(),
             |cancel| async move {
-                if cancel.is_cancelled() {
-                    return Err(CrabError::Cancelled);
-                }
-                // Drain an admitted CAS before releasing the lease, even on cancellation.
-                operation.await.map_err(CrabError::from)
+                let records = self.records.under_lease(cancel);
+                operation(&records).await.map_err(CrabError::from)
             },
         )
         .await
@@ -79,7 +79,7 @@ impl LockManager {
         owner: &str,
         expires_in: Option<Duration>,
     ) -> Result<LockRecord> {
-        self.mutate(self.records.lock_with_expiry(path, owner, expires_in))
+        self.mutate(async |records| records.lock_with_expiry(path, owner, expires_in).await)
             .await
     }
 
@@ -95,24 +95,22 @@ impl LockManager {
         owner: &str,
         lock_id: Option<&str>,
     ) -> Result<()> {
-        self.mutate(self.records.unlock_with_id(path, owner, lock_id))
+        self.mutate(async |records| records.unlock_with_id(path, owner, lock_id).await)
             .await?;
         Ok(())
     }
 
     /// Releases a lock by path, treating an absent record as already released.
     pub async fn force_unlock(&self, path: &str) -> Result<()> {
-        self.mutate(async {
-            match self.records.force_unlock(path).await {
-                Ok(_) | Err(LfsLockError::NotFound { .. }) => Ok(()),
-                Err(error) => Err(error),
-            }
+        self.mutate(async |records| match records.force_unlock(path).await {
+            Ok(_) | Err(LfsLockError::NotFound { .. }) => Ok(()),
+            Err(error) => Err(error),
         })
         .await
     }
 
     pub(crate) async fn force_unlock_with_id(&self, path: &str, id: &str) -> Result<()> {
-        self.mutate(self.records.force_unlock_with_id(path, id))
+        self.mutate(async |records| records.force_unlock_with_id(path, id).await)
             .await?;
         Ok(())
     }

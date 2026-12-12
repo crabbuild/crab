@@ -496,7 +496,9 @@ warns the user and requires `--force` to proceed.
 Direct repositories use `crab lfs` commands. The standalone custom-transfer
 protocol covers uploads and downloads. Hosted repositories expose the Git LFS
 File Locking API through `crab-server`. Direct LFS lock changes acquire the
-same repository lease as hosted publication. Forced unlock by ID rechecks
+same repository lease as hosted publication. If renewal fails, subsequent
+conditional writes are refused. An already submitted write finishes before
+the caller returns. Forced unlock by ID rechecks
 that ID before writing the release tombstone.
 
 -----

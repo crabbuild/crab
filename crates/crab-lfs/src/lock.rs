@@ -10,6 +10,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use object_store::path::Path;
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crab_storage::{StorageError, Store};
@@ -77,6 +78,7 @@ pub struct LfsLockManager {
     store: Store,
     prefix: String,
     namespace: String,
+    lease: Option<CancellationToken>,
 }
 
 impl LfsLockManager {
@@ -87,6 +89,7 @@ impl LfsLockManager {
             store,
             prefix: prefix.trim_matches('/').to_owned(),
             namespace: namespace.trim_matches('/').to_owned(),
+            lease: None,
         }
     }
 
@@ -100,6 +103,30 @@ impl LfsLockManager {
     #[must_use]
     pub fn native(store: Store, prefix: &str) -> Self {
         Self::new(store, prefix, "locks/files")
+    }
+
+    /// Binds writes to a lease whose owner cancels the token on loss.
+    #[must_use]
+    pub fn under_lease(&self, cancel: CancellationToken) -> Self {
+        Self {
+            store: self.store.clone(),
+            prefix: self.prefix.clone(),
+            namespace: self.namespace.clone(),
+            lease: Some(cancel),
+        }
+    }
+
+    // Renewal can fail during the read preceding a conditional write. Check
+    // immediately before submission and drain any write already in flight.
+    fn write_store(&self) -> LockResult<&Store> {
+        if self
+            .lease
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(StorageError::Cancelled.into());
+        }
+        Ok(&self.store)
     }
 
     /// Acquires a non-expiring lock, or returns the existing lock for the same
@@ -137,7 +164,11 @@ impl LfsLockManager {
         };
         let body = serde_json::to_vec(&record)?;
 
-        match self.store.put(&object_path, Bytes::from(body)).await {
+        match self
+            .write_store()?
+            .put(&object_path, Bytes::from(body))
+            .await
+        {
             Ok(()) => {
                 debug!(path = %path, owner = %owner, "LFS lock acquired");
                 Ok(record)
@@ -147,7 +178,7 @@ impl LfsLockManager {
                 let existing = decode_record(&object_path, &existing_body)?;
                 if is_expired(&existing) || is_released(&existing) {
                     let new_body = serde_json::to_vec(&record)?;
-                    self.store
+                    self.write_store()?
                         .update(&object_path, Bytes::from(new_body), etag)
                         .await?;
                     return Ok(record);
@@ -210,7 +241,7 @@ impl LfsLockManager {
         let mut released = existing;
         released.released_at = Some(unix_now());
         let released_body = serde_json::to_vec(&released)?;
-        self.store
+        self.write_store()?
             .update(&object_path, Bytes::from(released_body), etag)
             .await?;
         Ok(released)
@@ -257,7 +288,7 @@ impl LfsLockManager {
         }
         record.released_at = Some(unix_now());
         let released_body = serde_json::to_vec(&record)?;
-        self.store
+        self.write_store()?
             .update(&object_path, Bytes::from(released_body), etag)
             .await?;
         Ok(record)
@@ -662,6 +693,28 @@ mod tests {
             .await
             .unwrap();
         assert!(manager.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn lost_lease_prevents_new_locks_and_release_of_existing_locks() {
+        let records = manager();
+        let lease = CancellationToken::new();
+        let writer = records.under_lease(lease.clone());
+        let current = writer.lock("model.bin", "alice").await.unwrap();
+        lease.cancel();
+        for result in [
+            writer.lock("new.bin", "alice").await,
+            writer
+                .unlock_with_id("model.bin", "alice", Some(&current.id))
+                .await,
+            writer.force_unlock("model.bin").await,
+        ] {
+            assert!(matches!(
+                result,
+                Err(LfsLockError::Storage(StorageError::Cancelled))
+            ));
+        }
+        assert_eq!(records.list().await.unwrap(), vec![current]);
     }
 
     #[tokio::test]
