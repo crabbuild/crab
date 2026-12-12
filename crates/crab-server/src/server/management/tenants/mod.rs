@@ -29,6 +29,7 @@ pub(super) fn routes() -> Router<Arc<Server>> {
             "/internal/tenants/{id}/accounts/{account}",
             get(account).put(set_account),
         )
+        .route("/internal/tenants/{id}/approvals", put(set_approval))
         .route("/internal/tenants/{id}/audit", get(audit))
         .route("/internal/tenants/{id}/availability", put(set_availability))
         .route(
@@ -36,6 +37,25 @@ pub(super) fn routes() -> Router<Arc<Server>> {
             post(bind_organization).get(organization_binding),
         )
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
+}
+
+async fn set_approval(
+    State(server): State<Arc<Server>>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<tenant::approvals::Input>,
+) -> Result<Json<tenant::approvals::Approval>> {
+    let _permit = super::admit(&server)?;
+    let cells = server.cells().ok_or(Error::CellUnavailable)?;
+    let outcome = app::command_output(
+        cells
+            .command::<tenant::approvals::Set>(
+                Address::Tenant(id),
+                app::mutation_identity()?,
+                input,
+            )
+            .await,
+    )?;
+    Ok(Json(changed(outcome)?))
 }
 
 async fn set_availability(

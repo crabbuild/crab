@@ -9,6 +9,13 @@ use super::{management_body, management_request};
 
 #[derive(Subcommand)]
 pub(super) enum Command {
+    /// Approve or revoke one tenant account's personal credential at an expected revision.
+    SetApproval {
+        #[arg(long)]
+        tenant: Uuid,
+        #[arg(long)]
+        input_file: PathBuf,
+    },
     /// Explicitly prepare, disable or re-enable a tenant at its expected revision.
     SetAvailability {
         #[arg(long)]
@@ -79,6 +86,15 @@ pub(super) enum Command {
 
 pub(super) async fn run(config: &Config, command: Command) -> Result<()> {
     let body = match command {
+        Command::SetApproval { tenant, input_file } => {
+            write(
+                config,
+                reqwest::Method::PUT,
+                &format!("/internal/tenants/{tenant}/approvals"),
+                &input_file,
+            )
+            .await?
+        }
         Command::SetAvailability { tenant, input_file } => {
             let path = format!("/internal/tenants/{tenant}/availability");
             write(config, reqwest::Method::PUT, &path, &input_file).await?
