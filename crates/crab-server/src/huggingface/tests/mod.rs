@@ -39,12 +39,16 @@ async fn serve(h: &Harness) -> Listener {
 async fn alice(h: &Harness) -> String {
     let cookie = h.login().await;
     h.choose_username(&cookie, "alice").await;
-    let session = h.json("/api/session", &cookie).await;
+    personal_token(h, &cookie).await
+}
+
+async fn personal_token(h: &Harness, cookie: &str) -> String {
+    let session = h.json("/api/session", cookie).await;
     let response = h
         .write(
             Method::POST,
             "/api/personal-access-tokens",
-            &cookie,
+            cookie,
             json!({"name": "Hub client", "scopes": ["repo"], "expires_in_days": 7, "request_id": uuid::Uuid::now_v7(), "expected_sign_in_id": session["sign_in_id"]}),
         )
         .await;

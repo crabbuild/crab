@@ -101,6 +101,13 @@ async function fixture(page: Page) {
       });
     if (path === "/api/repos")
       return route.fulfill({ json: { repositories: [] } });
+    if (
+      method === "GET" &&
+      path === `/api/owners/${state.organization.handle}/package-registries`
+    )
+      return route.fulfill({
+        json: { items: [], registries: [], next_slug: null },
+      });
     if (method === "GET" && /^\/api\/repos\/[^/]+\/[^/]+\/star$/.test(path))
       return route.fulfill({ json: { count: 0, starred: false, version: 0 } });
     if (method !== "GET") {

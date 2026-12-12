@@ -2,7 +2,7 @@
 use super::*;
 use crate::pages::{PageCache, PageWork};
 use crab_storage::{Store, StoreLayout};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 #[derive(Debug, Clone)]
 pub(in crate::capsule_protocol) enum CatalogOrigin {
@@ -88,6 +88,52 @@ impl RunCatalogSource {
             pages,
             capsules,
         })
+    }
+
+    pub(in crate::capsule_protocol) async fn member_xorb_keys(
+        &self,
+        store: &Store,
+        cache: &PageCache,
+        layer: usize,
+        members: &BTreeSet<String>,
+        work: &mut PageWork,
+    ) -> Result<Vec<Vec<u8>>> {
+        if !self
+            .capsules
+            .iter()
+            .any(|(hash, range)| range.is_some() && members.contains(hash))
+        {
+            return Ok(Vec::new());
+        }
+        let Some(Some(root)) = self.pages.roots.get(2) else {
+            return Ok(Vec::new());
+        };
+        let rows = cache
+            .scan(
+                store,
+                &self.path,
+                layer,
+                self.range.clone(),
+                root,
+                Kind::RunCatalogXorbs,
+                work,
+            )
+            .await?;
+        let mut keys = Vec::new();
+        for (key, row) in rows {
+            if decode_variants(&row, self.capsules.len())?
+                .iter()
+                .any(|variant| {
+                    variant
+                        .members
+                        .iter()
+                        .any(|member| members.contains(&self.capsules[*member as usize].0))
+                })
+            {
+                keys.push(key);
+            }
+        }
+        Ok(keys)
     }
 
     pub(in crate::capsule_protocol) async fn literal_keys(

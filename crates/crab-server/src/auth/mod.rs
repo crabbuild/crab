@@ -532,7 +532,12 @@ impl Authentication {
         self.load_session(session).await.map(Principal::user)
     }
 
-    pub fn accepts_mutation(&self, principal: &Principal, headers: &HeaderMap) -> bool {
+    pub fn accepts_mutation(
+        &self,
+        principal: &Principal,
+        headers: &HeaderMap,
+        forwarded: bool,
+    ) -> bool {
         let Some(session) = principal.user_session() else {
             return false;
         };
@@ -542,7 +547,15 @@ impl Authentication {
         let csrf = headers
             .get("x-csrf-token")
             .and_then(|value| value.to_str().ok());
-        origin == Some(self.origin().as_str())
+        let expected = headers
+            .get(header::HOST)
+            .filter(|_| forwarded)
+            .and_then(|host| host.to_str().ok())
+            .map_or_else(
+                || self.origin(),
+                |host| format!("{}://{host}", self.config.public_url.scheme()),
+            );
+        origin == Some(expected.as_str())
             && csrf.is_some_and(|csrf| {
                 blake3::hash(csrf.as_bytes()) == blake3::hash(session.csrf.as_bytes())
             })

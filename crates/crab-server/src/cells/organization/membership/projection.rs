@@ -64,7 +64,7 @@ impl Decision {
         {
             return false;
         }
-        let mut after = input.after.unwrap_or(Uuid::nil());
+        let mut after = input.after.unwrap_or_default();
         for person in &self.people {
             if person.actor <= after || person.desired != desired.contains(&person.actor) {
                 return false;
@@ -239,7 +239,7 @@ fn receipt(
     input: &SyncInput,
     digest: &blake3::Hash,
 ) -> Result<Option<(Progress, Vec<u8>)>> {
-    let rows = context.query("SELECT digest,decision_digest,outcome FROM organization_membership_projection_receipts WHERE generation=? AND revision=? AND cursor=?", &[blob(input.binding.generation), integer(input.binding.revision)?, blob(input.after.unwrap_or(Uuid::nil()))])?;
+    let rows = context.query("SELECT digest,decision_digest,outcome FROM organization_membership_projection_receipts WHERE generation=? AND revision=? AND cursor=?", &[blob(input.binding.generation), integer(input.binding.revision)?, blob(input.after.unwrap_or_default())])?;
     let Some(row) = rows.rows.first() else {
         return Ok(None);
     };
@@ -355,7 +355,7 @@ pub(super) fn check(context: &Transaction<'_>, input: SyncInput) -> Result<Check
             }
         }
     };
-    let after = input.after.unwrap_or(Uuid::nil());
+    let after = input.after.unwrap_or_default();
     let mut selected: BTreeSet<_> = people
         .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
         .take(MAX_DEPARTURE_MEMBERS + 1)
@@ -623,7 +623,7 @@ pub(super) fn finalize(context: &mut Transaction<'_>, decision: Decision) -> Res
     };
     // Permanent receipts keep only the digest and cursor outcome, never another
     // full provider roster. Exact replay cannot rebase onto current authority.
-    context.query("INSERT INTO organization_membership_projection_receipts(generation,revision,cursor,digest,decision_digest,outcome) VALUES (?,?,?,?,?,?)", &[blob(input.binding.generation), integer(input.binding.revision)?, blob(input.after.unwrap_or(Uuid::nil())), SqlValue::Blob(input_digest.as_bytes().to_vec()), SqlValue::Blob(decision_digest.as_bytes().to_vec()), SqlValue::Blob(encode(&progress)?)])?;
+    context.query("INSERT INTO organization_membership_projection_receipts(generation,revision,cursor,digest,decision_digest,outcome) VALUES (?,?,?,?,?,?)", &[blob(input.binding.generation), integer(input.binding.revision)?, blob(input.after.unwrap_or_default()), SqlValue::Blob(input_digest.as_bytes().to_vec()), SqlValue::Blob(decision_digest.as_bytes().to_vec()), SqlValue::Blob(encode(&progress)?)])?;
     super::consent::remember(context, input, &progress)?;
     Ok(progress)
 }

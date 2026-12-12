@@ -267,6 +267,34 @@ impl PointerCatalogLookup {
         Ok(catalog)
     }
 
+    /// Enumerate xorb keys contributed by the selected logical publications.
+    ///
+    /// The owner retains the capture. This reads the xorb directories of runs
+    /// with matching members and leaves checkpoint pages and recipes cold.
+    /// Resolve the keys through this same capture before using their descriptors.
+    pub async fn member_xorb_keys(
+        &self,
+        store: &Store,
+        members: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>> {
+        if !members.iter().all(|hash| self.ranks.contains_key(hash)) {
+            return Err(corrupt(
+                "xorb enumeration requested an unselected publication",
+            ));
+        }
+        let mut keys = BTreeSet::new();
+        let mut work = self.work();
+        for (index, run) in self.runs.iter().enumerate() {
+            for key in run
+                .member_xorb_keys(store, &self.cache, index + 1, members, &mut work)
+                .await?
+            {
+                keys.insert(hex(&key)?);
+            }
+        }
+        Ok(keys)
+    }
+
     /// Select xorb descriptors without decoding unrelated catalog records.
     pub async fn xorbs(&self, store: &Store, hashes: &[String]) -> Result<PointerCatalog> {
         let mut work = self.work();

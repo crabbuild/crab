@@ -39,8 +39,8 @@ impl Cas {
         let counter = match (method, segments.as_slice()) {
             (&Method::POST, ["", "xet", _, "v1", "xorbs", ..]) => &self.xorbs,
             (&Method::POST, ["", "xet", _, "v1", "shards"]) => &self.shards,
-            (&Method::GET, ["", "xet", _, "v1", "reconstructions", _]) => &self.reconstructions,
-            (&Method::GET, ["", "xet", _, "chunks", ..]) => &self.chunks,
+            (&Method::GET, ["", "xet", _, "v2", "reconstructions", _]) => &self.reconstructions,
+            (&Method::GET, ["", "xet", _, "v2", "chunks", ..]) => &self.chunks,
             _ => return,
         };
         counter.fetch_add(1, Ordering::SeqCst);
@@ -188,9 +188,29 @@ async fn hub_clients_upload_download_and_deduplicate_through_crab() {
     let [_, _, reconstructions, chunks] = cas.snapshot();
     assert!(
         reconstructions > 0 && chunks > 0,
-        "downloads take the Xet path"
+        "stock client downloads use v2 reconstructions and chunk URLs"
     );
     eprintln!("download phase: {reconstructions} reconstructions, {chunks} chunk fetches");
+
+    let [xorbs_before, shards_before, _, _] = cas.snapshot();
+    phase("copy", work.path(), &listener.endpoint, &token).await;
+    let [xorbs_after, shards_after, _, _] = cas.snapshot();
+    assert_eq!((xorbs_after, shards_after), (xorbs_before, shards_before));
+    let hash = std::fs::read_to_string(work.path().join("mixed-xet-hash")).unwrap();
+    let source = copy_catalog(&h, "model", &hash).await;
+    let selected = copy_catalog(&h, "isolated-copy", &hash).await;
+    assert_ne!(
+        source.files()[&hash].shard_hash(),
+        selected.files()[&hash].shard_hash(),
+        "copying one file must isolate its recipe from the shared source shard",
+    );
+    assert!(
+        source
+            .xorbs()
+            .keys()
+            .any(|hash| !selected.xorbs().contains_key(hash)),
+        "the selected file's destination closure must exclude sibling xorbs",
+    );
 
     // Git sees the Hub commits: Crab pointers tracked by literal rules, and
     // the LFS file still in LFS.
@@ -237,5 +257,155 @@ async fn hub_clients_upload_download_and_deduplicate_through_crab() {
         panic!("lfs/model.bin left Git LFS");
     };
     assert_eq!(pointer.size, 600 * 1024 + 9);
+    h.close().await;
+}
+
+async fn copy_catalog(
+    harness: &Harness,
+    name: &str,
+    hash: &str,
+) -> crab_metadata::capsule_protocol::PointerCatalog {
+    let repository = harness
+        .server
+        .repositories
+        .get(&("alice".to_owned(), name.to_owned()))
+        .unwrap();
+    let view = repository.open_git_view().await.unwrap();
+    let lookup = view
+        .pointer_catalog_lookup(
+            &repository.layout,
+            crab_metadata::capsule_protocol::MAX_CATALOG_BYTES,
+        )
+        .unwrap();
+    lookup
+        .files(repository.layout.store(), &[hash.to_owned()])
+        .await
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires python3 with huggingface_hub and hf_xet"]
+async fn stock_xet_upload_reuses_authorized_chunks_across_private_repositories() {
+    use std::time::Duration;
+
+    use axum::http::StatusCode;
+    use crab_xet::chunker::GearChunker;
+    use serde_json::Value;
+
+    let h = Harness::with_ci_key("huggingface").await;
+    let token = alice(&h).await;
+    let listener = super::serve(&h).await;
+    let seed = tempfile::tempdir().unwrap();
+    let reuse = tempfile::tempdir().unwrap();
+    for work in [seed.path(), reuse.path()] {
+        std::fs::write(work.join("hub_clients.py"), include_str!("hub_clients.py")).unwrap();
+    }
+    let original: Vec<u8> = (0..524_288_u32)
+        .flat_map(|number| Sha256::digest(number.to_le_bytes()))
+        .collect();
+    let hash = GearChunker::new().feed(&original[..512 * 1024])[0]
+        .hash
+        .hex();
+    std::fs::write(seed.path().join("shared-seed.bin"), &original).unwrap();
+    std::fs::hard_link(
+        seed.path().join("shared-seed.bin"),
+        reuse.path().join("shared-seed.bin"),
+    )
+    .unwrap();
+    phase("shared-seed", seed.path(), &listener.endpoint, &token).await;
+
+    let probe = |token: &str| {
+        h.http
+            .get(format!(
+                "{}/api/models/alice/shared-target/xet-write-token/main",
+                listener.endpoint
+            ))
+            .bearer_auth(token)
+    };
+    let cas_request = async |grant: reqwest::RequestBuilder| {
+        let grant: Value = grant
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let cas = url::Url::parse(grant["casUrl"].as_str().unwrap()).unwrap();
+        h.http
+            .get(format!(
+                "{}{}/v1/chunks/default-merkledb/{hash}",
+                listener.endpoint,
+                cas.path()
+            ))
+            .bearer_auth(grant["accessToken"].as_str().unwrap())
+    };
+    let request = cas_request(probe(&token)).await;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let status = request.try_clone().unwrap().send().await.unwrap().status();
+            if status == StatusCode::OK {
+                break;
+            }
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("source chunk must become discoverable from the destination");
+
+    let catalog = h.server.catalog().unwrap();
+    let repositories = &h.server.repositories;
+    let source = repositories
+        .get(&("alice".into(), "shared-seed".into()))
+        .unwrap();
+    let target = repositories
+        .get(&("alice".into(), "shared-target".into()))
+        .unwrap();
+    let alice_session = h.login().await;
+    *h.provider.mode.lock().await = "member".into();
+    let bob_session = h.login().await;
+    h.choose_username(&bob_session, "bob").await;
+    let bob = super::personal_token(&h, &bob_session).await;
+    let member_path = "/api/repos/alice/shared-target/members";
+    let access = h.json(member_path, &alice_session).await;
+    let mut members = access["members"].as_array().unwrap().clone();
+    members.push(serde_json::json!({"subject": "bob-id", "name": "Bob", "access": "write"}));
+    let session = h.json("/api/session", &alice_session).await;
+    h.http
+        .put(format!("{}{member_path}", h.origin))
+        .header(axum::http::header::COOKIE, &alice_session)
+        .header(axum::http::header::ORIGIN, &h.origin)
+        .header("x-csrf-token", session["csrf"].as_str().unwrap())
+        .header("x-crab-repository-id", target.id.to_string())
+        .json(&serde_json::json!({
+            "expected_revision": access["revision"],
+            "groups": [],
+            "members": members,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let forbidden = cas_request(probe(&bob)).await.send().await.unwrap();
+    assert_eq!(
+        forbidden.status(),
+        StatusCode::NOT_FOUND,
+        "a destination writer cannot discover a private source"
+    );
+    // Only the fixture file was shared. A fresh Xet home must negotiate dedup.
+    phase("shared-reuse", reuse.path(), &listener.endpoint, &token).await;
+    let source_bytes = crate::huggingface::staged_xorb_bytes(catalog.root(), source.id).await;
+    let target_bytes = crate::huggingface::staged_xorb_bytes(catalog.root(), target.id).await;
+    assert!(
+        (1..source_bytes / 2).contains(&target_bytes),
+        "cross-repository reuse staged {target_bytes} bytes against {source_bytes} seed bytes"
+    );
+    eprintln!(
+        "cross-repository reuse staged {target_bytes} bytes against {source_bytes} seed bytes"
+    );
     h.close().await;
 }

@@ -37,6 +37,8 @@ use crate::{
 
 mod admission;
 mod commit;
+mod copies;
+mod dedup;
 mod hub;
 mod lfs;
 mod refs;
@@ -48,9 +50,9 @@ mod xet;
 mod tests;
 
 pub(crate) use admission::WriteAdmission;
-#[cfg(all(test, unix))]
-pub(crate) use staging::has_staged_xorb;
 pub(crate) use staging::sweep;
+#[cfg(all(test, unix))]
+pub(crate) use staging::{has_staged_xorb, staged_xorb_bytes};
 
 /// The repository kinds a Hub repository id can name. Every catalog
 /// repository answers to each of them.
@@ -73,6 +75,7 @@ struct Hub {
     /// Verified Xet reads shared across CAS requests.
     cas: Arc<xet::Cas>,
     staging: Arc<staging::Queues>,
+    dedup: Arc<dedup::Dedup>,
 }
 
 /// Builds the Hub router. `public` is the server's public router, which
@@ -83,8 +86,10 @@ pub(crate) fn router(server: Arc<Server>, public: Router) -> Router {
         native: github::Dispatch(public),
         cas: Arc::default(),
         staging: Arc::default(),
+        dedup: Arc::default(),
     };
     let routes = Router::new()
+        .route("/livez", get(crate::server::http::livez))
         .route("/api/whoami-v2", get(hub::whoami))
         .route("/api/repos/create", post(repos::create_repository))
         .route("/api/validate-yaml", post(repos::validate_yaml))
@@ -126,6 +131,10 @@ pub(crate) fn router(server: Arc<Server>, public: Router) -> Router {
         .route(
             "/api/{kind}/{owner}/{name}/commit/{revision}",
             post(commit::commit),
+        )
+        .route(
+            "/api/{kind}/{owner}/{name}/lfs-files/duplicate",
+            post(copies::duplicate),
         )
         .route(
             "/api/{kind}/{owner}/{name}/branch/{branch}",
@@ -179,9 +188,14 @@ pub(crate) fn router(server: Arc<Server>, public: Router) -> Router {
             {
                 ["", "xet", _, "v1", "xorbs", ..] => "xorb_upload",
                 ["", "xet", _, "v1", "shards"] => "shard_upload",
+                ["", "xet", _, "v1", "chunks", ..] => "dedup_lookup",
                 ["", "xet", _, "v1", "reconstructions", ..] => "reconstruction",
-                ["", "xet", _, "chunks", ..] => "chunk_download",
+                ["", "xet", _, "v2", "reconstructions", ..] => "reconstruction_v2",
+                ["", "xet", _, "chunks", ..] | ["", "xet", _, "v2", "chunks", ..] => {
+                    "chunk_download"
+                }
                 ["", "api", _, _, _, "commit", ..] => "commit",
+                ["", "api", _, _, _, "lfs-files", "duplicate"] => "duplicate",
                 _ => "hub_api",
             };
             let span = tracing::debug_span!("huggingface_request", %request_id, operation, peer);

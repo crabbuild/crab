@@ -1880,7 +1880,7 @@ WORKSPACE_DEPENDENCY_POLICY = {
         "dev": {"crab-git", "crab-xet"},
     },
     "crab-write": {"normal": {"crab-coordination", "crab-types", "crab-git", "crab-metadata", "crab-remote-git", "crab-storage", "crab-xet"}},
-    # The browser server composes Git and repository behavior with native Cellar.
+    # The server composes native Cellar with Git, including Hub's Xet formats.
     "crab-server": {
         "normal": {
             "crab-coordination",
@@ -1891,8 +1891,10 @@ WORKSPACE_DEPENDENCY_POLICY = {
             "crab-remote-git",
             "crab-s3-gateway",
             "crab-storage",
+            "crab-types",
             "crab-workflow",
             "crab-write",
+            "crab-xet",
             "crab-remote",
         },
     },

@@ -692,6 +692,44 @@ async fn append_run(
 }
 
 #[tokio::test]
+async fn member_xorb_keys_selects_logical_publications_within_one_packed_run() {
+    let (layout, _, lookup, reads) = fixture(catalog(100), 128 * 1024).await;
+    let common = format!("{:064x}", 1_000_000);
+    let appended = format!("{:064x}", 1_000_002);
+    let mut later = PointerCatalog::new();
+    let entries = catalog(3);
+    for key in [&common, &appended] {
+        later
+            .insert_xorb(key, entries.xorbs()[key].clone())
+            .unwrap();
+    }
+    let (source, order) = run_source(&layout, vec![catalog(2), later]).await;
+    let lookup = lookup.with_run_sources(vec![source], &order[1..]).unwrap();
+    reads.store(0, Ordering::SeqCst);
+    assert!(
+        lookup
+            .member_xorb_keys(layout.store(), &BTreeSet::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        lookup
+            .member_xorb_keys(layout.store(), &BTreeSet::from([order[0].clone()]))
+            .await
+            .is_err()
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        lookup
+            .member_xorb_keys(layout.store(), &BTreeSet::from([order[1].clone()]))
+            .await
+            .unwrap(),
+        BTreeSet::from([common, appended])
+    );
+}
+
+#[tokio::test]
 async fn equal_run_variants_reuse_unselected_physical_sources_without_losing_authority() {
     let (layout, _, _, _) = fixture(PointerCatalog::new(), 1024 * 1024).await;
     let (source, order) = run_source(&layout, vec![catalog(2), catalog(3)]).await;

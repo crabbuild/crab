@@ -163,6 +163,7 @@ env:
   # Keep the producer/consumer name stable when GitHub reruns only failed jobs.
   # The release build is shared by every attempt of this workflow run.
   CRAB_RELEASE_ARTIFACT: crab-protocol-v2-linux-x86_64-${{ github.run_id }}
+  RUSTFS_IMAGE: ghcr.io/rustfs/rustfs:1.0.0-glibc@sha256:bffcab0c9d647aab0055d1c69d340b202d0909966b385932d4ead1aeb7602858
 
 jobs:
   unit-and-transcript:
@@ -343,6 +344,8 @@ jobs:
         run: cargo test -p crab-staging --lib segment::tests --locked
 
       - name: Run native mirror and subprocess contracts
+        env:
+          RUST_MIN_STACK: "8388608"
         run: >-
           cargo test -p crab --lib cmd::mirror --locked --no-default-features
           --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport,testing
@@ -482,7 +485,6 @@ jobs:
       AWS_SECRET_ACCESS_KEY: crab
       AWS_REGION: us-east-1
       AWS_ENDPOINT_URL: http://127.0.0.1:9000
-      RUSTFS_IMAGE: rustfs/rustfs:1.0.0-beta.8-glibc
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -648,7 +650,6 @@ jobs:
       AWS_SECRET_ACCESS_KEY: crab
       AWS_REGION: us-east-1
       AWS_ENDPOINT_URL: http://127.0.0.1:9000
-      RUSTFS_IMAGE: rustfs/rustfs:1.0.0-beta.8-glibc
 
     steps:
       - name: Checkout
@@ -791,7 +792,6 @@ jobs:
       AWS_SECRET_ACCESS_KEY: crab
       AWS_REGION: us-east-1
       AWS_ENDPOINT_URL: http://127.0.0.1:9000
-      RUSTFS_IMAGE: rustfs/rustfs:1.0.0-beta.8-glibc
     steps:
       - name: Checkout
         uses: actions/checkout@v4

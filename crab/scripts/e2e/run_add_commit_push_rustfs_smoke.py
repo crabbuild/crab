@@ -2294,7 +2294,26 @@ class AddCommitPushSmoke:
         self.run_crab(repo, args + ["--apply", "--quiesced"], name="apply coordination migration")
         status, _, upgraded = self.signed_s3_request("GET", key)
         state = json.loads(upgraded)
-        self.check("migration-persists-new-incarnation", status == 200 and state["schema_version"] == 3 and state["ready"] and bool(state["incarnation"]))
+        self.check(
+            "migration-persists-new-incarnation",
+            status == 200 and state["schema_version"] == 4 and state["ready"] and bool(state["incarnation"]),
+            {"http_status": status, "schema_version": state["schema_version"], "ready": state["ready"]},
+        )
+        empty_slot = {
+            "schema_version": state["schema_version"],
+            "incarnation": state["incarnation"],
+            "epoch": 0,
+            "writer": None,
+        }
+        # Schema 4 groups the 64 writer slots into eight initialized ledgers.
+        for ledger in range(8):
+            ledger_key = f"{key}/writers/{state['incarnation']}/ledger-{ledger:02}"
+            ledger_status, _, body = self.signed_s3_request("GET", ledger_key)
+            self.check(
+                f"migration-prepares-zero-ledger-{ledger:02}",
+                ledger_status == 200 and json.loads(body) == {"slots": [empty_slot] * 8},
+                {"http_status": ledger_status},
+            )
         self.run_crab(repo, args + ["--apply", "--quiesced"], name="repeat coordination migration")
         status, _, repeated = self.signed_s3_request("GET", key)
         self.check("migration-repeat-is-idempotent", status == 200 and repeated == upgraded)

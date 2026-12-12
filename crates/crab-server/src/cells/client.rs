@@ -253,6 +253,7 @@ impl CellClient {
                 StatusCode::PRECONDITION_FAILED => Err(Error::StaleRead),
                 StatusCode::PRECONDITION_REQUIRED => Err(Error::NotInitialized),
                 StatusCode::FAILED_DEPENDENCY => Err(Error::IndexUnavailable),
+                StatusCode::INSUFFICIENT_STORAGE => Err(Error::XetIndexFull),
                 StatusCode::LOCKED => Err(Error::SchemaUnavailable),
                 StatusCode::RANGE_NOT_SATISFIABLE => Err(Error::StaleSearch),
                 StatusCode::BAD_REQUEST => Err(Error::Invalid("Cell rejected the request")),
@@ -277,7 +278,8 @@ impl CellClient {
         match result {
             Ok(Ok(reply)) => Ok(reply),
             Ok(Err(
-                error @ (Error::RequestConflict
+                error @ (Error::XetIndexFull
+                | Error::RequestConflict
                 | Error::Expired
                 | Error::AccessDenied
                 | Error::Invalid(_)

@@ -28,6 +28,7 @@ from huggingface_hub.errors import (
     RepositoryNotFoundError,
     RevisionNotFoundError,
 )
+from huggingface_hub.utils import get_session
 
 REPO = "alice/model"
 MIB = 1024 * 1024
@@ -142,6 +143,14 @@ def reupload(api: HfApi, work: Path) -> None:
         commit_message="Nothing new",
     )
     check(unchanged.oid, info.oid, "head after an unchanged upload")
+    response = get_session().post(
+        f"{api.endpoint}/api/models/{REPO}/preupload/main",
+        headers={"Authorization": "Bearer " + os.environ["HF_TOKEN"]},
+        json={"files": [{"path": "weights/model.bin", "sample": "", "size": len(WEIGHTS)}]},
+    )
+    response.raise_for_status()
+    check(response.json()["files"][0]["oid"], hashlib.sha256(WEIGHTS).hexdigest(),
+          "preupload identity is the verified native file SHA-256")
     same_weights = api.upload_file(
         path_or_fileobj=str(work / "copy.bin"),
         path_in_repo="weights/model.bin",
@@ -170,6 +179,7 @@ def download(api: HfApi, work: Path) -> None:
     snapshot = Path(snapshot_download(REPO, local_dir=work / "snapshot"))
     for path, data in FINAL.items():
         check((snapshot / path).read_bytes(), data, f"snapshot_download {path}")
+    batch_reconstruction(api)
 
     fs = HfFileSystem()
     check(fs.cat_file(f"{REPO}/config.json"), SMALL, "HfFileSystem cat_file")
@@ -256,7 +266,7 @@ def download(api: HfApi, work: Path) -> None:
     [copied_lfs] = api.get_paths_info(REPO, ["copied-lfs.bin"])
     check(copied_lfs.lfs.sha256, hashlib.sha256(LFS_NEW).hexdigest(), "LFS copy identity")
     check(Path(hf_hub_download(REPO, "copied-lfs.bin")).read_bytes(), LFS_NEW, "LFS copy download")
-    check(Path(hf_hub_download(REPO, "copied-xet.bin")).read_bytes(), SHARD, "inline Xet copy")
+    check(Path(hf_hub_download(REPO, "copied-xet.bin")).read_bytes(), SHARD, "same-repository Xet copy")
 
     buffered_repo = "alice/buffered"
     api.create_repo(buffered_repo, private=True)
@@ -288,7 +298,108 @@ def download(api: HfApi, work: Path) -> None:
         raise AssertionError("expected the pinned client to reject a cross-repo classic LFS copy")
 
 
+def batch_reconstruction(api: HfApi) -> None:
+    session = get_session()
+    grant = session.get(
+        f"{api.endpoint}/api/models/{REPO}/xet-read-token/main",
+        headers={"Authorization": "Bearer " + os.environ["HF_TOKEN"]},
+    )
+    check(grant.status_code, 200, "batch reconstruction read grant")
+    headers = {"Authorization": "Bearer " + grant.json()["accessToken"]}
+    url = f"{grant.json()['casUrl']}/v1/reconstructions"
+    paths = {"weights/model.bin": WEIGHTS, "data/a.bin": SHARD}
+    files = {entry.xet_hash: len(paths[entry.path]) for entry in api.get_paths_info(REPO, list(paths))}
+    keys = [{"prefix": "default", "hash": file} for file in files]
+    response = session.post(url, headers=headers, json=keys + keys)
+    check(response.status_code, 200, "batch reconstruction")
+    plans = response.json()
+    check(
+        {key: sum(term["unpacked_length"] for term in terms) for key, terms in plans["files"].items()},
+        files,
+        "batch terms cover both files once",
+    )
+    fetch = next(fetch for values in plans["fetch_info"].values() for fetch in values)
+    bounds = fetch["url_range"]
+    part = session.get(fetch["url"], headers={"Range": f"bytes={bounds['start']}-{bounds['end']}"})
+    check(part.status_code, 200, "signed v1 batch URL")
+    check(len(part.content), bounds["end"] - bounds["start"] + 1, "signed URL serves its advertised span")
+    missing = {"prefix": "default", "hash": "0" * 64}
+    check(session.post(url, headers=headers, json=keys + [missing]).status_code, 404,
+          "batch rejects a missing file")
+    legacy = session.get(url, headers=headers, params=[("file_id", key["hash"]) for key in keys + [missing]])
+    check(legacy.status_code, 200, "released client batch query")
+    check(set(legacy.json()["files"]), set(files), "released client batch skips missing files")
+    check(session.post(url, json=keys).status_code, 401, "batch requires a read grant")
+
+
+def copy_native(api: HfApi, work: Path) -> None:
+    destination = "alice/native-copy"
+    api.create_repo(destination, private=True)
+    [source] = api.get_paths_info(REPO, ["weights/model.bin"])
+    check(source.lfs.sha256, hashlib.sha256(WEIGHTS).hexdigest(), "copy negotiation SHA-256")
+    item = {"xetHash": source.xet_hash, "sha256": source.lfs.sha256, "filename": source.path}
+    duplicate = f"{api.endpoint}/api/models/{REPO}/lfs-files/duplicate"
+    request = {"target": {"type": "model", "name": destination}, "files": [item]}
+    denied = get_session().post(duplicate, json=request)
+    check(denied.status_code, 404, "anonymous copy cannot write the private destination")
+    forged = {**request, "files": [{**item, "sha256": "a" * 64}]}
+    headers = {"Authorization": "Bearer " + os.environ["HF_TOKEN"]}
+    rejected = get_session().post(duplicate, headers=headers, json=forged)
+    check(rejected.status_code, 400, "copy rejects mismatched content identities")
+
+    api.create_commit(
+        destination,
+        operations=[CommitOperationCopy("weights/model.bin", "weights.bin", src_repo_id=REPO, src_repo_type="model")],
+        commit_message="Copy native weights across repositories",
+    )
+    [copied] = api.get_paths_info(destination, ["weights.bin"])
+    check(copied.lfs.sha256, item["sha256"], "native copy SHA-256")
+    check(copied.xet_hash, item["xetHash"], "native copy preserves Xet identity")
+    path = hf_hub_download(destination, "weights.bin", cache_dir=work / "copy-cache", force_download=True)
+    check(Path(path).read_bytes(), WEIGHTS, "native copy reload")
+    [mixed] = api.get_paths_info(REPO, ["data/a.bin"])
+    (work / "mixed-xet-hash").write_text(mixed.xet_hash)
+    isolated = "alice/isolated-copy"
+    api.create_repo(isolated, private=True)
+    api.create_commit(
+        isolated,
+        operations=[CommitOperationCopy("data/a.bin", "parquet.bin", src_repo_id=REPO, src_repo_type="model")],
+        commit_message="Copy one native file from a shared shard",
+    )
+    [selected] = api.get_paths_info(isolated, ["parquet.bin"])
+    check(selected.xet_hash, mixed.xet_hash, "file identity after isolating shared shard content")
+    path = hf_hub_download(isolated, "parquet.bin", cache_dir=work / "copy-cache", force_download=True)
+    check(Path(path).read_bytes(), SHARD, "selected file reload")
+    private = get_session().post(
+        f"{api.endpoint}/api/models/{destination}/lfs-files/duplicate",
+        json={"target": {"type": "model", "name": REPO}, "files": [{**item, "filename": "weights.bin"}]},
+    )
+    check(private.status_code, 404, "anonymous copy cannot read a private source")
+
+
+
+def shared_seed(api: HfApi, work: Path) -> None:
+    api.create_repo("alice/shared-seed", private=True)
+    api.create_repo("alice/shared-target", private=True)
+    api.upload_file(
+        repo_id="alice/shared-seed",
+        path_in_repo="weights.bin",
+        path_or_fileobj=work / "shared-seed.bin",
+    )
+
+
+def shared_reuse(api: HfApi, work: Path) -> None:
+    repo = "alice/shared-target"
+    source = work / "shared-seed.bin"
+    revised = source.read_bytes() + content(973, MIB)
+    upload = write(work / "shared-revised.bin", revised)
+    api.upload_file(repo_id=repo, path_in_repo="weights.bin", path_or_fileobj=upload)
+    downloaded = hf_hub_download(repo, "weights.bin", force_download=True)
+    check(Path(downloaded).read_bytes(), revised, "shared chunks reload")
+
+
 if __name__ == "__main__":
     phase, work = sys.argv[1], Path(sys.argv[2])
-    phases = {"upload": upload, "reupload": reupload, "lfs": lfs, "download": download}
+    phases = {"upload": upload, "reupload": reupload, "lfs": lfs, "download": download, "copy": copy_native,
+              "shared-seed": shared_seed, "shared-reuse": shared_reuse}
     phases[phase](HfApi(), work)

@@ -545,15 +545,16 @@ async fn organization_owner_name(
     actor: Uuid,
 ) -> app::Result<String> {
     let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
-    if let Some(view) = app::query_output(
-        cells
-            .query::<crate::cells::organization::GetOrganization>(
-                Address::Organization(organization),
-                None,
-                Caller { actor },
-            )
-            .await,
-    )? {
+    let view = cells
+        .query::<crate::cells::organization::GetOrganization>(
+            Address::Organization(organization),
+            None,
+            Caller { actor },
+        )
+        .await
+        .map_err(super::organizations::read_error)?
+        .output;
+    if let Some(view) = view {
         return Ok(view.organization.handle);
     }
     Ok(crate::catalog::organization_namespace(organization))
