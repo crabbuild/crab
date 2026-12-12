@@ -448,8 +448,10 @@ impl LfsLockManager {
         owner: &str,
     ) -> LockResult<Vec<LockRecord>> {
         let mut conflicts = Vec::new();
-        let mut stream = futures_util::stream::iter(paths.iter().map(|path| async move {
-            let object_path = Path::from(self.lock_path(path));
+        // The CLI pre-push runtime requires a Send future. Own each path
+        // as it enters the bounded stream so the async closure borrows no iterator item.
+        let mut stream = futures_util::stream::iter(paths.iter().cloned().map(|path| async move {
+            let object_path = Path::from(self.lock_path(&path));
             match self.store.get_with_etag(&object_path).await {
                 Ok((body, _)) => {
                     let record = decode_record(&object_path, &body)?;
