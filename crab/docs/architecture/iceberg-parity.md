@@ -27,8 +27,9 @@ nothing about reading the corresponding data files.
 - **Publish invalid deletes.** Run the `crab-server` library test
   `iceberg::tests::preview::v3_vectors_and_time_travel_are_scoped_to_each_snapshot`.
   It uploads through S3, commits through REST, rejects an absent target and a
-  duplicate across manifests, then checks the Git head, schema-only change,
-  deleted positions and unavailable snapshot response.
+  duplicate across manifests, corrupt payloads and invalid row allocations,
+  then checks the Git head, schema-only change, deleted positions, unavailable
+  snapshot response and idempotent restore.
 - **Exercise the browser.** Run `npm run test:browser -- iceberg-tables.e2e.ts`
   from `packages/ui`. The fixtures use real Parquet and DuckDB-WASM with mocked
   HTTP responses. Check the full-width snapshot ID, deleted rows, missing
@@ -52,35 +53,34 @@ record the revision, actual engine versions, provider and skipped cases.
 | Area | Current boundary | Required proof to expand it |
 | --- | --- | --- |
 | Creation and upgrade | V2 by default, v3 on request. Spark upgrades v2, folds a prior position delete into a new vector and reads the earlier snapshot. DuckDB checks the upgraded rows. | Upgrade tables carrying equality deletes, evolved partitions, tags and staged snapshots. Race the upgrade with a v2 writer. Reject downgrade and stale publication without moving the Git head. |
-| [Deletion vectors](https://iceberg.apache.org/spec/#deletion-vectors) | Publication checks target, declared range and one vector per live file per snapshot across manifests. Browser reads check partition, sequence, checksum, cardinality and positions within preview limits. | Enforce applicability and payload integrity before publication. Cover shared Puffin files, bad offsets, mismatched partition specs, stale sequence, corrupt bytes, invalid positions and replacement of earlier deletes. Distinguish inherited position deletes from new v3 writes. |
-| [Row lineage](https://iceberg.apache.org/spec/#row-lineage) | The metadata builder checks snapshot ranges against the next row ID. Spark replaces a vector after repeated deletes, checks old rows, then verifies stable IDs and update sequences through MERGE. DuckDB reads the result. | Reconcile manifest and file inheritance with snapshot allocations. Verify unchanged, updated, inserted and deleted IDs under both write modes, compaction, concurrent retries and rollback. |
-| Defaults and schema evolution | Spark reads initial defaults, DuckDB inserts with write defaults. The browser projects by field ID and distinguishes missing fields from stored nulls. Spark 4.0.3 has limitations on defaulted SQL writes. | Validate default types and immutability, required fields, nested lists/maps/structs, promotions and field ID reuse against Java. Test omitted values separately from explicit nulls. |
-| V3 logical types | Spark writes and reads variant. The suite includes DuckDB and Trino nanosecond values. Java and PyIceberg parse additional schema types including geometry, geography and unknown. | Round-trip real values across writers and readers, including time zones, precision, spatial reference systems and null-only unknown fields. Record unsupported combinations explicitly. |
+| [Deletion vectors](https://iceberg.apache.org/spec/#deletion-vectors) | Publication checks target, uniqueness, partition, sequence, range, checksum, bitmap cardinality and positions against declared row counts. | Cross-check physical record counts and shared Puffin files. Exercise malformed vectors through every promotion path. Distinguish inherited position deletes from new v3 writes. |
+| [Row lineage](https://iceberg.apache.org/spec/#row-lineage) | Publication bounds inherited and explicit file ranges against snapshot allocations and rejects overlap. Spark checks stable row IDs and update sequences through MERGE and partitioned rewrites. | Verify row-level physical IDs against file declarations. Verify unchanged, updated, inserted and deleted IDs under both write modes, compaction, concurrent retries and rollback. |
+| Defaults and schema evolution | Spark reads initial defaults, DuckDB inserts with write defaults. Spark rewrites and aggregates nested structs, arrays, maps and decimals. The browser projects by field ID and distinguishes missing fields from stored nulls. Spark 4.0.3 has limitations on defaulted SQL writes. | Validate default types and immutability, required fields, nested lists/maps/structs, promotions and field ID reuse against Java. Test omitted values separately from explicit nulls. |
+| V3 logical types | Spark writes and reads variant. The suite includes DuckDB and Trino nanosecond values. Java and PyIceberg parse geometry, geography and unknown. The Java scan fixture checks geometry and geography as Avro WKB bytes. The pinned generic writer rejects spatial columns. | Round-trip real values across writers and readers, including time zones, precision, spatial reference systems and null-only unknown fields. Record unsupported combinations explicitly. |
 | Encryption | Wrapped key metadata round-trips through Java. The catalog refuses active manifest encryption. | Define key ownership, rotation, revocation and restore. Decrypt and validate under bounded resources before publication and GC. Prove inaccessible keys fail safely on every replica. |
 | Layouts and statistics | Spark exercises partition evolution. The server verifies referenced statistics objects and sizes. Browser SQL and native compaction require compatible Parquet. | Test evolved transforms, sort orders, partition statistics and column bounds under nulls, NaNs and truncation. Qualify Avro and ORC data separately from the Avro manifest reader. |
 
 ## P0 — Protect published results and scale publication
 
-1. **Unify delete validation.** Extend the shared publication check in
-   `crates/crab-server/src/iceberg/dependencies.rs`. Decode each immutable
-   manifest once and evaluate it in each owning snapshot. Carry inherited
-   sequence numbers and spec IDs from the manifest list. Validate vector
-   ranges against physical records without assuming the preview's 100,000-row
-   bound applies to production data. Drive malformed fixtures through REST,
-   registration, Git push and PR merge. Verify unchanged heads, readable
-   prior rows and no success receipt on rejection.
-2. **Make validation proportional to the change.** A commit currently walks
-   retained lists and manifests and issues up to 16 concurrent object HEADs.
-   It caps distinct manifests and referenced files at 100,000 each. Persist
-   verified immutable dependencies scoped by repository, table, object
-   identity and validation version. Recheck membership per snapshot and
-   invalidate on GC or restore. Compare incremental results with a full walk
-   after every injected crash, including missing objects. A cache hit alone
-   cannot establish that an object still exists.
+1. **Validate physical data.** The publication observer in
+   `crates/crab-server/src/iceberg/dependencies.rs` decodes each distinct
+   manifest once per table and evaluates deletes separately in each owning
+   snapshot. Validate the actual row counts and lineage in files independently
+   of the writer's manifest. Drive malformed fixtures through registration,
+   Git push and PR merge as well as REST. Check prior rows and Git heads.
+2. **Scale to long histories.** A persistent, disposable per-server index
+   reuses parsed summaries across commits. It still fetches source bytes.
+   Larger inventories use streaming LIST instead of individual HEADs. The
+   server bounds distinct manifests, live file references and retained v3
+   data and vector entries at 100,000 each. Measure GET, HEAD and LIST
+   counts for sparse updates, restored tables and long histories. Before
+   skipping reads, bind each entry to immutable provider identity and compare
+   with a full walk after GC, replacement and crash recovery.
 3. **Prove recovery and retention together.** Reuse the
    [two-replica fixture](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs).
    It covers owner loss around publication, branch review, pinned reads and
-   restore. Add concurrent maintenance, interrupted multipart completion,
+   restore. The RustFS compaction test races two claims and checks one
+   history entry plus tagged rows. Add interrupted multipart completion,
    replay after failover and GC racing a long scan. Require exactly one commit
    for a replayed key, no partial transaction, identical old tag results and
    zero reachable objects collected. Run separate S3, GCS and Azure jobs
@@ -90,13 +90,13 @@ record the revision, actual engine versions, provider and skipped cases.
 
 | Deliverable | Current constraint | Acceptance test |
 | --- | --- | --- |
-| Delete-aware v3 compaction | Daily branch policy. Native v2 compaction combines one compatible, unsorted, unpartitioned Parquet group up to 128 files and 128 MiB. | Rewrite one partition at a time with bounded memory, apply applicable deletes, preserve lineage and sort guarantees, publish conditionally, then compare old tag and new rows in independent engines. Include 512 MB targets, cancellation, conflicting writes and owner loss. |
+| Delete-aware v3 compaction | The [Spark job](iceberg-tables.md#spark-operator-jobs) supports sorted and bin-packed partitioned rewrites with 64–512 MiB targets. Scheduled native v2 compaction combines one compatible, unsorted, unpartitioned Parquet group up to 128 files and 128 MiB. | Integrate the operator job with scheduled policy and durable ownership. Compare old tag and new rows in independent engines. Include 512 MB targets, cancellation, conflicting writes and owner loss. |
 | Fair scheduling and cost visibility | A poll considers eight repositories with two running concurrently. Runs have a 120-second budget, 256-table and 256-namespace limits and 20 recent results. | Persist resumable per-table progress, expose backlog and skipped reasons, allow retry and cancellation. A large repository must not starve small ones. Report files, bytes, requests, retained bytes by root and failures per run. |
-| Query planning | Preview requires the entire snapshot within 64 manifests, 64 files, 16 MiB stored, 32 MiB expanded, 128 columns and 100,000 rows. SQL returns up to 1,000 rows. | Keep preview bounded. Add snapshot-pinned REST scan planning with projection, partition and statistics pruning, residual filters, delete association, paged tasks and cancellation. Compare every pruned result with a full scan through partition evolution. |
-| Managed SQL | DuckDB-WASM runs locally on flat boolean, numeric and string fields. Position/equality delete files and complex schemas require external engines. | Offer an isolated engine for joins, aggregations, nested types, decimal/time values, views and historical reads. Enforce per-identity quotas, statement deadlines, cancellation and result expiry. Show bytes scanned, elapsed time, resolved revision and an engine handoff for unsupported queries. |
-| Governance | SigV4 and short-lived table credentials use repository permissions. DuckDB and Trino fixtures disable credential vending. | Exercise expiry, refresh, revocation and simultaneous identities in real engines. Add workload identity and audit reads, changes and maintenance. Resolve direct object access before promising row filters or column masking. |
+| Query planning | The Spark fixture checks snapshot-pinned partition pruning. Browser preview requires the entire snapshot within 64 manifests, 64 files, 16 MiB stored, 32 MiB expanded, 128 columns and 100,000 rows. SQL returns up to 1,000 rows. | Keep preview bounded. Add snapshot-pinned REST scan planning with projection, partition and statistics pruning, residual filters, delete association, paged tasks and cancellation. Compare every pruned result with a full scan through partition evolution. |
+| Managed SQL | Operators can submit SQL to Spark. DuckDB-WASM runs locally on flat boolean, numeric and string fields. Position/equality delete files and complex schemas require external engines. | Offer an isolated engine for joins, aggregations, nested types, decimal/time values, views and historical reads. Enforce per-identity quotas, statement deadlines, cancellation and result expiry. Show bytes scanned, elapsed time, resolved revision and an engine handoff for unsupported queries. |
+| Governance | SigV4 and short-lived table credentials use repository permissions. The gate renews a grant and tests sibling isolation. Structured request logs cover admitted catalog operations. DuckDB and Trino fixtures disable credential vending. | Exercise expiry, refresh, revocation and simultaneous identities in real engines. Add workload identity, durable auditing and direct file read attribution. Resolve direct object access before promising row filters or column masking. |
 | Catalog and migration | Paged catalogs, SQL views and registration are available. Registration requires managed storage. CTAS imports one snapshot into a new history. | Test cross-engine view dialects, long listings under concurrent changes and resumable migration of full histories including deletes, refs and statistics. Verify a manifest-by-manifest inventory before cutover. |
-| Git and table UX | The browser pins history links to a commit and lists 50 recent snapshots. Conflicting edits to the same pointer need resolution. | Add searchable, paged history and named refs, snapshot comparison, file and delete counts, policy dry runs and restore by a reviewed commit. Show the exact ref retaining storage. Qualify safe append replay independently from destructive changes. |
+| Git and table UX | The browser pins history links to a commit, lists 50 recent snapshots, compares totals, estimates referenced storage cost and restores a branch snapshot. Conflicting edits to the same pointer need resolution. | Add searchable history, named refs, policy dry runs and an explicit review flow for restores. Show the exact ref retaining storage. Qualify safe append replay independently from destructive changes. |
 
 ## P2 — Broaden integration after correctness
 

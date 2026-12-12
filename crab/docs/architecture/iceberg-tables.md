@@ -62,6 +62,14 @@ What runs:
   table pointers. The browser submits the displayed commit as a precondition
   and retries recover through the native publication receipt. A table pointer
   in a pull request shows schema and snapshot changes between its two revisions.
+  Select a retained snapshot to compare writer-reported file counts, physical
+  records, delete counts and bytes against the current snapshot. Missing
+  totals remain unknown. Enter a monthly USD rate per GiB for an estimate
+  covering that snapshot alone. Shared files, history, requests and storage
+  tiers affect actual charges. Writers on a branch can confirm a restore
+  to move the Iceberg main ref in a new Git commit. The schema, named refs,
+  retention policy and next row ID survive. The displayed branch head is
+  required and a retry with the same request ID recovers the original result.
   **Rows and SQL** opens the current snapshot with the current schema by default.
   Select one of the 50 recent snapshot IDs to pin the Git commit and query
   that snapshot with its recorded schema. Both the table detail and rows
@@ -93,9 +101,10 @@ What runs:
 Not yet:
 
 - Branch turns hold within the owning server process only.
-- Compaction for partitioned, sorted, delete-bearing or v3 tables.
+- Scheduled native rewrites of partitioned, sorted, delete-bearing or v3
+  tables. Use the [Spark operator job](#spark-operator-jobs) for these.
 - History retention windows, administrative purge and incremental GC indexing.
-- Maintenance metrics and audit events.
+- Durable request auditing and maintenance cost attribution.
 - Full v3 engine qualification, encrypted manifest publication, OAuth2, and
   the S3 Tables control plane.
 
@@ -105,6 +114,52 @@ PyIceberg against a running server. The architecture CI job runs the pinned
 Spark, PyIceberg, DuckDB, and Trino suite against two Crab processes backed by
 RustFS. GCS and Azure each need their own provider run before they can be
 qualified for tables.
+
+## Spark operator jobs
+
+Submit [iceberg_jobs.py](../../../crates/crab-server/deploy/iceberg_jobs.py)
+from a trusted operator environment with Spark 4.0.3 and both Iceberg
+1.11.0 jars (`iceberg-spark-runtime-4.0_2.13` and `iceberg-aws-bundle`).
+Give the isolated driver and executors access to the Crab account's S3
+credentials using the AWS SDK credential chain. Keep secrets out of command
+arguments. The server and S3 origins must be reachable from the cluster.
+
+```sh
+spark-submit --jars "$ICEBERG_JARS" crates/crab-server/deploy/iceberg_jobs.py \
+  --server "$CRAB_ORIGIN" --storage "$CRAB_S3" --warehouse team/private/dev \
+  compact analytics.sales --sort id --target-mib 256
+
+spark-submit --jars "$ICEBERG_JARS" crates/crab-server/deploy/iceberg_jobs.py \
+  --server "$CRAB_ORIGIN" --storage "$CRAB_S3" --warehouse team/private/dev \
+  sql report.sql --explain
+```
+
+The [rewrite procedure](https://iceberg.apache.org/docs/latest/spark-procedures/#rewrite_data_files)
+groups files by partition and applies deletes through Iceberg. Specify
+`--sort` repeatedly for ascending top-level keys or omit it for bin packing.
+The 64–512 MiB target defaults to 512 MiB. Actual files may be smaller.
+Use `--rewrite-all` to include files already within size thresholds. Partial
+progress is disabled. On a conflict, inspect the new snapshot before retrying.
+
+Use fully qualified names such as `crab.analytics.sales` in one trusted SQL
+statement. Omit `--explain` to execute and display up to 1,000 rows. The
+operator controls Spark resources and cancellation. SQL executes with the
+operator's privileges and can change data. Never route untrusted browser SQL
+to this entry point. For large scans review Iceberg's
+[planning options](https://iceberg.apache.org/docs/latest/configuration/)
+and compare selected file counts with an unfiltered scan at the same snapshot.
+The engine gate exercises a one-partition selection across 34 files, a
+delete-bearing rewrite with stable row identity and a nested decimal join.
+For spatial values the gate uses [Iceberg's Avro mapping](https://iceberg.apache.org/spec/#avro)
+to check geometry and geography WKB bytes through Java file planning.
+Spark SQL support for these types and spatial predicate evaluation remain open.
+
+Admitted catalog mutations, maintenance, credential issuance, REST table loads
+and browser previews emit structured `crab_server::iceberg::audit` events.
+These carry the repository, operation, result and, where available, a
+repository-scoped actor digest and table UUID. A successful request can be
+a replay. Use Git history to count publications. These operational logs
+exclude direct S3 reads and requests denied before admission.
 
 ## Decisions
 
@@ -546,8 +601,22 @@ supplies access to referenced tables.
   Deleted manifest entries do not add files to a snapshot's reachability.
   Each v3 deletion vector must target a live data file in the same snapshot.
   Two live vectors cannot target the same file there, even across manifests.
-  Successive snapshots can replace a vector. Publication checks declared
-  byte ranges. The browser also decodes and checks the selected vector bytes.
+  Successive snapshots can replace a vector. Publication checks its partition
+  spec and tuple, inherited sequence, byte range, checksum, bitmap ordering,
+  cardinality and positions against the target's declared record count.
+  A vector is limited to 32 MiB. Lineage snapshots must allocate space for
+  inherited rows, with non-overlapping file and manifest ranges. These
+  checks do not scan the physical row ID columns or reconcile Parquet
+  footers against every manifest entry.
+- **Dependency index.** The receive observer reads each distinct manifest
+  once per table validation. A disposable SQLite index in the server Cell
+  data directory caches decoded summaries by source digest, parser version
+  and inheritance context. The index has a 64 MiB page budget and a 4 MiB
+  entry limit. A missing, corrupt or busy index causes a fresh parse.
+  The server still reads the source bytes and evaluates membership in each
+  snapshot. With 32 or more live objects a fresh table-prefix listing checks
+  sizes and presence. Smaller inventories use at most 16 concurrent HEADs.
+  Neither GC nor recovery relies on this local index.
 - **`remove-snapshots`** from a client is accepted. It edits metadata and
   deletes no file.
 - **Formats.** Tables default to v2. Clients can create v3 tables or upgrade

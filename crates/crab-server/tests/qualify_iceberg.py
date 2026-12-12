@@ -5,10 +5,12 @@ import hashlib
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -104,13 +106,9 @@ def large_objects(location):
 def spark_gate(root):
     from pyspark.sql import SparkSession
 
-    options = {
-        "type": "rest", "uri": f"{SERVER}/api/iceberg", "warehouse": WAREHOUSE + "dev",
-        "rest.auth.type": "sigv4", "rest.auth.sigv4.delegate-auth-type": "none",
-        "rest.signing-name": "execute-api", "rest.signing-region": "us-east-1",
-        "io-impl": "org.apache.iceberg.aws.s3.S3FileIO",
-        "client.region": "us-east-1", "s3.endpoint": S3, "s3.path-style-access": "true",
-    }
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
+    import iceberg_jobs
+
     builder = (
         SparkSession.builder.master("local[2]").appName("Crab Iceberg qualification")
         .config("spark.ui.enabled", "false")
@@ -120,15 +118,11 @@ def spark_gate(root):
         .config("spark.local.dir", str(root / "spark"))
         .config("spark.sql.warehouse.dir", str(root / "warehouse"))
         .config("spark.jars", os.environ["CRAB_ICEBERG_JARS"])
-        .config("spark.sql.extensions", "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions")
-        .config("spark.sql.catalog.crab", "org.apache.iceberg.spark.SparkCatalog")
         .config("spark.sql.catalog.source", "org.apache.iceberg.spark.SparkCatalog")
         .config("spark.sql.catalog.source.type", "hadoop")
         .config("spark.sql.catalog.source.warehouse", str(root / "source"))
     )
-    for name, value in options.items():
-        builder = builder.config(f"spark.sql.catalog.crab.{name}", value)
-    spark = builder.getOrCreate()
+    spark = iceberg_jobs.configure(builder, SERVER, WAREHOUSE + "dev", S3).getOrCreate()
     spark.sparkContext.setLogLevel("ERROR")
     try:
         assert spark.sql("SELECT count(*) FROM crab.qualification.events").first()[0] == 4
@@ -168,9 +162,138 @@ def spark_gate(root):
         assert_ids(catalog("dev").load_table("qualification.compacted"), range(4))
         print("Spark compacted four Iceberg data files and preserved the pre-compaction snapshot", flush=True)
         spark_v3(spark)
+        spark_partitioned_rewrite(spark, iceberg_jobs)
+        spark_scan_planning(spark)
+        spark_spatial_avro(spark)
+        refresh_gate()
     finally:
         spark.stop()
     print("Spark staged create, all v2 DELETE types, time travel, evolution, MERGE and overwrite passed", flush=True)
+
+
+def spark_partitioned_rewrite(spark, jobs):
+    from decimal import Decimal
+
+    table = "crab.qualification.v3_sales"
+    spark.sql(f"""CREATE TABLE {table} (
+        id BIGINT, dept INT, amount DECIMAL(14,2),
+        profile STRUCT<name: STRING,tags: ARRAY<STRING>>, props MAP<STRING,INT>)
+        USING iceberg PARTITIONED BY (dept)
+        TBLPROPERTIES ('format-version'='3','write.delete.mode'='merge-on-read',
+                       'read.data-planning-mode'='distributed','read.delete-planning-mode'='distributed')""")
+    for start in (0, 8):
+        spark.sql(f"""INSERT INTO {table}
+            SELECT id, CAST(id % 2 AS INT), CAST(id + 0.25 AS DECIMAL(14,2)),
+            named_struct('name', concat('user', id), 'tags', array('sale')), map('weight', 2)
+            FROM range({start}, {start+8})""")
+    spark.sql(f"DELETE FROM {table} WHERE id = 3")
+    assert spark.sql(f"SELECT count(*) FROM {table}.files WHERE content = 1").first()[0] > 0
+    before = catalog("dev").load_table("qualification.v3_sales").current_snapshot().snapshot_id
+    columns = "id, dept, amount, profile, props, _row_id, _last_updated_sequence_number"
+
+    def contents(revision):
+        return spark.sql(f"SELECT {columns} FROM {table} {revision} ORDER BY id").collect()
+
+    original = contents("")
+    assert [row.id for row in original] == [i for i in range(16) if i != 3]
+    result = jobs.compact(spark, "qualification.v3_sales", 64, ["id"], rewrite_all=True)
+    assert result.rewritten_data_files_count >= 4 and result.added_data_files_count >= 2
+    assert contents("") == original == contents(f"VERSION AS OF {before}")
+    assert spark.sql(f"SELECT count(*) FROM {table}.files WHERE content = 1").first()[0] == 0
+    query = spark.sql(f"""SELECT s.dept, sum(s.amount * s.props['weight']) AS subtotal
+        FROM {table} s JOIN crab.qualification.events e ON e.id = s.id
+        WHERE s.dept = 0 AND s.profile.tags[0] = 'sale' GROUP BY s.dept""")
+    assert query.collect() == [(0, Decimal("5.00"))]
+    print("Spark v3 partitioned sorted rewrite, lineage, nested decimal join and aggregate passed", flush=True)
+
+
+def spark_scan_planning(spark):
+    table = "crab.qualification.v3_partitions"
+    # Exceed the small-table HEAD budget and republish the same manifest.
+    spark.sql(f"""CREATE TABLE {table} USING iceberg PARTITIONED BY (dept)
+        TBLPROPERTIES ('format-version'='3', 'read.data-planning-mode'='distributed')
+        AS SELECT id, CAST(id AS INT) AS dept FROM range(34)""")
+    spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('qualification'='validated')")
+    iceberg = spark._jvm.org.apache.iceberg
+    source = iceberg.spark.Spark3Util.loadIcebergTable(spark._jsparkSession, table)
+    snapshot = source.currentSnapshot().snapshotId()
+    scan = source.newScan().useSnapshot(snapshot)
+
+    def planned_files(plan):
+        tasks = plan.planFiles()
+        try:
+            iterator = tasks.iterator()
+            files = set()
+            while iterator.hasNext():
+                files.add(iterator.next().file().location())
+            return files
+        finally:
+            tasks.close()
+
+    selected = planned_files(scan.filter(iceberg.expressions.Expressions.equal("dept", 17)))
+    full = planned_files(scan)
+    assert len(full) == 34 and len(selected) == 1 and selected < full
+    rows = spark.sql(f"SELECT id, _file FROM {table} VERSION AS OF {snapshot} WHERE dept = 17")
+    assert [tuple(row) for row in rows.collect()] == [(17, next(iter(selected)))]
+    print("Spark pinned partition scan selected one of 34 files", flush=True)
+
+
+def spark_spatial_avro(spark):
+    # The pinned Spark SQL planner and Java generic writer do not support
+    # spatial types. Use the spec's WKB encoding and Iceberg Java's file API.
+    fields = (("shape", "geometry"), ("point", "geography"))
+    created = catalog_http("namespaces/qualification/tables", {
+        "name": "v3_spatial", "properties": {"format-version": "3"},
+        "schema": {"type": "struct", "schema-id": 0, "fields": [
+            {"id": i, "name": name, "type": kind, "required": False}
+            for i, (name, kind) in enumerate(fields, 1)
+        ]},
+    })
+    created.raise_for_status()
+    iceberg = spark._jvm.org.apache.iceberg
+    catalog = spark._jsparkSession.sessionState().catalogManager().catalog("crab").icebergCatalog()
+    table = catalog.loadTable(iceberg.catalog.TableIdentifier.parse("qualification.v3_spatial"))
+    avro = spark._jvm.org.apache.avro
+    buffer = spark._jvm.java.nio.ByteBuffer
+    points = {"shape": struct.pack("<BIdd", 1, 1, 12.125, 48.5),
+              "point": struct.pack("<BIdd", 1, 1, -123.10, 49.25)}
+    schema = avro.Schema.Parser().parse(json.dumps({
+        "type": "record", "name": "spatial", "fields": [
+            {"name": name, "field-id": table.schema().findField(name).fieldId(),
+             "type": ["null", "bytes"], "default": None} for name in points
+        ],
+    }))
+    row = avro.generic.GenericData.Record(schema)
+    for name, point in points.items():
+        row.put(name, buffer.wrap(point))
+    output = table.io().newOutputFile(table.locationProvider().newDataLocation("points.avro"))
+    writer = avro.file.DataFileWriter(avro.generic.GenericDatumWriter(schema))
+    writer.create(schema, output.create())
+    try:
+        writer.append(row)
+    finally:
+        writer.close()
+    data = (iceberg.DataFiles.builder(table.spec()).withInputFile(output.toInputFile())
+            .withFormat("avro").withRecordCount(1).build())
+    table.newAppend().appendFile(data).commit()
+    table.refresh()
+    tasks = table.newScan().planFiles()
+    try:
+        iterator = tasks.iterator()
+        path = iterator.next().file().location()
+        assert not iterator.hasNext()
+    finally:
+        tasks.close()
+    stream = table.io().newInputFile(path).newStream()
+    reader = avro.file.DataFileStream(stream, avro.generic.GenericDatumReader())
+    try:
+        row = reader.next()
+        for name, point in points.items():
+            assert row.get(name).equals(buffer.wrap(point))
+        assert not reader.hasNext()
+    finally:
+        reader.close()
+    print("Iceberg Java scan and Avro geometry and geography WKB round trip passed", flush=True)
 
 
 def spark_v3_changes(spark):
@@ -261,7 +384,7 @@ def spark_v3(spark):
         "id": loaded.metadata.last_column_id + 1, "name": "event", "type": "string",
         "required": False, "initial-default": "previous", "write-default": "new",
     })
-    updated = commit_http("namespaces/qualification/tables/v3_events", {"updates": [
+    updated = catalog_http("namespaces/qualification/tables/v3_events", {"updates": [
         {"action": "add-schema", "schema": schema},
         {"action": "set-current-schema", "schema-id": -1},
     ]})
@@ -272,7 +395,7 @@ def spark_v3(spark):
     ]
     assert updated.json()["metadata"]["schemas"][-1]["fields"][-1]["write-default"] == "new"
     route = "namespaces/qualification/tables/v3_events"
-    wrapped = commit_http(route, {"updates": [{
+    wrapped = catalog_http(route, {"updates": [{
         "action": "add-encryption-key",
         "encryption-key": {"key-id": "qualification-key", "encrypted-key-metadata": "Zml4dHVyZQ=="},
     }]})
@@ -283,12 +406,12 @@ def spark_v3(spark):
     assert metadata.encryptionKeys().get(0).keyId() == "qualification-key"
     spark.catalog.refreshTable(table)
     assert spark.sql(f"SELECT count(*) FROM {table}").first()[0] == 5
-    removed = commit_http(route, {"updates": [{
+    removed = catalog_http(route, {"updates": [{
         "action": "remove-encryption-key", "key-id": "qualification-key",
     }]})
     assert removed.ok and not removed.json()["metadata"].get("encryption-keys"), removed.text
     types = ("timestamp_ns", "timestamptz_ns", "unknown", "geometry", "geography")
-    created = commit_http("namespaces/qualification/tables", {
+    created = catalog_http("namespaces/qualification/tables", {
         "name": "v3_types", "properties": {"format-version": "3"},
         "schema": {"type": "struct", "schema-id": 0, "fields": [
             {"id": index, "name": f"field_{index}", "type": data_type, "required": False}
@@ -387,15 +510,15 @@ def equality_fixture(tables):
             {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": snapshot},
         ],
     }
-    missing = commit_http(route, commit)
+    missing = catalog_http(route, commit)
     assert missing.status_code == 400 and delete_path in missing.text, missing.text
     assert tables.load_table("qualification.equality").current_snapshot().snapshot_id == previous.snapshot_id
     with table.io.new_output(delete_path).create() as file:
         file.write(delete)
-    commit_http(route, commit).raise_for_status()
+    catalog_http(route, commit).raise_for_status()
 
     statistics_path = f"{location}/metadata/missing.puffin"
-    missing = commit_http(route, {"requirements": [], "updates": [{
+    missing = catalog_http(route, {"requirements": [], "updates": [{
         "action": "set-statistics", "statistics": {"snapshot-id": snapshot,
             "statistics-path": statistics_path, "file-size-in-bytes": 64,
             "file-footer-size-in-bytes": 32, "blob-metadata": []},
@@ -403,7 +526,7 @@ def equality_fixture(tables):
     assert missing.status_code == 400 and statistics_path in missing.text, missing.text
 
 
-def commit_http(path, payload):
+def catalog_http(path, payload=None):
     from botocore.auth import SigV4Auth
     from botocore.awsrequest import AWSRequest
     from botocore.credentials import Credentials
@@ -415,8 +538,40 @@ def commit_http(path, payload):
     config = signed("GET", f"{SERVER}/api/iceberg/v1/config?warehouse=team%2Fprivate%2Fdev")
     config.raise_for_status()
     prefix = config.json()["overrides"]["prefix"]
-    response = signed("POST", f"{SERVER}/api/iceberg/v1/{prefix}/{path}", json.dumps(payload).encode())
-    return response
+    url = f"{SERVER}/api/iceberg/v1/{prefix}/{path}"
+    if payload is None:
+        return signed("GET", url)
+    return signed("POST", url, json.dumps(payload).encode())
+
+
+def refresh_gate():
+    identifier = "qualification.v3_sales"
+    table = catalog("dev").load_table(identifier)
+    own = urlsplit(table.metadata_location)
+    other = urlsplit(catalog("dev").load_table("qualification.v3_events").metadata_location)
+    previous = None
+    for _ in range(2):
+        response = catalog_http("namespaces/qualification/tables/v3_sales/credentials")
+        response.raise_for_status()
+        assert "no-store" in response.headers["Cache-Control"]
+        grant, = response.json()["storage-credentials"]
+        assert grant["prefix"] == table.location().rstrip("/") + "/"
+        config = grant["config"]
+        assert time.time() < int(config["s3.session-token-expires-at-ms"]) / 1000 <= time.time() + 901
+        assert previous != config["s3.access-key-id"]
+        previous = config["s3.access-key-id"]
+        with closing(boto3.client("s3", endpoint_url=S3, region_name="us-east-1",
+                          aws_access_key_id=previous, aws_secret_access_key=config["s3.secret-access-key"],
+                          aws_session_token=config["s3.session-token"],
+                          config=Config(s3={"addressing_style": "path"}))) as client:
+            assert client.head_object(Bucket=own.netloc, Key=own.path.lstrip("/"))["ContentLength"] > 0
+            try:
+                client.head_object(Bucket=other.netloc, Key=other.path.lstrip("/"))
+            except ClientError as error:
+                assert error.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+            else:
+                raise AssertionError("A refreshed table credential could read another table")
+    print("Table credential renewal and table scope passed", flush=True)
 
 
 def transaction_gate(tables):
@@ -433,10 +588,10 @@ def transaction_gate(tables):
     left = change("first_tx", first.metadata.table_uuid)
     right = change("second_tx", first.metadata.table_uuid)
     route = "transactions/commit"
-    assert commit_http(route, {"table-changes": [left, right]}).status_code == 409
+    assert catalog_http(route, {"table-changes": [left, right]}).status_code == 409
     assert "qualification" not in tables.load_table("qualification.first_tx").properties
     right = change("second_tx", second.metadata.table_uuid)
-    commit_http(route, {"table-changes": [left, right]}).raise_for_status()
+    catalog_http(route, {"table-changes": [left, right]}).raise_for_status()
     for identifier in ("qualification.first_tx", "qualification.second_tx"):
         assert tables.load_table(identifier).properties["qualification"] == "published"
     print("Two-table transaction publishes all changes or none", flush=True)
@@ -467,6 +622,9 @@ def duckdb_gate():
         assert db.execute("SELECT id, event FROM crab.qualification.v3_events ORDER BY id").fetchall() == [
             (id, "previous") for id in (0, 2, 3, 4, 5)
         ]
+        assert db.execute("""
+            SELECT id FROM crab.qualification.v3_sales ORDER BY id
+        """).fetchall() == [(i,) for i in range(16) if i != 3]
         db.execute("""
             CREATE TABLE crab.qualification.duckdb_v3_writes WITH ('format-version' = 3) AS
             SELECT TIMESTAMP_NS '2026-05-20 12:00:00.123456789' AS recorded
@@ -587,7 +745,7 @@ def main():
     first = table.current_snapshot().snapshot_id
     stale = tables.load_table("qualification.events")
     table.append(rows(2))
-    refused = commit_http("namespaces/qualification/tables/events", {
+    refused = catalog_http("namespaces/qualification/tables/events", {
         "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": first}],
         "updates": [{"action": "set-properties", "updates": {"stale": "must not publish"}}],
     })
