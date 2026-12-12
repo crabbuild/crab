@@ -95,6 +95,10 @@ pub(super) async fn list(
         app::actor(&principal)?;
     }
     let address = selection.owner.as_deref().zip(selection.name.as_deref());
+    let huggingface_endpoint = address
+        .and(server.huggingface.as_ref())
+        .and_then(|hub| hub.url.as_ref())
+        .map(|url| url.as_str().trim_end_matches('/'));
     let mut matches = visible(&server, &principal, address, selection.organization).await?;
     if matches.is_empty()
         && selection.organization.is_none()
@@ -159,6 +163,9 @@ pub(super) async fn list(
             "created_at_ms": repository.created_at_ms,
             "metadata_updated_at_ms": metadata_updated_at_ms,
         });
+        if let Some(endpoint) = huggingface_endpoint {
+            view["huggingface_endpoint"] = json!(endpoint);
+        }
         if let Some(organization) = repository.owning_organization() {
             view["organization_id"] = json!(organization);
         }
