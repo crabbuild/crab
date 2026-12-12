@@ -35,6 +35,7 @@ use tracing::Instrument as _;
 use super::{
     Caller, Hub, HubError,
     hub::{self, Stored},
+    pulls,
     staging::{Prepared, Rebuilt, Upload, Uploads},
 };
 use crate::{
@@ -209,12 +210,14 @@ pub(super) async fn commit(
     headers: HeaderMap,
     request: Request,
 ) -> Result<Json<Value>, HubError> {
-    if hub::flag(query.create_pr.as_deref()) {
+    let create_pr = hub::flag(query.create_pr.as_deref());
+    if create_pr && revision.starts_with("refs/pr/") {
         return Err(HubError::bad_request(
-            "This server does not open pull requests from Hub commits",
+            "A new pull request must target a branch",
         ));
     }
     let (repository, writer) = hub.writer(&principal, &kind, &owner, &name).await?;
+    let revision = pulls::branch(&hub, &repository, &revision).await?;
     crate::api::branch_ref(&revision).map_err(|_| HubError::revision_not_found())?;
     let (permit, body) = hub
         .server
@@ -225,7 +228,7 @@ pub(super) async fn commit(
     // and its capacity reservation alive until that publication finishes.
     let base = hub.base(&headers);
     let server = Arc::clone(&hub.server);
-    let commit = server
+    let (commit, pull) = server
         .receives
         .spawn(
             async move {
@@ -260,22 +263,41 @@ pub(super) async fn commit(
                         "The publishing credential is no longer active",
                     ));
                 }
-                let commit = publish(
+                let proposal = create_pr.then(pulls::Proposal::new);
+                let (commit, base) = publish(
                     &hub,
                     &repository,
-                    writer,
-                    &revision,
+                    writer.clone(),
+                    PublishTarget {
+                        revision: &revision,
+                        proposal: proposal.as_ref(),
+                    },
                     &header,
                     &operations,
                     &uploads,
                 )
                 .await?;
                 if uploads.has_native_content() {
-                    hub.dedup.refresh(&hub.server, repository);
+                    hub.dedup.refresh(&hub.server, Arc::clone(&repository));
                 } else {
                     hub.dedup.invalidate(&repository);
                 }
-                Ok::<_, HubError>(commit)
+                let pull = match (proposal, base) {
+                    (Some(proposal), Some((name, tip))) => Some(
+                        proposal
+                            .open(
+                                &hub,
+                                &repository,
+                                writer,
+                                (&name, tip),
+                                commit,
+                                (&header.summary, &header.description),
+                            )
+                            .await?,
+                    ),
+                    _ => None,
+                };
+                Ok::<_, HubError>((commit, pull))
             }
             .in_current_span(),
         )
@@ -289,8 +311,13 @@ pub(super) async fn commit(
     Ok(Json(json!({
         "commitUrl": format!("{base}/{prefix}{owner}/{name}/commit/{commit}"),
         "commitOid": commit.to_string(),
-        "pullRequestUrl": Value::Null,
+        "pullRequestUrl": pull.map(|number| format!("{base}/{prefix}{owner}/{name}/discussions/{number}")),
     })))
+}
+
+struct PublishTarget<'a> {
+    revision: &'a str,
+    proposal: Option<&'a pulls::Proposal>,
 }
 
 /// Publishes the commit, rebuilding it on the new head when another writer
@@ -299,11 +326,12 @@ async fn publish(
     hub: &Hub,
     repository: &Repository,
     writer: crate::auth::Principal,
-    revision: &str,
+    target: PublishTarget<'_>,
     header: &Header,
     operations: &[Operation],
     uploads: &Uploads,
-) -> Result<ObjectId, HubError> {
+) -> Result<(ObjectId, Option<(String, ObjectId)>), HubError> {
+    let revision = target.revision;
     let actor = crate::app::actor(&writer)
         .map_err(|error| HubError::from_response(&error.into_response()))?;
     let key = (
@@ -328,6 +356,14 @@ async fn publish(
         let alias = hub::default_branch_alias(repository, &git, revision);
         let branch = alias.as_deref().unwrap_or(&reference);
         let head = git.refs().find(branch).map(|reference| reference.target);
+        let pull_base = if target.proposal.is_some() {
+            Some((
+                branch.to_owned(),
+                head.ok_or_else(HubError::revision_not_found)?,
+            ))
+        } else {
+            None
+        };
         // Only an empty repository gains a branch by committing to it.
         if head.is_none()
             && (!git.refs().entries.is_empty()
@@ -375,7 +411,10 @@ async fn publish(
             built = commit.build(prepared.as_ref()).await?;
         }
         let Some((commit, objects)) = built.commit else {
-            return head.ok_or_else(|| HubError::bad_request("The commit changes nothing"));
+            return head
+                .filter(|_| pull_base.is_none())
+                .map(|head| (head, None))
+                .ok_or_else(|| HubError::bad_request("The commit changes nothing"));
         };
         // LFS bytes exist before the pointer that names them publishes.
         for sha256 in &built.lfs {
@@ -386,8 +425,11 @@ async fn publish(
             }
         }
         let update = crab_git::receive_plan::RefUpdate {
-            name: branch.to_owned(),
-            old: head,
+            name: target
+                .proposal
+                .map_or(branch, |proposal| &proposal.reference)
+                .to_owned(),
+            old: if pull_base.is_some() { None } else { head },
             new: Some(commit),
         };
         let content = prepared
@@ -437,7 +479,7 @@ async fn publish(
                     );
                 }
                 super::dedup::remember_files(&hub.server, repository.id, &pointers).await;
-                return Ok(commit);
+                return Ok((commit, pull_base));
             }
             // Native publication rejects a held ref lease before checking its
             // predecessor. Retry against the current tip once the holder can

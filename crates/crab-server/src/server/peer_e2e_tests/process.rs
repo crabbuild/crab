@@ -49,7 +49,18 @@ impl ProcessFixture {
         let bucket = required("CRAB_HTTP_CELL_TEST_BUCKET");
         let prefix = required("CRAB_HTTP_CELL_TEST_PREFIX");
         let endpoint = url::Url::parse(storage_endpoint).unwrap();
-        assert!(endpoint.host_str() == Some("127.0.0.1") && endpoint.scheme() == "http");
+        let loopback = endpoint.host_str() == Some("127.0.0.1") && endpoint.scheme() == "http";
+        let hub_backend = scenario == "huggingface"
+            && endpoint.scheme() == "https"
+            && endpoint.host_str().is_some()
+            && endpoint.username().is_empty()
+            && endpoint.password().is_none()
+            && endpoint.query().is_none()
+            && endpoint.fragment().is_none();
+        assert!(
+            loopback || hub_backend,
+            "expected loopback RustFS or a credential-free HTTPS Hub test endpoint"
+        );
         assert!(!prefix.trim_matches('/').is_empty());
         let storage = format!("s3://{bucket}/{prefix}/{scenario}-{}", Uuid::now_v7());
         let local = tempfile::tempdir_in(binary.parent().unwrap()).unwrap();

@@ -113,6 +113,20 @@ branch or a selected revision. A commit with `parent_commit` fails with `412`
 when the branch has moved. Without it, a commit that loses a race to another
 writer is rebuilt on the new head and retried.
 
+Preupload applies the root `.gitignore` from the selected revision. Rules
+supplied with the request, including a root `.gitignore` in the same upload,
+take precedence.
+
+The client can delete a branch, change repository visibility, and rename or
+move a repository. These operations use Crab's native repository policies.
+A move to a different owner requires the caller to be able to accept the
+transfer in the destination. Organization repository deletion requires the
+`delete_repo` token scope as well as the native deletion permission.
+
+`create_pr=True` publishes to a new review branch and opens a native pull
+request against the selected base branch. The returned `pr_revision`
+resolves the open pull request's branch for reads and subsequent commits.
+
 ### Upload staging
 
 Uploaded xorbs and shards wait under
@@ -162,28 +176,34 @@ publish native Git ref edits, so repository write rules still apply. Supplying
 
 `CommitOperationCopy` sends regular file bytes in the commit. It can also
 copy a native Xet file with a verified Hub identity using only its SHA-256
-and Xet hash. For a cross-repository copy the source and destination must
-share a content store. The caller needs source read access and destination
+and Xet hash. Both repositories must share a content store. The caller
+needs source read access and destination
 write access. The server records the copy for the issuing credential and
 checks source access again at commit. Native publication verifies the
-existing objects and publishes the destination pointer. Crab rebuilds just
-the selected file when its source shard includes data from another file.
+existing objects and publishes the destination pointer. Crab rebuilds the
+selected file when the source shard includes data from another file.
 
 A same-repository Git LFS copy reuses its verified local LFS object.
 Classic Git LFS objects lack the Xet identity required by the pinned
-client for cross-repository copies. Native files without a recorded SHA-256
-still use the inline copy path and its commit-body limit.
+client for cross-repository copies. Convert the selected files with
+`crab lfs convert --from lfs --to xet <pattern>`, review the staged changes,
+and publish the conversion as a new revision before copying from it. The
+converter checks the source LFS SHA-256 before it stages native content.
+
+For native files published outside the Hub, an authenticated `paths-info`
+request can fill missing identities from the authorized, pinned revision.
+Crab streams and verifies the content, computes its SHA-256, and saves
+the identity to Cellar. A single request can backfill up to 8 GiB in 60 seconds.
+Files outside the budget still use the inline copy path and its body limit.
 
 ## Know what is not served
 
 Crab answers these with `404` or `400`:
 
-- Pull requests: `create_pr=True` and `create_discussion`.
-- Deleting repositories or branches and repository settings.
+- Discussion API operations such as `create_discussion`, and Hub revisions
+  for fork pull requests and closed pull requests.
+- Personal repository deletion and gated repository settings.
 - Discussions, likes, Spaces runtime, inference, and collections.
-- Cross-repository Xet deduplication.
-
-`.gitignore` files do not filter uploads.
 
 ## Capacity and diagnoses
 
@@ -206,6 +226,10 @@ Requests already admitted can finish with data they already read.
 The Hub returns `X-Request-Id` and carries it through peer forwarding.
 Debug logs record the operation, response status, elapsed time, and commit
 rebuild and preparation times. They omit the request path and signed query.
+The Xet reconstruction event also records logical bytes, object-store
+requests, listings, and bytes read from staged objects and reconstructed
+xorbs. Compare requests and bytes per logical GiB across workloads. The
+event excludes catalog operations and native publication.
 When the embedded Cellar stops unexpectedly, the process error includes
 its recorded outcome, such as the fence reason or a component failure.
 The management metrics `crab_server_hub_write_memory_capacity_bytes`
@@ -313,3 +337,23 @@ Run the Architecture Gates workflow with `hub_large` enabled for both the
 warm and abrupt-stop runs under a 4 GiB Linux cgroup limit per server.
 The workflow saves the stock-client and HTTPS results as separate logs
 alongside its native process evidence.
+
+The large modes also exercise parallel `hf upload` folders with 256 small
+files and an Xet payload. Both runs resume from durable Xet staging before
+the first payload commit. One retains its preupload cache and the other
+starts with an empty cache. The client verifies the payload digest and
+checks that repeating the upload leaves the head unchanged.
+
+Use the deployed storage configuration to establish release evidence. To
+test against an S3-compatible service, set `AWS_ENDPOINT_URL_S3` to its
+HTTPS endpoint and supply the existing bucket and prefix settings for an
+isolated writable namespace. The fixture creates a new child prefix for
+each run and uses the configured provider credential chain.
+
+The initial fixture targets are at least 100 warm probes/s and at most 250 ms
+warm p99, a first successful probe within 30 seconds of owner loss, and
+recovered probe throughput of at least 70% of the warm run with p99 below
+500 ms. The resumption target is zero additional Xet payload bytes for an
+unchanged, fully committed folder. Report retransmitted bytes separately
+for uploads interrupted before commit. These are targets to verify, not
+throughput claims for a production backend.

@@ -3253,6 +3253,7 @@ dependencies = [
  "gix-diff",
  "gix-glob",
  "gix-hash",
+ "gix-ignore",
  "gix-merge",
  "gix-object",
  "hmac 0.12.1",

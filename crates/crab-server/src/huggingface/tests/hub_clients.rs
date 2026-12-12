@@ -196,6 +196,7 @@ async fn hub_clients_upload_download_and_deduplicate_through_crab() {
     phase("copy", work.path(), &listener.endpoint, &token).await;
     let [xorbs_after, shards_after, _, _] = cas.snapshot();
     assert_eq!((xorbs_after, shards_after), (xorbs_before, shards_before));
+    phase("pull-request", work.path(), &listener.endpoint, &token).await;
     let hash = std::fs::read_to_string(work.path().join("mixed-xet-hash")).unwrap();
     let source = copy_catalog(&h, "model", &hash).await;
     let selected = copy_catalog(&h, "isolated-copy", &hash).await;

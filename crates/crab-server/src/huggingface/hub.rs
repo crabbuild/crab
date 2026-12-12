@@ -5,7 +5,7 @@
 //! and a Crab file from its Xet artifacts. Crab files also name their Xet
 //! hash, so clients with `hf_xet` download them over the Xet CAS protocol.
 
-use std::ops::Range;
+use std::{ops::Range, time::Duration};
 
 use axum::{
     Json,
@@ -23,6 +23,7 @@ use futures_util::{StreamExt as _, TryStreamExt as _};
 use gix_hash::ObjectId;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use tokio_util::sync::DropGuard;
 
 use super::{Caller, Hub, HubError};
@@ -32,8 +33,8 @@ use crate::{
         read_admission,
         revalidation::shared_cause,
     },
-    auth::Principal,
-    cells::{Address, directory::IdentityKey},
+    auth::{Principal, personal_tokens::Scope},
+    cells::{Address, directory::IdentityKey, xet_index::FileIdentity},
     repository::Repository,
 };
 
@@ -43,6 +44,9 @@ const PAGE_ENTRIES: usize = 1000;
 const DESCRIBE_CONCURRENCY: usize = 16;
 /// Children read per directory page.
 const DIRECTORY_PAGE: usize = 5000;
+// A metadata request can backfill one large file or a bounded set of shards.
+const IDENTITY_BACKFILL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const IDENTITY_BACKFILL_TIME: Duration = Duration::from_secs(60);
 
 /// How a file's content is stored.
 pub(super) enum Stored {
@@ -355,7 +359,7 @@ async fn info(
     let _admission =
         read_admission::acquire_metadata(&hub.server).map_err(|_| HubError::unavailable())?;
     let (repository, reader) = hub.admit(principal, kind, owner, name).await?;
-    let revision = revision(requested.unwrap_or("main"))?;
+    let revision = super::pulls::revision(hub, &repository, requested.unwrap_or("main")).await?;
     let blobs = flag(query.blobs.as_deref());
     let pinned = hub.pin(&repository, OperationKind::Repository).await?;
     let revision = pinned.hub_revision(&repository, revision);
@@ -502,7 +506,7 @@ async fn list(
     let _admission =
         read_admission::acquire_metadata(&hub.server).map_err(|_| HubError::unavailable())?;
     let (repository, _) = hub.admit(principal, &kind, &owner, &name).await?;
-    let revision = revision(&revision_name)?;
+    let revision = super::pulls::revision(hub, &repository, &revision_name).await?;
     let folder = GitPath::new(Bytes::from(path.trim_matches('/').to_owned()))
         .map_err(|_| HubError::entry_not_found())?;
     let recursive = flag(query.recursive.as_deref());
@@ -604,10 +608,10 @@ pub(super) async fn paths_info(
     Path((kind, owner, name, revision_name)): Path<(String, String, String, String)>,
     body: Bytes,
 ) -> Result<Json<Value>, HubError> {
-    let _admission =
+    let admission =
         read_admission::acquire_metadata(&hub.server).map_err(|_| HubError::unavailable())?;
-    let (repository, _) = hub.admit(&principal, &kind, &owner, &name).await?;
-    let revision = revision(&revision_name)?;
+    let (repository, reader) = hub.admit(&principal, &kind, &owner, &name).await?;
+    let revision = super::pulls::revision(&hub, &repository, &revision_name).await?;
     let mut paths = Vec::new();
     for (key, value) in url::form_urlencoded::parse(&body) {
         if key == "paths" {
@@ -646,7 +650,7 @@ pub(super) async fn paths_info(
                     if let Some(file) = describe(&snapshot, &path, &pinned.operation).await? {
                         let copy = match file.stored {
                             Stored::Crab { hash, pointer_size } => {
-                                Some((hash, file.size, pointer_size))
+                                Some((hash, file.size, pointer_size, path))
                             }
                             _ => None,
                         };
@@ -656,21 +660,46 @@ pub(super) async fn paths_info(
                 EntryKind::Symlink | EntryKind::Submodule => {}
             }
         }
-        Ok(items)
+        Ok((snapshot.commit_oid(), items))
     }
     .await;
-    let items = pinned
+    let (commit, items) = pinned
         .operation
         .finish(read)
         .await
         .map_err(HubError::read)?;
     let hashes = items
         .iter()
-        .filter_map(|(_, copy)| copy.map(|(hash, _, _)| hash))
+        .filter_map(|(_, copy)| copy.as_ref().map(|(hash, _, _, _)| *hash))
         .collect();
-    let identities = super::dedup::file_identities(&hub.server, repository.id, hashes).await;
+    let mut identities = super::dedup::file_identities(&hub.server, repository.id, hashes).await;
+    drop(admission);
+    if hub.server.cells().is_some()
+        && reader
+            .personal_token()
+            .is_some_and(|token| token.has(Scope::Repo))
+    {
+        let mut remaining = IDENTITY_BACKFILL_BYTES;
+        let _ = tokio::time::timeout(IDENTITY_BACKFILL_TIME, async {
+            for (_, copy) in &items {
+                let Some((hash, size, _, path)) = copy else { continue };
+                if identities.contains_key(hash) || *size > remaining {
+                    continue;
+                }
+                remaining -= *size;
+                match verify_identity(&hub, &reader, &repository, commit, path, *hash, *size).await {
+                    Ok(identity) => {
+                        identities.insert(*hash, identity);
+                    }
+                    Err(error) => {
+                        tracing::debug!(repository = %repository.id, status = %error.status, "Hub identity backfill failed");
+                    }
+                }
+            }
+        }).await;
+    }
     let items = items.into_iter().map(|(mut item, copy)| {
-        if let Some((hash, size, pointer_size)) = copy
+        if let Some((hash, size, pointer_size, _)) = copy
             && let Some(verified) = identities.get(&hash).filter(|item| item.size == size)
         {
             item["lfs"] = json!({"oid": hex(&verified.sha256), "size": size, "pointerSize": pointer_size});
@@ -678,6 +707,54 @@ pub(super) async fn paths_info(
         item
     }).collect();
     Ok(Json(Value::Array(items)))
+}
+
+async fn verify_identity(
+    hub: &Hub,
+    reader: &Principal,
+    repository: &Repository,
+    commit: ObjectId,
+    path: &GitPath,
+    hash: [u8; 32],
+    size: u64,
+) -> Result<FileIdentity, HubError> {
+    let response = artifact_content::stored_content(
+        &hub.server,
+        reader,
+        repository,
+        StoredKind::Crab,
+        &Revision::Commit(commit),
+        path,
+        artifact_content::ContentRequest::immediate(Method::GET, &HeaderMap::new()),
+    )
+    .await
+    .map_err(|error| HubError::from_response(&error.into_response()))?;
+    if response.status() != StatusCode::OK {
+        return Err(HubError::from_response(&response));
+    }
+    let mut body = response.into_body().into_data_stream();
+    let mut remaining = size;
+    let mut digest = Sha256::new();
+    while let Some(bytes) = body
+        .try_next()
+        .await
+        .map_err(|_| HubError::internal("The verified file could not be read"))?
+    {
+        remaining = remaining
+            .checked_sub(bytes.len() as u64)
+            .ok_or_else(|| HubError::internal("The verified file has an invalid size"))?;
+        digest.update(&bytes);
+    }
+    if remaining != 0 {
+        return Err(HubError::internal("The verified file is incomplete"));
+    }
+    let identity = FileIdentity {
+        hash,
+        sha256: digest.finalize().into(),
+        size,
+    };
+    super::dedup::remember_identity(&hub.server, repository.id, identity).await?;
+    Ok(identity)
 }
 
 /// A `resolve` URL's repository, revision, and file.
@@ -752,7 +829,7 @@ pub(super) async fn resolve(
     let (repository, reader) = hub
         .admit(&principal, address.kind, &address.owner, &address.name)
         .await?;
-    let revision = revision(&address.revision)?;
+    let revision = super::pulls::revision(&hub, &repository, &address.revision).await?;
     let path =
         GitPath::new(Bytes::from(address.path.clone())).map_err(|_| HubError::entry_not_found())?;
     let pinned = hub.pin(&repository, OperationKind::Content).await?;

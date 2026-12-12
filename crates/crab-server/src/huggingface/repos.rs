@@ -161,7 +161,12 @@ pub(super) async fn create_branch(
     };
     let (repository, writer) = hub.writer(&principal, &kind, &owner, &name).await?;
     let reference = crate::api::branch_ref(&branch).map_err(HubError::bad_request)?;
-    let start = hub::revision(input.starting_point.as_deref().unwrap_or("main"))?;
+    let start = super::pulls::revision(
+        &hub,
+        &repository,
+        input.starting_point.as_deref().unwrap_or("main"),
+    )
+    .await?;
     let pinned = hub.pin(&repository, OperationKind::Repository).await?;
     let exists = pinned.git.refs().find(&reference).is_some();
     let start = pinned.hub_revision(&repository, start);
@@ -196,6 +201,8 @@ pub(super) async fn create_branch(
 #[derive(Deserialize)]
 pub(super) struct Preupload {
     files: Vec<PreuploadFile>,
+    #[serde(rename = "gitIgnore")]
+    git_ignore: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -215,7 +222,7 @@ pub(super) async fn preupload(
     Json(input): Json<Preupload>,
 ) -> Result<Json<Value>, HubError> {
     let (repository, _) = hub.writer(&principal, &kind, &owner, &name).await?;
-    let revision = hub::revision(&requested)?;
+    let revision = super::pulls::revision(&hub, &repository, &requested).await?;
     let pinned = hub.pin(&repository, OperationKind::Repository).await?;
     let revision = pinned.hub_revision(&repository, revision);
     let read = async {
@@ -233,9 +240,25 @@ pub(super) async fn preupload(
             }
             None => gix_attributes::Search::default(),
         };
+        let ignore = root_ignore(
+            snapshot.as_ref(),
+            &pinned.operation,
+            input.git_ignore.as_deref(),
+        )
+        .await?;
         let mut files = Vec::with_capacity(input.files.len());
         for file in &input.files {
-            let held = match (&snapshot, GitPath::new(file.path.clone().into_bytes())) {
+            let path = GitPath::new(file.path.clone().into_bytes());
+            if let Ok(path) = &path
+                && ignored(&ignore, path)
+            {
+                files.push((
+                    json!({"path": file.path, "uploadMode": "regular", "shouldIgnore": true, "oid": null}),
+                    None,
+                ));
+                continue;
+            }
+            let held = match (&snapshot, path) {
                 (Some(snapshot), Ok(path)) => held(snapshot, &path, &pinned.operation).await?,
                 _ => None,
             };
@@ -288,6 +311,52 @@ pub(super) async fn preupload(
         })
         .collect();
     Ok(Json(json!({"files": files})))
+}
+
+async fn root_ignore(
+    snapshot: Option<&RemoteGitSnapshot>,
+    operation: &OperationContext,
+    override_rules: Option<&str>,
+) -> crab_remote_git::Result<gix_ignore::Search> {
+    let mut search = gix_ignore::Search::default();
+    let contents = match (override_rules, snapshot) {
+        (Some(rules), _) => Bytes::copy_from_slice(rules.as_bytes()),
+        (None, Some(snapshot)) => {
+            let path = GitPath::new(b".gitignore".to_vec())?;
+            match snapshot.entry(&path, operation).await? {
+                Some(entry) if entry.kind == EntryKind::Blob => {
+                    snapshot.read_blob(&path, operation).await?.bytes
+                }
+                _ => return Ok(search),
+            }
+        }
+        (None, None) => return Ok(search),
+    };
+    search.add_patterns_buffer(
+        &contents,
+        ".gitignore",
+        None,
+        gix_ignore::search::Ignore::default(),
+    );
+    Ok(search)
+}
+
+fn ignored(search: &gix_ignore::Search, path: &GitPath) -> bool {
+    let path = path.as_bytes();
+    // A child negation cannot override an excluded ancestor in Git.
+    path.iter()
+        .enumerate()
+        .filter_map(|(offset, &byte)| (byte == b'/').then_some((&path[..offset], true)))
+        .chain(std::iter::once((path, false)))
+        .any(|(prefix, directory)| {
+            search
+                .pattern_matching_relative_path(
+                    prefix.into(),
+                    Some(directory),
+                    gix_glob::pattern::Case::Sensitive,
+                )
+                .is_some_and(|matched| !matched.pattern.is_negative())
+        })
 }
 
 async fn attributes(
