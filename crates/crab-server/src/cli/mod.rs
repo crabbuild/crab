@@ -21,6 +21,7 @@ mod repository_upgrade;
 mod security_audit;
 mod setup;
 mod teams;
+mod tenants;
 
 #[derive(Parser)]
 #[command(version, about = "Serve and administer Crab repositories")]
@@ -71,6 +72,11 @@ enum Command {
     StorageProbe,
     /// Check a configured team deployment after bootstrapping its first organization.
     TeamPreflight,
+    /// Bootstrap and administer tenants through private management.
+    Tenants {
+        #[command(subcommand)]
+        command: tenants::Command,
+    },
     /// Inspect or change an account's sign-in and Git access through private management.
     Accounts {
         #[command(subcommand)]
@@ -530,6 +536,7 @@ pub(super) async fn run() -> crab_server::Result<()> {
         Command::Healthcheck { liveness } => healthcheck(&config, liveness).await,
         Command::StorageProbe => crab_server::probe_storage(&config).await,
         Command::TeamPreflight => team_preflight(&config).await,
+        Command::Tenants { command } => tenants::run(&config, command).await,
         Command::Accounts { command } => accounts(&config, command).await,
         Command::Provisioning { command } => provisioning::run(&config, command).await,
         Command::Repository { command } => repository(&config, command).await,

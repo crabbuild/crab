@@ -12,6 +12,7 @@ pub(crate) enum Address {
     Repository(Uuid),
     Directory,
     Organization(Uuid),
+    Tenant(Uuid),
     Catalog(super::catalog::Partition),
     XetIndex(super::xet_index::Partition),
     PackageRegistryCatalog,
@@ -24,6 +25,7 @@ impl Address {
             Self::Repository(id) => id.to_string(),
             Self::Directory => "directory".into(),
             Self::Organization(id) => id.to_string(),
+            Self::Tenant(id) => id.to_string(),
             Self::Catalog(partition) => partition.to_string(),
             Self::XetIndex(partition) => partition.to_string(),
             Self::PackageRegistryCatalog => "package-registry-catalog".into(),
@@ -36,6 +38,7 @@ impl Address {
             Self::Repository(_) => super::repository::CLASS,
             Self::Directory => super::directory::CLASS,
             Self::Organization(_) => super::organization::CLASS,
+            Self::Tenant(_) => super::tenant::CLASS,
             Self::Catalog(_) => super::catalog::CLASS,
             Self::XetIndex(_) => super::xet_index::CLASS,
             Self::PackageRegistryCatalog => super::package_registry_catalog::CLASS,
@@ -48,6 +51,7 @@ impl Address {
             Self::Repository(_) => super::repository::NAMESPACE,
             Self::Directory => super::directory::NAMESPACE,
             Self::Organization(_) => super::organization::NAMESPACE,
+            Self::Tenant(_) => super::tenant::NAMESPACE,
             Self::Catalog(_) => super::catalog::NAMESPACE,
             Self::XetIndex(_) => super::xet_index::NAMESPACE,
             Self::PackageRegistryCatalog => super::package_registry_catalog::NAMESPACE,
@@ -60,6 +64,7 @@ impl Address {
             Self::Repository(id) => format!("/repositories/{id}"),
             Self::Directory => "/directory".into(),
             Self::Organization(id) => format!("/organizations/{id}"),
+            Self::Tenant(id) => format!("/tenants/{id}"),
             Self::Catalog(partition) => format!("/catalog/{partition}"),
             Self::XetIndex(partition) => format!("/xet-index/{partition}"),
             Self::PackageRegistryCatalog => "/package-registry-catalog".into(),
@@ -85,6 +90,13 @@ impl Address {
                 .ok()
                 .filter(|id| !id.is_nil())
                 .map(Self::Organization)
+                .ok_or(super::Error::Invalid("Cell address is invalid"));
+        }
+        if let Some(id) = path.strip_prefix("/tenants/") {
+            return Uuid::parse_str(id)
+                .ok()
+                .filter(|id| !id.is_nil())
+                .map(Self::Tenant)
                 .ok_or(super::Error::Invalid("Cell address is invalid"));
         }
         if let Some(id) = path.strip_prefix("/package-registries/") {

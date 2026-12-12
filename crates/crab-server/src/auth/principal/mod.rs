@@ -365,6 +365,12 @@ impl Principal {
             Credential::Git(_) | Credential::Deploy { .. } | Credential::Automation(_)
         )
     }
+    pub(super) fn is_service(&self) -> bool {
+        matches!(
+            self.credential,
+            Credential::Deploy { .. } | Credential::Automation(_) | Credential::Import(_)
+        )
+    }
     pub(crate) fn is_anonymous(&self) -> bool {
         matches!(self.credential, Credential::Anonymous)
     }

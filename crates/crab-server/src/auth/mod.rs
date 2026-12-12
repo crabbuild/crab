@@ -14,6 +14,7 @@ pub(crate) mod s3_keys;
 pub(crate) mod scim;
 mod session_state;
 mod state;
+pub(crate) mod tenant_access;
 use session_state::IdentitySessionMarker;
 mod transport;
 pub(crate) use accounts::AccountState;

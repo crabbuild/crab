@@ -27,6 +27,7 @@ mod organizations;
 mod provisioning;
 mod search;
 mod security_audit;
+mod tenants;
 
 fn admit(server: &Server) -> crate::app::Result<tokio::sync::SemaphorePermit<'_>> {
     if server.cancellation.is_cancelled() {
@@ -43,6 +44,7 @@ fn admit(server: &Server) -> crate::app::Result<tokio::sync::SemaphorePermit<'_>
 pub(crate) fn router(server: Arc<Server>, peers: Router) -> Router {
     Router::new()
         .merge(accounts::routes())
+        .merge(tenants::routes())
         .merge(security_audit::routes())
         .merge(search::routes())
         .merge(assignments::routes())
