@@ -450,13 +450,23 @@ async fn concurrent_cold_logins_share_discovery_and_cancelled_initialization_can
         let result = tokio::time::timeout(Duration::from_secs(10), async {
             let server = h.server.clone();
             let first = tokio::spawn(async move {
-                super::login_oidc(server.auth.as_ref().unwrap(), "/".into(), false, false)
-                    .await
-                    .map(|response| response.status())
+                super::login_oidc(
+                    server.auth.as_ref().unwrap(),
+                    super::Destination::Login("/".into()),
+                    false,
+                    false,
+                )
+                .await
+                .map(|response| response.status())
             });
             gate.entered.acquire().await.unwrap().forget();
             let auth = h.server.auth.as_ref().unwrap();
-            let mut waiting = Box::pin(super::login_oidc(auth, "/".into(), false, false));
+            let mut waiting = Box::pin(super::login_oidc(
+                auth,
+                super::Destination::Login("/".into()),
+                false,
+                false,
+            ));
             assert!(futures_util::poll!(waiting.as_mut()).is_pending());
             assert_eq!(auth.admission.available_permits(), 6);
             assert_eq!(h.provider.metadata_requests.load(Ordering::SeqCst), 1);
@@ -537,6 +547,55 @@ async fn callback_requires_fresh_discovery_and_keys_even_with_warm_login_metadat
             true
         );
         unavailable.store(false, Ordering::SeqCst);
+        h.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_qualification_verifies_the_exchange_without_replacing_a_session() {
+    for h in [Harness::new(true).await, Harness::new_github().await] {
+        let session = h.login().await;
+        let before = h.json("/api/session", &session).await;
+        let start = h
+            .http
+            .get(format!("{}/auth/qualify", h.origin))
+            .header(header::COOKIE, &session)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(start.status(), StatusCode::SEE_OTHER);
+        let login = crate::tests::http::cookie_pair(&start, "crab_login");
+        let provider = h
+            .http
+            .get(start.headers()[header::LOCATION].to_str().unwrap())
+            .send()
+            .await
+            .unwrap();
+        let callback = provider.headers()[header::LOCATION].to_str().unwrap();
+        let finish = || {
+            h.http
+                .get(callback)
+                .header(header::COOKIE, format!("{login}; {session}"))
+        };
+        let response = finish().send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .all(|value| value.to_str().unwrap().starts_with("crab_login="))
+        );
+        let result: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(result, json!({"provider":before["mode"],"verified":true}));
+        assert_eq!(
+            finish().send().await.unwrap().status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            h.json("/api/session", &session).await["sign_in_id"],
+            before["sign_in_id"]
+        );
         h.close().await;
     }
 }
