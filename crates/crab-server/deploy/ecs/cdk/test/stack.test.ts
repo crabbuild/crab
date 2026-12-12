@@ -5,6 +5,7 @@ import { App, Stack } from "aws-cdk-lib";
 import { Match, Template } from "aws-cdk-lib/assertions";
 import { generatePeerIdentity } from "../src/initialize";
 import { crabLoginBranding } from "../src/login-branding";
+import { parseDeployment } from "../src/settings";
 import { CrabServerStack } from "../src/stack";
 
 const digest = `sha256:${"a".repeat(64)}`;
@@ -74,7 +75,12 @@ test("synthesizes HTTPS, scoped storage, and Cognito for a serial Fargate servic
   template.hasResource("AWS::SecretsManager::Secret", { DeletionPolicy: "Retain" });
   template.hasResource("AWS::Cognito::UserPool", {
     DeletionPolicy: "Retain",
-    Properties: { UserPoolTier: "ESSENTIALS", AdminCreateUserConfig: { AllowAdminCreateUserOnly: true } },
+    Properties: {
+      UserPoolTier: "ESSENTIALS",
+      AdminCreateUserConfig: { AllowAdminCreateUserOnly: true },
+      EmailConfiguration: Match.absent(),
+      LambdaConfig: Match.absent(),
+    },
   });
   template.hasResourceProperties("AWS::Cognito::UserPoolDomain", { ManagedLoginVersion: 2 });
   const [client] = Object.keys(template.findResources("AWS::Cognito::UserPoolClient"));
@@ -173,6 +179,34 @@ const organization = {
 };
 const secretPrefix = "arn:aws:secretsmanager:us-west-2:123456789012:secret:";
 const clientSecret = { arn: `${secretPrefix}crab-identity-a1b2c3` };
+
+test("SES routes Cognito mail through the selected identity and scopes its message trigger to the pool", () => {
+  const fromEmail = "no-reply@fixture-dev.net";
+  for (const verifiedDomain of ["fixture-dev.net", undefined]) {
+    const settings = parseDeployment({ ...fixture, identity: { provider: "cognito", ses: { fromEmail, verifiedDomain } } });
+    const template = Template.fromStack(new CrabServerStack(new App(), "Mail", { env, settings }));
+    const [pool] = Object.keys(template.findResources("AWS::Cognito::UserPool"));
+    template.hasResourceProperties("AWS::Cognito::UserPool", {
+      AdminCreateUserConfig: { AllowAdminCreateUserOnly: true },
+      AutoVerifiedAttributes: ["email"],
+      AccountRecoverySetting: { RecoveryMechanisms: [{ Name: "verified_email", Priority: 1 }] },
+      EmailConfiguration: {
+        EmailSendingAccount: "DEVELOPER",
+        From: `Crab <${fromEmail}>`,
+        SourceArn: { "Fn::Join": ["", [
+          "arn:", { Ref: "AWS::Partition" }, `:ses:${env.region}:${env.account}:identity/${verifiedDomain ?? fromEmail}`,
+        ]] },
+      },
+    });
+    const trigger = template.toJSON().Resources[pool].Properties.LambdaConfig.CustomMessage;
+    template.hasResourceProperties("AWS::Lambda::Permission", {
+      Principal: "cognito-idp.amazonaws.com",
+      Action: "lambda:InvokeFunction",
+      SourceArn: { "Fn::GetAtt": [pool, "Arn"] },
+      FunctionName: trigger,
+    });
+  }
+});
 
 test("GitHub uses the requested origin, secret reference, and first-owner subject", () => {
   const template = Template.fromStack(new CrabServerStack(new App(), "GitHub", {

@@ -21,7 +21,18 @@ interface ProviderSecret {
   kmsKeyArn?: string;
 }
 
-type Identity = { provider: "cognito"; selfSignUpEnabled?: boolean }
+export interface SesSender {
+  fromEmail: string;
+  verifiedDomain?: string;
+}
+
+export interface CognitoIdentity {
+  provider: "cognito";
+  selfSignUpEnabled?: boolean;
+  ses?: SesSender;
+}
+
+type Identity = CognitoIdentity
   | { provider: "github"; clientId: string; clientSecret: ProviderSecret; organization: Organization }
   | {
     provider: "oidc";
@@ -84,6 +95,21 @@ function field(value: unknown, name: string, pattern: RegExp): string {
 
 function optional(value: unknown, name: string, pattern: RegExp) {
   return value === undefined ? undefined : field(value, name, pattern);
+}
+
+function sesSender(value: unknown): SesSender {
+  const ses = record(value, "identity.ses", ["fromEmail", "verifiedDomain"]);
+  const fromEmail = field(ses.fromEmail, "SES sender email", /^[a-zA-Z0-9_+.-]{1,64}@[^@]+$/);
+  const [mailbox, domain] = fromEmail.split("@");
+  if (fromEmail.length > 254 || mailbox.startsWith(".") || mailbox.endsWith(".") || mailbox.includes("..")
+    || !dnsName.test(domain) || reservedDns.test(domain)) {
+    throw new Error("Provide a valid SES sender email with a lowercase domain.");
+  }
+  const verifiedDomain = optional(ses.verifiedDomain, "SES verified domain", dnsName);
+  if (verifiedDomain && verifiedDomain !== domain) {
+    throw new Error("identity.ses.verifiedDomain must match the domain of fromEmail.");
+  }
+  return { fromEmail, verifiedDomain };
 }
 
 function providerSecret(value: unknown, name: string): ProviderSecret {
@@ -153,11 +179,12 @@ export function parseDeployment(input: unknown): Deployment {
   const provider = identityFields?.provider;
   let identity: Identity;
   if (provider === "cognito") {
-    const { selfSignUpEnabled } = record(fields.identity, "identity", ["provider", "selfSignUpEnabled"]);
+    const { selfSignUpEnabled, ses } = record(fields.identity, "identity", ["provider", "selfSignUpEnabled", "ses"]);
     if (selfSignUpEnabled !== undefined && typeof selfSignUpEnabled !== "boolean") {
       throw new Error("identity.selfSignUpEnabled must be a boolean.");
     }
     identity = { provider, selfSignUpEnabled };
+    if (ses !== undefined) identity.ses = sesSender(ses);
   } else if (provider === "github" || provider === "oidc") {
     const keys = ["provider", "clientId", "clientSecret", "organization"];
     if (provider === "oidc") keys.push("issuer", "scimToken");

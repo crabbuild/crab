@@ -95,6 +95,18 @@ async function preflight(settings: Deployment, account: string, region: string) 
       throw new Error("Enable S3 in the regional AWS Backup service opt-in settings.");
     }
   }
+  if (identity.provider === "cognito" && identity.ses) {
+    const { fromEmail, verifiedDomain } = identity.ses;
+    const sender = aws<{ VerifiedForSendingStatus: boolean }>(
+      region, "sesv2", "get-email-identity", "--email-identity", verifiedDomain ?? fromEmail,
+    );
+    if (!sender.VerifiedForSendingStatus) throw new Error("Verify the SES sender in the deployment region before deploying.");
+    const ses = aws<{ SendingEnabled: boolean; ProductionAccessEnabled: boolean }>(region, "sesv2", "get-account");
+    if (!ses.SendingEnabled) throw new Error("SES sending is disabled in the deployment region.");
+    if (!ses.ProductionAccessEnabled) {
+      console.warn("SES is in the sandbox. Verify test recipients or request production access before onboarding users.");
+    }
+  }
   const clientVersion = identity.provider !== "cognito" && identity.clientSecret
     ? checkSecret(identity.clientSecret, account, region) : undefined;
   let scimVersion: string | undefined;

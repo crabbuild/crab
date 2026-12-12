@@ -54,6 +54,18 @@ test("Cognito registration requires an explicit boolean", () => {
   }), /selfSignUpEnabled must be a boolean/);
 });
 
+test("only managed Cognito accepts an SES sender with a matching verified identity", () => {
+  const fromEmail = "no-reply@fixture-dev.net";
+  const sender = { fromEmail, verifiedDomain: "fixture-dev.net" };
+  const parse = (ses: unknown) => parseDeployment({ ...settings, identity: { provider: "cognito", ses } });
+  assert.equal(parse(sender).identity.provider, "cognito");
+  assert.throws(() => parseDeployment({ ...settings, identity: { ...settings.identity, ses: sender } }), /Unknown field/);
+  for (const invalid of [null, {}, { fromEmail: "crab" }, { fromEmail: "Crab <" + fromEmail + ">" },
+    { fromEmail: fromEmail + "\r\nCc: other@fixture-dev.net" }, { fromEmail, verifiedDomain: "other.net" }]) {
+    assert.throws(() => parse(invalid), /SES|identity.ses/);
+  }
+});
+
 test("OIDC discovery verifies the exact issuer and HTTPS endpoints", async ({ mock }) => {
   const metadata = {
     issuer,

@@ -26,8 +26,9 @@ import {
   aws_secretsmanager as secretsmanager,
 } from "aws-cdk-lib";
 import { Construct } from "constructs";
-import { deploymentUrls, privateEcrImage, requireLocalArn, type Deployment } from "./settings";
+import { deploymentUrls, privateEcrImage, requireLocalArn, type CognitoIdentity, type Deployment } from "./settings";
 import { deploymentState } from "./state";
+import { crabEmail } from "./cognito-email";
 import { crabLoginBranding } from "./login-branding";
 import { attachAlbAlarms } from "./alarms";
 
@@ -83,7 +84,7 @@ export class CrabServerStack extends Stack {
         },
       });
     }
-    const managed = identity.provider === "cognito" ? this.addManagedIdentity(urls, identity.selfSignUpEnabled) : undefined;
+    const managed = identity.provider === "cognito" ? this.addManagedIdentity(urls, identity) : undefined;
     const issuer = identity.provider === "github" ? "https://github.com"
       : identity.provider === "oidc" ? identity.issuer : managed!.userPool.userPoolProviderUrl;
     const clientId = identity.provider === "cognito" ? managed!.client.userPoolClientId : identity.clientId;
@@ -309,12 +310,14 @@ ${authConfig.join("\n")}
     new CfnOutput(this, "ServiceName", { value: service.serviceName });
   }
 
-  private addManagedIdentity(urls: ReturnType<typeof deploymentUrls>, selfSignUpEnabled = false) {
+  private addManagedIdentity(urls: ReturnType<typeof deploymentUrls>, { selfSignUpEnabled = false, ses }: CognitoIdentity) {
     const userPool = new cognito.UserPool(this, "Users", {
       featurePlan: cognito.FeaturePlan.ESSENTIALS,
       selfSignUpEnabled,
       signInAliases: { email: true },
       autoVerify: { email: true },
+      // Cognito only accepts custom email responses when the pool uses an SES sender.
+      ...(ses && crabEmail(this, ses)),
       signInCaseSensitive: false,
       accountRecovery: cognito.AccountRecovery.EMAIL_ONLY,
       passwordPolicy: { minLength: 14 },

@@ -65,6 +65,8 @@ tenant consent, and user or group assignment require access to that provider.
   To allow anyone to register with email verification, set
   `identity.selfSignUpEnabled` to `true` on the `cognito` profile. Review
   [managed login costs and rollout](#cognito-managed-login) before deploying.
+  For branded verification and password reset emails, configure
+  [optional SES delivery](#optional-ses-delivery).
 
 ## Supply deployment parameters
 
@@ -173,6 +175,53 @@ If the client already has a style, update it through its owner. Review
 all clients before switching a shared domain. Test email sign-in, password
 recovery, the intended registration policy, and return to a deep link
 in a private browser window before directing users to the new pages.
+
+### Optional SES delivery
+
+Leave `identity.ses` out for evaluation. Cognito keeps its default sender
+and templates, and CDK creates no email Lambda. To use an existing SES
+domain identity in the deployment account and region, replace both
+example values in this `identity` object with your own:
+
+```json
+{
+  "provider": "cognito",
+  "ses": {
+    "fromEmail": "no-reply@example.com",
+    "verifiedDomain": "example.com"
+  }
+}
+```
+
+Set `verifiedDomain` to the exact lowercase domain of `fromEmail`. If
+you verified an individual address instead, omit `verifiedDomain`.
+The sender name is **Crab**. SES delivery leaves registration policy
+unchanged. Enable `identity.selfSignUpEnabled` separately for public signup.
+
+1. [Verify the sender in SES](https://docs.aws.amazon.com/cognito/latest/developerguide/user-pool-email.html)
+   and configure DKIM for domain mail. Request [production access](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html)
+   before onboarding users. In the sandbox, verify test recipients too.
+2. Grant the deployment principal `ses:GetEmailIdentity` and `ses:GetAccount`.
+   Run `npm run deploy -- --config "$CRAB_CONFIG" --region "$AWS_REGION" --preflight-only`.
+   Preflight rejects an unverified identity or disabled sending and warns
+   about sandbox restrictions. CDK does not create SES identities or DNS records for mail.
+3. After deployment, request **Forgot password?** for a test account and
+   complete the reset. In a pool with registration enabled, sign up with a
+   fresh address, resend the code, and complete verification. Check the
+   From address and both subjects, **Verify your email for Crab** and
+   **Reset your Crab password**.
+
+A [custom message trigger](https://docs.aws.amazon.com/cognito/latest/developerguide/user-pool-lambda-custom-message.html)
+formats the HTML. Cognito inserts the code, sends through SES, and validates
+the response. Invitations and MFA keep their Cognito templates. SES and
+Lambda usage can incur charges.
+
+To restore default mail, remove `identity.ses` and redeploy. Do this before
+deleting a stack if you plan to reuse its retained user pool, since the
+stack owns the trigger function. For external OIDC pools including EKS,
+configure the owning identity stack instead. The `crabEmail` helper in
+`src/cognito-email.ts` returns `email` and `lambdaTriggers.customMessage`
+for a CDK `UserPool`. Preserve other triggers when merging those properties.
 
 ## Email and social sign-in on EKS
 
