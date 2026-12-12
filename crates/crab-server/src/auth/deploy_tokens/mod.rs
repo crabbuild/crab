@@ -45,6 +45,21 @@ pub(super) async fn verify(server: &Server, password: &str) -> Result<Option<Pri
     let Some((repository, proof)) = parsed else {
         return Ok(None);
     };
+    let Some(expires_at) = verification(server, repository, proof.clone()).await? else {
+        return Ok(None);
+    };
+    Ok(Some(Principal::deploy(Credential {
+        repository,
+        proof,
+        expires_at,
+    })))
+}
+
+async fn verification(
+    server: &Server,
+    repository: Uuid,
+    proof: stored::Proof,
+) -> Result<Option<u64>> {
     let Some(repo) = server.repositories.by_id(repository) else {
         return Ok(None);
     };
@@ -54,11 +69,28 @@ pub(super) async fn verify(server: &Server, password: &str) -> Result<Option<Pri
         .query::<stored::Verify>(cell.target, None, proof)
         .await
     {
-        Ok(result) => Ok(result
-            .output
-            .map(|expires_at| Principal::deploy(repository, expires_at))),
+        Ok(result) => Ok(result.output),
         Err(crate::cells::Error::NotInitialized | crate::cells::Error::AccessDenied) => Ok(None),
         Err(error) => Err(Error::Cell(error)),
+    }
+}
+
+pub(crate) struct Credential {
+    pub(super) repository: Uuid,
+    proof: stored::Proof,
+    pub(super) expires_at: u64,
+}
+
+impl Credential {
+    pub(crate) async fn authorize(&self, server: &Server, repository: Uuid) -> Result<()> {
+        // Retain the admitted proof so a membership refresh observes revocation
+        // and never adopts a replacement record with a different expiry.
+        if repository != self.repository
+            || verification(server, repository, self.proof.clone()).await? != Some(self.expires_at)
+        {
+            return Err(Error::NotFound);
+        }
+        Ok(())
     }
 }
 
