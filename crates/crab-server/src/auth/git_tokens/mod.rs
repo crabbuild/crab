@@ -38,64 +38,66 @@ impl Authentication {
         server: &Server,
         headers: &HeaderMap,
         git_transport: bool,
-    ) -> Principal {
+    ) -> Result<Principal, AuthError> {
         let Some(header) = headers
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
             .filter(|value| value.len() <= 1024)
         else {
-            return Principal::anonymous();
+            return Ok(Principal::anonymous());
         };
         let Some((scheme, encoded)) = header.split_once(' ') else {
-            return Principal::anonymous();
+            return Ok(Principal::anonymous());
         };
         if !scheme.eq_ignore_ascii_case("Basic") {
-            return Principal::anonymous();
+            return Ok(Principal::anonymous());
         }
         let Ok(decoded) = STANDARD.decode(encoded) else {
-            return Principal::anonymous();
+            return Ok(Principal::anonymous());
         };
         let Some((username, token)) = std::str::from_utf8(&decoded)
             .ok()
             .and_then(|value| value.split_once(':'))
         else {
-            return Principal::anonymous();
+            return Ok(Principal::anonymous());
         };
-        // GitHub clients send their login or `x-access-token` as the username.
-        // A personal token identifies its account itself, so any name works.
         if super::personal_tokens::recognizes(token) {
-            return if git_transport {
+            return Ok(if git_transport {
                 self.verify_personal_token(token)
                     .await
                     .unwrap_or_else(Principal::anonymous)
             } else {
                 Principal::anonymous()
-            };
+            });
         }
         if username != "crab" {
-            return Principal::anonymous();
+            return Ok(Principal::anonymous());
         }
         if super::automation::recognizes(token) {
-            return if git_transport {
+            return Ok(if git_transport {
                 super::automation::verify(server, token)
                     .await
+                    .map_err(|error| AuthError::Authority(Box::new(error)))?
                     .unwrap_or_else(Principal::anonymous)
             } else {
                 Principal::anonymous()
-            };
+            });
         }
         if super::deploy_tokens::recognizes(token) {
-            if git_transport {
-                return super::deploy_tokens::verify(server, token)
+            return Ok(if git_transport {
+                super::deploy_tokens::verify(server, token)
                     .await
-                    .unwrap_or_else(Principal::anonymous);
-            }
-            return Principal::anonymous();
+                    .map_err(|error| AuthError::Authority(Box::new(error)))?
+                    .unwrap_or_else(Principal::anonymous)
+            } else {
+                Principal::anonymous()
+            });
         }
-        self.load_git_token(key(token))
+        Ok(self
+            .load_git_token(key(token))
             .await
             .map(Principal::git)
-            .unwrap_or(Principal::anonymous())
+            .unwrap_or_else(Principal::anonymous))
     }
 
     /// Authenticates a GitHub API request from its `Authorization` header

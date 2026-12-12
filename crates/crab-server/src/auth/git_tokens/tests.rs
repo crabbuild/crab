@@ -25,6 +25,7 @@ async fn principal(h: &Harness, token: &str) -> auth::Principal {
         .unwrap()
         .git_principal(&h.server, &headers, true)
         .await
+        .unwrap()
 }
 
 async fn issue_token(h: &Harness, identity: &str, access: &str) -> String {

@@ -171,7 +171,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     let token_request = integration_request && request.headers().contains_key("authorization");
     let authentication_started = Instant::now();
     let mut bad_credentials = false;
-    let mut catalog_refusal = None;
+    let mut authentication_refusal = None;
     let delegated_request = delegated.is_some();
     let mut principal = if let Some(crate::github::Delegated(principal)) = delegated {
         principal
@@ -183,15 +183,23 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         match crate::iceberg::authenticate(&server, &mut request).await {
             Ok(principal) => principal,
             Err(error) => {
-                catalog_refusal = Some(error.into_response());
+                authentication_refusal = Some(error.into_response());
                 Principal::anonymous()
             }
         }
     } else {
         match &server.auth {
             Some(auth) if git_request || token_request => {
-                auth.git_principal(&server, request.headers(), git_request)
+                match auth
+                    .git_principal(&server, request.headers(), git_request)
                     .await
+                {
+                    Ok(principal) => principal,
+                    Err(error) => {
+                        authentication_refusal = Some(error.into_response());
+                        Principal::anonymous()
+                    }
+                }
             }
             // Only the Authorization header authenticates GitHub API requests.
             Some(auth) if github_request => auth
@@ -308,7 +316,11 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     };
     let mut admitted_public_repository = false;
     let mut resolved_repository_id = None;
-    if !denied && !rejected_mutation && (principal.authenticated() || public_read) {
+    if authentication_refusal.is_none()
+        && !denied
+        && !rejected_mutation
+        && (principal.authenticated() || public_read)
+    {
         let address = params.as_ref().and_then(|params| {
             let owner = params.get("owner")?.as_str();
             let name = params
@@ -464,7 +476,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         principal = principal.scoped_to_repository(requested_repository);
     }
     if !bad_credentials
-        && catalog_refusal.is_none()
+        && authentication_refusal.is_none()
         && !denied
         && !rejected_mutation
         && authorization_error.is_none()
@@ -492,7 +504,8 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
             super::owner::Dispatch::Response(response) => return response,
         }
     }
-    let check_archive = !denied
+    let check_archive = authentication_refusal.is_none()
+        && !denied
         && !rejected_mutation
         && authorization_error.is_none()
         && unsafe_method
@@ -514,7 +527,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     request.extensions_mut().insert(principal.clone());
     let mut response = if bad_credentials {
         crate::github::bad_credentials()
-    } else if let Some(response) = catalog_refusal {
+    } else if let Some(response) = authentication_refusal {
         response
     } else if denied && git_request {
         (

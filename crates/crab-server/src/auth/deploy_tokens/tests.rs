@@ -308,3 +308,63 @@ async fn native_browser_creates_and_revokes_ci_checkout_credentials() {
     drop(browser);
     h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deploy_native_outage_retains_authority_error_instead_of_anonymous_credentials() {
+    use crate::auth::AuthError;
+    use axum::http::{HeaderMap, header};
+    let h = Harness::new(false).await;
+    let alice = h.login().await;
+    let response = h
+        .write(
+            Method::POST,
+            PATH,
+            &alice,
+            json!({"expected_version":0,
+        "edit":{"kind":"create","name":"Outage checkout","days":1}}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let issued: Value = response.json().await.unwrap();
+    let token = issued["token"].as_str().unwrap();
+    let encoded = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        format!("crab:{token}"),
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Basic {encoded}").parse().unwrap(),
+    );
+    let auth = h.server.auth.as_ref().unwrap();
+    let verified = auth.git_principal(&h.server, &headers, true).await.unwrap();
+    assert!(verified.is_deploy());
+    h.server.cells().unwrap().close_admission();
+    let error = match auth.git_principal(&h.server, &headers, true).await {
+        Err(error) => error,
+        Ok(_) => panic!("closed native admission became a credential decision"),
+    };
+    assert!(
+        matches!(error,AuthError::Authority(ref source) if matches!(source.as_ref(),crate::app::Error::Cell(crate::cells::Error::Unavailable)))
+    );
+    let response = h
+        .http
+        .get(format!(
+            "{}/git/team/private.git/info/refs?service=git-upload-pack",
+            h.origin
+        ))
+        .header("Git-Protocol", "version=2")
+        .basic_auth("crab", Some(token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().get(header::WWW_AUTHENTICATE).is_none());
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body,
+        json!({"error":{"code":"membership_unavailable","message":"Repository permissions are temporarily unavailable."}})
+    );
+    assert!(!body.to_string().contains(token));
+    h.close().await;
+}

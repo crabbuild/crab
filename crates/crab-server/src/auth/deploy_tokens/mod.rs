@@ -23,29 +23,43 @@ pub(super) fn recognizes(password: &str) -> bool {
     password.starts_with(PREFIX)
 }
 
-pub(super) async fn verify(server: &Server, password: &str) -> Option<Principal> {
-    let address = password.strip_prefix(PREFIX)?;
-    let (repository, tail) = address.split_once('.')?;
-    let (id, secret) = tail.split_once('.')?;
-    let repository = Uuid::parse_str(repository).ok()?;
-    let id = Uuid::parse_str(id).ok()?;
-    blake3::Hash::from_hex(secret).ok()?;
-    let repo = server.repositories.by_id(repository)?;
-    let cell = app::repository_cell(server, &repo).ok()?;
-    let expires_at = cell
-        .client
-        .query::<stored::Verify>(
-            cell.target,
-            None,
+pub(super) async fn verify(server: &Server, password: &str) -> Result<Option<Principal>> {
+    let parsed = (|| {
+        let address = password.strip_prefix(PREFIX)?;
+        let (repository, tail) = address.split_once('.')?;
+        let (id, secret) = tail.split_once('.')?;
+        let repository = Uuid::parse_str(repository).ok()?;
+        let id = Uuid::parse_str(id).ok()?;
+        blake3::Hash::from_hex(secret).ok()?;
+        if repository.is_nil() || id.is_nil() {
+            return None;
+        }
+        Some((
+            repository,
             stored::Proof {
                 id,
                 digest: key(password),
             },
-        )
+        ))
+    })();
+    let Some((repository, proof)) = parsed else {
+        return Ok(None);
+    };
+    let Some(repo) = server.repositories.by_id(repository) else {
+        return Ok(None);
+    };
+    let cell = app::repository_cell(server, &repo)?;
+    match cell
+        .client
+        .query::<stored::Verify>(cell.target, None, proof)
         .await
-        .ok()?
-        .output?;
-    Some(Principal::deploy(repository, expires_at))
+    {
+        Ok(result) => Ok(result
+            .output
+            .map(|expires_at| Principal::deploy(repository, expires_at))),
+        Err(crate::cells::Error::NotInitialized | crate::cells::Error::AccessDenied) => Ok(None),
+        Err(error) => Err(Error::Cell(error)),
+    }
 }
 
 pub(crate) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
