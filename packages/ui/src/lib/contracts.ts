@@ -215,7 +215,7 @@ export type OrganizationProjectWorkspace = { name: string, can_create: boolean, 
 export type OrganizationProjectPolicy = { version: number, role: ProjectAccessRole, affected_projects: number, scope: string, };
 
 // prettier-ignore
-export type AuditAction = "organization_created" | "automation_changed" | "organization_edited" | "organization_membership" | "organization_invitation" | "rulesets_changed" | "repository_properties_changed" | "issue_types_changed" | "project_changed" | "team_created" | "team_edited" | "team_group_sync" | "team_deleted" | "team_membership" | "team_creation_policy" | "repository_policy_changed" | "project_policy_changed" | "repository_registered" | "repository_access_changed" | "repository_transferred_in" | "repository_transferred_out" | "repository_deleted" | "repository_restored" | "repository_visibility_changed" | "outside_collaborators_removed" | "collaborator_grants_retained";
+export type AuditAction = "organization_created" | "tenant_bound" | "automation_changed" | "organization_edited" | "organization_membership" | "organization_invitation" | "rulesets_changed" | "repository_properties_changed" | "issue_types_changed" | "project_changed" | "team_created" | "team_edited" | "team_group_sync" | "team_deleted" | "team_membership" | "team_creation_policy" | "repository_policy_changed" | "project_policy_changed" | "repository_registered" | "repository_access_changed" | "repository_transferred_in" | "repository_transferred_out" | "repository_deleted" | "repository_restored" | "repository_visibility_changed" | "outside_collaborators_removed" | "collaborator_grants_retained";
 
 // prettier-ignore
 export type AuditRepository = { id: string, name: string, };

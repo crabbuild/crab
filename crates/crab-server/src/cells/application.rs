@@ -811,6 +811,14 @@ pub(crate) fn compiled_with_xet_limit(
     })
     .map_err(Error::sdk)?;
     let registry = registry
+        .cell(tenant::CLASS, |_, _| {
+            Ok(Arc::new(ApplicationCell {
+                class: tenant::CLASS,
+                owner: None,
+                database_budget: None,
+            }))
+        })
+        .map_err(Error::sdk)?
         .cell(organization::CLASS, |_, _| {
             Ok(Arc::new(ApplicationCell {
                 class: organization::CLASS,
