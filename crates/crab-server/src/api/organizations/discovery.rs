@@ -53,11 +53,24 @@ pub(super) async fn list(
     let entries: Vec<_> = stream::iter(candidates.items)
         .map(|candidate: Candidate| {
             let cells = &cells;
+            let server = &server;
+            let principal = &principal;
             async move {
                 if candidate.actor != actor {
                     return Err(Error::CellContract(
                         "Organization candidate has the wrong account",
                     ));
+                }
+                match crate::auth::tenant_access::organization(
+                    server,
+                    principal,
+                    candidate.organization,
+                )
+                .await
+                {
+                    Ok(true) => (),
+                    Ok(false) | Err(Error::NotFound) => return Ok(None),
+                    Err(error) => return Err(error),
                 }
                 let landing = match cells
                     .query::<GetLanding>(

@@ -30,6 +30,7 @@ mod reads;
 pub(crate) mod repositories;
 pub(crate) mod repository_policy;
 pub(crate) mod rulesets;
+pub(crate) mod tenant;
 use teams::repository_access::{
     CodeOwnerTeams, InspectMemberRepositoryRoles, RepositoryTeamNames, RepositoryTeamRoster,
     RepositoryTeamsForActor,
@@ -223,6 +224,9 @@ pub(in crate::cells) fn schedule_alarm(context: &Transaction<'_>) -> Result<()> 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Action {
+    TenantBound {
+        tenant: Uuid,
+    },
     Created,
     MemberConverted {
         member: Uuid,
@@ -592,6 +596,8 @@ pub(in crate::cells) fn authorize(
         ) => {
             return Ok(());
         }
+        (tenant::GetBinding::ID, false) => return Ok(()),
+        (tenant::Bind::ID, true) => true,
         (discovery::GetLanding::ID, false) => return Ok(()),
         // Only trusted catalog recovery finalizes a prepared departure.
         // Self-removal may already have ended the original owner's access.
@@ -786,6 +792,7 @@ pub(in crate::cells) fn dispatch_read(
         teams::MentionMembers::ID => invoke_read::<teams::MentionMembers>(context, input),
         automation::List::ID => invoke_read::<automation::List>(context, input),
         automation::Verify::ID => invoke_read::<automation::Verify>(context, input),
+        tenant::GetBinding::ID => invoke_read::<tenant::GetBinding>(context, input),
         GetOrganization::ID => invoke_read::<GetOrganization>(context, input),
         discovery::GetLanding::ID => invoke_read::<discovery::GetLanding>(context, input),
         ListMembers::ID => invoke_read::<ListMembers>(context, input),
@@ -806,6 +813,7 @@ pub(in crate::cells) fn dispatch_mutation(
     input: Value,
 ) -> Result<MutationResult<Value>> {
     match operation {
+        tenant::Bind::ID => invoke_mutation::<tenant::Bind>(context, input),
         #[cfg(test)]
         dataset_admission::Expire::ID => {
             invoke_mutation::<dataset_admission::Expire>(context, input)

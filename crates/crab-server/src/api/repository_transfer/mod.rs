@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::{
     RepositoryAccess,
     app::{self, Error, Result},
-    auth::Principal,
+    auth::{Principal, tenant_access},
     catalog::{
         CatalogDocument, CatalogError, CatalogRecord, CatalogStore, MembershipActor,
         RepositoryBaseline,
@@ -146,7 +146,11 @@ pub(super) async fn organization_owner(
     server: &Server,
     organization: Uuid,
     actor: &MembershipActor,
+    principal: &Principal,
 ) -> Result<bool> {
+    if !tenant_access::organization(server, principal, organization).await? {
+        return Ok(false);
+    }
     let Some(actor) = access::actor_id(server, key(actor)).await? else {
         return Ok(false);
     };
@@ -174,12 +178,14 @@ async fn source_access(
     server: &Server,
     record: &CatalogRecord,
     actor: &MembershipActor,
+    principal: Option<&Principal>,
 ) -> Result<SourceAccess> {
     management_access(
         server,
         record,
         record.baseline(),
         actor,
+        principal,
         Management::Transfer,
     )
     .await
@@ -196,6 +202,7 @@ pub(super) async fn management_access(
     record: &CatalogRecord,
     baseline: RepositoryBaseline,
     actor: &MembershipActor,
+    principal: Option<&Principal>,
     operation: Management,
 ) -> Result<SourceAccess> {
     let auth = server.auth.as_ref();
@@ -214,6 +221,18 @@ pub(super) async fn management_access(
             .identity()
             .is_some_and(|local| local.issuer == actor.issuer && local.subject == actor.subject);
     let (organization_admin, permitted) = if let Some(organization) = &record.organization {
+        // Transfer acceptance rechecks the original requester, not the
+        // recipient's session. Never borrow the recipient's tenant grant.
+        let allowed = match principal {
+            Some(current) => tenant_access::organization(server, current, organization.id).await?,
+            None => match access::actor_id(server, key(actor)).await? {
+                Some(id) => tenant_access::enrolled(server, organization.id, id).await?,
+                None => false,
+            },
+        };
+        if !allowed {
+            return Ok(SourceAccess::None);
+        }
         let grant = access::organization_grants_for_identity(
             server,
             key(actor),
@@ -265,16 +284,22 @@ pub(super) async fn management_access(
     Ok(SourceAccess::None)
 }
 
-async fn can_receive(server: &Server, target: &Recipient, actor: &MembershipActor) -> Result<bool> {
+async fn can_receive(
+    server: &Server,
+    target: &Recipient,
+    actor: &MembershipActor,
+    principal: &Principal,
+) -> Result<bool> {
     match target {
         Recipient::Account { identity } => Ok(identity == actor),
-        Recipient::Organization { id } => organization_owner(server, *id, actor).await,
+        Recipient::Organization { id } => organization_owner(server, *id, actor, principal).await,
     }
 }
 
 async fn target(
     server: &Server,
     input: Target,
+    principal: &Principal,
     requester: &MembershipActor,
     renaming: bool,
 ) -> Result<(Recipient, String, Option<String>)> {
@@ -306,7 +331,8 @@ async fn target(
             ))
         }
         Target::Organization { id } => {
-            let (handle, name) = destination_organization(server, id, requester, renaming).await?;
+            let (handle, name) =
+                destination_organization(server, id, Some(principal), requester, renaming).await?;
             Ok((Recipient::Organization { id }, name, Some(handle)))
         }
     }
@@ -315,6 +341,7 @@ async fn target(
 async fn destination_organization(
     server: &Server,
     id: Uuid,
+    principal: Option<&Principal>,
     requester: &MembershipActor,
     renaming: bool,
 ) -> Result<(String, String)> {
@@ -332,6 +359,13 @@ async fn destination_organization(
         // return the same error, without disclosing private metadata.
         return Err(denied());
     };
+    let allowed = match principal {
+        Some(current) => tenant_access::organization(server, current, id).await?,
+        None => tenant_access::enrolled(server, id, actor).await?,
+    };
+    if !allowed {
+        return Err(denied());
+    }
     if renaming && view.role != Role::Owner {
         return Err(Error::RepositoryTransferDestinationOwnerRequired);
     }
@@ -366,7 +400,7 @@ async fn current(
     let record = document
         .repository_by_id(repository)
         .ok_or(Error::NotFound)?;
-    let access = source_access(&server, record, &actor).await?;
+    let access = source_access(&server, record, &actor, Some(&principal)).await?;
     if access == SourceAccess::None {
         return Err(Error::NotFound);
     }
@@ -392,7 +426,7 @@ async fn propose(
     let record = document
         .repository_by_id(repository)
         .ok_or(Error::NotFound)?;
-    source_access(&server, record, &requester)
+    source_access(&server, record, &requester, Some(&principal))
         .await?
         .require_transfer()?;
     let source = source_repository(&server, &document, record).await?;
@@ -407,21 +441,21 @@ async fn propose(
     };
     let renaming = input.name != record.name;
     if let Some(id) = destination {
-        destination_organization(server, id, &requester, renaming).await?;
+        destination_organization(server, id, Some(&principal), &requester, renaming).await?;
     }
     let (published, now) = settings::with_transfer_ownership_leases(
         server,
         source,
         destination,
         |cancel| async move {
-            source_access(server, record, &requester)
+            source_access(server, record, &requester, Some(&principal))
                 .await?
                 .require_transfer()?;
             if settings::load_lifecycle(server, source).await?.archived {
                 return Err(Error::Archived);
             }
             let (recipient, recipient_label, destination_handle) =
-                target(server, input.recipient, &requester, renaming).await?;
+                target(server, input.recipient, &principal, &requester, renaming).await?;
             account(&principal)?;
             if cancel.is_cancelled() {
                 return Err(Error::TransferPublication(
@@ -462,9 +496,9 @@ async fn read(
     let actor = account(&principal)?;
     let (_, document) = load(&server).await?;
     let (record, offer) = document.transfer(id).ok_or(Error::NotFound)?;
-    let recipient = can_receive(&server, &offer.recipient, &actor).await?;
+    let recipient = can_receive(&server, &offer.recipient, &actor, &principal).await?;
     let source = offer.state == OfferState::Pending
-        && source_access(&server, record, &actor).await? != SourceAccess::None;
+        && source_access(&server, record, &actor, Some(&principal)).await? != SourceAccess::None;
     if !recipient && !source && actor != offer.requester {
         return Err(Error::NotFound);
     }
@@ -512,9 +546,9 @@ async fn decide(
     let source = matches!(input.decision, Choice::Cancel);
     let permitted = if source {
         // Even under an owners-only transfer policy, administrators can stop an offer.
-        source_access(&server, record, &actor).await? != SourceAccess::None
+        source_access(&server, record, &actor, Some(&principal)).await? != SourceAccess::None
     } else {
-        can_receive(&server, &offer.recipient, &actor).await?
+        can_receive(&server, &offer.recipient, &actor, &principal).await?
     };
     if !permitted {
         return Err(Error::NotFound);
@@ -595,7 +629,7 @@ async fn accept(
         if settings::load_lifecycle(server, source).await?.archived {
             return Err(Error::Archived);
         }
-        if !can_receive(server, &offer.recipient, &actor).await? {
+        if !can_receive(server, &offer.recipient, &actor, principal).await? {
             return Err(Error::PageChanged);
         }
         // The confirmed address names the recipient's username. After a
@@ -606,7 +640,7 @@ async fn accept(
         {
             return Err(Error::PageChanged);
         }
-        match source_access(server, record, &offer.requester).await? {
+        match source_access(server, record, &offer.requester, None).await? {
             SourceAccess::None => return Err(Error::PageChanged),
             SourceAccess::Admin => return Err(Error::RepositoryTransferRestricted),
             SourceAccess::Allowed => {}
@@ -614,7 +648,8 @@ async fn accept(
         let renaming = offer.name != record.name;
         if let Some(destination) = destination {
             let (handle, _) =
-                destination_organization(server, destination, &offer.requester, renaming).await?;
+                destination_organization(server, destination, None, &offer.requester, renaming)
+                    .await?;
             if handle != offer.destination_owner() {
                 return Err(Error::PageChanged);
             }

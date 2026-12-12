@@ -21,6 +21,7 @@ mod repository_upgrade;
 mod security_audit;
 mod setup;
 mod teams;
+mod tenants;
 
 #[derive(Parser)]
 #[command(version, about = "Serve and administer Crab repositories")]
@@ -71,6 +72,11 @@ enum Command {
     StorageProbe,
     /// Check a configured team deployment after bootstrapping its first organization.
     TeamPreflight,
+    /// Bootstrap and administer tenants through private management.
+    Tenants {
+        #[command(subcommand)]
+        command: tenants::Command,
+    },
     /// Inspect or change an account's sign-in and Git access through private management.
     Accounts {
         #[command(subcommand)]
@@ -122,8 +128,26 @@ enum ProvisioningCommand {
     },
 }
 
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct AccountTarget {
+    #[arg(long)]
+    subject: Option<String>,
+    #[arg(long)]
+    account: Option<uuid::Uuid>,
+}
+
 #[derive(Subcommand)]
 enum AccountCommand {
+    /// Inspect direct member mappings, or allocate missing UUIDs for a reviewed page.
+    Members {
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+        #[arg(long, requires = "expected_revision")]
+        prepare_for_issuer: Option<String>,
+    },
     /// Inspect durable PAT/S3 source preparation and state-key binding.
     CredentialStatus,
     /// Convert PAT/S3 sources after stopping old writers and backing up root and keys.
@@ -136,20 +160,20 @@ enum AccountCommand {
     ReconcileSecurityAudit,
     /// Inspect suspension state for a subject from the configured identity provider.
     Status {
-        #[arg(long)]
-        subject: String,
+        #[command(flatten)]
+        target: AccountTarget,
     },
     /// Revoke existing credentials and deny new sign-ins for a subject.
     Suspend {
-        #[arg(long)]
-        subject: String,
+        #[command(flatten)]
+        target: AccountTarget,
         #[arg(long)]
         expected_revision: u64,
     },
     /// Permit a suspended subject to sign in again with new credentials.
     Reactivate {
-        #[arg(long)]
-        subject: String,
+        #[command(flatten)]
+        target: AccountTarget,
         #[arg(long)]
         expected_revision: u64,
     },
@@ -512,6 +536,7 @@ pub(super) async fn run() -> crab_server::Result<()> {
         Command::Healthcheck { liveness } => healthcheck(&config, liveness).await,
         Command::StorageProbe => crab_server::probe_storage(&config).await,
         Command::TeamPreflight => team_preflight(&config).await,
+        Command::Tenants { command } => tenants::run(&config, command).await,
         Command::Accounts { command } => accounts(&config, command).await,
         Command::Provisioning { command } => provisioning::run(&config, command).await,
         Command::Repository { command } => repository(&config, command).await,
@@ -839,23 +864,31 @@ async fn accounts(
             );
             return Ok(());
         }
-        AccountCommand::Status { subject } => (
+        AccountCommand::Members {
+            offset,
+            expected_revision,
+            prepare_for_issuer,
+        } => (
+            "/internal/accounts/members",
+            serde_json::json!({ "offset":offset, "expected_revision":expected_revision, "prepare_for_issuer":prepare_for_issuer }),
+        ),
+        AccountCommand::Status { target } => (
             "/internal/accounts/status",
-            serde_json::json!({"subject": subject}),
+            serde_json::json!({"subject": target.subject,"account":target.account}),
         ),
         AccountCommand::Suspend {
-            subject,
+            target,
             expected_revision,
         } => (
             "/internal/accounts/state",
-            serde_json::json!({"subject": subject, "expected_revision": expected_revision, "suspended": true}),
+            serde_json::json!({"subject": target.subject,"account":target.account, "expected_revision": expected_revision, "suspended": true}),
         ),
         AccountCommand::Reactivate {
-            subject,
+            target,
             expected_revision,
         } => (
             "/internal/accounts/state",
-            serde_json::json!({"subject": subject, "expected_revision": expected_revision, "suspended": false}),
+            serde_json::json!({"subject": target.subject,"account":target.account, "expected_revision": expected_revision, "suspended": false}),
         ),
     };
     let response = management_request(config, reqwest::Method::POST, path, Some(&input)).await?;
