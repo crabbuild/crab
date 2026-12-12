@@ -14,6 +14,41 @@ use crate::tests::{
 mod aws;
 
 #[tokio::test(flavor = "multi_thread")]
+async fn access_requires_the_signing_secret_to_still_match_the_live_key() {
+    use s3s::auth::{Credentials, S3Auth};
+
+    let h = Harness::with_ci_key("s3-request-key").await;
+    let cookie = h.login().await;
+    let key = create_key(&h, &cookie, "read").await;
+    let keys = super::SharedKeys(h.server.clone());
+    let signed = Credentials {
+        secret_key: keys.get_secret_key(&key.id).await.unwrap(),
+        access_key: key.id.clone(),
+    };
+    assert!(keys.account_principal(&signed).await.is_ok());
+    let other = create_key(&h, &cookie, "write").await;
+    let mismatched = Credentials {
+        secret_key: signed.secret_key.clone(),
+        access_key: other.id,
+    };
+    assert!(matches!(keys.account_principal(&mismatched).await,
+        Err(error) if error.code() == &s3s::S3ErrorCode::AccessDenied));
+
+    h.write(
+        Method::DELETE,
+        &format!("/api/s3-access-keys/{}", key.id),
+        &cookie,
+        json!({}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    assert!(matches!(keys.account_principal(&signed).await,
+        Err(error) if error.code() == &s3s::S3ErrorCode::InvalidAccessKeyId));
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn access_keys_sign_for_their_account_until_revoked() {
     let h = Harness::with_ci_key("s3").await;
     let alice = h.login().await;

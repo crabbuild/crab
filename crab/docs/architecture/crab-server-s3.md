@@ -133,9 +133,10 @@ secret per key, issued to an account.
   secret is 40 hexadecimal digits.
 - **Grants:** a key acts as its account with individual, organization, and team
   grants. Like tokens, it carries no identity-provider group claims.
-- **Verification:** every request reads the key's record and its account
-  state, as browser sessions do. Nothing caches a verified key across
-  requests; revocation applies to the next request.
+- **Verification** reads the account key for SigV4 and again at the access
+  check. The second read must return a live key matching the signing secret
+  retained by `s3s` for that request. This costs a second lookup and observes
+  revocation between the two checks without caching principals across requests.
 
 Keys and personal access tokens share one credential store
 (`auth/account_credentials.rs`): the per-account index written before the

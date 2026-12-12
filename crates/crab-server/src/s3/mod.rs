@@ -9,13 +9,7 @@
 //! repository's Iceberg table storage (`tables.rs`).
 //! `crab/docs/architecture/crab-server-s3.md` records the design.
 
-use std::{
-    borrow::Cow,
-    collections::HashMap,
-    convert::Infallible,
-    sync::{Arc, Mutex, PoisonError},
-    time::{Duration, Instant},
-};
+use std::{borrow::Cow, convert::Infallible, sync::Arc};
 
 use axum::{
     http::StatusCode,
@@ -24,7 +18,7 @@ use axum::{
 use s3s::{
     S3, S3Error, S3ErrorCode, S3Request, S3Response, S3Result,
     access::{S3Access, S3AccessContext},
-    auth::{S3Auth, SecretKey},
+    auth::{Credentials, S3Auth, SecretKey},
     config::{S3Config, StaticConfigProvider},
     dto::{
         AbortMultipartUploadInput, AbortMultipartUploadOutput, CompleteMultipartUploadInput,
@@ -61,10 +55,6 @@ const XML_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const PRESIGNED_MAX_SKEW_SECONDS: u32 = 900;
 // Writes hold their content in memory until publication packs it.
 const WRITE_CAPACITY: usize = 4;
-// A verified principal only crosses from signature verification to the
-// access check of the same request; keys are read from storage every time.
-const HANDOFF: Duration = Duration::from_secs(60);
-
 #[derive(Clone)]
 struct Tenants {
     server: Arc<Server>,
@@ -74,16 +64,13 @@ struct Tenants {
 /// Builds the S3 service for this server's catalog repositories.
 pub(crate) fn service(server: Arc<Server>) -> S3Service {
     let host = bucket_host(&server);
-    let keys = Arc::new(Keys {
-        server: Arc::clone(&server),
-        verified: Mutex::default(),
-    });
+    let keys = SharedKeys(server.clone());
     let mut builder = S3ServiceBuilder::new(Tenants {
         server,
         writes: Arc::new(Semaphore::new(WRITE_CAPACITY)),
     });
-    builder.set_auth(SharedKeys(Arc::clone(&keys)));
-    builder.set_access(SharedKeys(keys));
+    builder.set_auth(keys.clone());
+    builder.set_access(keys);
     let mut config = S3Config::default();
     config.xml_max_body_size = XML_MAX_BODY_BYTES;
     config.presigned_url_max_skew_time_secs = PRESIGNED_MAX_SKEW_SECONDS;
@@ -207,46 +194,53 @@ impl S3Host for BucketHosts {
     }
 }
 
-/// Verifies access keys for SigV4 and hands each request's principal to its
-/// access check. Every request reads its key from storage, as sessions do.
-struct Keys {
-    server: Arc<Server>,
-    verified: Mutex<HashMap<String, (Instant, Principal)>>,
-}
+#[derive(Clone)]
+struct SharedKeys(Arc<Server>);
 
-struct SharedKeys(Arc<Keys>);
-
-#[async_trait::async_trait]
-impl S3Auth for SharedKeys {
-    async fn get_secret_key(&self, access_key: &str) -> S3Result<SecretKey> {
+impl SharedKeys {
+    async fn credential(&self, access_key: &str) -> S3Result<(String, Principal)> {
         let auth = self
             .0
-            .server
             .auth
             .as_ref()
             .ok_or_else(|| s3_error!(InvalidAccessKeyId))?;
-        if delegation::is_vended(access_key) {
-            return delegation::secret(auth, access_key)
-                .map(SecretKey::from)
-                .ok_or_else(|| s3_error!(InvalidAccessKeyId));
-        }
-        let (secret, principal) = auth
-            .s3_credential(access_key)
+        auth.s3_credential(access_key)
             .await
-            .map_err(|_| {
+            .map_err(|source| {
                 s3_error!(
+                    source,
                     ServiceUnavailable,
                     "Access keys are temporarily unavailable"
                 )
             })?
-            .ok_or_else(|| s3_error!(InvalidAccessKeyId))?;
-        let mut verified = self
-            .0
-            .verified
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        verified.retain(|_, (at, _)| at.elapsed() < HANDOFF);
-        verified.insert(access_key.to_owned(), (Instant::now(), principal));
+            .ok_or_else(|| s3_error!(InvalidAccessKeyId))
+    }
+
+    async fn account_principal(&self, signed: &Credentials) -> S3Result<Principal> {
+        // s3s retains the secret verified for this request. A fresh lookup
+        // observes revocation and must still match that exact signature.
+        let (current, principal) = self.credential(&signed.access_key).await?;
+        if blake3::hash(current.as_bytes()) != blake3::hash(signed.secret_key.expose().as_bytes()) {
+            return Err(s3_error!(AccessDenied));
+        }
+        Ok(principal)
+    }
+}
+
+#[async_trait::async_trait]
+impl S3Auth for SharedKeys {
+    async fn get_secret_key(&self, access_key: &str) -> S3Result<SecretKey> {
+        if delegation::is_vended(access_key) {
+            let auth = self
+                .0
+                .auth
+                .as_ref()
+                .ok_or_else(|| s3_error!(InvalidAccessKeyId))?;
+            return delegation::secret(auth, access_key)
+                .map(SecretKey::from)
+                .ok_or_else(|| s3_error!(InvalidAccessKeyId));
+        }
+        let (secret, _) = self.credential(access_key).await?;
         Ok(SecretKey::from(secret))
     }
 }
@@ -261,15 +255,9 @@ impl S3Access for SharedKeys {
             ));
         };
         let principal = if delegation::is_vended(&credentials.access_key) {
-            delegation::authorize(&self.0.server, cx, &credentials.access_key).await?
+            delegation::authorize(&self.0, cx, &credentials.access_key).await?
         } else {
-            self.0
-                .verified
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&credentials.access_key)
-                .map(|(_, principal)| principal.clone())
-                .ok_or_else(|| s3_error!(AccessDenied))?
+            self.account_principal(credentials).await?
         };
         let admission = cx.extensions_mut().get::<Arc<owner::Admission>>().cloned();
         cx.extensions_mut()
