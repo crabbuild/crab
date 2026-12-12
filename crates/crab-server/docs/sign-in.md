@@ -416,6 +416,28 @@ membership subjects then remain provider-neutral.
 
 Private operators can also suspend or reactivate a subject for the configured
 issuer using `accounts status`, `accounts suspend`, and `accounts reactivate`.
+Supply exactly one of `--subject SUBJECT` or `--account UUID`. UUID selection
+requires an existing Directory entry for this issuer. Neither lookup creates an
+account. Both selectors use the same revision checks and audit outbox.
+
+Run `accounts members` on private management to inventory direct repository
+subjects. Each page returns up to 100 unique subjects, the current issuer,
+catalog revision, nullable account UUIDs and a nullable next offset. Check that
+the issuer owns these subjects before running
+`accounts members --expected-revision REV --prepare-for-issuer ISSUER`.
+Repeat with `--offset NEXT` for each page, keeping the same revision. Restart
+the inventory on conflict. Each prepared page preserves existing assignments,
+registers missing qualified identities and checks reverse lookups. Retrying a
+page is safe. Preparation does not sign in users or rewrite grants, history,
+group membership or credentials.
+
+Repository administrators can PUT a full replacement to
+`/api/repos/{owner}/{name}/members` with `accounts` instead of `members`.
+Each entry has `account` (Directory UUID), `name` and `access`. Include
+`expected_revision`, `groups` and the usual repository and CSRF headers.
+The server resolves UUIDs in the configured issuer before committing the
+existing subject-based catalog format. Responses still use subjects.
+
 Verification reads the current account state alongside the durable session and
 its marker. Sessions and derived Git tokens issued before a change in account
 revision stay invalid after reactivation. See [the operations runbook](../deploy/operations.md#manage-membership-and-sessions).
