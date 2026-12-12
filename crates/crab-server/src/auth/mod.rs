@@ -247,7 +247,14 @@ pub(crate) use principal::Principal;
 #[serde(untagged, deny_unknown_fields)]
 enum Destination {
     Login(String),
-    ProviderCheck { configuration: [u8; 32] },
+    ProviderCheck {
+        configuration: [u8; 32],
+    },
+    Tenant {
+        tenant: uuid::Uuid,
+        sign_in: uuid::Uuid,
+        selection: [u8; 32],
+    },
 }
 
 struct Flow {
@@ -618,6 +625,7 @@ pub(crate) fn routes() -> axum::Router<std::sync::Arc<crate::server::Server>> {
         .route("/api/session", get(session))
         .route("/auth/login", get(login))
         .route("/auth/qualify", get(http::qualify))
+        .route("/auth/tenants/{tenant}/sso", get(http::tenant_sso::start))
         .route("/auth/callback", get(callback))
         .route("/auth/logout", post(logout))
         .route(

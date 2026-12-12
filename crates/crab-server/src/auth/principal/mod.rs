@@ -374,6 +374,12 @@ impl Principal {
     pub(crate) fn is_anonymous(&self) -> bool {
         matches!(self.credential, Credential::Anonymous)
     }
+    pub(super) fn tenant_sign_in(&self) -> Option<uuid::Uuid> {
+        match &self.credential {
+            Credential::Git(token) if token.active() => Some(token.session.sign_in_id),
+            _ => self.user_session().map(|session| session.sign_in_id),
+        }
+    }
     pub(super) fn user_session(&self) -> Option<&Arc<Session>> {
         match &self.credential {
             Credential::User(session) if session.active() => Some(session),

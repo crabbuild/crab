@@ -283,3 +283,98 @@ async fn tenant_admission_observes_approval_and_revocation_of_issued_credentials
     }
     h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tenant_sso_requires_a_linked_secondary_identity_and_the_same_parent_session() {
+    use crate::tests::http::{Harness, cookie_pair};
+    use reqwest::header;
+    let h = Harness::new(false).await;
+    let provider = Harness::new(false).await;
+    let (organization, actor, _) = crate::tests::http::organizations::bootstrap(&h).await;
+    let session = h.login().await;
+    let other = h.login().await;
+    let tenant = Uuid::now_v7();
+    let root = format!("/internal/tenants/{tenant}");
+    let (status, _) = request(
+        &h.server,
+        "POST",
+        &root,
+        json!({
+            "owner":{"issuer":h.provider.issuer,"subject":"alice-id"},"name":"Team"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        request(
+            &h.server,
+            "POST",
+            &format!("{root}/organizations/{organization}"),
+            json!({"actor":actor})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let policy = format!("{root}/sso");
+    let link = json!({"kind":"provision","account":actor,"link":{"identity":{"issuer":provider.provider.issuer,"subject":"alice-id"},"client_id":"crab-browser"}});
+    for (revision, operation) in [(1, link), (2, json!({"kind":"require","enabled":true}))] {
+        let (status,_)=request(&h.server,"PUT",&policy,json!({"actor":actor,"expected_revision":revision,"operation":operation,"reason":"Company sign-in"})).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let url = format!("{}/api/organizations/{organization}", h.origin);
+    let access = |cookie: &str| h.http.get(&url).header(header::COOKIE, cookie).send();
+    assert_eq!(
+        access(&session).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    for (mode, parent, expected) in [
+        ("member", &session, StatusCode::SEE_OTHER),
+        ("normal", &other, StatusCode::SEE_OTHER),
+        ("normal", &session, StatusCode::OK),
+    ] {
+        *provider.provider.mode.lock().await = mode.into();
+        let start = h
+            .http
+            .get(format!("{}/auth/tenants/{tenant}/sso", h.origin))
+            .header(header::COOKIE, &session)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(start.status(), StatusCode::SEE_OTHER);
+        let login = cookie_pair(&start, "crab_login");
+        let upstream = h
+            .http
+            .get(start.headers()[header::LOCATION].to_str().unwrap())
+            .send()
+            .await
+            .unwrap();
+        let callback = upstream.headers()[header::LOCATION].to_str().unwrap();
+        let response = h
+            .http
+            .get(callback)
+            .header(header::COOKIE, format!("{login}; {parent}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        if expected != StatusCode::OK {
+            assert_eq!(
+                access(&session).await.unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+    assert_eq!(access(&session).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        access(&other).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(request(&h.server,"PUT",&policy,json!({"actor":actor,"expected_revision":4,"operation":{"kind":"provision","account":actor,"link":null},"reason":"Unlink"})).await.0,StatusCode::OK);
+    assert_eq!(
+        access(&session).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    provider.close().await;
+    h.close().await;
+}

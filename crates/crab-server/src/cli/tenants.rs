@@ -9,6 +9,13 @@ use super::{management_body, management_request};
 
 #[derive(Subcommand)]
 pub(super) enum Command {
+    /// Provision a tenant identity or update interactive SSO policy.
+    SetSso {
+        #[arg(long)]
+        tenant: Uuid,
+        #[arg(long)]
+        input_file: PathBuf,
+    },
     /// Approve or revoke one tenant account's personal credential at an expected revision.
     SetApproval {
         #[arg(long)]
@@ -86,6 +93,15 @@ pub(super) enum Command {
 
 pub(super) async fn run(config: &Config, command: Command) -> Result<()> {
     let body = match command {
+        Command::SetSso { tenant, input_file } => {
+            write(
+                config,
+                reqwest::Method::PUT,
+                &format!("/internal/tenants/{tenant}/sso"),
+                &input_file,
+            )
+            .await?
+        }
         Command::SetApproval { tenant, input_file } => {
             write(
                 config,

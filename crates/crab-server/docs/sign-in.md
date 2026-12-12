@@ -31,6 +31,57 @@ replaces any unfinished login in that browser.
 This check does not test repository access, provider logout or user enrollment.
 Complete a normal sign-in separately.
 
+## Tenant SSO after primary sign-in
+
+Tenant SSO requires an existing Crab sign-in. A trusted private operator can
+link a tenant member to one secondary OIDC identity. Different accounts and
+tenants may use different public OIDC clients. Configure each provider with the
+same Crab callback URL, authorization code flow and S256 PKCE. Do not use a
+client that requires a secret. The original provider remains responsible for
+the Crab account and its groups. The secondary identity only proves tenant
+access. No email matching, account merging or secondary group import occurs.
+
+Use `tenants set-sso --tenant UUID --input-file change.json` with the current
+tenant revision. To provision a linked identity for an active member, supply
+the exact verified issuer, provider subject and client ID.
+
+```json
+{
+  "actor": "ADMIN_UUID",
+  "expected_revision": 2,
+  "operation": {
+    "kind": "provision",
+    "account": "MEMBER_UUID",
+    "link": {
+      "identity": {"issuer": "https://id.example.com", "subject": "EXACT_SUBJECT"},
+      "client_id": "PUBLIC_CLIENT_ID"
+    }
+  },
+  "reason": "Enroll member"
+}
+```
+
+Use only trusted issuers. Each linked identity can belong to one account within
+that tenant. To remove the link use the same operation with `link` set to null.
+Review the private tenant audit after any uncertain write.
+
+1. Upgrade all replicas. Sign in normally and open `/auth/tenants/UUID/sso`.
+   A successful provider round trip returns the tenant UUID and expiry.
+   Check each client before requiring SSO. The proof belongs to this Crab
+   sign-in and lasts at most 15 minutes.
+2. To require SSO for interactive access, use the same private command with
+   the next revision and `"operation":{"kind":"require","enabled":true}`.
+   A policy change invalidates previous proofs. Repeat the provider step.
+3. Reconfigure or remove an incorrect link through private management.
+   To recover from provider downtime, a trusted administrator can set
+   `enabled` to false with a fresh revision and an audit reason.
+
+Personal credentials use their own approval records. Service credentials use
+tenant availability. A tenant proof cannot grant a repository permission.
+Current coverage targets organization HTTP routes and repository membership.
+Qualify downstream transports, background work and logout behavior before
+requiring this policy in production.
+
 ## Configure the identity provider
 
 Register this redirect URI with the provider:
