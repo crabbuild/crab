@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isIPv4 } from "node:net";
 
@@ -21,10 +22,10 @@ interface ProviderSecret {
   kmsKeyArn?: string;
 }
 
-export interface SesSender {
-  fromEmail: string;
-  verifiedDomain?: string;
-}
+export type SesSender = { fromEmail: string } & (
+  | { verifiedDomain?: string; hostedZoneId?: never }
+  | { verifiedDomain: string; hostedZoneId: string }
+);
 
 export interface CognitoIdentity {
   provider: "cognito";
@@ -72,6 +73,7 @@ const acmArn = new RegExp(`^${arnPrefix}:acm:[a-z0-9-]+:\\d{12}:certificate/[0-9
 const iamRoleArn = new RegExp(`^${arnPrefix}:iam::\\d{12}:role/[A-Za-z0-9/_+=.@-]+$`);
 const iamPrincipalArn = new RegExp(`^${arnPrefix}:iam::\\d{12}:(?:role|user)/[A-Za-z0-9/_+=.@-]+$`);
 const topicArn = new RegExp(`^${arnPrefix}:sns:[a-z0-9-]+:\\d{12}:[A-Za-z0-9_-]+$`);
+const zoneId = /^Z[A-Z0-9]+$/;
 const dnsName = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const reservedDns = /(?:^|\.)(?:example\.(?:com|net|org)|example|invalid|localhost|test)$/;
 
@@ -98,7 +100,7 @@ function optional(value: unknown, name: string, pattern: RegExp) {
 }
 
 function sesSender(value: unknown): SesSender {
-  const ses = record(value, "identity.ses", ["fromEmail", "verifiedDomain"]);
+  const ses = record(value, "identity.ses", ["fromEmail", "verifiedDomain", "hostedZoneId"]);
   const fromEmail = field(ses.fromEmail, "SES sender email", /^[a-zA-Z0-9_+.-]{1,64}@[^@]+$/);
   const [mailbox, domain] = fromEmail.split("@");
   if (fromEmail.length > 254 || mailbox.startsWith(".") || mailbox.endsWith(".") || mailbox.includes("..")
@@ -106,10 +108,23 @@ function sesSender(value: unknown): SesSender {
     throw new Error("Provide a valid SES sender email with a lowercase domain.");
   }
   const verifiedDomain = optional(ses.verifiedDomain, "SES verified domain", dnsName);
+  const hostedZoneId = optional(ses.hostedZoneId, "SES Route 53 zone ID", zoneId);
+  if (hostedZoneId) {
+    if (verifiedDomain) throw new Error("Choose hostedZoneId for a new SES domain or verifiedDomain for an existing identity.");
+    return { fromEmail, verifiedDomain: domain, hostedZoneId };
+  }
   if (verifiedDomain && verifiedDomain !== domain) {
     throw new Error("identity.ses.verifiedDomain must match the domain of fromEmail.");
   }
   return { fromEmail, verifiedDomain };
+}
+
+export function managedMail({ identity, stackName }: Deployment) {
+  if (identity.provider !== "cognito" || !identity.ses?.hostedZoneId) return undefined;
+  const { verifiedDomain: domain, hostedZoneId } = identity.ses;
+  // A domain change must leave the current sender usable until the replacement is verified.
+  const suffix = createHash("sha256").update(JSON.stringify([stackName, domain])).digest("hex").slice(0, 12);
+  return { domain, hostedZoneId, stackName: `${stackName.slice(0, 110)}-Mail-${suffix}` };
 }
 
 function providerSecret(value: unknown, name: string): ProviderSecret {
@@ -161,7 +176,7 @@ export function parseDeployment(input: unknown): Deployment {
   const image = field(fields.image, "Linux amd64 server image pinned by SHA-256 digest", /^[a-z0-9./:_-]+@sha256:[0-9a-f]{64}$/);
   const dns = record(fields.dns, "dns", ["hostedZoneId", "hostedZoneName", "certificateArn"]);
   const certificateArn = optional(dns.certificateArn, "ACM certificate ARN", acmArn);
-  const hostedZoneId = optional(dns.hostedZoneId, "Route 53 zone ID", /^Z[A-Z0-9]+$/);
+  const hostedZoneId = optional(dns.hostedZoneId, "Route 53 zone ID", zoneId);
   const hostedZoneName = optional(dns.hostedZoneName, "Route 53 zone name without a trailing dot", dnsName);
   let dnsConfig: Dns;
   if (hostedZoneId && hostedZoneName) {

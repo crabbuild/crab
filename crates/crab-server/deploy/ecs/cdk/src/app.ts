@@ -1,15 +1,17 @@
-import { App } from "aws-cdk-lib";
+import { App, Stack } from "aws-cdk-lib";
+import { addMailDomain } from "./cognito-email";
 import { CrabEksStack } from "./eks-stack";
-import { loadDeployment } from "./settings";
+import { loadDeployment, managedMail } from "./settings";
 import { CrabServerStack } from "./stack";
 
 const app = new App();
 const settings = loadDeployment(app.node.tryGetContext("config"));
 const DeploymentStack = settings.eks ? CrabEksStack : CrabServerStack;
-new DeploymentStack(app, settings.stackName, {
-  env: {
-    account: process.env.CDK_DEFAULT_ACCOUNT,
-    region: process.env.CDK_DEFAULT_REGION,
-  },
-  settings,
-});
+const env = { account: process.env.CDK_DEFAULT_ACCOUNT, region: process.env.CDK_DEFAULT_REGION };
+const server = new DeploymentStack(app, settings.stackName, { env, settings });
+const mail = managedMail(settings);
+if (mail) {
+  const stack = new Stack(app, mail.stackName, { env });
+  addMailDomain(stack, mail.domain, mail.hostedZoneId);
+  server.addStackDependency(stack);
+}

@@ -179,32 +179,50 @@ in a private browser window before directing users to the new pages.
 ### Optional SES delivery
 
 Leave `identity.ses` out for evaluation. Cognito keeps its default sender
-and templates, and CDK creates no email Lambda. To use an existing SES
-domain identity in the deployment account and region, replace both
-example values in this `identity` object with your own:
+and templates, and CDK creates no email resources. For a **new sender
+domain**, replace the example values in this `identity` object:
 
 ```json
 {
   "provider": "cognito",
   "ses": {
-    "fromEmail": "no-reply@example.com",
-    "verifiedDomain": "example.com"
+    "fromEmail": "no-reply@mail.example.com",
+    "hostedZoneId": "Z0123456789EXAMPLE"
   }
 }
 ```
 
-Set `verifiedDomain` to the exact lowercase domain of `fromEmail`. If
-you verified an individual address instead, omit `verifiedDomain`.
+Choose the public Route 53 zone that serves DKIM for the sender in the
+deployment account. It can differ from the app's zone. A zone delegated
+only for `console.example.com` cannot publish records for `example.com`.
+If the parent uses another DNS provider, delegate a mail subdomain to a
+public Route 53 zone and use that subdomain in `fromEmail`, or use an
+existing SES identity.
+
+| SES identity in the deployment region | Fields under `identity.ses` |
+| --- | --- |
+| New domain managed by CDK | `fromEmail` and `hostedZoneId`. CDK derives the domain from the address. |
+| Existing verified domain | `fromEmail` and `verifiedDomain` equal to the address's lowercase domain. The owner retains DNS management. |
+| Existing verified mailbox | `fromEmail` alone. |
+
 The sender name is **Crab**. SES delivery leaves registration policy
 unchanged. Enable `identity.selfSignUpEnabled` separately for public signup.
 
-1. [Verify the sender in SES](https://docs.aws.amazon.com/cognito/latest/developerguide/user-pool-email.html)
-   and configure DKIM for domain mail. Request [production access](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html)
+1. Grant the deployment principal `ses:GetEmailIdentity` and `ses:GetAccount`.
+   Managed domains also need `route53:GetHostedZone` and a CloudFormation
+   execution role that can manage the SES identity and Route 53 records.
+   Run `npm run deploy -- --config "$CRAB_CONFIG" --region "$AWS_REGION" --preflight-only`
+   to check public delegation or an existing sender without creating resources.
+   Request [SES production access](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html)
    before onboarding users. In the sandbox, verify test recipients too.
-2. Grant the deployment principal `ses:GetEmailIdentity` and `ses:GetAccount`.
-   Run `npm run deploy -- --config "$CRAB_CONFIG" --region "$AWS_REGION" --preflight-only`.
-   Preflight rejects an unverified identity or disabled sending and warns
-   about sandbox restrictions. CDK does not create SES identities or DNS records for mail.
+2. Run the same command without `--preflight-only`. For managed domains,
+   use this wrapper so verification finishes before the server deploys.
+   It deploys a separate `<stack>-Mail-<hash>` stack with the regional SES
+   identity and all three Easy DKIM CNAMEs, then waits up to 20 minutes
+   for verification and signing. If still pending, check DNS and rerun
+   the command. The mail stack stays in place and the app remains untouched.
+   [SES verification](https://docs.aws.amazon.com/ses/latest/dg/creating-identities.html)
+   can take up to 72 hours.
 3. After deployment, request **Forgot password?** for a test account and
    complete the reset. In a pool with registration enabled, sign up with a
    fresh address, resend the code, and complete verification. Check the
@@ -218,7 +236,11 @@ Lambda usage can incur charges.
 
 To restore default mail, remove `identity.ses` and redeploy. Do this before
 deleting a stack if you plan to reuse its retained user pool, since the
-stack owns the trigger function. For external OIDC pools including EKS,
+stack owns the trigger function. Switching sender domains creates a new
+mail stack. Keep the previous stack until the cutover succeeds, then
+delete it through CloudFormation after checking for other consumers.
+
+For external OIDC pools including EKS,
 configure the owning identity stack instead. The `crabEmail` helper in
 `src/cognito-email.ts` returns `email` and `lambdaTriggers.customMessage`
 for a CDK `UserPool`. Preserve other triggers when merging those properties.
@@ -392,7 +414,10 @@ as privileged access to the application's Secrets Manager material.
    tasks to stop.
 3. Stop the deployment's scheduled backups. If EKS or ALB deletion protection
    was enabled, disable it before running
-   `npm run cdk -- destroy -c "config=$CRAB_CONFIG"`.
+   `npm run cdk -- destroy -c "config=$CRAB_CONFIG" <server-stack-name>`.
+   If you used managed SES, remove the mail stack through CloudFormation
+   after all senders have stopped using it. This removes the SES identity
+   and three CNAME records. Check for previous domains and pending setups.
    Remove external DNS records and any parent NS delegation before deleting
    the delegated hosted zone.
 4. CloudFormation retains the repository bucket, any managed Cognito pool,

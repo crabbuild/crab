@@ -4,10 +4,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { checkAmazonCaa } from "./dns";
+import { checkAmazonCaa, checkMailZone } from "./dns";
 import { checkEksTools, deployEksWorkload } from "./eks-workload";
 import { checkDiscovery, runCli } from "./onboarding";
-import { loadDeployment, privateEcrImage, requireLocalArn, type Deployment } from "./settings";
+import { waitForMail } from "./verify-mail";
+import { loadDeployment, managedMail, privateEcrImage, requireLocalArn, type Deployment } from "./settings";
 
 function aws<T>(region: string, ...args: string[]): T {
   try {
@@ -21,6 +22,22 @@ function aws<T>(region: string, ...args: string[]): T {
 
 function covers(hostname: string, domain: string) {
   return domain === hostname || (domain.startsWith("*.") && domain.slice(2) === hostname.split(".").slice(1).join("."));
+}
+
+async function publicZone(region: string, id: string, expectedName?: string) {
+  const { HostedZone, DelegationSet } = aws<{
+    HostedZone: { Name: string; Config?: { PrivateZone?: boolean } };
+    DelegationSet?: { NameServers: string[] };
+  }>(region, "route53", "get-hosted-zone", "--id", id);
+  const zone = HostedZone.Name.toLowerCase().replace(/\.$/, "");
+  if ((expectedName && zone !== expectedName) || HostedZone.Config?.PrivateZone || !DelegationSet) {
+    throw new Error("The hosted zone ID must identify the configured public Route 53 zone.");
+  }
+  const normalize = (names: string[]) => names.map((name) => name.toLowerCase().replace(/\.$/, "")).sort().join(",");
+  if (normalize(DelegationSet.NameServers) !== normalize(await resolveNs(zone))) {
+    throw new Error(`Public DNS must delegate ${zone} to the Route 53 name servers before deployment.`);
+  }
+  return { zone, servers: DelegationSet.NameServers };
 }
 
 async function preflight(settings: Deployment, account: string, region: string) {
@@ -52,23 +69,12 @@ async function preflight(settings: Deployment, account: string, region: string) 
     }
   }
   if (dns.hostedZoneId) {
-    const { HostedZone, DelegationSet } = aws<{
-      HostedZone: { Name: string; Config?: { PrivateZone?: boolean } };
-      DelegationSet?: { NameServers: string[] };
-    }>(region, "route53", "get-hosted-zone", "--id", dns.hostedZoneId);
-    if (HostedZone.Name !== `${dns.hostedZoneName}.` || HostedZone.Config?.PrivateZone || !DelegationSet) {
-      throw new Error("The hosted zone ID must identify the configured public Route 53 zone.");
-    }
-    const normalize = (names: string[]) => names.map((name) => name.toLowerCase().replace(/\.$/, "")).sort().join(",");
-    const zone = dns.hostedZoneName;
-    if (normalize(DelegationSet.NameServers) !== normalize(await resolveNs(zone))) {
-      throw new Error("Public DNS must delegate the hosted zone to the Route 53 name servers before deployment.");
-    }
+    const { zone, servers } = await publicZone(region, dns.hostedZoneId, dns.hostedZoneName);
     if (!dns.certificateArn) {
       // Query the delegated zone directly so a recently corrected CAA record
       // does not fail preflight due to a recursive resolver's negative cache.
       const authority = new Resolver({ timeout: 2500, tries: 2 });
-      authority.setServers((await Promise.all(DelegationSet.NameServers.map((server) => resolve4(server)))).flat());
+      authority.setServers((await Promise.all(servers.map((server) => resolve4(server)))).flat());
       await checkAmazonCaa(hostname, (name) => name === zone || name.endsWith(`.${zone}`)
         ? authority.resolveCaa(name) : resolveCaa(name));
     }
@@ -96,11 +102,16 @@ async function preflight(settings: Deployment, account: string, region: string) 
     }
   }
   if (identity.provider === "cognito" && identity.ses) {
-    const { fromEmail, verifiedDomain } = identity.ses;
-    const sender = aws<{ VerifiedForSendingStatus: boolean }>(
-      region, "sesv2", "get-email-identity", "--email-identity", verifiedDomain ?? fromEmail,
-    );
-    if (!sender.VerifiedForSendingStatus) throw new Error("Verify the SES sender in the deployment region before deploying.");
+    const { fromEmail, verifiedDomain, hostedZoneId } = identity.ses;
+    if (hostedZoneId) {
+      const zone = hostedZoneId === dns.hostedZoneId ? dns.hostedZoneName : (await publicZone(region, hostedZoneId)).zone;
+      await checkMailZone(verifiedDomain, zone);
+    } else {
+      const sender = aws<{ VerifiedForSendingStatus: boolean }>(
+        region, "sesv2", "get-email-identity", "--email-identity", verifiedDomain ?? fromEmail,
+      );
+      if (!sender.VerifiedForSendingStatus) throw new Error("Verify the SES sender in the deployment region before deploying.");
+    }
     const ses = aws<{ SendingEnabled: boolean; ProductionAccessEnabled: boolean }>(region, "sesv2", "get-account");
     if (!ses.SendingEnabled) throw new Error("SES sending is disabled in the deployment region.");
     if (!ses.ProductionAccessEnabled) {
@@ -179,24 +190,36 @@ void runCli(async () => {
   if (settings.eks) checkEksTools();
   const args = ["deploy", "-c", `config=${config}`];
   if (approval) args.push("--require-approval", approval);
-  if (!settings.eks) {
-    if (clientVersion) args.push("--parameters", `OAuthCredentialVersion=${clientVersion}`);
-    if (scimVersion) args.push("--parameters", `ScimCredentialVersion=${scimVersion}`);
-  }
-  if (settings.identity.provider === "cognito" && process.env.CRAB_FIRST_USER_EMAIL) {
-    args.push("--parameters", `FirstUserEmail=${process.env.CRAB_FIRST_USER_EMAIL}`);
-  }
+  const region = values.region;
+  const mail = managedMail(settings);
   // Independent stacks share the checkout. Give every deploy its own CDK assembly.
   const assembly = mkdtempSync(join(tmpdir(), "crab-cdk-"));
-  try {
-    const result = spawnSync(process.execPath, [require.resolve("aws-cdk/bin/cdk"), ...args, "--output", assembly], {
+  function deploy(...options: string[]) {
+    const result = spawnSync(process.execPath, [require.resolve("aws-cdk/bin/cdk"), ...args, ...options, "--output", assembly], {
       stdio: "inherit",
-      env: { ...process.env, AWS_REGION: values.region, AWS_DEFAULT_REGION: values.region },
+      env: { ...process.env, AWS_REGION: region, AWS_DEFAULT_REGION: region },
     });
     if (result.error) throw result.error;
     process.exitCode = result.status ?? 1;
-    if (result.status === 0 && settings.eks) {
-      const region = values.region;
+    return result.status === 0;
+  }
+  try {
+    if (mail) {
+      if (!deploy(mail.stackName)) return;
+      console.log(`Waiting for SES to verify ${mail.domain} and Easy DKIM in ${region}.`);
+      await waitForMail(mail.domain, () => aws(region, "sesv2", "get-email-identity", "--email-identity", mail.domain));
+      // Reuse the exact assembly that created the mail records, without redeploying its dependency.
+      args.push("--app", assembly, "--exclusively", settings.stackName);
+    }
+    if (!settings.eks) {
+      if (clientVersion) args.push("--parameters", `OAuthCredentialVersion=${clientVersion}`);
+      if (scimVersion) args.push("--parameters", `ScimCredentialVersion=${scimVersion}`);
+    }
+    if (settings.identity.provider === "cognito" && process.env.CRAB_FIRST_USER_EMAIL) {
+      args.push("--parameters", `FirstUserEmail=${process.env.CRAB_FIRST_USER_EMAIL}`);
+    }
+    if (!deploy()) return;
+    if (settings.eks) {
       await deployEksWorkload(settings, region, (...args) => aws(region, ...args), kubeProfile);
     }
   } finally {
