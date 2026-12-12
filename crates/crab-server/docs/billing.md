@@ -603,15 +603,24 @@ Use a fresh database for each payment recovery fixture. The first uses the
 same CLI and browser as the activation test. It forwards the failed and
 paid events and pays the original sandbox invoice with a Stripe test card.
 It checks the warning before consuming the failure event and verifies
-the paid result in invoice history. The second uses a method requiring
-authentication. It withholds the specific action event until after the
-invoice is paid and checks that a stale payment request refreshes the ledger.
+the paid result in invoice history. The second opens the invoice from
+Billing and completes the [Stripe test 3D Secure challenge](https://docs.stripe.com/testing).
+It withholds the specific action event until after payment and checks
+that a stale payment request refreshes the ledger. The third uses the
+[customer portal](https://docs.stripe.com/customer-management) to replace a
+declined default method, retries the invoice without specifying a card and
+checks the payment intent against the new default. Both need agent-browser.
+Enable payment method updates in the test portal before running the third
+fixture. Check the merchant name displayed by Checkout, the portal, invoice
+and authentication prompt against the approved customer-facing identity.
 
 ```sh
 cargo nextest run -p crab-server --lib --locked --run-ignored ignored-only \
   -E 'test(stripe_hosted_invoice_recovers_a_declined_payment)'
 cargo nextest run -p crab-server --lib --locked --run-ignored ignored-only \
   -E 'test(stripe_invoice_action_survives_misordered_notifications_and_stale_payment_link)'
+cargo nextest run -p crab-server --lib --locked --run-ignored ignored-only \
+  -E 'test(owner_replaces_the_default_payment_method_in_stripe_portal)'
 ```
 
 The mid-month fixture creates a managed repository with an initial README,

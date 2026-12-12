@@ -346,20 +346,24 @@ async fn enter_test_payment_method(browser: &Browser, email: Option<&str>) {
         ),
     ] {
         let Some(value) = value else { continue };
-        let reference = tokio::time::timeout(std::time::Duration::from_secs(25), async {
-            loop {
-                let snapshot = browser.run(&["snapshot", "-i"]).await;
-                if let Some(reference) = checkout_reference(&snapshot, labels) {
-                    break reference;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("Stripe Checkout did not render {labels:?}"));
+        let reference = hosted_control(browser, labels).await;
         browser.run(&[action, &reference, value]).await;
     }
     browser.run(&["press", "Tab"]).await;
+}
+
+async fn hosted_control(browser: &Browser, labels: &[&str]) -> String {
+    tokio::time::timeout(std::time::Duration::from_secs(25), async {
+        loop {
+            let snapshot = browser.run(&["snapshot", "-i"]).await;
+            if let Some(reference) = checkout_reference(&snapshot, labels) {
+                break reference;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("Stripe did not render {labels:?}"))
 }
 
 async fn submit_test_checkout(browser: &Browser, billing: &super::super::Billing, checkout: &str) {
@@ -506,202 +510,5 @@ async fn activation_waits_for_a_current_owner_and_an_enabled_tenant() {
     harness.close().await;
 }
 
-async fn declined_payment(
-    harness: &Harness,
-    organization: Uuid,
-    actor: Uuid,
-    method: &str,
-) -> (Period, String, String) {
-    let billing = harness.server.billing.as_ref().unwrap();
-    let customer: Id = billing
-        .stripe
-        .post(
-            "customers",
-            None,
-            &[("metadata[crab_organization]", &organization.to_string())],
-        )
-        .await
-        .unwrap();
-    let (period, invoice) =
-        issue_team_invoice(harness, organization, actor, &customer.id, method).await;
-    let declined = billing
-        .stripe
-        .post::<Id>(&format!("invoices/{invoice}/pay"), None, &[])
-        .await;
-    assert!(matches!(
-        declined,
-        Err(super::super::Error::StripeStatus(402))
-    ));
-    (period, invoice, customer.id)
-}
-
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
-async fn stripe_invoice_action_survives_misordered_notifications_and_stale_payment_link() {
-    let config = restoration::billing_config();
-    let secret = std::fs::read_to_string(&config.stripe_webhook_secret_file).unwrap();
-    let harness = Harness::with_billing(config).await;
-    let billing = harness.server.billing.as_ref().unwrap();
-    let (organization, actor, _) = organizations::bootstrap(&harness).await;
-    let owner = harness.login().await;
-    let (period, invoice, customer) = declined_payment(
-        &harness,
-        organization,
-        actor,
-        "pm_card_threeDSecure2Required",
-    )
-    .await;
-    let invoices = format!("/api/organizations/{organization}/billing/invoices");
-    let read = || owner_read(&harness, &invoices, &owner);
-    // One challenge emits a generic failure as well as the action request.
-    // Withhold the specific event until after settlement.
-    replay_stripe_event(&harness, secret.trim(), "invoice.payment_failed", &invoice).await;
-    assert_eq!(read().await["items"][0]["payment_issue"], "action_required");
-    let card: Id = billing
-        .stripe
-        .post(
-            "payment_methods/pm_card_visa/attach",
-            None,
-            &[("customer", &customer)],
-        )
-        .await
-        .unwrap();
-    let _: Id = billing
-        .stripe
-        .post(
-            &format!("invoices/{invoice}/pay"),
-            None,
-            &[("payment_method", &card.id)],
-        )
-        .await
-        .unwrap();
-    let stale = harness
-        .write(
-            reqwest::Method::POST,
-            &format!("{invoices}/payment"),
-            &owner,
-            json!({"period_start": period.start}),
-        )
-        .await;
-    assert_eq!(stale.status(), StatusCode::CONFLICT);
-    assert_eq!(read().await["items"][0]["status"], "paid");
-    replay_stripe_event(
-        &harness,
-        secret.trim(),
-        "invoice.payment_action_required",
-        &invoice,
-    )
-    .await;
-    assert!(read().await["items"][0]["payment_issue"].is_null());
-    harness.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL, Stripe test credentials, Stripe CLI and agent-browser"]
-async fn stripe_hosted_invoice_recovers_a_declined_payment() {
-    let (harness, mut listener, secret) = forwarding("invoice.payment_failed,invoice.paid").await;
-    let billing = harness.server.billing.as_ref().unwrap();
-    let (organization, actor, _) = organizations::bootstrap(&harness).await;
-    let (other, _, _) = organizations::bootstrap(&harness).await;
-    let owner = harness.login().await;
-    let (period, invoice, _) =
-        declined_payment(&harness, organization, actor, "pm_card_chargeCustomerFail").await;
-    let invoices = format!("/api/organizations/{organization}/billing/invoices");
-    // Reconcile while the actual Stripe notification is still queued.
-    billing.refresh_invoice(&invoice).await.unwrap();
-    let observed = owner_read(&harness, &invoices, &owner).await;
-    assert_eq!(observed["items"][0]["payment_issue"], "failed");
-    forwarded(&harness, &mut listener, "invoice.payment_failed", &invoice).await;
-    let path = format!("{invoices}/payment");
-    let input = json!({"period_start": period.start});
-    let view = owner_read(&harness, &invoices, &owner).await;
-    assert_eq!(view["items"][0]["payment_issue"], "failed");
-    assert!(!view.to_string().contains("invoice.stripe.com"));
-    let missing_csrf = harness
-        .http
-        .post(format!("{}{path}", harness.origin))
-        .header("cookie", &owner)
-        .json(&input)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
-    for (payer, start, status) in [
-        (other, period.start, StatusCode::CONFLICT),
-        (organization, period.end, StatusCode::CONFLICT),
-        (organization, period.start, StatusCode::OK),
-    ] {
-        let response = harness
-            .write(
-                reqwest::Method::POST,
-                &format!("/api/organizations/{payer}/billing/invoices/payment"),
-                &owner,
-                json!({"period_start": start}),
-            )
-            .await;
-        assert_eq!(response.status(), status);
-        assert_eq!(response.headers()["cache-control"], "private, no-store");
-    }
-
-    let page = format!(
-        "{}/-/organizations/{organization}?tab=billing&view=invoices",
-        harness.origin
-    );
-    let browser = Browser::new("invoice-recovery");
-    browser.run(&["open", &page]).await;
-    browser.sign_in().await;
-    browser
-        .run(&["wait", "--text", "Payment attempt failed"])
-        .await;
-    browser
-        .run(&[
-            "find",
-            "role",
-            "button",
-            "click",
-            "--name",
-            "Resolve payment",
-        ])
-        .await;
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            let snapshot = browser.run(&["snapshot", "-i"]).await;
-            if snapshot.contains("textbox \"Card number\"") {
-                break;
-            }
-            if let Some(card) = checkout_reference(&snapshot, &["button \"Card\""]) {
-                browser.run(&["click", &card]).await;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
-    })
-    .await
-    .expect("Hosted invoice did not offer card payment");
-    enter_test_payment_method(&browser, None).await;
-    let snapshot = browser.run(&["snapshot", "-i"]).await;
-    let pay = checkout_reference(&snapshot, &["button \"Pay\""]).unwrap();
-    browser.run(&["focus", &pay]).await;
-    browser.run(&["press", "Enter"]).await;
-    browser.run(&["wait", "--text", "Invoice paid"]).await;
-    forwarded(&harness, &mut listener, "invoice.paid", &invoice).await;
-    listener.kill().await.unwrap();
-    replay_stripe_event(&harness, secret.trim(), "invoice.payment_failed", &invoice).await;
-    let settled = owner_read(&harness, &invoices, &owner).await;
-    assert_eq!(settled["items"].as_array().unwrap().len(), 1);
-    assert_eq!(settled["items"][0]["status"], "paid");
-    assert_eq!(settled["items"][0]["total_cents"], 3900);
-    assert!(settled["items"][0]["payment_issue"].is_null());
-    assert!(settled["items"][0]["next_payment_at"].is_null());
-    let stale = harness
-        .write(reqwest::Method::POST, &path, &owner, input)
-        .await;
-    assert_eq!(stale.status(), StatusCode::CONFLICT);
-    browser.run(&["open", &page]).await;
-    browser.run(&["wait", "--text", "paid"]).await;
-    let snapshot = browser.run(&["snapshot"]).await;
-    assert!(snapshot.contains("$39.00"));
-    assert!(!snapshot.contains("Resolve payment") && !snapshot.contains("Payment attempt failed"));
-    drop(browser);
-    harness.close().await;
-}
+#[path = "payment.rs"]
+mod payment;

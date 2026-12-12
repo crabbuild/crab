@@ -740,7 +740,10 @@ correct Stripe sandbox invoices. Stage fault tests for exact-commit builds in CI
 4. **Qualify the owner view for the open period.** Verify usage freshness,
    remaining allowances and the provisional subtotal against the shadow
    cycle. Exercise delayed evidence, owner authorization, payment recovery
-   and export states on desktop and mobile.
+   and export states on desktop and mobile. Confirm the merchant identity
+   shown in Checkout, the portal, hosted invoices and 3D Secure prompts.
+   Exercise default card replacement and recheck the payment method used
+   by the next invoice attempt.
 5. **Approve economics and live collection.** Measure provider and Stripe
    costs before approving the $39/$0.05/$0.08 pilot rates. Qualify tax
    treatment, accepted terms, payment grace, data retention and secret
