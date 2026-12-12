@@ -644,13 +644,31 @@ async fn native_browser_inspects_the_member_and_refreshes_after_a_team_revocatio
     let root = format!("{}/-/organizations/{}", f.h.origin, f.organization);
     browser.run(&["open", &root]).await;
     browser.sign_in().await;
-    let action = format!("View repository access for {}", f.member);
     browser
-        .run(&["wait", "--text", "Organization members"])
+        .run(&["wait", "nav[aria-label='Organization']"])
         .await;
     browser
         .run(&[
-            "find", "role", "button", "click", "--name", &action, "--exact",
+            "find", "role", "link", "click", "--name", "People", "--exact",
+        ])
+        .await;
+    // Both members lack profiles. Scope the actions menu to the selected account.
+    let actions = format!(
+        "li:has([aria-label='Select {}']) button[aria-label^='Actions for ']",
+        f.member
+    );
+    browser.run(&["wait", &actions]).await;
+    browser.run(&["click", &actions]).await;
+    browser.run(&["wait", "[role=menu]"]).await;
+    browser
+        .run(&[
+            "find",
+            "role",
+            "menuitem",
+            "click",
+            "--name",
+            "View repository access",
+            "--exact",
         ])
         .await;
     browser.run(&["wait", "[role=dialog]"]).await;

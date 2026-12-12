@@ -281,6 +281,114 @@ mod tests {
     use tower::ServiceExt;
 
     #[tokio::test]
+    async fn account_inventory_prepares_checked_grants_and_supports_uuid_administration() {
+        use crate::tests::http::Harness;
+        let h = Harness::new(false).await;
+        let owner = h.login().await;
+        let api = router(Arc::clone(&h.server), Router::new()).layer(axum::Extension(
+            axum::extract::ConnectInfo(crate::peer::tls::PeerTlsIdentity::test_identity()),
+        ));
+        let post = |path: &'static str, body: serde_json::Value| {
+            let api = api.clone();
+            async move {
+                let request = Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let response = api.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                )
+            }
+        };
+        let path = "/internal/accounts/members";
+        let (status, page) = post(path, json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        let revision = page["revision"].as_u64().unwrap();
+        let prepare = json!({"expected_revision":revision,"prepare_for_issuer":page["issuer"]});
+        for wrong in [
+            json!({"expected_revision":revision+1,"prepare_for_issuer":page["issuer"]}),
+            json!({"expected_revision":revision,"prepare_for_issuer":"unrelated"}),
+        ] {
+            assert_eq!(post(path, wrong).await.0, StatusCode::CONFLICT);
+        }
+        assert_eq!(post(path, json!({})).await.1, page);
+        let (status, prepared) = post(path, prepare.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(post(path, prepare).await.1, prepared);
+        let accounts = prepared["members"].as_array().unwrap();
+        let account = |subject: &str| {
+            accounts.iter().find(|v| v["subject"] == subject).unwrap()["account"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let alice = account("alice-id");
+        let bob = account("bob-id");
+        assert_ne!(alice, bob);
+        let grants = |other: &str| {
+            json!({"expected_revision":revision,"groups":[],"accounts":[
+                {"account":alice,"name":"Alice","access":"admin"},
+                {"account":other,"name":"Bob","access":"write"}
+            ]})
+        };
+        let members = "/api/repos/team/private/members";
+        for (id, status) in [
+            (
+                uuid::Uuid::now_v7().to_string(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (bob.clone(), StatusCode::OK),
+        ] {
+            let response = h
+                .write(reqwest::Method::PUT, members, &owner, grants(&id))
+                .await;
+            assert_eq!(response.status(), status);
+        }
+        let roster = h.json(members, &owner).await;
+        assert!(
+            roster["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["subject"] == "bob-id" && m["access"] == "write")
+        );
+        *h.provider.mode.lock().await = "member".into();
+        let cookie = h.login().await;
+        let status = "/internal/accounts/status";
+        assert_eq!(
+            post(status, json!({"account":bob,"subject":"alice-id"}))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            post(status, json!({"account":bob})).await,
+            post(status, json!({"subject":"bob-id"})).await
+        );
+        assert_eq!(
+            post(
+                "/internal/accounts/state",
+                json!({"account":bob,"suspended":true,"expected_revision":0})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            h.json("/api/session", &cookie).await["authenticated"],
+            false
+        );
+        assert_eq!(h.json("/api/session", &owner).await["authenticated"], true);
+        h.close().await;
+    }
+
+    #[tokio::test]
     async fn private_account_suspension_rejects_browser_and_git_requests() {
         use crate::tests::http::Harness;
 
