@@ -83,6 +83,7 @@ export interface Repository {
   owner: string;
   name: string;
   description: string;
+  huggingface_endpoint?: string;
   homepage?: string;
   license?: string;
   is_template?: boolean;

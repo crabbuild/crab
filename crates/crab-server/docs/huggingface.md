@@ -39,6 +39,10 @@ liveness without accessing repository data.
 
 Without `[huggingface]` the server opens no Hub port.
 
+With an explicit `[huggingface].url`, the repository’s **Code** menu offers
+Hugging Face CLI and Python download examples for the revision being browsed.
+Private downloads use a Crab personal access token supplied through `HF_TOKEN`.
+
 ## Use the Hub clients
 
 Create a personal access token with the `repo` scope

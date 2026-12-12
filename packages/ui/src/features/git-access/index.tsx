@@ -11,6 +11,8 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { Separator } from "@/components/ui/separator";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { HuggingFaceAccess } from "./hugging-face";
 import { useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -276,6 +278,74 @@ export function CloneMenu({
   const [error, setError] = useState(false);
   const titleId = useId();
   const urlId = useId();
+  const hubEndpoint = repo.huggingface_endpoint;
+  const git = (
+    <>
+      <div className="flex flex-col gap-3 p-4">
+        <Field className="gap-1.5">
+          <FieldLabel htmlFor={urlId} className="text-xs text-muted-foreground">
+            Repository URL
+          </FieldLabel>
+          <div className="flex items-center gap-1.5">
+            <Input
+              id={urlId}
+              readOnly
+              value={url}
+              className="min-w-0 flex-1 font-mono! text-xs"
+              onFocus={(event) => event.currentTarget.select()}
+            />
+            <Button
+              variant="outline"
+              size="icon"
+              aria-label={copied ? "Copied" : "Copy URL"}
+              title={copied ? "Copied" : "Copy URL"}
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(url);
+                  setCopied(true);
+                  setError(false);
+                } catch {
+                  setError(true);
+                }
+              }}
+            >
+              {copied ? (
+                <CheckIcon aria-hidden="true" />
+              ) : (
+                <CopyIcon aria-hidden="true" />
+              )}
+            </Button>
+          </div>
+        </Field>
+        {error && (
+          <p className="m-0 text-xs text-destructive" role="status">
+            Select the URL field and copy it manually.
+          </p>
+        )}
+        <div className="flex flex-col gap-1.5 text-xs leading-relaxed text-muted-foreground">
+          <p className="m-0">
+            Run <code className="font-mono text-foreground">git clone</code>{" "}
+            with this URL.{" "}
+            {repo.visibility === "public"
+              ? "Public Git history can be cloned without signing in. Git LFS transfers require repository access."
+              : "For team deployments, generate a token under Git access and use it when Git prompts for a password."}
+          </p>
+          <p className="m-0">
+            Push requires write access. Non-fast-forward updates are rejected.
+          </p>
+        </div>
+      </div>
+      <Separator />
+      <div className="p-1.5">
+        <Button asChild variant="ghost" className="w-full justify-start">
+          <a href={archive}>
+            <DownloadIcon data-icon="inline-start" aria-hidden="true" />
+            Download ZIP
+          </a>
+        </Button>
+      </div>
+    </>
+  );
   return (
     <Popover
       open={open}
@@ -309,79 +379,35 @@ export function CloneMenu({
         align="end"
         collisionPadding={16}
         aria-labelledby={titleId}
-        className="w-88 max-w-[calc(100vw-2rem)] gap-0 overflow-hidden p-0"
+        className="max-h-(--radix-popover-content-available-height) w-88 max-w-[calc(100vw-2rem)] gap-0 overflow-x-hidden overflow-y-auto overscroll-contain p-0"
       >
-        <div className="flex flex-col gap-3 p-4">
-          <PopoverHeader>
-            <PopoverTitle id={titleId} className="font-semibold">
-              Clone with HTTP
-            </PopoverTitle>
-          </PopoverHeader>
-          <Field className="gap-1.5">
-            <FieldLabel
-              htmlFor={urlId}
-              className="text-xs text-muted-foreground"
+        <PopoverHeader className="px-4 pt-4">
+          <PopoverTitle id={titleId} className="font-semibold">
+            {hubEndpoint ? "Repository access" : "Clone with HTTP"}
+          </PopoverTitle>
+        </PopoverHeader>
+        {hubEndpoint ? (
+          <Tabs defaultValue="git" className="gap-0">
+            <TabsList
+              variant="line"
+              aria-label="Client"
+              className="mx-4 mt-2 h-9 w-auto justify-start self-start"
             >
-              Repository URL
-            </FieldLabel>
-            <div className="flex items-center gap-1.5">
-              <Input
-                id={urlId}
-                readOnly
-                value={url}
-                className="min-w-0 flex-1 font-mono! text-xs"
-                onFocus={(event) => event.currentTarget.select()}
+              <TabsTrigger value="git">Git</TabsTrigger>
+              <TabsTrigger value="hub">Hugging Face</TabsTrigger>
+            </TabsList>
+            <TabsContent value="git">{git}</TabsContent>
+            <TabsContent value="hub">
+              <HuggingFaceAccess
+                repo={repo}
+                endpoint={hubEndpoint}
+                revision={revision}
               />
-              <Button
-                variant="outline"
-                size="icon"
-                aria-label={copied ? "Copied" : "Copy URL"}
-                title={copied ? "Copied" : "Copy URL"}
-                onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText(url);
-                    setCopied(true);
-                    setError(false);
-                  } catch {
-                    setError(true);
-                  }
-                }}
-              >
-                {copied ? (
-                  <CheckIcon aria-hidden="true" />
-                ) : (
-                  <CopyIcon aria-hidden="true" />
-                )}
-              </Button>
-            </div>
-          </Field>
-          {error && (
-            <p className="m-0 text-xs text-destructive" role="status">
-              Select the URL field and copy it manually.
-            </p>
-          )}
-          <div className="flex flex-col gap-1.5 text-xs leading-relaxed text-muted-foreground">
-            <p className="m-0">
-              Run <code className="font-mono text-foreground">git clone</code>{" "}
-              with this URL.{" "}
-              {repo.visibility === "public"
-                ? "Public Git history can be cloned without signing in. Git LFS transfers require repository access."
-                : "For team deployments, generate a token under Git access and use it when Git prompts for a password."}
-            </p>
-            <p className="m-0">
-              Push requires write access. Non-fast-forward updates are rejected.
-            </p>
-          </div>
-        </div>
-        <Separator />
-        <div className="p-1.5">
-          <Button asChild variant="ghost" className="w-full justify-start">
-            <a href={archive}>
-              <DownloadIcon data-icon="inline-start" aria-hidden="true" />
-              Download ZIP
-            </a>
-          </Button>
-        </div>
+            </TabsContent>
+          </Tabs>
+        ) : (
+          git
+        )}
       </PopoverContent>
     </Popover>
   );

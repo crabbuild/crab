@@ -261,6 +261,12 @@ test.beforeEach(async ({ page }) => {
               owner: "team",
               name: "project",
               description: "A repository for our team.",
+              ...(page.url().includes("scenario=huggingface") && {
+                huggingface_endpoint: "https://hub.crab.example",
+                visibility: page.url().includes("scenario=huggingface-public")
+                  ? "public"
+                  : "private",
+              }),
               access: "write",
               can_admin: true,
               archive_version: archiveVersion,
@@ -5970,6 +5976,9 @@ test("Code menu popover dismisses on outside click and Escape", async ({
 
   await codeButton.click();
   await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("tab", { name: "Hugging Face" })).toHaveCount(
+    0,
+  );
   await expect(codeButton).toHaveAttribute("aria-expanded", "true");
 
   await dialog.getByLabel("Repository URL", { exact: true }).focus();
@@ -6003,6 +6012,72 @@ test("Code menu popover dismisses on outside click and Escape", async ({
   await expect(dialog).toBeVisible();
   await page.locator(".file-panel").click({ position: { x: 24, y: 24 } });
   await expect(dialog).toHaveCount(0);
+});
+
+test("Hugging Face Code tab copies a revision-pinned private dataset example on mobile", async ({
+  context,
+  page,
+}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.setViewportSize({ width: 320, height: 780 });
+  await page.goto("/team/project?scenario=huggingface");
+  const trigger = page.getByRole("button", { name: "Code", exact: true });
+  await trigger.click();
+  const access = page.getByRole("dialog", { name: "Repository access" });
+  await access.getByRole("tab", { name: "Hugging Face" }).click();
+  await expect(access.getByLabel("Hub endpoint")).toHaveValue(
+    "https://hub.crab.example",
+  );
+  await access.getByRole("button", { name: "Copy endpoint" }).click();
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .toBe("https://hub.crab.example");
+  const example = access.getByLabel("Hugging Face download example");
+  await expect(example).toContainText("HF_TOKEN to a Crab token");
+  await expect(example).toContainText("--revision '" + oid + "'");
+  await chooseSelectOption(access.getByLabel("Repository type"), "dataset");
+  await chooseSelectOption(access.getByLabel("Download with"), "python");
+  await expect(example).toContainText('repo_type="dataset"');
+  await expect(example).toContainText('token=environ["HF_TOKEN"]');
+  const tokens = access.getByRole("link", { name: "personal access token" });
+  await expect(tokens).toHaveAttribute("href", "/-/settings/tokens");
+  await access.getByRole("button", { name: "Copy download example" }).click();
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .toBe(await example.textContent());
+  await expect
+    .poll(() =>
+      access.evaluate((node) => {
+        const { left, right, top, bottom } = node.getBoundingClientRect();
+        return (
+          left >= 0 && right <= innerWidth && top >= 0 && bottom <= innerHeight
+        );
+      }),
+    )
+    .toBe(true);
+  await tokens.scrollIntoViewIfNeeded();
+  await expect(tokens).toBeInViewport();
+  await expectNoAccessibilityViolations(page);
+});
+
+test("public Hugging Face examples suppress implicit credentials and preserve Git access", async ({
+  page,
+}) => {
+  await page.goto("/team/project?scenario=huggingface-public");
+  await page.getByRole("button", { name: "Code", exact: true }).click();
+  const access = page.getByRole("dialog", { name: "Repository access" });
+  await expect(
+    access.getByRole("link", { name: "Download ZIP" }),
+  ).toBeVisible();
+  await access.getByRole("tab", { name: "Hugging Face" }).click();
+  await expect(
+    access.getByLabel("Hugging Face download example"),
+  ).toContainText("HF_HUB_DISABLE_IMPLICIT_TOKEN=1");
+  await expect(
+    access.getByRole("link", { name: "personal access token" }),
+  ).toHaveCount(0);
+  await access.getByRole("tab", { name: "Git", exact: true }).click();
+  await expect(access.getByLabel("Repository URL")).toBeVisible();
 });
 
 test("issues follow the GitHub list hierarchy in both themes and on mobile", async ({
