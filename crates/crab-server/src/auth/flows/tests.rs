@@ -15,7 +15,7 @@ fn flow() -> Flow {
         provider: AuthProvider::Oidc,
         nonce: Nonce::new("private-nonce".into()),
         verifier: PkceCodeVerifier::new("private-verifier".into()),
-        return_to: "/private-return".into(),
+        return_to: Destination::Login("/private-return".into()),
         expires_at: now_epoch().unwrap() + 60,
     }
 }
@@ -135,7 +135,7 @@ async fn legacy_preparation_retires_attempts_without_historical_events_and_requi
     auth.store_flow(key("fresh"), flow()).await.unwrap();
     assert_eq!(
         auth.take_flow(key("fresh")).await.unwrap().flow.return_to,
-        "/private-return"
+        Destination::Login("/private-return".into())
     );
 
     let reopened = unprepared_auth(store);

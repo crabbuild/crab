@@ -31,7 +31,7 @@ enum Phase {
     Ready {
         nonce: String,
         verifier: String,
-        return_to: String,
+        return_to: Destination,
     },
     Claimed,
     Admitting,

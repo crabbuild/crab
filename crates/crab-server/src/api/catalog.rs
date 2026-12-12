@@ -395,6 +395,9 @@ pub(crate) async fn visible_matching(
                 team_access_inherited = inherited > direct;
             }
             let snapshot = record.access_snapshot(document.version, source);
+            if !crate::auth::tenant_access::repository(server, principal, &snapshot).await? {
+                continue;
+            }
             let inherited = crate::repository::access::snapshot_organization_access(
                 &snapshot,
                 &organization_grants,
@@ -610,6 +613,9 @@ async fn organization_creation(
     Path(organization): Path<Uuid>,
 ) -> app::Result<Json<CreationOptions>> {
     let actor = super::organizations::actor(&server, &principal).await?;
+    if !crate::auth::tenant_access::organization(&server, &principal, organization).await? {
+        return Err(app::Error::NotFound);
+    }
     let options = server
         .cells()
         .ok_or(app::Error::CellUnavailable)?
@@ -638,6 +644,9 @@ async fn create_organization(
     Json(mut input): Json<BrowserCreation>,
 ) -> app::Result<(StatusCode, Json<CreatedRepository>)> {
     let actor = super::organizations::actor(&server, &principal).await?;
+    if !crate::auth::tenant_access::organization(&server, &principal, organization).await? {
+        return Err(app::Error::NotFound);
+    }
     input.normalize_templates();
     input.validate()?;
     let identity = app::account(&principal)?;

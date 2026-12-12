@@ -169,7 +169,7 @@ pub(crate) enum S3KeyInventory {
 fn access_key_id(id: Uuid) -> String {
     format!("{ACCESS_KEY_PREFIX}{}", id.simple()).to_ascii_uppercase()
 }
-fn parse_access_key_id(value: &str) -> Option<Uuid> {
+pub(crate) fn parse_access_key_id(value: &str) -> Option<Uuid> {
     let hex = value.strip_prefix(ACCESS_KEY_PREFIX)?;
     if hex.len() != 32 || hex.bytes().any(|byte| byte.is_ascii_lowercase()) {
         return None;

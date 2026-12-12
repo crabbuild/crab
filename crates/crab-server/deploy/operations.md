@@ -428,3 +428,56 @@ resume or reclaim its UUID/prefix, and remains exportable in the browser. A
 human then explicitly reviews/submits a new import; matching the old name does
 not reuse its physical identity. This procedure does not promise online
 cancellation of an arbitrary paused physical write or an old executable.
+
+## Native tenant administration
+
+Use the private management listener. The mTLS operator supplies the acting
+Directory UUID. Restrict this listener to trusted operators who may act as
+tenant administrators. The tenant audit records the selected actor.
+
+1. Choose a new UUID. Run `tenants bootstrap --tenant UUID --input-file team.json`
+   with `{"name":"Team","owner":{"issuer":"ISSUER","subject":"SUBJECT"}}`.
+   Save the returned administrator UUID. For team sign-in use the exact issuer.
+2. Register existing identities in Directory. Use
+   `tenants set-account --tenant UUID --account ACCOUNT --input-file grant.json`
+   with `{"actor":"ADMIN","expected_version":0,"active":true,"administrator":false}`.
+   Use `tenants account --tenant UUID --actor ADMIN --account ACCOUNT` for the
+   current version before changing a grant. Keep a second active administrator.
+   Deactivation only affects this tenant. Reactivation starts a new incarnation.
+3. Before attaching an organization, check that members have tenant grants.
+   Run `tenants bind-organization --tenant UUID --organization ORG --actor ADMIN`.
+   The actor must also own the organization. Binding is permanent. Organization
+   and repository roles remain necessary after binding.
+4. Inspect `tenants status --tenant UUID --actor ADMIN` and page
+   `tenants audit --tenant UUID --actor ADMIN` using `--after`.
+   To pause participation use `tenants set-availability --tenant UUID --input-file state.json`
+   with `{"actor":"ADMIN","expected_revision":1,"enabled":false,"reason":"Maintenance"}`.
+   Substitute the observed revision. Inspect status before restoring with a
+   fresh revision and `enabled` set to true. Private administration remains available.
+
+Qualify all replicas before binding production organizations. Current checks
+cover organization HTTP access, catalog listing and creation, repository
+membership including private fork parents, deletion and recovery, visibility,
+transfers and import admission. Transfer acceptance checks both the accepting
+user and the original requester's current enrollment. Public anonymous reads retain their
+existing policy. Service credentials check tenant availability and retain their
+separate repository permissions. Background jobs and other adapters require
+separate qualification before relying on tenant isolation.
+
+### Approve personal credentials
+
+Bound organizations require approval in addition to existing credential and
+repository permissions. Use `tenants set-approval --tenant UUID --input-file approval.json`
+with the current tenant revision, target account and public credential identifier.
+
+```json
+{"actor":"ADMIN","account":"ACCOUNT","expected_revision":3,"credential":{"kind":"pat","id":"TOKEN_UUID"},"approved":true,"reason":"Release job"}
+```
+
+For S3 use `{"kind":"s3","access_key_id":"ACCESS_KEY_ID"}`. Never supply the
+secret. To revoke, submit the same identifier with the current revision,
+`approved` set to false and an audit reason. Inspect the tenant audit after
+a lost reply. An approval does not issue credentials or override expiration,
+revocation or repository policy. Reactivating a deactivated member requires
+fresh approvals. These controls apply at tenant admission. Qualify each
+transport before rollout.

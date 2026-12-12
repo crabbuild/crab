@@ -80,6 +80,12 @@ async fn native_browser_confirms_outside_collaborator_removal() {
         .await;
     browser
         .run(&[
+            "wait",
+            "[aria-label='Organization settings'] a[href*='tab=audit']",
+        ])
+        .await;
+    browser
+        .run(&[
             "find",
             "role",
             "link",

@@ -36,6 +36,18 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 {{- end }}
 
+{{- define "crab-server.peerSecretProjection" -}}
+- secret:
+    name: {{ required "cells.existingSecret is required" .Values.cells.existingSecret }}
+    items:
+      - key: {{ .Values.cells.certificateKey }}
+        path: peer/tls.crt
+      - key: {{ .Values.cells.privateKeyKey }}
+        path: peer/tls.key
+      - key: {{ .Values.cells.caKey }}
+        path: peer/ca.crt
+{{- end }}
+
 {{- define "crab-server.image" -}}
 {{- $repository := required "image.repository is required" .Values.image.repository -}}
 {{- if contains "@" $repository -}}
@@ -68,7 +80,7 @@ url = {{ required "config.storageUrl is required when config.existingConfigMap i
 
 [cells]
 data_dir = "/var/lib/crab/cells"
-local_disk_limit_bytes = {{ .Values.scratch.sizeBytes }}
+local_disk_limit_bytes = {{ .Values.scratch.sizeBytes | int64 }}
 peer_advertise = "https://127.0.0.1:8789"
 peer_tls_server_name = {{ required "cells.tlsServerName is required" .Values.cells.tlsServerName | toJson }}
 peer_certificate = "/run/secrets/crab/peer/tls.crt"
@@ -76,6 +88,12 @@ peer_private_key = "/run/secrets/crab/peer/tls.key"
 peer_ca = "/run/secrets/crab/peer/ca.crt"
 
 [auth]
+{{- if eq .Values.config.auth.provider "github" }}
+{{- if or (not .Values.secrets.oidcClientSecretKey) .Values.secrets.scimTokenKey }}
+{{- fail "GitHub requires a client secret and supports Crab-managed membership" }}
+{{- end }}
+provider = "github"
+{{- end }}
 issuer = {{ required "config.auth.issuer is required when config.existingConfigMap is empty" .Values.config.auth.issuer | toJson }}
 client_id = {{ required "config.auth.clientId is required when config.existingConfigMap is empty" .Values.config.auth.clientId | toJson }}
 public_url = {{ required "config.auth.publicUrl is required when config.existingConfigMap is empty" .Values.config.auth.publicUrl | toJson }}

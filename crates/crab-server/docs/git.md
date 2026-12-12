@@ -46,6 +46,10 @@ Token rules:
   cleanup. Authentication rejects any token missing from the current index.
 - Revocation is enforced on the next request; an already admitted request drains
 
+If the repository or organization credential store is unavailable, Git and LFS
+requests with a deploy or automation token receive HTTP 503. Retry after the
+service recovers. The server does not prompt for replacement credentials.
+
 ### Create a deploy token for CI
 
 In **Settings → Deploy tokens**, a signed-in repository administrator can

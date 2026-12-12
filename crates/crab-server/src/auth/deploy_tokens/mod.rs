@@ -23,25 +23,56 @@ pub(super) fn recognizes(password: &str) -> bool {
     password.starts_with(PREFIX)
 }
 
-pub(super) async fn verify(server: &Server, password: &str) -> Option<Principal> {
-    let address = password.strip_prefix(PREFIX)?;
-    let (repository, tail) = address.split_once('.')?;
-    let (id, secret) = tail.split_once('.')?;
-    let repository = Uuid::parse_str(repository).ok()?;
-    let id = Uuid::parse_str(id).ok()?;
-    blake3::Hash::from_hex(secret).ok()?;
-    let proof = stored::Proof {
-        id,
-        digest: key(password),
+pub(super) async fn verify(server: &Server, password: &str) -> Result<Option<Principal>> {
+    let parsed = (|| {
+        let address = password.strip_prefix(PREFIX)?;
+        let (repository, tail) = address.split_once('.')?;
+        let (id, secret) = tail.split_once('.')?;
+        let repository = Uuid::parse_str(repository).ok()?;
+        let id = Uuid::parse_str(id).ok()?;
+        blake3::Hash::from_hex(secret).ok()?;
+        if repository.is_nil() || id.is_nil() {
+            return None;
+        }
+        Some((
+            repository,
+            stored::Proof {
+                id,
+                digest: key(password),
+            },
+        ))
+    })();
+    let Some((repository, proof)) = parsed else {
+        return Ok(None);
     };
-    let expires_at = verification(server, repository, proof.clone())
-        .await
-        .ok()??;
-    Some(Principal::deploy(Credential {
+    let Some(expires_at) = verification(server, repository, proof.clone()).await? else {
+        return Ok(None);
+    };
+    Ok(Some(Principal::deploy(Credential {
         repository,
         proof,
         expires_at,
-    }))
+    })))
+}
+
+async fn verification(
+    server: &Server,
+    repository: Uuid,
+    proof: stored::Proof,
+) -> Result<Option<u64>> {
+    let Some(repo) = server.repositories.by_id(repository) else {
+        return Ok(None);
+    };
+    let cell = app::repository_cell(server, &repo)?;
+    match cell
+        .client
+        .query::<stored::Verify>(cell.target, None, proof)
+        .await
+    {
+        Ok(result) => Ok(result.output),
+        Err(crate::cells::Error::NotInitialized | crate::cells::Error::AccessDenied) => Ok(None),
+        Err(error) => Err(Error::Cell(error)),
+    }
 }
 
 pub(crate) struct Credential {
@@ -61,23 +92,6 @@ impl Credential {
         }
         Ok(())
     }
-}
-
-async fn verification(
-    server: &Server,
-    repository: Uuid,
-    proof: stored::Proof,
-) -> Result<Option<u64>> {
-    let repo = server
-        .repositories
-        .by_id(repository)
-        .ok_or(Error::NotFound)?;
-    let cell = app::repository_cell(server, &repo)?;
-    app::query_output(
-        cell.client
-            .query::<stored::Verify>(cell.target, None, proof)
-            .await,
-    )
 }
 
 pub(crate) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
