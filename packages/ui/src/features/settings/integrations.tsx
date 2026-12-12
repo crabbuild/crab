@@ -19,6 +19,7 @@ export interface Connection {
   // Crab starts and polls this operator-authorized pipeline.
   pipeline: {
     binding: string;
+    organization?: string | null;
     label: string | null;
     reviewer: IntegrationProvider | null;
   };
@@ -34,6 +35,7 @@ export interface Connections {
   available: boolean;
   items: Connection[];
   pipelines: PipelineOption[];
+  shared: (PipelineOption & { name: string })[];
   reviewers: IntegrationProvider[];
 }
 
@@ -44,7 +46,7 @@ interface Credentials {
 }
 
 export function connectionSource({ provider, pipeline }: Connection) {
-  const source = `${providerName(provider)} · ${pipeline.label ?? "pipeline unavailable"}`;
+  const source = `${pipeline.organization ? "Organization · " : ""}${providerName(provider)} · ${pipeline.label ?? "pipeline unavailable"}`;
   return pipeline.reviewer
     ? `${source} · ${providerName(pipeline.reviewer)} review`
     : source;
@@ -71,12 +73,11 @@ export function IntegrationSettings({
   async function edit(change: object, url = path) {
     setCopied("");
     setCopyError("");
-    const result = await mutation.run<Credentials | { disconnected: boolean }>(
-      url,
-      "POST",
-      change,
-    );
+    const result = await mutation.run<
+      Credentials | { disconnected: boolean } | { attached: boolean }
+    >(url, "POST", change);
     if (!result) return false;
+    receipt({});
     setCredentials("connection" in result ? result : undefined);
     setConfirmation(undefined);
     connections.retry();
@@ -185,7 +186,7 @@ export function IntegrationSettings({
       )}
       <Failure message={mutation.error} />
       <Result state={connections} timingLabel="CI connections">
-        {({ available, items, pipelines, reviewers }) => (
+        {({ available, items, pipelines, shared, reviewers }) => (
           <section
             className="settings-section"
             aria-labelledby="ci-connections-title"
@@ -206,6 +207,17 @@ export function IntegrationSettings({
               </p>
             ) : !repo.archived ? (
               <>
+                <SharedPipelines
+                  shared={shared}
+                  items={items}
+                  pending={mutation.pending}
+                  attach={(binding) =>
+                    edit(
+                      { id: receipt({ binding }), binding },
+                      endpoint(repo, "settings/integrations/attach"),
+                    )
+                  }
+                />
                 <ConfigureIntegration
                   pending={mutation.pending}
                   reviewers={reviewers}
@@ -246,20 +258,22 @@ export function IntegrationSettings({
                           connection={connection}
                           csrf={csrf}
                         />
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={mutation.pending || !available}
-                          aria-label={`Rotate credentials for ${connection.name}`}
-                          onClick={() =>
-                            setConfirmation({
-                              connection,
-                              kind: "rotate",
-                            })
-                          }
-                        >
-                          Rotate credentials
-                        </Button>
+                        {!connection.pipeline.organization && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={mutation.pending || !available}
+                            aria-label={`Rotate credentials for ${connection.name}`}
+                            onClick={() =>
+                              setConfirmation({
+                                connection,
+                                kind: "rotate",
+                              })
+                            }
+                          >
+                            Rotate credentials
+                          </Button>
+                        )}
                         <Button
                           size="sm"
                           variant="outline"
@@ -325,6 +339,50 @@ export function IntegrationSettings({
         )}
       </Result>
     </section>
+  );
+}
+
+function SharedPipelines({
+  shared,
+  items,
+  pending,
+  attach,
+}: Pick<Connections, "shared" | "items"> & {
+  pending: boolean;
+  attach: (binding: string) => Promise<boolean>;
+}) {
+  const options = shared?.filter(
+    (job) => !items.some((item) => item.pipeline.binding === job.id),
+  );
+  if (!options?.length) return null;
+  return (
+    <div className="grid gap-2 border-b p-4">
+      <h4 className="text-sm font-semibold">
+        Available from your organization
+      </h4>
+      {options.map((job) => (
+        <div
+          key={job.id}
+          className="flex flex-wrap items-center justify-between gap-2"
+        >
+          <div className="min-w-0 text-sm">
+            <strong>{job.name}</strong>
+            <p className="break-words text-muted-foreground">
+              {providerName(job.provider)} · {job.label}
+            </p>
+          </div>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={pending}
+            aria-label={`Use ${job.name}`}
+            onClick={() => void attach(job.id)}
+          >
+            Use connection
+          </Button>
+        </div>
+      ))}
+    </div>
   );
 }
 

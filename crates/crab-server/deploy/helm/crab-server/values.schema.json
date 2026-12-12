@@ -67,8 +67,9 @@
         "auth": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["issuer", "clientId", "publicUrl"],
+          "required": ["provider", "issuer", "clientId", "publicUrl"],
           "properties": {
+            "provider": { "enum": ["oidc", "github"] },
             "issuer": { "type": "string", "pattern": "^$|^https://[^/]+.*$" },
             "clientId": { "type": "string" },
             "publicUrl": { "type": "string", "pattern": "^$|^https://[^/?#]+/?$" }

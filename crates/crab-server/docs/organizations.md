@@ -143,6 +143,22 @@ the recipient's historical decision. Browser cleanup is bounded and scoped to
 its own sessions. The normal suite ignores it because it needs an external browser.
 
 
+## Share CI connections
+
+Organization owners can register pinned [CI jobs](checks.md#share-a-job-across-an-organization)
+in **Settings → Integrations**. The Organization Cell stores encrypted configuration
+and a separate catalog. The owner API uses `GET` and `POST` at
+`/api/organizations/{id}/integrations`, `POST` at its `/resources` child for
+temporary GitLab and Azure lookups, and `DELETE` at `/{binding}` for removal.
+The server checks owner authority before provider calls and the Cell checks
+ownership on writes. Deleted binding IDs cannot be reused.
+
+Repository admins discover approved jobs in the `shared` array of
+`GET /api/repos/{owner}/{name}/settings/integrations`. POST `{id, binding}` to
+its `/attach` child with a fresh connection UUID and the selected binding UUID.
+The server resolves the current organization and ownership epoch from the
+repository. The attachment response contains no credentials.
+
 ## Manage organization automation credentials
 
 Open **Automation** as a signed-in organization owner. Create a named

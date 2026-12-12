@@ -1271,13 +1271,16 @@ pub(crate) async fn membership(
         if !principal.can_read(repo.id) {
             return Err(Error::NotFound);
         }
-        if principal.is_local() && repo.organization.is_some() {
+        if repo.organization.is_some() {
             let snapshot = server
                 .catalog()
                 .ok_or(Error::NotFound)?
                 .membership_for_repository(repo.id, &repo.config.owner, &repo.config.name)
                 .await
                 .map_err(repository_access_error)?;
+            if !crate::auth::tenant_access::repository(server, principal, &snapshot).await? {
+                return Err(Error::NotFound);
+            }
             // A local credential must not bypass catalog removal on a stale peer.
             if snapshot.ownership_epoch != repo.ownership_epoch
                 || snapshot.forked_from != repo.forked_from
@@ -1381,6 +1384,9 @@ pub(crate) async fn membership_for_config(
     config: &crate::RepositoryConfig,
     snapshot: crate::catalog::MembershipSnapshot,
 ) -> Result<Membership> {
+    if !crate::auth::tenant_access::repository(server, principal, &snapshot).await? {
+        return Err(Error::NotFound);
+    }
     let organization = snapshot.organization.as_ref().map(|access| access.id);
     if principal.is_local() {
         return Ok(Membership {
@@ -1402,7 +1408,7 @@ pub(crate) async fn membership_for_config(
     let issuer = server.auth.as_ref().ok_or(Error::NotFound)?.issuer();
     let mut organizations = std::collections::HashMap::new();
     if !principal.is_anonymous()
-        && !principal.is_deploy()
+        && principal.deploy_credential().is_none()
         && principal.automation_credential().is_none()
     {
         if let Some(source) = &snapshot.organization {
@@ -1434,6 +1440,9 @@ pub(crate) async fn membership_for_config(
             )
             .await?
     } else {
+        if let Some(credential) = principal.deploy_credential() {
+            credential.authorize(server, snapshot.repository_id).await?;
+        }
         principal
             .with_catalog_membership(
                 snapshot.repository_id,

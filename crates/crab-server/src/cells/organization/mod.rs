@@ -21,6 +21,7 @@ mod commands;
 pub(crate) mod dataset_admission;
 pub(crate) mod development;
 pub(crate) mod discovery;
+pub(crate) mod integrations;
 mod invitations;
 pub(crate) mod issue_types;
 pub(crate) mod membership;
@@ -30,6 +31,7 @@ mod reads;
 pub(crate) mod repositories;
 pub(crate) mod repository_policy;
 pub(crate) mod rulesets;
+pub(crate) mod tenant;
 use teams::repository_access::{
     CodeOwnerTeams, InspectMemberRepositoryRoles, RepositoryTeamNames, RepositoryTeamRoster,
     RepositoryTeamsForActor,
@@ -223,6 +225,9 @@ pub(in crate::cells) fn schedule_alarm(context: &Transaction<'_>) -> Result<()> 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Action {
+    TenantBound {
+        tenant: Uuid,
+    },
     Created,
     MemberConverted {
         member: Uuid,
@@ -570,6 +575,8 @@ pub(in crate::cells) fn authorize(
             | properties::GetValues::ID
             | properties::search::MatchRepositories::ID
             | properties::search::Fields::ID
+            | integrations::List::ID
+            | integrations::Configuration::ID
             | issue_types::Active::ID
             | automation::Verify::ID,
             false,
@@ -592,6 +599,8 @@ pub(in crate::cells) fn authorize(
         ) => {
             return Ok(());
         }
+        (tenant::GetBinding::ID, false) => return Ok(()),
+        (tenant::Bind::ID, true) => true,
         (discovery::GetLanding::ID, false) => return Ok(()),
         // Only trusted catalog recovery finalizes a prepared departure.
         // Self-removal may already have ended the original owner's access.
@@ -627,6 +636,7 @@ pub(in crate::cells) fn authorize(
             | properties::SetSchema::ID
             | properties::SetSelection::ID
             | properties::PrepareTransferValues::ID
+            | integrations::Edit::ID
             | issue_types::Replace::ID
             | automation::Change::ID,
             true,
@@ -770,6 +780,10 @@ pub(in crate::cells) fn dispatch_read(
         rulesets::Applicable::ID => invoke_read::<rulesets::Applicable>(context, input),
         rulesets::NameProtection::ID => invoke_read::<rulesets::NameProtection>(context, input),
         properties::GetSchema::ID => invoke_read::<properties::GetSchema>(context, input),
+        integrations::List::ID => invoke_read::<integrations::List>(context, input),
+        integrations::Configuration::ID => {
+            invoke_read::<integrations::Configuration>(context, input)
+        }
         issue_types::Get::ID => invoke_read::<issue_types::Get>(context, input),
         issue_types::Active::ID => invoke_read::<issue_types::Active>(context, input),
         properties::GetValues::ID => invoke_read::<properties::GetValues>(context, input),
@@ -786,6 +800,7 @@ pub(in crate::cells) fn dispatch_read(
         teams::MentionMembers::ID => invoke_read::<teams::MentionMembers>(context, input),
         automation::List::ID => invoke_read::<automation::List>(context, input),
         automation::Verify::ID => invoke_read::<automation::Verify>(context, input),
+        tenant::GetBinding::ID => invoke_read::<tenant::GetBinding>(context, input),
         GetOrganization::ID => invoke_read::<GetOrganization>(context, input),
         discovery::GetLanding::ID => invoke_read::<discovery::GetLanding>(context, input),
         ListMembers::ID => invoke_read::<ListMembers>(context, input),
@@ -806,6 +821,7 @@ pub(in crate::cells) fn dispatch_mutation(
     input: Value,
 ) -> Result<MutationResult<Value>> {
     match operation {
+        tenant::Bind::ID => invoke_mutation::<tenant::Bind>(context, input),
         #[cfg(test)]
         dataset_admission::Expire::ID => {
             invoke_mutation::<dataset_admission::Expire>(context, input)
@@ -883,6 +899,7 @@ pub(in crate::cells) fn dispatch_mutation(
         }
         rulesets::Replace::ID => invoke_mutation::<rulesets::Replace>(context, input),
         properties::SetSchema::ID => invoke_mutation::<properties::SetSchema>(context, input),
+        integrations::Edit::ID => invoke_mutation::<integrations::Edit>(context, input),
         issue_types::Replace::ID => invoke_mutation::<issue_types::Replace>(context, input),
         properties::SetValues::ID => invoke_mutation::<properties::SetValues>(context, input),
         properties::InitializeImportValues::ID => {

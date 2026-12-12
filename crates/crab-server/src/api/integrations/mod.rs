@@ -28,6 +28,7 @@ mod outbound;
 mod outbound_tests;
 pub(crate) mod pipelines;
 pub(crate) use pipelines::Pipelines;
+use pipelines::managed::organization;
 
 pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
     Router::new()
@@ -48,6 +49,7 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
             axum::routing::post(pipelines::managed::configure)
                 .layer(DefaultBodyLimit::max(32 * 1024)),
         )
+        .merge(organization::routes())
         .merge(pipelines::routes())
         .merge(outbound::routes())
         .route_layer(middleware::from_fn_with_state(server, app::admit))
@@ -75,13 +77,29 @@ fn admin(
     Ok(repo)
 }
 
-fn view(server: &Server, repo: &Repository, connection: &stored::Connection) -> Value {
+fn view(
+    server: &Server,
+    repo: &Repository,
+    connection: &stored::Connection,
+    shared: &[organization::JobOption],
+) -> Value {
     let pipeline = &connection.pipeline;
+    let label = if connection.organization.is_some() {
+        shared
+            .iter()
+            .find(|job| job.matches(connection))
+            .map(|job| job.label.clone())
+    } else {
+        connection
+            .managed_label
+            .clone()
+            .or_else(|| server.pipelines.label(repo.id, pipeline))
+    };
     json!({
         "id": connection.id, "name": connection.name, "provider": pipeline.provider,
         "credential_version": connection.credential,
         "pipeline": {
-            "binding": pipeline.binding, "label": connection.managed_label.clone().or_else(|| server.pipelines.label(repo.id, pipeline)),
+            "binding": pipeline.binding, "label":label, "organization":connection.organization,
             "reviewer": pipeline.reviewer,
         },
     })
@@ -106,13 +124,14 @@ async fn settings(
     let repo = admin(&server, &principal, &key)?;
     let rows = connections(&server, &repo).await?;
     require_admin(&server, &principal, &repo).await?;
+    let shared = organization::options(&server, &repo).await?;
     let items = rows
         .iter()
-        .map(|row| view(&server, &repo, row))
+        .map(|row| view(&server, &repo, row, &shared))
         .collect::<Vec<_>>();
     Ok(Json(
         json!({"available": shared_key(&server).is_some(), "items": items,
-            "pipelines": server.pipelines.options(repo.id), "reviewers": Reviewer::ALL}),
+            "shared":shared,"pipelines": server.pipelines.options(repo.id), "reviewers": Reviewer::ALL}),
     ))
 }
 
@@ -200,11 +219,14 @@ async fn edit(
 fn changed(server: &Server, repo: &Repository, outcome: stored::Changed) -> Result<Json<Value>> {
     let key = shared_key(server);
     match outcome {
+        stored::Changed::Saved(row) if row.organization.is_some() => {
+            Ok(Json(json!({"attached":true})))
+        }
         stored::Changed::Saved(row) => {
             let key = key.ok_or(Error::CellContract("CI credential root is missing"))?;
             let (ci, review) = pipelines::credentials(key, repo.id, &row)?;
             Ok(Json(json!({
-                "connection":view(server, repo, &row), "ci_token":ci, "review_token":review,
+                "connection":view(server, repo, &row,&[]), "ci_token":ci, "review_token":review,
             })))
         }
         stored::Changed::Disconnected => Ok(Json(json!({"disconnected":true}))),

@@ -1676,3 +1676,176 @@ test("an owner inspects provider sources and explicitly retains a member manuall
   ).toHaveCount(0);
   expect(sources.sources).toHaveLength(1);
 });
+
+test("owners search, configure and revoke an organization CI job", async ({
+  page,
+}) => {
+  await fixture(page);
+  const path = `/api/organizations/${id}/integrations`;
+  let items: { id: string; name: string; label: string; provider: string }[] =
+    [];
+  await page.route(
+    (url) => url.pathname === path || url.pathname.startsWith(path + "/"),
+    (route) => {
+      const request = route.request();
+      if (new URL(request.url()).pathname === path + "/resources") {
+        expect(request.postDataJSON()).toEqual({
+          provider: "gitlab",
+          secret: "fixture-token",
+        });
+        return route.fulfill({ json: [{ id: 17, name: "team/ci" }] });
+      }
+      if (request.method() === "GET")
+        return route.fulfill({ json: { items, available: true } });
+      if (request.method() === "DELETE") {
+        expect(new URL(request.url()).pathname).toBe(path + "/" + items[0].id);
+        items = [];
+        return route.fulfill({ json: { disconnected: true } });
+      }
+      const body = request.postDataJSON();
+      expect(body).toEqual({
+        id: expect.any(String),
+        name: "Linux checks",
+        reviewer: null,
+        configuration: {
+          job: {
+            provider: "gitlab",
+            project_id: 17,
+            branch: "main",
+            commit: "b".repeat(40),
+          },
+          secret: "fixture-token",
+        },
+      });
+      items = [
+        {
+          id: body.id,
+          name: body.name,
+          label: "Project 17 · main",
+          provider: "gitlab",
+        },
+      ];
+      return route.fulfill({ json: { ci_token: "fixture-ci" } });
+    },
+  );
+  await page.goto(root + "?tab=settings");
+  await page.getByRole("link", { name: "Integrations", exact: true }).click();
+  const catalog = page.getByRole("region", { name: "Connector catalog" });
+  await expect(catalog.getByRole("button")).toHaveCount(5);
+  await expectNoAccessibilityViolations(page);
+  await page.getByLabel("Search connectors").fill("gitlab");
+  await expect(catalog.getByRole("button")).toHaveCount(1);
+  await catalog.getByRole("button", { name: "Connect GitLab CI/CD" }).click();
+  await page.getByLabel("Connection name").fill("Linux checks");
+  await page.getByLabel("Control branch").fill("main");
+  await page.getByLabel("Control commit SHA").fill("b".repeat(40));
+  await page.getByLabel("GitLab API token").fill("fixture-token");
+  await page.getByRole("button", { name: "Find GitLab projects" }).click();
+  await page.getByLabel("Select a project").selectOption("17");
+  await expect(page.getByLabel("GitLab.com project ID")).toHaveValue("17");
+  await page.getByRole("button", { name: "Save integration" }).click();
+  await expect(page.getByLabel("Organization CI token")).toHaveValue(
+    "fixture-ci",
+  );
+  await page.getByRole("button", { name: "Done", exact: true }).click();
+  await page.reload();
+  await expect(page.getByText("Linux checks")).toBeVisible();
+  await expect(page.getByLabel("Organization CI token")).toHaveCount(0);
+  await page.getByRole("button", { name: "Remove Linux checks" }).click();
+  await page.getByRole("button", { name: "Remove connection" }).click();
+  await expect(page.getByText("Linux checks")).toHaveCount(0);
+});
+
+test("Azure pipeline lookup errors preserve the setup form and allow retry", async ({
+  page,
+}) => {
+  await fixture(page);
+  const path = `/api/organizations/${id}/integrations`;
+  await page.route(
+    (url) => url.pathname === path,
+    (route) => route.fulfill({ json: { available: true, items: [] } }),
+  );
+  await page.route(
+    (url) => url.pathname === path + "/resources",
+    (route) => {
+      const input = route.request().postDataJSON();
+      expect(input).toMatchObject({
+        provider: "azure_pipelines",
+        organization: "team",
+        project: "product",
+      });
+      if (input.secret === "old-token")
+        return route.fulfill({
+          status: 400,
+          json: { error: { message: "Check the project and token access." } },
+        });
+      return route.fulfill({ json: [{ id: 42, name: "Build" }] });
+    },
+  );
+  await page.goto(root + "?tab=integrations");
+  await page.getByRole("button", { name: "Connect Azure Pipelines" }).click();
+  await page.getByLabel("Connection name").fill("Build");
+  await page.getByLabel("Azure DevOps organization").fill("team");
+  await page.getByLabel("Project slug or ID").fill("product");
+  const credential = page.getByLabel("Azure DevOps personal access token");
+  const find = page.getByRole("button", { name: "Find Azure pipelines" });
+  await credential.fill("old-token");
+  await find.click();
+  await expect(
+    page.getByText("Check the project and token access.", { exact: true }),
+  ).toBeVisible();
+  await credential.fill("replacement-token");
+  await find.click();
+  await page.getByLabel("Select a pipeline").selectOption("42");
+  await expect(page.getByLabel("YAML pipeline ID")).toHaveValue("42");
+  await expect(page.getByLabel("Connection name")).toHaveValue("Build");
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await selectDarkTheme(page);
+  await expectNoAccessibilityViolations(page);
+});
+
+test("GitHub Actions setup preserves the multiline App key and numeric IDs", async ({
+  page,
+}) => {
+  await fixture(page);
+  const path = `/api/organizations/${id}/integrations`;
+  const key = "fixture first line\nfixture second line";
+  const commit = "a".repeat(40);
+  await page.route(
+    (url) => url.pathname === path,
+    (route) => {
+      if (route.request().method() === "GET")
+        return route.fulfill({ json: { available: true, items: [] } });
+      expect(route.request().postDataJSON().configuration).toEqual({
+        job: {
+          provider: "github_actions",
+          repository: "team/control",
+          repository_id: 11,
+          workflow: 22,
+          app_id: 33,
+          installation: 44,
+          branch: "main",
+          commit,
+        },
+        secret: key,
+      });
+      return route.fulfill({ json: { ci_token: "fixture-ci" } });
+    },
+  );
+  await page.goto(root + "?tab=integrations");
+  await page.getByRole("button", { name: "Connect GitHub Actions" }).click();
+  await page.getByLabel("Connection name").fill("Test PRs");
+  await page.getByLabel("Control repository (owner/name)").fill("team/control");
+  await page.getByLabel("Repository ID").fill("11");
+  await page.getByLabel("Workflow ID").fill("22");
+  await page.getByLabel("GitHub App ID").fill("33");
+  await page.getByLabel("Installation ID").fill("44");
+  await page.getByLabel("Control branch").fill("main");
+  await page.getByLabel("Control commit SHA").fill(commit);
+  await page.getByLabel("GitHub App private key (PEM)").fill(key + "\n");
+  await page.getByRole("button", { name: "Save integration" }).click();
+  await expect(page.getByLabel("Organization CI token")).toHaveValue(
+    "fixture-ci",
+  );
+  await expect(page.getByLabel("GitHub App private key (PEM)")).toHaveCount(0);
+});

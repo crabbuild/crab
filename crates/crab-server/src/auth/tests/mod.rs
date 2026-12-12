@@ -306,7 +306,7 @@ async fn shared_state_crosses_replica_boundaries_and_consumes_flows_once() {
                 provider: AuthProvider::Oidc,
                 nonce: Nonce::new("nonce".into()),
                 verifier: PkceCodeVerifier::new("v".repeat(43)),
-                return_to: "/team/private".into(),
+                return_to: Destination::Login("/team/private".into()),
                 expires_at: now_epoch().unwrap() + 60,
             },
         )
@@ -314,7 +314,7 @@ async fn shared_state_crosses_replica_boundaries_and_consumes_flows_once() {
         .unwrap();
     assert_eq!(
         second.take_flow(flow_key).await.unwrap().flow.return_to,
-        "/team/private"
+        Destination::Login("/team/private".into())
     );
     assert!(matches!(
         first.take_flow(flow_key).await,

@@ -6,6 +6,7 @@ import {
   IssueOpenedIcon,
   LogIcon,
   PeopleIcon,
+  PlugIcon,
   RepoDeletedIcon,
   ShieldLockIcon,
   TableIcon,
@@ -34,6 +35,7 @@ import type {
 } from "@/lib/contracts";
 import { OrganizationAuditLog } from "./audit-log";
 import { DeletedRepositories } from "./deleted-repositories";
+import { OrganizationIntegrations } from "./integrations";
 import { OrganizationAutomation } from "./automation";
 import {
   organizationHref,
@@ -53,6 +55,7 @@ const sections = {
   "issue-types": ["Issue types", IssueOpenedIcon],
   "project-policy": ["Projects", TableIcon],
   automation: ["Automation", HubotIcon],
+  integrations: ["Integrations", PlugIcon],
   audit: ["Audit log", LogIcon],
   "deleted-repositories": ["Deleted repositories", RepoDeletedIcon],
 } as const;
@@ -71,6 +74,7 @@ const groups: { label?: string; items: Section[] }[] = [
       "issue-types",
       "project-policy",
       "automation",
+      "integrations",
     ],
   },
   { label: "Archive", items: ["audit", "deleted-repositories"] },
@@ -118,6 +122,9 @@ export function OrganizationSettings({
     ),
     "issue-types": (
       <OrganizationIssueTypes key={id} organization={id} csrf={csrf} />
+    ),
+    integrations: (
+      <OrganizationIntegrations key={id} organization={id} csrf={csrf} />
     ),
     automation: <OrganizationAutomation organization={id} csrf={csrf} />,
     audit: <OrganizationAuditLog id={id} url={url} />,

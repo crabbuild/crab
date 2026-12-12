@@ -14,6 +14,7 @@ pub(crate) mod s3_keys;
 pub(crate) mod scim;
 mod session_state;
 mod state;
+pub(crate) mod tenant_access;
 use session_state::IdentitySessionMarker;
 mod transport;
 pub(crate) use accounts::AccountState;
@@ -240,11 +241,27 @@ impl GitToken {
 mod principal;
 pub(crate) use principal::Principal;
 
+// Ordinary login keeps the tagged release's string destination. A provider
+// check is a distinct object so an older replica cannot issue a session for it.
+#[derive(Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[serde(untagged, deny_unknown_fields)]
+enum Destination {
+    Login(String),
+    ProviderCheck {
+        configuration: [u8; 32],
+    },
+    Tenant {
+        tenant: uuid::Uuid,
+        sign_in: uuid::Uuid,
+        selection: [u8; 32],
+    },
+}
+
 struct Flow {
     provider: AuthProvider,
     nonce: Nonce,
     verifier: PkceCodeVerifier,
-    return_to: String,
+    return_to: Destination,
     expires_at: u64,
 }
 
@@ -607,6 +624,8 @@ pub(crate) fn routes() -> axum::Router<std::sync::Arc<crate::server::Server>> {
         .merge(s3_keys::routes())
         .route("/api/session", get(session))
         .route("/auth/login", get(login))
+        .route("/auth/qualify", get(http::qualify))
+        .route("/auth/tenants/{tenant}/sso", get(http::tenant_sso::start))
         .route("/auth/callback", get(callback))
         .route("/auth/logout", post(logout))
         .route(
