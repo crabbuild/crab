@@ -10,9 +10,11 @@ use crate::cells::repository::{
 };
 use cell::BuildId;
 
+mod azure;
 mod buildkite;
 mod external;
 mod github;
+mod gitlab;
 mod http;
 pub(super) mod managed;
 mod transport;
@@ -57,15 +59,21 @@ struct Request {
 }
 
 impl Request {
+    fn variables(&self) -> impl Iterator<Item = (&'static str, String)> + '_ {
+        self.env
+            .iter()
+            .map(|(&key, value)| (key, value.clone()))
+            .chain(std::iter::once((
+                "CRAB_DISPATCH",
+                self.dispatch.to_string(),
+            )))
+    }
+
     /// The run contract as lower-case pipeline inputs, with the dispatch ID.
     fn inputs(&self) -> serde_json::Map<String, Value> {
-        let mut inputs: serde_json::Map<_, _> = self
-            .env
-            .iter()
+        self.variables()
             .map(|(name, value)| (name.to_ascii_lowercase(), json!(value)))
-            .collect();
-        inputs.insert("crab_dispatch".into(), json!(self.dispatch));
-        inputs
+            .collect()
     }
 }
 
@@ -127,7 +135,15 @@ impl Pipelines {
         Ok(Self { bindings })
     }
 
-    fn active(&self, repo: Uuid, row: &stored::Connection) -> bool {
+    fn active(
+        &self,
+        repo: Uuid,
+        row: &stored::Connection,
+        shared: &[managed::organization::JobOption],
+    ) -> bool {
+        if row.organization.is_some() {
+            return shared.iter().any(|job| job.matches(row));
+        }
         row.managed_label.is_some() || self.binding(repo, &row.pipeline).is_some()
     }
 
@@ -310,7 +326,7 @@ async fn advance(
         return Ok(());
     }
     let managed;
-    let adapter = if row.managed_label.is_some() {
+    let adapter = if row.managed_label.is_some() || row.organization.is_some() {
         let Some(value) = managed::adapter(server, repo, row).await? else {
             return Ok(());
         };
@@ -471,7 +487,7 @@ pub(super) async fn retry(
         return Ok(Json(json!({"queued":true})));
     }
     let (run, row) = get(previous).await?.ok_or(Error::NotFound)?;
-    if row.id != connection || !server.pipelines.active(repo.id, &row) {
+    if row.id != connection || !active(&server, &repo, &row).await? {
         return Err(Error::NotFound);
     }
     let Some(live) = transport::live_head(&server, &repo, run.target.pull).await? else {
@@ -500,15 +516,43 @@ pub(super) async fn retry(
     Ok(Json(json!({"queued":true})))
 }
 
+async fn active(server: &Server, repo: &Repository, row: &stored::Connection) -> Result<bool> {
+    let shared = if row.organization.is_some() {
+        managed::organization::options(server, repo).await?
+    } else {
+        vec![]
+    };
+    Ok(server.pipelines.active(repo.id, row, &shared))
+}
+
+pub(in crate::api) async fn installed(
+    server: &Server,
+    repo: &Repository,
+) -> Result<Vec<(Uuid, [u8; 32])>> {
+    let mut entries = server.pipelines.installed(repo.id);
+    entries.extend(
+        managed::organization::options(server, repo)
+            .await?
+            .into_iter()
+            .map(|job| (job.id, job.revision)),
+    );
+    Ok(entries)
+}
+
 async fn sweep(
     server: &Server,
     repo: &Repository,
     before: Option<String>,
 ) -> Result<Option<String>> {
     let rows = connections(server, repo).await?;
+    let shared = if rows.iter().any(|row| row.organization.is_some()) {
+        managed::organization::options(server, repo).await?
+    } else {
+        vec![]
+    };
     let rows: Vec<_> = rows
         .iter()
-        .filter(|row| server.pipelines.active(repo.id, row))
+        .filter(|row| server.pipelines.active(repo.id, row, &shared))
         .collect();
     if rows.is_empty() {
         return Ok(None);

@@ -148,7 +148,11 @@ pub(super) async fn load(
                     } else {
                         Vec::new()
                     },
-                    pipelines: server.pipelines.installed(repo.id),
+                    pipelines: if rule.required_integrations.is_empty() {
+                        vec![]
+                    } else {
+                        crate::api::integrations::pipelines::installed(server, repo).await?
+                    },
                 },
             )
             .await,

@@ -8,6 +8,14 @@ use serde::{Deserialize, Serialize};
 use super::*;
 use crate::config::{BuildkiteJob, ExternalJob, GitHubActionsJob};
 
+pub(in crate::api::integrations) mod organization;
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Resource {
+    pub id: u64,
+    pub name: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::api::integrations) struct Setup {
@@ -30,19 +38,23 @@ enum Job {
     GithubActions(GitHubActionsJob),
     Buildkite(BuildkiteJob),
     External(ExternalJob),
+    Gitlab(gitlab::Job),
+    AzurePipelines(azure::Job),
 }
 
 impl Configuration {
-    fn adapter(&self, server: &Server) -> Result<Box<dyn Adapter>> {
+    fn adapter(self, server: &Server) -> Result<Box<dyn Adapter>> {
         let invalid = Error::Invalid("Invalid pipeline settings or provider credential");
-        match &self.job {
+        match self.job {
+            Job::Gitlab(job) => Ok(Box::new(gitlab::GitLab::new(job, self.secret)?)),
+            Job::AzurePipelines(job) => Ok(Box::new(azure::Azure::new(job, self.secret)?)),
             Job::GithubActions(job) if job.valid() && self.secret.len() <= 16 * 1024 => {
-                github::GitHubActions::from_pem(job, self.secret.as_bytes())
+                github::GitHubActions::from_pem(&job, self.secret.as_bytes())
                     .map(|a| Box::new(a) as Box<dyn Adapter>)
                     .map_err(|_| invalid)
             }
             Job::Buildkite(job) if job.valid() && http::valid_token(&self.secret) => {
-                buildkite::Buildkite::new(job, self.secret.clone())
+                buildkite::Buildkite::new(&job, self.secret)
                     .map(|a| Box::new(a) as Box<dyn Adapter>)
                     .map_err(|_| invalid)
             }
@@ -55,11 +67,7 @@ impl Configuration {
                     .map_err(|_| Error::Invalid("Use a public HTTPS connector endpoint without credentials, query or fragment"))?;
                 let client = http::managed_client(policy.allow_private_http())
                     .map_err(|_| Error::CellContract("Connector client unavailable"))?;
-                Ok(Box::new(external::External::new(
-                    job,
-                    self.secret.clone(),
-                    client,
-                )))
+                Ok(Box::new(external::External::new(&job, self.secret, client)))
             }
             _ => Err(invalid),
         }
@@ -88,9 +96,49 @@ pub(in crate::api::integrations) async fn configure(
 ) -> Result<Json<Value>> {
     let repo = admin(&server, &principal, &key)?;
     require_admin(&server, &principal, &repo).await?;
-    let key = encryption_key(&server)?;
-    let adapter = input.configuration.adapter(&server)?;
-    let bytes = serde_json::to_vec(&input.configuration)?;
+    let (adapter, revision, sealed) = seal(
+        &server,
+        encryption_key(&server)?,
+        repo.id,
+        input.id,
+        input.configuration,
+    )?;
+    let row = stored::Connection {
+        id: input.id,
+        name: input.name,
+        credential: input.id,
+        pipeline: cell::Pipeline {
+            provider: adapter.provider(),
+            binding: input.id,
+            revision,
+            reviewer: input.reviewer,
+        },
+        managed_label: Some(adapter.label()),
+        organization: None,
+    };
+    let routed = app::repository_cell(&server, &repo)?;
+    let outcome = app::command_output(
+        routed
+            .client
+            .command::<stored::Configure>(
+                routed.target,
+                app::mutation_identity()?,
+                (row, Some(sealed)),
+            )
+            .await,
+    )?;
+    super::super::changed(&server, &repo, outcome)
+}
+
+fn seal(
+    server: &Server,
+    key: [u8; 32],
+    scope: Uuid,
+    id: Uuid,
+    config: Configuration,
+) -> Result<(Box<dyn Adapter>, [u8; 32], String)> {
+    let bytes = serde_json::to_vec(&config)?;
+    let adapter = config.adapter(server)?;
     // A retry reuses its connection ID. Compare the entire request, including
     // its credential, independently of the randomized encryption nonce.
     let revision = *blake3::keyed_hash(
@@ -104,31 +152,12 @@ pub(in crate::api::integrations) async fn configure(
             XNonce::from_slice(&nonce),
             Payload {
                 msg: &bytes,
-                aad: &aad(repo.id, input.id, &revision),
+                aad: &aad(scope, id, &revision),
             },
         )
         .map_err(|_| Error::CellContract("Could not encrypt CI configuration"))?;
     let sealed = STANDARD.encode([nonce.as_slice(), &ciphertext].concat());
-    let row = stored::Connection {
-        id: input.id,
-        name: input.name,
-        credential: input.id,
-        pipeline: cell::Pipeline {
-            provider: adapter.provider(),
-            binding: input.id,
-            revision,
-            reviewer: input.reviewer,
-        },
-        managed_label: Some(adapter.label()),
-    };
-    let routed = app::repository_cell(&server, &repo)?;
-    let outcome = app::command_output(
-        routed
-            .client
-            .command::<stored::Configure>(routed.target, app::mutation_identity()?, (row, sealed))
-            .await,
-    )?;
-    super::super::changed(&server, &repo, outcome)
+    Ok((adapter, revision, sealed))
 }
 
 pub(super) async fn adapter(
@@ -136,6 +165,9 @@ pub(super) async fn adapter(
     repo: &Repository,
     row: &stored::Connection,
 ) -> Result<Option<Box<dyn Adapter>>> {
+    if let Some(org) = row.organization {
+        return organization::adapter(server, repo, org, row).await;
+    }
     let routed = app::repository_cell(server, repo)?;
     let Some(sealed) = app::query_output(
         routed
@@ -146,21 +178,39 @@ pub(super) async fn adapter(
     else {
         return Ok(None);
     };
+    open(
+        server,
+        encryption_key(server)?,
+        repo.id,
+        row.id,
+        &row.pipeline.revision,
+        sealed,
+    )
+    .map(Some)
+}
+
+fn open(
+    server: &Server,
+    key: [u8; 32],
+    scope: Uuid,
+    id: Uuid,
+    revision: &[u8; 32],
+    sealed: String,
+) -> Result<Box<dyn Adapter>> {
     let unreadable = || Error::CellContract("Could not read the stored CI configuration");
     let bytes = STANDARD.decode(sealed).map_err(|_| unreadable())?;
     let (nonce, ciphertext) = bytes.split_at_checked(24).ok_or_else(unreadable)?;
-    let key = encryption_key(server)?;
     let plaintext = XChaCha20Poly1305::new((&key).into())
         .decrypt(
             XNonce::from_slice(nonce),
             Payload {
                 msg: ciphertext,
-                aad: &aad(repo.id, row.id, &row.pipeline.revision),
+                aad: &aad(scope, id, revision),
             },
         )
         .map_err(|_| unreadable())?;
     let config: Configuration = serde_json::from_slice(&plaintext).map_err(|_| unreadable())?;
-    config.adapter(server).map(Some)
+    config.adapter(server)
 }
 
 #[cfg(test)]

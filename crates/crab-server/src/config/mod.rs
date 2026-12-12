@@ -113,7 +113,7 @@ impl PipelineBinding {
     }
 }
 
-fn pinned(branch: &str, commit: &str) -> bool {
+pub(crate) fn pinned(branch: &str, commit: &str) -> bool {
     branch.len() <= 255
         && valid_repository_branch(branch)
         && commit.len() == 40

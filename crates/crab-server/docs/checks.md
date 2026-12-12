@@ -369,7 +369,7 @@ private PR or a PR from a private organization fork needs no copy on another
 Git host. For fork PRs, connect the pipeline to the upstream repository. Each
 result can link to its provider build on the PR **Checks** tab. **Settings →
 Integrations → Recent runs** shows dispatch IDs and results. Crab supports
-Buildkite, GitHub Actions, and [external CI connectors](#external-ci-connectors)
+Buildkite, GitHub Actions, GitLab CI/CD, Azure Pipelines, and [external CI connectors](#external-ci-connectors)
 for pipelines, and CodeRabbit for advisory reviews. A repository can have up to
 16 CI connections.
 
@@ -390,6 +390,8 @@ name the check, and enter the trusted job and its credential.
 | --- | --- | --- |
 | GitHub Actions | Control repository name and ID, workflow ID, branch, commit SHA, App ID and installation ID | GitHub App private key (PEM) |
 | Buildkite | Organization and pipeline slugs, pipeline UUID, branch and commit SHA | Buildkite API token |
+| GitLab CI/CD | GitLab.com project ID, branch and commit SHA | Project access token with `api` scope |
+| Azure Pipelines | Azure DevOps organization, project slug or ID, YAML pipeline ID, branch and commit SHA | Personal access token with Build (Read & execute) |
 | External CI | Connector label, existing public HTTPS endpoint, job and revision | Connector Bearer token |
 
 Choose **Save integration**, then copy the issued Crab CI token into the trusted
@@ -457,6 +459,95 @@ isolated environment that cannot read `CRAB_CI_TOKEN`, the review secrets, or
 the provider's agent credentials. The checkout serves Git objects. For projects
 that require LFS or Crab file hydration, provide separate, read-only payload
 access.
+
+### Share a job across an organization
+
+1. An organization owner opens **Organization settings → Integrations**, searches
+   the catalog and chooses a provider. Enter a unique connection name, the
+   trusted job settings above and a credential scoped to the control project.
+   For GitLab, enter the token and choose **Find GitLab projects**. For Azure,
+   enter the organization, project and token, then **Find Azure pipelines**.
+   These optional lookups return up to 50 resources. Enter an ID directly if
+   the desired job is outside that list.
+2. Choose **Save integration**. Install the displayed `CRAB_CI_TOKEN` once in
+   the trusted job and set `CRAB_ORIGIN`. Each shared connection has a separate
+   token. Use isolated control jobs so one connection cannot overwrite another
+   connection's secret. Saving validates the configuration locally. Verify
+   permissions and the control revision with a real PR before requiring it.
+3. In each repository, an admin selects **Settings → Integrations → Available
+   from your organization → Use connection**. Crab starts testing ready PRs
+   with the selected job. Check **Recent runs**, then require that connection
+   in branch rules if desired. Advisory reviews use repository-local setup.
+4. Disconnecting in the repository affects only that repository. Removing
+   the shared job in organization settings revokes it everywhere. Repositories
+   show the pipeline as unavailable and previous successes no longer count.
+   For credential or revision changes, create a replacement, attach it, update
+   the rules and remove the old connection.
+
+All repository admins in the organization can opt in to any shared job.
+Grant only the permissions needed for CI. Treat the control job and its
+maintainers as trusted for every attached repository. The shared token
+can fetch and confirm current runs for that connection across those repositories.
+Keep it in a trusted step separate from PR code. Repository admins receive
+the job name, provider and label. Provider credentials stay encrypted in the
+Organization Cell. A transfer invalidates the attachment, even after transfer
+back. The limits are 32 shared jobs per organization and 16 connections of
+all kinds per repository.
+
+### GitLab CI/CD
+
+Use a private GitLab.com control project and a protected branch. Give the
+token's role permission to run the pipeline on that branch and supply
+[pipeline variables](https://docs.gitlab.com/ci/variables/#restrict-pipeline-variables).
+Keep `CRAB_CI_TOKEN` masked and protected. Restrict pipeline creation to
+trusted callers. Crab checks the branch tip before using the
+[GitLab pipelines API](https://docs.gitlab.com/api/pipelines/#create-a-new-pipeline)
+and checks the returned project, source, branch, commit and pipeline ID.
+GitLab queues by ref, so keep the control branch fixed during dispatch.
+
+In the trusted project, use a runner with Python 3 and Git. Supply your own
+`test-in-isolation` that keeps untrusted code away from secrets.
+
+```yaml
+crab-check:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "api" && $CRAB_DISPATCH'
+  script:
+    - python3 crab_ci.py checkout crab-source
+    - ./test-in-isolation crab-source
+    - python3 crab_ci.py confirm
+```
+
+### Azure Pipelines
+
+Use an Azure DevOps Services YAML pipeline. Enter a project ID if the name
+contains spaces. In the pipeline UI allow [queue-time overrides](https://learn.microsoft.com/en-us/azure/devops/pipelines/process/variables?view=azure-devops#allow-at-queue-time)
+for `CRAB_RUN_URL`, `CRAB_HEAD_SHA`, `CRAB_BASE_SHA`, `CRAB_REVIEW` and
+`CRAB_DISPATCH`. Keep `CRAB_ORIGIN` fixed and `CRAB_CI_TOKEN` secret.
+Crab [queues the pipeline](https://learn.microsoft.com/en-us/rest/api/azure/devops/pipelines/runs/run-pipeline?view=azure-devops-rest-7.1)
+with the control branch and commit for the self repository. It verifies the
+pipeline, source revision and run number when polling.
+
+```yaml
+trigger: none
+pr: none
+pool:
+  vmImage: ubuntu-latest
+steps:
+  - checkout: self
+  - bash: python3 crab_ci.py checkout crab-source
+    env:
+      CRAB_CI_TOKEN: $(CRAB_CI_TOKEN)
+  - bash: ./test-in-isolation crab-source
+  - bash: python3 crab_ci.py confirm
+    env:
+      CRAB_CI_TOKEN: $(CRAB_CI_TOKEN)
+```
+
+Both providers receive the four standard variables plus the dispatch ID as
+`CRAB_DISPATCH`. Crab follows only the run ID from its own create response.
+If that response is lost, inspect the provider by dispatch ID before retrying
+from **Recent runs**. Crab never repeats the create automatically.
 
 ### Buildkite
 
@@ -772,8 +863,8 @@ the connection required:
   step fetches the reported SHA and confirms after the tests pass.
 - A build from the wrong control revision or dispatch cannot satisfy a check.
   A provider-reported pass without confirmation requires attention.
-- A lost create reply can recover a uniquely matching build by dispatch ID.
-  No second build starts, and a recovered queued build appears in **Recent runs**.
+- A lost create reply either recovers a unique build by dispatch ID or
+  requires attention. No second build starts automatically.
 - A protected merge publishes the exact tested candidate. Repeat with a
   private fork if the repository accepts fork contributions.
 
