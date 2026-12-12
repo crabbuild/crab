@@ -16,14 +16,18 @@ const RUN_HISTORY_LIMIT: usize = 50;
 pub(crate) enum Provider {
     GithubActions,
     Buildkite,
+    Gitlab,
+    AzurePipelines,
     CodeRabbit,
     External,
 }
 
 impl Provider {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 6] = [
         Self::GithubActions,
         Self::Buildkite,
+        Self::Gitlab,
+        Self::AzurePipelines,
         Self::CodeRabbit,
         Self::External,
     ];
@@ -33,6 +37,8 @@ impl Provider {
         match self {
             Self::GithubActions => "github_actions",
             Self::Buildkite => "buildkite",
+            Self::Gitlab => "gitlab",
+            Self::AzurePipelines => "azure_pipelines",
             Self::CodeRabbit => "coderabbit",
             Self::External => "external",
         }
@@ -42,6 +48,8 @@ impl Provider {
         match self {
             Self::GithubActions => "GitHub Actions",
             Self::Buildkite => "Buildkite",
+            Self::Gitlab => "GitLab CI/CD",
+            Self::AzurePipelines => "Azure Pipelines",
             Self::CodeRabbit => "CodeRabbit",
             Self::External => "External CI",
         }
@@ -51,6 +59,8 @@ impl Provider {
         match self {
             Self::GithubActions => "urn:crab:integration:github-actions",
             Self::Buildkite => "urn:crab:integration:buildkite",
+            Self::Gitlab => "urn:crab:integration:gitlab",
+            Self::AzurePipelines => "urn:crab:integration:azure-pipelines",
             Self::CodeRabbit => "urn:crab:integration:coderabbit",
             Self::External => "urn:crab:integration:external",
         }
@@ -129,6 +139,8 @@ pub(crate) struct Connection {
     pub pipeline: pipelines::Pipeline,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<Uuid>,
 }
 
 fn connections(context: &Transaction<'_>) -> crate::cells::Result<Vec<Connection>> {
@@ -200,6 +212,7 @@ impl Mutation for Edit {
                         credential: id,
                         pipeline,
                         managed_label: None,
+                        organization: None,
                     },
                     None,
                 );
@@ -212,6 +225,9 @@ impl Mutation for Edit {
                 let Some(current) = rows.iter_mut().find(|row| row.id == id) else {
                     return Ok(Rejected(Changed::NotFound));
                 };
+                if current.organization.is_some() {
+                    return Ok(Rejected(Changed::Conflict));
+                }
                 if current.credential == credential {
                     return Ok(Success(Changed::Saved(current.clone())));
                 }
@@ -300,7 +316,7 @@ pub(crate) struct Configure;
 impl Mutation for Configure {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 760;
-    type Input = (Connection, String);
+    type Input = (Connection, Option<String>);
     type Output = Changed;
 
     fn execute(
@@ -308,7 +324,7 @@ impl Mutation for Configure {
         (row, sealed): Self::Input,
     ) -> crate::cells::Result<MutationResult<Changed>> {
         let rows = connections(context)?;
-        connect(context, rows, row, Some(&sealed))
+        connect(context, rows, row, sealed.as_deref())
     }
 }
 

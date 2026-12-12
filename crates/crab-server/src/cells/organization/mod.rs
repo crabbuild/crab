@@ -21,6 +21,7 @@ mod commands;
 pub(crate) mod dataset_admission;
 pub(crate) mod development;
 pub(crate) mod discovery;
+pub(crate) mod integrations;
 mod invitations;
 pub(crate) mod issue_types;
 pub(crate) mod membership;
@@ -574,6 +575,8 @@ pub(in crate::cells) fn authorize(
             | properties::GetValues::ID
             | properties::search::MatchRepositories::ID
             | properties::search::Fields::ID
+            | integrations::List::ID
+            | integrations::Configuration::ID
             | issue_types::Active::ID
             | automation::Verify::ID,
             false,
@@ -633,6 +636,7 @@ pub(in crate::cells) fn authorize(
             | properties::SetSchema::ID
             | properties::SetSelection::ID
             | properties::PrepareTransferValues::ID
+            | integrations::Edit::ID
             | issue_types::Replace::ID
             | automation::Change::ID,
             true,
@@ -776,6 +780,10 @@ pub(in crate::cells) fn dispatch_read(
         rulesets::Applicable::ID => invoke_read::<rulesets::Applicable>(context, input),
         rulesets::NameProtection::ID => invoke_read::<rulesets::NameProtection>(context, input),
         properties::GetSchema::ID => invoke_read::<properties::GetSchema>(context, input),
+        integrations::List::ID => invoke_read::<integrations::List>(context, input),
+        integrations::Configuration::ID => {
+            invoke_read::<integrations::Configuration>(context, input)
+        }
         issue_types::Get::ID => invoke_read::<issue_types::Get>(context, input),
         issue_types::Active::ID => invoke_read::<issue_types::Active>(context, input),
         properties::GetValues::ID => invoke_read::<properties::GetValues>(context, input),
@@ -891,6 +899,7 @@ pub(in crate::cells) fn dispatch_mutation(
         }
         rulesets::Replace::ID => invoke_mutation::<rulesets::Replace>(context, input),
         properties::SetSchema::ID => invoke_mutation::<properties::SetSchema>(context, input),
+        integrations::Edit::ID => invoke_mutation::<integrations::Edit>(context, input),
         issue_types::Replace::ID => invoke_mutation::<issue_types::Replace>(context, input),
         properties::SetValues::ID => invoke_mutation::<properties::SetValues>(context, input),
         properties::InitializeImportValues::ID => {

@@ -240,7 +240,7 @@ async fn reconcile(
     Ok(())
 }
 
-pub(super) async fn current_scope(
+pub(crate) async fn current_scope(
     server: &Server,
     repo: &Repository,
     organization: Uuid,

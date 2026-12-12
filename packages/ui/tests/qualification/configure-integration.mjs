@@ -46,6 +46,26 @@ try {
       },
     ],
     [
+      "gitlab",
+      "GitLab",
+      {
+        ...pinned,
+        "GitLab.com project ID": "123",
+        "GitLab API token": "fixture-api-token",
+      },
+    ],
+    [
+      "azure_pipelines",
+      "Azure",
+      {
+        ...pinned,
+        "Azure DevOps organization": "example",
+        "Project slug or ID": "product",
+        "YAML pipeline ID": "456",
+        "Azure DevOps personal access token": "fixture-api-token",
+      },
+    ],
+    [
       "external",
       "Runner CI",
       {

@@ -520,3 +520,98 @@ test("a fresh repository can configure Buildkite and receive separate CI and rev
     history.getByRole("button", { name: "Rerun check" }),
   ).toHaveCount(0);
 });
+
+test("repository admins reuse a shared pipeline without receiving credentials", async ({
+  page,
+}) => {
+  const { lifecycle } = await mockPullRequest(page);
+  const job = {
+    id: "01900000-0000-7000-8000-000000000101",
+    name: "Linux",
+    provider: "azure_pipelines",
+    label: "org/project #5 · main",
+  };
+  const path = "/api/repos/team/project/settings/integrations";
+  let attached: string | undefined;
+  await page.route("**/api/session", (route) =>
+    route.fulfill({
+      json: {
+        authenticated: true,
+        mode: "local",
+        user: null,
+        csrf: "fixture-csrf",
+      },
+    }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos",
+    (route) =>
+      route.fulfill({
+        json: {
+          repositories: [
+            {
+              id: lifecycle.repositoryId,
+              owner: "team",
+              name: "project",
+              description: "",
+              can_admin: true,
+              access: "write",
+              archived: false,
+              protection_version: 0,
+              protected_branches: [],
+            },
+          ],
+        },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname === path,
+    (route) =>
+      route.fulfill({
+        json: {
+          available: true,
+          items: attached
+            ? [
+                {
+                  name: job.name,
+                  id: attached,
+                  credential_version: attached,
+                  provider: job.provider,
+                  pipeline: {
+                    binding: job.id,
+                    label: job.label,
+                    reviewer: null,
+                    organization: "org",
+                  },
+                },
+              ]
+            : [],
+          pipelines: [],
+          shared: [job],
+          reviewers: [],
+        },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname === path + "/attach",
+    (route) => {
+      expect(route.request().headers()["x-crab-repository-id"]).toBe(
+        lifecycle.repositoryId,
+      );
+      const body = route.request().postDataJSON();
+      expect(body).toEqual({ id: expect.any(String), binding: job.id });
+      attached = body.id;
+      return route.fulfill({ json: { attached: true } });
+    },
+  );
+  await page.goto("/team/project/settings/integrations");
+  await page.getByRole("button", { name: "Use Linux" }).click();
+  await expect(page.getByText(/Organization · Azure Pipelines/)).toBeVisible();
+  await expect(page.getByLabel("CI token")).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: /Rotate credentials|Use Linux/ }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Disconnect Linux" }),
+  ).toBeVisible();
+});

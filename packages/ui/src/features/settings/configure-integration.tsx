@@ -23,6 +23,18 @@ const fields = {
     ["branch", "Control branch"],
     ["commit", "Control commit SHA"],
   ],
+  gitlab: [
+    ["project_id", "GitLab.com project ID", "number"],
+    ["branch", "Control branch"],
+    ["commit", "Control commit SHA"],
+  ],
+  azure_pipelines: [
+    ["organization", "Azure DevOps organization"],
+    ["project", "Project slug or ID"],
+    ["pipeline_id", "YAML pipeline ID", "number"],
+    ["branch", "Control branch"],
+    ["commit", "Control commit SHA"],
+  ],
   external: [
     ["label", "Connector name"],
     ["endpoint", "Connector HTTPS endpoint", "url"],
@@ -31,20 +43,68 @@ const fields = {
   ],
 } as const;
 
-type Provider = keyof typeof fields;
+export type Provider = keyof typeof fields;
+const credentials: Record<Provider, string> = {
+  github_actions: "GitHub App private key (PEM)",
+  buildkite: "Buildkite API token",
+  gitlab: "GitLab API token",
+  azure_pipelines: "Azure DevOps personal access token",
+  external: "Connector bearer token",
+};
+const guidance: Record<Provider, string> = {
+  github_actions:
+    "Install your GitHub App on the control repository. Grant Actions read and write access and use a workflow with workflow_dispatch inputs.",
+  buildkite:
+    "Use a token that can create and read builds on the selected pipeline.",
+  gitlab:
+    "Use a project token with API access. Allow pipeline variables and protect the control branch.",
+  azure_pipelines:
+    "Use a Build (Read & execute) token. Allow Crab variables at queue time. For project names with spaces, enter the project ID.",
+  external:
+    "Enter the public HTTPS URL of a service that implements the Crab CI connector protocol.",
+};
+
+interface Resource {
+  id: number;
+  name: string;
+}
 
 export function ConfigureIntegration({
   pending,
+  organization,
   reviewers,
   onSave,
 }: {
   pending: boolean;
+  organization?: {
+    provider: Provider;
+    close: () => void;
+    lookup: (input: object) => Promise<Resource[] | undefined>;
+  };
   reviewers: IntegrationProvider[];
   onSave: (body: object) => Promise<boolean>;
 }) {
-  const [open, setOpen] = useState(false);
-  const [provider, setProvider] = useState<Provider>("github_actions");
+  const [open, setOpen] = useState(Boolean(organization));
+  const [provider, setProvider] = useState<Provider>(
+    organization?.provider ?? "github_actions",
+  );
   const receipt = useSubmission();
+  const [resources, setResources] = useState<Resource[]>();
+  const lookup = organization?.lookup;
+  const resourceField = provider === "gitlab" ? "project_id" : "pipeline_id";
+
+  async function discover(form: HTMLFormElement) {
+    const data = new FormData(form);
+    const secret = String(data.get("secret")).trim();
+    const scope =
+      provider === "azure_pipelines"
+        ? {
+            organization: String(data.get("organization")).trim(),
+            project: String(data.get("project")).trim(),
+          }
+        : {};
+    setResources(await lookup?.({ provider, secret, ...scope }));
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -62,6 +122,7 @@ export function ConfigureIntegration({
     if (await onSave({ id: receipt(body), ...body })) {
       receipt({});
       setOpen(false);
+      organization?.close();
     }
   }
 
@@ -79,26 +140,45 @@ export function ConfigureIntegration({
       onSubmit={submit}
       className="grid max-w-xl gap-3 p-4"
     >
+      {organization ? (
+        <h3 className="font-semibold">Connect {providerName(provider)}</h3>
+      ) : (
+        <Field>
+          <FieldLabel htmlFor="ci-provider">Provider</FieldLabel>
+          <select
+            id="ci-provider"
+            className="rounded-md border bg-background p-2"
+            value={provider}
+            onChange={(event) => setProvider(event.target.value as Provider)}
+          >
+            {Object.keys(fields).map((key) => (
+              <option key={key} value={key}>
+                {providerName(key as Provider)}
+              </option>
+            ))}
+          </select>
+        </Field>
+      )}
+      <p className="text-sm text-muted-foreground">{guidance[provider]}</p>
       <Field>
-        <FieldLabel htmlFor="ci-provider">Provider</FieldLabel>
-        <select
-          id="ci-provider"
-          className="rounded-md border bg-background p-2"
-          value={provider}
-          onChange={(event) => setProvider(event.target.value as Provider)}
-        >
-          {Object.keys(fields).map((key) => (
-            <option key={key} value={key}>
-              {providerName(key as Provider)}
-            </option>
-          ))}
-        </select>
-      </Field>
-      <Field>
-        <FieldLabel htmlFor="ci-check-name">Check name</FieldLabel>
+        <FieldLabel htmlFor="ci-check-name">
+          {organization ? "Connection name" : "Check name"}
+        </FieldLabel>
         <Input id="ci-check-name" name="name" maxLength={100} required />
       </Field>
-      <fieldset key={provider} className="grid gap-3">
+      <fieldset
+        key={provider}
+        className="grid gap-3"
+        disabled={pending}
+        onChange={(event) => {
+          const field = event.target;
+          if (
+            field instanceof HTMLInputElement &&
+            ["organization", "project", "secret"].includes(field.name)
+          )
+            setResources(undefined);
+        }}
+      >
         <legend className="sr-only">{providerName(provider)} settings</legend>
         {fields[provider].map(([name, label, type]) => (
           <Field key={name}>
@@ -116,11 +196,7 @@ export function ConfigureIntegration({
         ))}
         <Field>
           <FieldLabel htmlFor="ci-provider-secret">
-            {provider === "github_actions"
-              ? "GitHub App private key (PEM)"
-              : provider === "buildkite"
-                ? "Buildkite API token"
-                : "Connector bearer token"}
+            {credentials[provider]}
           </FieldLabel>
           {provider === "github_actions" ? (
             <Textarea
@@ -142,6 +218,64 @@ export function ConfigureIntegration({
             />
           )}
         </Field>
+        {lookup &&
+          (provider === "gitlab" || provider === "azure_pipelines") && (
+            <>
+              <Button
+                type="button"
+                size="sm"
+                className="w-fit"
+                variant="outline"
+                onClick={(event) => {
+                  const form = event.currentTarget.form;
+                  if (form) void discover(form);
+                }}
+              >
+                {provider === "gitlab"
+                  ? "Find GitLab projects"
+                  : "Find Azure pipelines"}
+              </Button>
+              {resources &&
+                (resources.length ? (
+                  <Field>
+                    <FieldLabel htmlFor="ci-resources">
+                      Select a {provider === "gitlab" ? "project" : "pipeline"}
+                    </FieldLabel>
+                    <select
+                      className="w-full min-w-0 rounded-md border bg-background p-2"
+                      id="ci-resources"
+                      defaultValue=""
+                      onChange={(event) => {
+                        const input =
+                          event.currentTarget.form?.elements.namedItem(
+                            resourceField,
+                          );
+                        if (
+                          input instanceof HTMLInputElement &&
+                          event.currentTarget.value
+                        ) {
+                          input.value = event.currentTarget.value;
+                          input.focus();
+                          setResources(undefined);
+                        }
+                      }}
+                    >
+                      <option value="">Choose from the first 50 results</option>
+                      {resources.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.name} (#{item.id})
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                ) : (
+                  <p role="status" className="text-sm text-muted-foreground">
+                    No resources found. Check token access or enter the ID
+                    directly.
+                  </p>
+                ))}
+            </>
+          )}
       </fieldset>
       <ReviewField id="ci-setup-reviewer" reviewers={reviewers} />
       <div className="flex gap-2">
@@ -156,6 +290,7 @@ export function ConfigureIntegration({
           onClick={() => {
             receipt({});
             setOpen(false);
+            organization?.close();
           }}
         >
           Cancel
