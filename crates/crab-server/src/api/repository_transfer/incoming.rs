@@ -48,9 +48,7 @@ pub(super) async fn list(
     let (document, _) = catalog.load_snapshot().await.map_err(catalog_error)?;
     let mut rows = pending(&document, now()?, before).collect::<Vec<_>>();
     rows.sort_unstable_by_key(|(_, offer)| Reverse(position(offer)));
-    let grants =
-        access::organization_grants(&server, &principal, destinations(rows.iter().copied()))
-            .await?;
+    let grants = recipient_grants(&server, &principal, destinations(rows.iter().copied())).await?;
     let now = now()?;
     let mut visible = rows.into_iter().filter(|(record, offer)| {
         offer.available(record, now) && allowed(&offer.recipient, &actor, &grants)
@@ -85,8 +83,7 @@ pub(in crate::api) async fn has_pending(server: &Server, principal: &Principal) 
     }) {
         return Ok(true);
     }
-    let grants =
-        access::organization_grants(server, principal, destinations(offers.clone())).await?;
+    let grants = recipient_grants(server, principal, destinations(offers.clone())).await?;
     let now = now()?;
     account(principal)?;
     Ok(offers.any(|(record, offer)| {
@@ -126,4 +123,22 @@ fn allowed(
         Recipient::Account { identity } => identity == actor,
         Recipient::Organization { id } => grants.get(id).is_some_and(|grant| grant.owner),
     }
+}
+
+async fn recipient_grants(
+    server: &Server,
+    principal: &Principal,
+    destinations: HashMap<Uuid, bool>,
+) -> Result<HashMap<Uuid, ActorTeams>> {
+    let mut grants = access::organization_grants(server, principal, destinations).await?;
+    let owners: Vec<_> = grants
+        .iter()
+        .filter_map(|(&id, g)| g.owner.then_some(id))
+        .collect();
+    for id in owners {
+        if !tenant_access::organization(server, principal, id).await? {
+            grants.remove(&id);
+        }
+    }
+    Ok(grants)
 }

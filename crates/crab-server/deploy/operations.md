@@ -456,8 +456,10 @@ tenant administrators. The tenant audit records the selected actor.
    fresh revision and `enabled` set to true. Private administration remains available.
 
 Qualify all replicas before binding production organizations. Current checks
-cover organization HTTP access, catalog listing and creation, and repository
-membership including private fork parents. Public anonymous reads retain their
+cover organization HTTP access, catalog listing and creation, repository
+membership including private fork parents, deletion and recovery, visibility,
+transfers and import admission. Transfer acceptance checks both the accepting
+user and the original requester's current enrollment. Public anonymous reads retain their
 existing policy. Service credentials check tenant availability and retain their
 separate repository permissions. Background jobs and other adapters require
 separate qualification before relying on tenant isolation.
