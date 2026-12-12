@@ -18,6 +18,19 @@ browser offers registration only after verified metadata is available. A direct
 registration request initializes it before checking support. Verify a normal
 sign-in separately, including on first enrollment.
 
+## Check the configured provider
+
+After upgrading all replicas, open `/auth/qualify` in a browser and complete
+the provider prompt. A successful callback returns JSON with the provider
+name and `verified: true`. This exercises the configured OIDC or GitHub client,
+redirect URI, code exchange and identity verification. It consumes the one-time
+login flow without enrolling an account or issuing or replacing a Crab session.
+Start a fresh check after changing the client configuration. Starting a check
+replaces any unfinished login in that browser.
+
+This check does not test repository access, provider logout or user enrollment.
+Complete a normal sign-in separately.
+
 ## Configure the identity provider
 
 Register this redirect URI with the provider:
