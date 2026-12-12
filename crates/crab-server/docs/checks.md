@@ -372,7 +372,7 @@ Integrations → Recent runs** shows dispatch IDs and results. Crab supports
 Buildkite, GitHub Actions, GitLab CI/CD, Azure Pipelines, and [external CI connectors](#external-ci-connectors)
 for pipelines. CodeRabbit, Clippy and reviewdog publish advisory reviews.
 [Read-only connections](#import-existing-check-results) can also bring in existing
-security, deployment and coverage results. Each repository can have up to
+security, deployment and coverage results, including [deployment checks](#check-deployments-and-previews). Each repository can have up to
 16 connections across both kinds.
 
 CI platforms that already schedule their own jobs can subscribe to signed
@@ -550,6 +550,43 @@ retry may repeat the same set in any order. A different decision requires
 a new run. Verify both PR heads and synthetic merge candidates before
 requiring the connection. The CI job is the authority for these results.
 
+### Check deployments and previews
+
+Use a deployment connector when a hosting service already builds the same
+Git commit. Crab reads the deployment API directly. It does not upload code,
+start builds, promote releases or change traffic.
+
+1. Open **Organization settings → Integrations → Deployments and previews**
+   to share a connection, or **Repository settings → Integrations → Add integration**
+   to use it in one repository.
+2. Select a service, name the check and enter its token. Supply the team or
+   account ID where required. Choose **Find** to select a resource from up to
+   50 results (10 for Cloudflare Pages), or enter its identifier manually.
+   Pick the environment or deploy context that should count.
+3. Save the connection. For a shared connection, select **Use connection** in
+   each repository. No runner credentials or workflow changes are needed.
+4. Open a PR with a matching deployment. Check **Recent runs** for its status
+   and deployment ID. Verify that the provider also receives synthetic
+   merge candidates before making the connection a merge requirement.
+
+| Provider | Connection settings | When the check passes |
+| --- | --- | --- |
+| [Vercel](https://vercel.com/docs/rest-api/reference/endpoints/deployments/list-deployments) | Team ID, project ID, preview or production and a token with project and deployment access | Git source SHA matches and the deployment is ready. Production also requires promotion. Custom environments are excluded. |
+| [Netlify](https://docs.netlify.com/api-and-cli-guides/api-guides/get-started-with-api/) | Site ID, deploy context and a token with site access | A matching Deploy Preview, branch deploy or production deploy is ready and was not skipped. |
+| [Cloudflare Pages](https://developers.cloudflare.com/api/resources/pages/subresources/projects/subresources/deployments/methods/list/) | Account ID, project name, preview or production and a token with Pages Read access | The final deploy stage succeeds. A skipped deployment or a checkout marked dirty cannot pass. |
+| [Render](https://api-docs.render.com/reference/list-deploys) | Git-backed service ID and an API key with service access | The service reports a live deployment of the Git commit. Image digests alone do not qualify. |
+
+Crab requests up to 50 deployments per lookup (10 for Cloudflare Pages).
+It waits when the requested commit is absent from that page. Multiple
+matches require attention. Once a deployment ID is recorded, the same
+attempt cannot switch to a new one.
+Results are snapshots. A later rollback does not change a completed check.
+If the service deploys only after merge, leave the check optional.
+
+For Vercel, check the actual deployment target in the dashboard before
+choosing preview or production. Use a Git-backed deployment. A commit SHA
+in CLI upload metadata alone cannot satisfy the check.
+
 ### Import existing check results
 
 Choose a result connector in **Organization settings → Integrations → Security
@@ -564,7 +601,7 @@ An organization owner saves the source once. Repository admins attach it with
 | [SonarQube Cloud or Server](https://sonarcloud.io/web_api/api/qualitygates/project_status) | Public HTTPS base URL, project key, branch and a token with Browse permission for private projects | Exactly one matching revision among the 100 most recent branch analyses and an `OK` quality gate for that analysis ID |
 | [Codecov](https://docs.codecov.com/reference/repos_commits_retrieve) | GitHub owner/repository and minimum whole percentage from 1 to 100. Supply a Codecov API token for private data. | Completed commit report whose total coverage meets the threshold |
 
-For GitHub or GitLab in organization settings, enter a sample commit SHA
+For GitHub or GitLab in either settings page, enter a sample commit SHA
 and choose **Find published results**. Select the name and publisher together
 from the first 50 results. The sample SHA is used only for discovery.
 For GitHub Code Security, Snyk, Socket, GitGuardian, Dependabot, Renovate,

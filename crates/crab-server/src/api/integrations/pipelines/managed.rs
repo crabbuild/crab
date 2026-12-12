@@ -37,6 +37,11 @@ struct Configuration {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "provider", rename_all = "snake_case")]
 enum Job {
+    Vercel(deployments::Vercel),
+    Netlify(deployments::Netlify),
+    CloudflarePages(deployments::CloudflarePages),
+    Render(deployments::Render),
+
     Sonarqube(sonar::Job),
     Codecov(results::Codecov),
     GithubChecks(results::GithubChecks),
@@ -77,23 +82,20 @@ impl Source {
 impl Configuration {
     fn adapter(self, server: &Server) -> Result<Source> {
         let invalid = Error::Invalid("Invalid pipeline settings or provider credential");
+        let read =
+            |source, secret| results::Reader::new(server, source, secret).map(Source::Results);
+        let deployment = |target, secret| read(results::Source::Deployment(target), secret);
         let pipeline: Box<dyn Adapter> = match self.job {
-            Job::Sonarqube(job) => {
-                return results::Reader::new(server, results::Source::Sonar(job), self.secret)
-                    .map(Source::Results);
+            Job::Vercel(job) => return deployment(deployments::Target::Vercel(job), self.secret),
+            Job::Netlify(job) => return deployment(deployments::Target::Netlify(job), self.secret),
+            Job::CloudflarePages(job) => {
+                return deployment(deployments::Target::CloudflarePages(job), self.secret);
             }
-            Job::Codecov(job) => {
-                return results::Reader::new(server, results::Source::Codecov(job), self.secret)
-                    .map(Source::Results);
-            }
-            Job::GithubChecks(job) => {
-                return results::Reader::new(server, results::Source::Github(job), self.secret)
-                    .map(Source::Results);
-            }
-            Job::GitlabStatus(job) => {
-                return results::Reader::new(server, results::Source::Gitlab(job), self.secret)
-                    .map(Source::Results);
-            }
+            Job::Render(job) => return deployment(deployments::Target::Render(job), self.secret),
+            Job::Sonarqube(job) => return read(results::Source::Sonar(job), self.secret),
+            Job::Codecov(job) => return read(results::Source::Codecov(job), self.secret),
+            Job::GithubChecks(job) => return read(results::Source::Github(job), self.secret),
+            Job::GitlabStatus(job) => return read(results::Source::Gitlab(job), self.secret),
             Job::Gitlab(job) => Box::new(gitlab::GitLab::new(job, self.secret)?),
             Job::AzurePipelines(job) => Box::new(azure::Azure::new(job, self.secret)?),
             Job::GithubActions(job) if job.valid() && self.secret.len() <= 16 * 1024 => Box::new(

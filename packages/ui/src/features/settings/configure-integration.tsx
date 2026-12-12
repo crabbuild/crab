@@ -7,11 +7,27 @@ import { Textarea } from "@/components/ui/textarea";
 import {
   providerName,
   readsResults,
+  isDeployment,
   type IntegrationProvider,
   type Policy,
 } from "@/lib/integrations";
 
 const fields = {
+  vercel: [
+    ["team_id", "Vercel team ID"],
+    ["project_id", "Vercel project ID"],
+    ["environment", "Deployment environment", "environment"],
+  ],
+  netlify: [
+    ["site_id", "Netlify site ID"],
+    ["context", "Deploy context", "context"],
+  ],
+  cloudflare_pages: [
+    ["account_id", "Cloudflare account ID"],
+    ["project", "Pages project name"],
+    ["environment", "Deployment environment", "environment"],
+  ],
+  render: [["service_id", "Render service ID"]],
   sonarqube: [
     ["endpoint", "SonarQube base URL", "url"],
     ["project", "Project key"],
@@ -69,6 +85,10 @@ const fields = {
 
 export type Provider = keyof typeof fields;
 const credentials: Record<Provider, string> = {
+  vercel: "Vercel access token",
+  netlify: "Netlify access token",
+  cloudflare_pages: "Cloudflare API token",
+  render: "Render API key",
   sonarqube: "SonarQube token (optional for public projects)",
   codecov: "Codecov API token (optional for public repositories)",
   github_checks: "GitHub token (optional for public repositories)",
@@ -80,6 +100,14 @@ const credentials: Record<Provider, string> = {
   external: "Connector bearer token",
 };
 const guidance: Record<Provider, string> = {
+  vercel:
+    "Enter your team ID and a token that can read its projects and deployments. Preview builds must be ready. Production builds must also be promoted.",
+  netlify:
+    "Use a token with access to the site. Select which deploy context must be ready for this commit.",
+  cloudflare_pages:
+    "Enter your account ID and a token with Pages Read access. Only a successful final deploy stage counts.",
+  render:
+    "Use a key that can read the service and its deploys. Choose a Git-backed service. Only a live deploy counts.",
   sonarqube:
     "Use a public HTTPS SonarQube Cloud or Server URL and a token with Browse permission. Use a branch that publishes analyses with the exact Git revision. For PR-only analyses, use GitHub Checks or GitLab commit status.",
   codecov:
@@ -101,20 +129,25 @@ const guidance: Record<Provider, string> = {
 };
 
 const resourceFields: Partial<Record<Provider, string>> = {
+  vercel: "project_id",
+  netlify: "site_id",
+  cloudflare_pages: "project",
+  render: "service_id",
   gitlab: "project_id",
   github_checks: "app_id",
   gitlab_status: "author_id",
   azure_pipelines: "pipeline_id",
 };
 
-interface Resource {
-  id: number;
+export interface Resource {
+  id: number | string;
   name: string;
 }
 
 export function ConfigureIntegration({
   pending,
   organization,
+  lookup,
   policies = [],
   reviewers,
   onSave,
@@ -125,8 +158,8 @@ export function ConfigureIntegration({
     preset?: Policy;
     provider: Provider;
     close: () => void;
-    lookup: (input: object) => Promise<Resource[] | undefined>;
   };
+  lookup: (input: object) => Promise<Resource[] | undefined>;
   reviewers: IntegrationProvider[];
   onSave: (body: object) => Promise<boolean>;
 }) {
@@ -136,7 +169,6 @@ export function ConfigureIntegration({
   );
   const receipt = useSubmission();
   const [resources, setResources] = useState<Resource[]>();
-  const lookup = organization?.lookup;
   const results = readsResults(provider);
   const preset = organization?.preset;
   const [selected, setSelected] = useState<string[]>(preset ? [preset.id] : []);
@@ -146,28 +178,44 @@ export function ConfigureIntegration({
     provider === "github_checks" || provider === "gitlab_status";
   const resourceField = resourceFields[provider];
 
+  const resourceName = published
+    ? "published result"
+    : provider === "render"
+      ? "service"
+      : provider === "netlify"
+        ? "site"
+        : provider === "azure_pipelines"
+          ? "pipeline"
+          : "project";
   async function discover(form: HTMLFormElement) {
     const data = new FormData(form);
-    const secret = String(data.get("secret")).trim();
-    const scope =
-      provider === "github_checks"
-        ? {
-            repository: String(data.get("repository")).trim(),
-            github_app: githubApp,
-            sha: String(data.get("sample")).trim(),
-          }
-        : provider === "gitlab_status"
-          ? {
-              project_id: Number(data.get("project_id")),
-              sha: String(data.get("sample")).trim(),
-            }
-          : provider === "azure_pipelines"
-            ? {
-                organization: String(data.get("organization")).trim(),
-                project: String(data.get("project")).trim(),
-              }
-            : {};
-    setResources(await lookup?.({ provider, secret, ...scope }));
+    const value = (name: string) => String(data.get(name)).trim();
+    const scope: Record<string, unknown> = {
+      provider,
+      secret: value("secret"),
+    };
+    switch (provider) {
+      case "vercel":
+        scope.team_id = value("team_id");
+        break;
+      case "cloudflare_pages":
+        scope.account_id = value("account_id");
+        break;
+      case "github_checks":
+        scope.repository = value("repository");
+        scope.github_app = githubApp;
+        scope.sha = value("sample");
+        break;
+      case "gitlab_status":
+        scope.project_id = Number(value("project_id"));
+        scope.sha = value("sample");
+        break;
+      case "azure_pipelines":
+        scope.organization = value("organization");
+        scope.project = value("project");
+        break;
+    }
+    setResources(await lookup(scope));
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -298,6 +346,8 @@ export function ConfigureIntegration({
           if (
             field instanceof HTMLInputElement &&
             [
+              "team_id",
+              "account_id",
               "organization",
               "project",
               "secret",
@@ -313,26 +363,44 @@ export function ConfigureIntegration({
         {fields[provider].map(([name, label, type]) => (
           <Field key={name}>
             <FieldLabel htmlFor={`ci-job-${name}`}>{label}</FieldLabel>
-            <Input
-              id={`ci-job-${name}`}
-              name={name}
-              type={type ?? "text"}
-              defaultValue={
-                provider === "sonarqube" && name === "endpoint"
-                  ? "https://sonarcloud.io"
-                  : undefined
-              }
-              required
-              min={type === "number" ? 1 : undefined}
-              max={
-                name === "minimum"
-                  ? 100
-                  : type === "number"
-                    ? Number.MAX_SAFE_INTEGER
+            {type === "environment" || type === "context" ? (
+              <select
+                className="rounded-md border bg-background p-2"
+                id={`ci-job-${name}`}
+                name={name}
+              >
+                {type === "context" ? (
+                  <>
+                    <option value="deploy-preview">Deploy Preview</option>
+                    <option value="branch-deploy">Branch deploy</option>
+                  </>
+                ) : (
+                  <option value="preview">Preview</option>
+                )}
+                <option value="production">Production</option>
+              </select>
+            ) : (
+              <Input
+                id={`ci-job-${name}`}
+                name={name}
+                type={type ?? "text"}
+                defaultValue={
+                  provider === "sonarqube" && name === "endpoint"
+                    ? "https://sonarcloud.io"
                     : undefined
-              }
-              pattern={name === "commit" ? "[0-9a-f]{40}" : undefined}
-            />
+                }
+                required
+                min={type === "number" ? 1 : undefined}
+                max={
+                  name === "minimum"
+                    ? 100
+                    : type === "number"
+                      ? Number.MAX_SAFE_INTEGER
+                      : undefined
+                }
+                pattern={name === "commit" ? "[0-9a-f]{40}" : undefined}
+              />
+            )}
           </Field>
         ))}
         <Field>
@@ -363,7 +431,7 @@ export function ConfigureIntegration({
             />
           )}
         </Field>
-        {lookup && resourceField && (
+        {resourceField && (
           <>
             {published && (
               <Field>
@@ -390,20 +458,17 @@ export function ConfigureIntegration({
             >
               {published
                 ? "Find published results"
-                : provider === "gitlab"
-                  ? "Find GitLab projects"
-                  : "Find Azure pipelines"}
+                : isDeployment(provider)
+                  ? `Find ${providerName(provider)} ${resourceName}s`
+                  : provider === "gitlab"
+                    ? "Find GitLab projects"
+                    : "Find Azure pipelines"}
             </Button>
             {resources &&
               (resources.length ? (
                 <Field>
                   <FieldLabel htmlFor="ci-resources">
-                    Select a{" "}
-                    {published
-                      ? "published result"
-                      : provider === "gitlab"
-                        ? "project"
-                        : "pipeline"}
+                    Select a {resourceName}
                   </FieldLabel>
                   <select
                     className="w-full min-w-0 rounded-md border bg-background p-2"
@@ -437,13 +502,14 @@ export function ConfigureIntegration({
                       }
                     }}
                   >
-                    <option value="">Choose from the first 50 results</option>
+                    <option value="">Choose a {resourceName}</option>
                     {resources.map((item, index) => (
                       <option
                         key={published ? index : item.id}
                         value={published ? index : item.id}
                       >
-                        {item.name} (#{item.id})
+                        {item.name}
+                        {item.name !== item.id && ` (#${item.id})`}
                       </option>
                     ))}
                   </select>

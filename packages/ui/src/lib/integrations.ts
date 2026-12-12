@@ -4,6 +4,10 @@ export type IntegrationProvider =
   | "buildkite"
   | "gitlab"
   | "azure_pipelines"
+  | "vercel"
+  | "netlify"
+  | "cloudflare_pages"
+  | "render"
   | "sonarqube"
   | "codecov"
   | "github_checks"
@@ -19,6 +23,10 @@ const names: Record<IntegrationProvider, string> = {
   gitlab: "GitLab CI/CD",
   azure_pipelines: "Azure Pipelines",
   external: "External CI",
+  vercel: "Vercel",
+  netlify: "Netlify",
+  cloudflare_pages: "Cloudflare Pages",
+  render: "Render",
   sonarqube: "SonarQube Cloud & Server",
   codecov: "Codecov",
   github_checks: "GitHub Checks",
@@ -38,8 +46,13 @@ export function isIntegrationProvider(
   return typeof value === "string" && Object.hasOwn(names, value);
 }
 
+export function isDeployment(provider: IntegrationProvider) {
+  return ["vercel", "netlify", "cloudflare_pages", "render"].includes(provider);
+}
+
 export function readsResults(provider: IntegrationProvider) {
   return (
+    isDeployment(provider) ||
     provider === "sonarqube" ||
     provider === "codecov" ||
     provider === "github_checks" ||

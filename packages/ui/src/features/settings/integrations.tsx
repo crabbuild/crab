@@ -6,6 +6,7 @@ import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { MutationError } from "@/features/organizations/feedback";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
 import {
   providerName,
@@ -13,7 +14,11 @@ import {
   type IntegrationProvider,
   type Policy,
 } from "@/lib/integrations";
-import { ConfigureIntegration, ReviewField } from "./configure-integration";
+import {
+  ConfigureIntegration,
+  ReviewField,
+  type Resource,
+} from "./configure-integration";
 import { IntegrationRuns } from "./integration-runs";
 
 export interface Connection {
@@ -193,7 +198,7 @@ export function IntegrationSettings({
           </Button>
         </section>
       )}
-      <Failure message={mutation.error} />
+      <MutationError error={mutation.error} />
       <Result state={connections} timingLabel="CI connections">
         {({ available, items, pipelines, shared, reviewers, policies }) => (
           <section
@@ -204,8 +209,8 @@ export function IntegrationSettings({
               <div>
                 <h3 id="ci-connections-title">CI connections</h3>
                 <p>
-                  Configure the jobs that test pull requests and merge
-                  candidates.
+                  Configure CI jobs and import checks and deployment results for
+                  pull requests and merge candidates.
                 </p>
               </div>
             </header>
@@ -228,6 +233,13 @@ export function IntegrationSettings({
                   }
                 />
                 <ConfigureIntegration
+                  lookup={(input) =>
+                    mutation.run<Resource[]>(
+                      endpoint(repo, "settings/integrations/resources"),
+                      "POST",
+                      input,
+                    )
+                  }
                   policies={policies}
                   pending={mutation.pending}
                   reviewers={reviewers}

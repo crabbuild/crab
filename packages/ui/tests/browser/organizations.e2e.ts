@@ -2180,3 +2180,123 @@ test("direct SonarQube setup sends the selected endpoint and branch without a CI
   await expect(page.getByText("Quality gate", { exact: true })).toBeVisible();
   await expect(page.getByLabel("Organization CI token")).toHaveCount(0);
 });
+
+for (const example of [
+  {
+    name: "Vercel",
+    provider: "vercel",
+    token: "Vercel access token",
+    account: ["Vercel team ID", "team_id", "team_web"],
+    resource: "project",
+    field: "project_id",
+    id: "prj_web",
+    environment: ["Deployment environment", "environment", "production"],
+  },
+  {
+    name: "Netlify",
+    provider: "netlify",
+    token: "Netlify access token",
+    resource: "site",
+    field: "site_id",
+    id: "site-web",
+    environment: ["Deploy context", "context", "branch-deploy"],
+  },
+  {
+    name: "Cloudflare Pages",
+    provider: "cloudflare_pages",
+    token: "Cloudflare API token",
+    account: ["Cloudflare account ID", "account_id", "a".repeat(32)],
+    resource: "project",
+    field: "project",
+    id: "web",
+    environment: ["Deployment environment", "environment", "preview"],
+  },
+  {
+    name: "Render",
+    provider: "render",
+    token: "Render API key",
+    resource: "service",
+    field: "service_id",
+    id: "srv-web",
+  },
+]) {
+  test(`deployment connector discovers and connects ${example.name} without CI credentials`, async ({
+    page,
+  }) => {
+    await fixture(page);
+    const path = `/api/organizations/${id}/integrations`;
+    const { account, environment, provider, name, resource, field } = example;
+    const secret = "fixture-deployment-token";
+    const scope = account ? { [account[1]]: account[2] } : {};
+    const job = {
+      provider,
+      ...scope,
+      [field]: example.id,
+      ...(environment ? { [environment[1]]: environment[2] } : {}),
+    };
+    let saved = false;
+    await page.route(
+      (url) => url.pathname === path + "/resources",
+      (route) => {
+        expect(route.request().postDataJSON()).toEqual({
+          provider,
+          secret,
+          ...scope,
+        });
+        return route.fulfill({ json: [{ id: example.id, name: "web" }] });
+      },
+    );
+    await page.route(
+      (url) => url.pathname === path,
+      (route) => {
+        if (route.request().method() === "GET")
+          return route.fulfill({
+            json: {
+              available: true,
+              reviewers: ["clippy"],
+              items: saved
+                ? [
+                    {
+                      id: "deployment",
+                      name: "Web deployment",
+                      provider,
+                      label: example.id,
+                    },
+                  ]
+                : [],
+            },
+          });
+        expect(route.request().postDataJSON()).toEqual({
+          id: expect.any(String),
+          name: "Web deployment",
+          configuration: { job, secret },
+          reviewer: null,
+        });
+        saved = true;
+        return route.fulfill({ json: { attached: true } });
+      },
+    );
+    await page.goto(root + "?tab=integrations");
+    const catalog = page.getByRole("region", { name: "Deployment connectors" });
+    await expect(catalog.getByRole("button")).toHaveCount(4);
+    await page.getByLabel("Search connectors").fill(name);
+    await catalog
+      .getByRole("button", { name: `Connect ${name}`, exact: true })
+      .click();
+    await page.getByLabel("Connection name").fill("Web deployment");
+    if (account) await page.getByLabel(account[0]).fill(account[2]);
+    if (environment)
+      await page.getByLabel(environment[0]).selectOption(environment[2]);
+    await page.getByLabel(example.token).fill(secret);
+    await page
+      .getByRole("button", { name: `Find ${name} ${resource}s` })
+      .click();
+    await page.getByLabel(`Select a ${resource}`).selectOption(example.id);
+    await expect(page.getByLabel("Advisory review")).toHaveCount(0);
+    await page.getByRole("button", { name: "Save integration" }).click();
+    await expect(
+      page.getByText("Web deployment", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByLabel("Organization CI token")).toHaveCount(0);
+  });
+}

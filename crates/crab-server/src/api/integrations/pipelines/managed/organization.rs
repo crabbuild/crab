@@ -15,6 +15,10 @@ pub(in crate::api::integrations) fn routes() -> Router<Arc<Server>> {
             get(list).post(save).layer(DefaultBodyLimit::max(32 * 1024)),
         )
         .route(
+            "/api/repos/{owner}/{name}/settings/integrations/resources",
+            axum::routing::post(repository_resources).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/api/organizations/{id}/integrations/resources",
             axum::routing::post(resources).layer(DefaultBodyLimit::max(4096)),
         )
@@ -57,6 +61,20 @@ async fn entries(server: &Server, id: Uuid) -> Result<Vec<Entry>> {
 #[derive(Deserialize)]
 #[serde(tag = "provider", rename_all = "snake_case", deny_unknown_fields)]
 enum Lookup {
+    Vercel {
+        team_id: String,
+        secret: String,
+    },
+    Netlify {
+        secret: String,
+    },
+    CloudflarePages {
+        account_id: String,
+        secret: String,
+    },
+    Render {
+        secret: String,
+    },
     GithubChecks {
         github_app: Option<String>,
         repository: String,
@@ -83,9 +101,39 @@ async fn resources(
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
     Json(input): Json<Lookup>,
-) -> Result<Json<Vec<Resource>>> {
+) -> Result<Json<Value>> {
     owner(&server, &principal, id).await?;
+    let jobs = discover(input).await?;
+    owner(&server, &principal, id).await?;
+    Ok(Json(jobs))
+}
+
+async fn repository_resources(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(path): Path<(String, String)>,
+    Json(input): Json<Lookup>,
+) -> Result<Json<Value>> {
+    let repo = admin(&server, &principal, &path)?;
+    require_admin(&server, &principal, &repo).await?;
+    let jobs = discover(input).await?;
+    require_admin(&server, &principal, &repo).await?;
+    Ok(Json(jobs))
+}
+
+async fn discover(input: Lookup) -> Result<Value> {
+    use deployments::Account;
     let jobs = match input {
+        Lookup::Vercel { team_id, secret } => {
+            return Account::Vercel(team_id).resources(&secret).await;
+        }
+        Lookup::Netlify { secret } => return Account::Netlify.resources(&secret).await,
+        Lookup::CloudflarePages { account_id, secret } => {
+            return Account::CloudflarePages(account_id)
+                .resources(&secret)
+                .await;
+        }
+        Lookup::Render { secret } => return Account::Render.resources(&secret).await,
         Lookup::GithubChecks {
             github_app,
             repository,
@@ -116,8 +164,7 @@ async fn resources(
         }
         _ => return Err(Error::Invalid("Enter a provider API token")),
     };
-    owner(&server, &principal, id).await?;
-    Ok(Json(jobs))
+    Ok(json!(jobs))
 }
 
 async fn list(

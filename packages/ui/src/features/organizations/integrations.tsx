@@ -2,6 +2,9 @@ import { useState } from "react";
 import {
   MarkGithubIcon,
   ShieldCheckIcon,
+  TriangleUpIcon,
+  GlobeIcon,
+  RocketIcon,
   GraphIcon,
   GitBranchIcon,
   StackIcon,
@@ -17,17 +20,39 @@ import { Input } from "@/components/ui/input";
 import {
   ConfigureIntegration,
   type Provider,
+  type Resource,
 } from "@/features/settings/configure-integration";
 import { useRequest } from "@/lib/api";
 import {
   providerName,
   readsResults,
+  isDeployment,
   type IntegrationProvider,
   type Policy,
 } from "@/lib/integrations";
 import { MutationError } from "./feedback";
 
 const providers = {
+  vercel: [
+    TriangleUpIcon,
+    "Check preview or production deployments for a team project",
+    "bg-foreground text-background",
+  ],
+  netlify: [
+    GlobeIcon,
+    "Check Deploy Previews, branch deploys or production builds",
+    "bg-teal-500/15 text-teal-700 dark:text-teal-300",
+  ],
+  cloudflare_pages: [
+    CloudIcon,
+    "Check the final deploy stage for a Pages project",
+    "bg-orange-500/15 text-orange-700 dark:text-orange-300",
+  ],
+  render: [
+    RocketIcon,
+    "Check when a Git commit goes live on a service",
+    "bg-purple-500/15 text-purple-700 dark:text-purple-300",
+  ],
   sonarqube: [
     GraphIcon,
     "Read the quality gate for a project analysis by commit",
@@ -255,13 +280,10 @@ export function OrganizationIntegrations({
                       setProvider(undefined);
                       setPreset(undefined);
                     },
-                    lookup: (input) =>
-                      mutation.run<{ id: number; name: string }[]>(
-                        path + "/resources",
-                        "POST",
-                        input,
-                      ),
                   }}
+                  lookup={(input) =>
+                    mutation.run<Resource[]>(path + "/resources", "POST", input)
+                  }
                   reviewers={reviewers}
                   onSave={save}
                 />
@@ -285,24 +307,33 @@ export function OrganizationIntegrations({
                     />
                   </div>
                 </div>
-                {[false, true].map((results) => {
-                  const group = choices.filter(
-                    (key) => readsResults(key) === results,
-                  );
+                {[
+                  {
+                    name: "Connector catalog",
+                    title: "CI/CD jobs and code review",
+                    items: choices.filter((key) => !readsResults(key)),
+                  },
+                  {
+                    name: "Deployment connectors",
+                    title: "Deployments and previews",
+                    items: choices.filter(isDeployment),
+                  },
+                  {
+                    name: "Result connectors",
+                    title: "Security and quality results",
+                    items: choices.filter(
+                      (key) => readsResults(key) && !isDeployment(key),
+                    ),
+                  },
+                ].map(({ name, title, items: group }) => {
                   if (!group.length) return null;
                   return (
                     <section
-                      key={String(results)}
-                      aria-label={
-                        results ? "Result connectors" : "Connector catalog"
-                      }
+                      key={name}
+                      aria-label={name}
                       className="grid gap-2"
                     >
-                      <h4 className="text-sm font-semibold">
-                        {results
-                          ? "Security and quality results"
-                          : "CI/CD jobs and code review"}
-                      </h4>
+                      <h4 className="text-sm font-semibold">{title}</h4>
                       <div className="grid gap-2 lg:grid-cols-2">
                         {group.map((key) => {
                           const [Icon, description, color] = providers[key];

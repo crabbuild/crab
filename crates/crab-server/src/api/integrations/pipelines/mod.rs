@@ -12,6 +12,7 @@ use cell::BuildId;
 
 mod azure;
 mod buildkite;
+mod deployments;
 mod external;
 mod github;
 mod gitlab;

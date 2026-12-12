@@ -27,6 +27,7 @@ pub(super) struct Codecov {
 }
 
 pub(super) enum Source {
+    Deployment(deployments::Target),
     Sonar(sonar::Job),
     Codecov(Codecov),
     Github(GithubChecks),
@@ -161,6 +162,7 @@ impl Reader {
     pub(super) fn new(server: &Server, source: Source, secret: String) -> Result<Self> {
         let optional_token = secret.is_empty() || http::valid_token(&secret);
         let valid = match &source {
+            Source::Deployment(target) => target.valid() && http::valid_token(&secret),
             Source::Sonar(_) => optional_token,
             Source::Codecov(job) => {
                 valid_repository(&job.repository)
@@ -199,6 +201,7 @@ impl Reader {
 
     pub(super) fn provider(&self) -> Provider {
         match self.source {
+            Source::Deployment(ref target) => target.provider(),
             Source::Sonar(_) => Provider::Sonarqube,
             Source::Codecov(_) => Provider::Codecov,
             Source::Github(_) => Provider::GithubChecks,
@@ -208,6 +211,7 @@ impl Reader {
 
     pub(super) fn label(&self) -> String {
         match &self.source {
+            Source::Deployment(target) => target.label(),
             Source::Sonar(job) => job.label(),
             Source::Codecov(job) => format!("{} · ≥ {}% coverage", job.repository, job.minimum),
             Source::Github(job) => format!(
@@ -226,6 +230,7 @@ impl Reader {
 
     async fn lookup(&self, sha: &str) -> std::result::Result<Option<Outcome>, ProviderError> {
         match &self.source {
+            Source::Deployment(target) => target.lookup(&self.client, &self.secret, sha).await,
             Source::Sonar(job) => job.lookup(&self.client, &self.secret, sha).await,
             Source::Codecov(job) => {
                 let (owner, repo) = job
@@ -294,7 +299,7 @@ impl Reader {
                 outcome.status = CheckStatus::Completed;
                 outcome.conclusion = Some(CheckConclusion::ActionRequired);
                 outcome.summary = format!(
-                    "Could not verify a unique {provider} result. Check the publisher, name and permissions."
+                    "Could not verify a unique {provider} result. Check the source, settings and permissions."
                 );
             }
         }

@@ -19,6 +19,10 @@ pub(crate) enum Provider {
     Buildkite,
     Gitlab,
     AzurePipelines,
+    Vercel,
+    Netlify,
+    CloudflarePages,
+    Render,
     Sonarqube,
     Codecov,
     GithubChecks,
@@ -30,11 +34,15 @@ pub(crate) enum Provider {
 }
 
 impl Provider {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 16] = [
         Self::GithubActions,
         Self::Buildkite,
         Self::Gitlab,
         Self::AzurePipelines,
+        Self::Vercel,
+        Self::Netlify,
+        Self::CloudflarePages,
+        Self::Render,
         Self::Sonarqube,
         Self::Codecov,
         Self::GithubChecks,
@@ -52,6 +60,10 @@ impl Provider {
             Self::Buildkite => "buildkite",
             Self::Gitlab => "gitlab",
             Self::AzurePipelines => "azure_pipelines",
+            Self::Vercel => "vercel",
+            Self::Netlify => "netlify",
+            Self::CloudflarePages => "cloudflare_pages",
+            Self::Render => "render",
             Self::Sonarqube => "sonarqube",
             Self::Codecov => "codecov",
             Self::GithubChecks => "github_checks",
@@ -69,6 +81,10 @@ impl Provider {
             Self::Buildkite => "Buildkite",
             Self::Gitlab => "GitLab CI/CD",
             Self::AzurePipelines => "Azure Pipelines",
+            Self::Vercel => "Vercel",
+            Self::Netlify => "Netlify",
+            Self::CloudflarePages => "Cloudflare Pages",
+            Self::Render => "Render",
             Self::Sonarqube => "SonarQube",
             Self::Codecov => "Codecov",
             Self::GithubChecks => "GitHub Checks",
@@ -83,7 +99,14 @@ impl Provider {
     pub(crate) fn reads_results(self) -> bool {
         matches!(
             self,
-            Self::Sonarqube | Self::Codecov | Self::GithubChecks | Self::GitlabStatus
+            Self::Vercel
+                | Self::Netlify
+                | Self::CloudflarePages
+                | Self::Render
+                | Self::Sonarqube
+                | Self::Codecov
+                | Self::GithubChecks
+                | Self::GitlabStatus
         )
     }
 
@@ -93,6 +116,10 @@ impl Provider {
             Self::Buildkite => "urn:crab:integration:buildkite",
             Self::Gitlab => "urn:crab:integration:gitlab",
             Self::AzurePipelines => "urn:crab:integration:azure-pipelines",
+            Self::Vercel => "urn:crab:integration:vercel",
+            Self::Netlify => "urn:crab:integration:netlify",
+            Self::CloudflarePages => "urn:crab:integration:cloudflare-pages",
+            Self::Render => "urn:crab:integration:render",
             Self::Sonarqube => "urn:crab:integration:sonarqube",
             Self::Codecov => "urn:crab:integration:codecov",
             Self::GithubChecks => "urn:crab:integration:github-checks",
