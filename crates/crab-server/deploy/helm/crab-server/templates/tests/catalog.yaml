@@ -43,15 +43,9 @@ spec:
         readOnlyRootFilesystem: true
         capabilities:
           drop: [ALL]
+      # The probe starts a native Cellar runtime with the same admission limits.
       resources:
-        requests:
-          cpu: 50m
-          memory: 64Mi
-          ephemeral-storage: 32Mi
-        limits:
-          cpu: 500m
-          memory: 512Mi
-          ephemeral-storage: 256Mi
+        {{- toYaml .Values.resources | nindent 8 }}
       {{- with .Values.extraEnv }}
       env:
         {{- toYaml . | nindent 8 }}
@@ -65,6 +59,9 @@ spec:
           readOnly: true
         - name: scratch
           mountPath: /var/lib/crab/tmp
+        # The probe opens the native catalog and needs a writable Cellar data directory.
+        - name: cells
+          mountPath: /var/lib/crab/cells
   {{- with .Values.nodeSelector }}
   nodeSelector:
     {{- toYaml . | nindent 4 }}
@@ -98,6 +95,10 @@ spec:
                 {{- end }}
                 - key: {{ .Values.secrets.stateKeyKey }}
                   path: state-key
+          {{- include "crab-server.peerSecretProjection" . | nindent 10 }}
     - name: scratch
       emptyDir:
         sizeLimit: 256Mi
+    - name: cells
+      emptyDir:
+        sizeLimit: {{ .Values.scratch.sizeBytes | int64 | quote }}
