@@ -24,7 +24,7 @@ enum Credential {
     S3(Arc<super::s3_keys::S3Key>),
     Git(Arc<GitToken>),
     Automation(Arc<super::automation::Credential>),
-    Deploy(Arc<super::deploy_tokens::Credential>),
+    Deploy { expires_at: u64 },
     Import(Arc<crate::git_import::ReceiveGrant>),
     AutoMerge(Identity),
     TableMaintenance(Identity),
@@ -188,10 +188,9 @@ impl Principal {
         }
     }
 
-    pub(super) fn deploy(credential: super::deploy_tokens::Credential) -> Self {
-        let repository = credential.repository;
+    pub(super) fn deploy(repository: Uuid, expires_at: u64) -> Self {
         Self {
-            credential: Credential::Deploy(Arc::new(credential)),
+            credential: Credential::Deploy { expires_at },
             grant: Some(Grant {
                 repository,
                 access: RepositoryAccess::Read,
@@ -203,11 +202,8 @@ impl Principal {
             repository_owner: None,
         }
     }
-    pub(crate) fn deploy_credential(&self) -> Option<&super::deploy_tokens::Credential> {
-        match &self.credential {
-            Credential::Deploy(credential) => Some(credential),
-            _ => None,
-        }
+    pub(crate) fn is_deploy(&self) -> bool {
+        matches!(self.credential, Credential::Deploy { .. })
     }
     pub(crate) fn import(grant: Arc<crate::git_import::ReceiveGrant>) -> Self {
         let repository = grant.repository.id;
@@ -366,7 +362,7 @@ impl Principal {
     pub(crate) fn is_git(&self) -> bool {
         matches!(
             self.credential,
-            Credential::Git(_) | Credential::Deploy(_) | Credential::Automation(_)
+            Credential::Git(_) | Credential::Deploy { .. } | Credential::Automation(_)
         )
     }
     pub(crate) fn is_anonymous(&self) -> bool {
@@ -393,8 +389,8 @@ impl Principal {
             Credential::S3(key) => key.active(),
             Credential::Git(token) => token.active(),
             Credential::Automation(credential) => credential.active(),
-            Credential::Deploy(credential) => {
-                super::now_epoch().is_ok_and(|now| now < credential.expires_at)
+            Credential::Deploy { expires_at } => {
+                super::now_epoch().is_ok_and(|now| now < *expires_at)
             }
         }
     }
@@ -447,7 +443,7 @@ impl Principal {
         let account = match &self.credential {
             // Deploy credentials are checked against the repository's Cell
             // on each transport request. Catalog refresh cannot widen their UUID scope.
-            Credential::Local | Credential::Deploy(_) => return self.clone(),
+            Credential::Local | Credential::Deploy { .. } => return self.clone(),
             Credential::User(session) if session.active() => Some((
                 &session.identity,
                 session.groups.as_slice(),
