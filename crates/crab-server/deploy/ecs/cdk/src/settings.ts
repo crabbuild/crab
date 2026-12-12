@@ -21,7 +21,7 @@ interface ProviderSecret {
   kmsKeyArn?: string;
 }
 
-type Identity = { provider: "cognito" }
+type Identity = { provider: "cognito"; selfSignUpEnabled?: boolean }
   | { provider: "github"; clientId: string; clientSecret: ProviderSecret; organization: Organization }
   | {
     provider: "oidc";
@@ -153,8 +153,11 @@ export function parseDeployment(input: unknown): Deployment {
   const provider = identityFields?.provider;
   let identity: Identity;
   if (provider === "cognito") {
-    record(fields.identity, "identity", ["provider"]);
-    identity = { provider };
+    const { selfSignUpEnabled } = record(fields.identity, "identity", ["provider", "selfSignUpEnabled"]);
+    if (selfSignUpEnabled !== undefined && typeof selfSignUpEnabled !== "boolean") {
+      throw new Error("identity.selfSignUpEnabled must be a boolean.");
+    }
+    identity = { provider, selfSignUpEnabled };
   } else if (provider === "github" || provider === "oidc") {
     const keys = ["provider", "clientId", "clientSecret", "organization"];
     if (provider === "oidc") keys.push("issuer", "scimToken");

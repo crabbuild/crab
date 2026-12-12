@@ -63,11 +63,18 @@ test("Sign up starts the provider registration flow and retains the destination"
   await page.route("**/auth/login?*", (route) =>
     route.fulfill({ contentType: "text/html", body: "<h1>Registration</h1>" }),
   );
+  await page.setViewportSize({ width: 844, height: 390 });
   await page.goto("/demo/parity?tab=issues");
+  const signUp = page.getByRole("link", { name: "Sign up", exact: true });
+  await expect(signUp).toBeInViewport({ ratio: 1 });
+  await expect(
+    page.getByRole("link", { name: "Browse public repositories" }),
+  ).toBeInViewport({ ratio: 1 });
+  await expectNoAccessibilityViolations(page);
   const request = page.waitForRequest(
     (request) => new URL(request.url()).pathname === "/auth/login",
   );
-  await page.getByRole("link", { name: "Sign up", exact: true }).click();
+  await signUp.click();
   const query = new URL((await request).url()).searchParams;
   expect(query.get("sign_up")).toBe("true");
   expect(query.get("return_to")).toBe("/demo/parity?tab=issues");

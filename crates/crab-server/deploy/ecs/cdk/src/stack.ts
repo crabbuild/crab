@@ -28,6 +28,7 @@ import {
 import { Construct } from "constructs";
 import { deploymentUrls, privateEcrImage, requireLocalArn, type Deployment } from "./settings";
 import { deploymentState } from "./state";
+import { crabLoginBranding } from "./login-branding";
 import { attachAlbAlarms } from "./alarms";
 
 interface CrabServerStackProps extends StackProps {
@@ -82,7 +83,7 @@ export class CrabServerStack extends Stack {
         },
       });
     }
-    const managed = identity.provider === "cognito" ? this.addManagedIdentity(urls) : undefined;
+    const managed = identity.provider === "cognito" ? this.addManagedIdentity(urls, identity.selfSignUpEnabled) : undefined;
     const issuer = identity.provider === "github" ? "https://github.com"
       : identity.provider === "oidc" ? identity.issuer : managed!.userPool.userPoolProviderUrl;
     const clientId = identity.provider === "cognito" ? managed!.client.userPoolClientId : identity.clientId;
@@ -308,10 +309,10 @@ ${authConfig.join("\n")}
     new CfnOutput(this, "ServiceName", { value: service.serviceName });
   }
 
-  private addManagedIdentity(urls: ReturnType<typeof deploymentUrls>) {
+  private addManagedIdentity(urls: ReturnType<typeof deploymentUrls>, selfSignUpEnabled = false) {
     const userPool = new cognito.UserPool(this, "Users", {
-      featurePlan: cognito.FeaturePlan.LITE,
-      selfSignUpEnabled: false,
+      featurePlan: cognito.FeaturePlan.ESSENTIALS,
+      selfSignUpEnabled,
       signInAliases: { email: true },
       autoVerify: { email: true },
       signInCaseSensitive: false,
@@ -336,9 +337,12 @@ ${authConfig.join("\n")}
       cognitoDomain: {
         domainPrefix: `crab-${this.account}-${this.region}-${Names.uniqueId(userPool).slice(-8).toLowerCase()}`,
       },
-      managedLoginVersion: cognito.ManagedLoginVersion.CLASSIC_HOSTED_UI,
+      managedLoginVersion: cognito.ManagedLoginVersion.NEWER_MANAGED_LOGIN,
     });
 
+    // Clients created through the API need a style before managed login can serve them.
+    const branding = crabLoginBranding(this, userPool.userPoolId, client.userPoolClientId);
+    domain.node.addDependency(branding);
     return { userPool, client, domain };
   }
 }

@@ -1,8 +1,7 @@
-import { CircleAlertIcon, LogInIcon, UserRoundPlusIcon } from "lucide-react";
+import { ArrowRightIcon, CircleAlertIcon, GlobeIcon } from "lucide-react";
 import { MarkGithubIcon } from "@primer/octicons-react";
 import { Button } from "@/components/ui/button";
 import { Link } from "@/components/navigation/link";
-import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import type { Session } from "@/lib/contracts";
 import crabMark from "../../../../web/crab.optimized.svg";
 import "./sign-in.css";
@@ -19,58 +18,51 @@ export function SignIn({
   const github = mode === "github";
   const failed = url.searchParams.has("auth_error");
   const login = signInHref(url);
-  const signUp = `${login}&sign_up=true`;
 
   return (
     <section className="sign-in" aria-labelledby="sign-in-title">
-      <div className="sign-in-logo" aria-hidden="true">
+      <div className="sign-in-logo">
         <img className="brand-mark" src={crabMark} alt="" />
       </div>
-      <Card className="sign-in-content">
-        <CardHeader className="sign-in-header">
-          <h1 id="sign-in-title">Sign in to Crab</h1>
-        </CardHeader>
-        <CardContent>
-          {failed && (
-            <p className="sign-in-error" role="alert">
-              <CircleAlertIcon aria-hidden="true" />
-              <span>
-                We couldn’t sign you in. Try again or contact your
-                administrator.
-              </span>
-            </p>
-          )}
-          <div className="sign-in-actions">
-            <Button asChild className="sign-in-action">
-              <a href={login}>
-                {github ? (
-                  <MarkGithubIcon aria-hidden="true" />
-                ) : (
-                  <LogInIcon aria-hidden="true" />
-                )}
-                {github ? "Continue with GitHub" : "Continue to sign in"}
-              </a>
-            </Button>
-            {github || canSignUp ? (
-              <Button asChild variant="outline" className="sign-in-action">
-                <a href={github ? "https://github.com/signup" : signUp}>
-                  <UserRoundPlusIcon aria-hidden="true" />
-                  {github ? "Sign up with GitHub" : "Sign up"}
-                </a>
-              </Button>
-            ) : null}
-            <Button asChild variant="ghost" className="sign-in-action">
-              <Link href="/-/public">Browse public repositories</Link>
-            </Button>
-          </div>
-          {!github && !canSignUp && (
-            <p className="sign-in-help">
-              If your provider offers registration, you can sign up on its
-              sign-in page.
-            </p>
-          )}
-        </CardContent>
-      </Card>
+      <h1 id="sign-in-title">Sign in to Crab</h1>
+      {failed && (
+        <p className="sign-in-error" role="alert">
+          <CircleAlertIcon aria-hidden="true" />
+          <span>
+            We couldn’t sign you in. Try again or contact your administrator.
+          </span>
+        </p>
+      )}
+      <Button asChild className="sign-in-action">
+        <a href={login}>
+          {github && <MarkGithubIcon aria-hidden="true" />}
+          {github ? "Continue with GitHub" : "Continue to sign in"}
+          {!github && <ArrowRightIcon aria-hidden="true" />}
+        </a>
+      </Button>
+      <p className="sign-in-help">
+        {github || canSignUp ? (
+          <>
+            New to Crab?{" "}
+            <a
+              href={
+                github ? "https://github.com/signup" : `${login}&sign_up=true`
+              }
+            >
+              {github ? "Sign up with GitHub" : "Sign up"}
+            </a>
+          </>
+        ) : (
+          <>
+            If your provider offers registration, choose{" "}
+            <strong>Sign up</strong> on the next page.
+          </>
+        )}
+      </p>
+      <Link className="sign-in-public" href="/-/public">
+        <GlobeIcon aria-hidden="true" size={16} />
+        Browse public repositories
+      </Link>
     </section>
   );
 }

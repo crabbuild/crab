@@ -58,10 +58,13 @@ tenant consent, and user or group assignment require access to that provider.
   the printed SCIM URL. Map `externalId` to the exact OIDC `sub` and provision
   the owner before their first login. Organization owners link provisioned groups
   to Crab teams after sign-in. See [team sign-in](../../../docs/sign-in.md).
-- **Managed Cognito for ECS**. CDK registers the client, callback, and invitation-only
-  user pool. Set `CRAB_FIRST_USER_EMAIL` privately for the first deploy. The
-  Cognito sign-in page's **Forgot your password?** flow sets the first user's
-  password by email. Grant them access through Crab after sign-in.
+- **Managed Cognito for ECS**. CDK registers the client, callback, and a user
+  pool that defaults to invitation-only. Set `CRAB_FIRST_USER_EMAIL` privately
+  for the first deploy. The **Forgot your password?** flow sets the first
+  user's password by email. Grant them access through Crab after sign-in.
+  To allow anyone to register with email verification, set
+  `identity.selfSignUpEnabled` to `true` on the `cognito` profile. Review
+  [managed login costs and rollout](#cognito-managed-login) before deploying.
 
 ## Supply deployment parameters
 
@@ -134,6 +137,42 @@ and repository root through the cutover. A changed `hostname` alone fails the
 deployment's state binding check. To perform planned node maintenance, drain
 one node at a time and verify a replacement and Git reads before moving to
 the next node.
+
+## Cognito managed login
+
+The ECS Cognito profile uses Essentials and managed login version 2. Moving
+from Lite to Essentials can change the cost per monthly active user. Check
+[feature plans](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-sign-in-feature-plans.html)
+and [Cognito pricing](https://aws.amazon.com/cognito/pricing/) before updating.
+The domain's login version applies to every app client using that domain.
+Each app client needs its own [branding style](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-managed-login.html).
+
+Crab shows a direct sign-up link when the provider advertises the OIDC
+`create` prompt. Otherwise, select **Continue to sign in** and use the
+registration link on Cognito's page if enrollment is open. Cognito hosts
+the email, password, verification, recovery, and configured provider
+controls. The same lightweight Git graph SVG and Crab logo appear on both
+sides of the redirect. The light Cognito form places configured provider
+buttons above the email fields. The ECS profile starts with email alone.
+Branding does not enable a provider or change the pool's enrollment policy.
+
+For external OIDC deployments, including EKS, manage branding in the
+identity stack. Keep the existing issuer and client. For a client without
+a style, use the shared helper from this CDK app with an Essentials or
+Plus pool and a version 2 domain. For example, with L1 constructs:
+
+```ts
+import { crabLoginBranding } from "./src/login-branding";
+
+const branding = crabLoginBranding(stack, userPool.ref, appClient.ref);
+domain.managedLoginVersion = 2;
+domain.addDependency(branding);
+```
+
+If the client already has a style, update it through its owner. Review
+all clients before switching a shared domain. Test email sign-in, password
+recovery, the intended registration policy, and return to a deep link
+in a private browser window before directing users to the new pages.
 
 ## Email and social sign-in on EKS
 

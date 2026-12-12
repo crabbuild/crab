@@ -73,7 +73,28 @@ test("synthesizes HTTPS, scoped storage, and Cognito for a serial Fargate servic
   template.hasResource("AWS::SecretsManager::Secret", { DeletionPolicy: "Retain" });
   template.hasResource("AWS::Cognito::UserPool", {
     DeletionPolicy: "Retain",
-    Properties: { AdminCreateUserConfig: { AllowAdminCreateUserOnly: true } },
+    Properties: { UserPoolTier: "ESSENTIALS", AdminCreateUserConfig: { AllowAdminCreateUserOnly: true } },
+  });
+  template.hasResourceProperties("AWS::Cognito::UserPoolDomain", { ManagedLoginVersion: 2 });
+  const [client] = Object.keys(template.findResources("AWS::Cognito::UserPoolClient"));
+  template.hasResourceProperties("AWS::Cognito::ManagedLoginBranding", {
+    ClientId: { Ref: client },
+    Assets: [
+      Match.objectLike({ Category: "PAGE_BACKGROUND", Extension: "SVG", Bytes: Match.stringLikeRegexp("^PHN2Z") }),
+      Match.objectLike({ Category: "FORM_LOGO", Extension: "SVG", Bytes: Match.stringLikeRegexp("^PHN2Z") }),
+    ],
+    Settings: {
+      components: { form: { logo: { enabled: true } }, pageBackground: { image: { enabled: true } } },
+      categories: {
+        auth: {
+          authMethodOrder: [[
+            { type: "FEDERATED", display: "BUTTON" },
+            { type: "USERNAME_PASSWORD", display: "INPUT" },
+          ]],
+          federation: { interfaceStyle: "BUTTON_LIST" },
+        },
+      },
+    },
   });
   template.hasResourceProperties("AWS::Cognito::UserPoolClient", {
     AllowedOAuthFlows: ["code"],
@@ -92,9 +113,12 @@ test("supports external DNS with a regional certificate and a digest-pinned ECR 
       taskNetwork: "public",
       dns: { certificateArn: "arn:aws:acm:us-west-2:123456789012:certificate/8d91594d-1a02-4643-934d-b717e26759f3" },
       image: `123456789012.dkr.ecr.us-west-2.amazonaws.com/crab-server@${digest}`,
-      identity: { provider: "cognito" },
+      identity: { provider: "cognito", selfSignUpEnabled: true },
     },
   }));
+  template.hasResourceProperties("AWS::Cognito::UserPool", {
+    AdminCreateUserConfig: { AllowAdminCreateUserOnly: false },
+  });
   template.resourceCountIs("AWS::Route53::RecordSet", 0);
   template.resourceCountIs("AWS::CertificateManager::Certificate", 0);
   const [task] = Object.values(template.findResources("AWS::ECS::TaskDefinition"));
@@ -136,6 +160,7 @@ test("GitHub uses the requested origin, secret reference, and first-owner subjec
     settings: { ...fixture, identity: { provider: "github", clientId: "github-app", clientSecret, organization } },
   }));
   template.resourceCountIs("AWS::Cognito::UserPool", 0);
+  template.resourceCountIs("AWS::Cognito::ManagedLoginBranding", 0);
   template.hasOutput("OAuthCallbackUrl", { Value: `https://${hostname}/auth/callback` });
   template.hasParameter("OAuthCredentialVersion", { Type: "String" });
   template.hasResourceProperties("AWS::ECS::TaskDefinition", {

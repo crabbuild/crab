@@ -46,6 +46,14 @@ test("configuration rejects unknown values and secret text in place of an ARN", 
   assert.equal(parseDeployment(settings).identity.provider, "oidc");
 });
 
+test("Cognito registration requires an explicit boolean", () => {
+  const identity = { provider: "cognito", selfSignUpEnabled: true };
+  assert.deepEqual(parseDeployment({ ...settings, identity }).identity, identity);
+  assert.throws(() => parseDeployment({
+    ...settings, identity: { ...identity, selfSignUpEnabled: "false" },
+  }), /selfSignUpEnabled must be a boolean/);
+});
+
 test("OIDC discovery verifies the exact issuer and HTTPS endpoints", async ({ mock }) => {
   const metadata = {
     issuer,
