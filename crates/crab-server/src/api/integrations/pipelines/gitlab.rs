@@ -81,25 +81,29 @@ impl GitLab {
         {
             return Err(ProviderError::Rejected);
         }
-        use CheckConclusion::*;
-        use CheckStatus::*;
-        let (status, conclusion) = match run.status.as_str() {
-            "created" | "waiting_for_resource" | "preparing" | "pending" | "scheduled" => {
-                (Queued, None)
-            }
-            "running" | "manual" | "canceling" => (InProgress, None),
-            "success" => (Completed, Some(Success)),
-            "failed" => (Completed, Some(Failure)),
-            "canceled" => (Completed, Some(Cancelled)),
-            "skipped" => (Completed, Some(Skipped)),
-            _ => (Completed, Some(ActionRequired)),
-        };
+        let (status, conclusion) = state(&run.status);
         Ok(Observed {
             id: BuildId::Number(run.id),
             url: Some(run.web_url),
             status,
             conclusion,
         })
+    }
+}
+
+pub(super) fn state(status: &str) -> (CheckStatus, Option<CheckConclusion>) {
+    use CheckConclusion::*;
+    use CheckStatus::*;
+    match status {
+        "created" | "waiting_for_resource" | "preparing" | "pending" | "scheduled" => {
+            (Queued, None)
+        }
+        "running" | "manual" | "canceling" => (InProgress, None),
+        "success" => (Completed, Some(Success)),
+        "failed" => (Completed, Some(Failure)),
+        "canceled" => (Completed, Some(Cancelled)),
+        "skipped" => (Completed, Some(Skipped)),
+        _ => (Completed, Some(ActionRequired)),
     }
 }
 

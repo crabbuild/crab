@@ -1,5 +1,5 @@
 use super::*;
-use crate::cells::repository::integrations::Provider;
+use crate::cells::repository::integrations::{Provider, Reviewer};
 
 const KEY: &str = "organization/v1/integrations";
 
@@ -9,6 +9,10 @@ pub(crate) struct Entry {
     pub name: String,
     pub provider: Provider,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<Reviewer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policies: Vec<String>,
     pub revision: [u8; 32],
 }
 

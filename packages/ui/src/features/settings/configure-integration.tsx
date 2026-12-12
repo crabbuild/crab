@@ -4,9 +4,33 @@ import { Button } from "@/components/ui/button";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { providerName, type IntegrationProvider } from "@/lib/integrations";
+import {
+  providerName,
+  readsResults,
+  type IntegrationProvider,
+  type Policy,
+} from "@/lib/integrations";
 
 const fields = {
+  sonarqube: [
+    ["endpoint", "SonarQube base URL", "url"],
+    ["project", "Project key"],
+    ["branch", "Analysis branch"],
+  ],
+  codecov: [
+    ["repository", "GitHub repository (owner/name)"],
+    ["minimum", "Minimum coverage (%)", "number"],
+  ],
+  github_checks: [
+    ["repository", "GitHub repository (owner/name)"],
+    ["check_name", "Exact check name"],
+    ["app_id", "Publishing GitHub App ID", "number"],
+  ],
+  gitlab_status: [
+    ["project_id", "GitLab.com project ID", "number"],
+    ["status_name", "Exact status name"],
+    ["author_id", "Publishing GitLab user ID", "number"],
+  ],
   github_actions: [
     ["repository", "Control repository (owner/name)"],
     ["repository_id", "Repository ID", "number"],
@@ -45,6 +69,10 @@ const fields = {
 
 export type Provider = keyof typeof fields;
 const credentials: Record<Provider, string> = {
+  sonarqube: "SonarQube token (optional for public projects)",
+  codecov: "Codecov API token (optional for public repositories)",
+  github_checks: "GitHub token (optional for public repositories)",
+  gitlab_status: "GitLab read API token",
   github_actions: "GitHub App private key (PEM)",
   buildkite: "Buildkite API token",
   gitlab: "GitLab API token",
@@ -52,6 +80,14 @@ const credentials: Record<Provider, string> = {
   external: "Connector bearer token",
 };
 const guidance: Record<Provider, string> = {
+  sonarqube:
+    "Use a public HTTPS SonarQube Cloud or Server URL and a token with Browse permission. Use a branch that publishes analyses with the exact Git revision. For PR-only analyses, use GitHub Checks or GitLab commit status.",
+  codecov:
+    "Set a whole percentage from 1 to 100. Crab checks total coverage from Codecov for this GitHub repository. Use a read API token for private repositories.",
+  github_checks:
+    "Use a token with Checks read access. Choose the exact check name and the App ID that publishes it.",
+  gitlab_status:
+    "Use a project token with read_api access. Choose the exact status name and the ID of the user or bot that publishes it.",
   github_actions:
     "Install your GitHub App on the control repository. Grant Actions read and write access and use a workflow with workflow_dispatch inputs.",
   buildkite:
@@ -64,6 +100,13 @@ const guidance: Record<Provider, string> = {
     "Enter the public HTTPS URL of a service that implements the Crab CI connector protocol.",
 };
 
+const resourceFields: Partial<Record<Provider, string>> = {
+  gitlab: "project_id",
+  github_checks: "app_id",
+  gitlab_status: "author_id",
+  azure_pipelines: "pipeline_id",
+};
+
 interface Resource {
   id: number;
   name: string;
@@ -72,11 +115,14 @@ interface Resource {
 export function ConfigureIntegration({
   pending,
   organization,
+  policies = [],
   reviewers,
   onSave,
 }: {
   pending: boolean;
+  policies?: Policy[];
   organization?: {
+    preset?: Policy;
     provider: Provider;
     close: () => void;
     lookup: (input: object) => Promise<Resource[] | undefined>;
@@ -91,18 +137,36 @@ export function ConfigureIntegration({
   const receipt = useSubmission();
   const [resources, setResources] = useState<Resource[]>();
   const lookup = organization?.lookup;
-  const resourceField = provider === "gitlab" ? "project_id" : "pipeline_id";
+  const results = readsResults(provider);
+  const preset = organization?.preset;
+  const [selected, setSelected] = useState<string[]>(preset ? [preset.id] : []);
+  const githubApp =
+    provider === "github_checks" ? preset?.github_app : undefined;
+  const published =
+    provider === "github_checks" || provider === "gitlab_status";
+  const resourceField = resourceFields[provider];
 
   async function discover(form: HTMLFormElement) {
     const data = new FormData(form);
     const secret = String(data.get("secret")).trim();
     const scope =
-      provider === "azure_pipelines"
+      provider === "github_checks"
         ? {
-            organization: String(data.get("organization")).trim(),
-            project: String(data.get("project")).trim(),
+            repository: String(data.get("repository")).trim(),
+            github_app: githubApp,
+            sha: String(data.get("sample")).trim(),
           }
-        : {};
+        : provider === "gitlab_status"
+          ? {
+              project_id: Number(data.get("project_id")),
+              sha: String(data.get("sample")).trim(),
+            }
+          : provider === "azure_pipelines"
+            ? {
+                organization: String(data.get("organization")).trim(),
+                project: String(data.get("project")).trim(),
+              }
+            : {};
     setResources(await lookup?.({ provider, secret, ...scope }));
   }
 
@@ -114,13 +178,19 @@ export function ConfigureIntegration({
       const value = String(data.get(name)).trim();
       job[name] = type === "number" ? Number(value) : value;
     }
+    if (githubApp) job.github_app = githubApp;
     const body = {
       name: String(data.get("name")).trim(),
       reviewer: data.get("reviewer") || null,
-      configuration: { job, secret: String(data.get("secret")).trim() },
+      configuration: {
+        job,
+        secret: String(data.get("secret")).trim(),
+        ...(!results && selected.length ? { policies: selected } : {}),
+      },
     };
     if (await onSave({ id: receipt(body), ...body })) {
       receipt({});
+      setSelected([]);
       setOpen(false);
       organization?.close();
     }
@@ -140,31 +210,84 @@ export function ConfigureIntegration({
       onSubmit={submit}
       className="grid max-w-xl gap-3 p-4"
     >
-      {organization ? (
+      {preset && (
+        <div className="grid gap-1">
+          <h3 className="font-semibold">{preset.name}</h3>
+          <p className="text-sm text-muted-foreground">
+            Choose where {preset.name} already reports its decision. Verify the
+            publisher before requiring this check. If it has no published
+            status, select a CI job to report the result.
+          </p>
+        </div>
+      )}
+      {organization && !preset ? (
         <h3 className="font-semibold">Connect {providerName(provider)}</h3>
       ) : (
         <Field>
-          <FieldLabel htmlFor="ci-provider">Provider</FieldLabel>
+          <FieldLabel htmlFor="ci-provider">
+            {preset ? "Result source" : "Provider"}
+          </FieldLabel>
           <select
             id="ci-provider"
             className="rounded-md border bg-background p-2"
             value={provider}
-            onChange={(event) => setProvider(event.target.value as Provider)}
+            disabled={pending}
+            onChange={(event) => {
+              setResources(undefined);
+              setProvider(event.target.value as Provider);
+            }}
           >
-            {Object.keys(fields).map((key) => (
-              <option key={key} value={key}>
-                {providerName(key as Provider)}
-              </option>
-            ))}
+            {(Object.keys(fields) as Provider[])
+              .filter(
+                (key) =>
+                  !preset ||
+                  (preset.id === "sonarqube" && key === "sonarqube") ||
+                  !readsResults(key) ||
+                  key === "github_checks" ||
+                  key === "gitlab_status",
+              )
+              .map((key) => (
+                <option key={key} value={key}>
+                  {providerName(key as Provider)}
+                </option>
+              ))}
           </select>
         </Field>
       )}
       <p className="text-sm text-muted-foreground">{guidance[provider]}</p>
+      {githubApp && (
+        <p className="text-sm">
+          Only checks published by{" "}
+          <a
+            className="underline"
+            target="_blank"
+            rel="noreferrer"
+            href={`https://github.com/apps/${githubApp}`}
+          >
+            {githubApp}
+          </a>{" "}
+          will count. For a custom workflow, use the separate GitHub Checks
+          connector.
+        </p>
+      )}
+      {results && (
+        <p className="text-sm text-muted-foreground">
+          Crab reads existing results for the same commit SHA. Mirror both pull
+          request heads and merge candidates before requiring this check. This
+          connection never starts a job.
+        </p>
+      )}
       <Field>
         <FieldLabel htmlFor="ci-check-name">
           {organization ? "Connection name" : "Check name"}
         </FieldLabel>
-        <Input id="ci-check-name" name="name" maxLength={100} required />
+        <Input
+          id="ci-check-name"
+          name="name"
+          defaultValue={preset?.name}
+          maxLength={100}
+          required
+        />
       </Field>
       <fieldset
         key={provider}
@@ -174,7 +297,14 @@ export function ConfigureIntegration({
           const field = event.target;
           if (
             field instanceof HTMLInputElement &&
-            ["organization", "project", "secret"].includes(field.name)
+            [
+              "organization",
+              "project",
+              "secret",
+              "repository",
+              "sample",
+              "project_id",
+            ].includes(field.name)
           )
             setResources(undefined);
         }}
@@ -187,9 +317,20 @@ export function ConfigureIntegration({
               id={`ci-job-${name}`}
               name={name}
               type={type ?? "text"}
+              defaultValue={
+                provider === "sonarqube" && name === "endpoint"
+                  ? "https://sonarcloud.io"
+                  : undefined
+              }
               required
               min={type === "number" ? 1 : undefined}
-              max={type === "number" ? Number.MAX_SAFE_INTEGER : undefined}
+              max={
+                name === "minimum"
+                  ? 100
+                  : type === "number"
+                    ? Number.MAX_SAFE_INTEGER
+                    : undefined
+              }
               pattern={name === "commit" ? "[0-9a-f]{40}" : undefined}
             />
           </Field>
@@ -214,70 +355,164 @@ export function ConfigureIntegration({
               type="password"
               autoComplete="off"
               maxLength={1024}
-              required
+              required={
+                provider !== "github_checks" &&
+                provider !== "codecov" &&
+                provider !== "sonarqube"
+              }
             />
           )}
         </Field>
-        {lookup &&
-          (provider === "gitlab" || provider === "azure_pipelines") && (
-            <>
-              <Button
-                type="button"
-                size="sm"
-                className="w-fit"
-                variant="outline"
-                onClick={(event) => {
-                  const form = event.currentTarget.form;
-                  if (form) void discover(form);
-                }}
-              >
-                {provider === "gitlab"
+        {lookup && resourceField && (
+          <>
+            {published && (
+              <Field>
+                <FieldLabel htmlFor="ci-sample">
+                  Sample commit SHA for lookup (optional)
+                </FieldLabel>
+                <Input id="ci-sample" name="sample" maxLength={40} />
+                <p className="text-sm text-muted-foreground">
+                  Enter the repository or project, token and a commit that
+                  already has results. Pick the matching publisher and name
+                  below, or enter both manually.
+                </p>
+              </Field>
+            )}
+            <Button
+              type="button"
+              size="sm"
+              className="w-fit"
+              variant="outline"
+              onClick={(event) => {
+                const form = event.currentTarget.form;
+                if (form) void discover(form);
+              }}
+            >
+              {published
+                ? "Find published results"
+                : provider === "gitlab"
                   ? "Find GitLab projects"
                   : "Find Azure pipelines"}
-              </Button>
-              {resources &&
-                (resources.length ? (
-                  <Field>
-                    <FieldLabel htmlFor="ci-resources">
-                      Select a {provider === "gitlab" ? "project" : "pipeline"}
-                    </FieldLabel>
-                    <select
-                      className="w-full min-w-0 rounded-md border bg-background p-2"
-                      id="ci-resources"
-                      defaultValue=""
-                      onChange={(event) => {
-                        const input =
-                          event.currentTarget.form?.elements.namedItem(
-                            resourceField,
-                          );
-                        if (
-                          input instanceof HTMLInputElement &&
-                          event.currentTarget.value
-                        ) {
-                          input.value = event.currentTarget.value;
-                          input.focus();
-                          setResources(undefined);
-                        }
-                      }}
-                    >
-                      <option value="">Choose from the first 50 results</option>
-                      {resources.map((item) => (
-                        <option key={item.id} value={item.id}>
-                          {item.name} (#{item.id})
-                        </option>
-                      ))}
-                    </select>
-                  </Field>
-                ) : (
-                  <p role="status" className="text-sm text-muted-foreground">
-                    No resources found. Check token access or enter the ID
-                    directly.
-                  </p>
-                ))}
+            </Button>
+            {resources &&
+              (resources.length ? (
+                <Field>
+                  <FieldLabel htmlFor="ci-resources">
+                    Select a{" "}
+                    {published
+                      ? "published result"
+                      : provider === "gitlab"
+                        ? "project"
+                        : "pipeline"}
+                  </FieldLabel>
+                  <select
+                    className="w-full min-w-0 rounded-md border bg-background p-2"
+                    id="ci-resources"
+                    defaultValue=""
+                    onChange={(event) => {
+                      const input =
+                        event.currentTarget.form?.elements.namedItem(
+                          resourceField,
+                        );
+                      if (
+                        input instanceof HTMLInputElement &&
+                        event.currentTarget.value
+                      ) {
+                        if (published) {
+                          const result =
+                            resources[Number(event.currentTarget.value)];
+                          const field =
+                            event.currentTarget.form?.elements.namedItem(
+                              provider === "github_checks"
+                                ? "check_name"
+                                : "status_name",
+                            );
+                          if (!(field instanceof HTMLInputElement) || !result)
+                            return;
+                          field.value = result.name;
+                          input.value = String(result.id);
+                        } else input.value = event.currentTarget.value;
+                        input.focus();
+                        setResources(undefined);
+                      }
+                    }}
+                  >
+                    <option value="">Choose from the first 50 results</option>
+                    {resources.map((item, index) => (
+                      <option
+                        key={published ? index : item.id}
+                        value={published ? index : item.id}
+                      >
+                        {item.name} (#{item.id})
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+              ) : (
+                <p role="status" className="text-sm text-muted-foreground">
+                  No resources found. Check token access or enter the ID
+                  directly.
+                </p>
+              ))}
+          </>
+        )}
+      </fieldset>
+      {!results && policies.length > 0 && (
+        <details
+          open={selected.length > 0}
+          className="rounded-md border p-3 text-sm"
+        >
+          <summary className="cursor-pointer font-medium">
+            Required policy results ({selected.length})
+          </summary>
+          <p className="my-2 text-muted-foreground">
+            Every selected policy must pass in the trusted job. Report decisions
+            for this exact checkout with{" "}
+            <code>python3 crab_ci.py confirm --results results.json</code>.
+          </p>
+          <div className="grid max-h-56 gap-2 overflow-auto sm:grid-cols-2">
+            {policies.map((policy) => (
+              <label key={policy.id} className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  disabled={pending || preset?.id === policy.id}
+                  checked={selected.includes(policy.id)}
+                  onChange={(e) =>
+                    setSelected(
+                      e.target.checked
+                        ? [...selected, policy.id]
+                        : selected.filter((id) => id !== policy.id),
+                    )
+                  }
+                />
+                {policy.name}
+              </label>
+            ))}
+          </div>
+          {selected.length > 0 && (
+            <>
+              <p className="my-2">
+                Generate this file in trusted CI. Replace each placeholder with
+                success, failure, skipped or error.
+              </p>
+              <pre className="overflow-auto rounded-md bg-muted p-2 text-xs">
+                {JSON.stringify(
+                  {
+                    sha: "<CRAB_HEAD_SHA>",
+                    results: selected.map((provider) => ({
+                      provider,
+                      state: "<decision>",
+                    })),
+                  },
+                  null,
+                  2,
+                )}
+              </pre>
             </>
           )}
-      </fieldset>
-      <ReviewField id="ci-setup-reviewer" reviewers={reviewers} />
+        </details>
+      )}
+      {!results && <ReviewField id="ci-setup-reviewer" reviewers={reviewers} />}
       <div className="flex gap-2">
         <Button type="submit" size="sm" disabled={pending}>
           Save integration
@@ -289,6 +524,7 @@ export function ConfigureIntegration({
           disabled={pending}
           onClick={() => {
             receipt({});
+            setSelected([]);
             setOpen(false);
             organization?.close();
           }}
@@ -329,7 +565,19 @@ export function ReviewField({
       </select>
       {provider && (
         <p className="text-sm text-muted-foreground">
-          {`The review step sends pull request changes to ${providerName(provider)}.`}
+          {provider === "coderabbit" ? (
+            "The review step sends pull request changes to CodeRabbit."
+          ) : (
+            <>
+              Generate{" "}
+              {provider === "clippy"
+                ? "Cargo JSON with cargo clippy --message-format=json"
+                : "a reviewdog RDJSON report"}{" "}
+              in an isolated job. Run{" "}
+              <code>python3 crab_ci.py review --report report.json</code> in the
+              trusted reporting step to annotate changed files.
+            </>
+          )}
         </p>
       )}
     </Field>

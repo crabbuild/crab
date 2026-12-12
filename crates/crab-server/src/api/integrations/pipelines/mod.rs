@@ -5,8 +5,8 @@ use serde::Deserialize;
 
 use super::*;
 use crate::cells::repository::{
-    CheckOutputRecord, CheckReportInput, ListPulls, SearchInput,
-    integrations::{Provider, pipelines as cell},
+    CheckOutputRecord, CheckReportInput, CheckStepRecord, ListPulls, SearchInput,
+    integrations::{Provider, pipelines as cell, policies},
 };
 use cell::BuildId;
 
@@ -17,6 +17,8 @@ mod github;
 mod gitlab;
 mod http;
 pub(super) mod managed;
+mod results;
+mod sonar;
 mod transport;
 pub(crate) use transport::machine_path;
 pub(super) use transport::{credentials, routes};
@@ -196,8 +198,12 @@ impl Pipelines {
 
 /// The build a run asks for. Every provider passes the same run contract to
 /// the trusted step, which checks out, confirms and reviews under the run URL.
-fn request(origin: &str, repo: Uuid, run: &cell::Run, review: bool) -> Request {
-    let review = review && run.target.base.is_some();
+fn request(origin: &str, repo: Uuid, run: &cell::Run, reviewer: Option<Reviewer>) -> Request {
+    let review = match reviewer.filter(|_| run.target.base.is_some()) {
+        Some(Reviewer::CodeRabbit) => "1",
+        Some(value) => Provider::from(value).id(),
+        None => "",
+    };
     Request {
         dispatch: run.id,
         message: format!("Crab PR #{} at {}", run.target.pull, run.target.oid),
@@ -208,7 +214,7 @@ fn request(origin: &str, repo: Uuid, run: &cell::Run, review: bool) -> Request {
             ),
             ("CRAB_HEAD_SHA", run.target.oid.clone()),
             ("CRAB_BASE_SHA", run.target.base.clone().unwrap_or_default()),
-            ("CRAB_REVIEW", if review { "1" } else { "" }.into()),
+            ("CRAB_REVIEW", review.into()),
         ]),
     }
 }
@@ -298,6 +304,59 @@ fn outcome(
     }
 }
 
+fn policy_steps(
+    row: &stored::Connection,
+    run: &cell::Run,
+    outcome: &mut Outcome,
+) -> Vec<CheckStepRecord> {
+    if row.policies.is_empty() || outcome.status != CheckStatus::Completed {
+        return vec![];
+    }
+    if !run.confirmed || !policies::complete(&row.policies, &run.results) {
+        if outcome.conclusion == Some(CheckConclusion::Success) {
+            outcome.conclusion = Some(CheckConclusion::ActionRequired);
+        }
+        outcome
+            .summary
+            .push_str(" Required policy results were not confirmed.");
+        return vec![];
+    }
+    let mut steps = Vec::with_capacity(run.results.len());
+    for result in &run.results {
+        let conclusion = match result.state {
+            policies::State::Success => CheckConclusion::Success,
+            policies::State::Failure => CheckConclusion::Failure,
+            policies::State::Error => CheckConclusion::ActionRequired,
+            policies::State::Skipped => CheckConclusion::Skipped,
+        };
+        if let Some(policy) = policies::find(&result.provider) {
+            steps.push(CheckStepRecord {
+                name: policy.name.into(),
+                status: super::super::checks::status_code(CheckStatus::Completed),
+                conclusion: Some(super::super::checks::conclusion_code(conclusion)),
+                log: None,
+            });
+        }
+    }
+    if run
+        .results
+        .iter()
+        .any(|r| r.state != policies::State::Success)
+    {
+        if outcome.conclusion == Some(CheckConclusion::Success) {
+            outcome.conclusion = Some(CheckConclusion::Failure);
+        }
+        outcome.summary.push_str(
+            " Required policies did not all pass. See the results reported by the trusted CI job.",
+        );
+    } else {
+        outcome
+            .summary
+            .push_str(" The trusted CI job reported all required policies passed.");
+    }
+    steps
+}
+
 async fn advance(
     server: &Server,
     repo: &Repository,
@@ -326,14 +385,21 @@ async fn advance(
         return Ok(());
     }
     let managed;
-    let adapter = if row.managed_label.is_some() || row.organization.is_some() {
+    enum Operation<'a> {
+        Dispatch(&'a dyn Adapter),
+        Import(&'a results::Reader),
+    }
+    let operation = if row.managed_label.is_some() || row.organization.is_some() {
         let Some(value) = managed::adapter(server, repo, row).await? else {
             return Ok(());
         };
         managed = value;
-        managed.as_ref()
+        match &managed {
+            managed::Source::Pipeline(adapter) => Operation::Dispatch(adapter.as_ref()),
+            managed::Source::Results(reader) => Operation::Import(reader),
+        }
     } else if let Some(binding) = server.pipelines.binding(repo.id, pipeline) {
-        binding.adapter.as_ref()
+        Operation::Dispatch(binding.adapter.as_ref())
     } else {
         return Ok(());
     };
@@ -357,7 +423,7 @@ async fn advance(
     let provider = pipeline.provider;
     let now = u64::try_from(crate::cells::unix_now_ms().map_err(Error::Cell)?)
         .map_err(|_| Error::CellContract("Cell clock is negative"))?;
-    let outcome = if now.saturating_sub(run.created_at) >= cell::RUN_MS {
+    let mut outcome = if now.saturating_sub(run.created_at) >= cell::RUN_MS {
         Outcome {
             build: run.build.clone(),
             url: run.details_url().map(str::to_owned),
@@ -369,27 +435,34 @@ async fn advance(
             ),
         }
     } else {
-        let observed = observe(adapter, &run, || {
-            request(&auth.origin(), repo.id, &run, pipeline.reviewer.is_some())
-        })
-        .await;
-        // The trusted step confirms before its build can pass, possibly after
-        // this claim. Read the run again before blocking an unconfirmed pass.
-        if !run.confirmed
-            && observed
-                .as_ref()
-                .is_ok_and(|build| build.conclusion == Some(CheckConclusion::Success))
-            && let Some((latest, _)) = app::query_output(
-                routed
-                    .client
-                    .query::<cell::Get>(routed.target, None, run.id)
-                    .await,
-            )?
-        {
-            run.confirmed = latest.confirmed;
+        match operation {
+            Operation::Import(reader) => reader.poll(&run).await,
+            Operation::Dispatch(adapter) => {
+                let observed = observe(adapter, &run, || {
+                    request(&auth.origin(), repo.id, &run, pipeline.reviewer)
+                })
+                .await;
+                // The trusted step confirms before its build can pass, possibly after
+                // this claim. Read the run again before blocking an unconfirmed pass.
+                if !run.confirmed
+                    && observed
+                        .as_ref()
+                        .is_ok_and(|build| build.status == CheckStatus::Completed)
+                    && let Some((latest, _)) = app::query_output(
+                        routed
+                            .client
+                            .query::<cell::Get>(routed.target, None, run.id)
+                            .await,
+                    )?
+                {
+                    run.confirmed = latest.confirmed;
+                    run.results = latest.results;
+                }
+                outcome(provider, &run, observed)
+            }
         }
-        outcome(provider, &run, observed)
     };
+    let steps = policy_steps(row, &run, &mut outcome);
     app::command_output(
         routed
             .client
@@ -410,7 +483,7 @@ async fn advance(
                             title: format!("{} · {}", provider.name(), row.name),
                             summary: format!("{}\n\nDispatch: `{}`", outcome.summary, run.id),
                             text: None,
-                            steps: vec![],
+                            steps,
                             annotations: vec![],
                         },
                     },

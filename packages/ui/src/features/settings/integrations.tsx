@@ -7,7 +7,12 @@ import { Button } from "@/components/ui/button";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
-import { providerName, type IntegrationProvider } from "@/lib/integrations";
+import {
+  providerName,
+  readsResults,
+  type IntegrationProvider,
+  type Policy,
+} from "@/lib/integrations";
 import { ConfigureIntegration, ReviewField } from "./configure-integration";
 import { IntegrationRuns } from "./integration-runs";
 
@@ -16,7 +21,7 @@ export interface Connection {
   name: string;
   provider: IntegrationProvider;
   credential_version: string;
-  // Crab starts and polls this operator-authorized pipeline.
+  // Read-only connections import results for the same commit.
   pipeline: {
     binding: string;
     organization?: string | null;
@@ -32,10 +37,14 @@ interface PipelineOption {
 }
 
 export interface Connections {
+  policies?: Policy[];
   available: boolean;
   items: Connection[];
   pipelines: PipelineOption[];
-  shared: (PipelineOption & { name: string })[];
+  shared: (PipelineOption & {
+    name: string;
+    reviewer?: IntegrationProvider | null;
+  })[];
   reviewers: IntegrationProvider[];
 }
 
@@ -111,7 +120,7 @@ export function IntegrationSettings({
       <div className="settings-title">
         <div>
           <h2 id="integrations-title">Integrations</h2>
-          <p>Connect CI and code review to this repository.</p>
+          <p>Connect CI, advisory reviews and existing check results.</p>
         </div>
       </div>
       {credentials && (
@@ -186,7 +195,7 @@ export function IntegrationSettings({
       )}
       <Failure message={mutation.error} />
       <Result state={connections} timingLabel="CI connections">
-        {({ available, items, pipelines, shared, reviewers }) => (
+        {({ available, items, pipelines, shared, reviewers, policies }) => (
           <section
             className="settings-section"
             aria-labelledby="ci-connections-title"
@@ -219,6 +228,7 @@ export function IntegrationSettings({
                   }
                 />
                 <ConfigureIntegration
+                  policies={policies}
                   pending={mutation.pending}
                   reviewers={reviewers}
                   onSave={(body) =>
@@ -258,22 +268,23 @@ export function IntegrationSettings({
                           connection={connection}
                           csrf={csrf}
                         />
-                        {!connection.pipeline.organization && (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={mutation.pending || !available}
-                            aria-label={`Rotate credentials for ${connection.name}`}
-                            onClick={() =>
-                              setConfirmation({
-                                connection,
-                                kind: "rotate",
-                              })
-                            }
-                          >
-                            Rotate credentials
-                          </Button>
-                        )}
+                        {!connection.pipeline.organization &&
+                          !readsResults(connection.provider) && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={mutation.pending || !available}
+                              aria-label={`Rotate credentials for ${connection.name}`}
+                              onClick={() =>
+                                setConfirmation({
+                                  connection,
+                                  kind: "rotate",
+                                })
+                              }
+                            >
+                              Rotate credentials
+                            </Button>
+                          )}
                         <Button
                           size="sm"
                           variant="outline"
@@ -369,6 +380,7 @@ function SharedPipelines({
             <strong>{job.name}</strong>
             <p className="break-words text-muted-foreground">
               {providerName(job.provider)} · {job.label}
+              {job.reviewer && ` · ${providerName(job.reviewer)} review`}
             </p>
           </div>
           <Button

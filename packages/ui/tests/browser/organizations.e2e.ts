@@ -1849,3 +1849,334 @@ test("GitHub Actions setup preserves the multiline App key and numeric IDs", asy
   );
   await expect(page.getByLabel("GitHub App private key (PEM)")).toHaveCount(0);
 });
+
+test("an owner connects existing security results without issuing checkout credentials", async ({
+  page,
+}) => {
+  await fixture(page);
+  const path = `/api/organizations/${id}/integrations`;
+  let saved = false;
+  await page.route(
+    (url) => url.pathname === path,
+    (route) => {
+      if (route.request().method() === "GET") {
+        const items = saved
+          ? [
+              {
+                id: "policy",
+                name: "Release policy",
+                label: "team/mirror · Policy · App 77",
+                provider: "github_checks",
+              },
+            ]
+          : [];
+        return route.fulfill({
+          json: { items, available: true, reviewers: ["clippy"] },
+        });
+      }
+      expect(route.request().postDataJSON()).toMatchObject({
+        reviewer: null,
+        configuration: {
+          job: {
+            provider: "github_checks",
+            repository: "team/mirror",
+            app_id: 77,
+            check_name: "Policy",
+          },
+          secret: "",
+        },
+      });
+      saved = true;
+      return route.fulfill({ json: { attached: true } });
+    },
+  );
+  await page.goto(root + "?tab=integrations");
+  await page.getByLabel("Search connectors").fill("security");
+  await expect(
+    page.getByRole("region", { name: "Result connectors" }).getByRole("button"),
+  ).toHaveCount(2);
+  await page.getByRole("button", { name: "Connect GitHub Checks" }).click();
+  await expect(page.getByLabel("Advisory review")).toHaveCount(0);
+  await page.getByLabel("Connection name").fill("Release policy");
+  await page.getByLabel("GitHub repository (owner/name)").fill("team/mirror");
+  await page.getByLabel("Publishing GitHub App ID").fill("77");
+  await page.getByLabel("Exact check name").fill("Policy");
+  await page.getByRole("button", { name: "Save integration" }).click();
+  await expect(page.getByText("Release policy", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Organization CI token")).toHaveCount(0);
+});
+
+test("an organization review step gets its own reporting token", async ({
+  page,
+}) => {
+  await fixture(page);
+  await page.route(
+    (url) => url.pathname === `/api/organizations/${id}/integrations`,
+    (route) => {
+      if (route.request().method() === "GET")
+        return route.fulfill({
+          json: {
+            items: [],
+            available: true,
+            reviewers: ["clippy", "reviewdog"],
+          },
+        });
+      expect(route.request().postDataJSON().reviewer).toBe("clippy");
+      return route.fulfill({
+        json: { ci_token: "fixture-ci", review_token: "fixture-review" },
+      });
+    },
+  );
+  await page.goto(root + "?tab=integrations");
+  await page.getByRole("button", { name: "Connect GitLab CI/CD" }).click();
+  await page.getByLabel("Connection name").fill("Lint");
+  await page.getByLabel("GitLab.com project ID").fill("17");
+  await page.getByLabel("Control branch").fill("main");
+  await page.getByLabel("Control commit SHA").fill("a".repeat(40));
+  await page.getByLabel("GitLab API token").fill("fixture-token");
+  await page.getByLabel("Advisory review").selectOption("clippy");
+  await expect(
+    page.getByText(/cargo clippy --message-format=json/),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Save integration" }).click();
+  await expect(page.getByLabel("Organization CI token")).toHaveValue(
+    "fixture-ci",
+  );
+  await expect(page.getByLabel("Organization review token")).toHaveValue(
+    "fixture-review",
+  );
+  await page.getByRole("button", { name: "Done", exact: true }).click();
+  await expect(page.getByLabel("Organization review token")).toHaveCount(0);
+});
+
+test("the coverage connector sends a numeric threshold and no reviewer", async ({
+  page,
+}) => {
+  await fixture(page);
+  const path = `/api/organizations/${id}/integrations`;
+  await page.route(
+    (url) => url.pathname === path,
+    (route) =>
+      route.fulfill({
+        json:
+          route.request().method() === "GET"
+            ? { items: [], available: true, reviewers: ["reviewdog"] }
+            : { attached: true },
+      }),
+  );
+  await page.goto(root + "?tab=integrations");
+  await page.getByRole("button", { name: "Connect Codecov" }).click();
+  await page.getByLabel("Connection name").fill("Coverage");
+  await page.getByLabel("GitHub repository (owner/name)").fill("team/source");
+  const threshold = page.getByLabel("Minimum coverage (%)");
+  await threshold.fill("101");
+  await page.getByRole("button", { name: "Save integration" }).click();
+  await expect(threshold).toBeFocused();
+  await threshold.fill("82");
+  const saved = page.waitForRequest(
+    (request) =>
+      new URL(request.url()).pathname === path && request.method() === "POST",
+  );
+  await page.getByRole("button", { name: "Save integration" }).click();
+  expect((await saved).postDataJSON().configuration).toEqual({
+    job: { provider: "codecov", repository: "team/source", minimum: 82 },
+    secret: "",
+  });
+  await expect(
+    page.getByRole("button", { name: "Connect Codecov" }),
+  ).toBeVisible();
+});
+
+test("policy setup discovers the exact publisher and published check", async ({
+  page,
+}) => {
+  await fixture(page);
+  const path = `/api/organizations/${id}/integrations`;
+  const sha = "d".repeat(40);
+  await page.route(
+    (url) => url.pathname === path + "/resources",
+    (route) => {
+      expect(route.request().postDataJSON()).toEqual({
+        provider: "github_checks",
+        github_app: "socket-security",
+        repository: "team/mirror",
+        sha,
+        secret: "",
+      });
+      return route.fulfill({
+        json: [
+          { id: 42, name: "Build" },
+          { id: 42, name: "Socket policy" },
+        ],
+      });
+    },
+  );
+  let saved = false;
+  await page.route(
+    (url) => url.pathname === path,
+    (route) => {
+      if (route.request().method() === "GET")
+        return route.fulfill({
+          json: {
+            items: saved
+              ? [
+                  {
+                    id: "gate",
+                    name: "Socket",
+                    provider: "github_checks",
+                    label: "team/mirror · Socket policy · App 42",
+                  },
+                ]
+              : [],
+            available: true,
+            policies: [
+              {
+                name: "Socket",
+                id: "socket",
+                github_app: "socket-security",
+                category: "Dependency policy",
+              },
+            ],
+          },
+        });
+      expect(route.request().postDataJSON()).toMatchObject({
+        name: "Socket",
+        reviewer: null,
+        configuration: {
+          job: {
+            provider: "github_checks",
+            repository: "team/mirror",
+            app_id: 42,
+            github_app: "socket-security",
+            check_name: "Socket policy",
+          },
+          secret: "",
+        },
+      });
+      saved = true;
+      return route.fulfill({ json: { attached: true } });
+    },
+  );
+  await page.goto(root + "?tab=integrations");
+  await page.getByLabel("Search connectors").fill("socket");
+  await page.getByRole("button", { name: "Connect Socket policy" }).click();
+  await page.getByLabel("GitHub repository (owner/name)").fill("team/mirror");
+  await page.getByLabel("Sample commit SHA").fill(sha);
+  await page.getByRole("button", { name: "Find published results" }).click();
+  await page
+    .getByLabel("Select a published result")
+    .selectOption({ label: "Socket policy (#42)" });
+  await expect(page.getByLabel("Publishing GitHub App ID")).toHaveValue("42");
+  await expect(page.getByLabel("Exact check name")).toHaveValue(
+    "Socket policy",
+  );
+  await page.getByRole("button", { name: "Save integration" }).click();
+  await expect(
+    page.getByText("GitHub Checks · team/mirror · Socket policy · App 42"),
+  ).toBeVisible();
+});
+
+test("policy setup binds multiple required decisions to the chosen CI job", async ({
+  page,
+}) => {
+  await fixture(page);
+  const path = `/api/organizations/${id}/integrations`;
+  await page.route(
+    (url) => url.pathname === path,
+    (route) => {
+      if (route.request().method() === "GET")
+        return route.fulfill({
+          json: {
+            available: true,
+            items: [],
+            policies: [
+              { name: "Snyk", id: "snyk", category: "Code security" },
+              { name: "Cosign", id: "cosign", category: "Artifact signatures" },
+            ],
+          },
+        });
+      expect(route.request().postDataJSON().configuration).toEqual({
+        job: {
+          provider: "gitlab",
+          project_id: 32,
+          branch: "main",
+          commit: "b".repeat(40),
+        },
+        secret: "fixture-token",
+        policies: ["snyk", "cosign"],
+      });
+      return route.fulfill({ json: { ci_token: "fixture-ci" } });
+    },
+  );
+  await page.goto(root + "?tab=integrations");
+  await page.getByRole("button", { name: "Connect Snyk policy" }).click();
+  await page.getByLabel("Result source").selectOption("gitlab");
+  await expect(page.getByRole("checkbox", { name: "Snyk" })).toBeChecked();
+  await page.getByRole("checkbox", { name: "Cosign" }).check();
+  await expect(page.locator("pre")).toContainText('"provider": "cosign"');
+  await page.getByLabel("GitLab.com project ID").fill("32");
+  await page.getByLabel("Control branch").fill("main");
+  await page.getByLabel("Control commit SHA").fill("b".repeat(40));
+  await page.getByLabel("GitLab API token").fill("fixture-token");
+  await page.getByRole("button", { name: "Save integration" }).click();
+  await expect(page.getByLabel("Organization CI token")).toHaveValue(
+    "fixture-ci",
+  );
+});
+
+test("direct SonarQube setup sends the selected endpoint and branch without a CI token", async ({
+  page,
+}) => {
+  await fixture(page);
+  const path = `/api/organizations/${id}/integrations`;
+  let saved = false;
+  await page.route(
+    (url) => url.pathname === path,
+    (route) => {
+      if (route.request().method() === "GET")
+        return route.fulfill({
+          json: {
+            available: true,
+            items: saved
+              ? [
+                  {
+                    id: "quality",
+                    name: "Quality gate",
+                    provider: "sonarqube",
+                    label: "team:work · main",
+                  },
+                ]
+              : [],
+          },
+        });
+      expect(route.request().postDataJSON().configuration).toEqual({
+        job: {
+          provider: "sonarqube",
+          endpoint: "https://quality.example.com/sonar",
+          project: "team:work",
+          branch: "main",
+        },
+        secret: "fixture-token",
+      });
+      saved = true;
+      return route.fulfill({ json: { attached: true } });
+    },
+  );
+  await page.goto(root + "?tab=integrations");
+  await page
+    .getByRole("button", { name: "Connect SonarQube Cloud & Server" })
+    .click();
+  await page.getByLabel("Connection name").fill("Quality gate");
+  await expect(page.getByLabel("SonarQube base URL")).toHaveValue(
+    "https://sonarcloud.io",
+  );
+  await page
+    .getByLabel("SonarQube base URL")
+    .fill("https://quality.example.com/sonar");
+  await page.getByLabel("Project key").fill("team:work");
+  await page.getByLabel("Analysis branch").fill("main");
+  await page.getByLabel("SonarQube token").fill("fixture-token");
+  await page.getByRole("button", { name: "Save integration" }).click();
+  await expect(page.getByText("Quality gate", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Organization CI token")).toHaveCount(0);
+});

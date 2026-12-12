@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub(crate) mod pipelines;
+pub(crate) mod policies;
 
 // v3 stores one operator pipeline per connection. Earlier rows came from
 // unreleased builds and are not read.
@@ -18,16 +19,28 @@ pub(crate) enum Provider {
     Buildkite,
     Gitlab,
     AzurePipelines,
+    Sonarqube,
+    Codecov,
+    GithubChecks,
+    GitlabStatus,
+    Clippy,
+    Reviewdog,
     CodeRabbit,
     External,
 }
 
 impl Provider {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 12] = [
         Self::GithubActions,
         Self::Buildkite,
         Self::Gitlab,
         Self::AzurePipelines,
+        Self::Sonarqube,
+        Self::Codecov,
+        Self::GithubChecks,
+        Self::GitlabStatus,
+        Self::Clippy,
+        Self::Reviewdog,
         Self::CodeRabbit,
         Self::External,
     ];
@@ -39,6 +52,12 @@ impl Provider {
             Self::Buildkite => "buildkite",
             Self::Gitlab => "gitlab",
             Self::AzurePipelines => "azure_pipelines",
+            Self::Sonarqube => "sonarqube",
+            Self::Codecov => "codecov",
+            Self::GithubChecks => "github_checks",
+            Self::GitlabStatus => "gitlab_status",
+            Self::Clippy => "clippy",
+            Self::Reviewdog => "reviewdog",
             Self::CodeRabbit => "coderabbit",
             Self::External => "external",
         }
@@ -50,9 +69,22 @@ impl Provider {
             Self::Buildkite => "Buildkite",
             Self::Gitlab => "GitLab CI/CD",
             Self::AzurePipelines => "Azure Pipelines",
+            Self::Sonarqube => "SonarQube",
+            Self::Codecov => "Codecov",
+            Self::GithubChecks => "GitHub Checks",
+            Self::GitlabStatus => "GitLab commit status",
+            Self::Clippy => "Clippy",
+            Self::Reviewdog => "reviewdog",
             Self::CodeRabbit => "CodeRabbit",
             Self::External => "External CI",
         }
+    }
+
+    pub(crate) fn reads_results(self) -> bool {
+        matches!(
+            self,
+            Self::Sonarqube | Self::Codecov | Self::GithubChecks | Self::GitlabStatus
+        )
     }
 
     fn issuer(self) -> &'static str {
@@ -61,6 +93,12 @@ impl Provider {
             Self::Buildkite => "urn:crab:integration:buildkite",
             Self::Gitlab => "urn:crab:integration:gitlab",
             Self::AzurePipelines => "urn:crab:integration:azure-pipelines",
+            Self::Sonarqube => "urn:crab:integration:sonarqube",
+            Self::Codecov => "urn:crab:integration:codecov",
+            Self::GithubChecks => "urn:crab:integration:github-checks",
+            Self::GitlabStatus => "urn:crab:integration:gitlab-status",
+            Self::Clippy => "urn:crab:integration:clippy",
+            Self::Reviewdog => "urn:crab:integration:reviewdog",
             Self::CodeRabbit => "urn:crab:integration:coderabbit",
             Self::External => "urn:crab:integration:external",
         }
@@ -96,16 +134,20 @@ impl TryFrom<String> for Provider {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(try_from = "Provider", into = "Provider")]
 pub(crate) enum Reviewer {
+    Clippy,
+    Reviewdog,
     CodeRabbit,
 }
 
 impl Reviewer {
-    pub(crate) const ALL: [Self; 1] = [Self::CodeRabbit];
+    pub(crate) const ALL: [Self; 3] = [Self::CodeRabbit, Self::Clippy, Self::Reviewdog];
 }
 
 impl From<Reviewer> for Provider {
     fn from(reviewer: Reviewer) -> Self {
         match reviewer {
+            Reviewer::Clippy => Self::Clippy,
+            Reviewer::Reviewdog => Self::Reviewdog,
             Reviewer::CodeRabbit => Self::CodeRabbit,
         }
     }
@@ -137,6 +179,8 @@ pub(crate) struct Connection {
     pub name: String,
     pub credential: Uuid,
     pub pipeline: pipelines::Pipeline,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policies: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -212,6 +256,7 @@ impl Mutation for Edit {
                         credential: id,
                         pipeline,
                         managed_label: None,
+                        policies: vec![],
                         organization: None,
                     },
                     None,
@@ -225,7 +270,7 @@ impl Mutation for Edit {
                 let Some(current) = rows.iter_mut().find(|row| row.id == id) else {
                     return Ok(Rejected(Changed::NotFound));
                 };
-                if current.organization.is_some() {
+                if current.organization.is_some() || current.pipeline.provider.reads_results() {
                     return Ok(Rejected(Changed::Conflict));
                 }
                 if current.credential == credential {

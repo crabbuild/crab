@@ -54,7 +54,7 @@ pub(in crate::api::integrations) fn routes() -> Router<Arc<Server>> {
         )
         .route(
             "/ci/runs/{repository}/{run}/confirm",
-            post(confirm).layer(DefaultBodyLimit::max(1024)),
+            post(confirm).layer(DefaultBodyLimit::max(4096)),
         )
         .route(
             "/ci/runs/{repository}/{run}/review",
@@ -180,6 +180,9 @@ async fn authorized(
             .await,
     )?
     .ok_or(Error::NotFound)?;
+    if row.pipeline.provider.reads_results() {
+        return Err(Error::NotFound);
+    }
     key(root, repo.id, &row, scope)?
         .verify_slice(signature.as_bytes())
         .map_err(|_| Error::NotFound)?;
@@ -276,6 +279,8 @@ async fn fetch(
 #[serde(deny_unknown_fields)]
 struct Confirmation {
     sha: String,
+    #[serde(default)]
+    results: Vec<stored::policies::Decision>,
 }
 
 /// Records the trusted step's report that it tested the run's exact commit.
@@ -289,8 +294,9 @@ async fn confirm(
     let token =
         one_header(&headers, "authorization").and_then(|value| value.strip_prefix("Bearer "));
     let (repo, run, _) = authorized(&server, repository, id, token, b"ci").await?;
-    let input: Confirmation =
+    let mut input: Confirmation =
         serde_json::from_slice(&body).map_err(|_| Error::Invalid("Invalid confirmation"))?;
+    input.results.sort_by(|a, b| a.provider.cmp(&b.provider));
     if input.sha != run.target.oid {
         return Err(Error::Conflict);
     }
@@ -301,7 +307,11 @@ async fn confirm(
             .command::<cell::Confirm>(
                 routed.target,
                 app::mutation_identity()?,
-                cell::ConfirmInput { id, oid: input.sha },
+                cell::ConfirmInput {
+                    id,
+                    oid: input.sha,
+                    results: input.results,
+                },
             )
             .await,
     )?;
