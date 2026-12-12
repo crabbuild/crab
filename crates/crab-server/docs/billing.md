@@ -469,6 +469,36 @@ reviewing ambiguous evidence. Capture failures can surface during an open
 month. Coverage lateness uses completed months and includes missing and
 quarantined source certificates.
 
+### Rehearse alert delivery across ledger restore
+
+Use an isolated host with Docker, PostgreSQL 17's `postgres:17-alpine`
+image, RustFS with the `server` subcommand, AWS CLI, OpenSSL with Ed25519,
+Prometheus and Alertmanager on PATH. Build Crab with `GIT_SHA` set to the
+checked-out commit. Follow the [Helm rule test](../deploy/helm/crab-server/README.md#install-baseline-alert-rules)
+to produce `billing.rules.yaml` for release `billing` in `billing-test`.
+Set `CRAB_BILLING_TEST_ACCOUNT` and provide `stripe-key` in
+`CRAB_BILLING_TEST_SECRETS`. The server verifies the Stripe test account.
+The drill generates its own signing key and starts a disposable PostgreSQL
+container. Use a fresh output directory on the workspace volume.
+
+```sh
+python3 crates/crab-server/tests/qualify_billing_alerts.py \
+  --server "$server_binary" --source-revision "$(git rev-parse HEAD)" \
+  --rules "$evidence/billing.rules.yaml" --artifacts "$evidence/alert-restore"
+```
+
+The drill pauses collection through management, submits a locally signed
+Checkout event for an unrelated session and kills the server after HTTP 204.
+It restores a PostgreSQL backup into a second database, checks the hold and
+redelivers the same event. The fixture delays processing and sets the receipt
+age to 20 minutes. Prometheus scrapes the restarted server over mutual TLS
+with a separate client identity. After the chart's five-minute hold,
+Alertmanager sends a firing notification to a loopback receiver. The worker
+then drains the event. A passing run requires a zero backlog sample and a
+matching resolved notification before collection resumes. Keep `result.json`
+with the build and rendered rules. Repeat the exercise through the target
+cluster's discovery, ingress, real test webhook and on-call route before cutover.
+
 ## Verify against Stripe test mode
 
 The ignored tests use a disposable PostgreSQL database, a test API key and a
