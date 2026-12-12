@@ -1406,6 +1406,7 @@ pub fn error_code(err: &CrabError) -> &'static str {
         CrabError::PushLockHeld { .. } => "CRAB-E0012",
         CrabError::NonFastForward { .. } => "CRAB-E0017",
         CrabError::CorruptObject { .. }
+        | CrabError::LfsLockMetadata(_)
         | CrabError::GitPackCorrupt(_)
         | CrabError::WorkflowMetadataCorrupt(_)
         | CrabError::OriginIntegrity { .. } => "CRAB-E0020",

@@ -177,14 +177,13 @@ Content: {"path":"models/large.bin","owner":"user@example.com","id":"...","locke
 | Force-unlock | CAS tombstone without owner check |
 | List | List objects under `lfs/locks/` prefix |
 
-Source: `crates/crab-lfs/src/lock.rs`, `crab/src/lfs/lock.rs`
+Source: `crates/crab-lfs/src/lock.rs`, `crab/src/cmd/lfs/locks.rs`
 
-These commands are Crab CLI operations. The standalone custom-transfer
-protocol covers object upload and download only; stock `git lfs lock`,
-`git lfs unlock`, and `git lfs locks` still require the Git LFS File Locking
-HTTP API. Crab does not provide that server API. Use the Crab commands above
-for direct repositories, or use an external LFS server when stock Git LFS
-locking is required.
+Direct repositories use `crab lfs` commands. The standalone custom-transfer
+protocol covers uploads and downloads. Hosted repositories expose the Git LFS
+File Locking API through `crab-server`. Direct LFS lock changes acquire the
+same repository lease as hosted publication. Forced unlock by ID rechecks
+that ID before writing the release tombstone.
 
 ## Migration Engine
 

@@ -72,8 +72,7 @@ pub struct LockRecord {
 
 /// Object-store implementation of LFS and native file-lock records.
 ///
-/// The constructors select `lfs/locks` or `locks/files`. The CLI currently uses
-/// its own lock manager with these namespaces.
+/// The CLI and HTTP API share `lfs/locks`. Native CLI locks use `locks/files`.
 pub struct LfsLockManager {
     store: Store,
     prefix: String,
@@ -169,7 +168,7 @@ impl LfsLockManager {
     ///
     /// A retry for the same owner and ID returns the existing tombstone. This
     /// lets a protocol adapter recover when publication succeeded but its
-    /// response was lost.
+    /// response was lost. A path-only unlock requires an unreleased record.
     pub async fn unlock_with_id(
         &self,
         path: &str,
@@ -188,6 +187,11 @@ impl LfsLockManager {
                     other => other.into(),
                 })?;
         let existing = decode_record(&object_path, &body)?;
+        if lock_id.is_none() && is_released(&existing) {
+            return Err(LfsLockError::NotFound {
+                path: path.to_owned(),
+            });
+        }
         if existing.owner != owner {
             return Err(LfsLockError::Conflict {
                 path: path.to_owned(),
@@ -444,8 +448,10 @@ impl LfsLockManager {
         owner: &str,
     ) -> LockResult<Vec<LockRecord>> {
         let mut conflicts = Vec::new();
-        let mut stream = futures_util::stream::iter(paths.iter().map(|path| async move {
-            let object_path = Path::from(self.lock_path(path));
+        // The CLI pre-push runtime requires a Send future. Own each path
+        // as it enters the bounded stream so the async closure borrows no iterator item.
+        let mut stream = futures_util::stream::iter(paths.iter().cloned().map(|path| async move {
+            let object_path = Path::from(self.lock_path(&path));
             match self.store.get_with_etag(&object_path).await {
                 Ok((body, _)) => {
                     let record = decode_record(&object_path, &body)?;
@@ -594,6 +600,9 @@ mod tests {
                 .await
                 .map(|record| vec![record]),
             manager.list_page(None, None, None, 10).await,
+            manager
+                .check_conflicts(&["model.bin".into()], "alice")
+                .await,
         ] {
             let error = result.unwrap_err();
             assert!(
@@ -653,6 +662,72 @@ mod tests {
             .await
             .unwrap();
         assert!(manager.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn native_and_lfs_locks_are_independent() {
+        let store = Store::new(Arc::new(InMemory::new()));
+        let native = LfsLockManager::native(store.clone(), "repo");
+        let lfs = LfsLockManager::lfs(store, "repo");
+        let digest = blake3::hash(b"model.bin").to_hex();
+        assert_eq!(
+            native.lock_path("model.bin"),
+            format!("repo/locks/files/{digest}")
+        );
+        assert_eq!(
+            lfs.lock_path("model.bin"),
+            format!("repo/lfs/locks/{digest}")
+        );
+        native.lock("model.bin", "alice").await.unwrap();
+        lfs.lock("model.bin", "bob").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_locks_can_be_replaced_and_do_not_block_pushes() {
+        let manager = manager();
+        let paths = ["model.bin".to_owned()];
+        let expired = manager
+            .lock_with_expiry("model.bin", "alice", Some(Duration::ZERO))
+            .await
+            .unwrap();
+        assert!(
+            manager
+                .check_conflicts(&paths, "")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let current = manager.lock("model.bin", "bob").await.unwrap();
+        assert_ne!(current.id, expired.id);
+        assert!(
+            manager
+                .check_conflicts(&paths, "bob")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            manager.check_conflicts(&paths, "").await.unwrap(),
+            vec![current]
+        );
+    }
+
+    #[tokio::test]
+    async fn path_only_unlock_rejects_wrong_owner_and_released_locks() {
+        let manager = manager();
+        manager.lock("model.bin", "alice").await.unwrap();
+        assert!(matches!(
+            manager.unlock_with_id("model.bin", "bob", None).await,
+            Err(LfsLockError::Conflict { .. })
+        ));
+        manager
+            .unlock_with_id("model.bin", "alice", None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            manager.unlock_with_id("model.bin", "alice", None).await,
+            Err(LfsLockError::NotFound { .. })
+        ));
     }
 
     #[tokio::test]
