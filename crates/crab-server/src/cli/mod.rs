@@ -148,6 +148,21 @@ enum BillingCommand {
         #[arg(long, requires = "max_concurrent", value_parser = clap::value_parser!(i64).range(1..))]
         staging_bytes: Option<i64>,
     },
+    /// Inspect a worker's oldest active upload or recover one attempt after fencing the worker.
+    RecoverUpload {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long)]
+        worker: Option<uuid::Uuid>,
+        #[arg(long, requires_all = ["worker", "reserved_bytes", "audit_digest"])]
+        attempt: Option<uuid::Uuid>,
+        #[arg(long, requires = "attempt", value_parser = clap::value_parser!(i64).range(0..))]
+        reserved_bytes: Option<i64>,
+        #[arg(long, requires = "attempt")]
+        multipart: Option<uuid::Uuid>,
+        #[arg(long, requires = "attempt")]
+        audit_digest: Option<String>,
+    },
     /// Inspect or set the organization's shared outgoing payload rate.
     Egress {
         #[arg(long)]
@@ -709,7 +724,7 @@ pub(super) async fn run() -> crab_server::Result<()> {
                 },
         } => {
             let input = max_bytes.map(|bytes| serde_json::json!({"max_bytes":bytes}));
-            billing_limits(&config, organization, "storage", input).await
+            billing_resource(&config, organization, "storage", input).await
         }
         Command::Billing {
             command:
@@ -722,7 +737,30 @@ pub(super) async fn run() -> crab_server::Result<()> {
             let input = max_concurrent.zip(staging_bytes).map(
                 |(count, bytes)| serde_json::json!({"max_concurrent":count,"staging_bytes":bytes}),
             );
-            billing_limits(&config, organization, "uploads", input).await
+            billing_resource(&config, organization, "uploads", input).await
+        }
+        Command::Billing {
+            command:
+                BillingCommand::RecoverUpload {
+                    organization,
+                    worker,
+                    attempt,
+                    reserved_bytes,
+                    multipart,
+                    audit_digest,
+                },
+        } => {
+            let resource = match (attempt, worker) {
+                (None, Some(id)) => format!("recover-upload?worker={id}"),
+                _ => "recover-upload".to_owned(),
+            };
+            let input = attempt.map(|attempt| {
+                serde_json::json!({
+                    "worker": worker, "attempt":attempt, "reserved_bytes":reserved_bytes,
+                    "multipart":multipart, "audit_digest":audit_digest
+                })
+            });
+            billing_resource(&config, organization, &resource, input).await
         }
         Command::Billing {
             command:
@@ -732,7 +770,7 @@ pub(super) async fn run() -> crab_server::Result<()> {
                 },
         } => {
             let input = bytes_per_second.map(|rate| serde_json::json!({"bytes_per_second":rate}));
-            billing_limits(&config, organization, "egress", input).await
+            billing_resource(&config, organization, "egress", input).await
         }
         Command::Billing {
             command:
@@ -1203,7 +1241,7 @@ async fn management_body(config: &crab_server::Config, path: &str) -> crab_serve
         .to_vec())
 }
 
-async fn billing_limits(
+async fn billing_resource(
     config: &crab_server::Config,
     organization: uuid::Uuid,
     resource: &str,

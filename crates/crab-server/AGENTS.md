@@ -694,8 +694,9 @@ These are the cross-path rules. Read them before changing any owner above.
   before deleting parts and release only after provider cleanup. Read the
   session fence before the provider record so a completed upload keeps its
   retry ETag. Isolate per-upload failures in the hourly sweep. Never expire
-  a ticket by age or add its reserved bytes to usage. See private
-  `billing uploads` and the recovery procedure in `docs/billing.md`.
+  a ticket by age or add its reserved bytes to usage. Private
+  `billing recover-upload` binds a fenced worker's exact reservation to an
+  audit receipt. Retain bound part bytes through cleanup. See `docs/billing.md`.
 - `src/billing/egress.rs` reserves outgoing capacity for the shared delivery
   observer. Keep reservations distinct from confirmed bytes. Recheck the
   segment cutoff after waiting, including when switching to free export.

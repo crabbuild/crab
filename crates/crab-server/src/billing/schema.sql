@@ -874,6 +874,21 @@ CREATE TABLE crab_billing_uploads (
 CREATE INDEX crab_billing_uploads_by_payer ON crab_billing_uploads (organization);
 CREATE INDEX crab_billing_parts ON crab_billing_uploads (multipart, part_key) WHERE multipart IS NOT NULL;
 
+-- Retain review evidence after the attempt or its multipart parent is gone.
+CREATE TABLE crab_billing_upload_recoveries (
+    attempt uuid PRIMARY KEY,
+    organization uuid NOT NULL REFERENCES crab_billing_upload_limits(organization),
+    repository uuid NOT NULL,
+    worker uuid NOT NULL,
+    reserved_bytes bigint NOT NULL CHECK (reserved_bytes >= 0),
+    multipart uuid,
+    part_key text,
+    started_at timestamptz NOT NULL,
+    audit_digest text NOT NULL CHECK (audit_digest ~ '^[0-9a-f]{64}$'),
+    recovered_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    CHECK ((multipart IS NULL) = (part_key IS NULL))
+);
+
 CREATE FUNCTION crab_billing_preserve_seal() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF OLD.coverage_digest IS NOT NULL AND

@@ -87,6 +87,12 @@ pub(crate) fn router(server: Arc<Server>, peers: Router) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
         .route(
+            "/internal/organizations/{organization}/billing/recover-upload",
+            get(pending_upload)
+                .put(recover_upload)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/internal/organizations/{organization}/billing/egress",
             get(egress_limit)
                 .put(set_egress_limit)
@@ -285,6 +291,39 @@ async fn set_upload_limits(
         .await
         .map_err(coverage_error)?;
     Ok(Json(limits))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadFilter {
+    worker: Option<Uuid>,
+}
+
+async fn pending_upload(
+    State(server): State<Arc<Server>>,
+    axum::extract::Path(organization): axum::extract::Path<Uuid>,
+    axum::extract::Query(UploadFilter { worker }): axum::extract::Query<UploadFilter>,
+) -> crate::app::Result<Json<Option<crate::billing::uploads::Pending>>> {
+    let billing = server.billing.as_ref().ok_or(crate::app::Error::NotFound)?;
+    billing
+        .pending_upload(organization, worker)
+        .await
+        .map(Json)
+        .map_err(coverage_error)
+}
+
+async fn recover_upload(
+    State(server): State<Arc<Server>>,
+    axum::extract::Path(organization): axum::extract::Path<Uuid>,
+    Json(review): Json<crate::billing::uploads::Review>,
+) -> crate::app::Result<Json<crate::billing::uploads::Review>> {
+    let _permit = admit(&server)?;
+    let billing = server.billing.as_ref().ok_or(crate::app::Error::NotFound)?;
+    billing
+        .recover_upload(organization, review)
+        .await
+        .map(Json)
+        .map_err(coverage_error)
 }
 
 async fn egress_limit(

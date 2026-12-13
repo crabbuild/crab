@@ -480,24 +480,44 @@ Server-side links to existing content do not stream a body.
 Reservations have no time-based expiry. A stalled worker could still write
 after an arbitrary timeout. A disconnected client can see temporary
 backpressure while the owning worker drains. For an unexpected reservation
-after a crash or ledger restore, keep intake paused and inspect the database.
+after a crash or ledger restore, keep intake paused. Drain all writers
+before restoring a ledger so uploads cannot outlive their reservations.
 
-```sql
-SELECT organization, repository, worker, attempt, started_at, reserved_bytes,
-       multipart, part_key
-FROM crab_billing_uploads WHERE NOT stored ORDER BY started_at;
+### Recover a stopped upload worker
+
+Use private management to inspect the oldest active attempt. Add
+`--worker "$worker"` to limit the search to a worker UUID. An empty result
+is `null`. The inspection includes the repository, the start time in UTC
+epoch seconds, the reserved bytes and any multipart binding.
+
+```sh
+crab-server --config server.toml billing recover-upload --organization "$organization"
 ```
 
-Match the worker UUID to the billing startup logs. Fence that process and
-verify local scratch and remote multipart cleanup before releasing its
-exact attempt. Record the evidence with the incident. For a non-multipart
-attempt a database operator can then delete the single row matching
-organization, worker and attempt with `multipart IS NULL`, verify the returned
-bytes against the review and recheck private status. For a bound multipart
-attempt, keep the bytes reserved. Once the writer is fenced and provider I/O
-has drained, mark that exact attempt `stored=true` and run abort or sweep
-to remove its parts. Never release by age alone. Drain all writers before restoring a ledger
-so active uploads cannot outlive their reservations.
+Match the worker UUID to startup records. Stop and fence that process on
+its host, verify local scratch cleanup and confirm all provider I/O has
+drained. Keep the evidence and calculate its lowercase BLAKE3 digest.
+The receiving server rejects its own worker ID. It cannot prove a different
+replica has stopped. If that evidence is missing, leave the attempt reserved.
+
+For an ordinary attempt, run the following command on a surviving replica.
+For a multipart attempt, **also include** `--multipart "$multipart"` with the
+session UUID returned by inspection.
+
+```sh
+crab-server --config server.toml billing recover-upload \
+  --organization "$organization" --worker "$worker" --attempt "$attempt" \
+  --reserved-bytes "$reserved_bytes" --audit-digest "$audit_digest"
+crab-server --config server.toml billing uploads --organization "$organization"
+```
+
+Recovery commits the original reservation and audit digest to
+`crab_billing_upload_recoveries` with the capacity change. An ordinary
+attempt returns its slot and bytes. A bound part returns only its slot.
+Its bytes stay reserved until normal part reconciliation or provider
+cleanup. Abort the abandoned session or allow its expiry sweep to run.
+An identical retry returns the same review after cleanup. A conflict
+requires fresh inspection. Never use age alone to reclaim a slot.
 
 On the disposable Stripe test fixture below, exercise independent pools,
 resizing under contention, an interrupted LFS request, signed catalog S3

@@ -25,7 +25,114 @@ pub(crate) struct Status {
     pub(crate) stored_part_bytes: i64,
 }
 
+#[derive(Serialize)]
+pub(crate) struct Pending {
+    worker: Uuid,
+    attempt: Uuid,
+    repository: Uuid,
+    started_at: i64,
+    reserved_bytes: i64,
+    multipart: Option<Uuid>,
+    part_key: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Review {
+    worker: Uuid,
+    attempt: Uuid,
+    reserved_bytes: i64,
+    multipart: Option<Uuid>,
+    audit_digest: String,
+}
+
 impl Billing {
+    pub(crate) async fn pending_upload(
+        &self,
+        payer: Uuid,
+        worker: Option<Uuid>,
+    ) -> Result<Option<Pending>, Error> {
+        let row = query_as::<_, (Uuid, Uuid, Uuid, i64, i64, Option<Uuid>, Option<String>)>(
+            "SELECT worker, attempt, repository, floor(extract(epoch FROM started_at))::bigint,
+                    reserved_bytes, multipart, part_key
+             FROM crab_billing_uploads WHERE organization=$1 AND ($2::uuid IS NULL OR worker=$2) AND NOT stored
+             ORDER BY started_at, attempt LIMIT 1",
+        )
+        .bind(payer)
+        .bind(worker)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(
+            |(worker, attempt, repository, started_at, reserved_bytes, multipart, part_key)| {
+                Pending {
+                    worker,
+                    attempt,
+                    repository,
+                    started_at,
+                    reserved_bytes,
+                    multipart,
+                    part_key,
+                }
+            },
+        ))
+    }
+
+    pub(crate) async fn recover_upload(
+        &self,
+        payer: Uuid,
+        review: Review,
+    ) -> Result<Review, Error> {
+        let worker = review.worker;
+        if worker == self.worker || !super::storage_coverage::valid_digest(&review.audit_digest) {
+            return Err(Error::Conflict);
+        }
+        let mut tx = self.pool.begin().await?;
+        // The operator fences the process and verifies drained I/O. Lock the
+        // exact attempt against growth, part binding and concurrent recovery.
+        let receipt = query(
+            "INSERT INTO crab_billing_upload_recoveries
+                (attempt, organization, repository, worker, reserved_bytes, multipart, part_key, started_at, audit_digest)
+             SELECT attempt, organization, repository, worker, reserved_bytes, multipart, part_key, started_at, $6
+             FROM crab_billing_uploads
+             WHERE organization=$1 AND worker=$2 AND attempt=$3 AND reserved_bytes=$4
+               AND multipart IS NOT DISTINCT FROM $5 AND NOT stored FOR UPDATE",
+        )
+        .bind(payer).bind(worker).bind(review.attempt).bind(review.reserved_bytes)
+        .bind(review.multipart).bind(&review.audit_digest)
+        .execute(&mut *tx).await?;
+        if receipt.rows_affected() == 0 {
+            // A concurrent review can commit while the row lock waits. Use
+            // a fresh statement so an identical retry sees its receipt.
+            let replay: bool = query_scalar(
+                "SELECT EXISTS (SELECT FROM crab_billing_upload_recoveries
+                 WHERE organization=$1 AND worker=$2 AND attempt=$3 AND reserved_bytes=$4
+                   AND multipart IS NOT DISTINCT FROM $5 AND audit_digest=$6)",
+            )
+            .bind(payer)
+            .bind(worker)
+            .bind(review.attempt)
+            .bind(review.reserved_bytes)
+            .bind(review.multipart)
+            .bind(&review.audit_digest)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !replay {
+                return Err(Error::Conflict);
+            }
+        } else {
+            // Even a failed PUT may have reached storage. Free the writer
+            // slot but keep part bytes allocated until provider cleanup.
+            let change = if review.multipart.is_some() {
+                "UPDATE crab_billing_uploads SET stored=true WHERE attempt=$1"
+            } else {
+                "DELETE FROM crab_billing_uploads WHERE attempt=$1"
+            };
+            query(change).bind(review.attempt).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(review)
+    }
+
     pub(crate) async fn upload_limits(&self, payer: Uuid) -> Result<Option<Status>, Error> {
         let row = query_as::<_, (i32, i64, i64, i64, i64)>(
             "SELECT max_concurrent,staging_bytes,count(attempt) FILTER (WHERE NOT stored),

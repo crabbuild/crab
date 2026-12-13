@@ -546,3 +546,185 @@ async fn multipart_sweep_retries_fenced_sessions_without_blocking_other_uploads(
     drop(listener);
     h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+async fn reviewed_upload_recovery_holds_multipart_bytes_until_s3_cleanup() {
+    use reqwest::Method;
+
+    let (h, payer, owner, repo) = upload_fixture().await;
+    let billing = h.server.billing.as_ref().unwrap();
+    billing
+        .set_upload_limits(
+            payer,
+            &Limits {
+                max_concurrent: 2,
+                staging_bytes: 1024,
+            },
+        )
+        .await
+        .unwrap();
+    let key = s3::create_key(&h, &owner, "write").await;
+    let listener = s3::serve(&h).await;
+    let object = format!(
+        "{}/{}/{}/main/abandoned",
+        listener.endpoint, repo.config.owner, repo.config.name
+    );
+    let (status, body) = s3::text(s3::signed(
+        &h,
+        Method::POST,
+        &format!("{object}?uploads"),
+        b"",
+        &key,
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let id = s3::xml_value(&body, "UploadId");
+    let upload = Uuid::parse_str(&id).unwrap();
+    let url = format!("{object}?uploadId={id}");
+    s3::signed(
+        &h,
+        Method::PUT,
+        &format!("{url}&partNumber=1"),
+        b"payload",
+        &key,
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+
+    let crashed = Billing::open(&restoration::billing_config()).await.unwrap();
+    let reserve = |size| crashed.reserve_upload(&h.server.receives, payer, repo.id, size);
+    let plain = reserve(10).await.unwrap().unwrap();
+    let part = reserve(20).await.unwrap().unwrap();
+    part.bind_part(upload, "uncertain").await.unwrap();
+    let worker = crashed.worker;
+    // Lose the worker's database connection before either drop can release a slot.
+    crashed.pool.close().await;
+    drop((plain, part));
+    let private = crate::server::management::router(h.server.clone(), axum::Router::new());
+    let path = |org| format!("/internal/organizations/{org}/billing/recover-upload");
+    let endpoint = path(payer);
+    assert_eq!(
+        h.http
+            .get(format!("{}{endpoint}", h.origin))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let pending = || async {
+        let response = private
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(&endpoint)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_slice::<Value>(&response.into_body().collect().await.unwrap().to_bytes())
+            .unwrap()
+    };
+    let review = |org, process, input: &Value| {
+        let mut input = input.clone();
+        input["worker"] = json!(process);
+        private.clone().oneshot(
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri(path(org))
+                .header("content-type", "application/json")
+                .body(Body::from(input.to_string()))
+                .unwrap(),
+        )
+    };
+    let first = pending().await;
+    assert_eq!(first["repository"], repo.id.to_string());
+    assert_eq!(first["worker"], worker.to_string());
+    assert_eq!(first["reserved_bytes"], 10);
+    let input =
+        json!({"attempt":first["attempt"],"reserved_bytes":10,"audit_digest":"a".repeat(64)});
+    for (org, process) in [
+        (Uuid::now_v7(), worker),
+        (payer, Uuid::now_v7()),
+        (payer, billing.worker),
+    ] {
+        assert_eq!(
+            review(org, process, &input).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+    }
+    for (field, value) in [
+        ("reserved_bytes", json!(11)),
+        ("multipart", json!(upload)),
+        ("audit_digest", json!("invalid")),
+    ] {
+        let mut stale = input.clone();
+        stale[field] = value;
+        assert_eq!(
+            review(payer, worker, &stale).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+    }
+    let (a, b) = tokio::join!(review(payer, worker, &input), review(payer, worker, &input));
+    for response in [a, b] {
+        assert_eq!(response.unwrap().status(), StatusCode::OK);
+    }
+    let mut changed = input.clone();
+    changed["audit_digest"] = json!("b".repeat(64));
+    assert_eq!(
+        review(payer, worker, &changed).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    let next = pending().await;
+    assert_eq!(next["multipart"], upload.to_string());
+    let mut bound =
+        json!({"attempt":next["attempt"],"reserved_bytes":20,"audit_digest":"b".repeat(64)});
+    assert_eq!(
+        review(payer, worker, &bound).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    let status = billing.upload_limits(payer).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            status.active,
+            status.reserved_bytes,
+            status.stored_part_bytes
+        ),
+        (1, 27, 7)
+    );
+    let abort = || s3::signed(&h, Method::DELETE, &url, b"", &key).send();
+    assert_eq!(
+        abort().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    bound["multipart"] = json!(upload);
+    assert_eq!(
+        review(payer, worker, &bound).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert!(pending().await.is_null());
+    let status = billing.upload_limits(payer).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            status.active,
+            status.reserved_bytes,
+            status.stored_part_bytes
+        ),
+        (0, 27, 27)
+    );
+    crate::s3::multipart::sweep_once(&h.server).await.unwrap();
+    drained(billing, payer).await;
+    assert_eq!(abort().await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        review(payer, worker, &bound).await.unwrap().status(),
+        StatusCode::OK
+    );
+    drop(listener);
+    h.close().await;
+}
