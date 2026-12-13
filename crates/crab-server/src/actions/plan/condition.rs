@@ -106,6 +106,11 @@ impl Context<'_> {
     }
 
     fn lookup(&self, token: &str) -> Check<Operand> {
+        // The wildcard covers only direct dependencies. No results are
+        // available at admission, except the empty list for a root job.
+        if token == "needs.*.result" {
+            return Ok(self.needs.is_empty().then(|| Value::Array(Vec::new())));
+        }
         let mut parts = token.split('.');
         let scope = parts.next();
         let key = parts
@@ -351,7 +356,7 @@ impl Parser<'_> {
         self.rest = self.rest.trim_start();
         let end = self
             .rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '*')))
             .unwrap_or(self.rest.len());
         let (token, rest) = self.rest.split_at(end);
         self.rest = rest;
@@ -494,6 +499,7 @@ fn json_membership_matches_whole_strings_and_defers_job_outputs() {
         ("join(fromJSON('[]'), '-')", Some(false)),
         ("join('abc', '-') == 'abc'", Some(true)),
         ("join(fromJSON(needs.build.outputs.tags), '-')", None),
+        ("!contains(needs.*.result, 'failure')", None),
         (
             "contains(fromJSON(needs.build.outputs.events), 'push')",
             None,
@@ -501,12 +507,24 @@ fn json_membership_matches_whole_strings_and_defers_job_outputs() {
     ] {
         assert_eq!(evaluate(expression).unwrap(), expected, "{expression}");
     }
+    let root = Context {
+        needs: &[],
+        ..context
+    };
+    assert_eq!(
+        root.enabled(Some(&Value::from("contains(needs.*.result, 'failure')")))
+            .unwrap(),
+        Some(false)
+    );
     for invalid in [
         "fromJSON('invalid')",
         "fromJSON('[[1]]')",
         "fromJSON('{}')",
         "startsWith(fromJSON('[]'), 's')",
         "fromJSON('true', 'false')",
+        "contains(needs.*.results, 'success')",
+        "true || needs.b*.result",
+        "needs.*.result.extra",
         "join(true)",
         "join(needs.build.outputs.tags, false)",
         "join('a', 'b', 'c')",

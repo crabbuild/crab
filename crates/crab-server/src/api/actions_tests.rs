@@ -174,6 +174,7 @@ jobs:
     steps: [{run: echo building}]
   publish:
     needs: build
+    if: always() && !contains(needs.*.result, 'failure')
     uses: ./.github/workflows/report.yaml
 "#,
     )

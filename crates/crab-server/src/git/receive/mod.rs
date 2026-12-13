@@ -678,6 +678,7 @@ pub(crate) async fn advertise(
     let refs = Arc::unwrap_or_clone(advertised)
         .entries
         .into_iter()
+        .filter(|reference| !super::actions_event_ref(&reference.name))
         .map(|reference| (reference.name, reference.target))
         .collect();
     // Smart HTTP wraps the receive advertisement in a service announcement.
