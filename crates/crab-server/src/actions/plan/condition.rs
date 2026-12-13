@@ -197,23 +197,85 @@ impl Parser<'_> {
 
     fn comparison(&mut self, depth: usize) -> Check<Operand> {
         let left = self.atom(depth)?;
-        let negate = self.take("!=");
-        if !negate && !self.take("==") {
+        let Some(op) = ["!=", "==", "<=", ">=", "<", ">"]
+            .into_iter()
+            .find(|op| self.take(op))
+        else {
             return Ok(left);
-        }
+        };
         let right = self.atom(depth)?;
         let (Some(left), Some(right)) = (left, right) else {
             return Ok(None);
         };
-        let equal = match (left, right) {
+        let numeric = matches!((&left, &right), (Value::Number(_), Value::Number(_)));
+        let order = match (left, right) {
             (Value::String(a), Value::String(b)) if a.is_ascii() && b.is_ascii() => {
-                a.eq_ignore_ascii_case(&b)
+                a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
             }
-            (Value::Bool(a), Value::Bool(b)) => a == b,
-            (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+            (Value::Bool(a), Value::Bool(b)) => a.cmp(&b),
+            (Value::Number(a), Value::Number(b)) => a
+                .as_f64()
+                .and_then(|a| a.partial_cmp(&b.as_f64()?))
+                .ok_or("invalid number")?,
             _ => return Err("unsupported comparison types or non-ASCII strings"),
         };
-        Ok(Some(Value::Bool(equal != negate)))
+        let value = match op {
+            "==" => order.is_eq(),
+            "!=" => !order.is_eq(),
+            "<" if numeric => order.is_lt(),
+            ">" if numeric => order.is_gt(),
+            "<=" if numeric => !order.is_gt(),
+            ">=" if numeric => !order.is_lt(),
+            _ => return Err("ordered comparisons require numbers"),
+        };
+        Ok(Some(Value::Bool(value)))
+    }
+
+    fn predicate(&mut self, name: &str, depth: usize) -> Check<Operand> {
+        if !self.take("(") {
+            return Err("expected function arguments");
+        }
+        let left = self.or(depth + 1)?;
+        if !self.take(",") {
+            return Err("expected two arguments");
+        }
+        let right = self.or(depth + 1)?;
+        if !self.take(")") {
+            return Err("invalid function arguments");
+        }
+        if let Some(Value::Array(items)) = &left {
+            if !name.eq_ignore_ascii_case("contains") {
+                return Err("only contains accepts an array");
+            }
+            return match right {
+                Some(Value::String(item)) if item.is_ascii() => {
+                    Ok(Some(Value::Bool(items.iter().any(|v| {
+                        v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&item))
+                    }))))
+                }
+                None => Ok(None),
+                _ => Err("expected an ASCII string for array membership"),
+            };
+        }
+        let text = |v: Value| match v {
+            Value::String(s) if s.is_ascii() => Ok(s.to_ascii_lowercase()),
+            Value::Bool(b) => Ok(b.to_string()),
+            Value::Number(n) if n.is_i64() => Ok(n.to_string()),
+            _ => Err("expected an ASCII string, boolean or integer"),
+        };
+        let left = left.map(text).transpose()?;
+        let right = right.map(text).transpose()?;
+        let (Some(left), Some(right)) = (left, right) else {
+            return Ok(None);
+        };
+        let result = if name.eq_ignore_ascii_case("contains") {
+            left.contains(&right)
+        } else if name.eq_ignore_ascii_case("startsWith") {
+            left.starts_with(&right)
+        } else {
+            left.ends_with(&right)
+        };
+        Ok(Some(Value::Bool(result)))
     }
 
     fn atom(&mut self, depth: usize) -> Check<Operand> {
@@ -265,6 +327,33 @@ impl Parser<'_> {
                 }
                 Ok(Some(Value::Bool(token == "success")))
             }
+            name if name.eq_ignore_ascii_case("fromJSON") && self.take("(") => {
+                let arg = self.or(depth + 1)?;
+                if !self.take(")") {
+                    return Err("expected one fromJSON argument");
+                }
+                let Some(arg) = arg else { return Ok(None) };
+                let json = arg
+                    .as_str()
+                    .filter(|s| s.len() <= 16 * 1024)
+                    .ok_or("fromJSON requires a string up to 16 KiB")?;
+                let value: Value =
+                    serde_json::from_str(json).map_err(|_| "invalid fromJSON value")?;
+                match &value {
+                    Value::Bool(_) | Value::String(_) | Value::Number(_) => {}
+                    Value::Array(items)
+                        if items.len() <= 256
+                            && items.iter().all(|v| v.as_str().is_some_and(str::is_ascii)) => {}
+                    _ => return Err("expected a scalar or up to 256 ASCII strings"),
+                }
+                Ok(Some(value))
+            }
+            name if ["contains", "startsWith", "endsWith"]
+                .iter()
+                .any(|f| name.eq_ignore_ascii_case(f)) =>
+            {
+                self.predicate(name, depth)
+            }
             "" => Err("expected condition operand"),
             _ if token.starts_with(|c: char| c.is_ascii_digit() || c == '-') => token
                 .parse()
@@ -297,5 +386,82 @@ fn workflow_groups_must_resolve_before_admission() {
         "'${{ github.ref'",
     ] {
         assert!(plan(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn string_predicates_and_numeric_comparisons_are_bounded() {
+    let fields = Fields::new();
+    let context = Context {
+        inputs: &fields,
+        github: &fields,
+        needs: &["build"],
+        step: None,
+    };
+    let evaluate = |s: &str| context.enabled(Some(&Value::from(s)));
+    for (expression, expected) in [
+        (
+            "contains('Release-22', 'EASE') && endsWith('v22', 22)",
+            Some(true),
+        ),
+        ("startsWith('Feature/foo', 'main') || 4 < 2", Some(false)),
+        ("1 >= 1 && -2 <= 0 && 3 > 2", Some(true)),
+        ("contains(needs.build.outputs.kind, 'prod')", None),
+    ] {
+        assert_eq!(evaluate(expression).unwrap(), expected);
+    }
+    for expr in [
+        "startsWith('a')",
+        "endsWith('x', 'y', 'z')",
+        "'x' < 'y'",
+        "true || contains(inputs.missing, 'x')",
+    ] {
+        assert!(evaluate(expr).is_err(), "{expr}");
+    }
+    assert!(
+        evaluate(&format!(
+            "{}true{}",
+            "contains('a',".repeat(28),
+            ")".repeat(28)
+        ))
+        .is_err()
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn json_membership_matches_whole_strings_and_defers_job_outputs() {
+    let fields = Fields::new();
+    let context = Context {
+        inputs: &fields,
+        github: &fields,
+        needs: &["build"],
+        step: None,
+    };
+    let evaluate = |s: &str| context.enabled(Some(&Value::from(s)));
+    for (expression, expected) in [
+        (
+            r#"contains(fromJSON('["push","pull_request"]'), 'PUSH')"#,
+            Some(true),
+        ),
+        (r#"contains(fromJSON('["push"]'), 'us')"#, Some(false)),
+        ("fromJSON('3') > 2 && !fromJSON('false')", Some(true)),
+        (
+            "contains(fromJSON(needs.build.outputs.events), 'push')",
+            None,
+        ),
+    ] {
+        assert_eq!(evaluate(expression).unwrap(), expected, "{expression}");
+    }
+    for invalid in [
+        "fromJSON('invalid')",
+        "fromJSON('[[1]]')",
+        "fromJSON('{}')",
+        "startsWith(fromJSON('[]'), 's')",
+        "fromJSON('true', 'false')",
+        &format!("fromJSON('{}')", Value::from(vec!["x"; 257])),
+    ] {
+        assert!(evaluate(invalid).is_err(), "{invalid}");
     }
 }

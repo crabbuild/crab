@@ -69,8 +69,12 @@ next issue-transfer and Actions deadlines. Each delivery writes a retry
 before contacting another Cell. An identical start can recover a lost
 reply without replacing the original plan or resetting its deadlines.
 The receiving ActionRun initializes its own schema only on a start command.
-The Repository replaces a pending concurrency group owner atomically with
-admission. It defers cancellation until the old start is acknowledged, so
+The Repository replaces pending workflow and queued job group owners
+atomically with admission. Each run tracks its remaining slots by digest.
+Job replacements share one pending cancellation per run. A workflow
+replacement supersedes the whole batch. If a batch changes during delivery,
+the acknowledgement re-arms the merged scope. The Repository defers
+cancellation until the old start is acknowledged, so
 a lost start reply cannot send cancellation to an uninitialized ActionRun.
 The first committed cancellation or timeout fixes the terminal state. The
 run retries its receipt until the Repository releases its queue charge.

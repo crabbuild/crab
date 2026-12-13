@@ -12,7 +12,10 @@ pub(super) async fn repository(context: &Context) -> Result<()> {
         return Ok(());
     };
     // The retry is durable before crossing the native output gate.
-    let start = matches!(delivery, queue::Delivery::Start(_));
+    let delivered = match &delivery {
+        queue::Delivery::Start(_) => None,
+        queue::Delivery::Cancel(cancel) => Some(cancel.scope.clone()),
+    };
     let (key, result) = match delivery {
         queue::Delivery::Start(capture) => {
             let key = capture.run.key;
@@ -22,16 +25,17 @@ pub(super) async fn repository(context: &Context) -> Result<()> {
                     .await,
             )
         }
-        queue::Delivery::Cancel(run) => {
-            let key = run.key;
+        queue::Delivery::Cancel(cancel) => {
+            let key = cancel.run.key;
             (
                 key,
-                command_from_alarm::<actions::Cancel>(context, Address::ActionRun(key), run).await,
+                command_from_alarm::<actions::Cancel>(context, Address::ActionRun(key), cancel)
+                    .await,
             )
         }
     };
     if !matches!(result, Ok(saved) if saved==key) {
-        tracing::warn!(run=%key.run,start,"Actions delivery pending");
+        tracing::warn!(run=%key.run,start=delivered.is_none(),"Actions delivery pending");
         return Ok(());
     }
     storage
@@ -40,7 +44,7 @@ pub(super) async fn repository(context: &Context) -> Result<()> {
                 &Transaction::alarm(s, now),
                 key,
                 retry,
-                start,
+                delivered,
             )?)
         })
         .map_err(Error::sdk)

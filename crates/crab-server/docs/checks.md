@@ -436,11 +436,20 @@ Unsupported patterns or a missing comparison return 422.
 
 The planner checks job and step `if` expressions before admitting any
 matrix leg. Supported operations include `!`, `&&`, `||`, parentheses,
-`==` and `!=`. Compare like types, using single quotes for ASCII string
-literals. Conditions are limited to 16 KiB, 256 operands and 24 levels
-of nesting. Unsupported functions and unknown names return 422.
+`==` and `!=`. Numbers also support `<`, `<=`, `>` and `>=`. Compare like
+types, using single quotes for ASCII string literals. `contains`, `startsWith`
+and `endsWith` ignore ASCII case and accept strings, integers and booleans.
+Conditions are limited to 16 KiB, 256 operands and 24 levels of nesting.
+Unsupported functions and unknown names return 422.
 
-- Manual and push events provide `github.event_name`, `github.ref` and
+Use `fromJSON` to parse a boolean, number, string or an array of up to
+256 ASCII strings from at most 16 KiB. For example,
+`contains(fromJSON('["push","pull_request"]'), github.event_name)`
+checks membership by whole string, ignoring ASCII case. Runtime outputs
+remain unknown during planning.
+
+- All events expose the top-level `github.workflow` name or file path.
+  Manual and push events provide `github.event_name`, `github.ref` and
   `github.ref_name`. Pull request previews supply `github.event_name` and
   `github.base_ref`. They do not have an authenticated merge ref.
 - Job conditions can use typed inputs and direct dependencies. Matrix
@@ -482,7 +491,7 @@ is one hour. No repository commands run and no merge check is issued.
 The preview only resolves the small offline qualification catalog. It has
 no production runner or trusted release catalog.
 
-Workflow-level `concurrency` accepts a string or a mapping such as
+Workflow and ordinary job `concurrency` accept a string or a mapping such as
 
 ```yaml
 concurrency:
@@ -503,7 +512,15 @@ older run for `superseded_by` and `cancelling`, then `cancelled` once its
 slot is released. A timeout that committed first remains `timed_out`.
 Retrying a submission does not claim the group again. The planner freezes
 a boolean or boolean expression for `cancel-in-progress`, but no jobs
-can start yet. Job-level groups, groups on called workflows and
+can start yet.
+
+Job groups also accept matrix values, for example
+`concurrency: build-${{ matrix.variant }}`. Only queued jobs take a slot.
+A replacement cancels the displaced leg and records the replacing run in
+that job's `superseded_by`. Other legs keep their state. If multiple queued
+legs claim the same group, the last one in expansion order stays queued.
+Use different groups for a workflow and its jobs. A collision within that
+run, concurrency on a reusable workflow call or called workflow root, and
 `queue: max` are rejected.
 
 New repositories start prepared. For an existing repository use the

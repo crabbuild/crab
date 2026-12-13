@@ -20,6 +20,7 @@ pub(crate) struct Plan {
     catalog: String,
     pub jobs: Vec<Job>,
     pub concurrency: Option<Concurrency>,
+    pub job_groups: BTreeMap<usize, Concurrency>,
     contexts: BTreeMap<String, Fields>,
 }
 
@@ -46,6 +47,8 @@ pub(crate) struct Job {
     max_parallel: u64,
     fail_fast: bool,
     pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, Serialize)]
@@ -332,7 +335,7 @@ fn steps(
 struct Builder<'a> {
     discovery: &'a Discovery,
     preview: Option<&'a Event>,
-    github: &'a Fields,
+    github: Fields,
     plan: Plan,
     stack: Vec<String>,
     edges: usize,
@@ -395,12 +398,13 @@ fn build(
         catalog: blake3::hash(CATALOG.as_bytes()).to_string(),
         jobs: vec![],
         concurrency: None,
+        job_groups: BTreeMap::new(),
         contexts: BTreeMap::new(),
     };
     let mut builder = Builder {
         discovery,
         preview,
-        github: &github,
+        github,
         plan,
         stack: Vec::new(),
         edges: 0,
@@ -494,15 +498,17 @@ impl Builder<'_> {
         } else {
             inputs(on, "workflow_dispatch", args)?
         };
+        if prefix.is_empty() {
+            let name = doc
+                .get("name")
+                .map_or(Ok(path), |v| v.as_str().ok_or("invalid workflow name"))?;
+            self.github.insert("workflow".into(), Value::from(name));
+        }
+        let github = self.github.clone();
         if let Some(value) = doc.get("concurrency") {
             if !prefix.is_empty() {
                 return Err("called workflow concurrency is unsupported");
             }
-            let mut github = self.github.clone();
-            let name = doc
-                .get("name")
-                .map_or(Ok(path), |v| v.as_str().ok_or("invalid workflow name"))?;
-            github.insert("workflow".into(), Value::from(name));
             self.plan.concurrency = Some(
                 condition::Context {
                     inputs: &args,
@@ -540,6 +546,7 @@ impl Builder<'_> {
                     &[
                         "name",
                         "runs-on",
+                        "concurrency",
                         "steps",
                         "uses",
                         "with",
@@ -577,7 +584,7 @@ impl Builder<'_> {
                 permissions(job.get("permissions"))?;
                 let context = condition::Context {
                     inputs: &args,
-                    github: self.github,
+                    github: &github,
                     needs: &needs,
                     step: None,
                 };
@@ -669,6 +676,23 @@ impl Builder<'_> {
                     } else {
                         "blocked"
                     };
+                    if let Some(raw) = job.get("concurrency") {
+                        let ids = BTreeSet::new();
+                        let policy = condition::Context {
+                            step: Some((&matrix, &ids)),
+                            ..context
+                        }
+                        .concurrency(raw)?;
+                        if self
+                            .plan
+                            .concurrency
+                            .as_ref()
+                            .is_some_and(|w| w.group == policy.group)
+                        {
+                            return Err("a job cannot share its own workflow group");
+                        }
+                        self.plan.job_groups.insert(self.plan.jobs.len(), policy);
+                    }
                     group.push(id.clone());
                     self.plan.jobs.push(Job {
                         id,
@@ -680,6 +704,7 @@ impl Builder<'_> {
                         max_parallel,
                         fail_fast,
                         state: state.into(),
+                        superseded_by: None,
                     });
                 }
                 completed.insert(name.clone(), group);

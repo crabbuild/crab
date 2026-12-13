@@ -8,6 +8,7 @@ use super::{
 use crate::actions::plan::{Job, Plan};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub(in crate::cells) const CLASS: &str = "ActionRun";
@@ -151,7 +152,7 @@ struct Terminal {
 
 fn finish(ctx: &Transaction<'_>, status: &str) -> Result<()> {
     for (key, mut job) in ctx.documents_after::<Job>("actions/v1/jobs/", None, 32)? {
-        if job.state != "skipped" {
+        if matches!(job.state.as_str(), "queued" | "blocked") {
             job.state = status.into();
             ctx.put_document(&key, &job)?;
         }
@@ -163,6 +164,10 @@ fn finish(ctx: &Transaction<'_>, status: &str) -> Result<()> {
             delivered: false,
         },
     )?;
+    advance_revision(ctx)
+}
+
+fn advance_revision(ctx: &Transaction<'_>) -> Result<()> {
     ctx.query(
         "UPDATE action_run_identity SET app_revision=app_revision+1",
         &[],
@@ -170,23 +175,67 @@ fn finish(ctx: &Transaction<'_>, status: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub(super) enum Scope {
+    Workflow,
+    Jobs(BTreeMap<usize, Uuid>),
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Cancellation {
+    pub run: Run,
+    pub scope: Scope,
+}
+
 pub(super) struct Cancel;
 
 impl Mutation for Cancel {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 2;
-    type Input = Run;
+    type Input = Cancellation;
     type Output = Key;
 
-    fn execute(ctx: &mut Transaction<'_>, run: Run) -> Result<MutationResult<Key>> {
+    fn execute(ctx: &mut Transaction<'_>, cancel: Cancellation) -> Result<MutationResult<Key>> {
+        let Cancellation { run, scope } = cancel;
         if ctx.document::<Run>(STATE)?.as_ref() != Some(&run) {
             return Err(Error::RequestConflict);
         }
         // A retried cancellation must preserve a committed timeout or receipt.
-        if ctx.document::<Terminal>(RESULT)?.is_none() {
-            finish(ctx, "cancelled")?;
-            ctx.set_alarm(Some(ctx.now_ms()))?;
+        if ctx.document::<Terminal>(RESULT)?.is_some() {
+            return Ok(MutationResult::Success(run.key));
         }
+        if let Scope::Jobs(targets) = scope {
+            let jobs = ctx.documents_after::<Job>("actions/v1/jobs/", None, 32)?;
+            if targets.is_empty() || targets.keys().any(|i| *i >= jobs.len()) {
+                return Err(Error::Invalid("Invalid cancellation target"));
+            }
+            let mut changed = false;
+            let mut remaining = false;
+            for (i, (key, mut job)) in jobs.into_iter().enumerate() {
+                if let Some(&by) = targets.get(&i) {
+                    match job.state.as_str() {
+                        "queued" => {
+                            job.state = "cancelled".into();
+                            job.superseded_by = Some(by);
+                            ctx.put_document(&key, &job)?;
+                            changed = true;
+                        }
+                        "cancelled" if job.superseded_by == Some(by) => {}
+                        _ => return Err(Error::RequestConflict),
+                    }
+                } else {
+                    remaining |= matches!(job.state.as_str(), "queued" | "blocked");
+                }
+            }
+            if remaining {
+                if changed {
+                    advance_revision(ctx)?;
+                }
+                return Ok(MutationResult::Success(run.key));
+            }
+        }
+        finish(ctx, "cancelled")?;
+        ctx.set_alarm(Some(ctx.now_ms()))?;
         Ok(MutationResult::Success(run.key))
     }
 }
@@ -200,7 +249,7 @@ pub(super) fn write(
     let target = serde_json::to_value(key)?;
     match id {
         Start::ID if input["run"]["key"] == target => invoke_mutation::<Start>(ctx, input),
-        Cancel::ID if input["key"] == target => invoke_mutation::<Cancel>(ctx, input),
+        Cancel::ID if input["run"]["key"] == target => invoke_mutation::<Cancel>(ctx, input),
         _ => Err(Error::Invalid("Invalid ActionRun target")),
     }
 }
