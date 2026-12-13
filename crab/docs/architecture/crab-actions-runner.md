@@ -1824,7 +1824,7 @@ rows and queue expiry. These records grant no execution or check-publication
 authority.
 
 The planning subset covers typed manual inputs, branch and path previews,
-dependency ordering, static matrix expansion, selected planning expressions
+dependency ordering, static matrix expansion, [bounded conditions](../../../crates/crab-server/docs/checks.md#planning-conditions)
 and local reusable jobs. Plans retain exact source text and the qualification
 catalog pins. Until verified external plan storage is available, refuse
 encoded plans over 96 KiB to stay within the 128 KiB Cell document limit.
@@ -1856,7 +1856,7 @@ still completes while Actions work is due.
 
 #### Manual admission evidence
 
-On the admission branch based on `6b6fca8d1a1`, 19 focused server tests
+On the admission branch based on `6b6fca8d1a1`, 21 focused server tests
 passed with the published Cellar 0.2.2 SDK. This covers the manual admission
 exit scenario, with a bounded planning subset and execution disabled.
 
@@ -1875,8 +1875,10 @@ exit scenario, with a bounded planning subset and execution disabled.
 - The [issue-transfer test](../../../crates/crab-server/src/cells/repository/issues/transfer/tests.rs)
   verified publication and Actions delivery during the same restart.
   Planner tests rejected duplicate YAML keys, aliases, dependency and call
-  cycles, oversized matrices and unsupported runners. Registry tests covered
-  removal, re-addition, transfer and stale generations.
+  cycles, oversized matrices and unsupported runners. Conditions were checked
+  against the captured ref, direct dependencies and preceding step IDs.
+  Invalid action inputs in one matrix leg rejected the whole plan. Registry
+  tests covered removal, re-addition, transfer and stale generations.
 
 Run the focused suite from a checkout with the UI built and the worktree's
 Cargo target directory set.

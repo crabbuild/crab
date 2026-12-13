@@ -229,8 +229,9 @@ pub(super) async fn dispatch(
         .map_err(crate::Error::from)?
         .ok_or(Error::NotFound)?;
     let workflow = path.clone();
+    let reference = selected.to_owned();
     let plan = match tokio::task::spawn_blocking(move || {
-        actions::plan::manual(&discovery, &workflow, request.inputs)
+        actions::plan::manual(&discovery, &workflow, request.inputs, &reference)
     })
     .await
     .map_err(crate::Error::from)?
