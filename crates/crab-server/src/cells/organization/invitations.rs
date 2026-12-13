@@ -50,6 +50,7 @@ pub(crate) enum InvitationState {
     Cancelled,
     Expired,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -65,16 +66,19 @@ pub(crate) struct Invitation {
     #[cfg_attr(test, ts(optional))]
     pub reinstates: Option<bool>,
 }
+
 impl Invitation {
     fn pending_at(&self, now: i64) -> bool {
         self.state == InvitationState::Pending && now < self.expires_at_ms as i64
     }
+
     fn visible(mut self, now: i64) -> Self {
         if self.state == InvitationState::Pending && !self.pending_at(now) {
             self.state = InvitationState::Expired;
         }
         self
     }
+
     fn action(&self) -> Action {
         Action::Invitation {
             recipient: self.recipient,
@@ -85,6 +89,7 @@ impl Invitation {
         }
     }
 }
+
 fn row(row: &[SqlValue]) -> Result<Invitation> {
     let [
         recipient,
@@ -117,8 +122,10 @@ fn row(row: &[SqlValue]) -> Result<Invitation> {
         reinstates: (uint(reinstates)? == 1).then_some(true),
     })
 }
+
 const COLUMNS: &str =
     "recipient, role, version, member_version, state, created_at_ms, expires_at_ms, reinstates";
+
 fn invitation(context: &Transaction<'_>, recipient: Uuid) -> Result<Option<Invitation>> {
     actor(recipient)?;
     context
@@ -131,6 +138,7 @@ fn invitation(context: &Transaction<'_>, recipient: Uuid) -> Result<Option<Invit
         .map(|values| row(values))
         .transpose()
 }
+
 pub(super) fn cancel_issued(context: &Transaction<'_>, sender: Uuid) -> Result<u64> {
     // Keep the version change with removal so a surviving owner cannot issue
     // a replacement using a version they read before the sender left.
@@ -141,6 +149,7 @@ pub(super) fn cancel_issued(context: &Transaction<'_>, sender: Uuid) -> Result<u
     )?;
     Ok(cancelled.rows_affected)
 }
+
 fn next_version(version: u64) -> Result<u64> {
     version
         .checked_add(1)
@@ -149,6 +158,7 @@ fn next_version(version: u64) -> Result<u64> {
             "organization invitation version limit reached",
         ))
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct InviteInput {
@@ -159,12 +169,15 @@ pub(crate) struct InviteInput {
     #[serde(default)]
     pub reinstate_version: Option<u64>,
 }
+
 pub(crate) struct Invite;
+
 impl Mutation for Invite {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 4;
     type Input = InviteInput;
     type Output = ChangeOutcome<Invitation>;
+
     fn execute(
         context: &mut Transaction<'_>,
         input: Self::Input,
@@ -254,6 +267,7 @@ impl Mutation for Invite {
         Ok(MutationResult::Success(ChangeOutcome::Applied(value)))
     }
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct InvitationKey {
@@ -261,12 +275,15 @@ pub(crate) struct InvitationKey {
     pub recipient: Uuid,
     pub version: u64,
 }
+
 pub(crate) struct CancelInvitation;
+
 impl Mutation for CancelInvitation {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 5;
     type Input = InvitationKey;
     type Output = ChangeOutcome<Invitation>;
+
     fn execute(
         context: &mut Transaction<'_>,
         input: Self::Input,
@@ -285,6 +302,7 @@ impl Mutation for CancelInvitation {
         Ok(MutationResult::Success(ChangeOutcome::Applied(value)))
     }
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Decision {
@@ -292,12 +310,15 @@ pub(crate) struct Decision {
     pub version: u64,
     pub accept: bool,
 }
+
 pub(crate) struct DecideInvitation;
+
 impl Mutation for DecideInvitation {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6;
     type Input = Decision;
     type Output = ChangeOutcome<Invitation>;
+
     fn execute(
         context: &mut Transaction<'_>,
         input: Self::Input,
@@ -390,6 +411,7 @@ impl Mutation for DecideInvitation {
         Ok(MutationResult::Success(ChangeOutcome::Applied(value)))
     }
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -400,6 +422,7 @@ pub(crate) struct InvitationView {
     #[cfg_attr(test, ts(optional))]
     pub reinstatement: Option<Reinstatement>,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -407,12 +430,15 @@ pub(crate) struct Reinstatement {
     pub version: u64,
     pub role: Role,
 }
+
 pub(crate) struct GetInvitation;
+
 impl Read for GetInvitation {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 5;
     type Input = MemberKey;
     type Output = Option<InvitationView>;
+
     fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
         let invitation = invitation(context, input.member)?;
         // A recipient with no offer must not discover an unrelated private org.
@@ -451,23 +477,28 @@ impl Read for GetInvitation {
         }))
     }
 }
+
 pub(crate) struct ListInvitations;
+
 impl Read for ListInvitations {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6;
     type Input = PageQuery;
     type Output = Page<Invitation>;
+
     fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
         FindInvitations::execute(context, input.into())
     }
 }
 
 pub(crate) struct FindInvitations;
+
 impl Read for FindInvitations {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 84;
     type Input = PeopleQuery;
     type Output = Page<Invitation>;
+
     fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
         if !(1..=50).contains(&input.limit) {
             return Err(Error::Invalid(
@@ -532,6 +563,7 @@ impl Read for FindInvitations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn the_acceptance_deadline_and_read_state_use_the_same_exclusive_boundary() {
         let offer = Invitation {

@@ -21,6 +21,7 @@ pub(crate) struct Candidate {
     pub name: String,
     pub profile: Option<ActorSummary>,
 }
+
 pub(in crate::api) async fn members(
     server: &Server,
     membership: &app::Membership,
@@ -34,6 +35,7 @@ pub(in crate::api) async fn members(
     }
     membership.durable_members(server).await
 }
+
 pub(in crate::api) fn identities(
     principal: &Principal,
     members: &[crate::RepositoryMember],
@@ -47,6 +49,7 @@ pub(in crate::api) fn identities(
         })
         .collect())
 }
+
 pub(in crate::api) async fn accounts(
     server: &Server,
     keys: &[IdentityKey],
@@ -68,6 +71,7 @@ pub(in crate::api) async fn accounts(
     }
     Ok(result)
 }
+
 pub(in crate::api) async fn profiles(
     server: &Server,
     ids: &BTreeSet<Uuid>,
@@ -97,11 +101,13 @@ pub(in crate::api) async fn profiles(
     }
     Ok(result)
 }
+
 pub(crate) struct Roster {
     identities: BTreeMap<Uuid, RepositoryAuthor>,
     pub items: Vec<Candidate>,
     pub membership: app::Membership,
 }
+
 impl Roster {
     pub async fn load(server: &Server, principal: &Principal, repo: &Repository) -> Result<Self> {
         let initial = app::membership(server, principal, repo).await?;
@@ -166,9 +172,11 @@ impl Roster {
             membership: current,
         })
     }
+
     pub fn author(&self, id: Uuid) -> Option<&RepositoryAuthor> {
         self.identities.get(&id)
     }
+
     pub fn candidate(&self, author: &RepositoryAuthor) -> Option<&Candidate> {
         let id = self.identities.iter().find_map(|(id, bound)| {
             (bound.issuer == author.issuer && bound.subject == author.subject).then_some(id)

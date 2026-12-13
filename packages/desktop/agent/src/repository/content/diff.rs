@@ -634,4 +634,5 @@ async fn patch(
 }
 
 #[cfg(test)]
+#[path = "diff_tests.rs"]
 mod tests;

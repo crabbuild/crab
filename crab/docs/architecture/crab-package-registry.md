@@ -63,7 +63,7 @@ flowchart LR
 | Public HTTP | Add a registry host and protocol dispatch in `crab-server`. Use the current HTTP composition boundary for common host, identity and request policy. Give native routes their own protocol-shaped errors and upload deadlines. [Router](../../../crates/crab-server/src/server/http/mod.rs). |
 | Product and storage policy | Proposed `crates/crab-server/src/packages/` owns publish, resolve, download, copy, restore, and retention. Protocol adapters translate requests into these operations. Follow the existing S3 server adapter's composition pattern. [S3 adapter](../../../crates/crab-server/src/s3/mod.rs). |
 | Catalog | Add a Registry Cell keyed by immutable registry UUID. Reuse Directory and Organization identity, team and lifecycle authorities. Keep namespace routing as an owner-indexed mapping. Follow the repository catalog's name and transaction patterns for routing, and use explicit creation and retirement receipts across the mapping and the Registry Cell. [Cell addressing](../../../crates/crab-server/src/cells/address.rs), [repository catalog partitions](../../../crates/crab-server/src/cells/catalog/mod.rs), [Cellar contract](../../../crates/crab-server/CELLAR.md), [organization membership](../../../crates/crab-server/src/server/organization_membership/mod.rs). |
-| Object I/O | Use `crab-storage::Store` for bounded streaming, ranged reads and qualified conditional operations. Give each registry a dedicated root and retention domain. [Store](../../../crates/crab-storage/src/store.rs). |
+| Object I/O | Use `crab-storage::Store` for bounded streaming, ranged reads and qualified conditional operations. Give each registry a dedicated root and retention domain. [Store](../../../crates/crab-storage/src/store/mod.rs). |
 | Events and UI | Commit events with catalog mutations. Deliver through existing webhook infrastructure and add package views to `packages/ui` beside organization and repository navigation. [Webhook service](../../../crates/crab-server/src/server/webhooks.rs), [organization route](../../../packages/ui/src/lib/organization-route.ts). |
 | Workflow and source | Keep `crab artifacts` as the build-output catalog. Add an explicit publish/import operation that reads a verified output or exact Git revision and submits it through registry admission. [Artifact contract](../design/artifact-registry.md), [artifact implementation](../../../crates/crab-workflow/src/artifact.rs). |
 
@@ -235,13 +235,13 @@ Benchmark after R1 and qualify Xet for selected large workloads independently
 of composite registries. Reuse chunking, xorb construction and verified range
 reconstruction from
 [Crab preparation](../../../crates/crab-remote/src/prepare/native.rs) and
-[Crab hydration](../../../crates/crab-read/src/hydrator.rs). Current native
+[Crab hydration](../../../crates/crab-read/src/hydrator/mod.rs). Current native
 preparation shares the builder and candidate inventory within a preparation
 call. Its S3 caller prepares one source at a time. Registry reuse across
 separate finalized uploads needs a durable chunk candidate lookup and a
 retained recipe owned by the registry. Use the existing candidate and
 reconstruction mechanics where their contracts fit. [S3 content path](../../../crates/crab-server/src/s3/content.rs),
-[candidate storage](../../../crates/crab-metadata/src/capsule_protocol/chunk_candidates/store.rs).
+[candidate storage](../../../crates/crab-metadata/src/capsule_protocol/chunk_candidates/store/mod.rs).
 
 1. **Convert.** Begin with a bounded background job on a finalized whole
    object. Read the exact uploaded bytes, compute content-defined chunks, and

@@ -268,4 +268,5 @@ fn check_cancelled(cancel: &CancellationToken) -> Result<()> {
 }
 
 #[cfg(test)]
+#[path = "lifecycle_tests.rs"]
 mod tests;

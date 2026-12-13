@@ -16,6 +16,7 @@ pub(crate) struct BootstrapInput {
     #[serde(default)]
     pub avatar: Option<crate::cells::directory::avatar::AvatarConfig>,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EditInput {
@@ -33,6 +34,7 @@ pub(crate) struct EditInput {
     #[serde(default)]
     pub avatar: Option<crate::cells::directory::avatar::AvatarConfig>,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MemberChange {
@@ -42,6 +44,7 @@ pub(crate) struct MemberChange {
     pub version: u64,
     pub role: Option<Role>,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum ChangeOutcome<T> {
     Applied(T),
@@ -51,11 +54,13 @@ pub(crate) enum ChangeOutcome<T> {
 }
 
 pub(crate) struct Bootstrap;
+
 impl Mutation for Bootstrap {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 1;
     type Input = BootstrapInput;
     type Output = ChangeOutcome<Organization>;
+
     fn execute(
         context: &mut Transaction<'_>,
         input: Self::Input,
@@ -134,12 +139,15 @@ impl Mutation for Bootstrap {
         Ok(MutationResult::Success(ChangeOutcome::Applied(value)))
     }
 }
+
 pub(crate) struct Edit;
+
 impl Mutation for Edit {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 2;
     type Input = EditInput;
     type Output = ChangeOutcome<Organization>;
+
     fn execute(
         context: &mut Transaction<'_>,
         input: Self::Input,
@@ -194,12 +202,15 @@ impl Mutation for Edit {
         Ok(MutationResult::Success(ChangeOutcome::Applied(current)))
     }
 }
+
 pub(crate) struct ChangeMember;
+
 impl Mutation for ChangeMember {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 3;
     type Input = MemberChange;
     type Output = ChangeOutcome<Member>;
+
     fn execute(
         context: &mut Transaction<'_>,
         input: Self::Input,
@@ -329,6 +340,7 @@ fn check_departure(
 }
 
 pub(crate) struct CheckDeparture;
+
 impl Read for CheckDeparture {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 97;
@@ -344,6 +356,7 @@ impl Read for CheckDeparture {
 }
 
 pub(crate) struct FinalizeDeparture;
+
 impl Mutation for FinalizeDeparture {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 97;
@@ -515,6 +528,7 @@ impl MemberChange {
                 .is_ok_and(|bytes| bytes.len() <= crate::cells::application::MAX_DOCUMENT_BYTES)
     }
 }
+
 fn member_change_digest(context: &Transaction<'_>, request: &MemberChange) -> Result<blake3::Hash> {
     let mut digest =
         blake3::Hasher::new_derive_key("crab organization member authority request v1");
@@ -522,6 +536,7 @@ fn member_change_digest(context: &Transaction<'_>, request: &MemberChange) -> Re
     digest.update(&serde_json::to_vec(request)?);
     Ok(digest.finalize())
 }
+
 fn recover_member_change(
     context: &Transaction<'_>,
     request: &MemberChange,
@@ -547,11 +562,13 @@ fn recover_member_change(
 }
 
 pub(crate) struct CheckMemberChange;
+
 impl Read for CheckMemberChange {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 118;
     type Input = MemberChange;
     type Output = ();
+
     fn execute(context: &mut Transaction<'_>, input: MemberChange) -> Result<()> {
         if !input.valid() {
             return Err(Error::Invalid("member request is invalid"));
@@ -568,11 +585,13 @@ impl Read for CheckMemberChange {
 }
 
 pub(crate) struct RecoverMemberChange;
+
 impl Read for RecoverMemberChange {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 120;
     type Input = MemberChange;
     type Output = Option<ChangeOutcome<Member>>;
+
     fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
         if !input.valid() {
             return Err(Error::Invalid("member request is invalid"));

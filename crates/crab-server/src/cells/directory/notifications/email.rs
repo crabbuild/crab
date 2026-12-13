@@ -373,6 +373,7 @@ pub(crate) struct InvitationMail {
 }
 
 pub(crate) struct QueueInvitationMail;
+
 impl Mutation for QueueInvitationMail {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 81;

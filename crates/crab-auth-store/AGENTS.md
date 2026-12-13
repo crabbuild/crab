@@ -12,17 +12,17 @@ Owns composition from resolved cloud credentials/managed grants to Store, includ
 1. `crates/crab-auth-store/src/lib.rs` — `build_store_from_credentials / build_protected_push_store`: credential conversion and store construction.
 2. `crates/crab-auth-store/src/refreshing_store.rs` — `RefreshingObjectStore::backend`: refresh/retry and target binding.
 3. `crates/crab-auth-store/src/gateway_store.rs` — `GatewayObjectStore`: scoped HTTP object adapter.
-4. `crates/crab-auth-store/src/managed_repository.rs` — `ManagedRepositoryResolver`: managed discovery, grants, and push finalization.
+4. `crates/crab-auth-store/src/managed_repository/mod.rs` — `ManagedRepositoryResolver`: managed discovery, grants, and push finalization.
 
 Trace one path: `crab/src/auth/mod.rs` (`build_store_from_credentials`) → same-named
 function in `crates/crab-auth-store/src/lib.rs` → provider construction in
-`crates/crab-storage/src/provider_store.rs`.
+`crates/crab-storage/src/provider_store/mod.rs`.
 
 ## Common changes
 
 | Task | Start here | Also inspect |
 | --- | --- | --- |
-| Credential conversion | `crates/crab-auth-store/src/lib.rs` | `crates/crab-storage/src/provider_store.rs` |
+| Credential conversion | `crates/crab-auth-store/src/lib.rs` | `crates/crab-storage/src/provider_store/mod.rs` |
 | Refresh target safety | `crates/crab-auth-store/src/refreshing_store.rs` | `crab/src/auth/mod.rs` |
 | Managed grant/gateway | `crates/crab-auth-store/src/gateway_store.rs` | `crates/crab-auth/src/managed` |
 
@@ -47,7 +47,7 @@ needs dedicated identity-service proof.
 
 ## Verification
 
-Inline lib tests cover credential conversion; refreshing_store tests cover destination changes including multipart; gateway_store tests cover out-of-scope paths.
+Library tests cover credential conversion; refreshing_store tests cover destination changes including multipart; gateway_store tests cover out-of-scope paths.
 
 Run from repository root; root `AGENTS.md` owns build directories and caching.
 

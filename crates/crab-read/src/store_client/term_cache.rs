@@ -111,6 +111,7 @@ mod tests {
 
     #[derive(Default)]
     struct Ranges(Mutex<Vec<StoredRange>>);
+
     #[async_trait::async_trait]
     impl ChunkCache for Ranges {
         async fn get(
@@ -130,6 +131,7 @@ mod tests {
                     data: data.clone(),
                 }))
         }
+
         async fn put(
             &self,
             _: &Key,

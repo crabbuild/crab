@@ -8,9 +8,11 @@ pub mod credential_discovery;
 pub mod error;
 pub mod error_catalog;
 pub mod first_run;
+
 pub mod fuse_prereq {
     pub use crab_vfs::fuse_prereq::*;
 }
+
 pub mod metrics;
 pub mod output;
 pub mod pattern;

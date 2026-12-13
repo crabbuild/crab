@@ -33,6 +33,7 @@ pub(super) fn routes() -> Router<Arc<Server>> {
         )
         .layer(DefaultBodyLimit::max(64 * 1024))
 }
+
 async fn status(State(server): State<Arc<Server>>) -> app::Result<Json<Value>> {
     let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
     let status = cells
@@ -42,6 +43,7 @@ async fn status(State(server): State<Arc<Server>>) -> app::Result<Json<Value>> {
         .output;
     Ok(Json(serde_json::to_value(status)?))
 }
+
 async fn prepare(State(server): State<Arc<Server>>) -> app::Result<Json<Value>> {
     let _permit = super::admit(&server)?;
     let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
@@ -52,6 +54,7 @@ async fn prepare(State(server): State<Arc<Server>>) -> app::Result<Json<Value>> 
     )?;
     Ok(Json(serde_json::to_value(status)?))
 }
+
 async fn export(
     State(server): State<Arc<Server>>,
     Json(input): Json<audit::PageInput>,
@@ -65,6 +68,7 @@ async fn export(
         .output;
     Ok(Json(page))
 }
+
 async fn accounts_status(State(server): State<Arc<Server>>) -> app::Result<Json<Value>> {
     let auth = server
         .auth
@@ -76,6 +80,7 @@ async fn accounts_status(State(server): State<Arc<Server>>) -> app::Result<Json<
             .map_err(|error| app::Error::IdentityAuthority(Box::new(error)))?,
     )?))
 }
+
 async fn accounts_prepare(State(server): State<Arc<Server>>) -> app::Result<Json<Value>> {
     let _permit = super::admit(&server)?;
     let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
@@ -99,6 +104,7 @@ async fn accounts_prepare(State(server): State<Arc<Server>>) -> app::Result<Json
             .map_err(|error| app::Error::IdentityAuthority(Box::new(error)))?,
     )?))
 }
+
 async fn credentials_status(State(server): State<Arc<Server>>) -> app::Result<Json<Value>> {
     let auth = server
         .auth
@@ -110,6 +116,7 @@ async fn credentials_status(State(server): State<Arc<Server>>) -> app::Result<Js
             .map_err(|error| app::Error::IdentityAuthority(Box::new(error)))?,
     )?))
 }
+
 async fn credentials_prepare(State(server): State<Arc<Server>>) -> app::Result<Json<Value>> {
     let _permit = super::admit(&server)?;
     let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
@@ -135,6 +142,7 @@ async fn credentials_prepare(State(server): State<Arc<Server>>) -> app::Result<J
         Err(error) => Err(app::Error::IdentityAuthority(Box::new(error))),
     }
 }
+
 async fn reconcile(State(server): State<Arc<Server>>) -> app::Result<Json<Value>> {
     let _permit = super::admit(&server)?;
     Ok(Json(
@@ -164,6 +172,7 @@ async fn deploy_target(server: &Server, id: uuid::Uuid) -> app::Result<()> {
     }
     Ok(())
 }
+
 async fn deploy_status(
     State(server): State<Arc<Server>>,
     Path(id): Path<uuid::Uuid>,
@@ -180,6 +189,7 @@ async fn deploy_status(
             .await,
     )?)?))
 }
+
 async fn deploy_prepare(
     State(server): State<Arc<Server>>,
     Path(id): Path<uuid::Uuid>,

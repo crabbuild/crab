@@ -15,6 +15,7 @@ fn gate(
     });
     (observed, release)
 }
+
 async fn entered(observed: oneshot::Receiver<()>) {
     tokio::time::timeout(std::time::Duration::from_secs(10), observed)
         .await

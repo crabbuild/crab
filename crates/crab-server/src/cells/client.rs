@@ -23,7 +23,9 @@ pub(crate) struct CellClient {
 
 trait Ingress: Send + Sync {
     fn close_admission(&self);
+
     fn is_closed(&self) -> bool;
+
     fn call(&self, request: Request<Body>)
     -> Pin<Box<dyn Future<Output = IngressResponse> + Send>>;
 }
@@ -118,6 +120,7 @@ impl CellClient {
     pub(crate) fn close_admission(&self) {
         self.ingress.close_admission();
     }
+
     pub(crate) fn is_closed(&self) -> bool {
         self.ingress.is_closed()
     }

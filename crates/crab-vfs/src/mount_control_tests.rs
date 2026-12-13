@@ -512,6 +512,7 @@ fn nfs_context_ignores_non_nfs_registry_entries() {
 
     assert!(nfs_context(&mountpoint).unwrap().is_none());
 }
+
 #[cfg(unix)]
 #[test]
 fn unix_controls_reach_each_fuse_owner_without_linking_the_server() {

@@ -59,6 +59,7 @@ pub(super) fn load(context: &Transaction<'_>, actor: Uuid) -> Result<Option<Avat
 }
 
 pub(crate) struct GetOwnAvatar;
+
 impl Read for GetOwnAvatar {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 34;
@@ -85,6 +86,7 @@ pub(crate) struct SetAvatarInput {
 }
 
 pub(crate) struct SetOwnAvatar;
+
 impl Mutation for SetOwnAvatar {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 34;

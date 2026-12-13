@@ -1967,7 +1967,7 @@ repack time:
 | 1,500 | 157.085 s | 146.434 s | 0.751 s | 0.543 s |
 | 2,000 | 176.084 s | 165.539 s | 0.782 s | 0.722 s |
 
-The overlapping-source branch in `crates/crab-git/src/repack.rs` invokes
+The overlapping-source branch in `crates/crab-git/src/repack/mod.rs` invokes
 `git pack-objects --stdin-packs`. In the measured Git 2.50.1 implementation,
 [`read_packs_list_from_stdin`](https://github.com/git/git/blob/v2.50.1/builtin/pack-objects.c)
 walks revisions/trees to populate best-effort packing name hints. This happens
@@ -2137,7 +2137,7 @@ remains pending; none of these component results qualifies the full design.
 
 With explicit approval to replace obsolete-shape assertions, the reader's
 sixteen-window expectation is replaced by the real incremental-install budget
-fixture in `crates/crab-remote/tests/checkpoint.rs`. It observes only authenticated
+fixture in `crates/crab-remote/tests/checkpoint/main.rs`. It observes only authenticated
 sidecar bytes before budget rejection, confirms no local pack was installed,
 then retries the same view with sufficient budget and verifies both original
 blob bodies through native Git. This tests the actual admission boundary rather
@@ -3507,7 +3507,7 @@ local state may be discarded after draining. Uploaded immutable objects are harm
 named. Once root CAS succeeds, all named objects were already verified and
 durable. Lock and GC-fence release rules remain unchanged.
 
-The external-base path in `crates/crab-remote/src/checkpoint.rs` creates a
+The external-base path in `crates/crab-remote/src/checkpoint/mod.rs` creates a
 private `RemoteGitRuntime` in `read_layered_delta_bases`. Its owner now retains
 the read result, finishes or drops the operation context, and awaits runtime
 shutdown before returning that result, including open/read failures and

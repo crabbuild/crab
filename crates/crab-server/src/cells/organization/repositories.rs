@@ -48,6 +48,7 @@ pub(crate) struct CreationOptions {
 }
 
 pub(crate) struct GetCreationOptions;
+
 impl Read for GetCreationOptions {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 98;
@@ -74,6 +75,7 @@ pub(crate) enum Authorized {
 }
 
 pub(crate) struct AuthorizeCreation;
+
 impl Mutation for AuthorizeCreation {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 40;
@@ -151,6 +153,7 @@ pub(crate) enum CreationOutcome {
 }
 
 pub(crate) struct InitializeCreationProperties;
+
 impl Mutation for InitializeCreationProperties {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 98;
@@ -187,6 +190,7 @@ pub(crate) struct ImportPublication {
 }
 
 pub(crate) struct AuthorizeImportPublication;
+
 impl Mutation for AuthorizeImportPublication {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 41;
@@ -248,6 +252,7 @@ pub(crate) fn valid_creation(name: &str, description: &str) -> bool {
 }
 
 pub(crate) struct Owners;
+
 impl Read for Owners {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 40;

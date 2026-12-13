@@ -5,18 +5,21 @@ use super::*;
 pub(crate) struct Caller {
     pub actor: Uuid,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MemberKey {
     pub actor: Uuid,
     pub member: Uuid,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Collection {
     Members,
     Invitations,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PageCursor {
@@ -25,6 +28,7 @@ pub(crate) struct PageCursor {
     pub revision: u64,
     pub after: Uuid,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PageQuery {
@@ -32,6 +36,7 @@ pub(crate) struct PageQuery {
     pub after: Option<PageCursor>,
     pub limit: u8,
 }
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PeopleQuery {
@@ -55,6 +60,7 @@ impl From<PageQuery> for PeopleQuery {
         }
     }
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum Page<T> {
     Changed,
@@ -71,12 +77,15 @@ pub(crate) struct View {
     pub organization: Organization,
     pub role: Role,
 }
+
 pub(crate) struct GetOrganization;
+
 impl Read for GetOrganization {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 1;
     type Input = Caller;
     type Output = Option<View>;
+
     fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
         let role = member(context, input.actor)?
             .filter(|member| member.active)
@@ -85,34 +94,41 @@ impl Read for GetOrganization {
         Ok(record(context)?.map(|organization| View { organization, role }))
     }
 }
+
 pub(crate) struct GetMember;
+
 impl Read for GetMember {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 3;
     type Input = MemberKey;
     type Output = Option<Member>;
+
     fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
         member(context, input.member)
     }
 }
 
 pub(crate) struct ListMembers;
+
 impl Read for ListMembers {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 2;
     type Input = PageQuery;
     type Output = Page<Member>;
+
     fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
         FindMembers::execute(context, input.into())
     }
 }
 
 pub(crate) struct FindMembers;
+
 impl Read for FindMembers {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 83;
     type Input = PeopleQuery;
     type Output = Page<Member>;
+
     fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
         if !(1..=50).contains(&input.limit) {
             return Err(Error::Invalid(
@@ -196,6 +212,7 @@ pub(crate) struct MemberBatch {
 }
 
 pub(crate) struct ActiveMembers;
+
 impl Read for ActiveMembers {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 96;
@@ -228,18 +245,22 @@ pub(crate) struct ActivityQuery {
     pub before: Option<u64>,
     pub limit: u8,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ActivityPage {
     pub items: Vec<Event>,
     pub next: Option<u64>,
 }
+
 pub(crate) struct ListActivity;
+
 impl Read for ListActivity {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 4;
     type Input = ActivityQuery;
     type Output = ActivityPage;
+
     fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
         if !(1..=50).contains(&input.limit)
             || input

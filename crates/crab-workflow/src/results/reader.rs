@@ -47,6 +47,7 @@ pub struct ComparisonView {
     pub comparison: Comparison,
     pub charts: Vec<Chart>,
 }
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +56,7 @@ pub struct ReportView {
     pub report: Report,
     pub charts: Vec<Chart>,
 }
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +66,7 @@ pub struct EvidenceView {
     pub data_url: Option<String>,
     pub reason: Option<String>,
 }
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +85,7 @@ pub enum ResultsReader {
     Local(LocalResults),
     Remote(Box<RemoteResults>),
 }
+
 impl ResultsReader {
     pub async fn read(&self, request: ResultsRead) -> Result<ResultsResponse> {
         let response = self.read_inner(request).await?;
@@ -92,6 +96,7 @@ impl ResultsReader {
         }
         Ok(response)
     }
+
     async fn read_inner(&self, request: ResultsRead) -> Result<ResultsResponse> {
         match request {
             ResultsRead::List(query) => {
@@ -208,24 +213,28 @@ impl ResultsReader {
             }
         }
     }
+
     async fn run(&self, selection: &RunSelection) -> Result<SealedResult> {
         match self {
             Self::Local(local) => local.run_at(&selection.id, &selection.digest),
             Self::Remote(remote) => remote.run_at(&selection.id, &selection.digest).await,
         }
     }
+
     async fn report(&self, id: &str) -> Result<Report> {
         match self {
             Self::Local(local) => local.report(id),
             Self::Remote(remote) => remote.report(id).await,
         }
     }
+
     async fn blob(&self, hash: &str) -> Result<Vec<u8>> {
         match self {
             Self::Local(local) => local.blob(hash),
             Self::Remote(remote) => remote.blob(hash).await,
         }
     }
+
     async fn charts(&self, runs: &[SealedResult]) -> Result<Vec<Chart>> {
         let mut objects = BTreeMap::new();
         let mut total = 0;
@@ -290,6 +299,7 @@ impl ResultsReader {
         })
     }
 }
+
 fn query_results(runs: &[SealedResult], query: &RunQuery) -> Result<RunPage> {
     super::query(runs, query)
 }

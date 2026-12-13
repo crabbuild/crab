@@ -443,6 +443,7 @@ fn cancel_job() {}
 fn quarantine_job() {}
 
 struct SecurityAddon;
+
 impl Modify for SecurityAddon {
     fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
         let scheme = SecurityScheme::Http(

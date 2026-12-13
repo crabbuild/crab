@@ -246,4 +246,5 @@ fn corrupt(reason: &str) -> StorageError {
 }
 
 #[cfg(test)]
+#[path = "scratch_tests.rs"]
 mod tests;

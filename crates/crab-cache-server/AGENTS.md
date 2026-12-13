@@ -15,7 +15,7 @@ Owns the cache-service binary, HTTP admission, origin composition, disk persiste
 4. `crates/crab-cache-server/src/handlers.rs` — `read_object / write_object`: request parsing and cache/origin decisions.
 5. `crates/crab-cache-server/src/cache_store.rs` — `ServerObjectKey`: disk payload and SQLite accounting.
 
-Trace one path: `crates/crab-cache-server/src/bin/crab_cache.rs` → `run_server` in
+Trace one path: `crates/crab-cache-server/src/bin/crab_cache/main.rs` → `run_server` in
 `crates/crab-cache-server/src/server.rs` → `build_router` in
 `crates/crab-cache-server/src/state.rs` → handlers in
 `crates/crab-cache-server/src/handlers.rs`.
@@ -24,7 +24,7 @@ Trace one path: `crates/crab-cache-server/src/bin/crab_cache.rs` → `run_server
 
 | Task | Start here | Also inspect |
 | --- | --- | --- |
-| Service startup | `crates/crab-cache-server/src/bin/crab_cache.rs` | `crates/crab-cache-server/src/server.rs` |
+| Service startup | `crates/crab-cache-server/src/bin/crab_cache/main.rs` | `crates/crab-cache-server/src/server.rs` |
 | Route or authorization | `crates/crab-cache-server/src/state.rs` | `crates/crab-cache/src/path_class.rs` |
 | Disk retention | `crates/crab-cache-server/src/cache_store.rs` | `crates/crab-cache-server/src/evictor.rs` |
 
@@ -36,7 +36,7 @@ Trace one path: `crates/crab-cache-server/src/bin/crab_cache.rs` → `run_server
   Sources: `crates/crab-cache-server/src/server.rs`, `crates/crab-cache-server/src/evictor.rs`.
 - Handle fallible Tokio runtime creation at the binary boundary for serve,
   check, and onboarding probe; resource exhaustion is a startup error, not an
-  `expect` panic. Source: `crates/crab-cache-server/src/bin/crab_cache.rs`.
+  `expect` panic. Source: `crates/crab-cache-server/src/bin/crab_cache/main.rs`.
 - Register shutdown signals before preparing runtime dependencies. TLS signal
   waiting stays inside the serving future; listener failure must not detach it.
   Preserve the separate HTTP and TLS drain policies.
@@ -44,7 +44,7 @@ Trace one path: `crates/crab-cache-server/src/bin/crab_cache.rs` → `run_server
 - Command success includes output completion. Propagate JSON serialization,
   text/newline writes, and flush errors; keep stdout and evidence-file JSON on
   one writer. Output failures return normal errors instead of printing panics.
-  Source: `crates/crab-cache-server/src/bin/crab_cache.rs`.
+  Source: `crates/crab-cache-server/src/bin/crab_cache/main.rs`.
 - Validate ASCII before byte-indexed hex decoding. Malformed PSK config and cache hashes must return errors rather than panic on UTF-8 boundaries.
   Sources: `crates/crab-cache-server/src/config.rs`, `crates/crab-cache-server/src/cache_store.rs`.
 
@@ -73,7 +73,7 @@ Trace one path: `crates/crab-cache-server/src/bin/crab_cache.rs` → `run_server
 
 ## Features and platform
 
-No declared Cargo features. Binary `crab-cache-server` is declared at src/bin/crab_cache.rs. Disk/SQLite and loopback networking support are needed for relevant tests; TLS/live origin/eviction qualification needs the dedicated workflow.
+No declared Cargo features. Binary `crab-cache-server` is declared at src/bin/crab_cache/main.rs. Disk/SQLite and loopback networking support are needed for relevant tests; TLS/live origin/eviction qualification needs the dedicated workflow.
 
 ## Verification
 

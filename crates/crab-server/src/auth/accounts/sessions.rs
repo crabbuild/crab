@@ -8,17 +8,20 @@ pub(in crate::auth) struct FenceIntent {
     pub delta: Delta,
     pub digest: [u8; 32],
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct FenceReceipt {
     pub intent: FenceIntent,
 }
+
 pub(in crate::auth) struct SessionAuthority {
     pub account: AccountState,
     pub generation: u64,
     pub blocked: bool,
     pub fence: Option<FenceIntent>,
 }
+
 impl FenceIntent {
     pub(in crate::auth) fn new(
         target: IdentityKey,
@@ -48,6 +51,7 @@ impl FenceIntent {
             delta,
         })
     }
+
     pub(in crate::auth) fn valid(&self) -> Result<(), AuthError> {
         if self.delivery_id.is_nil()
             || self.delta.initiator
@@ -70,6 +74,7 @@ impl FenceIntent {
         Ok(())
     }
 }
+
 pub(super) fn validate_fence(
     record: &AccountRecord,
     target: &IdentityKey,
@@ -110,6 +115,7 @@ pub(super) fn validate_fence(
     }
     Ok(())
 }
+
 pub(super) fn reserve_negatives(record: &AccountRecord) -> Result<(), AuthError> {
     let Some(target) = &record.target else {
         return Ok(());
@@ -201,6 +207,7 @@ pub(super) fn reserve_negatives(record: &AccountRecord) -> Result<(), AuthError>
     super::super::session_state::encoded(&reserved, MAX_ACCOUNT_BYTES)?;
     Ok(())
 }
+
 impl AuthState {
     pub(in crate::auth) async fn session_authority(
         &self,
@@ -210,6 +217,7 @@ impl AuthState {
         self.session_authority_at(&self.account_path(issuer, subject))
             .await
     }
+
     pub(in crate::auth) async fn session_authority_at(
         &self,
         path: &ObjectPath,
@@ -242,6 +250,7 @@ impl AuthState {
             fence,
         })
     }
+
     pub(in crate::auth) async fn install_session_fence(
         &self,
         intent: &FenceIntent,
@@ -286,6 +295,7 @@ impl AuthState {
         }
         Err(AuthError::AccountChanged)
     }
+
     // Replay Fenced must be durable before calling this exact-receipt cleanup.
     pub(in crate::auth) async fn clear_session_fence_receipt(
         &self,

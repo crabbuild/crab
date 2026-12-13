@@ -13,11 +13,11 @@ Owns metadata schemas, codecs, manifests, visibility evidence, and feature-gated
 2. `crates/crab-metadata/src/manifests.rs` — `Manifest / validate_manifest_payload`: validation and serialized roots.
 3. `crates/crab-metadata/src/manifest_store.rs` — `read_repository_snapshot / RepositorySnapshot`: stored snapshots and CAS.
 4. `crates/crab-metadata/src/ref_journal.rs` — `commit_ref_transaction / RefJournalSnapshot`: committed transaction overlay.
-5. `crates/crab-metadata/src/git_visibility.rs` — `GitVisibilityIndex / GitCatalogVisibilityIndex`: generation-bound authorization evidence.
+5. `crates/crab-metadata/src/git_visibility/mod.rs` — `GitVisibilityIndex / GitCatalogVisibilityIndex`: generation-bound authorization evidence.
 
 Trace one path: `crates/crab-write/src/journal.rs` → `commit_ref_transaction` in
 `crates/crab-metadata/src/ref_journal.rs` → bounded marker write/readback on
-`Store` in `crates/crab-storage/src/store.rs`.
+`Store` in `crates/crab-storage/src/store/mod.rs`.
 
 ## Common changes
 
@@ -26,15 +26,15 @@ Trace one path: `crates/crab-write/src/journal.rs` → `commit_ref_transaction` 
 | Manifest/journal change | `crates/crab-metadata/src/manifest_store.rs` | `crates/crab-write/src/journal.rs` |
 | Catalog coverage | `crates/crab-metadata/src/git_object_locator` | `crates/crab-remote-git/src/repository.rs` |
 | Local dedup index | `crates/crab-metadata/src/persistent_chunk_index.rs` | `crates/crab-staging/src/index.rs` |
-| Captured catalog inspection | `crates/crab-metadata/src/capsule_protocol/pointer/inspection.rs` | GC shard discovery and replica readiness |
-| Capsule chunk hints | `crates/crab-metadata/src/capsule_protocol/chunk_candidates/store.rs` | CLI/shared/protected capsule publishers and bucket GC |
+| Captured catalog inspection | `crates/crab-metadata/src/capsule_protocol/pointer/inspection/mod.rs` | GC shard discovery and replica readiness |
+| Capsule chunk hints | `crates/crab-metadata/src/capsule_protocol/chunk_candidates/store/mod.rs` | CLI/shared/protected capsule publishers and bucket GC |
 
 ## Invariants
 
 - Validate manifest payloads before trusting refs and bulk index pointers; preserve the distinction between compacted manifest and journal-overlay snapshot.
   Source: `crates/crab-metadata/src/manifest_store.rs`.
 - Pack presence alone does not authorize object visibility; inspect closure evidence and its generation binding together.
-  Source: `crates/crab-metadata/src/git_visibility.rs`.
+  Source: `crates/crab-metadata/src/git_visibility/mod.rs`.
 - Remote index writers reject entries for unopened indexes before buffering either batch. A successful write is not durable until close.
   Source: `crates/crab-metadata/src/remote_index.rs`.
 - Shared lookup initialization must not serialize its first lookup. Both point
@@ -53,7 +53,7 @@ Trace one path: `crates/crab-write/src/journal.rs` → `commit_ref_transaction` 
   Writers retain global GC admission through verified pages and conditional root
   publication. Read-only discovery can recapture a changed advisory root after a
   missing page; unchanged-root absence/corruption remains an error.
-  Source: `crates/crab-metadata/src/capsule_protocol/chunk_candidates/store.rs`.
+  Source: `crates/crab-metadata/src/capsule_protocol/chunk_candidates/store/mod.rs`.
   Packed-run encoding and authenticated filters live in `store/run.rs` and
   `store/filter.rs`. Only the canonical version-1 root is supported; no
   development-format conversion or runtime fallback reader.
@@ -63,7 +63,7 @@ Trace one path: `crates/crab-write/src/journal.rs` → `commit_ref_transaction` 
   cancelled reads must resume without losing a block or object.
   Consuming `group_by_shard` replays the complete capture and retires its input
   run before returning; grouped cursors retain the same finish/cleanup contract.
-  Source: `crates/crab-metadata/src/capsule_protocol/pointer/inspection.rs`.
+  Source: `crates/crab-metadata/src/capsule_protocol/pointer/inspection/mod.rs`.
 
 - Full capsule materialization uses `Store::get_immutable_bounded`; keep declared
   byte admission and complete pointer/hash validation around concurrent transfer.
@@ -75,7 +75,7 @@ Empty default. `storage` adds object-store helpers; `file-index-reader` and `rem
 
 ## Verification
 
-Inline manifest-store/visibility tests cover stale proofs and malformed roots. `crates/crab-metadata/src/file_index_lookup.rs` and `crates/crab-metadata/src/persistent_chunk_index.rs` have feature-gated lookup tests.
+Unit tests for manifest-store/visibility cover stale proofs and malformed roots. `crates/crab-metadata/src/file_index_lookup.rs` and `crates/crab-metadata/src/persistent_chunk_index.rs` have feature-gated lookup tests.
 
 Run from repository root; root `AGENTS.md` owns build directories and caching.
 

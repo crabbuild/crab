@@ -260,4 +260,5 @@ async fn group_mentions(
 }
 
 #[cfg(test)]
+#[path = "composer_tests.rs"]
 mod tests;

@@ -77,6 +77,7 @@ pub(in crate::cells::repository) fn read(context: &Transaction<'_>) -> Result<Se
 }
 
 pub(crate) struct Get;
+
 impl Read for Get {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 338;
@@ -96,6 +97,7 @@ pub(crate) enum Outcome {
 }
 
 pub(crate) struct Set;
+
 impl Mutation for Set {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 339;

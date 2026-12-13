@@ -36,6 +36,7 @@ impl StorageRoot {
                 .to_string(),
         )
     }
+
     pub(crate) fn build(config: &StorageConfig) -> Result<Self> {
         let selection = Self::selection(config)?;
         let bucket_label = match &selection.target {

@@ -14,11 +14,13 @@ fn limits() -> ReceiveLimits {
         max_delta_depth: 32,
     }
 }
+
 fn checksum(mut bytes: Vec<u8>) -> Vec<u8> {
     let hash = Sha1::digest(&bytes);
     bytes.extend_from_slice(&hash);
     bytes
 }
+
 fn pack(entries: &[(Header, Vec<u8>)]) -> Vec<u8> {
     let mut bytes = b"PACK\0\0\0\x02".to_vec();
     bytes.extend_from_slice(&(entries.len() as u32).to_be_bytes());
@@ -30,6 +32,7 @@ fn pack(entries: &[(Header, Vec<u8>)]) -> Vec<u8> {
     }
     checksum(bytes)
 }
+
 fn no_base(
     _: &ObjectId,
 ) -> std::result::Result<Option<BaseObject>, Box<dyn std::error::Error + Send + Sync>> {

@@ -8,6 +8,7 @@ fn actor() -> RepositoryAuthor {
         name: "Alice".into(),
     }
 }
+
 async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output {
     cell.client
         .command::<M>(
@@ -19,6 +20,7 @@ async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output
         .unwrap()
         .output
 }
+
 async fn read<R: Read>(cell: &RepositoryCell, input: R::Input) -> R::Output {
     cell.client
         .query::<R>(&cell.target, None, input)
@@ -26,6 +28,7 @@ async fn read<R: Read>(cell: &RepositoryCell, input: R::Input) -> R::Output {
         .unwrap()
         .output
 }
+
 async fn seed(cell: &RepositoryCell) {
     write::<CreateIssue>(
         cell,
@@ -57,6 +60,7 @@ async fn seed(cell: &RepositoryCell) {
     )
     .await;
 }
+
 async fn selected(cell: &RepositoryCell, version: u64) -> Vec<Selected> {
     let Outcome::Applied(items) = read::<Select>(
         cell,
@@ -74,6 +78,7 @@ async fn selected(cell: &RepositoryCell, version: u64) -> Vec<Selected> {
     };
     items
 }
+
 fn input(items: Vec<Selected>, action: Action) -> Input {
     Input {
         submission_id: *Uuid::now_v7().as_bytes(),
@@ -90,6 +95,7 @@ fn input(items: Vec<Selected>, action: Action) -> Input {
         issue_type_authority: None,
     }
 }
+
 fn applied(result: Outcome<u16>) -> u16 {
     match result {
         Outcome::Applied(n) => n,
@@ -226,6 +232,7 @@ async fn mixed_state_edits_rollback_on_stale_selection_and_recover_after_archive
     ));
     fixtures::close(&server).await;
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn metadata_deltas_preserve_other_values_and_milestone_versions_fence_changes() {
     use super::super::Decision;
@@ -356,6 +363,7 @@ async fn metadata_deltas_preserve_other_values_and_milestone_versions_fence_chan
     assert_eq!((progress.open_count, progress.closed_count), (2, 0));
     fixtures::close(&server).await;
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn selection_bounds_duplicates_roles_and_overlapping_deltas_reject_without_effects() {
     let server = fixtures::fixture().await;

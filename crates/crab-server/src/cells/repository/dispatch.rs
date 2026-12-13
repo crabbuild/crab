@@ -59,24 +59,24 @@ pub(in crate::cells) fn dispatch_mutation(
     let maintenance = maintenance
         || id == releases::asset_state::Historical::ID
         || id == projects::tests::Historical::ID
-        || id == assignments::migration::tests::SeedSubjects::ID
-        || id == reviewers::tests::PreviousIndex::ID
-        || id == rollups::tests::PreviousFormat::ID
-        || id == rollups::tests::BeforeCommitSummaries::ID
-        || id == search::reviews::status::tests::PreviousFormat::ID
+        || id == assignments::migration::SeedSubjects::ID
+        || id == reviewers::PreviousIndex::ID
+        || id == rollups::PreviousFormat::ID
+        || id == rollups::BeforeCommitSummaries::ID
+        || id == search::reviews::status::PreviousFormat::ID
         || id == collaboration::conversation::tests::Inspect::ID
-        || id == collaboration::submissions::preparation::tests::Historical::ID
-        || id == collaboration::submissions::preparation::tests::Interrupted::ID
-        || id == collaboration::state::tests::Historical::ID
-        || id == collaboration::state::tests::FailedPreparation::ID
+        || id == collaboration::submissions::preparation::Historical::ID
+        || id == collaboration::submissions::preparation::Interrupted::ID
+        || id == collaboration::state::Historical::ID
+        || id == collaboration::state::FailedPreparation::ID
         || id == issues::lifecycle::tests::Historical::ID
-        || id == pulls::lifecycle::tests::Historical::ID;
+        || id == pulls::lifecycle::Historical::ID;
     #[cfg(test)]
     let maintenance = maintenance
         || id == projection::tests::Historical::ID
         || id == search::index::tests::IndexFixture::ID
-        || id == file_commands::tests::Unprepare::ID
-        || id == dataset_jobs::tests::ExpireLease::ID;
+        || id == file_commands::Unprepare::ID
+        || id == dataset_jobs::ExpireLease::ID;
     if !maintenance {
         search::index::ensure_ready(context)?;
     }
@@ -149,24 +149,24 @@ pub(in crate::cells) fn dispatch_mutation(
             invoke_mutation::<projection::preparation::Prepare>(context, input)
         }
         #[cfg(test)]
-        collaboration::creation::tests::ExhaustProgress::ID => {
-            invoke_mutation::<collaboration::creation::tests::ExhaustProgress>(context, input)
+        collaboration::creation::ExhaustProgress::ID => {
+            invoke_mutation::<collaboration::creation::ExhaustProgress>(context, input)
         }
         #[cfg(test)]
-        collaboration::submissions::preparation::tests::Historical::ID => invoke_mutation::<
-            collaboration::submissions::preparation::tests::Historical,
-        >(context, input),
-        #[cfg(test)]
-        collaboration::submissions::preparation::tests::Interrupted::ID => invoke_mutation::<
-            collaboration::submissions::preparation::tests::Interrupted,
-        >(context, input),
-        #[cfg(test)]
-        collaboration::state::tests::Historical::ID => {
-            invoke_mutation::<collaboration::state::tests::Historical>(context, input)
+        collaboration::submissions::preparation::Historical::ID => {
+            invoke_mutation::<collaboration::submissions::preparation::Historical>(context, input)
         }
         #[cfg(test)]
-        collaboration::state::tests::FailedPreparation::ID => {
-            invoke_mutation::<collaboration::state::tests::FailedPreparation>(context, input)
+        collaboration::submissions::preparation::Interrupted::ID => {
+            invoke_mutation::<collaboration::submissions::preparation::Interrupted>(context, input)
+        }
+        #[cfg(test)]
+        collaboration::state::Historical::ID => {
+            invoke_mutation::<collaboration::state::Historical>(context, input)
+        }
+        #[cfg(test)]
+        collaboration::state::FailedPreparation::ID => {
+            invoke_mutation::<collaboration::state::FailedPreparation>(context, input)
         }
         collaboration::submissions::preparation::Prepare::ID => {
             invoke_mutation::<collaboration::submissions::preparation::Prepare>(context, input)
@@ -199,31 +199,29 @@ pub(in crate::cells) fn dispatch_mutation(
             invoke_mutation::<collaboration::locks::Set>(context, input)
         }
         #[cfg(test)]
-        search::reviews::status::tests::PreviousFormat::ID => {
-            invoke_mutation::<search::reviews::status::tests::PreviousFormat>(context, input)
+        search::reviews::status::PreviousFormat::ID => {
+            invoke_mutation::<search::reviews::status::PreviousFormat>(context, input)
         }
         #[cfg(test)]
-        rollups::tests::PreviousFormat::ID => {
-            invoke_mutation::<rollups::tests::PreviousFormat>(context, input)
-        }
+        rollups::PreviousFormat::ID => invoke_mutation::<rollups::PreviousFormat>(context, input),
         #[cfg(test)]
-        rollups::tests::BeforeCommitSummaries::ID => {
-            invoke_mutation::<rollups::tests::BeforeCommitSummaries>(context, input)
+        rollups::BeforeCommitSummaries::ID => {
+            invoke_mutation::<rollups::BeforeCommitSummaries>(context, input)
         }
         #[cfg(test)]
         issues::lifecycle::tests::Historical::ID => {
             invoke_mutation::<issues::lifecycle::tests::Historical>(context, input)
         }
         #[cfg(test)]
-        pulls::lifecycle::tests::Historical::ID => {
-            invoke_mutation::<pulls::lifecycle::tests::Historical>(context, input)
+        pulls::lifecycle::Historical::ID => {
+            invoke_mutation::<pulls::lifecycle::Historical>(context, input)
         }
         review_dismissals::PrepareReviewState::ID => {
             invoke_mutation::<review_dismissals::PrepareReviewState>(context, input)
         }
         #[cfg(test)]
-        review_dismissals::tests::Historical::ID => {
-            invoke_mutation::<review_dismissals::tests::Historical>(context, input)
+        review_dismissals::Historical::ID => {
+            invoke_mutation::<review_dismissals::Historical>(context, input)
         }
         review_dismissals::DismissReview::ID => {
             invoke_mutation::<review_dismissals::DismissReview>(context, input)
@@ -237,16 +235,14 @@ pub(in crate::cells) fn dispatch_mutation(
             invoke_mutation::<collaboration::conversation::tests::Inspect>(context, input)
         }
         #[cfg(test)]
-        reviewers::tests::PreviousIndex::ID => {
-            invoke_mutation::<reviewers::tests::PreviousIndex>(context, input)
-        }
+        reviewers::PreviousIndex::ID => invoke_mutation::<reviewers::PreviousIndex>(context, input),
         #[cfg(test)]
         search::contributions::tests::DeleteSource::ID => {
             invoke_mutation::<search::contributions::tests::DeleteSource>(context, input)
         }
         #[cfg(test)]
-        assignments::migration::tests::SeedSubjects::ID => {
-            invoke_mutation::<assignments::migration::tests::SeedSubjects>(context, input)
+        assignments::migration::SeedSubjects::ID => {
+            invoke_mutation::<assignments::migration::SeedSubjects>(context, input)
         }
         <assignments::MigrateAssignments as Mutation>::ID => {
             invoke_mutation::<assignments::MigrateAssignments>(context, input)
@@ -324,9 +320,7 @@ pub(in crate::cells) fn dispatch_mutation(
         pending_reviews::Change::ID => invoke_mutation::<pending_reviews::Change>(context, input),
         pending_reviews::Submit::ID => invoke_mutation::<pending_reviews::Submit>(context, input),
         #[cfg(test)]
-        file_commands::tests::Unprepare::ID => {
-            invoke_mutation::<file_commands::tests::Unprepare>(context, input)
-        }
+        file_commands::Unprepare::ID => invoke_mutation::<file_commands::Unprepare>(context, input),
         iceberg_maintenance::Configure::ID => {
             invoke_mutation::<iceberg_maintenance::Configure>(context, input)
         }
@@ -344,8 +338,8 @@ pub(in crate::cells) fn dispatch_mutation(
         dataset_jobs::Advance::ID => invoke_mutation::<dataset_jobs::Advance>(context, input),
         dataset_jobs::Control::ID => invoke_mutation::<dataset_jobs::Control>(context, input),
         #[cfg(test)]
-        dataset_jobs::tests::ExpireLease::ID => {
-            invoke_mutation::<dataset_jobs::tests::ExpireLease>(context, input)
+        dataset_jobs::ExpireLease::ID => {
+            invoke_mutation::<dataset_jobs::ExpireLease>(context, input)
         }
         file_commands::Prepare::ID => invoke_mutation::<file_commands::Prepare>(context, input),
         file_commands::Reserve::ID => invoke_mutation::<file_commands::Reserve>(context, input),
@@ -524,12 +518,12 @@ pub(in crate::cells) fn dispatch_read(
             invoke_read::<projects::hierarchy::GetHierarchy>(context, input)
         }
         #[cfg(test)]
-        collaboration::submissions::preparation::tests::Inspect::ID => {
-            invoke_read::<collaboration::submissions::preparation::tests::Inspect>(context, input)
+        collaboration::submissions::preparation::Inspect::ID => {
+            invoke_read::<collaboration::submissions::preparation::Inspect>(context, input)
         }
         #[cfg(test)]
-        collaboration::state::tests::Inspect::ID => {
-            invoke_read::<collaboration::state::tests::Inspect>(context, input)
+        collaboration::state::Inspect::ID => {
+            invoke_read::<collaboration::state::Inspect>(context, input)
         }
         collaboration::submissions::preparation::GetPreparation::ID => {
             invoke_read::<collaboration::submissions::preparation::GetPreparation>(context, input)
@@ -560,8 +554,8 @@ pub(in crate::cells) fn dispatch_read(
             invoke_read::<issues::lifecycle::GetIssueLifecycleStatus>(context, input)
         }
         #[cfg(test)]
-        assignments::migration::tests::InspectColumns::ID => {
-            invoke_read::<assignments::migration::tests::InspectColumns>(context, input)
+        assignments::migration::InspectColumns::ID => {
+            invoke_read::<assignments::migration::InspectColumns>(context, input)
         }
         <assignments::GetAssignmentBatch as Read>::ID => {
             invoke_read::<assignments::GetAssignmentBatch>(context, input)

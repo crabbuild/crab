@@ -414,6 +414,7 @@ pub(super) struct AssetWorkspace {
     pub release: Release,
     pub pending: Option<Vec<crate::cells::repository::releases::asset_state::PendingAsset>>,
 }
+
 pub(super) async fn workspace(
     server: &Server,
     repo: &Repository,

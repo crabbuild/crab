@@ -203,6 +203,7 @@ pub(crate) struct PullSummary {
     pub comment_count: u64,
     pub reaction_count: u64,
 }
+
 impl super::search::index::Labelled for PullSummary {
     fn label_ids(&self) -> &[u64] {
         &self.label_ids

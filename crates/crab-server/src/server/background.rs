@@ -348,6 +348,7 @@ pub(super) async fn sweep_projections(server: Arc<Server>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn projection_sweep_rotates_when_one_batch_covers_every_repository() {
         assert_eq!(next_projection_sweep_cursor(0, 12, 12), 1);

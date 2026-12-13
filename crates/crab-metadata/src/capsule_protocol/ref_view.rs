@@ -209,6 +209,7 @@ pub fn apply_control_refs(
 fn internal(reason: impl Into<String>) -> MetadataError {
     MetadataError::Internal(reason.into())
 }
+
 fn corrupt_path(path: impl Into<String>, reason: impl Into<String>) -> MetadataError {
     MetadataError::CorruptObject {
         path: path.into(),

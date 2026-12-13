@@ -105,17 +105,17 @@ record the revision, actual engine versions, provider and skipped cases.
 ## P0 — Protect published results and scale publication
 
 1. **Validate physical data.** The publication observer in
-   `crates/crab-server/src/iceberg/dependencies.rs` decodes each distinct
+   `crates/crab-server/src/iceberg/dependencies/mod.rs` decodes each distinct
    manifest once per table and evaluates deletes separately in each owning
-   snapshot. The [physical reader](../../../crates/crab-server/src/iceberg/dependencies/physical.rs)
+   snapshot. The [physical reader](../../../crates/crab-server/src/iceberg/dependencies/physical/mod.rs)
    checks Parquet ranges, decodes all Parquet columns and bounded Avro, and validates
    explicit lineage values by field ID. The [equality reader](../../../crates/crab-server/src/iceberg/dependencies/equality/mod.rs)
    handles multi-column keys, nulls, strict sequence ordering and global
-   or partition-specific applicability. The [snapshot verifier](../../../crates/crab-server/src/iceberg/dependencies/lineage.rs)
+   or partition-specific applicability. The [snapshot verifier](../../../crates/crab-server/src/iceberg/dependencies/lineage/mod.rs)
    reconciles stored IDs, inherited ranges and deleted positions. The
-   [delete verifier](../../../crates/crab-server/src/iceberg/dependencies/deletes.rs)
+   [delete verifier](../../../crates/crab-server/src/iceberg/dependencies/deletes/mod.rs)
    checks retained files through branching and vector replacement. The
-   [rewrite comparison](../../../crates/crab-server/src/iceberg/dependencies/deletes/rewrite.rs)
+   [rewrite comparison](../../../crates/crab-server/src/iceberg/dependencies/deletes/rewrite/mod.rs)
    binds live values to row IDs across changed files on retained replacement
    edges. Nested schema evolution, physical type compatibility and
    non-replacement operations still need independent checks. Extend the cross-path

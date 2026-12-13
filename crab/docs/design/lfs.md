@@ -246,7 +246,7 @@ Local LFS objects mirror the remote layout under `.git/lfs/`:
 - **Idempotent put:** If an object with the same OID already exists,
   the upload is skipped and reported as success.
 
-**Source:** `crates/crab-lfs/src/object_store.rs`
+**Source:** `crates/crab-lfs/src/object_store/mod.rs`
 
 -----
 

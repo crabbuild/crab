@@ -51,6 +51,7 @@ impl Job {
 }
 
 pub(crate) struct Reserve;
+
 impl Mutation for Reserve {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 437;
@@ -168,6 +169,7 @@ pub(crate) struct Pending {
 }
 
 pub(crate) struct Next;
+
 impl Read for Next {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 437;
@@ -218,6 +220,7 @@ pub(crate) struct Step {
 }
 
 pub(crate) struct Advance;
+
 impl Mutation for Advance {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 438;

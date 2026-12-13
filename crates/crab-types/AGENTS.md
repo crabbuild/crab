@@ -47,7 +47,7 @@ No declared Cargo features.
 
 ## Verification
 
-Inline tests in `crates/crab-types/src/pointer.rs` cover round trips and detection; `crates/crab-types/src/storage.rs` covers normalization and provider distinctions.
+Tests in `crates/crab-types/src/pointer_tests.rs` cover round trips and detection; `crates/crab-types/src/storage_tests.rs` covers normalization and provider distinctions.
 
 Run from repository root; root `AGENTS.md` owns build directories and caching.
 

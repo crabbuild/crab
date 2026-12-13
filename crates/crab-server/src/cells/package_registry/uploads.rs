@@ -70,6 +70,7 @@ pub(crate) struct StartUploadInput {
 }
 
 pub(crate) struct StartUpload;
+
 impl Mutation for StartUpload {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 20;
@@ -123,6 +124,7 @@ pub(crate) struct GetUploadInput {
 }
 
 pub(crate) struct GetUpload;
+
 impl Read for GetUpload {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 21;
@@ -162,6 +164,7 @@ pub(crate) enum AppendPartOutcome {
 }
 
 pub(crate) struct AppendUploadPart;
+
 impl Mutation for AppendUploadPart {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 22;
@@ -263,6 +266,7 @@ pub(crate) enum CompleteUploadOutcome {
 }
 
 pub(crate) struct CompleteUpload;
+
 impl Mutation for CompleteUpload {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 23;
@@ -369,6 +373,7 @@ pub(crate) enum CancelUploadOutcome {
 }
 
 pub(crate) struct CancelUpload;
+
 impl Mutation for CancelUpload {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 24;

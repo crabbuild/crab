@@ -109,6 +109,7 @@ fn key(actor: Uuid) -> String {
 }
 
 pub(crate) struct ListFilters;
+
 impl Read for ListFilters {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 33;
@@ -183,6 +184,7 @@ pub(crate) enum Outcome {
 }
 
 pub(crate) struct UpdateFilters;
+
 impl Mutation for UpdateFilters {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 33;

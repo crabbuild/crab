@@ -378,4 +378,5 @@ fn local_object_path_for(lfs_dir: &Path, oid: &[u8; 32]) -> PathBuf {
     clippy::panic,
     reason = "test assertions"
 )]
+#[path = "batch_tests.rs"]
 mod tests;

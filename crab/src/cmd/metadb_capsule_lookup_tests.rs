@@ -163,8 +163,10 @@ async fn selected_mapping_does_not_certify_unrelated_catalog_dependencies() {
 
 #[derive(Default)]
 struct ReadBytes(std::sync::atomic::AtomicU64);
+
 impl crab_storage::StorageObserver for ReadBytes {
     fn started(&self, _: crab_storage::StorageOperation) {}
+
     fn finished(&self, observation: crab_storage::StorageObservation) {
         self.0
             .fetch_add(observation.bytes_read, std::sync::atomic::Ordering::Relaxed);

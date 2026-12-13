@@ -124,6 +124,7 @@ pub(crate) enum Outcome {
 }
 
 pub(crate) struct SetReviewRequest;
+
 impl Mutation for SetReviewRequest {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 250;
@@ -249,11 +250,13 @@ pub(crate) struct Key {
 }
 
 pub(crate) struct GetReviewRequest;
+
 impl Read for GetReviewRequest {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 250;
     type Input = Key;
     type Output = Option<Request>;
+
     fn execute(context: &mut Transaction<'_>, key: Key) -> crate::cells::Result<Self::Output> {
         load(context, key.pull, &key.id)
     }

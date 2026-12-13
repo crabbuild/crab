@@ -1,0 +1,113 @@
+use super::*;
+
+fn local_resources(
+    memory_bytes: u64,
+    free_disk_bytes: u64,
+    available_file_descriptors: usize,
+) -> crate::resources::LocalResources {
+    crate::resources::LocalResources {
+        memory_bytes,
+        disk_limit_bytes: free_disk_bytes,
+        disk_capacity_bytes: free_disk_bytes,
+        free_disk_bytes,
+        available_file_descriptors,
+        job_credits: 16,
+    }
+}
+
+#[tokio::test]
+async fn minimum_profile_bounds_read_retention_and_cpu_from_process_resources() {
+    let mut resources = local_resources(GIB, 32 * GIB, 1024);
+    resources.job_credits = 1;
+    let report = CellCapacityReport::from_resources(resources).unwrap();
+    let options = report.read_runtime();
+    let runtime = crab_remote_git::RemoteGitRuntime::new(
+        options,
+        std::sync::Arc::new(crab_remote_git::NoopMetrics),
+    )
+    .unwrap();
+    let snapshot = runtime.snapshot().await;
+    assert_eq!(options.max_decode_concurrency, 1);
+    assert!(snapshot.resident_capacity_bytes <= 256 * MIB as usize);
+    runtime.shutdown().await;
+}
+
+#[test]
+fn dataset_projection_slots_follow_local_memory_and_cpu() {
+    for (memory, jobs, expected) in [(1, 16, 1), (4, 16, 4), (4, 2, 2), (32, 16, 8)] {
+        let mut resources = local_resources(memory * GIB, 32 * GIB, 1024);
+        resources.job_credits = jobs;
+        let report = CellCapacityReport::from_resources(resources).unwrap();
+        assert_eq!(report.dataset_projection_slots(), expected);
+    }
+}
+
+#[test]
+fn cell_runtime_budget_keeps_the_node_safety_ceiling() {
+    let budget =
+        CellRuntimeBudget::from_resources(local_resources(1024 * GIB, 1000 * GIB, 1_000_000))
+            .unwrap();
+    assert_eq!(budget.max_active_cells, MAX_ACTIVE_CELLS);
+}
+
+#[test]
+fn cell_runtime_budget_reserves_memory_before_admitting_cells() {
+    let budget =
+        CellRuntimeBudget::from_resources(local_resources(64 * GIB, 1000 * GIB, 1_000_000))
+            .unwrap();
+    assert_eq!(budget.max_active_cells, 768);
+}
+
+#[test]
+fn cell_runtime_budget_enables_pressure_below_the_effective_memory_limit() {
+    let budget =
+        CellRuntimeBudget::from_resources(local_resources(10 * GIB, 100 * GIB, 10_000)).unwrap();
+    assert_eq!(
+        budget.pressure(),
+        cellar::sdk::PressureConfig {
+            high_bytes: Some(8 * GIB),
+            rss_hard_bytes: Some(10 * GIB / 100 * 95),
+        }
+    );
+}
+
+#[test]
+fn cell_runtime_budget_admits_small_volumes_with_headroom() {
+    for free_disk in [3 * GIB, 20_000_000_000] {
+        let budget =
+            CellRuntimeBudget::from_resources(local_resources(3 * GIB, free_disk, 10_000)).unwrap();
+        assert!(budget.local_disk().capacity() >= crate::git::receive::INITIAL_RECEIVE_RESERVATION);
+        assert!(budget.disk_reserve_bytes >= GIB);
+        assert_eq!(
+            budget.local_disk().capacity() + budget.lfs_cache_bytes() + budget.disk_reserve_bytes,
+            free_disk
+        );
+    }
+}
+
+#[test]
+fn cell_runtime_budget_rejects_insufficient_memory() {
+    assert!(CellRuntimeBudget::from_resources(local_resources(GIB - 1, 30 * GIB, 10_000)).is_err());
+}
+
+#[test]
+fn cell_runtime_budget_rejects_insufficient_disk() {
+    assert!(
+        CellRuntimeBudget::from_resources(local_resources(2 * GIB, 3 * GIB - 1, 10_000)).is_err()
+    );
+}
+
+#[test]
+fn cell_runtime_budget_rejects_insufficient_file_descriptors() {
+    assert!(
+        CellRuntimeBudget::from_resources(crate::resources::LocalResources {
+            memory_bytes: 2 * GIB,
+            disk_limit_bytes: 30 * GIB,
+            disk_capacity_bytes: 30 * GIB,
+            free_disk_bytes: 30 * GIB,
+            available_file_descriptors: FILE_DESCRIPTOR_RESERVE_MINIMUM,
+            job_credits: 16,
+        })
+        .is_err()
+    );
+}

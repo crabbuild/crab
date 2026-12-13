@@ -60,6 +60,7 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
         .layer(axum::extract::DefaultBodyLimit::max(96 * 1024))
         .route_layer(middleware::from_fn_with_state(server, app::admit))
 }
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Collection {
@@ -67,6 +68,7 @@ struct Collection {
     archived: bool,
     templates: bool,
 }
+
 async fn list(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -93,6 +95,7 @@ async fn list(
         json!({"items":page.items,"next":page.next,"can_manage":current.principal.can_write(repo.id)}),
     ))
 }
+
 async fn templates(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -101,6 +104,7 @@ async fn templates(
     app::repository(&server, &principal, &key)?;
     Ok(Json(json!({"items":projects::templates()})))
 }
+
 async fn detail(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -121,6 +125,7 @@ async fn detail(
         json!({"project":project,"can_manage":current.principal.can_write(repo.id),"issue_types":types.definitions}),
     ))
 }
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Filter {
@@ -135,6 +140,7 @@ struct Filter {
     type_cursor: Option<String>,
     group_by: Option<projects::grouping::GroupBy>,
 }
+
 async fn items(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -246,12 +252,14 @@ async fn items(
         json!({"page":presented,"can_manage":selected.principal.can_write(repo.id)}),
     ))
 }
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Children {
     after: Option<u64>,
     limit: Option<u8>,
 }
+
 async fn hierarchy(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -288,6 +296,7 @@ async fn hierarchy(
         json!({"hierarchy":tree,"can_manage":current.principal.can_triage(repo.id)}),
     ))
 }
+
 async fn memberships(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -315,12 +324,14 @@ async fn memberships(
         json!({"items":items.into_iter().map(|(project,item)|json!({"project":project,"item":item})).collect::<Vec<_>>(),"can_manage":current.principal.can_write(repo.id)}),
     ))
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Submission {
     request_id: Uuid,
     command: Command,
 }
+
 async fn submit(
     server: Arc<Server>,
     principal: Principal,
@@ -395,6 +406,7 @@ async fn submit_cell(
     }
     Ok(Json(output))
 }
+
 async fn change(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -408,6 +420,7 @@ async fn change(
         .await
         .map_err(|error| error.into_response().into())
 }
+
 async fn cancel(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -419,6 +432,7 @@ async fn cancel(
         .await
         .map_err(|error| error.into_response().into())
 }
+
 #[cfg(test)]
 mod hierarchy_tests;
 #[cfg(test)]
@@ -430,6 +444,7 @@ struct CandidateFilter {
     q: String,
     kind: Option<SubjectKind>,
 }
+
 async fn candidates(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,

@@ -121,6 +121,7 @@ pub(crate) struct Changed {
 }
 
 pub(crate) struct SetState;
+
 impl Mutation for SetState {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 20;

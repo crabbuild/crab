@@ -70,11 +70,13 @@ pub(in crate::api) struct Sources {
     revision: u64,
     next: Option<String>,
 }
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SourceParameters {
     after: Option<String>,
 }
+
 async fn sources(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,

@@ -48,7 +48,7 @@ class CacheScopeTests(unittest.TestCase):
     def test_xet_adapter_remains_the_runtime_owner(self):
         line = "use xet_client::Client;"
         self.assertTrue(self.check_source("crates/crab-cache/src/xet_chunk_cache.rs", line))
-        self.assertFalse(self.check_source("crates/crab-cache/src/catalog.rs", line))
+        self.assertFalse(self.check_source("crates/crab-cache/src/catalog/mod.rs", line))
 
 
 class StorageScopeTests(unittest.TestCase):
@@ -74,7 +74,7 @@ class StorageScopeTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "crates/crab-storage/src/provider_store.rs"
+            source = root / "crates/crab-storage/src/provider_store/mod.rs"
             source.parent.mkdir(parents=True)
             for text, expected in cases.items():
                 with self.subTest(source=text):
@@ -389,7 +389,7 @@ class PushOwnershipTests(unittest.TestCase):
                 with self.subTest(path=path, pattern=pattern):
                     changed = dict(sources, **{path: valid + "\n" + pattern})
                     self.assertFalse(self.check_sources(changed, GATES.check_git_push_head_authority))
-        sources["crab/src/git/capsule_push.rs"] = ""
+        sources["crab/src/git/capsule_push/mod.rs"] = ""
         self.assertFalse(self.check_sources(sources, GATES.check_git_push_head_authority))
 
     def test_tag_delegation_is_required_and_raw_peeling_rejected_on_all_push_owners(self):
@@ -474,6 +474,22 @@ class PackLayoutOwnershipTests(unittest.TestCase):
 
 
 
+class ExternalUnitTests(unittest.TestCase):
+    def test_sibling_requires_test_only_owner_declaration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            owner = Path(directory) / "stream.rs"
+            sibling = owner.with_name("stream_tests.rs")
+            declaration = '#[path = "stream_tests.rs"]\nmod tests;\n'
+            owner.write_text(declaration)
+            self.assertFalse(GATES.rust_test_module(sibling))
+            owner.write_text("#[cfg(test)]\n" + declaration)
+            self.assertTrue(GATES.rust_test_module(sibling))
+
+    def test_external_module_does_not_hide_following_production_function(self):
+        source = '#[cfg(test)]\nmod tests;\nfn production() {\n    run();\n}\n'
+        self.assertNotIn(4, GATES.rust_test_only_lines(source))
+
+
 class ReadRetentionScopeTests(unittest.TestCase):
     def check_scope(self, source, *, optional=True, features=None, hydration=True):
         metadata = {"packages": [{
@@ -489,7 +505,7 @@ class ReadRetentionScopeTests(unittest.TestCase):
         }]}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            path = root / "crates/crab-read/src/hydrator.rs"
+            path = root / "crates/crab-read/src/hydrator/mod.rs"
             path.parent.mkdir(parents=True)
             path.write_text(source)
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):

@@ -109,6 +109,7 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
         ))
         .route_layer(middleware::from_fn_with_state(server, app::admit))
 }
+
 async fn admit_tenant(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -394,6 +395,7 @@ async fn edit(
     claim_handle(&cells, updated.id, &updated.handle).await?;
     Ok(Json(updated))
 }
+
 async fn members(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -420,17 +422,20 @@ async fn members(
         can_manage: role == Role::Owner,
     }))
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MemberRequest {
     version: u64,
     role: Role,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Version {
     version: u64,
 }
+
 async fn member(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -450,6 +455,7 @@ async fn member(
     app::account(&principal)?;
     Ok(Json(json!({"member":value})))
 }
+
 async fn save_member(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -466,6 +472,7 @@ async fn save_member(
     )
     .await
 }
+
 async fn remove_member(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -490,6 +497,7 @@ async fn remove_member(
     };
     Ok(Json(serde_json::to_value(member)?))
 }
+
 async fn change_member(
     server: &Arc<Server>,
     principal: Principal,

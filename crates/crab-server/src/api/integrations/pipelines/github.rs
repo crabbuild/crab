@@ -133,7 +133,7 @@ pub(super) fn api_request(
         .header("X-GitHub-Api-Version", API_VERSION)
         .header("Accept", "application/vnd.github+json");
     #[cfg(test)]
-    let request = deployments::tests::route(request);
+    let request = deployments::route(request);
     request
 }
 
@@ -457,4 +457,5 @@ pub(super) fn state(
 }
 
 #[cfg(test)]
+#[path = "github_tests.rs"]
 mod tests;

@@ -21,6 +21,7 @@ fn actor() -> RepositoryAuthor {
         name: "Alice".into(),
     }
 }
+
 fn cell(server: &crate::server::Server) -> RepositoryCell {
     server
         .cells()
@@ -28,6 +29,7 @@ fn cell(server: &crate::server::Server) -> RepositoryCell {
         .repository(server.repositories.values()[0].id)
         .unwrap()
 }
+
 async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output {
     cell.client
         .command::<M>(
@@ -39,6 +41,7 @@ async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output
         .unwrap()
         .output
 }
+
 async fn read<R: Read>(cell: &RepositoryCell, input: R::Input) -> R::Output {
     cell.client
         .query::<R>(&cell.target, None, input)
@@ -46,6 +49,7 @@ async fn read<R: Read>(cell: &RepositoryCell, input: R::Input) -> R::Output {
         .unwrap()
         .output
 }
+
 async fn create(cell: &RepositoryCell) -> IssueRecord {
     let CreateIssueOutcome::Created(issue) = write::<CreateIssue>(
         cell,
@@ -63,6 +67,7 @@ async fn create(cell: &RepositoryCell) -> IssueRecord {
     };
     *issue
 }
+
 fn update(issue: &IssueRecord, state: Option<u8>, reason: Option<Reason>) -> UpdateIssueInput {
     UpdateIssueInput {
         number: issue.number,
@@ -78,18 +83,21 @@ fn update(issue: &IssueRecord, state: Option<u8>, reason: Option<Reason>) -> Upd
         assignees: None,
     }
 }
+
 async fn changed(cell: &RepositoryCell, input: UpdateIssueInput) -> IssueRecord {
     let UpdateIssueOutcome::Updated(issue) = write::<UpdateIssue>(cell, input).await else {
         panic!("change rejected")
     };
     *issue
 }
+
 async fn lifecycle(cell: &RepositoryCell, number: u64) -> Lifecycle {
     read::<GetIssueDetail>(cell, number)
         .await
         .lifecycle
         .unwrap()
 }
+
 async fn events(cell: &RepositoryCell, number: u64) -> Vec<activity::Event> {
     read::<ListActivity>(
         cell,
@@ -225,11 +233,13 @@ async fn stale_unauthorized_and_invalid_reason_changes_leave_metadata_and_histor
 // Construct the former on-disk schema and immutable generic closure events.
 // Only explicit preparation may replace the missing canonical metadata relation.
 pub(in crate::cells::repository) struct Historical;
+
 impl Mutation for Historical {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 65_480;
     type Input = bool;
     type Output = ();
+
     fn execute(context: &mut Transaction<'_>, abort: bool) -> Result<MutationResult<()>> {
         if abort {
             PrepareIssueLifecycle::execute(context, PrepareLifecycleInput { version: 0 })?;

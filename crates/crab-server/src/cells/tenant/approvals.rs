@@ -44,11 +44,13 @@ pub(crate) struct Input {
 }
 
 pub(crate) struct Set;
+
 impl Mutation for Set {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 20;
     type Input = Input;
     type Output = Change<Approval>;
+
     fn execute(
         context: &mut Transaction<'_>,
         input: Input,
@@ -96,12 +98,15 @@ pub(crate) struct CheckInput {
     pub actor: Uuid,
     pub credential: Credential,
 }
+
 pub(crate) struct Check;
+
 impl Read for Check {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 20;
     type Input = CheckInput;
     type Output = bool;
+
     fn execute(context: &mut Transaction<'_>, input: CheckInput) -> Result<bool> {
         let Some(member) = account(context, input.actor)? else {
             return Ok(false);
@@ -128,6 +133,7 @@ mod tests {
         app::mutation_identity,
         cells::{Address, runtime},
     };
+
     #[tokio::test(flavor = "multi_thread")]
     async fn credential_approvals_are_scoped_revocable_and_fenced_by_reenrollment() {
         let runtime = runtime::TestRuntime::start("127.0.0.1:8788".parse().unwrap()).await;

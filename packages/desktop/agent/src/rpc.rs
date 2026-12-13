@@ -47,6 +47,7 @@ impl ResponseBody {
     pub fn ok(value: Value) -> Self {
         Self::Ok { result: value }
     }
+
     pub fn err(err: RpcError) -> Self {
         Self::Err { error: err }
     }

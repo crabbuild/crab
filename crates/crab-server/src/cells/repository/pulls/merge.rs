@@ -16,6 +16,7 @@ pub(crate) struct CaptureMergeEffectsInput {
 }
 
 pub(crate) struct CaptureMergeEffects;
+
 impl Mutation for CaptureMergeEffects {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 232;
@@ -243,11 +244,13 @@ impl Mutation for TransitionPullMerge {
 }
 
 pub(crate) struct GetPullMergeSubmission;
+
 impl Read for GetPullMergeSubmission {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 23;
     type Input = PullSubmissionKey;
     type Output = Option<PullMerge>;
+
     fn execute(
         context: &mut Transaction<'_>,
         key: Self::Input,
@@ -322,6 +325,7 @@ fn merge_digest(pull: u64, merge: &PullMerge) -> blake3::Hash {
     }
     hasher.finalize()
 }
+
 fn validate_merge(merge: &PullMerge) -> crate::cells::Result<()> {
     validate_author(&merge.author)?;
     validate_number(merge.pull_version)?;

@@ -13,6 +13,7 @@ pub(in crate::auth) struct Replay {
     pub target: Option<IdentityKey>,
     pub phase: ReplayPhase,
 }
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub(in crate::auth) enum ReplayPhase {
@@ -23,6 +24,7 @@ pub(in crate::auth) enum ReplayPhase {
     LegacyCompleted,
     LegacyUncertain,
 }
+
 impl Replay {
     pub(in crate::auth) fn bytes(&self) -> Result<axum::body::Bytes, AuthError> {
         if self.format != 2
@@ -65,6 +67,7 @@ impl Replay {
         Ok(body)
     }
 }
+
 async fn read(
     auth: &Authentication,
     path: &Path,
@@ -78,6 +81,7 @@ async fn read(
     replay.bytes()?;
     Ok((replay, etag))
 }
+
 pub(super) async fn process_verified(
     auth: &Authentication,
     path: &Path,

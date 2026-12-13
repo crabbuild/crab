@@ -35,12 +35,14 @@ pub(super) fn routes() -> Router<Arc<Server>> {
         )
         .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
 }
+
 async fn next(
     State(server): State<Arc<Server>>,
     Path(key): Path<(String, String)>,
 ) -> Result<Json<AssignmentBatch>> {
     inventory(State(server), Path(key), Json(None)).await
 }
+
 async fn inventory(
     State(server): State<Arc<Server>>,
     Path(key): Path<(String, String)>,
@@ -54,6 +56,7 @@ async fn inventory(
             .await,
     )?))
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SourceMapping {
@@ -61,6 +64,7 @@ struct SourceMapping {
     identity: IdentityKey,
     name: String,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SourceRecord {
@@ -68,12 +72,14 @@ struct SourceRecord {
     version: u64,
     mappings: Vec<SourceMapping>,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
     version: u64,
     records: Vec<SourceRecord>,
 }
+
 async fn migrate(
     State(server): State<Arc<Server>>,
     Path(key): Path<(String, String)>,

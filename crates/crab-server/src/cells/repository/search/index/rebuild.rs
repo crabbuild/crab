@@ -25,11 +25,13 @@ pub(crate) enum RebuildSearchOutcome {
 }
 
 pub(crate) struct RebuildIndex;
+
 impl Mutation for RebuildIndex {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 271;
     type Input = RebuildSearchInput;
     type Output = RebuildSearchOutcome;
+
     fn execute(
         context: &mut Transaction<'_>,
         input: Self::Input,
@@ -344,6 +346,7 @@ impl Mutation for RebuildIndex {
         progress(context)
     }
 }
+
 fn begin_checks(
     context: &mut Transaction<'_>,
     build: &mut SearchIndexProgress,
@@ -382,6 +385,7 @@ fn progress(
         status: status(context)?,
     }))
 }
+
 fn conflict(
     context: &Transaction<'_>,
 ) -> crate::cells::Result<MutationResult<RebuildSearchOutcome>> {

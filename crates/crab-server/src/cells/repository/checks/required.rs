@@ -97,6 +97,7 @@ pub(crate) struct Snapshot {
 }
 
 pub(crate) struct Get;
+
 impl Read for Get {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 407;

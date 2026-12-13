@@ -153,6 +153,7 @@ async fn put_avatar(
     app::account(&principal)?;
     Ok(Json(AvatarResponse { avatar }))
 }
+
 async fn actor(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -196,6 +197,7 @@ async fn repositories(
     app::account(&principal)?;
     Ok(page)
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewProfile {
@@ -203,6 +205,7 @@ struct NewProfile {
     handle: String,
     name: String,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProfileEdit {
@@ -238,6 +241,7 @@ async fn create(
     app::account(&principal)?;
     Ok((StatusCode::CREATED, Json(saved(outcome)?)))
 }
+
 async fn edit(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -272,6 +276,7 @@ async fn edit(
     app::account(&principal)?;
     Ok(Json(saved(outcome)?))
 }
+
 /// Rejects a username that cannot name this account's personal namespace.
 ///
 /// Repositories keep their address when a username changes. Its namespace

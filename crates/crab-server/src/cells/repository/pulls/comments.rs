@@ -202,11 +202,13 @@ impl Mutation for UpdatePullComment {
 }
 
 pub(crate) struct GetPullComment;
+
 impl Read for GetPullComment {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 18;
     type Input = PullChildKey;
     type Output = Option<PullCommentRecord>;
+
     fn execute(
         context: &mut Transaction<'_>,
         key: Self::Input,
@@ -214,12 +216,15 @@ impl Read for GetPullComment {
         load_comment_query(context, key)
     }
 }
+
 pub(crate) struct ListPullComments;
+
 impl Read for ListPullComments {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 19;
     type Input = PullChildListInput;
     type Output = Option<PullCommentPage>;
+
     fn execute(
         context: &mut Transaction<'_>,
         input: Self::Input,

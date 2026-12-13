@@ -10,9 +10,11 @@ fn author(subject: &str) -> RepositoryAuthor {
         name: subject.into(),
     }
 }
+
 fn identity() -> MutationIdentity {
     crate::app::mutation_identity().unwrap()
 }
+
 fn cell(server: &crate::server::Server) -> RepositoryCell {
     server
         .cells()
@@ -20,6 +22,7 @@ fn cell(server: &crate::server::Server) -> RepositoryCell {
         .repository(server.repositories.values()[0].id)
         .unwrap()
 }
+
 async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output {
     cell.client
         .command::<M>(&cell.target, identity(), input)
@@ -27,9 +30,11 @@ async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output
         .unwrap()
         .output
 }
+
 async fn seed(cell: &RepositoryCell) {
     seed_with_owners(cell, Default::default()).await;
 }
+
 async fn seed_with_owners(cell: &RepositoryCell, code_owner_requests: automatic::Plan) {
     let request = Uuid::now_v7();
     let input = CreatePullInput {
@@ -51,6 +56,7 @@ async fn seed_with_owners(cell: &RepositoryCell, code_owner_requests: automatic:
         CreatePullOutcome::Created(_)
     ));
 }
+
 fn request(subject: &str, version: u64, requested: bool) -> Selection {
     Selection {
         pull: 1,
@@ -61,9 +67,11 @@ fn request(subject: &str, version: u64, requested: bool) -> Selection {
         requested,
     }
 }
+
 async fn page(cell: &RepositoryCell) -> super::super::reviewers::Page {
     page_for(cell, 1).await
 }
+
 async fn page_for(cell: &RepositoryCell, pull: u64) -> super::super::reviewers::Page {
     use super::super::reviewers::{ListReviewers, Query};
     cell.client
@@ -81,6 +89,7 @@ async fn page_for(cell: &RepositoryCell, pull: u64) -> super::super::reviewers::
         .output
         .unwrap()
 }
+
 async fn stored(cell: &RepositoryCell, subject: &str) -> Request {
     cell.client
         .query::<GetReviewRequest>(
@@ -96,6 +105,7 @@ async fn stored(cell: &RepositoryCell, subject: &str) -> Request {
         .output
         .unwrap()
 }
+
 fn review(subject: &str, state: ReviewState) -> CreatePullReviewInput {
     CreatePullReviewInput {
         can_post_locked: false,

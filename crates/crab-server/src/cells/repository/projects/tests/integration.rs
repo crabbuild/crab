@@ -144,6 +144,7 @@ async fn project_sources_show_live_issues_pulls_links_and_native_search() {
     assert_eq!(exact.len(), 2);
     fixtures::close(&server).await;
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn distinct_items_succeed_independently_and_rejected_submissions_remain_terminal() {
     let server = fixtures::fixture().await;
@@ -208,16 +209,19 @@ async fn distinct_items_succeed_independently_and_rejected_submissions_remain_te
 }
 
 pub(crate) struct Historical;
+
 #[derive(Deserialize, Serialize)]
 pub(crate) enum HistoricalState {
     NoProjects,
     NoItemRevisions,
 }
+
 impl Mutation for Historical {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 59000;
     type Input = HistoricalState;
     type Output = ();
+
     fn execute(
         context: &mut Transaction<'_>,
         state: HistoricalState,
@@ -238,6 +242,7 @@ impl Mutation for Historical {
         Ok(MutationResult::Success(()))
     }
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn existing_cells_require_explicit_preparation_without_rewriting_issues() {
     use crate::cells::repository::collaboration::lifecycle::{
@@ -301,6 +306,7 @@ async fn existing_cells_require_explicit_preparation_without_rewriting_issues() 
     ));
     fixtures::close(&server).await;
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn native_restart_retains_projects_items_parent_edges_and_submission_decisions() {
     use cellar::sdk::{NodeOutcome, ShutdownMode};

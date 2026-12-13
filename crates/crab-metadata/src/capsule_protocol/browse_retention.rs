@@ -496,4 +496,5 @@ fn corrupt(reason: &str) -> MetadataError {
 }
 
 #[cfg(test)]
+#[path = "browse_retention_tests.rs"]
 mod tests;

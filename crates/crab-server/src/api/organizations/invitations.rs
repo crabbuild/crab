@@ -24,6 +24,7 @@ pub(super) fn routes() -> Router<Arc<Server>> {
         )
         .route("/api/organizations/{id}/invitation", get(own).post(decide))
 }
+
 async fn own(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -32,6 +33,7 @@ async fn own(
     let actor = actor(&server, &principal).await?;
     read(&server, &principal, id, actor, actor).await
 }
+
 async fn offer(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -40,6 +42,7 @@ async fn offer(
     let actor = actor(&server, &principal).await?;
     read(&server, &principal, id, actor, recipient).await
 }
+
 async fn read(
     server: &Server,
     principal: &Principal,
@@ -64,6 +67,7 @@ async fn read(
     app::account(principal)?;
     Ok(Json(view))
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InviteRequest {
@@ -71,6 +75,7 @@ struct InviteRequest {
     role: Role,
     reinstate_version: Option<u64>,
 }
+
 async fn invite(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -123,6 +128,7 @@ async fn invite(
     .await?;
     Ok(Json(applied(result)?))
 }
+
 async fn cancel(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -150,12 +156,14 @@ async fn cancel(
     .await?;
     Ok(Json(applied(result)?))
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Answer {
     version: u64,
     accept: bool,
 }
+
 async fn decide(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -181,6 +189,7 @@ async fn decide(
     .await?;
     Ok(Json(result))
 }
+
 async fn list(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -202,11 +211,13 @@ async fn list(
     .await?;
     Ok(Json(page))
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Search {
     q: String,
 }
+
 async fn candidates(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,

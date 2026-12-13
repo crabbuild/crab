@@ -29,6 +29,7 @@ impl Fixture {
             .unwrap()
             .output[0]
     }
+
     async fn group(&self, name: &str, members: Vec<Uuid>) -> SyncInput {
         let team = Uuid::now_v7();
         let outcome = self
@@ -75,11 +76,13 @@ impl Fixture {
             after: None,
         }
     }
+
     async fn project(&self, input: SyncInput) -> membership::Progress {
         project(&self.server, self.organization, input, || async { Ok(()) })
             .await
             .unwrap()
     }
+
     async fn add_grant(&self, subject: &str) {
         let mut members = self
             .catalog
@@ -97,6 +100,7 @@ impl Fixture {
             .await
             .unwrap();
     }
+
     async fn active(&self, person: Uuid) -> bool {
         self.server
             .cells()
@@ -114,6 +118,7 @@ impl Fixture {
             .output
             .is_some_and(|member| member.active)
     }
+
     async fn revision(&self) -> u64 {
         self.server
             .cells()
@@ -130,6 +135,7 @@ impl Fixture {
             .organization
             .version
     }
+
     async fn checked(&self, input: SyncInput) -> membership::Decision {
         let membership::CheckOutcome::Ready(decision) = self
             .server
@@ -144,6 +150,7 @@ impl Fixture {
         };
         *decision
     }
+
     async fn checkpoint(&self, decision: membership::Decision) -> ManagedProjectionDecision {
         let actors: Vec<_> = decision.departing().map(|person| person.actor).collect();
         let identities = self
@@ -181,6 +188,7 @@ impl Fixture {
         managed
     }
 }
+
 fn refresh(input: &SyncInput, members: Vec<Uuid>) -> SyncInput {
     let mut value = input.clone();
     value.binding.revision += 1;

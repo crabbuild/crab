@@ -36,6 +36,7 @@ pub(super) async fn prepare(
     }
     Ok(body)
 }
+
 pub(super) async fn prepare_organization_projects(
     config: &Config,
     organization: uuid::Uuid,
@@ -48,6 +49,7 @@ pub(super) async fn prepare_organization_projects(
     )
     .await
 }
+
 async fn frames(config: &Config, path: &str, actor: Option<uuid::Uuid>) -> Result<Vec<u8>> {
     let status = actor
         .map(|actor| format!("{path}?actor={actor}"))

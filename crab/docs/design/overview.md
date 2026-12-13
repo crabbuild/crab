@@ -1090,7 +1090,7 @@ Normal users rarely need them.
 | Persistent chunk index             | `metadata/persistent_chunk_index.rs`| SQLite-backed warm dedup tier            |
 | Xorb format types                  | `crates/crab-xet/src/xorb/format.rs`| MerkleHash, XorbRef, ChunkMeta           |
 | URL parser                         | `git/url.rs`                        | `crab://bucket/repo` → components        |
-| Error taxonomy                     | `core/error.rs`                     | `CRAB-E####` codes, thiserror            |
+| Error taxonomy                     | `core/error/mod.rs`                     | `CRAB-E####` codes, thiserror            |
 | Tracing subscriber                 | `core/tracing_init.rs`              | TTY/JSON auto-detect, CRAB_LOG, OTLP     |
 | Signal handler                     | `main.rs`                           | Two-phase SIGINT, CancellationToken      |
 | Init command                       | `cmd/init.rs`                       | Remote skeleton + local config           |
@@ -1272,7 +1272,7 @@ FUSE mount).
    `filter_process.rs`.
 
 2. **`crab hydrate` / `dehydrate` commands** — Walk the working tree,
-   match globs, batch-smudge matching pointers. Requires: new `cmd/hydrate.rs`,
+   match globs, batch-smudge matching pointers. Requires: new `cmd/hydrate/mod.rs`,
    reuse `SmudgeQueue` from `git/smudge.rs` for batch coalescing, glob
    matching via `globset` crate.
 
@@ -1295,7 +1295,7 @@ FUSE mount).
 - `crab/src/git/smudge.rs` — `SmudgeQueue`, `FileIndexResolver`,
   `XorbFetcher` traits for batch reconstruction
 - `crab/src/git/filter_process.rs` — lazy mode flag check in dispatch
-- `crab/src/cmd/hydrate.rs` — new hydrate/dehydrate commands
+- `crab/src/cmd/hydrate/mod.rs` — new hydrate/dehydrate commands
 - `Cmd::Hydrate`, `Cmd::Dehydrate`, `Cmd::Mount` variants in `main.rs`
 
 ### 14.2 Git LFS Compatibility

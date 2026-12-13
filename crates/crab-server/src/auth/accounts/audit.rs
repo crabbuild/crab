@@ -12,6 +12,7 @@ pub(crate) enum Preparation {
     Preparing,
     Ready,
 }
+
 #[derive(Default, Serialize)]
 pub(crate) struct ReconcileProgress {
     pub(crate) attempted: u32,
@@ -19,6 +20,7 @@ pub(crate) struct ReconcileProgress {
     pub(crate) failed: u32,
     pub(crate) sweep_complete: bool,
 }
+
 #[derive(Default)]
 pub(crate) struct AccountAuditScan {
     objects: Option<crab_storage::StorageObjectStream>,
@@ -32,6 +34,7 @@ pub(crate) struct AccountAuditScan {
     scim: super::super::scim::issuer::audit::Scan,
     scim_complete: bool,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Legacy {
@@ -51,16 +54,19 @@ struct LegacyV2 {
     managed: Option<Managed>,
     outbox: Vec<LegacyPending>,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LegacyPending {
     delta: Delta,
     digest: [u8; 32],
 }
+
 impl Authentication {
     fn preparation_path(&self) -> ObjectPath {
         ObjectPath::from(format!("{}/security-audit/accounts-v3", self.state.prefix))
     }
+
     pub(crate) async fn account_audit_preparation(&self) -> Result<Preparation, AuthError> {
         let accounts = self.account_preparation().await?;
         if accounts != Preparation::Ready {
@@ -79,6 +85,7 @@ impl Authentication {
             Err(e) => Err(e.into()),
         }
     }
+
     async fn account_preparation(&self) -> Result<Preparation, AuthError> {
         match self
             .state
@@ -91,6 +98,7 @@ impl Authentication {
             Err(error) => Err(error.into()),
         }
     }
+
     pub(crate) async fn prepare_account_audit(&self) -> Result<Preparation, AuthError> {
         let path = self.preparation_path();
         let status = self.account_preparation().await?;
@@ -213,6 +221,7 @@ impl Authentication {
         }
         Ok(Preparation::Preparing)
     }
+
     pub(crate) async fn account_audit_pending(&self, subject: &str) -> Result<usize, AuthError> {
         validate_subject(subject)?;
         let (record, _) = self
@@ -221,6 +230,7 @@ impl Authentication {
             .await?;
         Ok(record.outbox.len())
     }
+
     pub(crate) async fn reconcile_account_audit(
         &self,
         cells: &crate::cells::CellClient,
@@ -383,6 +393,7 @@ impl Authentication {
 }
 
 #[cfg(test)]
+#[path = "audit_tests.rs"]
 mod tests;
 
 impl AuthState {

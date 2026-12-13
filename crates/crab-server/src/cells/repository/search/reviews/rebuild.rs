@@ -8,6 +8,7 @@ use crate::cells::{
 use serde::{Deserialize, Serialize};
 
 const CURSOR: &str = "discussion-search/v1/review-source-cursor";
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Cursor {
@@ -19,6 +20,7 @@ pub(in crate::cells::repository::search) fn reset(context: &Transaction<'_>) -> 
     context.delete_document(CURSOR)?;
     Ok(())
 }
+
 pub(in crate::cells::repository::search) fn clear(context: &Transaction<'_>) -> Result<bool> {
     let rows = context.query(
         "SELECT pull, identity FROM discussion_index_reviewers ORDER BY pull, identity LIMIT 8",
@@ -38,6 +40,7 @@ pub(in crate::cells::repository::search) fn clear(context: &Transaction<'_>) -> 
     }
     Ok(rows.rows.len() < 8)
 }
+
 pub(in crate::cells::repository::search) fn reviews(context: &Transaction<'_>) -> Result<bool> {
     let (pull, number) = match context.document(CURSOR)? {
         None => (0, 0),
@@ -62,6 +65,7 @@ pub(in crate::cells::repository::search) fn reviews(context: &Transaction<'_>) -
     }
     Ok(false)
 }
+
 pub(in crate::cells::repository::search) fn requests(context: &Transaction<'_>) -> Result<bool> {
     let before = match context.document(CURSOR)? {
         None => None,

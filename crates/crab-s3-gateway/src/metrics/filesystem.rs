@@ -350,6 +350,7 @@ mod tests {
         assert_eq!(reserve_pending(&mut pending, 100, 5, 20).unwrap(), 10);
         assert_eq!(pending, 100);
     }
+
     #[test]
     fn optional_work_budget_keeps_foreground_and_pending_headroom() {
         let mib = 1024 * 1024;

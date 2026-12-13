@@ -504,4 +504,5 @@ fn corrupt(reason: impl Into<String>) -> MetadataError {
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test assertions")]
+#[path = "catalog_capture_tests.rs"]
 mod tests;

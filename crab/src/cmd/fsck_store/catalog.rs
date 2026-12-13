@@ -358,4 +358,5 @@ fn prepare_shard(
 }
 
 #[cfg(test)]
+#[path = "catalog_tests.rs"]
 mod tests;

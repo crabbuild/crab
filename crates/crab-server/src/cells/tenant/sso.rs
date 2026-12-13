@@ -2,6 +2,7 @@ use super::*;
 use crate::cells::directory::IdentityKey;
 
 const POLICY: &str = "tenant/v1/sso";
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Link {
@@ -52,20 +53,24 @@ struct Proof {
 fn link_key(actor: Uuid) -> String {
     format!("tenant/v1/link/{actor}")
 }
+
 fn proof_key(actor: Uuid, sign_in: Uuid) -> String {
     format!("tenant/v1/proof/{actor}/{sign_in}")
 }
+
 fn reverse(identity: &IdentityKey) -> Result<String> {
     let digest = blake3::hash(&serde_json::to_vec(identity)?);
     Ok(format!("tenant/v1/linked/{}", digest.to_hex()))
 }
 
 pub(crate) struct Update;
+
 impl Mutation for Update {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 30;
     type Input = ChangeInput;
     type Output = Change<u64>;
+
     fn execute(
         context: &mut Transaction<'_>,
         input: Self::Input,
@@ -168,11 +173,13 @@ fn candidate(context: &Transaction<'_>, actor: Uuid) -> Result<Option<Candidate>
 }
 
 pub(crate) struct Select;
+
 impl Read for Select {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 30;
     type Input = Caller;
     type Output = Option<Candidate>;
+
     fn execute(context: &mut Transaction<'_>, input: Caller) -> Result<Self::Output> {
         candidate(context, input.actor)
     }
@@ -187,11 +194,13 @@ pub(crate) struct Verified {
 }
 
 pub(crate) struct Authorize;
+
 impl Mutation for Authorize {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 31;
     type Input = Verified;
     type Output = ();
+
     fn execute(context: &mut Transaction<'_>, input: Verified) -> Result<MutationResult<()>> {
         let selected = input.candidate;
         let now = u64::try_from(context.now_ms()).map_err(Error::sdk)? / 1000;
@@ -231,11 +240,13 @@ pub(crate) struct Session {
 }
 
 pub(crate) struct Admit;
+
 impl Read for Admit {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 31;
     type Input = Session;
     type Output = bool;
+
     fn execute(context: &mut Transaction<'_>, input: Session) -> Result<bool> {
         if !context
             .document::<Policy>(POLICY)?

@@ -14,6 +14,7 @@ fn actor(issuer: &str, subject: &str) -> RepositoryAuthor {
         name: subject.into(),
     }
 }
+
 async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output {
     cell.client
         .command::<M>(
@@ -25,6 +26,7 @@ async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output
         .unwrap()
         .output
 }
+
 async fn search(
     cell: &RepositoryCell,
     query: &str,
@@ -64,6 +66,7 @@ async fn search(
         .unwrap()
         .output
 }
+
 async fn create_pull(cell: &RepositoryCell, author: &RepositoryAuthor, number: u64) {
     let outcome = write::<CreatePull>(
         cell,
@@ -85,6 +88,7 @@ async fn create_pull(cell: &RepositoryCell, author: &RepositoryAuthor, number: u
     .await;
     assert!(matches!(outcome, CreatePullOutcome::Created(_)));
 }
+
 async fn request(
     cell: &RepositoryCell,
     pull: u64,
@@ -116,6 +120,7 @@ async fn request(
         pulls::review_requests::Outcome::Applied(_)
     ));
 }
+
 #[test]
 fn reviewer_navigation_preserves_conditional_groups_and_native_personal_selection() {
     for (source, mine) in [
@@ -151,6 +156,7 @@ fn reviewer_navigation_preserves_conditional_groups_and_native_personal_selectio
             .is_err()
     );
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn request_review_cancel_replay_and_refresh_preserve_indexed_participation() {
     let server = fixtures::fixture().await;
@@ -239,6 +245,7 @@ async fn request_review_cancel_replay_and_refresh_preserve_indexed_participation
     );
     fixtures::close(&server).await;
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rebuild_pages_review_history_and_sparse_requests_without_changing_versions_or_submissions()
 {

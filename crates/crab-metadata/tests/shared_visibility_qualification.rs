@@ -30,6 +30,7 @@ struct Input<'a> {
     bytes: &'a [u8],
     offset: usize,
 }
+
 impl<'a> Input<'a> {
     fn take(&mut self, len: usize) -> &'a [u8] {
         let end = self
@@ -40,6 +41,7 @@ impl<'a> Input<'a> {
         self.offset = end;
         value
     }
+
     fn u32(&mut self) -> usize {
         u32::from_le_bytes(self.take(4).try_into().unwrap()) as usize
     }

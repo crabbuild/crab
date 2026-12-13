@@ -14,6 +14,7 @@ pub(super) struct PendingDeletion {
     pub(super) delta: events::Delta,
     pub(super) digest: [u8; 32],
 }
+
 impl PendingDeletion {
     pub(super) fn event(&self, issuer: &str, user: &User) -> events::Event {
         events::Event {
@@ -26,6 +27,7 @@ impl PendingDeletion {
             delta: self.delta.clone(),
         }
     }
+
     fn build(
         issuer: &str,
         user: &User,
@@ -57,6 +59,7 @@ impl PendingDeletion {
             .map_err(Error::unavailable)?;
         Ok(pending)
     }
+
     pub(super) fn new(issuer: &str, user: &User, previous: u64) -> Result<Self> {
         let occurred = crate::auth::now_epoch()
             .map_err(Error::unavailable)?
@@ -64,9 +67,11 @@ impl PendingDeletion {
             .ok_or_else(Error::capacity)?;
         Self::build(issuer, user, previous, occurred, Uuid::new_v4())
     }
+
     pub(super) fn reserved(issuer: &str, user: &User) -> Result<Self> {
         Self::build(issuer, user, u64::MAX - 1, i64::MAX as u64, Uuid::max())
     }
+
     pub(super) fn validate(&self, issuer: &str, user: &User) -> Result<()> {
         if !user.deleted
             || self.delta.previous_revision.checked_add(1) != Some(user.version)
@@ -82,10 +87,12 @@ impl PendingDeletion {
         Ok(())
     }
 }
+
 #[derive(Default)]
 pub(in crate::auth) struct Scan {
     after: Option<Uuid>,
 }
+
 impl Authentication {
     pub(in crate::auth) async fn reconcile_scim_deletions(
         &self,
@@ -150,6 +157,7 @@ impl Authentication {
         }
         Ok(progress)
     }
+
     pub(super) async fn ack_scim_deletion(&self, id: Uuid, ack: &events::Ack) -> Result<()> {
         if ack.sequence == 0 {
             return Err(Error::busy());

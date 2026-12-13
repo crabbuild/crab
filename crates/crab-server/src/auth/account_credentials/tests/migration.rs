@@ -8,6 +8,7 @@ async fn reset_preparation(auth: &Authentication) {
         .await
         .unwrap();
 }
+
 async fn legacy(
     auth: &Authentication,
     family: Family,

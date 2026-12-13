@@ -52,10 +52,13 @@ pub type ExternalByteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send + 
 pub trait ExternalDataStore: Send + Sync {
     /// Return the operations proven by this adapter.
     fn capabilities(&self) -> ExternalCapabilities;
+
     /// Return one object's metadata without reading its body.
     async fn stat(&self, locator: &str) -> Result<ExternalObjectMeta>;
+
     /// List immediate or recursive members under a prefix.
     async fn list(&self, prefix: &str) -> Result<Vec<ExternalObjectMeta>>;
+
     /// Open a bounded-memory body stream.
     async fn open_stream(&self, locator: &str) -> Result<ExternalByteStream>;
 }

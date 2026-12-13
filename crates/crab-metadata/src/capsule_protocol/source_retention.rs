@@ -477,9 +477,11 @@ pub async fn prune_retained_capsule_sources(
 fn record_error(source: serde_json::Error) -> MetadataError {
     MetadataError::SourceRetentionRecord { source }
 }
+
 fn corrupt(reason: &str) -> MetadataError {
     corrupt_object("capsule source retention", reason)
 }
 
 #[cfg(test)]
+#[path = "source_retention_tests.rs"]
 mod tests;

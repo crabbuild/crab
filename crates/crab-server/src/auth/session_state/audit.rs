@@ -10,6 +10,7 @@ pub(in crate::auth) struct Scan {
     children: bool,
     objects: Option<crab_storage::StorageObjectStream>,
 }
+
 impl Authentication {
     pub(in crate::auth) async fn reconcile_session_audit(
         &self,
@@ -99,6 +100,7 @@ impl Authentication {
         Ok(progress)
     }
 }
+
 impl AuthState {
     async fn cleanup_orphan_child(&self, path: &ObjectPath) -> Result<(), AuthError> {
         let (body, _) = self.store.get_with_etag_bounded(path, 64 * 1024).await?;
@@ -141,6 +143,7 @@ impl AuthState {
         // orphan is collectible only after checking retained marker evidence.
         self.delete_if_present(path).await
     }
+
     async fn ack_session_event(
         &self,
         path: &ObjectPath,
@@ -165,6 +168,7 @@ impl AuthState {
         }
         Err(AuthError::Busy)
     }
+
     async fn cleanup_session(&self, path: &ObjectPath) -> Result<(), AuthError> {
         let (mut marker, etag) = self.marker(path).await?;
         // Pending descriptors reserve migration inputs, not revoked children.

@@ -80,6 +80,7 @@ fn valid_digest(digest: &str) -> bool {
 }
 
 pub(crate) struct ReadPages;
+
 impl Read for ReadPages {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 3;
@@ -107,6 +108,7 @@ fn validate_batch(shard: u16, size: usize) -> Result<()> {
 }
 
 pub(crate) struct PutPages;
+
 impl Mutation for PutPages {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 2;
@@ -154,6 +156,7 @@ impl Mutation for PutPages {
 }
 
 pub(crate) struct SweepPages;
+
 impl Mutation for SweepPages {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 5;
@@ -204,6 +207,7 @@ impl Mutation for SweepPages {
 }
 
 pub(crate) struct ReadAudit;
+
 impl Read for ReadAudit {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 4;
@@ -216,6 +220,7 @@ impl Read for ReadAudit {
 }
 
 pub(crate) struct SealAudit;
+
 impl Mutation for SealAudit {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 4;

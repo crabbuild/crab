@@ -3,7 +3,6 @@ use std::path::Path;
 
 #[path = "../build/service_metadata.rs"]
 mod service_metadata;
-#[path = "build/ui_assets.rs"]
 mod ui_assets;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

@@ -7,6 +7,7 @@ pub(in crate::auth) struct Scan {
     objects: Option<crab_storage::StorageObjectStream>,
     pending: Option<ObjectPath>,
 }
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PreparationRecord {
@@ -14,6 +15,7 @@ pub(super) struct PreparationRecord {
     key_check: [u8; 32],
     pub(super) state: super::super::accounts::audit::Preparation,
 }
+
 #[derive(Debug, thiserror::Error)]
 #[error("credential preparation blocked ({reason}); family={family:?}; credential={id:?}")]
 pub(crate) struct Problem {
@@ -21,6 +23,7 @@ pub(crate) struct Problem {
     pub(crate) family: Family,
     pub(crate) id: Option<Uuid>,
 }
+
 fn blocked(reason: &'static str, family: Family, id: Option<Uuid>) -> AuthError {
     AuthError::CredentialPreparationIssue(Box::new(Problem { reason, family, id }))
 }
@@ -44,6 +47,7 @@ struct Legacy {
     scopes: Option<std::collections::BTreeSet<super::super::personal_tokens::Scope>>,
     scope: Option<super::super::s3_keys::Scope>,
 }
+
 impl Authentication {
     pub(super) fn credential_preparation_path(&self) -> ObjectPath {
         ObjectPath::from(format!(
@@ -51,6 +55,7 @@ impl Authentication {
             self.state.prefix
         ))
     }
+
     fn credential_key_check(&self) -> Result<[u8; 32], AuthError> {
         let key = self
             .credential_key
@@ -61,6 +66,7 @@ impl Authentication {
                 .as_bytes(),
         )
     }
+
     async fn credential_preparation_record(
         &self,
     ) -> Result<Option<(PreparationRecord, ETag)>, AuthError> {
@@ -89,6 +95,7 @@ impl Authentication {
             Err(error) => Err(error.into()),
         }
     }
+
     pub(crate) async fn credential_preparation(
         &self,
     ) -> Result<super::super::accounts::audit::Preparation, AuthError> {
@@ -97,6 +104,7 @@ impl Authentication {
             |(record, _)| record.state,
         ))
     }
+
     pub(in crate::auth) async fn require_credential_preparation(&self) -> Result<(), AuthError> {
         if self.credential_preparation().await? != super::super::accounts::audit::Preparation::Ready
         {
@@ -104,6 +112,7 @@ impl Authentication {
         }
         Ok(())
     }
+
     pub(crate) async fn prepare_credentials(
         &self,
     ) -> Result<super::super::accounts::audit::Preparation, AuthError> {
@@ -199,6 +208,7 @@ impl Authentication {
         result?;
         Ok(Preparation::Preparing)
     }
+
     async fn prepare_credential_material(
         &self,
         family: Family,
@@ -416,6 +426,7 @@ impl Authentication {
         self.state.store.update(path, material, checkpoint).await?;
         Ok(())
     }
+
     async fn prepare_credential_index(
         &self,
         family: Family,
@@ -469,6 +480,7 @@ impl Authentication {
         self.state.delete_if_present(path).await
     }
 }
+
 impl AuthState {
     pub(super) async fn ensure_index(
         &self,

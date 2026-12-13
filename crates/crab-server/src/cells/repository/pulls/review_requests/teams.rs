@@ -55,6 +55,7 @@ pub(crate) enum TeamOutcome {
 }
 
 pub(crate) struct SetTeamReviewRequest;
+
 impl Mutation for SetTeamReviewRequest {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 258;

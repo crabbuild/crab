@@ -8,6 +8,7 @@ struct Status {
     ready: bool,
     review: Vec<Review>,
 }
+
 #[derive(Deserialize)]
 struct Review {
     sealed: bool,

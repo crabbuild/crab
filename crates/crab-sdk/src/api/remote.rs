@@ -39,6 +39,7 @@ impl<'a> Remote<'a> {
     pub fn results(&self) -> crate::results::Results<'a> {
         crate::results::Results { owner: self.owner }
     }
+
     /// Inspect implemented operation families without I/O or refreshing state.
     #[must_use]
     pub fn capabilities(&self) -> &[Capability] {

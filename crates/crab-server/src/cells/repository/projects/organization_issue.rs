@@ -116,6 +116,7 @@ fn decide(
 }
 
 pub(crate) struct Fence;
+
 impl Mutation for Fence {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 393;
@@ -133,6 +134,7 @@ impl Mutation for Fence {
 }
 
 pub(crate) struct Publish;
+
 impl Mutation for Publish {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 392;

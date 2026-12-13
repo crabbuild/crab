@@ -5,22 +5,27 @@ struct Visibility {
     prior: Option<ObjectId>,
     members: HashSet<ObjectId>,
 }
+
 impl GraphSource for Visibility {
     fn trusted_kind(&mut self, oid: &ObjectId) -> std::result::Result<Option<Kind>, SourceError> {
         self.source.trusted_kind(oid)
     }
+
     fn read(&mut self, oid: &ObjectId) -> std::result::Result<Option<BaseObject>, SourceError> {
         self.source.read(oid)
     }
 }
+
 impl VisibilitySource for Visibility {
     fn prior_tip(&self) -> Option<ObjectId> {
         self.prior
     }
+
     fn in_prior_closure(&mut self, oid: &ObjectId) -> std::result::Result<bool, SourceError> {
         Ok(self.members.contains(oid))
     }
 }
+
 fn sorted(objects: impl IntoIterator<Item = ObjectId>) -> Vec<ObjectId> {
     objects
         .into_iter()

@@ -154,6 +154,7 @@ pub(crate) struct PublishedReleaseQuery {
 }
 
 pub(crate) struct PublishedReleases;
+
 impl Read for PublishedReleases {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 426;
@@ -176,6 +177,7 @@ impl Read for PublishedReleases {
 }
 
 pub(crate) struct ReleaseWatchers;
+
 impl Read for ReleaseWatchers {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 425;
@@ -229,6 +231,7 @@ pub(crate) struct AcknowledgeReleaseInput {
 }
 
 pub(crate) struct AcknowledgeRelease;
+
 impl Mutation for AcknowledgeRelease {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 425;

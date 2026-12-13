@@ -447,6 +447,7 @@ impl Close {
         .fetch_all(conn)
         .await?)
     }
+
     async fn bind_issued(
         &self,
         conn: &mut sqlx_postgres::PgConnection,

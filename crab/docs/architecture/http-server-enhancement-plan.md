@@ -230,10 +230,10 @@ until its corrected CI passes.
   history scans; report graph/tree construction work separately.
 
 Owners: `crates/crab-write/src/generation/browse.rs`,
-`crates/crab-write/src/generation.rs`,
+`crates/crab-write/src/generation/mod.rs`,
 `crates/crab-remote-git/src/repository.rs`, `src/commit_graph.rs` in that crate,
 and `crates/crab-remote/src/browse_indexes.rs`.
-Existing proof: `crates/crab-remote/tests/checkpoint.rs`,
+Existing proof: `crates/crab-remote/tests/checkpoint/main.rs`,
 `crates/crab-remote-git/tests/remote_repository.rs`,
 `crates/crab-write/tests/generation.rs`.
 
@@ -288,8 +288,8 @@ partial-state latency and mixed-load gates are still open.
 
 Owners: `crates/crab-metadata/src/capsule_protocol/browse.rs`,
 `crates/crab-remote/src/browse_indexes.rs`,
-`crates/crab-read/src/capsule_protocol.rs`,
-`crates/crab-server/src/repository/projection/mod.rs`, `src/maintenance_tests.rs` in that
+`crates/crab-read/src/capsule_protocol/mod.rs`,
+`crates/crab-server/src/repository/projection.rs`, `src/maintenance_tests.rs` in that
 crate, and all consumers found by searching `BrowseIndexes` and its layout key.
 
 Exit: hold path-state completion blocked; graph-backed historical reads still
@@ -462,9 +462,9 @@ and recovery, without qualifying incremental or bulk push latency.
   workers, client disconnect, failed upload and process restart inventory. A
   worker must drain before its directory/reservation or transfer permit releases.
 
-Owners: `crates/crab-server/src/local_disk/mod.rs`, `src/receive.rs`,
-`src/receive/publish.rs`, `crates/crab-remote/src/prepare.rs`,
-`crates/crab-git/src/incoming_pack.rs`, `src/incoming_pack/prepared.rs` in that
+Owners: `crates/crab-server/src/local_disk.rs`, `src/receive/mod.rs`,
+`src/receive/publish.rs`, `crates/crab-remote/src/prepare/mod.rs`,
+`crates/crab-git/src/incoming_pack/mod.rs`, `src/incoming_pack/prepared.rs` in that
 crate. Extend `local_disk` tests, `receive_tests.rs`, `receive_fault_tests.rs`
 and the native pack oracle.
 
@@ -530,10 +530,10 @@ normal release and measured receive run remain required.
   comparison. Repeat disconnect and abrupt-crash phases before ref CAS, after
   durable dependencies, and after ref publication with response loss.
 
-Owners: `crates/crab-git/src/incoming_pack.rs`,
-`src/incoming_pack/prepared.rs`, `src/receive_plan.rs`,
+Owners: `crates/crab-git/src/incoming_pack/mod.rs`,
+`src/incoming_pack/prepared.rs`, `src/receive_plan/mod.rs`,
 `src/receive_plan/visibility.rs` in that crate,
-`crates/crab-remote/src/prepare.rs`, and HTTP receive orchestration.
+`crates/crab-remote/src/prepare/mod.rs`, and HTTP receive orchestration.
 
 Dependency contracts: [Git pack format](https://git-scm.com/docs/gitformat-pack)
 permits compressed delta entries;

@@ -162,6 +162,7 @@ pub(crate) enum ReserveOutcome {
 }
 
 pub(crate) struct Reserve;
+
 impl Mutation for Reserve {
     const CLASS: &'static str = repository::CLASS;
     const ID: u32 = 330;
@@ -223,6 +224,7 @@ impl Mutation for Reserve {
 }
 
 pub(crate) struct Finish;
+
 impl Mutation for Finish {
     const CLASS: &'static str = repository::CLASS;
     const ID: u32 = 331;
@@ -276,6 +278,7 @@ pub(crate) struct ReadInput {
 }
 
 pub(crate) struct Get;
+
 impl Read for Get {
     const CLASS: &'static str = repository::CLASS;
     const ID: u32 = 332;
@@ -310,6 +313,7 @@ impl Read for Get {
 }
 
 pub(crate) struct Expire;
+
 impl Mutation for Expire {
     const CLASS: &'static str = repository::CLASS;
     const ID: u32 = 333;
@@ -346,6 +350,7 @@ impl Mutation for Expire {
 }
 
 pub(crate) struct Collect;
+
 impl Mutation for Collect {
     const CLASS: &'static str = repository::CLASS;
     const ID: u32 = 334;
@@ -369,6 +374,7 @@ impl Mutation for Collect {
 }
 
 pub(crate) struct Due;
+
 impl Read for Due {
     const CLASS: &'static str = repository::CLASS;
     const ID: u32 = 335;

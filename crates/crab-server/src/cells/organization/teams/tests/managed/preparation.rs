@@ -1,10 +1,13 @@
 use super::*;
+
 pub(in crate::cells::organization) struct WithoutSources;
+
 impl Mutation for WithoutSources {
     const CLASS: &'static str = crate::cells::organization::CLASS;
     const ID: u32 = 65_503;
     type Input = Key;
     type Output = (Uuid, Uuid);
+
     fn execute(context: &mut Transaction<'_>, input: Key) -> Result<MutationResult<Self::Output>> {
         let binding = sync::binding(context, input.team)?.unwrap();
         context.put_document(&format!("organization/v1/team-groups/{}", input.team), &serde_json::json!({
@@ -21,17 +24,21 @@ impl Mutation for WithoutSources {
         Ok(MutationResult::Success((binding.group, binding.generation)))
     }
 }
+
 pub(in crate::cells::organization) struct FailedSourceStep;
+
 impl Mutation for FailedSourceStep {
     const CLASS: &'static str = crate::cells::organization::CLASS;
     const ID: u32 = 65_504;
     type Input = crate::cells::organization::membership::PrepareInput;
     type Output = ();
+
     fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<MutationResult<()>> {
         crate::cells::organization::membership::Prepare::execute(context, input)?;
         Err(Error::Invalid("source preparation interrupted"))
     }
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn preparation_preserves_manual_epochs_human_holds_and_deleted_binding_generation() {
     use crate::cells::organization::membership::{

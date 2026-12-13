@@ -6,6 +6,7 @@ pub(in crate::auth) struct Scan {
     family: usize,
     objects: Option<crab_storage::StorageObjectStream>,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OldParent {
@@ -18,6 +19,7 @@ struct OldParent {
     expires_at: u64,
     git_tokens: Vec<Key>,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OldMarker {
@@ -28,6 +30,7 @@ struct OldMarker {
     expires_at: u64,
     git_tokens: Vec<Key>,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OldChild {
@@ -41,6 +44,7 @@ struct OldChild {
     close_related_issues: bool,
     expires_at: u64,
 }
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Admission {
@@ -48,6 +52,7 @@ pub(super) struct Admission {
     parent: StoredSession,
     children: Vec<PreparedChild>,
 }
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PreparedChild {
@@ -55,6 +60,7 @@ struct PreparedChild {
     original: [u8; 32],
     child: StoredGitToken,
 }
+
 impl Admission {
     pub(super) fn validate(&self, marker: &IdentitySessionMarker) -> Result<(), AuthError> {
         if self.parent.format != 2
@@ -86,6 +92,7 @@ impl Admission {
         Ok(())
     }
 }
+
 impl Authentication {
     pub(in crate::auth) async fn prepare_session_audit(
         &self,
@@ -172,6 +179,7 @@ impl Authentication {
         Ok(Preparation::Preparing)
     }
 }
+
 impl AuthState {
     async fn prepare_marker(&self, path: &ObjectPath) -> Result<(), AuthError> {
         let (body, etag) = self
@@ -326,6 +334,7 @@ impl AuthState {
         let etag = self.store.update(path, marker.bytes()?, etag).await?;
         self.finish_prepared_marker(path, marker, etag).await
     }
+
     async fn finish_prepared_marker(
         &self,
         path: &ObjectPath,
@@ -370,6 +379,7 @@ impl AuthState {
         self.store.update(path, marker.bytes()?, etag).await?;
         Ok(())
     }
+
     async fn replace_prepared_static(
         &self,
         path: &ObjectPath,
@@ -390,6 +400,7 @@ impl AuthState {
         self.store.update(path, next, etag).await?;
         Ok(())
     }
+
     async fn prepare_orphan_static(
         &self,
         path: &ObjectPath,
@@ -472,6 +483,7 @@ impl AuthState {
         self.store.update(path, next, etag).await?;
         Ok(())
     }
+
     async fn prepare_logout_replay(&self, path: &ObjectPath) -> Result<(), AuthError> {
         use super::super::backchannel_logout::{Replay, ReplayPhase};
         let (body, etag) = self.store.get_with_etag_bounded(path, 64 * 1024).await?;

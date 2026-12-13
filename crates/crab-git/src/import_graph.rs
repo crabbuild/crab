@@ -341,4 +341,5 @@ fn violation_error(oid: ObjectId, violation: crate::object_check::Violation) -> 
 }
 
 #[cfg(test)]
+#[path = "import_graph_tests.rs"]
 mod tests;

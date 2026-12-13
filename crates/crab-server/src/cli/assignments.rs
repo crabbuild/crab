@@ -25,6 +25,7 @@ fn key(record: &Value) -> Result<(u8, u64)> {
         ))?;
     Ok((kind, number))
 }
+
 fn line(reader: &mut dyn BufRead) -> Result<Option<Value>> {
     loop {
         let mut line = String::new();
@@ -42,6 +43,7 @@ fn line(reader: &mut dyn BufRead) -> Result<Option<Value>> {
         }
     }
 }
+
 async fn post(config: &Config, path: &str, input: &Value) -> Result<Value> {
     management_request(config, reqwest::Method::POST, path, Some(input))
         .await?
@@ -49,6 +51,7 @@ async fn post(config: &Config, path: &str, input: &Value) -> Result<Value> {
         .await
         .map_err(|source| Error::Healthcheck { source })
 }
+
 pub(super) async fn inventory(config: &Config, owner: &str, name: &str) -> Result<()> {
     let path = format!("/internal/repositories/{owner}/{name}/assignments/inventory");
     let mut after = Value::Null;
@@ -71,6 +74,7 @@ pub(super) async fn inventory(config: &Config, owner: &str, name: &str) -> Resul
             .clone();
     }
 }
+
 pub(super) async fn migrate(
     config: &Config,
     owner: &str,

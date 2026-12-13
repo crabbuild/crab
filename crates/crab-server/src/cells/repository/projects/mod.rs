@@ -45,6 +45,7 @@ pub(crate) enum Layout {
     Board,
     Roadmap,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct View {
@@ -65,6 +66,7 @@ pub(crate) struct View {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     column_limits: ColumnLimits,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum FieldKind {
@@ -73,6 +75,7 @@ pub(crate) enum FieldKind {
     Date,
     Select { options: Vec<String> },
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Field {
@@ -80,6 +83,7 @@ pub(crate) struct Field {
     pub name: String,
     pub definition: FieldKind,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Definition {
@@ -91,6 +95,7 @@ pub(crate) struct Definition {
     pub views: Vec<View>,
     pub is_template: bool,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Project {
@@ -101,6 +106,7 @@ pub(crate) struct Project {
     pub created_at: u64,
     pub updated_at: u64,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Item {
@@ -114,11 +120,13 @@ pub(crate) struct Item {
     pub end: Option<String>,
     pub values: BTreeMap<Uuid, String>,
 }
+
 fn text_valid(value: &str, limit: usize, required: bool) -> bool {
     (!required || !value.is_empty() && value.trim() == value)
         && value.chars().count() <= limit
         && !value.chars().any(char::is_control)
 }
+
 pub(crate) fn date_valid(value: &str) -> bool {
     value.len() == 10
         && time::format_description::parse("[year]-[month]-[day]")
@@ -126,12 +134,14 @@ pub(crate) fn date_valid(value: &str) -> bool {
             .and_then(|format| time::Date::parse(value, &format).ok())
             .is_some()
 }
+
 fn names_valid(names: &[String], maximum: usize) -> bool {
     !names.is_empty()
         && names.len() <= maximum
         && names.iter().all(|s| text_valid(s, 60, true))
         && names.iter().collect::<BTreeSet<_>>().len() == names.len()
 }
+
 impl Definition {
     pub(crate) fn reorder_views(&mut self, order: &[Uuid]) -> bool {
         if self.views.len() != order.len() {
@@ -219,6 +229,7 @@ impl Definition {
             })
     }
 }
+
 impl Item {
     pub(crate) fn valid(&self, definition: &Definition) -> bool {
         serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= 24 * 1024)
@@ -255,9 +266,11 @@ impl Item {
             })
     }
 }
+
 fn id(value: Uuid) -> SqlValue {
     SqlValue::Text(value.to_string())
 }
+
 fn load(context: &Transaction<'_>, project: Uuid) -> Result<Option<Project>> {
     let rows = context.query(
         "SELECT data FROM repository_projects WHERE id=?",
@@ -279,10 +292,12 @@ fn load(context: &Transaction<'_>, project: Uuid) -> Result<Option<Project>> {
         })
         .transpose()
 }
+
 fn save(context: &Transaction<'_>, project: &Project) -> Result<()> {
     context.query("INSERT INTO repository_projects(id,archived,is_template,data) VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET archived=excluded.archived,is_template=excluded.is_template,data=excluded.data", &[id(project.id),SqlValue::Integer(i64::from(project.archived)),SqlValue::Integer(i64::from(project.definition.is_template)),SqlValue::Text(serde_json::to_string(project)?)])?;
     Ok(())
 }
+
 fn item(context: &Transaction<'_>, project: Uuid, item: Uuid) -> Result<Option<Item>> {
     let rows = context.query(
         "SELECT data FROM repository_project_items WHERE project=? AND id=?",
@@ -293,12 +308,14 @@ fn item(context: &Transaction<'_>, project: Uuid, item: Uuid) -> Result<Option<I
         .map(|row| Ok(serde_json::from_str(&result_text(row, 0)?)?))
         .transpose()
 }
+
 fn kind(subject: Subject) -> i64 {
     match subject.kind {
         SubjectKind::Issue => 0,
         SubjectKind::Pull => 1,
     }
 }
+
 fn target(subject: Subject) -> Target {
     match subject.kind {
         SubjectKind::Issue => Target::Issue {

@@ -33,7 +33,7 @@ CrabBuild/
 └── .codex/            Repository-local Codex skills
 ```
 
-Cargo workspace: 26 members — 24 crates under `crates/`, `crab`, and
+Cargo workspace: 27 members — 25 crates under `crates/`, `crab`, and
 `packages/desktop/agent`.
 `crates/crab-sdk` is an unpublished SDK under construction; its delivery gates
 live in `crab/docs/architecture/crab-sdk.md`. The desktop application lives under `packages/desktop/`; its Rust sidecar
@@ -185,9 +185,38 @@ npm run check:links        # docs/link validation
 
 `Cross.toml` at workspace root. Targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-gnu`. Linux targets need `libfuse3-dev`.
 
+## Rust quality and module layout
+
+Organize modules by responsibility. Keep implementation details private and public APIs small. Split code when responsibilities diverge. Avoid catch-all helpers and line-count targets.
+
+| Module | Layout |
+| --- | --- |
+| Leaf | `feature.rs` with small unit tests inline |
+| Leaf with substantial tests | `feature.rs` and sibling `feature_tests.rs` |
+| Component with production submodules | `feature/mod.rs` and named child modules |
+
+Never pair `feature.rs` with a `feature/` directory containing Rust files, even if it contains only tests. Run `cargo check-layout` to catch these conflicts and `src/` components without production children. It includes untracked, non-ignored sources.
+
+Declare a sibling test suite as a private child of its leaf.
+
+```rust
+#[cfg(test)]
+#[path = "feature_tests.rs"]
+mod tests;
+```
+
+Components can keep unit tests in `feature/tests.rs` or `feature/tests/mod.rs`. Put public API integration tests in the crate's `tests/` directory. Use `tests/feature/main.rs` for a multi-file integration target.
+
+- Prefer domain types, clear ownership and the narrowest useful visibility.
+- Validate untrusted input. Return recoverable errors with context. Avoid input-triggered panics and silent success defaults.
+- Keep synchronous locks short and release guards before `.await`. Run blocking I/O in the owning execution domain.
+- Introduce abstractions for real contracts or reuse. Document public behavior and non-obvious invariants. Explain unsafe blocks with `SAFETY:` comments.
+- Preserve public APIs, conditional compilation, embedded-file paths and source links when moving code.
+- Run `cargo format` before committing for rustfmt and declaration spacing. Use `cargo format --check` to verify without writing.
+
 ## Code — Rust
 
-- Rust 2024 edition, strict. `cargo fmt` before every commit.
+- Rust 2024 edition, strict.
 - **No `unwrap()` / `expect()` / `panic!` outside tests** — a panic in filter-process or FUSE corrupts the worktree.
 - No `todo!()` / `unimplemented!()` on merged paths.
 - Every `TODO` links to an issue: `// TODO(#123): reason`.
@@ -236,7 +265,6 @@ npm run check:links        # docs/link validation
 - Lean code is a goal. No internal shims, aliases, legacy names, broad fallbacks, or defensive branches just to reduce diff or handle unrealistic edge cases.
 - Inline comments: preserve reviewer context at the code site. Required for non-obvious cross-path invariants, lifecycle ordering, ownership boundaries, cleanup/release coupling, fallback behavior, and intentional caller differences.
 - Comment shape: 1-3 short lines; state why the branch/helper exists, what contract it protects, and the bad outcome if removed. No syntax narration, PR/user-specific lore, or obvious mechanics.
-- Split files around ~700 LOC when clarity/testability improves.
 
 ## Tests
 

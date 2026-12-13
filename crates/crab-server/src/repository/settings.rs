@@ -531,6 +531,7 @@ impl<'a> MatchingRulesets<'a> {
             )
     }
 }
+
 #[derive(Serialize)]
 pub(crate) struct BypassOption {
     pub id: RulesetId,

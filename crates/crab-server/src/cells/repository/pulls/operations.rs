@@ -24,6 +24,7 @@ impl Mutation for CreatePull {
 }
 
 pub(crate) struct CreatePullWithLinks;
+
 impl Mutation for CreatePullWithLinks {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 475;
@@ -449,11 +450,13 @@ impl Read for GetPullSubmission {
 }
 
 pub(crate) struct ListPulls;
+
 impl Read for ListPulls {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 17;
     type Input = SearchInput;
     type Output = search::index::Page<PullSummary>;
+
     fn execute(
         context: &mut Transaction<'_>,
         input: Self::Input,

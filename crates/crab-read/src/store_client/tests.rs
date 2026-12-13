@@ -905,6 +905,7 @@ impl ReadMetrics for Metrics {
     fn shard_hint_hit(&self) {
         self.hits.fetch_add(1, Relaxed);
     }
+
     fn shard_hint_miss(&self) {
         self.misses.fetch_add(1, Relaxed);
     }
@@ -919,6 +920,7 @@ impl URLProvider for FixedURL {
     async fn retrieve_url(&self) -> ClientResult<(String, Vec<HttpRange>)> {
         Ok((self.url.clone(), vec![]))
     }
+
     async fn refresh_url(&self) -> ClientResult<()> {
         Ok(())
     }

@@ -1,28 +1,34 @@
 use super::*;
 
 pub(in crate::cells::organization) struct WithoutTeams;
+
 impl Mutation for WithoutTeams {
     const CLASS: &'static str = crate::cells::organization::CLASS;
     const ID: u32 = 65_500;
     type Input = Caller;
     type Output = ();
+
     fn execute(context: &mut Transaction<'_>, _: Caller) -> Result<MutationResult<()>> {
         context.install_schema("DROP TABLE organization_team_hierarchy_requests; DROP TABLE organization_team_members; DROP TABLE organization_team_submissions; DROP TABLE organization_teams; DROP TABLE organization_team_settings; DROP TABLE organization_membership_epochs;")?;
         context.delete_document("organization/teams/v1/state")?;
         Ok(MutationResult::Success(()))
     }
 }
+
 pub(in crate::cells::organization) struct FailedStep;
+
 impl Mutation for FailedStep {
     const CLASS: &'static str = crate::cells::organization::CLASS;
     const ID: u32 = 65_501;
     type Input = PrepareInput;
     type Output = ();
+
     fn execute(context: &mut Transaction<'_>, input: PrepareInput) -> Result<MutationResult<()>> {
         Prepare::execute(context, input)?;
         Err(Error::Invalid("preparation interrupted"))
     }
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn explicit_preparation_is_bounded_atomic_and_preserves_membership_versions() {
     let f = fixture().await;

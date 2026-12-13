@@ -193,4 +193,5 @@ async fn write(
 }
 
 #[cfg(test)]
+#[path = "repository_visibility_tests.rs"]
 mod tests;

@@ -11,32 +11,32 @@ Owns Git discovery, refs, pointers, packs, and bounded protocol mechanics. Trans
 
 1. `crates/crab-git/src/lib.rs` — public mechanics and optional facade.
 2. `crates/crab-git/src/discover.rs` — `discover_git_dir_from / resolve_common_dir`: Git directory and common-directory discovery.
-3. `crates/crab-git/src/receive_plan.rs` — `validate / GraphSource`: ref comparisons and graph validation.
+3. `crates/crab-git/src/receive_plan/mod.rs` — `validate / GraphSource`: ref comparisons and graph validation.
 4. `crates/crab-git/src/pack.rs` — `verify_pack_sha1 / install_pack_file_from_path`: pack/index integrity and installation.
 5. `crates/crab-git/src/refname.rs` — `validate_push_refname / validate_ref_namespace`: individual names versus final namespace validation.
 
 Trace one path: `crates/crab-server/src/git/receive/validate.rs` → `validate` in
-`crates/crab-git/src/receive_plan.rs` → `validate_ref_namespace` in
+`crates/crab-git/src/receive_plan/mod.rs` → `validate_ref_namespace` in
 `crates/crab-git/src/refname.rs`. Publication remains above this chain.
 
 ## Common changes
 
 | Task | Start here | Also inspect |
 | --- | --- | --- |
-| Native receive validation | `crates/crab-git/src/receive_plan.rs` | `crates/crab-server/src/git/receive/validate.rs` |
-| Pack decoding | `crates/crab-git/src/incoming_pack.rs`, `crates/crab-git/src/delta.rs` | `crates/crab-remote-git/src/reader.rs` |
+| Native receive validation | `crates/crab-git/src/receive_plan/mod.rs` | `crates/crab-server/src/git/receive/validate.rs` |
+| Pack decoding | `crates/crab-git/src/incoming_pack/mod.rs`, `crates/crab-git/src/delta.rs` | `crates/crab-remote-git/src/reader/mod.rs` |
 | Streaming pack construction | `crates/crab-git/src/pack_writer.rs` | `crates/crab-server/src/git/receive/mod.rs` |
 | Pointer classification | `crates/crab-git/src/pointer_detect.rs` | `crates/crab-types/src/pointer.rs` |
-| Diskless import | `crates/crab-git/src/pack_stream.rs`, `crates/crab-git/src/import_graph.rs` | `crates/crab-git/src/fetch_wire.rs`, `crates/crab-server/src/git_import/native.rs` |
+| Diskless import | `crates/crab-git/src/pack_stream/mod.rs`, `crates/crab-git/src/import_graph.rs` | `crates/crab-git/src/fetch_wire.rs`, `crates/crab-server/src/git_import/native/mod.rs` |
 
 ## Invariants
 
 - Validate the final ref namespace after edits; validate individual names separately. A parent ref cannot coexist with its slash-delimited descendants.
   Source: `crates/crab-git/src/refname.rs`.
 - A receive plan is not publication authority: callers supply policy, verify pointer dependencies, and recheck the captured base under writer leases.
-  Source: `crates/crab-git/src/receive_plan.rs`.
+  Source: `crates/crab-git/src/receive_plan/mod.rs`.
 - Import, receive and the CLI push share one object rule set; change it only in `object_check`, or one publisher accepts objects another rejects. Pack installation verifies identities only; Git's own fsck severities differ from these rules.
-  Sources: `crates/crab-git/src/object_check.rs`, `crates/crab-git/src/import_graph.rs`, `crates/crab-git/src/receive_plan.rs` (`check_object`).
+  Sources: `crates/crab-git/src/object_check.rs`, `crates/crab-git/src/import_graph.rs`, `crates/crab-git/src/receive_plan/mod.rs` (`check_object`).
 - Read `GIT_DIR` with `var_os`; an explicit OS path must not disappear because
   it is non-Unicode. Check the feature-gated CLI config resolver sibling too.
   Sources: `crates/crab-git/src/discover.rs`, `crab/src/core/config_resolver.rs`.
@@ -57,7 +57,7 @@ Trace one path: `crates/crab-server/src/git/receive/validate.rs` → `validate` 
   callers discard failed output and drain their process workers before cleanup.
   SHA-1 uses the same hardware-accelerated collision detector as generated
   objects, preserving Gitoxide's collision error and unmodified digest.
-  Source: `crates/crab-git/src/batch.rs`.
+  Source: `crates/crab-git/src/batch/mod.rs`.
 - Loose-object copies stream zlib input through the same body verifier without
   mapping the compressed object. Require the declared header, size, Git checksum,
   zlib StreamEnd and physical EOF. Alternates preserve native Git path bytes,
@@ -69,13 +69,13 @@ Trace one path: `crates/crab-server/src/git/receive/validate.rs` → `validate` 
   avoid whole-object RAM and recursive stack/descriptor growth. Reference bases
   prefer their source pack. Final target checksums authorize delivery; callers
   supply scratch policy and retain joined I/O through cancellation.
-  Sources: `batch/packed.rs`, `batch/pack_index.rs`, `delta::copy`.
+  Sources: `batch/packed/mod.rs`, `batch/packed/index.rs`, `delta::copy`.
 - Captured local Git ranges retain admitted anonymous bytes with block proofs
   authenticated by the complete Git checksum. Origin metadata may invalidate
   reuse but never authorize returned bytes. Callers own idle eviction, shared
   operational disk admission and draining before close. Storage decline uses
   the same complete physical verifier; source corruption must remain visible.
-  Sources: `batch/capture.rs`; desktop `content/git_capture.rs`.
+  Sources: `batch/capture/mod.rs`; desktop `content/git_capture.rs`.
 - Built-in checkout streams linear EOL conversion through the raw EOF verifier.
   Ident and auto text classification use authenticated capture windows; long
   ident candidates replay owned seekable input instead of growing a token buffer.
@@ -100,9 +100,9 @@ Checkout may refresh advisory stats while preserving staged IDs/modes/siblings.
 before joining pipes on errors; Unix exit polling retains the leader until the
 group signal. CLI cancellation/grace policy stays in `crab/src/git/process.rs`;
 desktop owns its finite output/deadline policy in
-`packages/desktop/agent/src/repository/content/command.rs`.
+`packages/desktop/agent/src/repository/content/command/mod.rs`.
 
-Read inline discovery/ref tests and `crates/crab-git/src/receive_plan/tests.rs`; pack quarantine regressions live in `crates/crab-git/src/incoming_pack/tests.rs`.
+Read discovery/ref tests and `crates/crab-git/src/receive_plan/tests/mod.rs`; pack quarantine regressions live in `crates/crab-git/src/incoming_pack/tests.rs`.
 
 Delta instruction validation and reconstruction share a private walker. Run
 `cargo test -p crab-git --locked --lib delta::tests` with the external target

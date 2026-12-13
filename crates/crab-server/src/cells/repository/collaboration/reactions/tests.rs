@@ -11,6 +11,7 @@ fn actor(subject: &str) -> RepositoryAuthor {
         name: subject.into(),
     }
 }
+
 fn identity() -> MutationIdentity {
     let now = crate::cells::unix_now_ms().unwrap();
     MutationIdentity {
@@ -19,6 +20,7 @@ fn identity() -> MutationIdentity {
         expires_at_ms: now + 60_000,
     }
 }
+
 fn cell(server: &crate::server::Server) -> RepositoryCell {
     server
         .cells()
@@ -26,6 +28,7 @@ fn cell(server: &crate::server::Server) -> RepositoryCell {
         .repository(server.repositories.values()[0].id)
         .unwrap()
 }
+
 async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output {
     cell.client
         .command::<M>(&cell.target, identity(), input)
@@ -33,6 +36,7 @@ async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output
         .unwrap()
         .output
 }
+
 async fn create_issue(cell: &RepositoryCell) {
     let result = write::<CreateIssue>(
         cell,
@@ -47,6 +51,7 @@ async fn create_issue(cell: &RepositoryCell) {
     .await;
     assert!(matches!(result, CreateIssueOutcome::Created(_)));
 }
+
 fn selection(target: Target, kind: Kind, subject: &str, active: bool) -> Selection {
     Selection {
         target,
@@ -55,12 +60,14 @@ fn selection(target: Target, kind: Kind, subject: &str, active: bool) -> Selecti
         actor: actor(subject),
     }
 }
+
 fn applied(value: Outcome) -> Summary {
     let Outcome::Applied(value) = value else {
         panic!("reaction was not applied")
     };
     value
 }
+
 fn group(summary: &Summary, kind: Kind) -> &Group {
     summary.groups.get(&kind).unwrap()
 }

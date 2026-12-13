@@ -1,6 +1,7 @@
 use super::*;
 use crate::cells::planning::{self as ledger, bulk};
 use crate::cells::repository::issues::issue_type;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Command {
@@ -71,6 +72,7 @@ pub(crate) enum Command {
         order_token: String,
     },
 }
+
 impl Command {
     pub(crate) fn is_hierarchy(&self) -> bool {
         matches!(
@@ -83,6 +85,7 @@ impl Command {
         can_write || (can_triage && self.is_hierarchy())
     }
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
@@ -96,6 +99,7 @@ pub(crate) struct Request {
     pub command: Command,
     pub cancel: bool,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Outcome {
@@ -114,23 +118,28 @@ pub(crate) enum Outcome {
     },
     RequestConflict,
 }
+
 fn rejected(reason: &str) -> MutationResult<Outcome> {
     MutationResult::Rejected(Outcome::Rejected {
         reason: reason.into(),
     })
 }
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
     digest: String,
     outcome: Outcome,
 }
+
 pub(crate) struct Change;
+
 impl Mutation for Change {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 391;
     type Input = Request;
     type Output = Outcome;
+
     fn execute(context: &mut Transaction<'_>, input: Request) -> Result<MutationResult<Outcome>> {
         preparation::ensure_ready(context)?;
         validate_author(&input.actor)?;
@@ -226,6 +235,7 @@ fn new_project(
         version: 1,
     }))
 }
+
 fn apply(
     context: &mut Transaction<'_>,
     input: &Request,

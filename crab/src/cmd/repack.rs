@@ -63,6 +63,7 @@ pub struct RepackSummary {
     /// Wall-clock duration in milliseconds.
     pub elapsed_ms: u64,
 }
+
 /// Checkpoint a repository using an already authenticated protocol-v2 root.
 pub async fn run_repack_from_root(
     store: &Store,

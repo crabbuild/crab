@@ -132,6 +132,7 @@ async fn set_repository_organization(
         .map_err(|source| Error::RepositorySetup(Box::new(source)))?;
     Ok(Json(record))
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
@@ -142,6 +143,7 @@ struct Input {
     #[serde(default)]
     description: String,
 }
+
 async fn bootstrap(
     State(server): State<Arc<Server>>,
     Path(id): Path<Uuid>,
@@ -292,6 +294,7 @@ async fn team_state(
     )?;
     Ok(Json(state))
 }
+
 async fn prepare_teams(
     State(server): State<Arc<Server>>,
     Path(id): Path<Uuid>,
@@ -317,6 +320,7 @@ async fn membership_state(
             .await?,
     ))
 }
+
 async fn prepare_membership(
     State(server): State<Arc<Server>>,
     Path(id): Path<Uuid>,

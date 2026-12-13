@@ -69,6 +69,7 @@ fn account(context: &mut Transaction<'_>, identity: IdentityKey) -> Result<Optio
 }
 
 pub(crate) struct ListSavedReplies;
+
 impl Read for ListSavedReplies {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 15;
@@ -99,6 +100,7 @@ pub(crate) enum PutOutcome {
 }
 
 pub(crate) struct PutSavedReply;
+
 impl Mutation for PutSavedReply {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 16;
@@ -179,6 +181,7 @@ pub(crate) enum DeleteOutcome {
 }
 
 pub(crate) struct DeleteSavedReply;
+
 impl Mutation for DeleteSavedReply {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 17;

@@ -36,14 +36,14 @@ also apply.
   mapping, and admission ownership.
 - `src/content.rs` — upload spools, checksum validation, LFS/Xet content reads,
   and bounded streaming.
-- `src/mutation.rs` — path-local tree rewrites, ref leases, visibility evidence,
+- `src/mutation/mod.rs` — path-local tree rewrites, ref leases, visibility evidence,
   and atomic publication.
 - `src/attributes.rs` — commit-bound S3 metadata, tags, checksums, and ETags.
 - `src/multipart.rs` — durable multipart state, distributed capacity,
   completion recovery, expiry, and cleanup.
 - `src/admission.rs` — bounded control, read, transfer, scratch, and same-ref
   queues.
-- `src/metrics.rs` and `src/metrics/` — bounded-label service, backend, cache,
+- `src/metrics/mod.rs` and `src/metrics/` — bounded-label service, backend, cache,
   and filesystem metrics.
 - `deploy/` — container, Compose, Helm/EKS, ECS, alerts, and operations assets.
 

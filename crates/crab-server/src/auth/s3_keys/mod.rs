@@ -92,8 +92,10 @@ pub(crate) struct S3KeySummary {
     expires_at: u64,
     expired: bool,
 }
+
 impl TryFrom<credentials::Summary> for S3KeySummary {
     type Error = AuthError;
+
     fn try_from(value: credentials::Summary) -> Result<Self, Self::Error> {
         let credentials::Scope::S3Key(scope) = value.scope else {
             return Err(AuthError::CredentialIntegrity);
@@ -108,6 +110,7 @@ impl TryFrom<credentials::Summary> for S3KeySummary {
         })
     }
 }
+
 /// An exact browser S3-key intent bound to its original sign-in.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -119,6 +122,7 @@ pub(crate) struct S3KeyCreateRequest {
     pub(crate) request_id: Uuid,
     pub(crate) expected_sign_in_id: Uuid,
 }
+
 impl S3KeyCreateRequest {
     fn input(&self) -> Result<Input, AuthError> {
         Input::new(
@@ -130,6 +134,7 @@ impl S3KeyCreateRequest {
         )
     }
 }
+
 /// The original invocation's one-time S3 secret result.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -138,6 +143,7 @@ pub(crate) struct CreatedS3Key {
     #[serde(flatten)]
     summary: S3KeySummary,
 }
+
 /// A one-time issue result or non-secret historical request status.
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -150,6 +156,7 @@ pub(crate) enum S3KeyCreation {
         request: AccountCredentialRequestStatus,
     },
 }
+
 /// A complete bounded S3-key inventory or explicit missing index.
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -166,9 +173,11 @@ pub(crate) enum S3KeyInventory {
         pending: Vec<S3KeySummary>,
     },
 }
+
 fn access_key_id(id: Uuid) -> String {
     format!("{ACCESS_KEY_PREFIX}{}", id.simple()).to_ascii_uppercase()
 }
+
 pub(crate) fn parse_access_key_id(value: &str) -> Option<Uuid> {
     let hex = value.strip_prefix(ACCESS_KEY_PREFIX)?;
     if hex.len() != 32 || hex.bytes().any(|byte| byte.is_ascii_lowercase()) {
@@ -176,6 +185,7 @@ pub(crate) fn parse_access_key_id(value: &str) -> Option<Uuid> {
     }
     Uuid::try_parse(hex).ok().filter(|id| !id.is_nil())
 }
+
 fn secret(derivation: &[u8; 32], id: Uuid, salt: &str) -> String {
     let mut hasher = blake3::Hasher::new_keyed(derivation);
     hasher.update(id.as_bytes());
@@ -184,6 +194,7 @@ fn secret(derivation: &[u8; 32], id: Uuid, salt: &str) -> String {
     hasher.finalize_xof().fill(&mut secret);
     secret.iter().map(|byte| format!("{byte:02x}")).collect()
 }
+
 impl Authentication {
     pub(crate) async fn s3_credential(
         &self,
@@ -219,6 +230,7 @@ impl Authentication {
         )))
     }
 }
+
 async fn key_manager<'a>(
     server: &'a Server,
     principal: &'a Principal,
@@ -228,6 +240,7 @@ async fn key_manager<'a>(
     }
     manager(server, principal).await
 }
+
 pub(super) fn routes() -> Router<Arc<Server>> {
     Router::new()
         .route("/api/s3-access-keys", get(list).post(create))
@@ -236,6 +249,7 @@ pub(super) fn routes() -> Router<Arc<Server>> {
         .route("/api/s3-access-keys/requests/cancel", post(cancel))
         .layer(DefaultBodyLimit::max(2048))
 }
+
 async fn list(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -266,6 +280,7 @@ async fn list(
     };
     Ok(Json(inventory))
 }
+
 async fn create(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -300,6 +315,7 @@ async fn create(
         }
     }
 }
+
 // Disabling the transport must not strand retained credential intent.
 // Recovery and revocation keep their verified account boundary without it.
 async fn status(
@@ -312,6 +328,7 @@ async fn status(
         auth.credential_status(&identity, &request.input()?).await?,
     ))
 }
+
 async fn cancel(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -323,6 +340,7 @@ async fn cancel(
             .await?,
     ))
 }
+
 async fn revoke(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -334,9 +352,11 @@ async fn revoke(
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn access_key_ids_round_trip_only_in_canonical_form() {
         for id in [
@@ -358,6 +378,7 @@ mod tests {
             }
         }
     }
+
     #[test]
     fn secrets_depend_on_the_server_key_and_the_salt() {
         let id = Uuid::now_v7();

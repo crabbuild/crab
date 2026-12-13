@@ -526,4 +526,5 @@ fn collect_lfs_pointers(
 }
 
 #[cfg(test)]
+#[path = "fetch_tests.rs"]
 mod tests;

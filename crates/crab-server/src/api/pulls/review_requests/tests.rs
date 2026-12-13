@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 const ROOT: &str = "/api/repos/team/private/pulls/1/review-requests";
 const REVIEWERS: &str = "/api/repos/team/private/pulls/1/reviewers";
+
 async fn seed(h: &Harness) {
     let cell = h
         .server
@@ -39,6 +40,7 @@ async fn seed(h: &Harness) {
         .await
         .unwrap();
 }
+
 async fn change(h: &Harness, cookie: &str, version: u64, change: Value) -> reqwest::Response {
     h.write(
         Method::PUT,

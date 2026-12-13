@@ -115,12 +115,12 @@ async fn example() -> Result<(), Box<dyn std::error::Error>> {
 | Change | Start here | Follow through |
 | --- | --- | --- |
 | Key or route classification | [key.rs](src/key.rs), [path_class.rs](src/path_class.rs) | [cache-store adapter](../crab-cache-store/src/lib.rs) |
-| Object fill or repair | [local_cache.rs](src/local_cache.rs) | [read-through tests](src/local_cache/tests/read_through.rs), [repair tests](src/local_cache/tests/read_repair.rs) |
-| Budget and eviction | [catalog.rs](src/catalog.rs) | [removal.rs](src/catalog/removal.rs) |
-| Unpublished fill recovery | [pending.rs](src/catalog/pending.rs) | [private_fs.rs](src/private_fs.rs) |
-| Disk cleanup | [clean.rs](src/clean.rs), [lifecycle.rs](src/lifecycle.rs) | [private_fs.rs](src/private_fs.rs) |
-| Health reporting | [health.rs](src/health.rs) | [health tests](src/health/tests.rs) |
-| Remote client | [cache_client.rs](src/cache_client.rs) | [service.rs](src/service.rs) |
+| Object fill or repair | [local_cache.rs](src/local_cache/mod.rs) | [read-through tests](src/local_cache/tests/read_through.rs), [repair tests](src/local_cache/tests/read_repair.rs) |
+| Budget and eviction | [catalog.rs](src/catalog/mod.rs) | [removal.rs](src/catalog/removal.rs) |
+| Unpublished fill recovery | [pending.rs](src/catalog/pending.rs) | [private_fs.rs](src/private_fs/mod.rs) |
+| Disk cleanup | [clean.rs](src/clean.rs), [lifecycle.rs](src/lifecycle.rs) | [private_fs.rs](src/private_fs/mod.rs) |
+| Health reporting | [health.rs](src/health.rs) | [health tests](src/health_tests.rs) |
+| Remote client | [cache_client.rs](src/cache_client/mod.rs) | [service.rs](src/service.rs) |
 
 ## Persistence and service contracts
 

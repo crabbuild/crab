@@ -37,11 +37,13 @@ struct RacingStore {
     validator: Validator,
     reads: AtomicUsize,
 }
+
 impl fmt::Display for RacingStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("lfs-racing-store")
     }
 }
+
 #[async_trait]
 impl ObjectStore for RacingStore {
     async fn put_opts(
@@ -52,6 +54,7 @@ impl ObjectStore for RacingStore {
     ) -> object_store::Result<PutResult> {
         self.inner.put_opts(path, payload, opts).await
     }
+
     async fn put_multipart_opts(
         &self,
         path: &Path,
@@ -59,6 +62,7 @@ impl ObjectStore for RacingStore {
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(path, opts).await
     }
+
     async fn get_opts(&self, path: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
         if *path == self.path
             && Some(opts.head) == self.replace_on_head
@@ -84,18 +88,22 @@ impl ObjectStore for RacingStore {
         }
         Ok(result)
     }
+
     fn delete_stream(
         &self,
         paths: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
         self.inner.delete_stream(paths)
     }
+
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         self.inner.list(prefix)
     }
+
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
+
     async fn copy_opts(
         &self,
         from: &Path,
@@ -105,6 +113,7 @@ impl ObjectStore for RacingStore {
         self.inner.copy_opts(from, to, opts).await
     }
 }
+
 fn fixture(
     replace_on_head: Option<bool>,
     validator: Validator,

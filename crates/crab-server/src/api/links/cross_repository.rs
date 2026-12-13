@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 #[cfg(test)]
+#[path = "cross_repository_tests.rs"]
 mod tests;
 
 type Key = (String, String, u64, Uuid, u64);

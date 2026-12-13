@@ -51,7 +51,7 @@ The implementation uses `CatalogDelta` sections for authenticated dependency
 metadata while leaving `FileData` and `FileRecipes` unused. Pointer payloads
 remain in canonical external xorbs and shards. The primary surfaces are
 `crates/crab-metadata/src/capsule_protocol/`,
-`crab/src/git/capsule_push.rs`, and the shared file-index lookup.
+`crab/src/git/capsule_push/mod.rs`, and the shared file-index lookup.
 
 Catalog sections now use the development `CRBPCP01` paged encoding rather than
 one JSON map. File/shard/xorb directories, reverse chunk placements and nested

@@ -289,11 +289,13 @@ impl Mutation for UpdatePullReview {
 }
 
 pub(crate) struct GetPullReview;
+
 impl Read for GetPullReview {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 20;
     type Input = PullChildKey;
     type Output = Option<PullReviewRecord>;
+
     fn execute(
         context: &mut Transaction<'_>,
         key: Self::Input,
@@ -301,12 +303,15 @@ impl Read for GetPullReview {
         load_review_query(context, key)
     }
 }
+
 pub(crate) struct ListPullReviews;
+
 impl Read for ListPullReviews {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 21;
     type Input = PullChildListInput;
     type Output = Option<PullReviewPage>;
+
     fn execute(
         context: &mut Transaction<'_>,
         input: Self::Input,
@@ -328,12 +333,15 @@ impl Read for ListPullReviews {
         Ok(Some(PullReviewPage { items, next }))
     }
 }
+
 pub(crate) struct GetPullReviewSubmission;
+
 impl Read for GetPullReviewSubmission {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 22;
     type Input = PullSubmissionKey;
     type Output = Option<PullReviewRecord>;
+
     fn execute(
         context: &mut Transaction<'_>,
         key: Self::Input,

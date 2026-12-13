@@ -575,7 +575,7 @@ async fn guided_selection_binds_provider_targets_to_the_owner_and_saves_only_fin
             }
         }
     };
-    deployments::tests::FIXTURE.scope(origin, verify).await;
+    deployments::FIXTURE.scope(origin, verify).await;
     let saved = entries(&h.server, org).await.unwrap();
     assert_eq!(saved.len(), cases_len * 2);
     assert_eq!(vault::list(&h.server, org).await.unwrap().len(), cases_len);

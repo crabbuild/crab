@@ -137,7 +137,7 @@ allocate the synthetic tree; operators opt in with
 See the related design notes for the full per-file table. The highlights relevant to this
 one-pager:
 
-- `cmd/hydrate.rs`, `cmd/dehydrate.rs`, `vfs/engine.rs` — worktree
+- `cmd/hydrate/mod.rs`, `cmd/dehydrate.rs`, `vfs/engine.rs` — worktree
   writes route through `gix_worktree_state::checkout` on the
   `gix-worktree` feature flag. Bespoke EOL / exec-bit / symlink /
   Windows-developer-mode handling moves to gitoxide; crab keeps the
@@ -164,7 +164,7 @@ one cycle after the flag flips, then delete.
 - Related design notes: `plans/designs/client-side-git-v2-partial-clone.md`
 - Shellout baseline: [`shellout-baseline.md`](shellout-baseline.md)
 - ODB adapter source: `crates/crab-git/src/odb_adapter.rs`
-- Streaming hydration path: `crates/crab-vfs/src/engine.rs`
+- Streaming hydration path: `crates/crab-vfs/src/engine/mod.rs`
   (`promote_pointer_streaming`, `promote_from_blob_cache`)
 
 ## Req 6 LOC projection
@@ -178,8 +178,8 @@ as of the worktree-adoption branch (per Task 7.11):
 | `crab/src/cmd/dehydrate.rs` | ~65 (`query_dirty_files` shellout + `use std::process::Command`) |
 | `crab/src/lfs/status.rs` | ~75 (`diff_index_head` / `diff_files` / `parse_diff_output` shellouts) |
 | **Subtotal from feature-gated cleanup** | **~180** |
-| `crab/src/cmd/hydrate.rs` routing (Task 7.2, queued) | projected ~200 |
-| `crates/crab-vfs/src/engine.rs` bespoke worktree handling (Task 7.3, queued) | projected ~250 |
+| `crab/src/cmd/hydrate/mod.rs` routing (Task 7.2, queued) | projected ~200 |
+| `crates/crab-vfs/src/engine/mod.rs` bespoke worktree handling (Task 7.3, queued) | projected ~250 |
 | **Projected total when tasks 7.2 + 7.3 land** | **≥ 600** |
 
 Task 25 (flag flip sweep) in the adoption spec performs the actual

@@ -20,7 +20,7 @@ durable, deduplicated objects on cloud storage.**
 ## Current publication contract
 
 `crab push` and the Git remote helper publish through
-`crab/src/git/capsule_push.rs`; pointer payload preparation lives in
+`crab/src/git/capsule_push/mod.rs`; pointer payload preparation lives in
 `crab/src/git/xet_publication.rs`. Physical Git object history determines pack
 contents, visibility and ancestry admission. Captured Capsule roots and exact
 dependency proofs authorize publication, using single-ref CAS or a multi-ref
@@ -420,7 +420,7 @@ not just the delta since the last push. For a repo with 100K files and
 deep history, this is O(commits × blobs) — the single largest latency
 contributor. See §10 for the incremental walk proposal.
 
-**Source:** `crates/crab-git/src/walk.rs` (`walk_reachable`),
+**Source:** `crates/crab-git/src/walk/mod.rs` (`walk_reachable`),
 `crab/src/git/push.rs` (`enumerate_pointers`)
 
 #### Step 2: Staging Lookup
@@ -822,7 +822,7 @@ legacy marker-less catalog follows the same one-time repair path. Readers
 never consult this maintenance index.
 
 **Source:** `crab/src/git/push.rs` (`upload_packs`, `compute_remote_objects`),
-`crab/src/git/pack.rs` (`generate_push_pack_files_with_exclusions`,
+`crab/src/git/pack/mod.rs` (`generate_push_pack_files_with_exclusions`,
 `generate_pack_files_from_object_ids`, `install_pack_file_locally_with_timeout`)
 
 #### Step 11: Build Manifest
@@ -2354,7 +2354,7 @@ its body, so cache-service dedup can verify the cached payload before
 returning it as known.
 
 **Source:** `crates/crab-cache-server/src/*`,
-`crates/crab-cache/src/cache_client.rs`,
+`crates/crab-cache/src/cache_client/mod.rs`,
 `crab/src/git/push.rs` (`classify_chunks`, `upload_shard_and_file_index`).
 
 ### 20.6 Retired Native Push Orchestrator
@@ -2395,7 +2395,7 @@ This table supersedes §13 with entries for capabilities described in
 
 | Component | File | Key Functions |
 |-----------|------|---------------|
-| Current Capsule publisher | `git/capsule_push.rs` | `run`, ref admission, physical Git preparation |
+| Current Capsule publisher | `git/capsule_push/mod.rs` | `run`, ref admission, physical Git preparation |
 | Current pointer payload publication | `git/xet_publication.rs` | `prepare_delta` |
 | Push-state persistence | `git/push_state.rs` | `PushState::load`, `set`, `save`, `last_pushed` |
 | Incremental walk | `git/incremental_walk.rs` | `walk_incremental`, `walk_tree_for_pointers` |

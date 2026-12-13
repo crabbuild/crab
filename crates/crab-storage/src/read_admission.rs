@@ -26,6 +26,7 @@ pub trait ReadAdmission: Send + Sync {
 
     /// Admit one backend GET, HEAD or listing invocation.
     async fn request(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
     /// Reserve the advertised response body length.
     async fn bytes(&self, bytes: u64) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -336,4 +337,5 @@ impl ObjectStore for AdmittedStore {
 }
 
 #[cfg(test)]
+#[path = "read_admission_tests.rs"]
 mod tests;

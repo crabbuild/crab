@@ -19,6 +19,7 @@ fn flow() -> Flow {
         expires_at: now_epoch().unwrap() + 60,
     }
 }
+
 fn flow_state(callback: &str) -> Key {
     let url = url::Url::parse(callback).unwrap();
     key(&url.query_pairs().find(|(k, _)| k == "state").unwrap().1)

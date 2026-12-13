@@ -250,7 +250,7 @@ fn cross_site_tracked_partition_is_consistent() {
         // The `AttrsReader::has_filter` path (used by `git/clean.rs` and
         // `git/filter_process.rs`) must agree with the
         // `TrackedClassifier::is_tracked` path (used by `cmd/add.rs`,
-        // `cmd/hydrate.rs`, `cmd/dehydrate.rs`, `cmd/status.rs`).
+        // `cmd/hydrate/mod.rs`, `cmd/dehydrate.rs`, `cmd/status.rs`).
         let via_reader = reader.has_filter(path, "crab");
         let via_classifier = classifier.is_tracked(path);
         assert_eq!(

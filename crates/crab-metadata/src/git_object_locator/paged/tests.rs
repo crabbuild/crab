@@ -11,6 +11,7 @@ fn oid(index: u32) -> [u8; 20] {
     oid[..4].copy_from_slice(&index.to_be_bytes());
     oid
 }
+
 type Inputs = (
     Manifest,
     Vec<GitPackInventoryEntry>,

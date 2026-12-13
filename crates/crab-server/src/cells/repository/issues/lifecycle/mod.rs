@@ -39,6 +39,7 @@ pub(crate) enum Reason {
     NotPlanned,
     Reopened,
 }
+
 impl Reason {
     pub(in crate::cells::repository) const fn name(self) -> &'static str {
         match self {
@@ -47,6 +48,7 @@ impl Reason {
             Self::Reopened => "reopened",
         }
     }
+
     pub(in crate::cells::repository) fn parse(value: &str) -> Result<Self> {
         match value {
             "completed" => Ok(Self::Completed),
@@ -56,12 +58,14 @@ impl Reason {
         }
     }
 }
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Lifecycle {
     pub state_reason: Option<Reason>,
     pub closed_at_ms: Option<u64>,
 }
+
 impl Lifecycle {
     fn validate(&self, closed: bool) -> Result<()> {
         if !closed
@@ -78,10 +82,12 @@ impl Lifecycle {
         Ok(())
     }
 }
+
 pub(in crate::cells::repository) fn create(context: &Transaction<'_>, issue: u64) -> Result<()> {
     ensure_ready(context)?;
     store(context, issue, &Lifecycle::default())
 }
+
 pub(in crate::cells::repository) fn store(
     context: &Transaction<'_>,
     issue: u64,
@@ -98,6 +104,7 @@ pub(in crate::cells::repository) fn store(
     context.query("INSERT INTO repository_issue_lifecycle(issue, state_reason, closed_at_ms) VALUES (?, ?, ?) ON CONFLICT(issue) DO UPDATE SET state_reason=excluded.state_reason, closed_at_ms=excluded.closed_at_ms",&[integer(issue)?,reason,closed])?;
     Ok(())
 }
+
 pub(in crate::cells::repository) fn get(
     context: &Transaction<'_>,
     issue: u64,
@@ -128,6 +135,7 @@ pub(in crate::cells::repository) fn get(
     value.validate(closed)?;
     Ok(value)
 }
+
 // Invalid caller transitions are rejected separately from corrupt stored data.
 pub(in crate::cells::repository) fn change(
     context: &Transaction<'_>,

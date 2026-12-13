@@ -3582,6 +3582,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "crab-xtask"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "syn 2.0.117",
+]
+
+[[package]]
 name = "crc"
 version = "3.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

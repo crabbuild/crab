@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::WriteError;
 
 #[cfg(test)]
+#[path = "namespace_cleanup_tests.rs"]
 mod cleanup_tests;
 
 const NAMESPACE_CONCURRENCY: usize = 32;

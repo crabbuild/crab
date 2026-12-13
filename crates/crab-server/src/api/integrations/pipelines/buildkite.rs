@@ -36,7 +36,7 @@ async fn list<T: serde::de::DeserializeOwned>(
     let client = http::client().map_err(|_| Error::CellContract("Buildkite client unavailable"))?;
     let request = client.get(url).query(query).bearer_auth(token);
     #[cfg(test)]
-    let request = deployments::tests::route(request);
+    let request = deployments::route(request);
     let mut rows: Vec<T> = http::send(request)
         .await
         .map_err(|_| Error::Invalid(message))?;

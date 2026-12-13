@@ -167,12 +167,15 @@ impl ScratchDirectory {
     pub(super) fn path(&self) -> &Path {
         self.directory.path()
     }
+
     pub(super) fn space(&self) -> &ScratchSpace {
         &self.charge.space
     }
+
     pub(super) fn reserve(&self, bytes: u64) -> io::Result<()> {
         self.charge.add(bytes)
     }
+
     pub(super) fn create(&self, name: &str) -> io::Result<ScratchFile> {
         Ok(ScratchFile {
             file: File::options()
@@ -219,6 +222,7 @@ impl Write for ScratchFile {
         self.position += count as u64;
         Ok(count)
     }
+
     fn flush(&mut self) -> io::Result<()> {
         self.file.flush().map_err(scratch_io)
     }

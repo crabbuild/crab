@@ -424,13 +424,13 @@ CACHE_MODULE_SCAN_PATHS = ("crates/crab-cache/src",)
 # These exact test lines exercise the real range-cache contract and subprocess
 # SQLite lifetime barriers. Keep scanning the rest of each file for policy leaks.
 CACHE_MODULE_TEST_LINES = {
-    "crates/crab-cache/src/catalog/removal/tests.rs": {
+    "crates/crab-cache/src/catalog/removal_tests.rs": {
         "use xet_client::cas_types::{ChunkRange, Key};",
     },
-    "crates/crab-cache/src/catalog/tests.rs": {
+    "crates/crab-cache/src/catalog/tests/mod.rs": {
         "use xet_client::cas_types::{ChunkRange, Key};",
     },
-    "crates/crab-cache/src/clean.rs": {
+    "crates/crab-cache/src/clean_tests.rs": {
         "use xet_client::cas_types::{ChunkRange, Key};",
     },
     "crates/crab-cache/src/local_cache/tests/namespaces.rs": {
@@ -910,7 +910,7 @@ AUTH_SERVER_PACK_FILENAME_FORBIDDEN_PATTERNS = (
     "pack object filename hash",
 )
 AUTH_SERVER_PACK_ENTRY_SCAN_PATHS = (
-    "crates/crab-auth-server/src/receive.rs",
+    "crates/crab-auth-server/src/receive/mod.rs",
     "crates/crab-auth-server/src/receive/git_workspace.rs",
 )
 AUTH_SERVER_PACK_ENTRY_FORBIDDEN_PATTERNS = (
@@ -922,7 +922,7 @@ AUTH_SERVER_PACK_ENTRY_FORBIDDEN_PATTERNS = (
     "pack metadata ref_tips do not match pack entry",
 )
 AUTH_SERVER_SEGMENT_INDEX_SCAN_PATHS = (
-    "crates/crab-auth-server/src/receive.rs",
+    "crates/crab-auth-server/src/receive/mod.rs",
     "crates/crab-auth-server/src/receive/git_workspace.rs",
 )
 AUTH_SERVER_SEGMENT_INDEX_FORBIDDEN_PATTERNS = (
@@ -944,7 +944,7 @@ AUTH_SERVER_SEGMENT_INDEX_FORBIDDEN_PATTERNS = (
     "shard segment entry hash",
 )
 AUTH_SERVER_MANIFEST_PAYLOAD_SCAN_PATHS = (
-    "crates/crab-auth-server/src/receive.rs",
+    "crates/crab-auth-server/src/receive/mod.rs",
     "crates/crab-auth-server/src/receive/git_workspace.rs",
 )
 AUTH_SERVER_MANIFEST_PAYLOAD_FORBIDDEN_PATTERNS = (
@@ -1127,7 +1127,7 @@ GIT_DELETED_CLI_OWNER_PATHS = (
 )
 GIT_PUSH_HEAD_SCAN_PATHS = (
     "crab/src/git/push.rs",
-    "crab/src/git/capsule_push.rs",
+    "crab/src/git/capsule_push/mod.rs",
 )
 GIT_PUSH_HEAD_FORBIDDEN_PATTERNS = (
     "try_find(\"HEAD\")",
@@ -1136,7 +1136,7 @@ GIT_PUSH_HEAD_FORBIDDEN_PATTERNS = (
 )
 GIT_TAG_PEEL_SCAN_PATHS = (*GIT_PUSH_HEAD_SCAN_PATHS, "crab/src/cmd/push.rs")
 GIT_TAG_PEEL_REQUIRED_DELEGATIONS = {
-    "crab/src/git/capsule_push.rs": "crab_git::tag::peeled_revision_targets_at",
+    "crab/src/git/capsule_push/mod.rs": "crab_git::tag::peeled_revision_targets_at",
     "crab/src/cmd/push.rs": "crab_git::tag::annotated_tag_refs_strict_at",
 }
 GIT_TAG_PEEL_FORBIDDEN_PATTERNS = (
@@ -1153,8 +1153,8 @@ STORAGE_PACK_LAYOUT_REQUIRED_DELEGATIONS = {
     # selection remain owned by crab-read.
     "crab/src/read/mod.rs": ("crab_read::capsule_protocol::install_git_packs_from_store(",),
     "crab/src/cmd/gc/mod.rs": ("pack_path(", "pack_metadata_path("),
-    "crab/src/cmd/fsck_store.rs": (
-        "repo_pack_path(",
+    "crab/src/cmd/fsck_store/mod.rs": ("repo_pack_path(",),
+    "crab/src/cmd/fsck_store/tests.rs": (
         "pack_path(",
         "pack_metadata_path(",
     ),
@@ -1165,14 +1165,14 @@ STORAGE_PACK_LAYOUT_REQUIRED_DELEGATIONS = {
         "crab_remote::checkpoint::repack_capsule_repository_from_view(",
     ),
     "crab/src/replication/mod.rs": ("check_capsule_read_replica_readiness(",),
-    "crates/crab-auth-server/src/receive.rs": (
+    "crates/crab-auth-server/src/receive/mod.rs": (
         "canonical_global_content_path(",
         "content_hash_from_path(",
     ),
     "crates/crab-auth-server/src/receive/git_workspace.rs": (
         "crab_read::capsule_protocol::install_git_packs_with_candidates_from_store(",
     ),
-    "crates/crab-auth-server/src/view.rs": (
+    "crates/crab-auth-server/src/view/mod.rs": (
         "ViewGitWorkspace::create(",
         "publish_filtered_capsule_view(",
     ),
@@ -1781,6 +1781,7 @@ DELETED_WORKFLOW_REEXPORT_ADAPTER_FORBIDDEN_PATTERNS = {
     "pub use yaml::",
 }
 PRIVATE_INTERNAL_PACKAGES = {
+    "crab-xtask",
     "crab-server",
     "crab-s3-gateway",
     "crab-vfs",
@@ -2021,6 +2022,7 @@ WORKSPACE_DEPENDENCY_POLICY = {
         "normal": {"crab-coordination", "crab-storage", "crab-types"}
     },
     "crab-xet": {},
+    "crab-xtask": {},
 }
 WORKSPACE_DEPENDENCY_PATHS = {
     "crab-write": "crates/crab-write",
@@ -2441,6 +2443,20 @@ def rust_brace_delta(line: str, state: dict[str, object]) -> int:
     return delta
 
 
+def rust_test_module(path: Path) -> bool:
+    """Recognize external unit tests only when their owner gates the module."""
+    if path.name == "tests.rs":
+        owners = [path.with_name(name) for name in ("mod.rs", "lib.rs", "main.rs")]
+        declaration = "mod tests;"
+    elif path.name.endswith("_tests.rs"):
+        owners = [path.with_name(path.stem.removesuffix("_tests") + ".rs")]
+        declaration = f'#[path = "{path.name}"]\nmod tests;'
+    else:
+        return False
+    pattern = r"(?m)^#\[cfg\(test\)\]\n(?:#\[[^\]]*\]\n)*" + re.escape(declaration)
+    return any(owner.is_file() and re.search(pattern, owner.read_text(encoding="utf-8")) for owner in owners)
+
+
 def rust_test_only_lines(text: str) -> set[int]:
     """Return one-based lines enclosed by cfg(test) modules or test functions."""
     allowed: set[int] = set()
@@ -2458,6 +2474,8 @@ def rust_test_only_lines(text: str) -> set[int]:
         delta = rust_brace_delta(line, state)
         if active_test_bases or (pending_test_block and delta > 0):
             allowed.add(number)
+        if pending_test_block and line.rstrip().endswith(";") and delta == 0:
+            pending_test_block = False
         if pending_test_block and delta > 0:
             active_test_bases.append(before)
             pending_test_block = False
@@ -3600,6 +3618,8 @@ def check_cache_store_module_scope(root: Path, metadata: dict) -> bool:
                 text = candidate.read_text(encoding="utf-8")
             except UnicodeDecodeError:
                 continue
+            if rust_test_module(candidate):
+                continue
             production_text = text.partition("\n#[cfg(test)]")[0]
             patterns = CACHE_STORE_SOURCE_FORBIDDEN_PATTERNS - CACHE_STORE_FEATURE_SOURCE_PATTERNS.get(
                 rel(root, candidate), set()
@@ -4378,10 +4398,12 @@ def check_read_module_scope(root: Path, metadata: dict) -> bool:
                 text = candidate.read_text(encoding="utf-8")
             except UnicodeDecodeError:
                 continue
+            test_module = rust_test_module(candidate)
             test_lines = rust_test_only_lines(text) if candidate.suffix == ".rs" else set()
             for index, line in enumerate(text.splitlines(), start=1):
                 if (
                     candidate.suffix == ".rs"
+                    and not test_module
                     and index not in test_lines
                     and rel(root, candidate) not in READ_MODULE_CAPTURE_OWNERS
                 ):
@@ -4566,7 +4588,7 @@ def check_git_push_head_authority(root: Path) -> bool:
             violations.append(f"{scan_path}: push owner source is missing")
             continue
         text = path.read_text(encoding="utf-8")
-        if scan_path == "crab/src/git/capsule_push.rs" and (
+        if scan_path == "crab/src/git/capsule_push/mod.rs" and (
             "current_branch_is_denied(config, root.head(), &spec.dst)" not in text
         ):
             violations.append(
@@ -4732,12 +4754,12 @@ def check_lfs_module_scope(root: Path, metadata: dict) -> bool:
         if normal_dependency(package, name) is not None:
             violations.append(f"crab-lfs: {name} must not be a normal dependency")
 
-    object_store_rs = root / "crates/crab-lfs/src/object_store.rs"
+    object_store_rs = root / "crates/crab-lfs/src/object_store/mod.rs"
     if object_store_rs.is_file():
         object_store_text = object_store_rs.read_text(encoding="utf-8")
         if "pub fn object_path_for_prefix(" not in object_store_text:
             violations.append(
-                "crates/crab-lfs/src/object_store.rs: LFS layout helper must stay crate-owned"
+                "crates/crab-lfs/src/object_store/mod.rs: LFS layout helper must stay crate-owned"
             )
 
     for scan_path in LFS_MODULE_SCAN_PATHS:

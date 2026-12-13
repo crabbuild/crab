@@ -714,4 +714,5 @@ fn git_command_in(repo_dir: &Path, access: GitObjectAccess) -> Command {
 }
 
 #[cfg(test)]
+#[path = "discovery_tests.rs"]
 mod tests;

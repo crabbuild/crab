@@ -44,6 +44,7 @@ impl Ledger {
         let digest = event.digest()?;
         Ok(Pending { event, digest })
     }
+
     pub(super) fn record(
         &mut self,
         context: &Transaction<'_>,
@@ -55,6 +56,7 @@ impl Ledger {
         self.outbox.push(pending);
         Ok(())
     }
+
     pub(super) fn validate(&self, context: &Transaction<'_>) -> crate::cells::Result<()> {
         if self.format != 2
             || self.tokens.len() > LIMIT
@@ -116,6 +118,7 @@ impl Ledger {
         }
         Ok(())
     }
+
     pub(super) fn reserve(&self, context: &Transaction<'_>) -> crate::cells::Result<()> {
         self.validate(context)?;
         let mut reserved = self.clone();
@@ -152,12 +155,15 @@ pub(crate) enum AuditStatus {
     Legacy,
     Ready { pending: usize },
 }
+
 pub(crate) struct GetAuditStatus;
+
 impl Read for GetAuditStatus {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 483;
     type Input = ();
     type Output = AuditStatus;
+
     fn execute(context: &mut Transaction<'_>, _: ()) -> crate::cells::Result<AuditStatus> {
         let Some(value) = context.document::<serde_json::Value>(KEY)? else {
             return Ok(AuditStatus::Missing);
@@ -170,12 +176,15 @@ impl Read for GetAuditStatus {
         })
     }
 }
+
 pub(crate) struct PrepareAudit;
+
 impl Mutation for PrepareAudit {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 483;
     type Input = ();
     type Output = AuditStatus;
+
     fn execute(
         context: &mut Transaction<'_>,
         _: (),
@@ -214,22 +223,28 @@ impl Mutation for PrepareAudit {
         )?))
     }
 }
+
 pub(crate) struct PendingAudit;
+
 impl Read for PendingAudit {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 484;
     type Input = ();
     type Output = Option<Pending>;
+
     fn execute(context: &mut Transaction<'_>, _: ()) -> crate::cells::Result<Self::Output> {
         Ok(ledger(context)?.outbox.into_iter().next())
     }
 }
+
 pub(crate) struct Acknowledge;
+
 impl Mutation for Acknowledge {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 484;
     type Input = sink::Ack;
     type Output = bool;
+
     fn execute(
         context: &mut Transaction<'_>,
         ack: sink::Ack,

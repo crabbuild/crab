@@ -28,6 +28,7 @@ async fn concurrent_admission_shares_page_and_materialization_limits() {
         assert_eq!((admitted, work.bytes().unwrap()), expected);
     }
 }
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[tokio::test]

@@ -21,6 +21,7 @@ async fn actor(h: &Harness, cookie: &str) -> Arc<Session> {
         .unwrap()
         .clone()
 }
+
 fn input(session: &Session) -> Input {
     Input::new(
         Uuid::now_v7(),
@@ -31,6 +32,7 @@ fn input(session: &Session) -> Input {
     )
     .unwrap()
 }
+
 fn material(id: Uuid) -> (SecretMaterial, String) {
     let token = format!(
         "crab_pat_{}.{}",
@@ -44,6 +46,7 @@ fn material(id: Uuid) -> (SecretMaterial, String) {
         token,
     )
 }
+
 async fn prepare(h: &Harness) {
     let auth = h.server.auth.as_ref().unwrap();
     for _ in 0..256 {

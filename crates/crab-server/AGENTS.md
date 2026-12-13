@@ -76,7 +76,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `server/security_audit/` | Shared bounded source delivery, including deleted Repository Cells when authentication is disabled. |
 | `auth/deploy_tokens/` | Administrator issue and revoke, plus Git-only authentication of read-only repository credentials. |
 | `auth/automation.rs` | Binds Git-only credentials to an Organization Cell, repository UUID, and current ownership epoch. |
-| `auth/accounts.rs` | Durable suspension revisions. Mutations go through private `server/management/accounts.rs` and the `accounts` CLI. |
+| `auth/accounts/mod.rs` | Durable suspension revisions. Mutations go through private `server/management/accounts.rs` and the `accounts` CLI. |
 | `auth/scim/` | Bearer-only provisioning endpoints, group-link consent, and actor-bound request recovery. |
 | `auth/scim/issuer/` | Prepared issuer snapshot, desired state, captured work, fair continuation, and exact User deletion audit acknowledgement. |
 
@@ -100,7 +100,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | --- | --- |
 | `src/cells/runtime.rs` | Native runtime. |
 | `src/cells/client.rs` | Authority-checked `CellClient` and target-bound read receipts. |
-| `src/cells/application.rs` | Shared `Transaction`, replay dispatch, and the output gate. |
+| `src/cells/application/mod.rs` | Shared `Transaction`, replay dispatch, and the output gate. |
 | `src/cells/address.rs` | Identifies Repository, Directory and Organization targets. Commands and reads declare their native class. |
 | `src/cells/repository/schema.rs` | Repository initialization, using the canonical `src/cells/schema.sql`. |
 | `src/cells/repository/mod.rs` | Repository Cell facade that exposes typed operations. |
@@ -148,7 +148,7 @@ Under `cells/repository/` unless the path says otherwise.
 | `api/pulls/review_threads/suggestions.rs` | Builds a single expected-head Git commit from versioned review suggestions. |
 | `cells/repository/pulls/head.rs` | Commits and records a PR head switch. |
 | `api/pulls/branch_update/replacement.rs` | Recovers a PR head switch from the Git publication receipt. |
-| `cells/repository/pulls/auto_merge.rs` | Durable PR auto-merge requests. |
+| `cells/repository/pulls/auto_merge/mod.rs` | Durable PR auto-merge requests. |
 | `api/pulls/auto_merge/worker.rs` | Sweeps waiting auto-merge requests and FIFO queue entries. |
 | `auto_merge/queue.rs` | Reconciles candidate checks and retries. |
 | `api/pulls/candidate.rs` | Prepares and describes the exact commit used for prospective CI. |
@@ -180,17 +180,17 @@ below are under it unless they say otherwise.
 | `api/conversation/` | Enriches native windows with public authors, reactions, and selected-head review freshness. |
 | `links/` | Versioned issue/PR relationships and both subject indexes. |
 | `cells/repository/collaboration/links/closure.rs` | Opt-in issue closures applied at native merge completion. |
-| `links/keywords.rs` | Interprets closing references in Markdown prose. |
+| `links/keywords/mod.rs` | Interprets closing references in Markdown prose. |
 | `links/commits.rs` | Issue closures discovered by the exact default-ref visibility walk. |
 | `dependencies.rs` | Versioned issue graph, active direction indexes, and bounded cycle checking. |
 | `duplicates.rs` | Typed duplicate marks and event-bound undo. |
 | `collaboration/locks.rs` | Versioned issue and PR conversation locks, their deadlines, and activity. |
 | `api/discussion_lock/` | Resolves current role authority for locks. |
 | `collaboration/minimization.rs` | Per-contribution visibility and activity. |
-| `collaboration/edit_history.rs` | Prior text and attributed tombstones. |
+| `collaboration/edit_history/mod.rs` | Prior text and attributed tombstones. |
 | `collaboration/mentions.rs` | Records Markdown mentions with the source body. Queues mentions, review requests, and assignments. |
 | `collaboration/mention_settings.rs` | Versioned mention aliases. |
-| `collaboration/watches.rs` | Private repository and discussion preferences and their active watcher indexes. |
+| `collaboration/watches/mod.rs` | Private repository and discussion preferences and their active watcher indexes. |
 | `collaboration/watches/discussions.rs` | Reads current follows by paging the canonical discussion keys. |
 | `collaboration/watches/chronology.rs` | Private origin-time index. |
 | `collaboration/watches/publications.rs` | Release watch activation and the publication outbox. |
@@ -199,7 +199,7 @@ below are under it unless they say otherwise.
 | `api/discussion_attachments/` | Attachment grants, bounded transfers, and expiry collection. |
 | `api/asset_transfer.rs` | Staging and hashing shared by discussion attachments and release assets. |
 | `api/discussion_search/composer.rs` | Resolves cross-repository references against the target grant and opens UUID-bound typed links. |
-| `api/releases/notes.rs` | Composes canonical completed pull merges with a pinned Git ancestry range for the editable release preview. |
+| `api/releases/notes/mod.rs` | Composes canonical completed pull merges with a pinned Git ancestry range for the editable release preview. |
 | `notes/configuration.rs` | Reads release note categories and exclusions from the target commit. Resolves current label and author identities. |
 
 ### Repository Cell: search
@@ -277,7 +277,7 @@ submissions before HTTP effects.
 | `cells/directory/saved_replies.rs` | Account-private versioned snippets. Its HTTP handlers derive the account from the browser session. |
 | `cells/directory/organizations.rs` | Account-to-organization candidates, stored before bootstrap or invitation commits. |
 | `cells/directory/security_audit/` | Explicitly prepared permanent event sink and filter/upper-sequence-bound export. `server/management/security_audit.rs` and `cli/security_audit.rs` expose private preparation, reconciliation, and export. |
-| `cells/directory/notifications.rs` | Directory inbox that receives the durable mention outbox. |
+| `cells/directory/notifications/mod.rs` | Directory inbox that receives the durable mention outbox. |
 | `cells/directory/notifications/email.rs` | Verified address binding, versioned opt-in, and the transactional email queue. |
 | `api/members/roster.rs` | Binds current member UUIDs to qualified private accounts and public candidate profiles for assignments and reviewer selection. |
 | `api/profiles/attribution/` | Deduplicates discussion authors into one Directory read for lists, details, and conversation responses. |
@@ -296,13 +296,13 @@ submissions before HTTP effects.
 | `api/members/team_access.rs` | Authorizes team grant management for current organization owners. |
 | `packages/ui/src/features/settings/team-access.tsx` | Owner editor for team access. |
 | `cells/organization/repository_policy.rs` | Repository creation and baseline access policy. |
-| `cells/organization/properties.rs` | Required property defaults and repository overrides. |
+| `cells/organization/properties/mod.rs` | Required property defaults and repository overrides. |
 | `api/organizations/properties.rs` | Projects only effective property values for public-only readers. |
 | `cells/organization/repositories.rs` | Owner-authorized repository submissions. Binds initial property values to the creation ticket. |
 | `cells/organization/invitations.rs` | Reinstatement window. Binds a restore offer to the exact removal version. |
 | `api/organizations/` | Account-to-actor resolution, late permission checks after Directory enrichment, and browser routes. Its `POST /api/organizations` lets a registered signed-in account found an organization as first owner. |
 | `server/management/organizations.rs`, `cells bootstrap-organization` | Operator bootstrap for an exact qualified account. |
-| `api/organizations/collaborators.rs` | Groups direct catalog grants for owners and checks them against current Organization Cell membership. |
+| `api/organizations/collaborators/mod.rs` | Groups direct catalog grants for owners and checks them against current Organization Cell membership. |
 | `api/organizations/collaborators/removal.rs` | Signs the reviewed outside-collaborator selection against both revisions. |
 | `api/organizations/membership_changes.rs` | Finalizes the exact member incarnation for removal or conversion. |
 | `api/organizations/repository_access.rs` | Owner-only member grant inspection from a catalog revision and the Organization Cell's current team memberships. |
@@ -330,11 +330,11 @@ submissions before HTTP effects.
 
 | Owner path | Owns |
 | --- | --- |
-| `cells/repository/integrations.rs` | CI connections, separate repository target and credential documents, bounded run history and required connections. |
+| `cells/repository/integrations/mod.rs` | CI connections, separate repository target and credential documents, bounded run history and required connections. |
 | `cells/repository/integrations/pipelines.rs` | Crab-dispatched pipeline runs: target leases, claim attempts, provider build binding, exact-SHA confirmation, and check and advisory review reports. |
 | `api/integrations/` | CI connection settings, credentials, run history, and retry. `outbound.rs` owns outbound webhook settings. |
 | `api/integrations/pipelines/` | Provider-neutral pipeline engine: repository-managed encrypted jobs and operator bindings, dispatch IDs, lost-reply recovery, the `CRAB_*` run contract, and `/ci/runs/` checkout, confirm, and review endpoints. `external.rs` dispatches to an operator-configured connector over the versioned HTTP contract. |
-| `cells/repository/webhooks.rs` | Destination-bound subscriptions, leased deliveries, and bounded completed history. |
+| `cells/repository/webhooks/mod.rs` | Destination-bound subscriptions, leased deliveries, and bounded completed history. |
 | `webhooks/events.rs` | Typed event operations. |
 | `webhooks/catalog.rs` | The UI and validation event catalog. |
 | `webhooks/producers.rs` | Adapts committed native mutations into webhook events. |
@@ -350,14 +350,14 @@ submissions before HTTP effects.
 | `notifications/filing.rs` | Retains saved and completed conversations with private activity-order indexes. |
 | `notifications/filters.rs` | Account-private, revisioned inbox filters. |
 | `notifications/retention.rs` | Sweeps expired completions and fences replay. |
-| `server/email.rs` | Sends generic inbox links with durable provider idempotency keys. |
+| `server/email/mod.rs` | Sends generic inbox links with durable provider idempotency keys. |
 | `server/email/transfers.rs` | Discovers committed personal transfer offers from the catalog. |
 
 ### Checks and code scanning
 
 | Owner path | Owns |
 | --- | --- |
-| `api/checks/sarif.rs` | Normalizes scanner uploads into the exact-commit check owner. Finding output and replay use existing check records. |
+| `api/checks/sarif/mod.rs` | Normalizes scanner uploads into the exact-commit check owner. Finding output and replay use existing check records. |
 | `cells/repository/checks/scans.rs` | Code-scanning evidence and the latest report index by author, category, and commit. |
 | `api/checks/sarif/history.rs` | Binds scan discovery to a verified first-parent branch window. Joins report counts through the Repository Cell. |
 
@@ -408,7 +408,7 @@ submissions before HTTP effects.
 | `src/iceberg/metadata/schema.rs` | Schema evolution, nested field identity and default consistency across retained schemas. |
 | `src/iceberg/primitive/` | Shared typed literals and promotions for metadata checks and physical projection. |
 | `src/iceberg/dependencies/scalar.rs` | Avro and Parquet projection and identity partitions for equality deletes and rewrites. |
-| `src/iceberg/dependencies/deletes/rewrite.rs` | Retained v3 replacements compare live values, partitions and row identity before Git publication. |
+| `src/iceberg/dependencies/deletes/rewrite/mod.rs` | Retained v3 replacements compare live values, partitions and row identity before Git publication. |
 | `src/iceberg/manifest_cache.rs` | Disposable manifest, physical verification and replacement index under the Cell data directory. Every publication verifies current object presence and size. |
 | `deploy/iceberg_jobs.py` | Trusted Spark operator entry point for SQL and partitioned rewrites. The engine qualification imports its catalog configuration and rewrite procedure. |
 | `auth/s3_keys/sigv4/` | SigV4 verification of catalog requests with S3 access keys, under any signing name. |
@@ -422,7 +422,7 @@ submissions before HTTP effects.
 | `src/huggingface/hub.rs` | Repository info, trees, paths-info, and resolve. Git, LFS, and Crab files map to Hub file metadata. |
 | `src/huggingface/xet/mod.rs` | Xet CAS tokens and verified metadata caches. |
 | `src/huggingface/xet/reconstruction.rs` | Xet reconstruction plans and signed frame downloads. |
-| `src/huggingface/staging.rs` | Xet xorb and shard staging, the staging sweep, and rebuilding and preparing the files a commit adds. |
+| `src/huggingface/staging/mod.rs` | Xet xorb and shard staging, the staging sweep, and rebuilding and preparing the files a commit adds. |
 | `src/huggingface/repos.rs` | Repository and branch creation through the native API, and upload modes. |
 | `src/huggingface/commit.rs` | NDJSON commits, published natively. |
 | `.crab/http-server/v1/hugging-face-uploads` | Staged xorbs, shards, and the SHA-256 file index, in the storage root. |
@@ -546,7 +546,7 @@ These are the cross-path rules. Read them before changing any owner above.
 
 - `server/mentions.rs` delivers to the Directory inbox before acknowledging the event.
 - `api/notifications/` rechecks access before exposing source links or titles. It checks repository access and mute state before listing entries or changing their state.
-- `server/email.rs` rechecks current delivery authority before sending.
+- `server/email/mod.rs` rechecks current delivery authority before sending.
 - Transfer offer email: Directory receipts fence replay. The sender checks the exact pending offer again before delivery.
 - Transfer inbox entries carry their source repository. They require current grants to both repositories for delivery, viewing, and triage.
 - An opted-in transfer email uses the same notice ID. The sender rechecks both grants and the destination issue before sending an authenticated inbox link.
@@ -554,7 +554,7 @@ These are the cross-path rules. Read them before changing any owner above.
 - `server/webhooks.rs` rechecks each approved destination before signing and sending.
 - Webhook operation filters are enforced at the final queue boundary, including sync expansion.
 - `api/pulls/rollups/` checks source versions before composition.
-- `api/organizations/collaborators.rs` rechecks both snapshots before returning a page. Repository access edits still use the revision-guarded repository membership route.
+- `api/organizations/collaborators/mod.rs` rechecks both snapshots before returning a page. Repository access edits still use the revision-guarded repository membership route.
 - `api/organizations/properties.rs` rechecks the repository grant.
 - `api/notifications/team_requests.rs` rechecks review authority in each Organization Cell.
 - Edit history: the HTTP owner enriches editors and checks current membership before returning text. Retained text is available only through the addressed revision's authorization.
@@ -676,7 +676,7 @@ These are the cross-path rules. Read them before changing any owner above.
 - `src/billing/observability.rs` samples the durable billing backlog for
   private management metrics. Keep the sampler independent of close and
   Stripe workers. Keep payer, repository, and payment identifiers out of labels.
-- `src/billing/history_retirement.rs` owns the private managed history job.
+- `src/billing/history_retirement/mod.rs` owns the private managed history job.
   Hold the repository ownership lease while binding each root CAS. Complete
   the job only after billing applies its fence-release receipt. Trim retired
   capture records after replay under exclusive GC admission. The separate sweep
@@ -696,7 +696,7 @@ These are the cross-path rules. Read them before changing any owner above.
   Require complete source audit replay and a superseded or fenced catalog
   revision before discarding a preparation. An accepted transfer releases
   source claims only after verified custody.
-- `src/billing/uploads.rs` owns per-organization active upload slots and
+- `src/billing/uploads/mod.rs` owns per-organization active upload slots and
   staging reservations. Keep tickets through worker cleanup. Its multipart
   module keeps staged part bytes reserved across requests. Fence writes
   before deleting parts and release only after provider cleanup. Read the
@@ -715,7 +715,7 @@ These are the cross-path rules. Read them before changing any owner above.
 - `src/billing/activation.rs` owns the deployment enrollment approval and
   first paid service timestamp. Recheck consent and native source heads, then
   serialize the service start with delivery admission.
-- `src/billing/storage_coverage.rs` owns retained-storage certification. Bind
+- `src/billing/storage_coverage/mod.rs` owns retained-storage certification. Bind
   reviewed scope cutoffs to native replay and keep interval projection and the
   source certificate in one database transaction.
 - `src/billing/storage_coverage/restoration.rs` verifies adjacent native
@@ -742,9 +742,9 @@ These are the cross-path rules. Read them before changing any owner above.
 
 ## Module layout
 
-- Use `<component>/mod.rs` for every component with child modules. Keep its implementation, submodules, and tests in that directory.
-- Avoid custom `#[path]` mounts and sibling `<component>.rs` entry points.
-- Keep unit tests with their module. Put larger suites in `<component>/tests/`.
+- Follow the root [Rust module layout](../../AGENTS.md#rust-quality-and-module-layout). Use `feature/mod.rs` with named production children.
+- Keep small leaf tests inline. Mount larger suites from a sibling `feature_tests.rs` with `#[cfg(test)]`, `#[path]` and a private `mod tests;`.
+- Keep component suites in `feature/tests.rs` or `feature/tests/mod.rs`. Never pair `feature.rs` with Rust sources under `feature/`.
 - Share only reusable setup through `src/tests/`, gated by `cfg(test)`.
 - `api/contracts.rs` generates UI contract types. Update the actual Serde owner, regenerate with `npm run contracts:generate` in `packages/ui`, and verify with `contracts:check`. Never hand-edit generated declarations.
 - Keep detailed API preconditions in rustdoc. Do not copy them into a second specification.
@@ -756,20 +756,20 @@ These are the cross-path rules. Read them before changing any owner above.
 | HTTP receive | `crates/crab-server/src/git/receive/mod.rs` | `crates/crab-write/src/journal.rs` |
 | Content reads | `crates/crab-server/src/api/contents/mod.rs` | `crates/crab-remote-git/src/snapshot/mod.rs` |
 | Auth or routing | `crates/crab-server/src/server/http/mod.rs` | `crates/crab-server/src/server/http/boundary.rs`, `src/auth/mod.rs` |
-| Read readiness | `crates/crab-server/src/repository/mod.rs` | `src/server/background.rs`, `src/repository/maintenance.rs`, `crates/crab-write/src/generation.rs` |
+| Read readiness | `crates/crab-server/src/repository/mod.rs` | `src/server/background.rs`, `src/repository/maintenance.rs`, `crates/crab-write/src/generation/mod.rs` |
 | Management and capacity | `crates/crab-server/src/server/management/mod.rs` | `src/server/capacity.rs`, `src/metrics/mod.rs` |
-| Git imports and private organization forks | `crates/crab-server/src/git_import/mod.rs` | `src/git_import/source.rs` (validation), `src/git_import/native.rs` (diskless protocol-v2 import), `src/git_import/lfs.rs` (source LFS copy), `src/git_import/git.rs` (fork process isolation), `src/git/receive/fork_lfs.rs` (fork LFS copy), `crates/crab-remote/src/prepare/capsule.rs` (shared Xet verification), `src/catalog/mod.rs` (fork lineage and access) |
-| Read-only pull mirrors | `crates/crab-server/src/git_import/mirror.rs` | `src/git_import/native.rs` (diskless sync publication), `crates/crab-remote/src/prepare.rs` (`plan_verified`), `src/git/receive/publish.rs` (read-only refusal), `src/catalog/mod.rs` (mirror upstream) |
+| Git imports and private organization forks | `crates/crab-server/src/git_import/mod.rs` | `src/git_import/source.rs` (validation), `src/git_import/native/mod.rs` (diskless protocol-v2 import), `src/git_import/lfs.rs` (source LFS copy), `src/git_import/git.rs` (fork process isolation), `src/git/receive/fork_lfs.rs` (fork LFS copy), `crates/crab-remote/src/prepare/capsule.rs` (shared Xet verification), `src/catalog/mod.rs` (fork lineage and access) |
+| Read-only pull mirrors | `crates/crab-server/src/git_import/mirror.rs` | `src/git_import/native/mod.rs` (diskless sync publication), `crates/crab-remote/src/prepare/mod.rs` (`plan_verified`), `src/git/receive/publish.rs` (read-only refusal), `src/catalog/mod.rs` (mirror upstream) |
 | Fork branch synchronization | `crates/crab-server/src/api/fork_sync.rs` | `src/git/receive/fork_sync.rs` (upstream pack and branch lease), `src/git/receive/publish.rs` (policy and receipts) |
-| Create a branch from an issue | `crates/crab-server/src/api/links/branches.rs` | `src/repository/development_branches.rs` (publication authorization and reconciliation), `src/cells/repository/collaboration/links/branches/creation.rs` (reservation and link), `src/api/links/branches/tests.rs` (Git and browser proof) |
-| Open a pull request from a linked branch | `crates/crab-server/src/cells/repository/collaboration/links/branches/promotion.rs` | `src/cells/repository/pulls/operations.rs` (atomic promotion), `src/git/receive/publish.rs` (receipt recovery before merge closure) |
-| Link an issue and a pull request across repositories | `crates/crab-server/src/api/links/cross_repository.rs` | `src/cells/organization/development.rs` (relationship and indexes), `src/cells/repository/issues/transfer/publication.rs` (stable issue origin) |
+| Create a branch from an issue | `crates/crab-server/src/api/links/branches.rs` | `src/repository/development_branches/mod.rs` (publication authorization and reconciliation), `src/cells/repository/collaboration/links/branches/creation.rs` (reservation and link), `src/api/links/branches_tests.rs` (Git and browser proof) |
+| Open a pull request from a linked branch | `crates/crab-server/src/cells/repository/collaboration/links/branches/promotion/mod.rs` | `src/cells/repository/pulls/operations.rs` (atomic promotion), `src/git/receive/publish.rs` (receipt recovery before merge closure) |
+| Link an issue and a pull request across repositories | `crates/crab-server/src/api/links/cross_repository.rs` | `src/cells/organization/development/mod.rs` (relationship and indexes), `src/cells/repository/issues/transfer/publication.rs` (stable issue origin) |
 | Resolve qualified closing references | `crates/crab-server/src/repository/development_references.rs` | `src/cells/repository/collaboration/links/keywords/` (projection and publication), `src/cells/organization/development/descriptions.rs` (reverse index) |
 | Fork pull request merges | `crates/crab-server/src/api/pulls/merge/mod.rs` | `src/git/receive/fork_merge.rs` (exact fork dependencies), `src/git/receive/publish.rs` (upstream policy and both ref leases) |
 | Commit review suggestions | `crates/crab-server/src/api/pulls/review_threads/suggestions.rs` | `src/git/receive/publish.rs` (target lease and fresh review checks), `packages/ui/src/features/pull-requests/reviews/suggestion.tsx` (destination and commit dialog) |
 | Browse APIs | `crates/crab-server/src/api/mod.rs` | `src/api/query.rs` (Git queries), `src/api/representation.rs` (encoding/ranges) |
 | Add a CI pipeline provider | `crates/crab-server/docs/checks.md#external-ci-connectors` | Implement the v1 HTTP contract or supply a Python provider module to `examples/ci/external_connector.py`. Use Add integration for live setup, or provision an operator binding. |
-| GitHub API and gh compatibility | `crates/crab-server/src/github/mod.rs` | `src/github/schema.graphql` (served schema), `src/github/objects/` (resolvers), `src/github/rest.rs` (REST shapes), `src/auth/personal_tokens/mod.rs` (credentials), `src/github/tests/` (gh documents and the real-CLI test) |
+| GitHub API and gh compatibility | `crates/crab-server/src/github/mod.rs` | `src/github/schema.graphql` (served schema), `src/github/objects/` (resolvers), `src/github/rest.rs` (REST shapes), `src/auth/personal_tokens.rs` (credentials), `src/github/tests/` (gh documents and the real-CLI test) |
 
 ## Features and platform
 
@@ -782,15 +782,10 @@ These are the cross-path rules. Read them before changing any owner above.
 
 ## Verification
 
-Tests live under their owner: `api/tests/`, `auth/tests/`,
-`api/<feature>/tests.rs` (larger suites such as membership use `tests/mod.rs`),
-`auth/<feature>/tests.rs`, `catalog/tests.rs`,
-`cells/repository/<feature>/tests.rs`, `cells/directory/tests.rs`,
-`cells/directory/profiles/tests.rs`, `git/receive/tests/`, `git/lfs/tests.rs`,
-`cells/directory/lookup/tests.rs`, `cells/directory/search/tests.rs`,
-`cells/organization/tests/`, `api/organizations/tests/`,
-`cells/repository/search/authors/tests.rs`, `api/discussion_search/authors/tests.rs`,
-`api/profiles/attribution/tests.rs`, `api/pulls/tests/`, and `repository/tests/`.
+Unit tests live with their owner. Examples include `src/api/links/branches_tests.rs`
+for a leaf, `src/git/lfs/tests.rs` for a component and `src/catalog/tests/mod.rs`
+for a component with several suites. Run `cargo check-layout` and
+`cargo format --check` from the workspace root.
 
 - `server/peer_e2e_tests.rs` exercises process composition and native peer handoff.
 - Shared setup lives in test-only `src/tests/`. Feature suites never import fixtures from another suite.

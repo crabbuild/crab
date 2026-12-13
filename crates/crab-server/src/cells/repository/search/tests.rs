@@ -4,6 +4,7 @@ use crate::cells::repository::*;
 use crate::tests::server as fixtures;
 
 const BODY: &str = "Fix the keyboard focus in the search menu";
+
 async fn fixture(
     body: &str,
 ) -> (
@@ -93,6 +94,7 @@ async fn fixture(
     assert!(matches!(assigned, UpdateIssueOutcome::Updated(_)));
     (server, cell)
 }
+
 async fn matches(cell: &crate::cells::RepositoryCell, query: &str) -> bool {
     !cell
         .client

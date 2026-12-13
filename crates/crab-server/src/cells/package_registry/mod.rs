@@ -81,6 +81,7 @@ pub(crate) struct ConfigureRegistryInput {
 }
 
 pub(crate) struct ConfigureRegistry;
+
 impl Mutation for ConfigureRegistry {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 1;
@@ -146,6 +147,7 @@ impl Mutation for ConfigureRegistry {
 }
 
 pub(crate) struct GetRegistry;
+
 impl Read for GetRegistry {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 2;
@@ -176,6 +178,7 @@ pub(crate) enum PolicyUpdateOutcome {
 }
 
 pub(crate) struct UpdateRegistryPolicy;
+
 impl Mutation for UpdateRegistryPolicy {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 3;
@@ -241,6 +244,7 @@ pub(crate) struct RetireRegistryInput {
 }
 
 pub(crate) struct RetireRegistry;
+
 impl Mutation for RetireRegistry {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 4;

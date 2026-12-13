@@ -176,4 +176,5 @@ pub(super) async fn list(
 }
 
 #[cfg(test)]
+#[path = "team_requests_tests.rs"]
 mod tests;

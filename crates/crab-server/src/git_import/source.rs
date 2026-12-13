@@ -392,6 +392,7 @@ fn valid_identifier(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn normalizes_github_locators_without_credentials() {
         for value in [

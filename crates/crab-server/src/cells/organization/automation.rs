@@ -100,6 +100,7 @@ fn epoch(context: &Transaction<'_>) -> Result<u64> {
 }
 
 pub(crate) struct List;
+
 impl Read for List {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 52;
@@ -158,6 +159,7 @@ pub(crate) struct Verified {
 }
 
 pub(crate) struct Verify;
+
 impl Read for Verify {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 53;
@@ -243,6 +245,7 @@ pub(crate) enum Outcome {
 }
 
 pub(crate) struct Change;
+
 impl Mutation for Change {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 49;

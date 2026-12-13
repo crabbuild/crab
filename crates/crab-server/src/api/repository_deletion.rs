@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 #[cfg(test)]
+#[path = "repository_deletion_tests.rs"]
 mod tests;
 
 use super::repository_transfer::{

@@ -1,5 +1,6 @@
 use super::*;
 const STATE: &str = "discussion-conversation/v1/rebuild";
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
 enum Progress {

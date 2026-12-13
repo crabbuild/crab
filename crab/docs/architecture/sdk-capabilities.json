@@ -109,7 +109,7 @@
       "status": "implemented",
       "phase": 6,
       "required_tests": [
-        "crates/crab-sdk/tests/http_git.rs::local_edit_http_contract"
+        "crates/crab-sdk/tests/http_git/main.rs::local_edit_http_contract"
       ]
     },
     {
@@ -139,7 +139,7 @@
       "status": "implemented",
       "phase": 6,
       "required_tests": [
-        "crates/crab-sdk/tests/http_git.rs::native_http_round_trip"
+        "crates/crab-sdk/tests/http_git/main.rs::native_http_round_trip"
       ]
     },
     {
@@ -169,7 +169,7 @@
       "status": "implemented",
       "phase": 6,
       "required_tests": [
-        "crates/crab-sdk/tests/http_git.rs::fetch_http_contract"
+        "crates/crab-sdk/tests/http_git/main.rs::fetch_http_contract"
       ]
     },
     {
@@ -199,7 +199,7 @@
       "status": "implemented",
       "phase": 6,
       "required_tests": [
-        "crates/crab-sdk/tests/http_git.rs::shallow_http_contract"
+        "crates/crab-sdk/tests/http_git/main.rs::shallow_http_contract"
       ]
     },
     {
@@ -229,7 +229,7 @@
       "status": "implemented",
       "phase": 6,
       "required_tests": [
-        "crates/crab-sdk/tests/http_git.rs::pull_http_contract"
+        "crates/crab-sdk/tests/http_git/main.rs::pull_http_contract"
       ]
     },
     {
@@ -259,7 +259,7 @@
       "status": "implemented",
       "phase": 6,
       "required_tests": [
-        "crates/crab-sdk/tests/http_git.rs::native_http_round_trip"
+        "crates/crab-sdk/tests/http_git/main.rs::native_http_round_trip"
       ]
     },
     {
@@ -289,7 +289,7 @@
       "status": "implemented",
       "phase": 6,
       "required_tests": [
-        "crates/crab-sdk/tests/http_git.rs::atomic_push_http_contract"
+        "crates/crab-sdk/tests/http_git/main.rs::atomic_push_http_contract"
       ]
     },
     {
@@ -319,7 +319,7 @@
       "status": "implemented",
       "phase": 6,
       "required_tests": [
-        "crates/crab-sdk/tests/http_git.rs::server_force_rejection_is_typed"
+        "crates/crab-sdk/tests/http_git/main.rs::server_force_rejection_is_typed"
       ]
     },
     {
@@ -349,7 +349,7 @@
       "status": "implemented",
       "phase": 6,
       "required_tests": [
-        "crates/crab-sdk/tests/http_git.rs::dry_run_http_contract"
+        "crates/crab-sdk/tests/http_git/main.rs::dry_run_http_contract"
       ]
     },
     {
@@ -379,7 +379,7 @@
       "status": "implemented",
       "phase": 6,
       "required_tests": [
-        "crates/crab-sdk/tests/http_git.rs::unsupported_http_extensions_remain_disabled"
+        "crates/crab-sdk/tests/http_git/main.rs::unsupported_http_extensions_remain_disabled"
       ]
     },
     {
@@ -409,7 +409,7 @@
       "status": "implemented",
       "phase": 6,
       "required_tests": [
-        "crates/crab-sdk/tests/http_git.rs::unsupported_http_extensions_remain_disabled"
+        "crates/crab-sdk/tests/http_git/main.rs::unsupported_http_extensions_remain_disabled"
       ]
     },
     {
@@ -439,7 +439,7 @@
       "status": "implemented",
       "phase": 6,
       "required_tests": [
-        "crates/crab-sdk/tests/http_git.rs::linked_worktree_http_contract"
+        "crates/crab-sdk/tests/http_git/main.rs::linked_worktree_http_contract"
       ]
     },
     {
@@ -469,7 +469,7 @@
       "status": "implemented",
       "phase": 6,
       "required_tests": [
-        "crates/crab-sdk/tests/http_git.rs::sha256_http_contract"
+        "crates/crab-sdk/tests/http_git/main.rs::sha256_http_contract"
       ]
     },
     {
@@ -544,9 +544,9 @@
       "crates/crab-sdk/tests/managed.rs::revoked_push_never_commits",
       "crates/crab-sdk/tests/managed.rs::lost_finalize_reuses_push_id",
       "crates/crab-sdk/tests/managed.rs::placement_change_invalidates_cached_access",
-      "crates/crab-sdk/tests/http_git.rs::native_http_round_trip",
-      "crates/crab-sdk/tests/http_git.rs::server_force_rejection_is_typed",
-      "crates/crab-sdk/tests/http_git.rs::lost_acknowledgement_is_indeterminate"
+      "crates/crab-sdk/tests/http_git/main.rs::native_http_round_trip",
+      "crates/crab-sdk/tests/http_git/main.rs::server_force_rejection_is_typed",
+      "crates/crab-sdk/tests/http_git/main.rs::lost_acknowledgement_is_indeterminate"
     ]
   }
 }

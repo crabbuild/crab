@@ -129,22 +129,27 @@ impl ManagedRepository {
     pub fn id(&self) -> &str {
         &self.id
     }
+
     #[must_use]
     pub fn organization_id(&self) -> &str {
         &self.organization_id
     }
+
     #[must_use]
     pub fn canonical_url(&self) -> &str {
         &self.canonical_url
     }
+
     #[must_use]
     pub const fn state(&self) -> ManagedRepositoryState {
         self.state
     }
+
     #[must_use]
     pub const fn revision(&self) -> u64 {
         self.revision
     }
+
     #[must_use]
     pub const fn protected_push(&self) -> bool {
         self.protected_push
@@ -163,6 +168,7 @@ impl ManagedPage {
     pub fn repositories(&self) -> &[ManagedRepository] {
         &self.repositories
     }
+
     #[must_use]
     pub fn next_cursor(&self) -> Option<&str> {
         self.next_cursor.as_deref()

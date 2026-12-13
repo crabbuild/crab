@@ -112,7 +112,7 @@ Two-level hex fan-out prevents flat-directory performance issues.
 - Download: SHA-256 verified before writing to local storage
 - Idempotent: duplicate uploads are detected and skipped
 
-Source: `crates/crab-lfs/src/object_store.rs`
+Source: `crates/crab-lfs/src/object_store/mod.rs`
 
 ## Transfer Agent Protocol
 

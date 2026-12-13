@@ -8,8 +8,8 @@ multipart upload. Higher layers own Git, Xet, metadata, and publication policy.
 
 Primary sources:
 
-- `crates/crab-storage/src/provider_store.rs`
-- `crates/crab-storage/src/store.rs`
+- `crates/crab-storage/src/provider_store/mod.rs`
+- `crates/crab-storage/src/store/mod.rs`
 - `crates/crab-storage/src/layout.rs`
 - `crates/crab-storage/src/retry.rs`
 - `crates/crab-storage/src/error_map.rs`

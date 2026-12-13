@@ -68,7 +68,7 @@ jobs:
             local repo_docs=false
             while IFS= read -r file; do
               case "${file}" in
-                Cargo.toml|Cargo.lock|crates/*|packages/ui/*|.github/workflows/*) rust=true ;;
+                .cargo/config.toml|Cargo.toml|Cargo.lock|crates/*|packages/desktop/agent/*|packages/ui/*|.github/workflows/*) rust=true ;;
                 crab/docs/*) repo_docs=true ;;
                 crab/*) rust=true ;;
                 packages/web/content/*) docs=true ;;
@@ -154,8 +154,10 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Check Rust module layout and formatting
+        run: |
+          cargo check-layout
+          cargo format --check
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2

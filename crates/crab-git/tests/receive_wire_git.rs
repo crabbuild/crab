@@ -13,6 +13,7 @@ use gix_hash::ObjectId;
 const NULL_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
 struct GitChild(Child);
+
 impl Drop for GitChild {
     fn drop(&mut self) {
         let _ = self.0.kill();

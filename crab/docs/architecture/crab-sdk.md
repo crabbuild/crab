@@ -69,17 +69,17 @@ historical documentation describes a retired implementation.
 | --- | --- | --- |
 | Workspace | `Cargo.toml`; `crab/docs/architecture/multi-crate-transition.md` retirement notice | Add a new package; no existing SDK to extend |
 | Remote reads | `crates/crab-remote-git/src/repository.rs`, `snapshot.rs`; HTTP read handlers; `tests/remote_repository.rs` | Preserve generation pinning, byte paths, limits, and explicit operation cleanup |
-| Per-operation limits | `crates/crab-remote-git/src/operation.rs` reads aggregate limits from repository state for deadlines, budgets, accessors and batch admission | Move operation-specific limits through every consuming path; reopening a repository must not be required to tighten a snapshot read budget |
+| Per-operation limits | `crates/crab-remote-git/src/operation/mod.rs` reads aggregate limits from repository state for deadlines, budgets, accessors and batch admission | Move operation-specific limits through every consuming path; reopening a repository must not be required to tighten a snapshot read budget |
 | SDK path validation | `crates/crab-remote-git/src/path.rs` deliberately preserves dot-like components; HTTP callers use that raw Git contract | SDK-owned `GitPath` must enforce the stricter section-4 input contract without changing the raw reader's semantics |
 | File content | `crates/crab-read/src/lib.rs`; CLI hydration and protected receive | Share verified reconstruction; raw Git blobs and hydrated content are separate APIs |
-| Content ranges | `crates/crab-read/src/hydrator.rs`; VFS range readers and CLI hydration facade | Existing range helper buffers the requested range and creates its own cancellation token; add shared bounded streaming with caller-owned cancellation for SDK streams |
-| LFS streaming | `crates/crab-lfs/src/object_store.rs` `get_verified_stream_at`; HTTP LFS download | The current helper attempts a verification-receipt write, then opens another read; SDK reads need a read-only owner path and proof that delivered bytes match the verified object version |
-| Ref publication | `crates/crab-write/src/capsule_protocol.rs`; `crates/crab-remote/src/prepare/capsule.rs` and `publication.rs`; CLI and protected receive | Native commit still requires caller authorization, shared leases/fences, dependency proof and read readiness |
+| Content ranges | `crates/crab-read/src/hydrator/mod.rs`; VFS range readers and CLI hydration facade | Existing range helper buffers the requested range and creates its own cancellation token; add shared bounded streaming with caller-owned cancellation for SDK streams |
+| LFS streaming | `crates/crab-lfs/src/object_store/mod.rs` `get_verified_stream_at`; HTTP LFS download | The current helper attempts a verification-receipt write, then opens another read; SDK reads need a read-only owner path and proof that delivered bytes match the verified object version |
+| Ref publication | `crates/crab-write/src/capsule_protocol/mod.rs`; `crates/crab-remote/src/prepare/capsule.rs` and `publication.rs`; CLI and protected receive | Native commit still requires caller authorization, shared leases/fences, dependency proof and read readiness |
 | Attribution | `crates/crab-metadata/src/capsule_protocol/plan.rs`; native publication, recovery and checkpoint | Read immutable commitment evidence without repair; current ref equality is not historical commit proof |
 | Direct transfer | `crab/src/git/fetch.rs`, `push.rs`, `capsule_push.rs`, `upload_pack_wire.rs`; remote helper and import | Extract orchestration with callers in the same phase; wrapping CLI argument structs is insufficient |
 | Local workflow | `crab/src/cmd/clone.rs`, `pull.rs`, `add.rs`; `crab/src/git/process.rs`; `crab/tests/e2e_add_commit_push.rs` | Extract reusable worktree services and owned subprocess handling |
 | Filters | `crab/src/cmd/init.rs` `DRIVER_CONFIG`; `crab/src/git/worktree_hydration.rs` | Full local mode needs a compatible executable and shared configuration |
-| Managed access | `crates/crab-git/src/url.rs`; `crates/crab-auth-store/src/managed_repository.rs`; `crates/crab-auth/src/managed/client.rs` | Preserve direct/managed classification, grants, prepare/finalize, and lifecycle endpoints |
+| Managed access | `crates/crab-git/src/url.rs`; `crates/crab-auth-store/src/managed_repository/mod.rs`; `crates/crab-auth/src/managed/client.rs` | Preserve direct/managed classification, grants, prepare/finalize, and lifecycle endpoints |
 | Protected writer | `crates/crab-auth-server/src/receive/workflow.rs` | Final authorization and publication remain server responsibilities |
 | HTTP receive | `crates/crab-server/src/git/receive/publish.rs`; `receive_tests.rs`, `receive_fault_tests.rs` | Share publication mechanics while retaining HTTP policy; current server rejects forced updates |
 | Release | Supporting crate manifests are publishable; exact sibling versions retain workspace paths for development | Verify packaged consumers and publish the dependency closure deliberately before publishing the SDK |
@@ -863,7 +863,7 @@ user-visible contracts and are the initial matrix validator references.
 | 5 | `crates/crab-sdk/tests/local_edit.rs` | `stage_commit_push_round_trip`, `cli_and_sdk_share_staging`, `hydrated_status_is_clean`, `dirty_checkout_preserves_bytes` |
 | 5 | `crates/crab-sdk/tests/local_pull.rs` | `ff_only_preserves_diverged_head`, `merge_and_rebase_resume_conflicts`, `hydration_failure_reports_new_head`, `abort_preserves_later_user_edits` |
 | 6 | `crates/crab-sdk/tests/managed.rs` | `managed_lifecycle_round_trip`, `revoked_push_never_commits`, `lost_finalize_reuses_push_id`, `placement_change_invalidates_cached_access` |
-| 6 | `crates/crab-sdk/tests/http_git.rs` | `native_http_round_trip`, `server_force_rejection_is_typed`, `lost_acknowledgement_is_indeterminate` |
+| 6 | `crates/crab-sdk/tests/http_git/main.rs` | `native_http_round_trip`, `server_force_rejection_is_typed`, `lost_acknowledgement_is_indeterminate` |
 | 7 | `crab/scripts/qualify_sdk.py` | Runs real-backend targets and independent Git/byte checks; emits the required report fields |
 | 8 | `crates/crab-sdk/tests/package-consumer/` | Separate workspace for minimal, remote/files, Results, local and service published-package consumers |
 

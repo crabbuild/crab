@@ -79,7 +79,7 @@ Organization membership.
   thread-safety proofs.
 - Runtime metrics use a sampled callback at the same composition boundary.
   Request cancellation, native drain and metric values stay owned by the SDK.
-- `cells/application.rs` shares transaction, replay and output handling. Each
+- `cells/application/mod.rs` shares transaction, replay and output handling. Each
   native class owns its schema and operation dispatch.
 - The bounded envelope is buffered before owner dispatch, so Cellar can safely
   retry stale routes. It is not forwarded as a non-replayable upload stream.

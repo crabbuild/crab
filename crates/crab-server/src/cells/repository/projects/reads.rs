@@ -6,6 +6,7 @@ use super::super::{
 use super::*;
 
 pub(crate) struct WorkSummaries;
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkQuery {
@@ -14,12 +15,14 @@ pub(crate) struct WorkQuery {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_issue_type: bool,
 }
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct IssueTypeField {
     pub selection: Option<issue_type::Selection>,
     pub editable_version: Option<u64>,
 }
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkDetails {
@@ -34,6 +37,7 @@ pub(crate) struct WorkDetails {
     pub links: Vec<SubjectSummary>,
     pub more_links: bool,
 }
+
 fn work_details(
     context: &mut Transaction<'_>,
     subject: Subject,
@@ -98,11 +102,13 @@ fn work_details(
         more_links: page.next.is_some(),
     }))
 }
+
 impl Read for WorkSummaries {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 397;
     type Input = WorkQuery;
     type Output = Vec<Option<WorkDetails>>;
+
     fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
         if input.subjects.len() > 50 {
             return Err(Error::Invalid("work lookup is limited to 50 subjects"));
@@ -143,6 +149,7 @@ impl Read for WorkSummaries {
             .collect()
     }
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectQuery {
@@ -150,18 +157,22 @@ pub(crate) struct ProjectQuery {
     pub archived: bool,
     pub templates: bool,
 }
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectPage {
     pub items: Vec<Project>,
     pub next: Option<Uuid>,
 }
+
 pub(crate) struct ListProjects;
+
 impl Read for ListProjects {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 391;
     type Input = ProjectQuery;
     type Output = ProjectPage;
+
     fn execute(context: &mut Transaction<'_>, input: ProjectQuery) -> Result<Self::Output> {
         preparation::ensure_ready(context)?;
         let rows=context.query("SELECT data FROM repository_projects WHERE archived=? AND (?=0 OR is_template=1) AND id>? ORDER BY id LIMIT 21",&[SqlValue::Integer(i64::from(input.archived)),SqlValue::Integer(i64::from(input.templates)),id(input.after.unwrap_or_default())])?;
@@ -182,17 +193,21 @@ impl Read for ListProjects {
         })
     }
 }
+
 pub(crate) struct GetProject;
+
 impl Read for GetProject {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 392;
     type Input = Uuid;
     type Output = Option<Project>;
+
     fn execute(context: &mut Transaction<'_>, input: Uuid) -> Result<Self::Output> {
         preparation::ensure_ready(context)?;
         load(context, input)
     }
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ItemQuery {
@@ -211,6 +226,7 @@ pub(crate) struct ItemQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_by: Option<GroupBy>,
 }
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Row {
@@ -227,6 +243,7 @@ pub(crate) struct Row {
     pub links: Vec<SubjectSummary>,
     pub more_links: bool,
 }
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ItemPage {
@@ -239,12 +256,15 @@ pub(crate) struct ItemPage {
     pub group_counts: Option<BTreeMap<String, u64>>,
     pub total: u64,
 }
+
 pub(crate) struct Items;
+
 impl Read for Items {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 393;
     type Input = ItemQuery;
     type Output = Option<ItemPage>;
+
     fn execute(context: &mut Transaction<'_>, input: ItemQuery) -> Result<Self::Output> {
         preparation::ensure_ready(context)?;
         if !text_valid(&input.query, 256, false) {
@@ -425,12 +445,15 @@ impl Read for Items {
         }))
     }
 }
+
 pub(crate) struct Memberships;
+
 impl Read for Memberships {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 395;
     type Input = Subject;
     type Output = Option<Vec<(Project, Item)>>;
+
     fn execute(context: &mut Transaction<'_>, subject: Subject) -> Result<Self::Output> {
         preparation::ensure_ready(context)?;
         if subject.summary(context)?.is_none() {
@@ -459,12 +482,15 @@ pub(crate) struct CandidateQuery {
     pub q: String,
     pub kind: Option<SubjectKind>,
 }
+
 pub(crate) struct Candidates;
+
 impl Read for Candidates {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 396;
     type Input = CandidateQuery;
     type Output = Vec<SubjectSummary>;
+
     fn execute(context: &mut Transaction<'_>, input: CandidateQuery) -> Result<Self::Output> {
         // The shared picker reads only canonical discussion metadata and search.
         if !text_valid(&input.q, 256, false) {

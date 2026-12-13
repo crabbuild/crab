@@ -50,11 +50,13 @@ async fn finalization_receipt_binds_the_entire_original_native_decision() {
 }
 
 pub(in crate::cells::organization) struct MaximumTeamVersion;
+
 impl Mutation for MaximumTeamVersion {
     const CLASS: &'static str = crate::cells::organization::CLASS;
     const ID: u32 = 65_505;
     type Input = Key;
     type Output = ();
+
     fn execute(context: &mut Transaction<'_>, input: Key) -> Result<MutationResult<()>> {
         context.query(
             "UPDATE organization_teams SET version=9007199254740991 WHERE id=?",
@@ -63,6 +65,7 @@ impl Mutation for MaximumTeamVersion {
         Ok(MutationResult::Success(()))
     }
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn exhausted_team_version_refuses_projection_without_any_authority_or_binding_effect() {
     let f = fixture().await;
@@ -107,6 +110,7 @@ async fn exhausted_team_version_refuses_projection_without_any_authority_or_bind
     assert!(after.is_none());
     assert!(binding.is_none());
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn oversized_projection_is_rejected_before_creating_native_authority() {
     let f = fixture().await;
@@ -135,6 +139,7 @@ async fn oversized_projection_is_rejected_before_creating_native_authority() {
     assert!(after.is_none());
     assert!(binding.is_none());
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sync_only_consent_upgrade_has_a_new_generation_and_old_receipts_cannot_broaden_it() {
     let f = fixture().await;
@@ -193,6 +198,7 @@ async fn sync_only_consent_upgrade_has_a_new_generation_and_old_receipts_cannot_
     assert!(state.is_some_and(|member| member.active && member.version == 1));
     assert_eq!(current.unwrap().generation, broad.binding.generation);
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn owner_promotion_adds_manual_provenance_and_managed_retirement_cannot_remove_it() {
     let f = fixture().await;
@@ -231,6 +237,7 @@ async fn owner_promotion_adds_manual_provenance_and_managed_retirement_cannot_re
     };
     assert!(sources.manual);
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn bound_subtree_deletion_is_atomic_and_only_succeeds_after_unlink() {
     let f = fixture().await;

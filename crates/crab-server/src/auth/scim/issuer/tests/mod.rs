@@ -10,6 +10,7 @@ use crate::tests::http::{Harness, TEST_SCIM_TOKEN};
 use axum::http::header;
 use reqwest::Method;
 use serde_json::{Value, json};
+
 async fn scim(h: &Harness, method: Method, path: &str, value: Value) -> reqwest::Response {
     h.http
         .request(method, format!("{}{ROOT}{path}", h.origin))

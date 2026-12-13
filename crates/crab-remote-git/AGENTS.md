@@ -13,12 +13,12 @@ Owns bounded filesystem-free Git reads from caller-validated captured metadata, 
 2. `crates/crab-remote-git/src/repository.rs` — `RemoteGitRepository::from_snapshot / RepositoryIdentity`: identity and immutable capture binding.
 3. `crates/crab-remote-git/src/snapshot/mod.rs` — `RemoteGitSnapshot`: pinned commit/tree operations.
 4. `crates/crab-remote-git/src/tree_listing.rs` — bounded prefix/continuation blob pages in canonical Git path order.
-5. `crates/crab-remote-git/src/operation.rs` — `OperationContext::finish`: budgets, cancellation, and explicit finish.
-6. `crates/crab-remote-git/src/reader.rs` — `RemoteGitReader::read_with_session`: object lookup and verified decoding.
+5. `crates/crab-remote-git/src/operation/mod.rs` — `OperationContext::finish`: budgets, cancellation, and explicit finish.
+6. `crates/crab-remote-git/src/reader/mod.rs` — `RemoteGitReader::read_with_session`: object lookup and verified decoding.
 
 Trace one path: service capture in `crates/crab-remote/src/browse_indexes.rs`
 → `CapsuleRepositoryView::git_repository_from_store` in
-`crates/crab-read/src/capsule_protocol.rs`
+`crates/crab-read/src/capsule_protocol/mod.rs`
 → `RemoteGitRepository::from_snapshot_with_lookup_sources` in
 `crates/crab-remote-git/src/repository.rs`. The caller owns live Capsule authority;
 this crate opens no stored manifest or ref journal.
@@ -28,9 +28,9 @@ this crate opens no stored manifest or ref journal.
 | Task | Start here | Also inspect |
 | --- | --- | --- |
 | Repository consistency | `crates/crab-remote-git/src/repository.rs` | `crates/crab-server/src/server/mod.rs` |
-| Object range/decode | `crates/crab-remote-git/src/reader.rs` | `crates/crab-remote-git/src/pack.rs` |
+| Object range/decode | `crates/crab-remote-git/src/reader/mod.rs` | `crates/crab-remote-git/src/pack.rs` |
 | Bounded recursive listing | `crates/crab-remote-git/src/tree_listing.rs` | `crates/crab-s3-gateway/src/gateway.rs` |
-| Operation lifetime | `crates/crab-remote-git/src/operation.rs` | `crates/crab-remote-git/src/runtime.rs` |
+| Operation lifetime | `crates/crab-remote-git/src/operation/mod.rs` | `crates/crab-remote-git/src/runtime/mod.rs` |
 
 ## Invariants
 
@@ -39,14 +39,14 @@ this crate opens no stored manifest or ref journal.
   out of generic revision resolution.
   Source: `crates/crab-remote-git/src/repository.rs`.
 - Finish each OperationContext with its semantic result so the locator session closes and close failures remain observable. Runtime shutdown is a separate process-lifecycle obligation.
-  Source: `crates/crab-remote-git/src/operation.rs`.
+  Source: `crates/crab-remote-git/src/operation/mod.rs`.
 - Preserve operation work budgets and cancellation through object lookup/decode, including cache hits; individual request limits do not bound aggregate work.
-  Source: `crates/crab-remote-git/src/operation.rs`.
+  Source: `crates/crab-remote-git/src/operation/mod.rs`.
 - Preserve complete-path byte ordering and exclusive continuation when seeking recursive blob pages; an S3-sized page must not traverse or hydrate the complete repository.
   Source: `crates/crab-remote-git/src/tree_listing.rs`.
 
 - Range coalescing limits merging, not individual entry admission. Keep per-entry ReaderLimits and aggregate OperationBudget checks before fetching; do not split or truncate a valid larger pack entry to fit the merge threshold.
-  Source: `crates/crab-remote-git/src/reader.rs`.
+  Source: `crates/crab-remote-git/src/reader/mod.rs`.
 
 - Edge batch reads verify all reconstructed objects before publication. A
   recoverable range waits for in-flight edge responses. Denial stops the read,
@@ -63,7 +63,7 @@ No declared Cargo features. Inspect locked gix-pack/delta and SlateDB session co
 
 ## Verification
 
-Inline operation tests cover close-error precedence. `crates/crab-remote-git/tests/remote_repository.rs` covers repository behavior with real Git fixtures; inspect fixture requirements before broad execution.
+Unit tests for operation cover close-error precedence. `crates/crab-remote-git/tests/remote_repository.rs` covers repository behavior with real Git fixtures; inspect fixture requirements before broad execution.
 
 Run from repository root; root `AGENTS.md` owns build directories and caching.
 

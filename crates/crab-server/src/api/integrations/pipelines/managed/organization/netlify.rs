@@ -31,7 +31,7 @@ pub(super) fn resolve(server: &Server, org: Uuid, actor: Uuid, secret: String) -
 
 async fn api<T: serde::de::DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T> {
     #[cfg(test)]
-    let request = deployments::tests::route(request);
+    let request = deployments::route(request);
     http::send(request).await.map_err(|_| {
         Error::Invalid("Netlify authorization failed. Check the OAuth application and try again.")
     })
@@ -112,7 +112,7 @@ async fn oauth_grant_is_bound_to_the_owner_and_never_returns_the_access_token() 
             .await
             .unwrap()
     });
-    deployments::tests::FIXTURE
+    deployments::FIXTURE
         .scope(origin, async {
             let begin = exchange(
                 &h.server,

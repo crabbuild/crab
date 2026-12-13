@@ -109,6 +109,7 @@ pub(crate) struct DevelopmentEndpoint {
 }
 
 pub(crate) struct GetDevelopmentEndpoint;
+
 impl crate::cells::application::Read for GetDevelopmentEndpoint {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 467;

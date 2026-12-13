@@ -721,4 +721,5 @@ pub async fn reader_claims(
 }
 
 #[cfg(test)]
+#[path = "repository_gc_tests.rs"]
 mod tests;

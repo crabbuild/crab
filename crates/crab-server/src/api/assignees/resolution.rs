@@ -63,6 +63,7 @@ impl Selection {
             principal: current.principal,
         })
     }
+
     pub(crate) fn view(&self, selected: &[Assignee]) -> Vec<serde_json::Value> {
         selected
             .iter()
@@ -76,6 +77,7 @@ impl Selection {
             })
             .collect()
     }
+
     pub fn validate(roster: &Roster, mut ids: Vec<Uuid>) -> Result<Vec<Assignee>> {
         ids.sort_unstable();
         if ids.len() > 10 || ids.windows(2).any(|p| p[0] == p[1]) {

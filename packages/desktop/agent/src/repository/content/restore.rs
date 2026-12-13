@@ -181,4 +181,5 @@ impl GitRestoration {
 }
 
 #[cfg(test)]
+#[path = "restore_tests.rs"]
 mod tests;

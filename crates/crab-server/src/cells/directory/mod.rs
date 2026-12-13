@@ -48,6 +48,7 @@ pub(crate) struct IdentityKey {
     pub issuer: String,
     pub subject: String,
 }
+
 impl IdentityKey {
     pub(crate) fn validate(&self) -> Result<()> {
         if self.issuer.is_empty()
@@ -80,6 +81,7 @@ pub(crate) struct ActorProfile {
 
 impl TryFrom<&[SqlValue]> for ActorProfile {
     type Error = Error;
+
     fn try_from(row: &[SqlValue]) -> Result<Self> {
         let [
             SqlValue::Blob(id),
@@ -108,22 +110,27 @@ impl TryFrom<&[SqlValue]> for ActorProfile {
 }
 
 pub(crate) struct GetOwnProfile;
+
 impl Read for GetOwnProfile {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 3;
     type Input = IdentityKey;
     type Output = Option<ActorProfile>;
+
     fn execute(context: &mut Transaction<'_>, identity: IdentityKey) -> Result<Self::Output> {
         identity.validate()?;
         own_profile(context, &identity)
     }
 }
+
 pub(crate) struct GetActor;
+
 impl Read for GetActor {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 4;
     type Input = Uuid;
     type Output = Option<ActorProfile>;
+
     fn execute(context: &mut Transaction<'_>, id: Uuid) -> Result<Self::Output> {
         if id.is_nil() {
             return Err(Error::Invalid("actor ID is invalid"));
@@ -131,12 +138,15 @@ impl Read for GetActor {
         profile(context, id)
     }
 }
+
 pub(crate) struct GetDirectoryRevision;
+
 impl Read for GetDirectoryRevision {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 5;
     type Input = ();
     type Output = u64;
+
     fn execute(context: &mut Transaction<'_>, _: ()) -> Result<Self::Output> {
         let row = context.query(
             "SELECT app_revision FROM directory_identity WHERE singleton = 1",
@@ -175,8 +185,7 @@ pub(in crate::cells) fn initialize(
         (GetDirectoryState::ID, false) | (MigrateDirectory::ID, true)
     );
     #[cfg(test)]
-    let maintenance =
-        maintenance || (operation == migration::tests::InspectSource::ID && !mutation);
+    let maintenance = maintenance || (operation == migration::InspectSource::ID && !mutation);
     if format(context)? != 2 && !maintenance {
         return Err(Error::SchemaUnavailable);
     }
@@ -207,6 +216,7 @@ fn profile(context: &Transaction<'_>, id: Uuid) -> Result<Option<ActorProfile>> 
     actor.avatar = avatar::load(context, actor.id)?;
     Ok(Some(actor))
 }
+
 fn own_profile(context: &Transaction<'_>, identity: &IdentityKey) -> Result<Option<ActorProfile>> {
     let rows = context.query(
         &format!("SELECT {COLUMNS} FROM profiles p JOIN accounts a ON a.id = p.id WHERE a.issuer = ? AND a.subject = ?"),
@@ -222,6 +232,7 @@ fn own_profile(context: &Transaction<'_>, identity: &IdentityKey) -> Result<Opti
     actor.avatar = avatar::load(context, actor.id)?;
     Ok(Some(actor))
 }
+
 fn advance(context: &Transaction<'_>) -> Result<()> {
     let result = context.query("UPDATE directory_identity SET app_revision = app_revision + 1 WHERE singleton = 1 AND app_revision < 9007199254740991", &[])?;
     if result.rows_affected != 1 {
@@ -248,9 +259,7 @@ pub(in crate::cells) fn dispatch_read(
         }
         avatar::GetOwnAvatar::ID => invoke_read::<avatar::GetOwnAvatar>(context, input),
         #[cfg(test)]
-        migration::tests::InspectSource::ID => {
-            invoke_read::<migration::tests::InspectSource>(context, input)
-        }
+        migration::InspectSource::ID => invoke_read::<migration::InspectSource>(context, input),
         GetDirectoryState::ID => invoke_read::<GetDirectoryState>(context, input),
         GetOwnProfile::ID => invoke_read::<GetOwnProfile>(context, input),
         GetActor::ID => invoke_read::<GetActor>(context, input),
@@ -296,6 +305,7 @@ pub(in crate::cells) fn dispatch_read(
         _ => Err(Error::Invalid("unknown directory query")),
     }
 }
+
 pub(in crate::cells) fn dispatch_mutation(
     context: &mut Transaction<'_>,
     id: u32,
@@ -305,8 +315,8 @@ pub(in crate::cells) fn dispatch_mutation(
         security_audit::Prepare::ID => invoke_mutation::<security_audit::Prepare>(context, input),
         security_audit::Append::ID => invoke_mutation::<security_audit::Append>(context, input),
         #[cfg(test)]
-        migration::tests::SeedVersionOne::ID => {
-            invoke_mutation::<migration::tests::SeedVersionOne>(context, input)
+        migration::SeedVersionOne::ID => {
+            invoke_mutation::<migration::SeedVersionOne>(context, input)
         }
         MigrateDirectory::ID => invoke_mutation::<MigrateDirectory>(context, input),
         RegisterAccounts::ID => invoke_mutation::<RegisterAccounts>(context, input),

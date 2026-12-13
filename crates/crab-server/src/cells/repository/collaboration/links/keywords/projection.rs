@@ -60,6 +60,7 @@ pub(crate) struct Snapshot {
 }
 
 pub(crate) struct View;
+
 impl Read for View {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 470;
@@ -91,6 +92,7 @@ impl Read for View {
 }
 
 pub(crate) struct Pending;
+
 impl Read for Pending {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 471;
@@ -109,6 +111,7 @@ impl Read for Pending {
 }
 
 pub(crate) struct Acknowledge;
+
 impl Mutation for Acknowledge {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 470;
@@ -135,6 +138,7 @@ enum Scan {
 }
 
 pub(crate) struct Backfill;
+
 impl Mutation for Backfill {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 471;

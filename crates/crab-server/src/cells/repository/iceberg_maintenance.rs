@@ -121,6 +121,7 @@ impl State {
 }
 
 pub(crate) struct Status;
+
 impl Read for Status {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 520;
@@ -143,6 +144,7 @@ pub(crate) struct ConfigureInput {
 }
 
 pub(crate) struct Configure;
+
 impl Mutation for Configure {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 520;
@@ -184,6 +186,7 @@ pub(crate) struct ClaimInput {
 }
 
 pub(crate) struct Claim;
+
 impl Mutation for Claim {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 521;
@@ -238,6 +241,7 @@ pub(crate) struct FinishInput {
 }
 
 pub(crate) struct Finish;
+
 impl Mutation for Finish {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 522;

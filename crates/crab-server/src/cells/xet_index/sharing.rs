@@ -38,6 +38,7 @@ pub(crate) enum CandidatePlan {
 }
 
 pub(crate) struct PlanCandidates;
+
 pub(crate) struct PublishCandidates;
 
 impl Read for PlanCandidates {
@@ -85,6 +86,7 @@ impl Mutation for PublishCandidates {
 }
 
 pub(crate) struct RecordCandidates;
+
 pub(crate) struct Candidates;
 
 impl Mutation for RecordCandidates {
@@ -160,6 +162,7 @@ pub(crate) struct XorbOffer {
 }
 
 pub(crate) struct OfferXorb;
+
 pub(crate) struct ReusedXorb;
 
 impl Mutation for OfferXorb {

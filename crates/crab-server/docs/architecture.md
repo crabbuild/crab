@@ -47,7 +47,7 @@ routing, leases, activation, SQLite/LTX persistence, replication, and recovery.
 
 The HTTP boundary authorizes the principal against the repository catalog.
 `cells/client.rs` sends the typed operation through native ingress;
-`cells/application.rs` routes by repository UUID and executes a bounded SQL
+`cells/application/mod.rs` routes by repository UUID and executes a bounded SQL
 transaction. The native SDK supplies the current owner and its output gate.
 Read receipts bind repository identity and application revision. Serving never
 creates missing application schema.
@@ -148,7 +148,7 @@ Read these sources in order:
 | [api/issues/mod.rs](../src/api/issues/mod.rs) | Route body limit, request extraction, HTTP contract, and typed command/query invocation |
 | [app.rs](../src/app.rs) | Admission timeout, repository access, input validation, and HTTP error mapping |
 | [cells/client.rs](../src/cells/client.rs) | Typed requests through native ingress |
-| [cells/application.rs](../src/cells/application.rs) | Transaction, replay receipts, and native output gate |
+| [cells/application/mod.rs](../src/cells/application/mod.rs) | Transaction, replay receipts, and native output gate |
 | [cells/repository/issues/](../src/cells/repository/issues/mod.rs) | SQLite transaction, submission reservation, number allocation, and typed outcome |
 | [Cellar SDK](https://github.com/crabbuild/cellar) | Native ownership, persistence, recovery, and output durability |
 

@@ -14,12 +14,15 @@ use crate::error::MetadataError;
 use crate::error::Result;
 
 #[cfg(test)]
+#[path = "store_tests.rs"]
 mod tests;
 
 #[cfg(test)]
+#[path = "store_ref_capture_tests.rs"]
 mod ref_capture_tests;
 
 #[cfg(test)]
+#[path = "store_catalog_order_tests.rs"]
 mod catalog_order_tests;
 
 /// A verified stored root and the provider token protecting its next update.
@@ -755,10 +758,12 @@ struct RefCaptureBudget {
     max_heads: usize,
     remaining: std::sync::atomic::AtomicU64,
 }
+
 impl RefCaptureBudget {
     fn remaining(&self) -> u64 {
         self.remaining.load(std::sync::atomic::Ordering::Relaxed)
     }
+
     fn consume(&self, bytes: u64) -> Result<()> {
         self.remaining
             .try_update(

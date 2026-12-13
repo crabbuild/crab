@@ -12,10 +12,10 @@ Owns lease/admission and active-active write coordination mechanics. Callers cho
 1. `crates/crab-coordination/src/lib.rs` — feature-gated exports.
 2. `crates/crab-coordination/src/push_lock.rs` — `PushLock`: holder-checked lease lifecycle.
 3. `crates/crab-coordination/src/lease_operation.rs` — `while_renewing`: renewal while draining an operation.
-4. `crates/crab-coordination/src/gc_fence.rs` — public GC lease lifecycle; `gc_fence/{state,writer,sweep}.rs` own canonical schema, private claims and the sweep gate.
+4. `crates/crab-coordination/src/gc_fence/mod.rs` — public GC lease lifecycle; `gc_fence/{state,writer,sweep}.rs` own canonical schema, private claims and the sweep gate.
 5. `crates/crab-coordination/src/write_coordinator.rs` — `WriteCoordinator / PushTransactionState`: transaction state contract.
 
-Trace one path: `crates/crab-write/src/generation.rs` → `while_renewing` in
+Trace one path: `crates/crab-write/src/generation/mod.rs` → `while_renewing` in
 `crates/crab-coordination/src/lease_operation.rs` → `PushLock::renew` in
 `crates/crab-coordination/src/push_lock.rs`. The caller still releases its lease.
 
@@ -23,8 +23,8 @@ Trace one path: `crates/crab-write/src/generation.rs` → `while_renewing` in
 
 | Task | Start here | Also inspect |
 | --- | --- | --- |
-| Lease cancellation | `crates/crab-coordination/src/lease_operation.rs` | `crates/crab-write/src/generation.rs` |
-| GC fence lifecycle | `crates/crab-coordination/src/gc_fence.rs` | `crab/src/cmd/gc` |
+| Lease cancellation | `crates/crab-coordination/src/lease_operation.rs` | `crates/crab-write/src/generation/mod.rs` |
+| GC fence lifecycle | `crates/crab-coordination/src/gc_fence/mod.rs` | `crab/src/cmd/gc` |
 | Active-active transitions | `crates/crab-coordination/src/write_coordinator.rs` | `crates/crab-coordination/src/active_active_runtime.rs` |
 
 ## Invariants

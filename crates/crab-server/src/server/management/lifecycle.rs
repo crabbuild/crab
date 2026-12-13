@@ -55,6 +55,7 @@ pub(super) fn routes() -> Router<Arc<Server>> {
         )
         .layer(axum::extract::DefaultBodyLimit::max(1024))
 }
+
 async fn status<R: crate::cells::application::Read<Input = (), Output = LifecycleStatus>>(
     State(server): State<Arc<Server>>,
     Path(key): Path<(String, String)>,
@@ -65,6 +66,7 @@ async fn status<R: crate::cells::application::Read<Input = (), Output = Lifecycl
         cell.client.query::<R>(&cell.target, None, ()).await,
     )?))
 }
+
 async fn prepare<
     M: crate::cells::application::Mutation<
             Input = PrepareLifecycleInput,
@@ -111,6 +113,7 @@ async fn submissions_status(
             .await,
     )?))
 }
+
 async fn prepare_submissions(
     State(server): State<Arc<Server>>,
     Path((owner, name, kind)): Path<(

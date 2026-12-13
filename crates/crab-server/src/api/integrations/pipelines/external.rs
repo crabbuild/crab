@@ -134,4 +134,5 @@ impl Adapter for External {
 }
 
 #[cfg(test)]
+#[path = "external_tests.rs"]
 mod tests;

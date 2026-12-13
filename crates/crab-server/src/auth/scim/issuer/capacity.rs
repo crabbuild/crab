@@ -5,6 +5,7 @@ struct Budget {
     bytes: usize,
     limit: usize,
 }
+
 impl Write for Budget {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.bytes = self
@@ -14,15 +15,18 @@ impl Write for Budget {
             .ok_or_else(|| io::Error::other("SCIM snapshot exceeds its encoded budget"))?;
         Ok(bytes.len())
     }
+
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
+
 fn encoded(value: &impl Serialize, limit: usize) -> Result<usize> {
     let mut budget = Budget { bytes: 0, limit };
     serde_json::to_writer(&mut budget, value).map_err(|_| Error::capacity())?;
     Ok(budget.bytes)
 }
+
 fn add(total: &mut usize, bytes: usize, limit: usize) -> Result<()> {
     *total = total
         .checked_add(bytes)

@@ -10,6 +10,8 @@ Scoped rules for `crates/`. Root `AGENTS.md` also applies.
 
 ## Code Map
 
+`crab-xtask` implements `cargo check-layout` and `cargo format` for the workspace. Keep this private tooling independent of product crates.
+
 ### Contracts, Git, and Pure Comparison
 
 - `crab-types` — shared serialized contracts for pointers, storage, replication, workflow, time, and cross-crate errors; keep dependency-light.

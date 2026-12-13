@@ -70,8 +70,8 @@ fn cache_service_workflow_gates_client_cache_integration_surfaces() {
         "crab/src/storage/**",
         "crab/src/cmd/add.rs",
         "crab/src/cmd/clone.rs",
-        "crab/src/cmd/doctor.rs",
-        "crab/src/cmd/hydrate.rs",
+        "crab/src/cmd/doctor/mod.rs",
+        "crab/src/cmd/hydrate/mod.rs",
     ] {
         assert!(body.contains(path), "{path}");
     }

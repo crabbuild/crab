@@ -164,4 +164,8 @@ impl Read for ListTimedDiscussions {
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+#[path = "chronology_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::SetFollowTimes;

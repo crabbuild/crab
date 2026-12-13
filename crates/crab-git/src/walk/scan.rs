@@ -198,4 +198,5 @@ impl<T: FindHeader> FindHeader for CheckedOdb<'_, T> {
 }
 
 #[cfg(test)]
+#[path = "scan_tests.rs"]
 mod tests;

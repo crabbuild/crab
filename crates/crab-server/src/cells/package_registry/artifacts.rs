@@ -208,6 +208,7 @@ pub(crate) enum PublishPackageOutcome {
 }
 
 pub(crate) struct PublishPackageAsset;
+
 impl Mutation for PublishPackageAsset {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 41;
@@ -420,6 +421,7 @@ pub(crate) enum SetPackageTagOutcome {
 }
 
 pub(crate) struct SetPackageTag;
+
 impl Mutation for SetPackageTag {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 42;
@@ -500,6 +502,7 @@ pub(crate) struct DeletePackageTagInput {
 }
 
 pub(crate) struct DeletePackageTag;
+
 impl Mutation for DeletePackageTag {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 43;
@@ -567,6 +570,7 @@ pub(crate) struct SetPackageYankInput {
 }
 
 pub(crate) struct SetPackageYank;
+
 impl Mutation for SetPackageYank {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 44;
@@ -631,6 +635,7 @@ pub(crate) struct PackageVersionActionInput {
 }
 
 pub(crate) struct SoftDeletePackageVersion;
+
 impl Mutation for SoftDeletePackageVersion {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 45;
@@ -711,6 +716,7 @@ pub(crate) enum RestorePackageVersionOutcome {
 }
 
 pub(crate) struct RestorePackageVersion;
+
 impl Mutation for RestorePackageVersion {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 46;
@@ -773,6 +779,7 @@ impl Mutation for RestorePackageVersion {
 }
 
 pub(crate) struct ListPackageSummaries;
+
 impl Read for ListPackageSummaries {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 47;
@@ -879,6 +886,7 @@ pub(crate) struct GetPackageDetailInput {
 }
 
 pub(crate) struct GetPackageDetail;
+
 impl Read for GetPackageDetail {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 48;
@@ -1007,6 +1015,7 @@ pub(crate) struct ResolvedPackageAsset {
 }
 
 pub(crate) struct ResolvePackageAsset;
+
 impl Read for ResolvePackageAsset {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 49;
@@ -1067,6 +1076,7 @@ impl Read for ResolvePackageAsset {
 }
 
 pub(crate) struct ListActivePackageVersions;
+
 impl Read for ListActivePackageVersions {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 50;

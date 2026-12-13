@@ -1345,6 +1345,7 @@ async fn bucket_gc_does_not_touch_workflow_objects() {
         "workflow experiment stage-refs blob was touched by bucket GC",
     );
 }
+
 #[path = "bucket_hint_tests.rs"]
 mod hint_tests;
 

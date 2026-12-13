@@ -36,6 +36,7 @@ pub(crate) enum Family {
     PersonalToken,
     S3Key,
 }
+
 impl Family {
     fn records(self) -> &'static str {
         match self {
@@ -43,6 +44,7 @@ impl Family {
             Self::S3Key => "s3-keys",
         }
     }
+
     fn index(self) -> (&'static str, &'static str) {
         match self {
             Self::PersonalToken => (
@@ -52,6 +54,7 @@ impl Family {
             Self::S3Key => ("identity-s3-keys", "crab identity s3 keys v1"),
         }
     }
+
     fn source(self) -> audit::Source {
         match self {
             Self::PersonalToken => audit::Source::PersonalToken,
@@ -71,6 +74,7 @@ pub(crate) enum Scope {
     PersonalToken(std::collections::BTreeSet<super::personal_tokens::Scope>),
     S3Key(super::s3_keys::Scope),
 }
+
 impl Scope {
     pub(crate) fn family(&self) -> Family {
         match self {
@@ -109,6 +113,7 @@ pub(super) struct Input {
     expires_in_days: u64,
     scope: Scope,
 }
+
 impl Input {
     pub(super) fn new(
         request_id: Uuid,
@@ -150,6 +155,7 @@ enum Origin {
         denial: Option<audit::CredentialRevocation>,
     },
 }
+
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Facts {
@@ -159,12 +165,14 @@ struct Facts {
     expires_at: u64,
     sign_in_id: Option<Uuid>,
 }
+
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct PendingEvent {
     delta: Delta,
     digest: [u8; 32],
 }
+
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Primary {
@@ -192,18 +200,21 @@ enum Cancellation {
     Browser(BrowserCancellation),
     Ineligible(PendingDenial),
 }
+
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct BrowserCancellation {
     sign_in_id: Uuid,
     at_ms: u64,
 }
+
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct PendingDenial {
     reason: audit::CredentialRevocation,
     at_ms: u64,
 }
+
 impl Cancellation {
     fn browser(sign_in_id: Uuid) -> Result<Self, AuthError> {
         if sign_in_id.is_nil() {
@@ -214,6 +225,7 @@ impl Cancellation {
             at_ms: now_epoch()?.checked_mul(1000).ok_or(AuthError::Invalid)?,
         }))
     }
+
     fn ineligible(reason: audit::CredentialRevocation) -> Result<Self, AuthError> {
         if reason == audit::CredentialRevocation::Explicit {
             return Err(AuthError::CredentialIntegrity);
@@ -235,6 +247,7 @@ struct Index {
     revision: u64,
     ids: std::collections::BTreeSet<Uuid>,
 }
+
 impl Index {
     fn bytes(&self) -> Result<Bytes, AuthError> {
         self.target
@@ -257,6 +270,7 @@ pub(super) enum SecretMaterial {
     PersonalToken { digest: [u8; 32] },
     S3Key { salt: String },
 }
+
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Material {
@@ -293,6 +307,7 @@ pub(super) struct LiveCredential {
     pub(super) expires_at: u64,
     pub(super) material: SecretMaterial,
 }
+
 #[derive(Clone)]
 pub(super) struct Summary {
     pub(super) id: Uuid,
@@ -301,6 +316,7 @@ pub(super) struct Summary {
     pub(super) created_at: u64,
     pub(super) expires_at: u64,
 }
+
 pub(super) struct Inventory {
     pub(super) issued: Vec<Summary>,
     pub(super) pending: Vec<Summary>,
@@ -317,6 +333,7 @@ impl Primary {
             expires_at: f.expires_at,
         })
     }
+
     fn event(&self, delta: Delta) -> audit::Event {
         audit::Event {
             format: 1,
@@ -325,6 +342,7 @@ impl Primary {
             delta,
         }
     }
+
     fn bytes(&self) -> Result<Bytes, AuthError> {
         self.target
             .validate()
@@ -501,6 +519,7 @@ impl Primary {
         }
         encoded(self, MAX_PRIMARY)
     }
+
     fn push(&mut self, initiator: Initiator, change: audit::Change) -> Result<(), AuthError> {
         let previous_revision = self.revision;
         self.revision = previous_revision
@@ -522,6 +541,7 @@ impl Primary {
         self.bytes()?;
         Ok(())
     }
+
     fn reserve_revoke(&self) -> Result<(), AuthError> {
         let facts = self.facts.as_ref().ok_or(AuthError::CredentialIntegrity)?;
         // All admitted negative actors are either a fixed-width browser UUID
@@ -567,6 +587,7 @@ impl Primary {
         Ok(())
     }
 }
+
 fn request_digest(target: &IdentityKey, input: &Input) -> Result<[u8; 32], AuthError> {
     let bytes = encoded(&(target, input), 32 * 1024)?;
     let mut hash = blake3::Hasher::new_derive_key("crab account credential request digest v2");

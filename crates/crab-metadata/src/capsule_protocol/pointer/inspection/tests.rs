@@ -182,8 +182,10 @@ fn logical_spill_rejects_malformed_framing_values_and_lengths() {
 
 #[derive(Default)]
 struct Observations(Mutex<Vec<StorageObservation>>);
+
 impl StorageObserver for Observations {
     fn started(&self, _: crab_storage::StorageOperation) {}
+
     fn finished(&self, operation: StorageObservation) {
         self.0.lock().unwrap().push(operation);
     }

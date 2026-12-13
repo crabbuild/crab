@@ -11,21 +11,21 @@ Owns read selection, fetch admission, term resolution, and verified hydration. V
 
 1. `crates/crab-read/src/lib.rs` — public admission and reconstruction APIs.
 2. `crates/crab-read/src/selection.rs` — `select_read_replicas / ReadRoutingPolicy`: replica readiness and routing decisions.
-3. `crates/crab-read/src/hydrator.rs` — `ShardHydrator / ReadRuntimeBuilder`: whole-file versus range reconstruction.
+3. `crates/crab-read/src/hydrator/mod.rs` — `ShardHydrator / ReadRuntimeBuilder`: whole-file versus range reconstruction.
 4. `crates/crab-read/src/term_resolver.rs` — `TermResolver::resolve_batch`: file-index/shard lookup and session closure.
-5. `crates/crab-read/src/store_client.rs` — `StoreClient`: cache-aware object reads.
-6. `crates/crab-read/src/capsule_protocol.rs` — verified root and bounded capsule-frontier loading.
+5. `crates/crab-read/src/store_client/mod.rs` — `StoreClient`: cache-aware object reads.
+6. `crates/crab-read/src/capsule_protocol/mod.rs` — verified root and bounded capsule-frontier loading.
 
 Trace one path: `crates/crab-vfs/src/hydration.rs` →
 `ShardHydrator::reconstruct_range_from_pointer` in
-`crates/crab-read/src/hydrator.rs` → read-side store/metadata resolution.
-For object download changes continue into `crates/crab-read/src/store_client.rs`.
+`crates/crab-read/src/hydrator/mod.rs` → read-side store/metadata resolution.
+For object download changes continue into `crates/crab-read/src/store_client/mod.rs`.
 
 ## Common changes
 
 | Task | Start here | Also inspect |
 | --- | --- | --- |
-| Hydration or range integrity | `crates/crab-read/src/hydrator.rs` | `crates/crab-vfs/src/hydration.rs` |
+| Hydration or range integrity | `crates/crab-read/src/hydrator/mod.rs` | `crates/crab-vfs/src/hydration.rs` |
 | Fetch authorization | `crates/crab-read/src/fetch_admission.rs` | `crab/src/git/remote_helper.rs` |
 | Deep dependency proof | `crates/crab-read/src/capsule_protocol/dependency.rs` | CLI metadata diagnosis, historical checkpoint verification, recovery and HTTP integrity |
 | Replica readiness | `crates/crab-read/src/selection.rs` | `crab/src/replication/mod.rs` |
@@ -41,7 +41,7 @@ For object download changes continue into `crates/crab-read/src/store_client.rs`
   against captured selected closures. Complete integrity callers separately
   prove all catalog descriptors; do not treat this phase as global catalog proof.
 - Preserve the difference between full-file hash verification and range/chunk verification; partial output is not proof of the complete file.
-  Source: `crates/crab-read/src/hydrator.rs`.
+  Source: `crates/crab-read/src/hydrator/mod.rs`.
 - TermResolver construction rejects zero/oversized permit counts. Its semaphore
   is shared across batches; do not recreate independent capacity per call.
   Bound retained worker tasks per batch too; reap completion order while
@@ -61,7 +61,7 @@ For object download changes continue into `crates/crab-read/src/store_client.rs`
 - Preserve typed worker join failures through `ReadError::ResolutionTask` and
   consumer conversions. Strict resolution must not stringify away JoinError;
   best-effort batches still log and omit failed files.
-  Sources: `crates/crab-read/src/error.rs`, `crab/src/core/error.rs`.
+  Sources: `crates/crab-read/src/error.rs`, `crab/src/core/error/mod.rs`.
 
 ## Features and platform
 
@@ -88,7 +88,7 @@ qualify those affected consumers separately.
 
 ## Verification
 
-Inline `crates/crab-read/src/fetch_admission.rs` tests cover hidden-ref and non-tip rejection; hydration tests live with `crates/crab-read/src/hydrator.rs` and its adjacent modules.
+Tests in `crates/crab-read/src/fetch_admission_tests.rs` cover hidden-ref and non-tip rejection; hydration tests live with `crates/crab-read/src/hydrator/mod.rs` and its adjacent modules.
 `pointer_proof::tests::verifies_multi_gib_deduplicated_file_without_materializing_it`
 is an explicit ignored qualification for large logical Xet content; architecture
 CI runs it with `--exact --ignored`.

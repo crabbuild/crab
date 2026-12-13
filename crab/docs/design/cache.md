@@ -151,10 +151,10 @@ existence proof. Existing unsafe cache roots are rejected, not chmodded.
 
 Two read implementations currently exist:
 
-- `crab/src/cmd/hydrate.rs` plus `crab/src/git/store_client.rs` serve most CLI,
+- `crab/src/cmd/hydrate/mod.rs` plus `crab/src/git/store_client.rs` serve most CLI,
   filter, clone, release, migration, and worktree paths;
-- `crates/crab-read/src/hydrator.rs` plus
-  `crates/crab-read/src/store_client.rs` serve VFS and authenticated server
+- `crates/crab-read/src/hydrator/mod.rs` plus
+  `crates/crab-read/src/store_client/mod.rs` serve VFS and authenticated server
   reads.
 
 The cache is optional on both hydrators and each caller decides whether to
@@ -302,7 +302,7 @@ in `plans/017-local-cache-read-hardening.md`. The phases are:
 | Cache keys, bodies, range handles, hints, diagnostics | `crates/crab-cache/` |
 | Cache-to-origin fallback and xorb range retrieval | `crates/crab-cache-store/` |
 | Shared read/hydration orchestration | `crates/crab-read/` |
-| Current CLI hydration/store implementation | `crab/src/cmd/hydrate.rs`, `crab/src/git/store_client.rs` |
+| Current CLI hydration/store implementation | `crab/src/cmd/hydrate/mod.rs`, `crab/src/git/store_client.rs` |
 | Product cache configuration and factory helpers | `crab/src/core/config.rs`, `crab/src/cache/` |
 | Persistent dedup orchestration | `crab/src/metadata/metadb/`, `crab/src/metadata/shard_sync.rs` |
-| Cache commands | `crab/src/cmd/cache.rs`, `crab/src/cmd/prune.rs`, `crab/src/cmd/doctor.rs`, `crab/src/main.rs` |
+| Cache commands | `crab/src/cmd/cache.rs`, `crab/src/cmd/prune.rs`, `crab/src/cmd/doctor/mod.rs`, `crab/src/main.rs` |

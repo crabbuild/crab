@@ -14,6 +14,7 @@ pub(in crate::cells::repository) fn reviewed(
     context.query("INSERT INTO discussion_index_reviewers(pull, identity, reviewed, requested, review_number) VALUES (?, ?, 1, 0, ?) ON CONFLICT(pull, identity) DO UPDATE SET reviewed = 1, requested = 0, review_number = excluded.review_number", &[integer(pull)?, SqlValue::Blob(identity.to_vec()), integer(number)?])?;
     Ok(())
 }
+
 pub(in crate::cells::repository) fn requested(
     context: &Transaction<'_>,
     pull: u64,

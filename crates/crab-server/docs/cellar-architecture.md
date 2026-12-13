@@ -65,7 +65,7 @@ upstream row used for its grant. The handler retries with fresh authorization
 when a dependency changes and keeps the caller's field version. Unrelated
 partition commits can proceed concurrently.
 [Metadata edit](../src/catalog/description.rs),
-[HTTP handler](../src/api/repository_metadata/mod.rs)
+[HTTP handler](../src/api/repository_metadata.rs)
 
 ![Two description edits commit in separate UUID partitions. Each partition checks its own generation.](../../../diagram/crab-server/catalog-concurrent-writes.svg)
 
@@ -206,7 +206,7 @@ while an unresolved decision can still depend on staged bytes.
 Direct bucket writers can still change visibility outside the Repository Cell
 decision. Deployment qualification must enforce the managed writer boundary,
 and exercise the provider's conditional writes and recovery pin listing.
-[Coordinated publication](../../crab-write/src/capsule_protocol.rs),
+[Coordinated publication](../../crab-write/src/capsule_protocol/mod.rs),
 [Ref leases and GC fences](../../crab-remote/src/publication.rs)
 
 The lower panels show where pull requests and organization projects cross
@@ -238,7 +238,7 @@ stores assignees by stable actor reference with display snapshots. Crab resolves
 current public presentation through Directory. An issue's type assignment lives
 in its Repository Cell and refers to a definition owned by the Organization Cell.
 The API resolves those definitions for presentation. [Issue models](../src/cells/repository/models.rs),
-[Assignment storage](../src/cells/repository/assignments/mod.rs), [Issue-type assignment](../src/cells/repository/issues/issue_type.rs),
+[Assignment storage](../src/cells/repository/assignments/mod.rs), [Issue-type assignment](../src/cells/repository/issues/issue_type/mod.rs),
 [Organization issue types](../src/cells/organization/issue_types.rs), [Issue rendering](../src/api/issues/mod.rs)
 
 ## Inside a Repository Cell
@@ -258,14 +258,14 @@ The API resolves those definitions for presentation. [Issue models](../src/cells
   such as milestones, reactions, and issue-dependency edges. The SDK's SQL and
   KV APIs share the same transaction, so a write can update both together.
   [Core schema](../src/cells/schema.sql), [Issue lifecycle](../src/cells/repository/issues/lifecycle/schema.sql),
-  [Collaboration storage](../src/cells/repository/collaboration/mod.rs), [Transaction wrapper](../src/cells/application.rs)
+  [Collaboration storage](../src/cells/repository/collaboration/mod.rs), [Transaction wrapper](../src/cells/application/mod.rs)
 - **PRs, checks, and releases.** PR rows keep base/head ref names and Git object
   IDs, and the Cell owns their reviews and threads. Checks and statuses attach
   to commit object IDs. Release and attachment records track metadata and
   publication state in Cellar. Asset bytes live in repository object storage.
   A merge publishes Git through Crab's Git path. [Core schema](../src/cells/schema.sql),
   [PR merge orchestration](../src/api/pulls/merge/mod.rs), [Release assets](../src/api/releases/mod.rs),
-  [Discussion attachments](../src/api/discussion_attachments/mod.rs)
+  [Discussion attachments](../src/api/discussion_attachments.rs)
 - **Ref policy.** The Repository Cell stores branch protection settings and
   repository rulesets. The server evaluates them with inherited Organization
   rulesets and uses catalog-configured classic protection when the Cell has no
@@ -292,14 +292,14 @@ The API resolves those definitions for presentation. [Issue models](../src/cells
    writes the version-one issue, lifecycle, activity, and applicable side
    effects. It refreshes the search projection and stores the native transport
    receipt in that transaction. A domain rejection can roll back the nested
-   write while the outer transaction records its outcome. [Application dispatch](../src/cells/application.rs),
+   write while the outer transaction records its outcome. [Application dispatch](../src/cells/application/mod.rs),
    [Issue writer](../src/cells/repository/issues/mod.rs), [Index flush](../src/cells/repository/dispatch.rs)
 3. The Cellar output gate checks ownership and waits for the required durability
    proof before releasing the reply. In `object` mode the proof is bucket
    publication. In `fleet` mode eligible follower fsyncs can satisfy the gate,
    with bucket proof also available. Application revisions are Crab read
    watermarks. Cellar durability positions are internal storage proofs.
-   [Durability modes](../src/config/mod.rs),
+   [Durability modes](../src/config.rs),
    [Pinned SDK fleet contract](https://github.com/crabbuild/cellar/blob/db71523cbd22ad5c71d09dce97029b07d90abcef/crates/cellar/node/embedded.rs#L254-L267),
    [Pinned SDK output gate](https://github.com/crabbuild/cellar/blob/db71523cbd22ad5c71d09dce97029b07d90abcef/crates/cellar/actor/mod.rs#L1596-L1609)
 4. The handler queries `GetIssueDetail` with the returned target/revision
@@ -318,7 +318,7 @@ The caller repeats the same public `request_id` and original payload. If current
 access and repository state allow the request, the issue submission reservation
 resolves the original number and reads its current record or reports that it
 moved. A conflicting payload fails. [Typed client](../src/cells/client.rs),
-[Transport replay](../src/cells/application.rs), [Issue submission handling](../src/cells/repository/issues/mod.rs)
+[Transport replay](../src/cells/application/mod.rs), [Issue submission handling](../src/cells/repository/issues/mod.rs)
 
 ### When the owner dies during an issue write
 
@@ -328,7 +328,7 @@ moved. A conflicting payload fails. [Typed client](../src/cells/client.rs),
    die before the transaction reaches recoverable storage, or after the issue,
    submission reservation, and native receipt are recoverable but the reply is
    lost. Cellar holds the reply behind its output gate. A timeout or disconnect
-   leaves the caller with an uncertain outcome. [Cell transaction](../src/cells/application.rs),
+   leaves the caller with an uncertain outcome. [Cell transaction](../src/cells/application/mod.rs),
    [Pinned SDK output gate](https://github.com/crabbuild/cellar/blob/db71523cbd22ad5c71d09dce97029b07d90abcef/crates/cellar/actor/mod.rs#L1596-L1609)
 2. **A surviving node takes over.** When routing observes A's expired node
    lease, Cellar first recovers A's fleet log if needed. A surviving node wins
@@ -377,9 +377,9 @@ destination visibility. [Transfer lifecycle](../CELLAR.md#cross-repository-issue
 
 - [Native Cell tests](../src/cells/native_tests.rs) exercise lost replies,
   identical and conflicting replays, and recovery after restart.
-- [HTTP issue tests](../src/api/issues/tests.rs) exercise CRUD, concurrent
+- [HTTP issue tests](../src/api/issues/tests/mod.rs) exercise CRUD, concurrent
   submission, access control, and coherence across detail, search, and activity.
-- [Transfer reaction test](../src/api/issues/move_issue/reactions_tests.rs)
+- [Transfer reaction test](../src/api/issues/move_issue_reactions_tests.rs)
   checks paged reactions and per-viewer memberships across a move.
 - [Runtime verification and release gates](../CELLAR.md#verification) tracks
   qualification for the embedded version. [Node lifecycle](../../../diagram/crab-server/cellar-lifecycle.svg)

@@ -22,6 +22,7 @@ pub(in crate::cells::organization) fn handles(operation: u32, mutation: bool) ->
         )
     }
 }
+
 pub(in crate::cells::organization) fn authorize(
     context: &Transaction<'_>,
     operation: u32,

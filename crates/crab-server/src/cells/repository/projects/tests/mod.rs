@@ -4,6 +4,7 @@ use crate::{
     cells::{MutationIdentity, RepositoryCell},
     tests::server as fixtures,
 };
+
 fn actor() -> RepositoryAuthor {
     RepositoryAuthor {
         issuer: "https://identity.test".into(),
@@ -11,9 +12,11 @@ fn actor() -> RepositoryAuthor {
         name: "Alice".into(),
     }
 }
+
 fn identity() -> MutationIdentity {
     crate::app::mutation_identity().unwrap()
 }
+
 async fn command(cell: &RepositoryCell, command: Command) -> Outcome {
     cell.client
         .command::<Change>(
@@ -33,6 +36,7 @@ async fn command(cell: &RepositoryCell, command: Command) -> Outcome {
         .unwrap()
         .output
 }
+
 fn created(id: Uuid) -> Command {
     Command::Create {
         id,
@@ -40,6 +44,7 @@ fn created(id: Uuid) -> Command {
         template: "kanban".into(),
     }
 }
+
 async fn seed(cell: &RepositoryCell, n: u64) {
     for i in 0..n {
         cell.client
@@ -58,6 +63,7 @@ async fn seed(cell: &RepositoryCell, n: u64) {
             .unwrap();
     }
 }
+
 fn entry(number: u64) -> Item {
     Item {
         id: Uuid::now_v7(),
@@ -74,6 +80,7 @@ fn entry(number: u64) -> Item {
         values: BTreeMap::new(),
     }
 }
+
 async fn page(cell: &RepositoryCell, project: Uuid) -> ItemPage {
     cell.client
         .query::<Items>(
@@ -98,6 +105,7 @@ async fn page(cell: &RepositoryCell, project: Uuid) -> ItemPage {
         .output
         .unwrap()
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn templates_create_real_views_and_copied_definitions_without_copying_membership() {
     let server = fixtures::fixture().await;
@@ -152,6 +160,7 @@ async fn templates_create_real_views_and_copied_definitions_without_copying_memb
     assert!(page(&cell, id).await.items.is_empty());
     fixtures::close(&server).await;
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn project_retries_cancel_conflicts_and_field_validation_preserve_canonical_items() {
     let server = fixtures::fixture().await;
@@ -276,6 +285,7 @@ async fn project_retries_cancel_conflicts_and_field_validation_preserve_canonica
     assert_eq!(page(&cell, id).await.items.len(), 1);
     fixtures::close(&server).await;
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn hierarchy_reparents_atomically_rejects_cycles_and_counts_live_child_state() {
     let server = fixtures::fixture().await;
@@ -486,6 +496,7 @@ async fn issue_creation_conversion_and_parent_assignment_share_one_transaction()
     ));
     fixtures::close(&server).await;
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pages_count_all_matching_work_and_reject_stale_cursors() {
     let server = fixtures::fixture().await;

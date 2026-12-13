@@ -36,6 +36,7 @@ pub(crate) struct Status {
     pub prepared_groups: usize,
     pub review: Vec<Review>,
 }
+
 #[derive(Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Review {
@@ -60,6 +61,7 @@ struct SnapshotV1 {
     scheduler: Scheduler,
     evidence: Option<PreparationEvidence>,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UserStateV1 {
@@ -69,6 +71,7 @@ struct UserStateV1 {
     work: Option<UserWork>,
     negative: Option<UserWork>,
 }
+
 impl SnapshotV1 {
     fn convert(self, issuer: &str) -> Result<Snapshot> {
         if self.format != 1 {
@@ -112,12 +115,14 @@ struct LegacyUsers {
     users: BTreeMap<Uuid, User>,
     pending: Option<Uuid>,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LegacyGroups {
     groups: BTreeMap<Uuid, LegacyGroup>,
     pending: Option<LegacyPending>,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LegacyGroup {
@@ -131,18 +136,21 @@ struct LegacyGroup {
     deleted: bool,
     links: Vec<LegacyLink>,
 }
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct LegacyLink {
     target: LegacyTarget,
     generation: Uuid,
 }
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct LegacyTarget {
     organization: Uuid,
     team: Uuid,
 }
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct LegacyPending {

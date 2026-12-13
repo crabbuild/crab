@@ -36,9 +36,13 @@ static SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
 struct Context;
 
 struct Root;
+
 struct User;
+
 struct Repository;
+
 struct Connection(Vec<i64>);
+
 struct Issue(i64);
 
 #[async_trait]

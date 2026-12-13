@@ -9,6 +9,7 @@ use super::*;
 /// is not a valid prior closure. Sources must bound their own I/O and allocations.
 pub trait VisibilitySource: GraphSource {
     fn prior_tip(&self) -> Option<ObjectId>;
+
     fn in_prior_closure(&mut self, oid: &ObjectId) -> std::result::Result<bool, SourceError>;
 }
 

@@ -48,6 +48,7 @@ struct CancelUpload {
 
 impl crab_storage::StorageObserver for CancelUpload {
     fn started(&self, _: crab_storage::StorageOperation) {}
+
     fn finished(&self, event: crab_storage::StorageObservation) {
         use crab_storage::{StorageOperation as Op, StorageOutcome};
         if event.outcome != StorageOutcome::Success {
@@ -104,6 +105,7 @@ struct OriginProof {
 
 impl crab_storage::StorageObserver for OriginProof {
     fn started(&self, _: crab_storage::StorageOperation) {}
+
     fn finished(&self, event: crab_storage::StorageObservation) {
         use crab_storage::{StorageOperation as Op, StorageOutcome};
         use std::sync::atomic::Ordering::Relaxed;

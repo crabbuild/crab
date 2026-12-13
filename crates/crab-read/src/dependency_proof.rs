@@ -336,4 +336,5 @@ fn identity(dependency: &PointerDependency) -> Result<(ContentId, u64)> {
 }
 
 #[cfg(test)]
+#[path = "dependency_proof_tests.rs"]
 mod tests;

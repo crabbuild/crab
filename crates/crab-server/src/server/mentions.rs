@@ -949,5 +949,7 @@ pub(super) async fn sweep(server: Arc<Server>) {
         cursor = (cursor + count) % repositories.len();
     }
 }
+
 #[cfg(test)]
+#[path = "mentions_tests.rs"]
 mod tests;

@@ -129,6 +129,7 @@ impl ChangeInput {
             Self::Upload(i) => i.request_id,
         }
     }
+
     fn kind(&self) -> commands::Kind {
         match self {
             Self::Create(_) => commands::Kind::Create,
@@ -137,6 +138,7 @@ impl ChangeInput {
             Self::Upload(_) => commands::Kind::Upload,
         }
     }
+
     fn branch(&self) -> &str {
         match self {
             Self::Create(input) => &input.branch,

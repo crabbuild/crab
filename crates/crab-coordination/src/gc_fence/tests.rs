@@ -4,6 +4,7 @@ use object_store::{ObjectStoreExt, memory::InMemory};
 fn memory_store() -> Arc<dyn ObjectStore> {
     Arc::new(InMemory::new())
 }
+
 const TTL: Duration = Duration::from_secs(30);
 
 fn writer_key(lease: &GcFenceLease) -> &str {

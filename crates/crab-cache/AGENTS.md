@@ -12,11 +12,11 @@ Owns cache keys, roots, admission, disk lifecycle, and optional remote client co
 1. `crates/crab-cache/src/lib.rs` — feature-gated cache surfaces.
 2. `crates/crab-cache/src/key.rs` — `CacheKey`: content identities versus named manifests.
 3. `crates/crab-cache/src/path_class.rs` — `classify_path / cache_route_contract`: mutable/immutable service route taxonomy.
-4. `crates/crab-cache/src/local_cache.rs` — `LocalCache::get_or_fetch`: verified reads and fallible writes.
+4. `crates/crab-cache/src/local_cache/mod.rs` — `LocalCache::get_or_fetch`: verified reads and fallible writes.
 5. `crates/crab-cache/src/lifecycle.rs` — `CacheUseGuard / CacheCleanGuard`: shared cache ownership and cleanup.
 
 Trace one path: `CachingStore::get_with_etag` in `crates/crab-cache-store/src/lib.rs`
-→ `LocalCache::get_or_fetch_with` in `crates/crab-cache/src/local_cache.rs`
+→ `LocalCache::get_or_fetch_with` in `crates/crab-cache/src/local_cache/mod.rs`
 → its validation/publication helpers. Inspect `CacheKey` and origin closure
 semantics rather than treating every cache object as interchangeable.
 
@@ -25,8 +25,8 @@ semantics rather than treating every cache object as interchangeable.
 | Task | Start here | Also inspect |
 | --- | --- | --- |
 | Key or path admission | `crates/crab-cache/src/path_class.rs` | `crates/crab-cache-store/src/lib.rs` |
-| Disk fill or cleanup | `crates/crab-cache/src/local_cache.rs` | `crates/crab-cache/src/lifecycle.rs` |
-| Remote client contract | `crates/crab-cache/src/cache_client.rs` | `crates/crab-cache-server/src/state.rs` |
+| Disk fill or cleanup | `crates/crab-cache/src/local_cache/mod.rs` | `crates/crab-cache/src/lifecycle.rs` |
+| Remote client contract | `crates/crab-cache/src/cache_client/mod.rs` | `crates/crab-cache-server/src/state.rs` |
 
 `LocalCache::namespaced` stores identity-specific payloads beneath
 `namespaces/<64-hex>/`, sharing the supplied root catalog. Range construction,
@@ -74,13 +74,13 @@ rename/unlink durability through power loss.
 ## Invariants
 
 - Xorb range resolution, identity verification, and reads share one open file. The size-aware resolver accepts caller policy but validates its returned bounds; `get_xorb_range_if_present` keeps exact-range semantics.
-  Source: `crates/crab-cache/src/local_cache.rs`.
+  Source: `crates/crab-cache/src/local_cache/mod.rs`.
 - Manifest keys carry names and optional ETags; do not treat them as content-addressed chunk/shard/xorb identities.
   Source: `crates/crab-cache/src/key.rs`.
 - Path taxonomy is shared with the service and store adapter; review both consumers before changing immutable admission.
   Source: `crates/crab-cache/src/path_class.rs`.
 - Read-through cache persistence failure and origin fetch/validation failure have different outcomes. Preserve explicit put errors rather than applying read-through behavior to every API.
-  Source: `crates/crab-cache/src/local_cache.rs`.
+  Source: `crates/crab-cache/src/local_cache/mod.rs`.
 
 ## Features and platform
 
@@ -88,7 +88,7 @@ Empty default. `active-probe` adds HTTP probing; `remote-client` includes active
 
 ## Verification
 
-Inline local_cache tests exercise fills and corrupt entries; path_class tests cover route admission. Inspect lifecycle/private filesystem tests for cache root changes.
+Unit tests for local_cache exercise fills and corrupt entries; path_class tests cover route admission. Inspect lifecycle/private filesystem tests for cache root changes.
 
 Credential Debug regressions live in `crates/crab-cache/tests/credential_debug.rs`.
 Run that integration target with no default features and with `remote-client`;

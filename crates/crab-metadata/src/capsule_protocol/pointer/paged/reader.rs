@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 #[cfg(test)]
+#[path = "reader_tests.rs"]
 mod tests;
 
 const QUERY_KEY_BYTES: u64 = 96;

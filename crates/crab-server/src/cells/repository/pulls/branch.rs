@@ -74,6 +74,7 @@ pub(super) fn finalize(
 }
 
 pub(crate) struct PendingCleanup;
+
 impl Read for PendingCleanup {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 448;
@@ -94,6 +95,7 @@ impl Read for PendingCleanup {
 }
 
 pub(crate) struct FinishCleanup;
+
 impl Mutation for FinishCleanup {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 448;
@@ -124,6 +126,7 @@ pub(crate) struct Reference {
 }
 
 pub(crate) struct HasCleanup;
+
 impl Read for HasCleanup {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 449;
@@ -205,6 +208,7 @@ pub(crate) struct Comparison {
 }
 
 pub(crate) struct FindOpenComparison;
+
 impl Read for FindOpenComparison {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 454;
@@ -236,6 +240,7 @@ pub(crate) struct PushedHead {
 }
 
 pub(crate) struct HasPullForPush;
+
 impl Read for HasPullForPush {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 453;

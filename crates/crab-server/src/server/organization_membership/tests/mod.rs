@@ -20,6 +20,7 @@ struct Fixture {
     person: Uuid,
     catalog: CatalogStore,
 }
+
 impl Fixture {
     async fn new() -> Self {
         let local = tempfile::tempdir().unwrap();
@@ -162,12 +163,14 @@ impl Fixture {
             .unwrap();
         f
     }
+
     fn identity(subject: &str) -> MembershipActor {
         MembershipActor {
             issuer: "https://issuer.fixture.invalid".into(),
             subject: subject.into(),
         }
     }
+
     async fn write<M: Mutation>(&self, input: M::Input) -> M::Output {
         self.server
             .cells()
@@ -181,6 +184,7 @@ impl Fixture {
             .unwrap()
             .output
     }
+
     async fn pending_departure(&self) -> Departure {
         let decision = Departure {
             owner: self.owner,
@@ -210,11 +214,13 @@ impl Fixture {
             .unwrap();
         decision
     }
+
     async fn state(&self) -> OrganizationMembershipStatus {
         preparation_status(&self.server, self.organization, self.owner)
             .await
             .unwrap()
     }
+
     async fn step(&self, status: OrganizationMembershipStatus) -> OrganizationMembershipStatus {
         let step = match status.native {
             membership::OrganizationMembershipState::Building { version, .. } => {
@@ -233,6 +239,7 @@ impl Fixture {
         .await
         .unwrap()
     }
+
     async fn restart(&mut self) {
         crate::tests::server::close(&self.server).await;
         let stopped = self
@@ -253,6 +260,7 @@ impl Fixture {
         self.server = server;
         self.node = Some(started.node);
     }
+
     async fn close(mut self) {
         crate::tests::server::close(&self.server).await;
         crate::cells::runtime::finish_shutdown(

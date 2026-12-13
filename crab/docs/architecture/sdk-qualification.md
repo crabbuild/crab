@@ -1665,7 +1665,7 @@ The metadata-only `--features remote` run also passed all 13 tests
 inventory validator and its five regression tests passed.
 
 Transport admission remains unresolved. Source audit found that
-`crab-remote-git/src/reader.rs::charge_origin_range` and pack downloads charge
+`crab-remote-git/src/reader/mod.rs::charge_origin_range` and pack downloads charge
 before `Store` methods; `Store` retries below those charges. Cache-aware
 ObjectStore paths sometimes call `origin().inner()` directly. Locked
 `object_store` 0.14.1 additionally retries inside its HTTP client
@@ -2621,7 +2621,7 @@ or feature-closure changes are involved.
 SDK-library clippy with `--no-deps` and warnings denied passes
 (`sdk-capabilities-clippy-scoped.log`), as do formatting and diff checks.
 Dependency-wide clippy stops on `nonminimal_bool` in unchanged
-`crates/crab-metadata/src/git_visibility.rs:164`
+`crates/crab-metadata/src/git_visibility/mod.rs:164`
 (`sdk-capabilities-clippy.log`); that broader gate is not claimed passing.
 
 ### Independent read-only HTTP guard

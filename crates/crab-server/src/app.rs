@@ -282,6 +282,7 @@ pub(crate) enum Error {
     #[error("Repository read failed")]
     Repository(#[from] crate::Error),
 }
+
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) fn mutation_identity() -> Result<crate::cells::MutationIdentity> {

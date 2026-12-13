@@ -11,6 +11,7 @@ fn cell(server: &crate::server::Server) -> RepositoryCell {
         .repository(server.repositories.values()[0].id)
         .unwrap()
 }
+
 fn actor() -> RepositoryAuthor {
     RepositoryAuthor {
         issuer: "https://identity.test".into(),
@@ -18,6 +19,7 @@ fn actor() -> RepositoryAuthor {
         name: "Alice".into(),
     }
 }
+
 async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output {
     cell.client
         .command::<M>(
@@ -29,6 +31,7 @@ async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output
         .unwrap()
         .output
 }
+
 fn issue(title: &str, body: &str) -> CreateIssueInput {
     CreateIssueInput {
         metadata: Default::default(),
@@ -38,12 +41,14 @@ fn issue(title: &str, body: &str) -> CreateIssueInput {
         body: body.into(),
     }
 }
+
 async fn create(cell: &RepositoryCell, title: &str, body: &str) {
     assert!(matches!(
         write::<CreateIssue>(cell, issue(title, body)).await,
         CreateIssueOutcome::Created(_)
     ));
 }
+
 async fn page(cell: &RepositoryCell, input: SearchInput) -> Page<DiscussionSummary> {
     cell.client
         .query::<ListDiscussions>(&cell.target, None, input)
@@ -51,6 +56,7 @@ async fn page(cell: &RepositoryCell, input: SearchInput) -> Page<DiscussionSumma
         .unwrap()
         .output
 }
+
 fn numbers(page: &Page<DiscussionSummary>) -> Vec<u64> {
     page.items
         .iter()

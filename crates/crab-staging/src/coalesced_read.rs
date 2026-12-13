@@ -106,6 +106,7 @@ impl<'a> CoalescedChunkReadPlan<'a> {
             None => Ok(None),
         }
     }
+
     /// Read a bounded decoded batch while retaining at most one serialized source.
     ///
     /// One oversized chunk may exceed the byte target to ensure progress; the

@@ -89,6 +89,7 @@ pub(crate) enum Command {
         item: Uuid,
     },
 }
+
 impl Command {
     pub(super) fn project(&self) -> Option<Uuid> {
         match self {
@@ -108,6 +109,7 @@ impl Command {
             | Self::Remove { project, .. } => Some(*project),
         }
     }
+
     fn version(&self) -> u64 {
         match self {
             Self::Create { .. } | Self::CreateIssue { .. } | Self::BulkFields { .. } => 0,
@@ -126,6 +128,7 @@ impl Command {
         }
     }
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
@@ -150,6 +153,7 @@ pub(crate) struct AttachmentCheck {
     pub project_version: u64,
     pub already_linked: bool,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Outcome {
@@ -175,11 +179,13 @@ pub(crate) enum Outcome {
         version: u64,
     },
 }
+
 #[derive(Deserialize, Serialize)]
 pub(super) struct Saved {
     digest: String,
     pub(super) outcome: Outcome,
 }
+
 fn digest(input: &Request) -> Result<String> {
     Ok(
         blake3::hash(&serde_json::to_vec(&(input.actor.id(), &input.command))?)
@@ -187,9 +193,11 @@ fn digest(input: &Request) -> Result<String> {
             .to_string(),
     )
 }
+
 fn key(id: Uuid) -> String {
     format!("organization/projects/v1/submissions/{id}")
 }
+
 impl Saved {
     pub(super) fn load(context: &Transaction<'_>, id: Uuid) -> Result<Option<Self>> {
         actor(id)?;
@@ -200,6 +208,7 @@ impl Saved {
         context.put_document(&key(id), self)
     }
 }
+
 pub(super) fn recover(context: &Transaction<'_>, input: &Request) -> Result<Option<Outcome>> {
     let expected = digest(input)?;
     Ok(Saved::load(context, input.request_id)?.map(|saved| {
@@ -210,17 +219,21 @@ pub(super) fn recover(context: &Transaction<'_>, input: &Request) -> Result<Opti
         }
     }))
 }
+
 fn rejected(reason: &str) -> MutationResult<Outcome> {
     MutationResult::Rejected(Outcome::Rejected {
         reason: reason.into(),
     })
 }
+
 pub(crate) struct Change;
+
 impl Mutation for Change {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 31;
     type Input = Request;
     type Output = Outcome;
+
     fn execute(context: &mut Transaction<'_>, input: Request) -> Result<MutationResult<Outcome>> {
         ensure_ready(context)?;
         actor(input.actor.id())?;
@@ -243,6 +256,7 @@ impl Mutation for Change {
         Ok(MutationResult::Success(outcome))
     }
 }
+
 fn apply(context: &mut Transaction<'_>, input: &Request) -> Result<MutationResult<Outcome>> {
     apply_command(context, input, &input.command, false)
 }

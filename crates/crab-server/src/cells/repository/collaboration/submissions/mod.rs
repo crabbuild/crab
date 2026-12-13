@@ -15,6 +15,7 @@ pub(crate) enum Kind {
     Bulk,
     Pins,
 }
+
 impl From<SubjectKind> for Kind {
     fn from(kind: SubjectKind) -> Self {
         match kind {
@@ -23,6 +24,7 @@ impl From<SubjectKind> for Kind {
         }
     }
 }
+
 impl Kind {
     pub(crate) fn prefix(self) -> &'static str {
         match self {
@@ -33,6 +35,7 @@ impl Kind {
         }
     }
 }
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Saved<T> {
@@ -60,6 +63,7 @@ pub(crate) fn decide<T: Serialize + DeserializeOwned>(
     context.put_document(key, &saved)?;
     Ok(Some(saved.resolution))
 }
+
 pub(in crate::cells::repository) fn initialize(context: &Transaction<'_>) -> Result<()> {
     for kind in [Kind::Issue, Kind::Pull, Kind::Bulk, Kind::Pins] {
         preparation::initialize(context, kind)?;

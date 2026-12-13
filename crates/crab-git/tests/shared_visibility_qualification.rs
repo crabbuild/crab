@@ -5,16 +5,19 @@ use sha2::{Digest, Sha256};
 use std::{path::PathBuf, time::Instant};
 
 struct Archive<'a>(&'a [u8]);
+
 impl<'a> Archive<'a> {
     fn take(&mut self, count: usize) -> &'a [u8] {
         let (bytes, remaining) = self.0.split_at(count);
         self.0 = remaining;
         bytes
     }
+
     fn number(&mut self) -> usize {
         u32::from_le_bytes(self.take(4).try_into().unwrap()) as usize
     }
 }
+
 #[test]
 #[ignore = "requires the retained4380-ref git/git archive and a complete local physical object database"]
 fn retained_git_repository_shared_graph_matches_every_native_qualified_membership_bit() {

@@ -56,6 +56,7 @@ fn declarations() -> String {
     }
     source
 }
+
 fn paths() -> [PathBuf; 2] {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     [
@@ -63,9 +64,11 @@ fn paths() -> [PathBuf; 2] {
         root.join("packages/desktop/src/lib/results-contracts.ts"),
     ]
 }
+
 fn client_export() -> &'static str {
     "// Generated from crab-workflow Results contracts; do not edit.\nexport type * from \"../../../workflow-results/contracts\";\n"
 }
+
 #[test]
 fn client_contracts_match_owner() {
     for (index, path) in paths().into_iter().enumerate() {
@@ -80,6 +83,7 @@ fn client_contracts_match_owner() {
         );
     }
 }
+
 #[test]
 #[ignore = "explicitly regenerates Results client declarations"]
 fn export_results_contracts() {

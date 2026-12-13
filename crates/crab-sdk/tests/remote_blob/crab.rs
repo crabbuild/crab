@@ -59,6 +59,7 @@ impl Fixture {
             xorb: (xorb.hash, xorb.bytes),
         }
     }
+
     pub async fn publish(&self, store: &Store, layout: &StoreLayout<Store>) {
         store
             .put(&layout.shard_path(&self.shard.0), self.shard.1.clone())
@@ -76,6 +77,7 @@ impl Fixture {
                 panic!("close failed: {error:?}");
             });
     }
+
     pub async fn verify_corruption(
         &self,
         storage: &Store,

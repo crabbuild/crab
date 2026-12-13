@@ -39,6 +39,7 @@ pub(crate) enum Status {
     Completed,
     Cancelled,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Health {
@@ -46,6 +47,7 @@ pub(crate) enum Health {
     AtRisk,
     OffTrack,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Properties {
@@ -55,6 +57,7 @@ pub(crate) struct Properties {
     pub start: Option<String>,
     pub target: Option<String>,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Project {
@@ -72,29 +75,34 @@ pub(crate) struct Project {
     #[serde(default, skip_serializing_if = "access::Policy::is_default")]
     access: access::Policy,
 }
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DefaultRepository {
     pub id: Uuid,
     pub ownership_epoch: u32,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Item {
     pub repository: Option<Uuid>,
     pub item: planning::Item,
 }
+
 fn ensure_ready(context: &Transaction<'_>) -> Result<()> {
     if context.document::<bool>(READY)? != Some(true) {
         return Err(Error::SchemaUnavailable);
     }
     ledger::ensure_ready(context)
 }
+
 pub(in crate::cells::organization) fn initialize(context: &Transaction<'_>) -> Result<()> {
     context.install_schema(include_str!("schema.sql"))?;
     context.put_document(READY, &true)?;
     ledger::initialize(context)
 }
+
 fn epoch(context: &Transaction<'_>, person: Uuid) -> Result<u64> {
     let rows = context.query(
         "SELECT epoch FROM organization_membership_epochs WHERE actor=?",
@@ -107,9 +115,11 @@ fn epoch(context: &Transaction<'_>, person: Uuid) -> Result<u64> {
         .transpose()?
         .ok_or(Error::AccessDenied)
 }
+
 fn can_manage(context: &Transaction<'_>, person: AccessActor, project: &Project) -> Result<bool> {
     Ok(access::effective_role(context, person, project)? >= AccessRole::Write)
 }
+
 fn load(context: &Transaction<'_>, project: Uuid) -> Result<Option<Project>> {
     context
         .query(
@@ -135,13 +145,16 @@ fn load(context: &Transaction<'_>, project: Uuid) -> Result<Option<Project>> {
         })
         .transpose()
 }
+
 fn save(context: &Transaction<'_>, project: &Project) -> Result<()> {
     context.query("INSERT INTO organization_projects(id,archived,name_key,data) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET archived=excluded.archived,name_key=excluded.name_key,data=excluded.data", &[blob(project.id),SqlValue::Integer(i64::from(project.archived)),SqlValue::Text(project.definition.name.to_lowercase()),SqlValue::Text(serde_json::to_string(project)?)])?;
     Ok(())
 }
+
 fn repositories(context: &Transaction<'_>, project: Uuid) -> Result<Vec<Uuid>> {
     context.query("SELECT repository FROM organization_project_repositories WHERE project=? ORDER BY repository", &[blob(project)])?.rows.iter().map(|row|uuid(&row[0])).collect()
 }
+
 fn item(context: &Transaction<'_>, project: Uuid, id: Uuid) -> Result<Option<Item>> {
     context
         .query(
@@ -153,6 +166,7 @@ fn item(context: &Transaction<'_>, project: Uuid, id: Uuid) -> Result<Option<Ite
         .map(|row| serde_json::from_str(&text(&row[0])?).map_err(Error::from))
         .transpose()
 }
+
 fn properties_valid(context: &Transaction<'_>, properties: &Properties) -> Result<bool> {
     Ok(properties.start.as_deref().is_none_or(planning::date_valid)
         && properties
@@ -168,28 +182,35 @@ fn properties_valid(context: &Transaction<'_>, properties: &Properties) -> Resul
             None => true,
         })
 }
+
 pub(crate) struct Prepare;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PrepareInput {
     pub actor: Uuid,
     pub version: u64,
 }
+
 pub(crate) struct GetPreparation;
+
 impl Read for GetPreparation {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 30;
     type Input = Caller;
     type Output = crate::cells::repository::collaboration::lifecycle::LifecycleStatus;
+
     fn execute(context: &mut Transaction<'_>, _: Caller) -> Result<Self::Output> {
         ledger::status(context)
     }
 }
+
 impl Mutation for Prepare {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 30;
     type Input = PrepareInput;
     type Output = crate::cells::repository::collaboration::lifecycle::LifecycleStatus;
+
     fn execute(
         context: &mut Transaction<'_>,
         input: PrepareInput,
@@ -205,6 +226,7 @@ impl Mutation for Prepare {
         )?))
     }
 }
+
 pub(in crate::cells::organization) fn handles(operation: u32, mutation: bool) -> bool {
     if mutation {
         matches!(operation, Prepare::ID | Change::ID | ResolveIssue::ID)
@@ -226,6 +248,7 @@ pub(in crate::cells::organization) fn handles(operation: u32, mutation: bool) ->
         )
     }
 }
+
 pub(in crate::cells::organization) fn authorize(
     context: &Transaction<'_>,
     operation: u32,

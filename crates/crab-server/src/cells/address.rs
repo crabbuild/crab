@@ -120,6 +120,7 @@ impl From<Uuid> for Address {
         Self::Repository(id)
     }
 }
+
 impl From<&Uuid> for Address {
     fn from(id: &Uuid) -> Self {
         Self::Repository(*id)

@@ -71,6 +71,7 @@ impl MultipartUpload for Upload {
         }
         self.inner.put_part(payload)
     }
+
     async fn complete(&mut self) -> object_store::Result<PutResult> {
         self.events.lock().unwrap().push("complete");
         if self.failure == Failure::Complete {
@@ -78,6 +79,7 @@ impl MultipartUpload for Upload {
         }
         self.inner.complete().await
     }
+
     async fn abort(&mut self) -> object_store::Result<()> {
         self.events.lock().unwrap().push("abort");
         if self.abort_fails {
@@ -97,6 +99,7 @@ impl ObjectStore for UploadStore {
     ) -> object_store::Result<PutResult> {
         self.inner.put_opts(path, payload, opts).await
     }
+
     async fn put_multipart_opts(
         &self,
         path: &Path,
@@ -109,21 +112,26 @@ impl ObjectStore for UploadStore {
             events: Arc::clone(&self.events),
         }))
     }
+
     async fn get_opts(&self, path: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
         self.inner.get_opts(path, opts).await
     }
+
     fn delete_stream(
         &self,
         paths: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
         self.inner.delete_stream(paths)
     }
+
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         self.inner.list(prefix)
     }
+
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
+
     async fn copy_opts(
         &self,
         from: &Path,

@@ -246,6 +246,7 @@ pub(crate) struct ManagedAccessAudit {
     pub(super) outside_grants: OutsideGrantChange,
     pub(super) retired_forks: Vec<Uuid>,
 }
+
 impl ManagedAccessAudit {
     fn valid(&self) -> bool {
         self.position.valid(u64::MAX)

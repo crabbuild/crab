@@ -12,9 +12,11 @@ fn actor(name: &str) -> RepositoryAuthor {
         name: name.into(),
     }
 }
+
 fn identity() -> MutationIdentity {
     crate::app::mutation_identity().unwrap()
 }
+
 fn cell(server: &crate::server::Server) -> RepositoryCell {
     server
         .cells()
@@ -22,6 +24,7 @@ fn cell(server: &crate::server::Server) -> RepositoryCell {
         .repository(server.repositories.values()[0].id)
         .unwrap()
 }
+
 async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output {
     cell.client
         .command::<M>(&cell.target, identity(), input)
@@ -29,6 +32,7 @@ async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output
         .unwrap()
         .output
 }
+
 fn input() -> CreatePullInput {
     CreatePullInput {
         code_owner_requests: Default::default(),
@@ -45,6 +49,7 @@ fn input() -> CreatePullInput {
         head_oid: "b".repeat(40),
     }
 }
+
 fn thread() -> CreatePullReviewThreadInput {
     CreatePullReviewThreadInput {
         can_post_locked: false,
@@ -63,6 +68,7 @@ fn thread() -> CreatePullReviewThreadInput {
         end_line: 1,
     }
 }
+
 fn merge(pull: &PullRecord) -> PullMerge {
     PullMerge {
         request_id: *Uuid::now_v7().as_bytes(),
@@ -79,6 +85,7 @@ fn merge(pull: &PullRecord) -> PullMerge {
         tested_candidate: false,
     }
 }
+
 fn edit(version: u64, title: &str) -> UpdatePullInput {
     UpdatePullInput {
         number: 1,
@@ -93,6 +100,7 @@ fn edit(version: u64, title: &str) -> UpdatePullInput {
         assignees: None,
     }
 }
+
 async fn rejected<M: Mutation>(cell: &RepositoryCell, revision: u64, input: M::Input)
 where
     M::Output: Serialize,

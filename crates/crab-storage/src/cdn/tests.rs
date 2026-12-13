@@ -564,9 +564,13 @@ impl Subscriber for Capture {
     fn new_span(&self, _: &Attributes<'_>) -> Id {
         Id::from_u64(1)
     }
+
     fn record(&self, _: &Id, _: &Record<'_>) {}
+
     fn record_follows_from(&self, _: &Id, _: &Id) {}
+
     fn enter(&self, _: &Id) {}
+
     fn exit(&self, _: &Id) {}
 
     fn event(&self, event: &Event<'_>) {

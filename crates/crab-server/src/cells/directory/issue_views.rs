@@ -58,6 +58,7 @@ pub(crate) struct Update {
     pub version: u64,
     pub items: Vec<View>,
 }
+
 impl Update {
     pub(crate) fn validate(&self) -> std::result::Result<(), &'static str> {
         if self.version > MAX_VERSION || self.items.len() > 24 {
@@ -88,15 +89,18 @@ pub(crate) struct Scope {
     pub identity: IdentityKey,
     pub repository: Uuid,
 }
+
 fn key(actor: Uuid, repository: Uuid) -> String {
     format!("issue-views/v1/{actor}/{repository}")
 }
+
 fn actor(context: &mut Transaction<'_>, identity: &IdentityKey) -> Result<Option<Uuid>> {
     Ok(LookupAccounts::execute(context, vec![identity.clone()])?
         .into_iter()
         .next()
         .flatten())
 }
+
 fn load(context: &mut Transaction<'_>, scope: &Scope) -> Result<Collection> {
     if scope.repository.is_nil() {
         return Err(Error::Invalid("Issue view repository is invalid"));
@@ -110,11 +114,13 @@ fn load(context: &mut Transaction<'_>, scope: &Scope) -> Result<Collection> {
 }
 
 pub(crate) struct ListViews;
+
 impl Read for ListViews {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 35;
     type Input = Scope;
     type Output = Collection;
+
     fn execute(context: &mut Transaction<'_>, scope: Scope) -> Result<Collection> {
         load(context, &scope)
     }
@@ -125,17 +131,21 @@ pub(crate) struct Input {
     pub scope: Scope,
     pub update: Update,
 }
+
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Outcome {
     Saved(Collection),
     Conflict,
 }
+
 pub(crate) struct ReplaceViews;
+
 impl Mutation for ReplaceViews {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 35;
     type Input = Input;
     type Output = Outcome;
+
     fn execute(context: &mut Transaction<'_>, input: Input) -> Result<MutationResult<Outcome>> {
         input.update.validate().map_err(Error::Invalid)?;
         let current = load(context, &input.scope)?;

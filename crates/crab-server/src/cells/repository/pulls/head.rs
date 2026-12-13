@@ -19,6 +19,7 @@ pub(crate) struct Input {
 }
 
 pub(crate) struct Switch;
+
 impl Mutation for Switch {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 413;

@@ -96,4 +96,5 @@ impl Drop for RequestPermit {
 }
 
 #[cfg(test)]
+#[path = "availability_tests.rs"]
 mod tests;

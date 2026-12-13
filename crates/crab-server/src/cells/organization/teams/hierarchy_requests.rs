@@ -243,6 +243,7 @@ pub(crate) struct Page {
 }
 
 pub(crate) struct List;
+
 impl Read for List {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 62;

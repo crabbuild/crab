@@ -58,6 +58,7 @@ async fn member_state(f: &Fixture, person: Uuid) -> Option<crate::cells::organiz
     )
     .await
 }
+
 async fn sync_all(
     f: &Fixture,
     mut input: sync::SyncInput,
@@ -75,6 +76,7 @@ async fn sync_all(
         }
     }
 }
+
 fn link(f: &Fixture, team: Uuid, enrollment: Enrollment, members: Vec<Uuid>) -> sync::SyncInput {
     sync::SyncInput {
         team,
@@ -94,6 +96,7 @@ fn link(f: &Fixture, team: Uuid, enrollment: Enrollment, members: Vec<Uuid>) -> 
         after: None,
     }
 }
+
 fn owner_origin(actor: Uuid) -> crate::cells::organization::membership::ProjectionOrigin {
     use crate::cells::{
         directory::IdentityKey,
@@ -114,6 +117,7 @@ fn owner_origin(actor: Uuid) -> crate::cells::organization::membership::Projecti
         }),
     }
 }
+
 fn refresh(input: &sync::SyncInput, revision: u64, members: Vec<Uuid>) -> sync::SyncInput {
     let mut input = input.clone();
     input.binding.revision = revision;
@@ -125,6 +129,7 @@ fn refresh(input: &sync::SyncInput, revision: u64, members: Vec<Uuid>) -> sync::
     input.after = None;
     input
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sync_only_never_enrolls_and_independent_sources_retire_only_the_last_membership() {
     let f = fixture().await;
@@ -172,6 +177,7 @@ async fn sync_only_never_enrolls_and_independent_sources_retire_only_the_last_me
     assert!(owner.is_some_and(|member| member.active && member.role == OrganizationRole::Owner));
     assert_eq!(dormant.role, None);
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn manual_retention_and_human_removal_hold_survive_managed_refresh() {
     use crate::cells::organization::{
@@ -230,6 +236,7 @@ async fn manual_retention_and_human_removal_hold_survive_managed_refresh() {
     assert_eq!(sources.removed_version, Some(2));
     assert!(sources.sources.iter().all(|source| !source.effective));
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn first_link_pages_the_previous_manual_roster_and_exact_retry_does_not_advance_twice() {
     let f = fixture().await;
@@ -293,6 +300,7 @@ async fn first_link_pages_the_previous_manual_roster_and_exact_retry_does_not_ad
     assert_eq!(first, replay);
     assert!(roles.iter().all(Option::is_none));
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn unlink_keeps_enrollment_authority_until_each_bounded_retirement_frame_commits() {
     let f = fixture().await;

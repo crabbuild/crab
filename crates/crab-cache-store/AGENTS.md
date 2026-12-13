@@ -14,7 +14,7 @@ Owns the canonical local-cache/service/origin composition behind CachingStore. c
 
 3. `crates/crab-cache/src/path_class.rs` — `classify_path`: shared mutable/immutable admission consumed by the adapter.
 
-Trace one path: `StoreClient` in `crates/crab-read/src/store_client.rs` →
+Trace one path: `StoreClient` in `crates/crab-read/src/store_client/mod.rs` →
 `get_xorb_chunks_without_install` in `crates/crab-cache-store/src/xorb_read.rs`
 → parser/range verification in `crates/crab-xet/src/xorb/parser.rs`.
 
@@ -22,9 +22,9 @@ Trace one path: `StoreClient` in `crates/crab-read/src/store_client.rs` →
 
 | Task | Start here | Also inspect |
 | --- | --- | --- |
-| Read routing or ETags | `crates/crab-cache-store/src/lib.rs` | `crates/crab-read/src/store_client.rs` |
+| Read routing or ETags | `crates/crab-cache-store/src/lib.rs` | `crates/crab-read/src/store_client/mod.rs` |
 | Xorb repair | `crates/crab-cache-store/src/xorb_read.rs` | `crates/crab-xet/src/xorb/parser.rs` |
-| Remote service behavior | `crates/crab-cache-store/src/lib.rs` | `crates/crab-cache/src/cache_client.rs` |
+| Remote service behavior | `crates/crab-cache-store/src/lib.rs` | `crates/crab-cache/src/cache_client/mod.rs` |
 
 ## Invariants
 
@@ -34,7 +34,7 @@ Trace one path: `StoreClient` in `crates/crab-read/src/store_client.rs` →
 - Mutable, conditional, and versioned adapter reads bypass caches. `CachingStore::head` always uses origin; `object_store().head` may use cache-service metadata for immutable paths. Cache hits have synthetic metadata without origin ETag/version and must not be used for CAS. Streamed origin misses preserve their actual metadata and stream; do not buffer full pack bodies or add HEADs to bounded range misses. Resolve origin suffix reads once for provider portability. Inspect both APIs before extending cache admission.
   Source: `crates/crab-cache-store/src/lib.rs`.
 - Local adapter ranges use `GetRange::as_range` for EOF, offset, and suffix semantics. Resolve xorb ranges against the opened file, not a separate size probe. Lower-level hydration range reads remain exact.
-  Source: `crates/crab-cache-store/src/lib.rs` and `crates/crab-cache/src/local_cache.rs`.
+  Source: `crates/crab-cache-store/src/lib.rs` and `crates/crab-cache/src/local_cache/mod.rs`.
 - One xorb attempt uses one source; retrying cached corruption must not combine cache metadata with origin payload bytes.
   Source: `crates/crab-cache-store/src/xorb_read.rs`.
 - Origin corruption is a typed integrity failure with its source retained; optional cache eviction failure must not prevent trying origin.
@@ -46,7 +46,7 @@ Empty default. `remote-client` enables crab-cache remote support; local-cache de
 
 ## Verification
 
-Tests are inline in `crates/crab-cache-store/src/lib.rs`, including mutable-path bypass, corrupt-origin provenance, and repair when cache eviction fails.
+Tests live in `crates/crab-cache-store/src/tests.rs`, including mutable-path bypass, corrupt-origin provenance, and repair when cache eviction fails.
 
 Run from repository root; root `AGENTS.md` owns build directories and caching.
 

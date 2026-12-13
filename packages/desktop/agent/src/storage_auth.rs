@@ -502,4 +502,5 @@ pub async fn test_repository(
 }
 
 #[cfg(test)]
+#[path = "storage_auth_tests.rs"]
 mod tests;

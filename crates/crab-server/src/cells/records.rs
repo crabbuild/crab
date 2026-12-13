@@ -17,6 +17,7 @@ pub(crate) enum RecordError {
 
 pub(crate) trait StoredRecord: Sized {
     fn encode(&self, encoder: &mut RecordEncoder) -> Result<(), RecordError>;
+
     fn decode(decoder: &mut RecordDecoder<'_>) -> Result<Self, RecordError>;
 }
 
@@ -103,19 +104,24 @@ impl<'a> RecordDecoder<'a> {
     pub(crate) fn read_u8(&mut self) -> Result<u8, RecordError> {
         Ok(self.take(1)?[0])
     }
+
     pub(crate) fn read_u64(&mut self) -> Result<u64, RecordError> {
         Ok(self.take(8)?.get_u64())
     }
+
     pub(crate) fn read_count(&mut self) -> Result<usize, RecordError> {
         Ok(self.take(4)?.get_u32() as usize)
     }
+
     pub(crate) fn read_bytes(&mut self) -> Result<&'a [u8], RecordError> {
         let count = self.read_count()?;
         self.take(count)
     }
+
     pub(crate) fn read_text(&mut self) -> Result<&'a str, RecordError> {
         Ok(std::str::from_utf8(self.read_bytes()?)?)
     }
+
     pub(crate) fn finish(self) -> Result<(), RecordError> {
         if self.bytes.is_empty() {
             Ok(())
@@ -129,18 +135,22 @@ impl StoredRecord for u8 {
     fn encode(&self, encoder: &mut RecordEncoder) -> Result<(), RecordError> {
         encoder.write_u8(*self)
     }
+
     fn decode(decoder: &mut RecordDecoder<'_>) -> Result<Self, RecordError> {
         decoder.read_u8()
     }
 }
+
 impl StoredRecord for String {
     fn encode(&self, encoder: &mut RecordEncoder) -> Result<(), RecordError> {
         encoder.write_text(self)
     }
+
     fn decode(decoder: &mut RecordDecoder<'_>) -> Result<Self, RecordError> {
         Ok(decoder.read_text()?.to_owned())
     }
 }
+
 impl<T: StoredRecord> StoredRecord for Option<T> {
     fn encode(&self, encoder: &mut RecordEncoder) -> Result<(), RecordError> {
         match self {
@@ -151,6 +161,7 @@ impl<T: StoredRecord> StoredRecord for Option<T> {
             }
         }
     }
+
     fn decode(decoder: &mut RecordDecoder<'_>) -> Result<Self, RecordError> {
         match decoder.read_u8()? {
             0 => Ok(None),
@@ -164,6 +175,7 @@ fn encode_json(value: &impl Serialize, encoder: &mut RecordEncoder) -> Result<()
     let bytes = serde_json::to_vec(value)?;
     encoder.write_bytes(&bytes)
 }
+
 fn decode_json<T: DeserializeOwned>(decoder: &mut RecordDecoder<'_>) -> Result<T, RecordError> {
     Ok(serde_json::from_slice(decoder.read_bytes()?)?)
 }
@@ -172,14 +184,17 @@ impl StoredRecord for super::repository::PullMerge {
     fn encode(&self, encoder: &mut RecordEncoder) -> Result<(), RecordError> {
         encode_json(self, encoder)
     }
+
     fn decode(decoder: &mut RecordDecoder<'_>) -> Result<Self, RecordError> {
         decode_json(decoder)
     }
 }
+
 impl StoredRecord for super::repository::ReleasePublication {
     fn encode(&self, encoder: &mut RecordEncoder) -> Result<(), RecordError> {
         encode_json(self, encoder)
     }
+
     fn decode(decoder: &mut RecordDecoder<'_>) -> Result<Self, RecordError> {
         decode_json(decoder)
     }
