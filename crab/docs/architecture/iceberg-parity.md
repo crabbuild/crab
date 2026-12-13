@@ -147,6 +147,10 @@ record the revision, actual engine versions, provider and skipped cases.
 
 ## P1 — Operate and query large tables
 
+The [server-side SQL proposal](iceberg-query.md) compares the native Rust
+reader with the pinned Spark fixtures and explains how a Repository Cell
+can coordinate a query across multiple tables at one Git commit.
+
 | Deliverable | Current constraint | Acceptance test |
 | --- | --- | --- |
 | Delete-aware v3 compaction | The [Spark job](iceberg-tables.md#spark-operator-jobs) supports sorted and bin-packed partitioned rewrites with 64–512 MiB targets. Scheduled native v2 compaction combines one compatible, unsorted, unpartitioned Parquet group up to 128 files and 128 MiB. | Integrate the operator job with scheduled policy and durable ownership. Compare old tag and new rows in independent engines. Include 512 MB targets, cancellation, conflicting writes and owner loss. |
