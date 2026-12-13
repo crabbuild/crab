@@ -729,7 +729,7 @@ async fn accept(
             if let (Some(billing), Some(destination)) = (&server.billing, transfer_payer) {
                 Some(
                     billing
-                        .prepare_transfer(server, catalog, source, destination)
+                        .prepare_transfer(server, catalog, source, destination, document.version)
                         .await
                         .map_err(billing_error)?,
                 )

@@ -595,6 +595,18 @@ first successful certificate saves the shared boundary. The second must
 use that exact time. A repository whose original inventory is incomplete
 must finish capture before it can transfer.
 
+Acceptance reserves the receiver's storage while the sender still owns the
+repository. A second acceptance cannot replace a pending reservation. After
+a timeout, allow the asset worker to replay the sender's catalog audit.
+It checks up to 64 pending transfers per pass. If the catalog has advanced
+without an outgoing transfer for that ownership epoch, the worker discards
+the preparation and releases the receiver's claims in one transaction.
+On an unchanged catalog, it takes the ownership lease and conditionally
+updates the pending offer to invalidate the delayed request. The same offer
+can then be accepted again. A committed transfer keeps both reservations
+until the worker verifies custody and releases the sender's claims.
+Never remove transfer records based on elapsed time.
+
 The worker checks the audit against the durable source evidence and clips the
 physical lifetimes to the paid window. It counts shared keys once within the
 same provider placement. An incomplete baseline, unknown event clock, or

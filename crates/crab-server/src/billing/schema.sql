@@ -741,6 +741,7 @@ CREATE TABLE crab_billing_repository_imports (
 );
 
 CREATE TABLE crab_billing_repository_transfers (
+    prepared_revision bigint NOT NULL CHECK (prepared_revision > 0),
     event uuid NOT NULL,
     repository uuid NOT NULL,
     source uuid NOT NULL,
@@ -791,6 +792,9 @@ CREATE TABLE crab_billing_repository_transfers (
     CHECK (octet_length(root_record) >= 1 AND octet_length(root_record) <= 8388608),
     CHECK (view_digest ~ '^[0-9a-f]{64}$')
 );
+
+CREATE UNIQUE INDEX crab_billing_pending_transfer ON crab_billing_repository_transfers (repository)
+    WHERE new_payload IS NULL;
 
 CREATE TABLE crab_billing_lfs_upload_protection (
     repository uuid NOT NULL,

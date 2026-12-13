@@ -231,7 +231,7 @@ async fn claim(
 }
 
 pub(super) enum Release<'a> {
-    Transferred,
+    Transfer,
     Collected(&'a [String]),
     Swept(&'a [String], &'a str),
 }
@@ -243,13 +243,23 @@ pub(super) async fn release(
     repo: &Repository,
     reason: Release<'_>,
 ) -> Result<(), Error> {
-    let (keys, sweep) = match reason {
-        Release::Transferred => (None, None),
-        Release::Collected(keys) => (Some(keys), None),
-        Release::Swept(keys, digest) => (Some(keys), Some(digest)),
-    };
     let Some(payer) = repo.owning_organization() else {
         return Ok(());
+    };
+    release_at(tx, payer, repo.id, placement(repo)?, reason).await
+}
+
+pub(super) async fn release_at(
+    tx: &mut PgConnection,
+    payer: Uuid,
+    repository: Uuid,
+    generation: i64,
+    reason: Release<'_>,
+) -> Result<(), Error> {
+    let (keys, sweep) = match reason {
+        Release::Transfer => (None, None),
+        Release::Collected(keys) => (Some(keys), None),
+        Release::Swept(keys, digest) => (Some(keys), Some(digest)),
     };
     query("SELECT organization FROM crab_billing_accounts WHERE organization=$1 FOR UPDATE")
         .bind(payer)
@@ -271,8 +281,8 @@ pub(super) async fn release(
          ) WHERE organization=$1",
     )
     .bind(payer)
-    .bind(repo.id)
-    .bind(placement(repo)?)
+    .bind(repository)
+    .bind(generation)
     .bind(keys)
     .bind(sweep)
     .execute(tx)

@@ -52,6 +52,8 @@ pub(crate) struct Offer {
     pub version: u32,
     pub expires_at_ms: i64,
     pub state: State,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fenced_billing_event: Option<Uuid>,
 }
 
 pub(crate) struct Proposal {
@@ -238,6 +240,7 @@ impl CatalogStore {
             version: proposal.version,
             expires_at_ms: now_ms.saturating_add(LIFETIME_MS),
             state: State::Pending,
+            fenced_billing_event: None,
         };
         if !offer.valid() {
             return Err(CatalogError::Invalid(
@@ -257,6 +260,31 @@ impl CatalogStore {
         } else {
             Err(CatalogError::Conflict)
         }
+    }
+
+    // A timed-out acceptance can still commit at its original revision. A
+    // conditional write fences that decision without withdrawing the offer.
+    pub(crate) async fn fence_transfer(
+        &self,
+        revision: u64,
+        repository: Uuid,
+        event: Uuid,
+    ) -> Result<bool, CatalogError> {
+        let (mut document, etag) = self.load_for_mutation().await?;
+        if document.version != revision {
+            return Ok(false);
+        }
+        let offer = document
+            .repositories
+            .iter_mut()
+            .find(|record| record.id == repository)
+            .and_then(|record| record.transfer.as_mut())
+            .filter(|offer| offer.state == State::Pending)
+            .ok_or(CatalogError::Conflict)?;
+        offer.fenced_billing_event = Some(event);
+        document.advance_transfer()?;
+        document.validate(&self.root)?;
+        self.write_document(&document, etag).await
     }
 
     pub(crate) async fn decide_transfer(

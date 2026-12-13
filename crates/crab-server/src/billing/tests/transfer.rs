@@ -84,13 +84,33 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
         billing.storage_limit(source).await.unwrap().reserved_bytes,
         initial_bytes
     );
+    let propose = || async {
+        let pending: Value = harness
+            .write(
+                reqwest::Method::POST,
+                &format!("/api/repositories/{id}/transfer"),
+                &owner,
+                json!({"request_id":Uuid::now_v7(),"recipient":{"kind":"organization","id":destination},
+                       "version":0,"name":"transfer-meter"}),
+            )
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pending["state"], "pending");
+        serde_json::from_value::<Uuid>(pending["id"].clone()).unwrap()
+    };
+    let mut offer = propose().await;
+    let revision = catalog.load_snapshot().await.unwrap().0.version;
     billing
         .set_storage_limit(destination, initial_bytes - 1)
         .await
         .unwrap();
     assert!(matches!(
         billing
-            .prepare_transfer(&harness.server, &catalog, &old, destination)
+            .prepare_transfer(&harness.server, &catalog, &old, destination, revision)
             .await,
         Err(crate::billing::Error::StorageLimit)
     ));
@@ -108,22 +128,69 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
         .unwrap();
     let before = download(&harness, &owner, &old, "README.md").await;
 
-    let pending: Value = harness
-        .write(
-            reqwest::Method::POST,
-            &format!("/api/repositories/{id}/transfer"),
-            &owner,
-            json!({"request_id":Uuid::now_v7(),"recipient":{"kind":"organization","id":destination},
-                   "version":0,"name":"transfer-meter"}),
-        )
-        .await
-        .error_for_status()
-        .unwrap()
-        .json()
+    let recovery = crate::billing::Billing::open(&restoration::billing_config())
         .await
         .unwrap();
-    assert_eq!(pending["state"], "pending");
-    let offer = pending["id"].as_str().unwrap();
+    for decline in [true, false] {
+        let revision = catalog.load_snapshot().await.unwrap().0.version;
+        let prepare =
+            || billing.prepare_transfer(&harness.server, &catalog, &old, destination, revision);
+        prepare().await.unwrap();
+        assert!(matches!(
+            prepare().await,
+            Err(crate::billing::Error::Conflict)
+        ));
+        assert_eq!(
+            billing
+                .storage_limit(destination)
+                .await
+                .unwrap()
+                .reserved_bytes,
+            initial_bytes
+        );
+        if decline {
+            harness
+                .write(
+                    reqwest::Method::PUT,
+                    &format!("/api/repository-transfers/{offer}"),
+                    &owner,
+                    json!({"decision":"decline"}),
+                )
+                .await
+                .error_for_status()
+                .unwrap();
+        }
+        // Drop the accepting handler before its catalog write. A quiet
+        // catalog needs an explicit fence, a declined offer already has one.
+        recovery.capture_assets(&harness.server).await.unwrap();
+        assert_eq!(
+            billing
+                .storage_limit(destination)
+                .await
+                .unwrap()
+                .reserved_bytes,
+            0
+        );
+        assert_eq!(
+            billing.storage_limit(source).await.unwrap().reserved_bytes,
+            initial_bytes
+        );
+        assert!(matches!(
+            catalog
+                .decide_transfer(
+                    revision,
+                    offer,
+                    crate::catalog::transfer::Decision::Cancel,
+                    now() * 1000
+                )
+                .await,
+            Err(crate::catalog::CatalogError::Conflict)
+        ));
+        if decline {
+            offer = propose().await;
+        }
+    }
+    recovery.pool.close().await;
     let transfer_started = clock().await;
     let accepted: Value = harness
         .write(

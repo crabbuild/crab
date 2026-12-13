@@ -66,6 +66,17 @@ impl Billing {
                 }
             }
         }).buffer_unordered(4).filter_map(futures_util::future::ready).collect::<HashSet<_>>().await;
+        let replayed = ready.iter().copied().collect::<Vec<_>>();
+        if let Err(error) = self
+            .recover_pending_transfers(server, &catalog, document.version, &replayed)
+            .await
+        {
+            server
+                .metrics
+                .billing()
+                .capture_failure(CaptureSource::Asset);
+            tracing::warn!(%error, "Pending transfer recovery deferred");
+        }
         let repositories = document.repositories.iter().filter_map(|record| {
             let repository = server.repositories.by_id(record.id)?;
             let organization = repository.owning_organization()?;

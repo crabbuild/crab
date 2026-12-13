@@ -680,6 +680,10 @@ These are the cross-path rules. Read them before changing any owner above.
   Reserve before a publication becomes irrevocable. Release only after
   verified cleanup or custody transfer. Customer charges use independently
   projected intervals. See private `billing storage` in `docs/billing.md`.
+- `src/billing/transfer_capture.rs` owns the pending transfer reservation.
+  Require complete source audit replay and a superseded or fenced catalog
+  revision before discarding a preparation. An accepted transfer releases
+  source claims only after verified custody.
 - `src/billing/uploads.rs` owns per-organization active upload slots and
   staging reservations. Keep tickets through worker cleanup. Its multipart
   module keeps staged part bytes reserved across requests. Fence writes

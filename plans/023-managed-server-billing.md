@@ -179,7 +179,12 @@ publication time. An unpublished import never enters that payer's certified
 inventory. A private repository can transfer between active billing
 organizations on the same managed placement. Crab pins the native Git and
 asset positions before the ownership CAS and records both payer epochs in
-one catalog audit event. The worker closes the sender's inventory, verifies
+one catalog audit event. A single pending preparation per repository binds
+the expected catalog revision and the receiver's storage reservation. To
+discard it, the worker requires complete sender audit replay and proof the
+original write cannot still commit. If the revision has not advanced, it
+conditionally fences that attempt under the ownership lease, preserving
+the offer. For a committed transfer, the worker closes the sender's inventory, verifies
 custody, and starts the receiver's inventory at the same qualified time.
 Downloads use the payer that owned the repository at admission. Physical
 moves between placements still need a qualified cutover. Independent audit
