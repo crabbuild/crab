@@ -1373,24 +1373,30 @@ no late helpers and the daemon had no remaining containers.
 #### Signed offline bundle probe
 
 The [bundle verifier](../../../crates/crab-server/tests/actions/qualify_bundle.sh)
-binds the exact tar digest to the installed base image ID, OS and architecture.
-It verifies a private copy before Docker consumes the context. Provide a
-trusted public key independently of the media. For this qualification only,
-sign the following three-line record with an isolated P-256 test key. The
+binds the exact tar and planning catalog digests to the installed base image
+ID, OS and architecture. Before Docker consumes the private copy, the
+[archive check](../../../crates/crab-server/tests/actions/verify_catalog.py)
+requires one regular file per expected member. It compares the installer,
+Dockerfile, architecture-specific manifest and each action and Node archive
+against local pins. The signature covers the engine and workflow fixture.
+Provide a trusted public key independently of the media. For qualification,
+sign the following four-line record with an isolated test key. The
 producer must verify the base and build inputs before signing.
 
 ```sh
 base=$(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$image")
+catalog=$(shasum -a 256 <crates/crab-server/tests/actions/inputs.sha256)
 digest=$(shasum -a 256 <probe.tar)
-printf 'crab-actions-probe-v1\n%s\n%s\n' "$base" "${digest%% *}" |
+printf 'crab-actions-probe-v2\n%s\n%s\n%s\n' "$base" "${catalog%% *}" "${digest%% *}" |
   openssl dgst -sha256 -sign "$signing_key" -out probe.sig
 crates/crab-server/tests/actions/qualify_bundle.sh "$trusted_key" "$image" probe.tar probe.sig
 ```
 
-With the ARM64 inputs above, appending a byte to the tar and substituting a
-different local base independently failed verification. The signed context
-rebuilt the same image offline. All four assigned-job cases and all four
-Node cases passed with `runsc` and networking disabled. This experiment
+On ARM64 the v2 verifier refused an altered tar, a signature over the wrong
+catalog and a correctly signed tar with a changed checkout archive. The
+valid context rebuilt the same image offline. Run `python3 -B -m unittest
+test_verify_catalog` in `crates/crab-server/tests/actions` for malformed
+member and architecture cases. This experiment
 used a temporary test key. Production key provisioning, revocation, version
 retention and upgrade testing remain open. The serving process cannot load
 or execute this test bundle.
@@ -1473,11 +1479,63 @@ the observed state and exec exit, retires the allocation and verifies host
 cleanup before failing. Keep the same live-output, PID refusal, cancellation
 and retirement requirements on subsequent runs.
 
+The follow-up isolates sustained PID pressure by yielding for five
+milliseconds between launches. Each leaf still sleeps for 60 seconds.
+An isolated managed run reached 493 children, one kernel refusal and a
+live acknowledged frame before cancellation and confirmed retirement.
+This does not qualify an unpaced burst. In the combined run the owner
+loss and two-node cases passed, then a fresh workflow open exceeded the
+five-second RPC limit inherited from the JavaScript fixture. The probe
+failed without repeating the start.
+
+Ordinary single-node and fleet calls now use Cellar's
+[15-second transport budget](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/actor/mod.rs).
+The injected deadline keeps five seconds inside the ten-second handler
+budget. Both entry and successful return from the provider must match the
+reserved execution scope before owner loss. One earlier trial timed out
+after entry while the container was still in Docker's `created` state.
+The observer now records that distinction so recovery can retire the
+reservation before failing the trial. Final shutdown reports distinguish
+undrained events and dispatches from an expired shutdown deadline.
+
+Two consecutive runs of the same ARM64 probe (SHA-256
+`f786bbe1ddacfc73d9634ff75fc8c8821e3a132c91969be543523a4e7f77cd26`)
+passed all three top-level tests in 167 and 155 seconds with Cellar 0.2.2.
+Each run recovered the three owner-loss cases, routed a job across nodes
+and observed one PID refusal at 493 children with live output and confirmed
+retirement. Both left zero containers and zero custom bridges. Neither
+reproduced the premature deadline during create.
+
+The follow-up adds a fourth fault in the owner subprocess. A private Unix
+socket holds the sandbox start request after Docker returns its container ID.
+The test requires a typed ambiguous delivery, a matching provider entry
+marker, no completion marker and that exact ID in Docker state `created`
+with PID zero. Restart must recover the same parent incarnation, generation
+and scope, retire the reservation and remove the container and test bridges.
+The normal deadline probe still fails if startup did not complete. This
+covers a known successful create with a withheld start. A create request
+still in flight at daemon recovery remains a separate case.
+
+The four-fault ARM64 build (SHA-256
+`b06363b1e2f1f660309a4c8ffb32c5836b79085fa323b19bae29d0e656f8db61`)
+passed all three top-level tests in 166 seconds on the same released SDK.
+The paced run reached 494 children and recorded one kernel PID refusal.
+Live acknowledgement, cancellation and retirement completed. No containers
+or custom networks remained.
+
+An isolated repeat passed the created-container fault and retired the
+target from the stalled provider. Handoff then reported a drain timeout.
+Ingress drained and local durability closed. The cell and application
+drain flags were false even though the final sample showed zero pending
+events and dispatches. The process deadline had not expired. There were
+no remaining containers or custom bridges. Keep the drain assertion and
+investigate the handoff stall separately from resource retirement.
+
 #### Remaining Cellar gates
 
 These recovery cases cover process loss with local state and a surviving
-daemon. Repeatable cancellation under PID pressure, consistent owner-loss
-draining, unresolved daemon creates, machine loss, cross-host placement,
+daemon. Burst PID pressure, repeated drain failures, unresolved daemon
+creates, machine loss, cross-host placement,
 production-profile pressure, broader traffic checks and credential tracing
 remain open. Two release constraints also block production readiness.
 
@@ -1493,6 +1551,14 @@ remain open. Two release constraints also block production readiness.
   output capacity before starting execution and retain the charge through
   the final spool release. Prove refusal with unread output from exited
   children and reuse only after that memory is released.
+
+[Cellar #400](https://github.com/crabbuild/cellar/pull/400) proposes
+`compute-2` and one reserved output spool per configured host instance. A native node test with a
+simulated Engine held unread data after exit, refused another submit at
+revision zero without creating an exec, replayed and read the first target,
+then accepted the second command after explicit retirement. This checks the
+admission protocol. Repeat on a released SDK with real cgroup measurements
+and concurrent collectors before enabling execution. Crab still uses 0.2.2.
 
 ### Phase 1 — durable admission, parser and workflow-run state
 

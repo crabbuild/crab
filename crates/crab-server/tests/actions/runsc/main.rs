@@ -45,6 +45,7 @@ impl SandboxExecutor for StalledStart {
         Box::pin(async move {
             assert_eq!(operation, "container.start");
             let scope = context.identity().unwrap().scope.clone();
+            fs::File::create_new("entered")?.write_all(scope.as_bytes())?;
             self.0.clone().execute(context, operation, input).await?;
             fs::File::create_new("started")?.write_all(scope.as_bytes())?;
             std::future::pending().await
@@ -121,22 +122,26 @@ const TASK_LIMIT: &str = r#"
 exec /probe/runtime/bin/node -e '
 const children = [];
 const spawn = require("node:child_process").spawn;
-let refused;
-try {
-    for (let i = 0; i < 1024; ++i) {
-        const child = spawn("/bin/sleep", ["60"], {stdio:"ignore"});
-        child.on("error", error => { refused = error.code; });
-        if (!child.pid) break;
-        children.push(child);
+// Keep every leaf alive, but let the runtime finish each spawn before
+// the next. A burst of transient startup threads is a different workload.
+async function load() {
+    let refused;
+    try {
+        for (let i = 0; i < 1024; ++i) {
+            const child = spawn("/bin/sleep", ["60"], {stdio:"ignore"});
+            child.on("error", error => { refused = error.code; });
+            if (child.pid) children.push(child);
+            await new Promise(resolve => setTimeout(resolve, 5));
+            if (!child.pid || refused) break;
+        }
+    } catch (error) {
+        refused = error.code;
     }
-} catch (error) {
-    refused = error.code;
-}
-setImmediate(() => {
     for (const child of children) child.kill();
     console.log(children.length, refused);
     setTimeout(() => process.exit(1), 30000);
-});
+}
+load();
 '
 "#;
 
@@ -232,8 +237,14 @@ impl Cell for Parent {
                     );
                     let reserved = catalog.get(&ctx, name)?.unwrap();
                     assert_eq!(reserved.state, SandboxAllocationState::Reserved);
-                    assert_eq!(reserved.execution_scope, fs::read_to_string("started")?);
-                    exit_owner(&serde_json::to_value(&reserved)?);
+                    // Snapshot the boundary before exiting. A late provider
+                    // completion cannot turn an earlier timeout into proof.
+                    let mut observed = serde_json::to_value(&reserved)?;
+                    for marker in ["entered", "started"] {
+                        observed[marker] = json!(fs::read_to_string(marker)
+                            .is_ok_and(|scope| scope == reserved.execution_scope));
+                    }
+                    exit_owner(&observed);
                 }
                 let allocation = result?;
                 if action == "interrupt" {
@@ -693,11 +704,27 @@ fn assert_absent(id: &str) {
     .is_empty());
 }
 
-async fn shutdown(node: Node, mode: ShutdownMode) {
-    let outcome = node.shutdown(mode).await.unwrap();
+fn assert_stopped(outcome: NodeOutcome) {
+    let NodeOutcome::Stopped(s) = outcome else {
+        panic!(
+            "unexpected node outcome {:?}",
+            std::mem::discriminant(&outcome)
+        );
+    };
     assert!(
-        matches!(outcome, NodeOutcome::Stopped(s) if s.cells_drained && s.application_work_drained && !s.drain_timed_out && !s.deadline_elapsed)
+        s.cells_drained && s.application_work_drained && !s.drain_timed_out && !s.deadline_elapsed,
+        "shutdown {:?} ingress={} cells={} application={} events={} dispatches={} closed={} drain_timeout={} deadline={}",
+        s.mode, s.ingress_drained, s.cells_drained, s.application_work_drained,
+        s.pending_application_events, s.pending_dispatches, s.local_durability_closed,
+        s.drain_timed_out, s.deadline_elapsed
     );
+}
+
+async fn handoff(node: Node, host: &str) {
+    // Even a failed drain must leave the disposable host under observation.
+    let result = node.shutdown(ShutdownMode::Handoff).await;
+    finish_test_host(host).await;
+    assert_stopped(result.unwrap());
 }
 
 fn jobs(image: &str) -> String {
@@ -726,8 +753,7 @@ async fn managed_runsc() {
         "workflow", "cancel", "timeout", "pressure", "oom", "node", "broken", "overflow", "tasks",
     ] {
         if let Err(host) = exercise(&client, &address, name, &image, logs.path()).await {
-            shutdown(node, ShutdownMode::Handoff).await;
-            finish_test_host(&host).await;
+            handoff(node, &host).await;
             panic!("{name}: expected output before exit");
         }
     }
@@ -737,7 +763,7 @@ async fn managed_runsc() {
     let first = unread(&client, &address).await;
     let id = first["target"]["container_id"].as_str().unwrap();
     let allocation = profile(id, &image);
-    shutdown(node, ShutdownMode::Preserve).await;
+    assert_stopped(node.shutdown(ShutdownMode::Preserve).await.unwrap());
     let (node, address, _) = start(directory.path(), false).await;
     verify_lost(&client, &address, &first).await;
     retire(&client, &address, id, allocation, node).await;
@@ -774,8 +800,7 @@ async fn retire(
     assert_absent(id);
     assert!(!allocation.group.try_exists().unwrap());
     println!("lost target={id} retired=true");
-    shutdown(node, ShutdownMode::Handoff).await;
-    finish_test_host(&allocation.host).await;
+    handoff(node, &allocation.host).await;
 }
 
 async fn finish_test_host(host: &str) {
@@ -840,10 +865,11 @@ fn exit_owner(observed: &Value) -> ! {
 async fn interrupted_owner() {
     let fault = fs::read_to_string("fault").unwrap();
     let state = Path::new("state").canonicalize().unwrap();
-    let (_node, address, _) = start(&state, fault == "deadline").await;
+    let stalled = matches!(fault.as_str(), "created" | "deadline");
+    let (_node, address, _) = start(&state, stalled).await;
     let client = reqwest::Client::new();
     match fault.as_str() {
-        "open" | "deadline" => {
+        "open" | "created" | "deadline" => {
             let action = if fault == "open" {
                 "interrupt"
             } else {
@@ -859,7 +885,8 @@ async fn interrupted_owner() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn abrupt_owner_loss() {
-    for fault in ["deadline", "open", "unread"] {
+    for fault in ["created", "deadline", "open", "unread"] {
+        println!("injecting owner loss at {fault}");
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         fs::create_dir(&state).unwrap();
@@ -881,8 +908,32 @@ async fn abrupt_owner_loss() {
             "crab-runsc-probe",
         ]);
         let id = jobs(&image);
-        assert_eq!(id.len(), 64);
-        let allocation = profile(&id, &image);
+        // A timeout during Docker create can leave a container without a
+        // PID. Recover the original reservation before failing this trial
+        // so subsequent hosts do not observe an unrelated sandbox.
+        let early = matches!(fault, "deadline" | "created")
+            && (observed["entered"] != true || observed["started"] != true);
+        let held = fault == "created"
+            && observed["entered"] == true
+            && observed["started"] == false
+            && id.len() == 64
+            && fs::read_to_string(dir.path().join("created")).is_ok_and(|v| v == id)
+            && docker(&[
+                "inspect",
+                "--format",
+                "{{.State.Status}} {{.State.Pid}}",
+                &id,
+            ]) == "created 0";
+        assert!(id.len() == 64 || (early && id.is_empty()));
+        let allocation = (!early).then(|| profile(&id, &image));
+        let early_host = (early && !id.is_empty()).then(|| {
+            docker(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"cellar.host\"}}",
+                &id,
+            ])
+        });
         let (node, address, _) = start(&state, false).await;
         let client = reqwest::Client::new();
         if fault != "unread" {
@@ -892,6 +943,28 @@ async fn abrupt_owner_loss() {
                 assert_eq!(found[field], observed[field]);
             }
             assert_eq!(found["state"], observed["state"]);
+        }
+        let Some(allocation) = allocation else {
+            let retired = call(&client, &address, "lost", "retire").await;
+            if let Some(host) = early_host {
+                handoff(node, &host).await;
+                assert_absent(&id);
+            } else {
+                assert_stopped(node.shutdown(ShutdownMode::Handoff).await.unwrap());
+            }
+            assert_eq!(retired, true);
+            assert!(jobs(&image).is_empty());
+            if held {
+                println!("owner lost after create: exact unstarted container retired without replacement");
+                continue;
+            }
+            panic!(
+                "premature RPC deadline: entered={} started={} original reservation retired",
+                observed["entered"], observed["started"]
+            );
+        };
+        assert_ne!(fault, "created", "start escaped the create fault");
+        if fault != "unread" {
             let inspected = call(&client, &address, "lost", "inspect").await;
             // Engine connect reaps the previous process's containers. Neither
             // a reserved nor a ready catalog entry proves the job survived.
@@ -906,7 +979,7 @@ async fn abrupt_owner_loss() {
             assert!(!allocation.group.try_exists().unwrap());
             println!(
                 "{fault} recovered state={} phase={phase} provider stopped without replacement",
-                found["state"]
+                observed["state"]
             );
         } else {
             assert_eq!(observed["target"]["container_id"], id);
