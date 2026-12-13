@@ -1026,9 +1026,17 @@ v4 action archives. Both declare Node 20 and include their own JavaScript.
 The test supplies Node 20.20.2 for actions and puts Node 22.24.0 in the
 tool cache for setup-node. Keep the MIT notices for both actions. Review
 bundled dependencies, tool licenses and runtime support before redistribution.
-The test uses a dummy token and stock Git. Crab authentication, actor
-permissions, real registry dependencies, cache services and artifacts remain
-unqualified.
+The loopback server requires an authorization header and the test uses a
+dummy token. Two additional workflows check for the Git HTTP header by
+configuration name immediately after checkout. The default kept it for
+later steps and `persist-credentials: false` removed it. A third variant
+created a file before checkout, fetched into `packages/web` and ran both
+npm commands there with `working-directory`. The earlier file survived,
+the workspace root had no `.git` and the test saw the captured SHA even
+after the branch moved. The engine removed the job workspace after
+both passing and failing npm runs. These checks
+cover stock Git. Crab authentication, actor permissions, real registry
+dependencies, cache services and artifacts remain unqualified.
 
 The [SHA-pinned fixture](../../../crates/crab-server/tests/actions/node-pinned.yml)
 also ran unchanged with the branch already moved. On the captured commit
@@ -1566,6 +1574,45 @@ checkpoint. The separate unread-output fault stayed unknown and could
 not seal a result. The paced PID trial reached 493 children and one new
 kernel refusal. No containers or custom networks remained.
 
+The ARM64 run with Cellar 0.2.2 and probe SHA-256
+`5bdf667e4467f7ebd53cf4263af0e7e8d02594b1becc4a452bd4b80d450dac5a`
+passed all three top-level tests in 213 seconds, including six subprocess
+faults and split-role routing. The paced PID case reached 493 children and
+one kernel refusal. No containers or custom bridges remained. The managed
+jobs used the existing probe image. The new checkout persistence cases
+ran separately with the rebuilt offline engine.
+
+The sixth fault exits the owner after managed cancellation returns and
+before the parent can reply or record a result. On restart the parent
+read the original cancellation intent, execution target and acknowledged
+cursor from Cellar. It sealed `cancelled` without replaying the command.
+The receipt became readable only after confirmed retirement. The test
+observer saved the original cgroup path before cancellation because the
+stopped container no longer had a live PID. Recovery uses no observer files.
+
+The seventh fault kills the owner after Cellar records a zero exit and
+the parent acknowledges all output, before the parent writes any result.
+The new owner observed the original target and cursor and recovered a
+success after retirement. This relies on [Cellar's recovery rule](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/runtime/sandbox_command.rs#L99-L132).
+When the spool is gone, the SDK requires a recorded exit and matching
+acknowledged and observed positions to preserve a known exit.
+
+The unread-output case follows a separate path. The original target
+remains `unknown` with its unacknowledged position intact. After
+`inspect_child` confirms a stopped provider, the parent records
+`infrastructure_failure` and `logs_complete: false`. No missing bytes
+are acknowledged. A pre-submit observation has no target and cannot
+produce a result. Both cases require confirmed retirement for visibility.
+
+The ARM64 probe (SHA-256
+`e5aa549d496ba05706f087e9a35da2fa7e9efa62850f9da165a242d65cbad6ff`)
+passed all three top-level tests in 250 seconds on Cellar 0.2.2. The seven
+faults ran in subprocesses. The overflow case recovered the same
+infrastructure failure and incomplete log marker after restart. The
+paced PID trial reached 493 children and one kernel refusal. No containers
+or custom bridges remained. The seven Node cases, including nested
+checkout, ran in a separate offline gVisor test with the rebuilt engine.
+
 #### Remaining Cellar gates
 
 These recovery cases cover process loss with local state and a surviving
@@ -1643,13 +1690,21 @@ still completes while Actions work is due.
 
 The [disposable Linux fixture](../../../crates/crab-server/tests/actions/runsc/main.rs)
 now checkpoints outcomes in the trusted parent Cell. It reads the managed
-execution directly and requires the acknowledged cursor to reach the
-observed position. A running workflow with unread output cannot seal a
-success. Results remain hidden until the same allocation generation has a
-confirmed deletion record. After a node restart the fixture read back
-identical receipts for the bundled workflow, a shell command exiting 23
-and a cancelled child process. The receipt includes the original target
-and cursor. The fixture uses synthetic logs and a fixed command list.
+execution directly. A success requires a recorded zero exit and an
+acknowledged cursor at the observed output position. Only an infrastructure
+failure can close a gap after confirmed provider loss. Results remain
+hidden until the same allocation generation has a confirmed deletion
+record. After a node restart the fixture read back
+identical receipts for the bundled workflow, a shell command exiting 23,
+a cancelled child process and a silent command that timed out. Each
+receipt includes the original target, cursor and log completeness flag.
+
+The parent arms a two-second Cellar alarm for the silent fixture before
+submitting it. A duplicate submit cannot extend the deadline. The alarm
+checks the allocation scope and managed state, persists the expiry reason
+and cancels the same execution. The test observes Docker stop the workload
+before making another Cell request. No output frames are needed. The
+fixture has one timed job, synthetic logs and a fixed command list.
 The manual API, durable production log sink and runner role still need
 to be connected.
 

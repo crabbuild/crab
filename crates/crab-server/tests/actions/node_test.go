@@ -26,9 +26,31 @@ func TestNodeWorkflow(t *testing.T) {
 	// Bind only the two archive revisions verified by the installer. A workflow
 	// cannot supply its own mapping from an arbitrary SHA to the v4 archive.
 	archive := regexp.MustCompile(`(?m)^[0-9a-f]{64}  (checkout|setup-node)-([0-9a-f]{40})\.tar\.gz$`)
+	// Probe the local Git config by name only. Exit 1 means absent.
+	// Keep the unchanged event fixtures and their commit IDs intact.
+	withCheck := func(options, expected string) string {
+		const checkout = "uses: actions/checkout@v4"
+		step := checkout + options + `
+      - run: |
+          status=0
+          git config --local --name-only --get-regexp '^http\..*\.extraheader$' >/dev/null || status=$?
+          test "$status" = ` + expected
+		return strings.Replace(nodeWorkflow, checkout, step, 1)
+	}
+	// A nested checkout must leave files produced by earlier steps in place.
+	nested := strings.Replace(nodeWorkflow, "      - uses: actions/checkout@v4", `      - run: test ! -e packages/web && touch keep
+      - uses: actions/checkout@v4
+        with:
+          path: packages/web
+          persist-credentials: false
+      - run: test -f keep && test ! -e .git && test -d packages/web/.git`, 1)
+	nested = strings.ReplaceAll(nested, "      - run: npm ", "      - working-directory: packages/web\n        run: npm ")
 	for _, tc := range []struct{ name, source, result string }{
 		{"branch_moved", nodeWorkflow, "success"},
 		{"broken_test", nodeWorkflow, "failure"},
+		{"default_persistence", withCheck("", "0"), "success"},
+		{"no_persistence", withCheck("\n        with:\n          persist-credentials: false", "1"), "success"},
+		{"nested_checkout", nested, "success"},
 		{"pinned", pinnedWorkflow, "success"},
 		{"missing_pin", pinnedWorkflow, "failure"},
 	} {
@@ -67,6 +89,10 @@ func TestNodeWorkflow(t *testing.T) {
 			got, err := os.ReadFile(effects)
 			if err != nil {
 				t.Fatal(err)
+			}
+			workspace := rc.JobContainer.ToContainerPath(rc.Config.Workdir)
+			if _, err := os.Stat(workspace); !os.IsNotExist(err) {
+				t.Fatalf("expected job workspace removal, stat=%v", err)
 			}
 			want := "ci v22.24.0\ntest " + head + " v22.24.0\n"
 			if string(got) != want {
@@ -138,6 +164,10 @@ if (process.argv[2] === "test" && fs.existsSync("broken")) process.exitCode = 1`
 		if r.Header.Get("Git-Protocol") != "version=2" {
 			t.Error("checkout requires Git protocol v2")
 			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if r.Header.Get("Authorization") == "" {
+			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		mux.ServeHTTP(w, r)

@@ -167,6 +167,38 @@ exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=/tmp TMPDIR=/tmp /engine.test -test
 impl Cell for Parent {
     fn invoke(self: Arc<Self>, ctx: Context, event: Invocation) -> HandlerFuture<Output> {
         Box::pin(async move {
+            if let Invocation::Alarm { scheduled_ms } = event {
+                // The fixture has one timed job. A delayed wake must never
+                // stop another generation that reused its allocation name.
+                let storage = ctx.storage()?;
+                let deadline = storage.get_json("deadline")?.unwrap();
+                let catalog = SandboxCatalog::open(&ctx)?;
+                let child = catalog.get(&ctx, "timeout")?.unwrap();
+                if child.state != SandboxAllocationState::Ready
+                    || deadline["scope"] != child.execution_scope
+                    || scheduled_ms < deadline["at"].as_i64().unwrap()
+                {
+                    return Ok(Output::Done);
+                }
+                let input = deadline["input"].clone();
+                let state = catalog
+                    .execute_child(&ctx, &child, "container.execution.observe", input.clone())
+                    .await?;
+                let key = format!("expired/{}", child.execution_scope);
+                if storage.get_json(&key)?.is_none() {
+                    if state["state"] != "running" || state["cancel_requested"] == true {
+                        return Ok(Output::Done);
+                    }
+                    // Commit the reason before signalling. On a lost reply
+                    // retry the same managed cancellation, never resubmit.
+                    storage.put_json(&key, &json!(scheduled_ms))?;
+                }
+                storage.sync().await?;
+                catalog
+                    .execute_child(&ctx, &child, "container.execution.cancel", input)
+                    .await?;
+                return Ok(Output::Done);
+            }
             let Invocation::Fetch(request) = event else {
                 return Ok(Output::Done);
             };
@@ -176,6 +208,7 @@ impl Cell for Parent {
             // Only fixed fixtures can run. The live test never accepts a caller's command.
             let script = match name {
                 "workflow" => WORKFLOW,
+                "exited" => "echo finished; sleep 3; exit 0",
                 "failure" | "sealed" => "echo started; sleep 3; exit 23",
                 "node" | "broken" => NODE,
                 "pressure" | "oom" => PRESSURE,
@@ -282,6 +315,28 @@ impl Cell for Parent {
                         "container.capabilities"
                     }
                     "submit" => {
+                        if name == "timeout" {
+                            let storage = ctx.storage()?;
+                            // Never commit a deadline without its wake, or
+                            // extend it on an identical submit retry.
+                            storage.transaction_sync(|tx| {
+                                if tx
+                                    .get_json("deadline")?
+                                    .is_some_and(|d| d["scope"] == child.execution_scope)
+                                {
+                                    return Ok(());
+                                }
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)?;
+                                let at = i64::try_from(now.as_millis())? + 2_000;
+                                tx.put_json(
+                                    "deadline",
+                                    &json!({"at":at,"scope":child.execution_scope,"input":input}),
+                                )?;
+                                tx.set_alarm(at)
+                            })?;
+                            storage.sync().await?;
+                        }
                         input["cmd"] = command;
                         "container.execution.submit"
                     }
@@ -302,23 +357,53 @@ impl Cell for Parent {
                 let observed = catalog
                     .execute_child(&ctx, &child, operation, input)
                     .await?;
+                if name == "cancel"
+                    && action == "cancel"
+                    && fs::read_to_string("fault").is_ok_and(|s| s == "cancel")
+                {
+                    // The managed stop returned, but the caller will never see
+                    // the reply. No parent receipt has been written yet.
+                    exit_owner(&observed);
+                }
                 if action == "seal" {
                     // Derive the outcome from the managed execution, never stdout
                     // or a caller-supplied exit code. Persist before retirement.
                     let outcome = match (observed["state"].as_str(), observed["exit_code"].as_i64())
                     {
-                        _ if observed["cancel_requested"] == true => Some("cancelled"),
+                        _ if observed["cancel_requested"] == true => {
+                            let expired = ctx
+                                .storage()?
+                                .get_json(&format!("expired/{}", child.execution_scope))?;
+                            Some(if expired.is_some() {
+                                "timed_out"
+                            } else {
+                                "cancelled"
+                            })
+                        }
+                        // Unknown also describes a never-submitted command.
+                        // Only a known target with confirmed provider loss can
+                        // close with a gap. Preserve both unmodified cursors.
+                        (Some("unknown"), _) if observed["target"].is_object() => {
+                            let inspection = catalog.inspect_child(&ctx, &child).await?;
+                            (inspection["provider"]["state"] == "stopped")
+                                .then_some("infrastructure_failure")
+                        }
                         (Some("terminated"), Some(0)) => Some("success"),
                         (Some("terminated"), Some(_)) => Some("failure"),
                         _ => None,
                     };
+                    let drained = observed["cursor"] == observed["position"];
                     if let Some(outcome) =
-                        outcome.filter(|_| observed["cursor"] == observed["position"])
+                        outcome.filter(|&value| drained || value == "infrastructure_failure")
                     {
                         let storage = ctx.storage()?;
                         let key = format!("result/{}", child.execution_scope);
                         if storage.get_json(&key)?.is_none() {
-                            let receipt = json!({"outcome":outcome,"execution":observed});
+                            let receipt = json!({
+                                "outcome": outcome,
+                                "logs_complete": drained && observed["state"] == "terminated",
+                                "execution": observed,
+                            });
                             storage.put_json(&key, &receipt)?;
                             storage.sync().await?;
                             if name == "sealed" {
@@ -359,6 +444,7 @@ fn docker(args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Allocation {
     group: std::path::PathBuf,
     host: String,
@@ -533,25 +619,31 @@ async fn exercise(
     let mut stderr = Vec::new();
     let mut live = false;
     let mut loaded = false;
-    let expires = std::time::Instant::now() + Duration::from_secs(2);
+
     let deadline = std::time::Instant::now() + Duration::from_secs(80);
     loop {
         assert!(
             std::time::Instant::now() < deadline,
             "{name} did not settle"
         );
+        if name == "timeout" {
+            // Disconnect the client. Only the Parent alarm can stop this
+            // quiet command. Check Docker before any further Cell request.
+            let until = std::time::Instant::now() + Duration::from_secs(15);
+            while !docker(&["ps", "--quiet", "--filter", &format!("id={id}")]).is_empty() {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "alarm did not stop the job"
+                );
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }
         let status = request("observe").await;
         assert_eq!(status["target"], *target);
         if name == "timeout" {
-            // A quiet job must be stopped by the host even if no log frame arrives.
-            assert_eq!(status["state"], "running");
             assert_eq!(status["position"], 0);
-            if std::time::Instant::now() >= expires {
-                let cancellation = request("cancel").await;
-                assert_eq!(cancellation["target"], *target);
-                assert_eq!(cancellation["cancel_requested"], true);
-                break;
-            }
+            assert_eq!(status["cancel_requested"], true);
+            break;
         } else if name == "overflow" {
             // No reader relieves backpressure. A 9 MiB write exceeds the 8 MiB spool.
             if status["state"] == "unknown" {
@@ -598,6 +690,13 @@ async fn exercise(
                 }
             }
             if name == "cancel" && stdout.ends_with(b"child-started\n") {
+                // A stopped container has no PID to locate the original
+                // cgroup. Keep the observer's cleanup evidence outside Cellar.
+                fs::write(
+                    logs.join("cancel-profile"),
+                    serde_json::to_vec(&allocation).unwrap(),
+                )
+                .unwrap();
                 assert_eq!(request("cancel").await["cancel_requested"], true);
                 break;
             }
@@ -637,6 +736,14 @@ async fn exercise(
             assert!(live);
             assert_eq!(status["cancel_requested"], false);
             assert_eq!(status["cursor"], status["position"]);
+            if name == "exited" {
+                // The SDK durably observed exit and all acknowledgements,
+                // but the parent has not started its result transaction.
+                assert_eq!(status["exit_code"], 0);
+                assert_eq!(stdout, b"finished\n");
+                assert_eq!(fs::read_to_string("fault").unwrap(), name);
+                exit_owner(&status);
+            }
             if matches!(name, "failure" | "sealed") {
                 assert_eq!(status["exit_code"], 23);
                 break;
@@ -709,10 +816,7 @@ async fn exercise(
     }
     // Collection failure is recorded before the asynchronous stop. Prove that
     // stop independently so deletion cannot conceal a missed cancellation.
-    if matches!(
-        name,
-        "cancel" | "timeout" | "overflow" | "pressure" | "oom" | "tasks"
-    ) {
+    if matches!(name, "cancel" | "overflow" | "pressure" | "oom" | "tasks") {
         let stop = std::time::Instant::now() + Duration::from_secs(10);
         while !docker(&["ps", "--quiet", "--filter", &format!("id={id}")]).is_empty() {
             assert!(std::time::Instant::now() < stop, "{name} left {id} running");
@@ -734,9 +838,11 @@ async fn exercise(
         "workflow" => Some("success"),
         "failure" | "sealed" => Some("failure"),
         "cancel" => Some("cancelled"),
+        "timeout" => Some("timed_out"),
+        "overflow" => Some("infrastructure_failure"),
         _ => None,
     };
-    if live && outcome.is_some() {
+    if (live || matches!(name, "timeout" | "overflow")) && outcome.is_some() {
         assert_eq!(request("seal").await, true);
         assert!(request("result").await.is_null());
     }
@@ -755,6 +861,10 @@ async fn exercise(
         assert_eq!(receipt["outcome"], outcome);
         assert_eq!(receipt["execution"]["target"], *target);
         assert_eq!(receipt["execution"]["cursor"], cursor);
+        if name == "overflow" {
+            assert_eq!(receipt["logs_complete"], false);
+            assert!(receipt["execution"]["position"].as_u64().unwrap() > cursor);
+        }
         Some(receipt)
     } else {
         None
@@ -840,17 +950,18 @@ async fn managed_runsc() {
     let allocation = profile(id, &image);
     assert_stopped(node.shutdown(ShutdownMode::Preserve).await.unwrap());
     let (node, address, _) = start(directory.path(), false).await;
-    assert_eq!(receipts.len(), 3);
+    assert_eq!(receipts.len(), 5);
     for (name, receipt) in receipts {
         assert_eq!(call(&client, &address, name, "result").await, receipt);
         println!("{name} recovered durable outcome={}", receipt["outcome"]);
     }
     verify_lost(&client, &address, &first).await;
-    retire(&client, &address, id, allocation, node).await;
+    retire(&client, &address, id, allocation, node, Some(&first)).await;
 }
 
 async fn unread(client: &reqwest::Client, address: &str) -> Value {
     admit(client, address, "lost").await;
+    assert_eq!(call(client, address, "lost", "seal").await, false);
     let first = call(client, address, "lost", "submit").await;
     tokio::time::timeout(Duration::from_secs(10), async {
         while call(client, address, "lost", "read/0").await.is_null() {
@@ -867,7 +978,10 @@ async fn verify_lost(client: &reqwest::Client, address: &str, first: &Value) {
     assert_eq!(retry["state"], "unknown");
     assert_eq!(retry["target"], first["target"]);
     assert!(retry["exit_code"].is_null());
-    assert_eq!(call(client, address, "lost", "seal").await, false);
+    assert!(retry["position"].as_u64().unwrap() > 0);
+    assert_eq!(retry["cursor"], 0);
+    assert_eq!(call(client, address, "lost", "seal").await, true);
+    assert!(call(client, address, "lost", "result").await.is_null());
 }
 
 async fn retire(
@@ -876,11 +990,27 @@ async fn retire(
     id: &str,
     allocation: Allocation,
     node: Node,
+    unread: Option<&Value>,
 ) {
     assert_eq!(call(client, address, "lost", "retire").await, true);
     assert_absent(id);
     assert!(!allocation.group.try_exists().unwrap());
-    println!("lost target={id} retired=true");
+    let result = call(client, address, "lost", "result").await;
+    if let Some(first) = unread {
+        assert_eq!(result["outcome"], "infrastructure_failure");
+        assert_eq!(result["logs_complete"], false);
+        assert_eq!(result["execution"]["target"], first["target"]);
+        assert_eq!(result["execution"]["state"], "unknown");
+        assert!(result["execution"]["exit_code"].is_null());
+        assert_eq!(result["execution"]["cursor"], 0);
+        assert!(result["execution"]["position"].as_u64().unwrap() > 0);
+    } else {
+        assert!(result.is_null());
+    }
+    println!(
+        "lost target={id} retired=true outcome={}",
+        result["outcome"]
+    );
     handoff(node, &allocation.host).await;
 }
 
@@ -960,8 +1090,8 @@ async fn interrupted_owner() {
             panic!("unexpected allocation reply")
         }
         "unread" => exit_owner(&unread(&client, &address).await),
-        "sealed" => {
-            exercise(&client, &address, "sealed", &image, Path::new("."))
+        "sealed" | "cancel" | "exited" => {
+            exercise(&client, &address, &fault, &image, Path::new("."))
                 .await
                 .unwrap();
             panic!("unexpected completion reply");
@@ -972,7 +1102,9 @@ async fn interrupted_owner() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn abrupt_owner_loss() {
-    for fault in ["created", "deadline", "open", "unread", "sealed"] {
+    for fault in [
+        "created", "deadline", "open", "unread", "sealed", "cancel", "exited",
+    ] {
         println!("injecting owner loss at {fault}");
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
@@ -995,6 +1127,36 @@ async fn abrupt_owner_loss() {
             "crab-runsc-probe",
         ]);
         let id = jobs(&image);
+        if fault == "cancel" {
+            let allocation: Allocation =
+                serde_json::from_slice(&fs::read(dir.path().join("cancel-profile")).unwrap())
+                    .unwrap();
+            let original = observed["target"]["container_id"].as_str().unwrap();
+            assert!(id.is_empty() || id == original);
+            assert_eq!(observed["cancel_requested"], true);
+            assert_eq!(observed["cursor"], 1);
+            let (node, address, _) = start(&state, false).await;
+            let client = reqwest::Client::new();
+            let request = async |action: &str| call(&client, &address, "cancel", action).await;
+            // Recover from the managed intent alone. Never replay the
+            // command or infer an exit code from the missing process.
+            let recovered = request("observe").await;
+            assert_eq!(recovered["target"], observed["target"]);
+            assert_eq!(recovered["cancel_requested"], true);
+            assert_eq!(request("seal").await, true);
+            assert!(request("result").await.is_null());
+            assert_eq!(request("retire").await, true);
+            assert_absent(original);
+            assert!(!allocation.group.try_exists().unwrap());
+            let result = request("result").await;
+            assert_eq!(result["outcome"], "cancelled");
+            assert_eq!(result["execution"]["target"], observed["target"]);
+            assert_eq!(result["execution"]["cursor"], observed["cursor"]);
+            assert!(jobs(&image).is_empty());
+            println!("lost cancellation reply recovered after retirement of {original}");
+            handoff(node, &allocation.host).await;
+            continue;
+        }
         // A timeout during Docker create can leave a container without a
         // PID. Recover the original reservation before failing this trial
         // so subsequent hosts do not observe an unrelated sandbox.
@@ -1023,23 +1185,35 @@ async fn abrupt_owner_loss() {
         });
         let (node, address, _) = start(&state, false).await;
         let client = reqwest::Client::new();
-        if fault == "sealed" {
+        if matches!(fault, "sealed" | "exited") {
             let allocation = allocation.unwrap();
-            let request = async |action: &str| call(&client, &address, "sealed", action).await;
-            assert_eq!(observed["execution"]["target"]["container_id"], id);
-            assert_eq!(observed["execution"]["exit_code"], 23);
-            assert!(observed["execution"]["cursor"].as_u64().unwrap() > 0);
-            assert_eq!(
-                observed["execution"]["cursor"],
-                observed["execution"]["position"]
-            );
+            let request = async |action: &str| call(&client, &address, fault, action).await;
+            let execution = if fault == "exited" {
+                assert_eq!(request("seal").await, true);
+                &observed
+            } else {
+                &observed["execution"]
+            };
+            assert_eq!(execution["target"]["container_id"], id);
+            assert!(execution["cursor"].as_u64().unwrap() > 0);
+            assert_eq!(execution["cursor"], execution["position"]);
             assert!(request("result").await.is_null());
             assert_eq!(request("retire").await, true);
             assert_absent(&id);
             assert!(!allocation.group.try_exists().unwrap());
-            assert_eq!(request("result").await, observed);
+            let receipt = request("result").await;
+            assert_eq!(receipt["logs_complete"], true);
+            if fault == "exited" {
+                assert_eq!(receipt["outcome"], "success");
+                assert_eq!(receipt["execution"]["exit_code"], 0);
+                assert_eq!(receipt["execution"]["target"], execution["target"]);
+                assert_eq!(receipt["execution"]["cursor"], execution["cursor"]);
+            } else {
+                assert_eq!(execution["exit_code"], 23);
+                assert_eq!(receipt, observed);
+            }
             assert!(jobs(&image).is_empty());
-            println!("lost checkpoint reply recovered after retirement of {id}");
+            println!("{fault} recovered after retirement of {id}");
             handoff(node, &allocation.host).await;
             continue;
         }
@@ -1093,6 +1267,14 @@ async fn abrupt_owner_loss() {
             verify_lost(&client, &address, &observed).await;
             println!("unread execution recovered as unknown");
         }
-        retire(&client, &address, &id, allocation, node).await;
+        retire(
+            &client,
+            &address,
+            &id,
+            allocation,
+            node,
+            (fault == "unread").then_some(&observed),
+        )
+        .await;
     }
 }
