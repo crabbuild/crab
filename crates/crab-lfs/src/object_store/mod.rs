@@ -99,8 +99,31 @@ const MAX_RECEIPT_SIZE: u64 = 16 * 1024;
 
 enum ExistingObject {
     Missing,
-    Valid(ObjectMeta),
+    Valid(VerifiedObject),
     Corrupt(ETag),
+}
+
+struct VerifiedObject {
+    meta: ObjectMeta,
+    freshly_hashed: bool,
+}
+
+impl VerifiedObject {
+    async fn backfill_receipt(self, store: &Store, prefix: &str, oid: &[u8; 32]) {
+        // Only a freshly hashed GET can supply a new receipt. Reused proofs
+        // already match the HEAD and must not trigger another PUT.
+        if self.freshly_hashed {
+            LfsObjectStore::record_verification_receipt(
+                store,
+                prefix,
+                oid,
+                self.meta.size,
+                self.meta.e_tag,
+                self.meta.version,
+            )
+            .await;
+        }
+    }
 }
 
 type OriginDeliveryProof = (LfsReadCache, Store, Path, ObjectMeta);
@@ -442,8 +465,9 @@ impl LfsObjectStore {
         let path = self.object_path(oid);
 
         match self.inspect_existing(&path, oid).await? {
-            ExistingObject::Valid(meta) => {
-                Self::record_verification_receipt_with_meta(&self.store, &self.prefix, oid, &meta)
+            ExistingObject::Valid(verified) => {
+                verified
+                    .backfill_receipt(&self.store, &self.prefix, oid)
                     .await;
                 return Ok(());
             }
@@ -560,15 +584,17 @@ impl LfsObjectStore {
         oid: &[u8; 32],
         expected_size: Option<u64>,
     ) -> Result<bool> {
-        let ExistingObject::Valid(meta) = self.inspect_existing(path, oid).await? else {
+        let ExistingObject::Valid(verified) = self.inspect_existing(path, oid).await? else {
             return Ok(false);
         };
-        if expected_size.is_some_and(|expected| expected != meta.size) {
+        if expected_size.is_some_and(|expected| expected != verified.meta.size) {
             return Err(LfsError::ObjectCorrupt {
                 oid: hex_encode(oid),
             });
         }
-        Self::record_verification_receipt_with_meta(&self.store, &self.prefix, oid, &meta).await;
+        verified
+            .backfill_receipt(&self.store, &self.prefix, oid)
+            .await;
         Ok(true)
     }
 
@@ -755,46 +781,27 @@ impl LfsObjectStore {
         Ok(bytes)
     }
 
-    /// Verifies an LFS object and records its validator receipt without buffering its body.
+    /// Verifies size and identity, backfilling a receipt only after hashing the object.
     pub async fn verify_size(&self, oid: &[u8; 32], expected_size: u64) -> Result<()> {
-        match Self::verify_size_at(&self.store, &self.prefix, oid, expected_size, None).await {
-            Ok(meta) => {
-                Self::record_verification_receipt_with_meta(&self.store, &self.prefix, oid, &meta)
-                    .await;
-                Ok(())
-            }
-            Err(error) => {
-                let Some((fallback_store, fallback_prefix)) = self.primary_fallback.as_ref() else {
-                    return Err(error);
-                };
-                tracing::debug!(
-                    oid = %hex_encode(oid),
-                    error = %error,
-                    "LFS verification from selected remote failed; retrying primary"
-                );
-                match Self::verify_size_at(
-                    fallback_store,
-                    fallback_prefix,
-                    oid,
-                    expected_size,
-                    None,
-                )
-                .await
-                {
-                    Ok(meta) => {
-                        Self::record_verification_receipt_with_meta(
-                            fallback_store,
-                            fallback_prefix,
-                            oid,
-                            &meta,
-                        )
-                        .await;
-                        Ok(())
-                    }
-                    Err(error) => Err(error),
+        let (store, prefix, verified) =
+            match Self::verify_size_at(&self.store, &self.prefix, oid, expected_size, None).await {
+                Ok(verified) => (&self.store, &self.prefix, verified),
+                Err(error) => {
+                    let Some((store, prefix)) = &self.primary_fallback else {
+                        return Err(error);
+                    };
+                    tracing::debug!(
+                        oid = %hex_encode(oid),
+                        error = %error,
+                        "LFS verification from selected remote failed; retrying primary"
+                    );
+                    let verified =
+                        Self::verify_size_at(store, prefix, oid, expected_size, None).await?;
+                    (store, prefix, verified)
                 }
-            }
-        }
+            };
+        verified.backfill_receipt(store, prefix, oid).await;
+        Ok(())
     }
 
     /// Verify exact bytes from this store without consulting or writing receipts.
@@ -988,12 +995,12 @@ impl LfsObjectStore {
         oid: &[u8; 32],
         expected_size: u64,
         session: Option<&LfsReadSession>,
-    ) -> Result<ObjectMeta> {
+    ) -> Result<VerifiedObject> {
         let path = Self::object_path_at(prefix, oid);
         match Self::inspect_existing_at(store, prefix, &path, oid, Some(expected_size), session)
             .await?
         {
-            ExistingObject::Valid(meta) => Ok(meta),
+            ExistingObject::Valid(verified) => Ok(verified),
             ExistingObject::Missing => Err(LfsError::ObjectMissing {
                 oid: hex_encode(oid),
             }),
@@ -1022,7 +1029,11 @@ impl LfsObjectStore {
         }
         let full = requested == (0..expected_size);
         let verified_meta = if preverify || !full || requested.is_empty() {
-            Some(Self::verify_size_at(store, prefix, oid, expected_size, session).await?)
+            Some(
+                Self::verify_size_at(store, prefix, oid, expected_size, session)
+                    .await?
+                    .meta,
+            )
         } else {
             None
         };
@@ -1237,23 +1248,6 @@ impl LfsObjectStore {
         self.verify_at_path(path, oid).await
     }
 
-    async fn record_verification_receipt_with_meta(
-        store: &Store,
-        prefix: &str,
-        oid: &[u8; 32],
-        meta: &ObjectMeta,
-    ) {
-        Self::record_verification_receipt(
-            store,
-            prefix,
-            oid,
-            meta.size,
-            meta.e_tag.clone(),
-            meta.version.clone(),
-        )
-        .await;
-    }
-
     async fn record_verification_receipt(
         store: &Store,
         prefix: &str,
@@ -1310,8 +1304,9 @@ impl LfsObjectStore {
 
     async fn verify_at_path(&self, path: &Path, oid: &[u8; 32]) -> Result<()> {
         match self.inspect_existing(path, oid).await? {
-            ExistingObject::Valid(meta) => {
-                Self::record_verification_receipt_with_meta(&self.store, &self.prefix, oid, &meta)
+            ExistingObject::Valid(verified) => {
+                verified
+                    .backfill_receipt(&self.store, &self.prefix, oid)
                     .await;
                 Ok(())
             }
@@ -1351,17 +1346,23 @@ impl LfsObjectStore {
         if let Some(cache) = &cache
             && cache.matches_remote(store, path, oid, &meta)?
         {
-            return Ok(ExistingObject::Valid(meta));
+            return Ok(ExistingObject::Valid(VerifiedObject {
+                meta,
+                freshly_hashed: false,
+            }));
         }
         let result = if receipt_matches(store, prefix, path, oid, &meta).await {
-            ExistingObject::Valid(meta)
+            ExistingObject::Valid(VerifiedObject {
+                meta,
+                freshly_hashed: false,
+            })
         } else {
             origin::inspect(store, path, oid, expected_size, session).await?
         };
         if let Some(cache) = cache
-            && let ExistingObject::Valid(meta) = &result
+            && let ExistingObject::Valid(verified) = &result
         {
-            cache.remember_remote(store, path, oid, meta)?;
+            cache.remember_remote(store, path, oid, &verified.meta)?;
         }
         Ok(result)
     }

@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 use crab_storage::RetryPolicy;
+use crab_storage::test_support::{CountingObjectStore, ObjectReadCounts};
 
 fn test_store() -> LfsObjectStore {
     LfsObjectStore::new(test_base_store(), "repo")
@@ -347,6 +348,85 @@ async fn verify_size_backfills_validator_receipt_for_external_object() {
 
     let receipt_path = receipt_path_at("repo", &oid);
     assert!(raw_store.head(&receipt_path).await.is_ok());
+}
+
+fn assert_receipt_requests(store: &CountingObjectStore, heads: usize, gets: usize, puts: usize) {
+    let expected = ObjectReadCounts {
+        heads,
+        full: gets,
+        ranges: 0,
+    };
+    assert_eq!(
+        (
+            store.counts(),
+            store.put_requests(),
+            store.multipart_starts()
+        ),
+        (expected, puts, 0)
+    );
+}
+
+#[tokio::test]
+async fn warm_receipt_batch_reads_only_metadata_and_receipts() {
+    let requests = Arc::new(CountingObjectStore::new(Arc::new(InMemory::new())));
+    let store = Store::new(requests.clone()).with_target_identity([1; 32]);
+    let lfs = LfsObjectStore::new(store, "repo");
+    let mut oids = Vec::new();
+    for byte in 0..100 {
+        let data = Bytes::from(vec![byte; 1024]);
+        let oid = sha256_oid(&data);
+        lfs.put(&oid, data).await.unwrap();
+        lfs.verify_size(&oid, 1024).await.unwrap();
+        requests.block_body_reads_for(&lfs.object_path_for(&oid));
+        oids.push(oid);
+    }
+
+    requests.reset();
+    for oid in &oids {
+        lfs.verify_size(oid, 1024).await.unwrap();
+    }
+    assert_receipt_requests(&requests, 100, 100, 0);
+}
+
+#[tokio::test]
+async fn existing_uploads_reuse_receipts_without_writes() {
+    let requests = Arc::new(CountingObjectStore::new(Arc::new(InMemory::new())));
+    let store = Store::new(requests.clone()).with_target_identity([1; 32]);
+    let lfs = LfsObjectStore::new(store, "repo");
+    let data = Bytes::from_static(b"verified");
+    let oid = sha256_oid(&data);
+    lfs.put(&oid, data.clone()).await.unwrap();
+    lfs.verify_size(&oid, 8).await.unwrap();
+
+    requests.reset();
+    lfs.put(&oid, data).await.unwrap();
+    lfs.put_byte_stream_with_size(&oid, 8, futures_util::stream::empty())
+        .await
+        .unwrap();
+    assert_receipt_requests(&requests, 2, 2, 0);
+}
+
+#[tokio::test]
+async fn primary_fallback_refreshes_a_changed_validator_only_once() {
+    let requests = Arc::new(CountingObjectStore::new(Arc::new(InMemory::new())));
+    let primary = Store::new(requests.clone()).with_target_identity([1; 32]);
+    let lfs = LfsObjectStore::new_with_primary_fallback(
+        test_base_store(),
+        "replica",
+        primary.clone(),
+        "primary",
+    );
+    let data = Bytes::from_static(b"verified");
+    let oid = sha256_oid(&data);
+    let path = LfsObjectStore::object_path_for_prefix("primary", &oid);
+    primary.put(&path, data.clone()).await.unwrap();
+    lfs.verify_size(&oid, 8).await.unwrap();
+    primary.put_overwrite(&path, data).await.unwrap();
+
+    requests.reset();
+    lfs.verify_size(&oid, 8).await.unwrap();
+    lfs.verify_size(&oid, 8).await.unwrap();
+    assert_receipt_requests(&requests, 2, 3, 1);
 }
 
 #[tokio::test]
