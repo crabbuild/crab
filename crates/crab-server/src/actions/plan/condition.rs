@@ -7,18 +7,38 @@ pub(super) struct Context<'a> {
     pub inputs: &'a Fields,
     pub github: &'a Fields,
     pub needs: &'a [&'a str],
+    pub skipped: &'a [&'a str],
     pub step: Option<(&'a Fields, &'a BTreeSet<&'a str>)>,
 }
 
 type Operand = Option<Value>;
 
+pub(super) struct Condition {
+    pub enabled: Option<bool>,
+    pub requires_success: bool,
+}
+
 impl Context<'_> {
-    pub fn enabled(&self, condition: Option<&Value>) -> Check<Option<bool>> {
+    pub fn condition(&self, condition: Option<&Value>) -> Check<Condition> {
+        // Job conditions imply success() unless the expression contains a
+        // status call. A quoted function name must not change that default.
+        let evaluate = |value, saw_status: bool| {
+            let requires_success = self.step.is_none() && !saw_status;
+            let enabled = if requires_success && !self.skipped.is_empty() {
+                Some(false)
+            } else {
+                value
+            };
+            Condition {
+                enabled,
+                requires_success,
+            }
+        };
         let Some(condition) = condition else {
-            return Ok(Some(true));
+            return Ok(evaluate(Some(true), false));
         };
         if let Some(enabled) = condition.as_bool() {
-            return Ok(Some(enabled));
+            return Ok(evaluate(Some(enabled), false));
         }
         let text = condition.as_str().ok_or("expected a condition")?.trim();
         if text.len() > 16 * 1024 {
@@ -33,12 +53,13 @@ impl Context<'_> {
             context: self,
             remaining: 256,
             allow_status: true,
+            saw_status: false,
         };
         let result = parser.or(0)?;
         if !parser.rest.trim().is_empty() {
             return Err("unsupported condition syntax");
         }
-        Ok(result.as_ref().map(truth))
+        Ok(evaluate(result.as_ref().map(truth), parser.saw_status))
     }
 
     pub(super) fn concurrency(&self, value: &Value) -> Check<super::Concurrency> {
@@ -63,6 +84,7 @@ impl Context<'_> {
             context: self,
             remaining: 256,
             allow_status: false,
+            saw_status: false,
         };
         while let Some((literal, expression)) = rest.split_once("${{") {
             name.push_str(literal);
@@ -106,10 +128,9 @@ impl Context<'_> {
     }
 
     fn lookup(&self, token: &str) -> Check<Operand> {
-        // The wildcard covers only direct dependencies. No results are
-        // available at admission, except the empty list for a root job.
         if token == "needs.*.result" {
-            return Ok(self.needs.is_empty().then(|| Value::Array(Vec::new())));
+            return Ok((self.needs.len() == self.skipped.len())
+                .then(|| Value::Array(vec![Value::from("skipped"); self.needs.len()])));
         }
         let mut parts = token.split('.');
         let scope = parts.next();
@@ -129,7 +150,7 @@ impl Context<'_> {
             (Some("needs"), Some("result"))
                 if self.needs.contains(&key) && parts.next().is_none() =>
             {
-                return Ok(None);
+                return Ok(self.skipped.contains(&key).then(|| Value::from("skipped")));
             }
             (Some("steps"), Some("outcome" | "conclusion"))
                 if self.step.is_some_and(|(_, ids)| ids.contains(key))
@@ -172,6 +193,7 @@ struct Parser<'a> {
     context: &'a Context<'a>,
     remaining: usize,
     allow_status: bool,
+    saw_status: bool,
 }
 
 impl Parser<'_> {
@@ -365,13 +387,18 @@ impl Parser<'_> {
             "success" | "failure" | "always" | "cancelled"
                 if self.allow_status && self.take("(") && self.take(")") =>
             {
+                self.saw_status = true;
                 if token == "always" {
                     return Ok(Some(Value::Bool(true)));
                 }
-                if self.context.step.is_some() || !self.context.needs.is_empty() {
+                if self.context.step.is_some()
+                    || self.context.needs.len() != self.context.skipped.len()
+                {
                     return Ok(None);
                 }
-                Ok(Some(Value::Bool(token == "success")))
+                Ok(Some(Value::Bool(
+                    token == "success" && self.context.needs.is_empty(),
+                )))
             }
             name if name.eq_ignore_ascii_case("join") && self.take("(") => self.join(depth),
             name if name.eq_ignore_ascii_case("fromJSON") && self.take("(") => {
@@ -444,9 +471,10 @@ fn string_predicates_and_numeric_comparisons_are_bounded() {
         inputs: &fields,
         github: &fields,
         needs: &["build"],
+        skipped: &[],
         step: None,
     };
-    let evaluate = |s: &str| context.enabled(Some(&Value::from(s)));
+    let evaluate = |s: &str| context.condition(Some(&Value::from(s))).map(|c| c.enabled);
     for (expression, expected) in [
         (
             "contains('Release-22', 'EASE') && endsWith('v22', 22)",
@@ -484,9 +512,10 @@ fn json_membership_matches_whole_strings_and_defers_job_outputs() {
         inputs: &fields,
         github: &fields,
         needs: &["build"],
+        skipped: &[],
         step: None,
     };
-    let evaluate = |s: &str| context.enabled(Some(&Value::from(s)));
+    let evaluate = |s: &str| context.condition(Some(&Value::from(s))).map(|c| c.enabled);
     for (expression, expected) in [
         (
             r#"contains(fromJSON('["push","pull_request"]'), 'PUSH')"#,
@@ -512,8 +541,9 @@ fn json_membership_matches_whole_strings_and_defers_job_outputs() {
         ..context
     };
     assert_eq!(
-        root.enabled(Some(&Value::from("contains(needs.*.result, 'failure')")))
-            .unwrap(),
+        root.condition(Some(&Value::from("contains(needs.*.result, 'failure')")))
+            .unwrap()
+            .enabled,
         Some(false)
     );
     for invalid in [

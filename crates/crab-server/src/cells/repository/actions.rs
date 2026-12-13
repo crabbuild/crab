@@ -391,7 +391,10 @@ impl Mutation for Admit {
             stop: None,
             cancellation: None,
         };
-        if let Some(policy) = &plan.concurrency {
+        // A terminal capture has no pending work to replace a group owner.
+        if let Some(policy) = &plan.concurrency
+            && !plan.all_skipped()
+        {
             entry.claim(ctx, &policy.group, None)?;
         }
         // Only ready legs can displace pending work. A skipped job or a leg

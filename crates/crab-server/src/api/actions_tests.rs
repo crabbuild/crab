@@ -293,6 +293,110 @@ jobs:
     assert_eq!(cancelled["jobs"][2]["state"], "cancelled");
     assert_eq!(cancel(&other).await, StatusCode::NO_CONTENT);
     assert_eq!(observe(&third).await["status"], "queued");
+    // A terminal dispatch sharing the active workflow group must release its
+    // own charge without displacing the queued attempt.
+    std::fs::write(
+        workflows.join("ci.yml"),
+        r#"on: workflow_dispatch
+concurrency: ci-blue
+jobs:
+  disabled:
+    if: false
+    runs-on: ubuntu-latest
+    steps: [{run: echo disabled}]
+  publish:
+    needs: disabled
+    uses: ./.github/workflows/report.yaml
+  release:
+    needs: publish
+    if: true
+    runs-on: ubuntu-latest
+    steps: [{run: echo release}]
+"#,
+    )
+    .unwrap();
+    let skipped_commit = push().await;
+    let request = json!({"submission_id":uuid::Uuid::now_v7(), "expected_commit":skipped_commit, "inputs":{}});
+    let response = dispatch(request.clone()).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let skipped = response.json::<Value>().await.unwrap();
+    let id = &skipped["run"]["key"]["run"];
+    let terminal = observe(id).await;
+    assert_eq!(terminal["status"], "invalid_workflow");
+    let jobs = terminal["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 3);
+    assert!(jobs.iter().all(|job| job["state"] == "skipped"));
+    assert_eq!(
+        dispatch(request).await.json::<Value>().await.unwrap(),
+        skipped
+    );
+    // The run can be visible before the Repository commits the receipt.
+    // Observe release without issuing a cancellation that could cause it.
+    let repo = h.server.repositories.values()[0].id;
+    let cell = h.server.cells().unwrap().repository(repo).unwrap();
+    let wait_finished = async |id: &Value| {
+        let run = serde_json::from_value(id.clone()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let entry = cell
+                    .client
+                    .query::<super::queue::Lookup>(repo, None, run)
+                    .await
+                    .unwrap()
+                    .output
+                    .unwrap();
+                if entry.finished {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    wait_finished(id).await;
+    assert_eq!(cancel(id).await, StatusCode::NO_CONTENT);
+    assert_eq!(observe(&third).await["status"], "queued");
+    std::fs::write(
+        workflows.join("ci.yml"),
+        r#"on: workflow_dispatch
+jobs:
+  build:
+    concurrency: one-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: packages/web, persist-credentials: false}
+  publish:
+    needs: build
+    uses: ./.github/workflows/report.yaml
+  release:
+    needs: publish
+    if: true
+    runs-on: ubuntu-latest
+    steps: [{run: echo release}]
+"#,
+    )
+    .unwrap();
+    let revision = push().await;
+    let submit_build = async || {
+        let response = dispatch(
+            json!({"submission_id":uuid::Uuid::now_v7(), "expected_commit":revision,"inputs":{}}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        response.json::<Value>().await.unwrap()["run"]["key"]["run"].clone()
+    };
+    let displaced = submit_build().await;
+    let replacement = submit_build().await;
+    wait_finished(&displaced).await;
+    let ended = observe(&displaced).await;
+    assert_eq!(ended["status"], "cancelled");
+    assert_eq!(ended["jobs"][0]["state"], "cancelled");
+    assert_eq!(ended["jobs"][0]["superseded_by"], replacement);
+    assert_eq!(ended["jobs"][1]["state"], "skipped");
+    assert_eq!(ended["jobs"][2]["state"], "skipped");
+    assert_eq!(observe(&replacement).await["status"], "queued");
     std::fs::write(workflows.join("ci.yml"), "on: push").unwrap();
     let next = push().await;
     assert_eq!(
