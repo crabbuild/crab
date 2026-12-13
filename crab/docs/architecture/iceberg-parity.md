@@ -60,6 +60,14 @@ nothing about reading the corresponding data files.
   After restoring the vector and rewriting in reverse order, expect three
   HEADs and zero data GETs on the next property update. Swap values in the
   output without changing lineage or length and verify rejection.
+- **Interrupt scheduled compaction.** Run the ignored
+  `server::peer_e2e_tests::iceberg::rustfs_iceberg_release_gate` with the
+  Architecture Gates engine fixture. The storage proxy withholds the successful
+  transaction response. Stop the publishing process and leave it down through
+  lease expiry. The peer must recover the original start time and two input
+  files in one history entry. Verify the new head has the tagged commit as its
+  only parent. PyIceberg must read IDs 0–3 from one file on `maintenance` and
+  two files on `refs/tags/maintenance-before`, including after backup restore.
 - **Exercise the browser.** Run `npm run test:browser -- iceberg-tables.e2e.ts`
   from `packages/ui`. The fixtures use real Parquet and DuckDB-WASM with mocked
   HTTP responses. Check the full-width snapshot ID, deleted rows, missing
@@ -123,9 +131,10 @@ record the revision, actual engine versions, provider and skipped cases.
    equality delete projections and SQLite contention during publication.
 3. **Prove recovery and retention together.** Reuse the
    [two-replica fixture](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs).
-   It covers owner loss around publication, branch review, pinned reads and
-   restore. The RustFS compaction test races two claims and checks one
-   history entry plus tagged rows. Add interrupted multipart completion,
+   It covers owner loss around catalog publication and after scheduled
+   compaction, branch review, pinned reads and restore. A separate RustFS test
+   races two compaction claims and checks one history entry plus tagged rows.
+   Add interrupted multipart completion,
    replay after failover and GC racing a long scan. Require exactly one commit
    for a replayed key, no partial transaction, identical old tag results and
    zero reachable objects collected. Run separate S3, GCS and Azure jobs

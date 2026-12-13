@@ -826,15 +826,20 @@ s3.aws-secret-key={SECRET}
 
 def main():
     phase = sys.argv[1]
-    tables = catalog("dev")
+    tables = catalog("maintenance" if phase == "prepare-maintenance" else "dev")
     if phase == "advance":
         tables.load_table("qualification.events").append(rows(4))
         return
     if phase == "merged":
         assert_ids(catalog("main").load_table("qualification.events"), range(5))
         assert_ids(catalog("refs/tags/iceberg-before").load_table("qualification.events"), range(4))
+        for ref, count in (("maintenance", 1), ("refs/tags/maintenance-before", 2)):
+            compacted = catalog(ref).load_table("qualification.compaction")
+            assert_ids(compacted, range(4))
+            assert len(list(compacted.scan().plan_files())) == count
+        print("Compacted branch and original tag rows and file counts passed", flush=True)
         return
-    assert phase == "engines"
+    assert phase in ("prepare-maintenance", "engines")
     # Receipt replay works before the crashed owner's write leases expire.
     # Let this new write wait for those leases before starting the workload.
     deadline = time.monotonic() + 90
@@ -846,6 +851,14 @@ def main():
             if time.monotonic() >= deadline:
                 raise
             time.sleep(1)
+    if phase == "prepare-maintenance":
+        table = tables.create_table("qualification.compaction", schema=SCHEMA,
+                                    properties={"format-version": "2"})
+        table.append(rows(0, 1))
+        table.append(rows(2, 3))
+        assert_ids(table, range(4))
+        assert len(list(table.scan().plan_files())) == 2
+        return
     table = tables.create_table("qualification.events", schema=SCHEMA)
     table.append(rows(0, 1))
     first = table.current_snapshot().snapshot_id

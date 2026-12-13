@@ -258,6 +258,50 @@ async fn engine_phase(
     eprintln!("{details}");
 }
 
+async fn wait_for_maintenance(
+    fixture: &ProcessFixture,
+    cookie: &str,
+    repository: &str,
+    expected_runs: usize,
+    timeout_secs: u64,
+) -> Value {
+    let host = fixture.first.origin.strip_prefix("http://").unwrap();
+    let peer = &fixture.second.origin;
+    tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+        loop {
+            let response = fixture
+                .client
+                .get(format!("{peer}{REPOSITORY}/tables/maintenance"))
+                .header(header::HOST, host)
+                .header(header::COOKIE, cookie)
+                .header("x-crab-repository-id", repository)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            // The surviving peer may still be acquiring the Repository Cell.
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            let response: Value = response.json().await.unwrap();
+            assert!(status.is_success(), "{status}: {response}");
+            let history = response["history"].as_array().unwrap();
+            if history.len() >= expected_runs {
+                assert_eq!(history.len(), expected_runs, "{response}");
+                assert!(
+                    history.iter().all(|run| run["error"].is_null()),
+                    "{response}"
+                );
+                return response;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
 async fn qualify_restore(fixture: &ProcessFixture, key: &Key, s3: &str) {
     let raw = std::fs::read_to_string(&fixture.first.config).unwrap();
     let mut config: toml::Value = toml::from_str(&raw).unwrap();
@@ -438,6 +482,7 @@ async fn rustfs_iceberg_release_gate() {
         &remote(a),
         "HEAD:refs/heads/main",
         "HEAD:refs/heads/dev",
+        "HEAD:refs/heads/maintenance",
     ]))
     .await;
     let config: Value = signed_client(
@@ -525,6 +570,41 @@ async fn rustfs_iceberg_release_gate() {
     assert_eq!(local_git(&dev, &["rev-list", "--count", "HEAD"]).await, "4");
     eprintln!("Receipt replay preserved both results and one Git commit per creation");
 
+    // Only the first replica is running. Pin the two original files before
+    // letting its scheduler publish a replacement through the storage gate.
+    engine_phase(&fixture, &key, a, &s3_a, &s3_b, "prepare-maintenance").await;
+    let branch = "refs/heads/maintenance";
+    run(git_authenticated(token)
+        .current_dir(&source)
+        .args(["fetch", &remote(a), branch]))
+    .await;
+    let original = local_git(&source, &["rev-parse", "FETCH_HEAD"]).await;
+    run(git_authenticated(token).current_dir(&source).args([
+        "push",
+        &remote(a),
+        "FETCH_HEAD:refs/tags/maintenance-before",
+    ]))
+    .await;
+    let maintenance = format!("{REPOSITORY}/tables/maintenance");
+    gate.pause.store(AFTER_PUBLISH, Ordering::Release);
+    request(
+        &fixture.client,
+        a,
+        &cookie,
+        &session,
+        Method::PUT,
+        &maintenance,
+    )
+    .header("x-crab-repository-id", repository)
+    .json(&json!({"reference":branch, "compact":true}))
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(150), gate.hit.notified())
+        .await
+        .unwrap();
     // Engines connect to both replicas through one public authority in a
     // deployment. Preserve that signed Host while dialing either local port.
     let second_config = std::fs::read_to_string(&fixture.second.config).unwrap();
@@ -536,8 +616,27 @@ async fn rustfs_iceberg_release_gate() {
     .unwrap();
     fixture.storage_endpoint = gate.upstream.clone();
     second = fixture.start(&fixture.second).await;
-    stop(first).await;
+    first.kill().await.unwrap();
+    // Keep the original owner down through lease expiry. A new run would
+    // see one file, so only receipt replay can report two compacted files.
+    let interrupted = wait_for_maintenance(&fixture, &cookie, repository, 0, 90).await;
+    assert!(interrupted["running_since_ms"].is_i64(), "{interrupted}");
+    let finished = wait_for_maintenance(&fixture, &cookie, repository, 1, 300).await;
+    let recovered = &finished["history"][0];
+    assert_eq!(recovered["started_ms"], interrupted["running_since_ms"]);
+    assert!(recovered["finished_ms"].as_i64().unwrap() >= interrupted["due_ms"].as_i64().unwrap());
+    assert_eq!(recovered["reference"], branch);
+    assert_eq!(recovered["compacted_files"], 2, "{recovered}");
     first = fixture.start(&fixture.first).await;
+    run(git_authenticated(token)
+        .current_dir(&source)
+        .args(["fetch", &remote(a), branch]))
+    .await;
+    assert_eq!(
+        local_git(&source, &["show", "-s", "--format=%P", "FETCH_HEAD"]).await,
+        original
+    );
+    eprintln!("A peer recovered one compaction commit after publication");
     engine_phase(&fixture, &key, a, &s3_a, &s3_b, "engines").await;
     // Exercise the browser data boundary with the deletion vector written
     // by Spark, using the browser session instead of the catalog credential.
@@ -731,7 +830,6 @@ async fn rustfs_iceberg_release_gate() {
         .error_for_status()
         .unwrap();
     engine_phase(&fixture, &key, b, &s3_b, &s3_a, "merged").await;
-    let maintenance = format!("{REPOSITORY}/tables/maintenance");
     write(Method::PUT, &maintenance)
         .json(&json!({"retention":{"min_snapshots":1,"max_snapshot_age_hours":1}}))
         .send()
@@ -739,34 +837,11 @@ async fn rustfs_iceberg_release_gate() {
         .unwrap()
         .error_for_status()
         .unwrap();
-    // The peer serves the same public origin on a different fixture port.
-    let public_host = a.strip_prefix("http://").unwrap();
-    let maintained = tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            let response = fixture
-                .client
-                .get(format!("{b}{maintenance}"))
-                .header(header::HOST, public_host)
-                .header(header::COOKIE, &cookie)
-                .header("x-crab-repository-id", repository)
-                .send()
-                .await
-                .unwrap();
-            let status = response.status();
-            let response: Value = response.json().await.unwrap();
-            assert!(status.is_success(), "{status}: {response}");
-            if let Some(run) = response["history"]
-                .as_array()
-                .and_then(|history| history.first())
-            {
-                return run.clone();
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(maintained["expired_snapshots"], 0, "{maintained}");
+    let status = wait_for_maintenance(&fixture, &cookie, repository, 2, 60).await;
+    assert_eq!(&status["history"][1], recovered);
+    let retained = &status["history"][0];
+    assert_eq!(retained["expired_snapshots"], 0, "{retained}");
+    assert_eq!(retained["reference"], "refs/heads/main");
     stop(first).await;
     stop(second).await;
     qualify_restore(&fixture, &key, &s3_a).await;
