@@ -566,10 +566,16 @@ repository and an active workflow that accepts the [Crab inputs](#github-actions
 Crab pins the branch and commit. Configure the runner credentials as described
 above before using the job.
 
-Checks requests Checks read access. The default branch tip supplies a sample
-for discovery. Crab pins the publishing App ID and check name and verifies
-each subsequent commit independently. The reader App is separate from the
-publisher. When rotating its key under **Edit**, use the displayed reader App ID.
+Checks requests Checks read access. Crab starts with the default branch.
+Use **Sample branch** to find a check that ran on a feature branch. Crab offers
+the default branch and branches from the [first page of up to 50 branches](https://docs.github.com/en/rest/branches/branches#list-branches)
+in that repository. Changing branches clears the selected check. Use manual
+setup with a sample commit SHA for checks outside this list.
+
+Crab saves the publishing App ID and check name. Each run checks the pull head
+or merge candidate independently of the sample. The reader App is separate from
+the publisher. When rotating its key under **Edit**, use the displayed reader
+App ID.
 
 ### Manage shared connections
 
@@ -612,7 +618,9 @@ the vendor, start a scan, or authorize access to its API.
 | Policy area | IDs for trusted job reports |
 | --- | --- |
 | Code and secrets | `github_code_security`, `github_secret_protection`, `semgrep`, `snyk`, `gitguardian` |
-| Review and quality | `sonarqube`, `codacy`, `coderabbit`, `qodo` |
+| Review and quality | `sonarqube`, `codacy`, `coderabbit`, `qodo`, `deepsource`, `codefactor` |
+| CI, coverage and visual testing | `travis_ci`, `codecov_checks`, `chromatic` |
+| Package previews and merge protection | `pkg_pr_new`, `mergify` |
 | Dependencies | `socket`, `dependabot`, `renovate`, `rustsec`, `cargo_deny`, `black_duck`, `dependency_track` |
 | Containers and infrastructure | `trivy`, `docker_scout`, `grype`, `checkov`, `kics` |
 | Artifact integrity and provenance | `sigstore`, `cosign`, `slsa` |
@@ -716,10 +724,25 @@ Only require workflows whose definition and results you trust.
 For manual GitHub or GitLab setup in either settings page, enter a sample commit SHA
 and choose **Find published results**. Select the name and publisher together
 from the first 50 results. The sample SHA is used only for discovery.
-For GitHub Code Security, Snyk, Socket, GitGuardian, Dependabot, Renovate,
-SonarQube, Codacy, CodeRabbit and Docker Scout, the catalog preset also
-requires the selected GitHub App slug on every result. Use the generic
-GitHub Checks connector for a custom workflow under another App.
+
+Under **Policy results**, entries marked **GitHub Checks** also require the
+listed publisher's App slug on every GitHub result. Use the generic GitHub
+Checks connector for a custom workflow published by another App.
+
+| Provider | Choose a check from | What to look for |
+| --- | --- | --- |
+| Travis CI | [travis-ci](https://github.com/apps/travis-ci) | The required job or build |
+| Chromatic | [chromatic-com](https://github.com/apps/chromatic-com) | The visual test or review decision |
+| Codecov Checks | [codecov](https://github.com/apps/codecov) | A published patch check such as `codecov/patch`. For a numeric repository coverage threshold use the direct Codecov connector. |
+| CodeFactor | [codefactor-io](https://github.com/apps/codefactor-io) | A code quality result with [GitHub Checks enabled](https://docs.codefactor.io/common-tasks/github-checks/) |
+| DeepSource | [deepsource-io](https://github.com/apps/deepsource-io) | The required analysis result |
+| pkg.pr.new | [pkg-pr-new](https://github.com/apps/pkg-pr-new) | The package preview result |
+| Mergify | [mergify](https://github.com/apps/mergify) | A [merge protection](https://docs.mergify.com/merge-protections/setup/) reported as a check run |
+
+These presets read existing check runs. If the service only publishes a
+commit status, enable check runs in the service or have a trusted CI job
+report the policy. A PR-only result cannot satisfy a merge candidate check
+unless the provider also reports on the candidate commit.
 
 The direct SonarQube reader uses `api/project_analyses/search` and
 `api/qualitygates/project_status`. A missing revision stays pending. Multiple

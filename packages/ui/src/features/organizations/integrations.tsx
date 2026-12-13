@@ -357,8 +357,8 @@ function PolicyCatalog({
   disabled: boolean;
   choose: (policy: Policy) => void;
 }) {
-  const visible = policies.filter(({ name, category, id }) =>
-    `${name} ${category} ${id}`
+  const visible = policies.filter(({ name, category, id, github_app }) =>
+    `${name} ${category} ${id} ${github_app ?? ""}`
       .toLowerCase()
       .includes(query.trim().toLowerCase()),
   );
@@ -393,7 +393,10 @@ function PolicyCatalog({
             </span>
             <span className="flex-1 text-sm">
               <strong className="block font-medium">{policy.name}</strong>
-              <span className="text-muted-foreground">{policy.category}</span>
+              <span className="text-muted-foreground">
+                {policy.category}
+                {policy.github_app && " · GitHub Checks"}
+              </span>
             </span>
             <PlusIcon
               aria-hidden="true"

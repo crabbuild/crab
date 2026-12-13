@@ -20,6 +20,7 @@ interface Choice {
   grant: string;
 }
 interface Targets {
+  branches: string[];
   choices: Choice[];
   branch: string;
   sha: string;
@@ -45,6 +46,7 @@ export function GithubSetupForm({
   const [app, setApp] = useState<Registration>();
   const [repos, setRepos] = useState<Repo[]>();
   const [repo, setRepo] = useState("");
+  const [branches, setBranches] = useState<string[]>([]);
   const [targets, setTargets] = useState<Targets>();
   const channel = useRef<BroadcastChannel | null>(null);
   useEffect(() => () => channel.current?.close(), []);
@@ -97,6 +99,7 @@ export function GithubSetupForm({
     if (!app) return;
     select();
     setRepo("");
+    setBranches([]);
     setTargets(undefined);
     setRepos(undefined);
     const result = await setup<{ repositories: Repo[] }>({
@@ -106,19 +109,24 @@ export function GithubSetupForm({
     setRepos(result?.repositories);
   }
 
-  async function chooseRepo(id: string) {
-    if (!app) return;
+  async function loadChoices(id: string, sampleBranch?: string) {
+    if (!app || pending) return;
+    // A previous grant must not survive a branch change, even if discovery fails.
     select();
+    if (id !== repo) setBranches([]);
     setRepo(id);
     setTargets(undefined);
-    setTargets(
-      await setup<Targets>({
-        step: "choices",
-        state: app.state,
-        repository_id: Number(id),
-        github_app: publisher,
-      }),
-    );
+    const page = await setup<Targets>({
+      step: "choices",
+      state: app.state,
+      repository_id: Number(id),
+      github_app: publisher,
+      sample_branch: sampleBranch,
+    });
+    if (page) {
+      setBranches(page.branches);
+      setTargets(page);
+    }
   }
 
   if (!app)
@@ -132,7 +140,7 @@ export function GithubSetupForm({
         <p className="text-muted-foreground">
           {actions
             ? "Crab needs read access to contents and write access to Actions on a private control repository."
-            : "Crab needs read access to contents and checks to find results on the default branch."}
+            : "Crab needs read access to contents and checks to find published results on a sample branch."}
         </p>
         <details>
           <summary className="cursor-pointer">
@@ -210,7 +218,7 @@ export function GithubSetupForm({
               disabled={pending}
               value={repo}
               placeholder="Choose a repository"
-              onValueChange={chooseRepo}
+              onValueChange={(id) => void loadChoices(id)}
               options={repos.map((r) => ({
                 value: String(r.id),
                 label: r.full_name,
@@ -223,6 +231,26 @@ export function GithubSetupForm({
             installation selection and reload.
           </p>
         ))}
+      {!actions && branches.length > 0 && (
+        <Field>
+          <FieldLabel htmlFor="github-branch">Sample branch</FieldLabel>
+          <IntegrationSelect
+            id="github-branch"
+            disabled={pending}
+            value={targets?.branch ?? ""}
+            placeholder="Choose a sample branch"
+            onValueChange={(branch) => void loadChoices(repo, branch)}
+            options={branches.map((branch) => ({
+              value: branch,
+              label: branch,
+            }))}
+          />
+          <p className="text-muted-foreground">
+            Choose a branch where the check has run. Crab checks each pull
+            request and merge candidate on its own commit.
+          </p>
+        </Field>
+      )}
       {targets && (
         <>
           <p className="break-all text-muted-foreground">
@@ -237,7 +265,7 @@ export function GithubSetupForm({
                 {actions ? "Workflow" : "Published check"}
               </FieldLabel>
               <IntegrationSelect
-                key={repo}
+                key={targets.sha}
                 id="github-target"
                 placeholder={`Choose a ${target}`}
                 disabled={pending}
@@ -258,8 +286,11 @@ export function GithubSetupForm({
             </Field>
           ) : (
             <p role="status">
-              No matching {target}s found. Check the default branch or switch to
-              manual setup.
+              No matching {target}s found.{" "}
+              {actions
+                ? "Check the default branch"
+                : "Try another sample branch"}{" "}
+              or switch to manual setup.
             </p>
           )}
         </>

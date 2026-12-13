@@ -26,6 +26,7 @@ pub(super) enum Step {
         state: String,
         repository_id: u64,
         github_app: Option<String>,
+        sample_branch: Option<String>,
     },
 }
 
@@ -111,7 +112,8 @@ async fn exchange(server: &Server, org: Uuid, actor: Uuid, input: Step) -> Resul
             state,
             repository_id,
             github_app,
-        } => (state, Some((repository_id, github_app))),
+            sample_branch,
+        } => (state, Some((repository_id, github_app, sample_branch))),
     };
     let (purpose, app): (Purpose, Registration) = read(server, org, actor, b"github-app", &state)?;
     let jwt = app.jwt()?;
@@ -154,12 +156,15 @@ async fn exchange(server: &Server, org: Uuid, actor: Uuid, input: Step) -> Resul
             && app::number(repo.id).is_ok()
             && crate::config::valid_repository_branch(&repo.default_branch)
     });
-    let Some((id, slug)) = selection else {
+    let Some((id, slug, sample_branch)) = selection else {
         return Ok(json!({"repositories":repos.collect::<Vec<_>>()}));
     };
     let repo = repos
         .find(|repo| repo.id == id)
         .ok_or(Error::Invalid("Select a repository accessible to the App"))?;
+    if matches!(purpose, Purpose::GithubActions) && sample_branch.is_some() {
+        return Err(Error::Invalid("Only GitHub Checks accepts a sample branch"));
+    }
     let permissions = match purpose {
         Purpose::GithubActions => json!({"contents":"read","actions":"read"}),
         Purpose::GithubChecks => json!({"contents":"read","checks":"read"}),
@@ -178,14 +183,44 @@ async fn exchange(server: &Server, org: Uuid, actor: Uuid, input: Step) -> Resul
     struct Commit {
         sha: String,
     }
-    let commits: Vec<Commit> =
-        api(get("commits").query(&[("sha", repo.default_branch.as_str()), ("per_page", "1")]))
-            .await?;
-    let Some(head) = commits
-        .first()
-        .filter(|c| pinned(&repo.default_branch, &c.sha))
-    else {
-        return Err(Error::Invalid("No commit found on the default branch"));
+    #[derive(Deserialize)]
+    struct Branch {
+        name: String,
+        commit: Commit,
+    }
+    // Branch tips only supply check names and publishers. Never use a
+    // user-selected sample as the control revision for a dispatched job.
+    let branch = sample_branch.as_deref().unwrap_or(&repo.default_branch);
+    let mut branches = Vec::new();
+    let mut sample = None;
+    if matches!(purpose, Purpose::GithubChecks) {
+        let page: Vec<Branch> = api(get("branches").query(&[("per_page", "50")])).await?;
+        branches.push(repo.default_branch.clone());
+        for row in page.into_iter().take(50) {
+            if !pinned(&row.name, &row.commit.sha) {
+                continue;
+            }
+            if row.name == branch {
+                sample = Some(row.commit);
+            }
+            if row.name != repo.default_branch {
+                branches.push(row.name);
+            }
+        }
+    }
+    let head = match sample {
+        Some(commit) => commit,
+        // The default can fall outside the first page on a busy mirror.
+        None if branch == repo.default_branch => {
+            let commits: Vec<Commit> =
+                api(get("commits").query(&[("sha", branch), ("per_page", "1")])).await?;
+            commits
+                .into_iter()
+                .next()
+                .filter(|c| pinned(branch, &c.sha))
+                .ok_or(Error::Invalid("No commit found on the default branch"))?
+        }
+        None => return Err(Error::Invalid("Choose an available sample branch")),
     };
     let items = match purpose {
         Purpose::GithubActions => {
@@ -252,7 +287,7 @@ async fn exchange(server: &Server, org: Uuid, actor: Uuid, input: Step) -> Resul
         let grant = issue(server, org, actor, b"setup-choice", config)?;
         choices.push(json!({"name":item.name,"id":item.id,"grant":grant}));
     }
-    Ok(json!({"choices":choices,"branch":repo.default_branch,"sha":head.sha}))
+    Ok(json!({"choices":choices,"branches":branches,"branch":branch,"sha":head.sha}))
 }
 
 #[cfg(test)]
@@ -301,6 +336,16 @@ async fn github_manifest_binds_discovery_and_saved_targets_to_the_authorizing_ow
                     {"id":43,"full_name":"team/public","private":false,"default_branch":"main"}
                 ]}),
                 "repos/team/ci/commits" => json!([{"sha":sha}]),
+                "repos/team/ci/branches" => json!([
+                    {"name":"feature/ui","commit":{"sha":"b".repeat(40)}},
+                    {"name":"broken","commit":{"sha":"HEAD"}}
+                ]),
+                path if path == format!("repos/team/ci/commits/{}/check-runs", "b".repeat(40)) => {
+                    json!({"total_count":2,"check_runs":[
+                        {"id":15,"app":{"id":21,"slug":"other"},"head_sha":"b".repeat(40),"name":"Visual","status":"completed","conclusion":"success"},
+                        {"id":16,"app":{"id":22,"slug":"chromatic-com"},"head_sha":"b".repeat(40),"name":"Visual","status":"completed","conclusion":"success"}
+                    ]})
+                }
                 "repos/team/ci/actions/workflows" => {
                     json!({"workflows":[{"id":13,"state":"active","name":"CI"}]})
                 }
@@ -360,10 +405,41 @@ async fn github_manifest_binds_discovery_and_saved_targets_to_the_authorizing_ow
                     state: state.clone(),
                     repository_id: id,
                     github_app: (!actions).then(|| "socket-security".into()),
+                    sample_branch: None,
                 };
                 assert!(run(alice, select(99)).await.is_err());
                 let targets = run(alice, select(42)).await.unwrap();
                 assert!(!targets.to_string().contains("PRIVATE KEY"));
+                let sample = |branch: &str| Step::Choices {
+                    state: state.clone(),
+                    repository_id: 42,
+                    github_app: Some("chromatic-com".into()),
+                    sample_branch: Some(branch.to_owned()),
+                };
+                if actions {
+                    assert!(run(alice, sample("feature/ui")).await.is_err());
+                } else {
+                    assert_eq!(targets["branches"], json!(["main", "feature/ui"]));
+                    assert!(run(alice, sample("missing")).await.is_err());
+                    let visual = run(alice, sample("feature/ui")).await.unwrap();
+                    assert_eq!(visual["sha"], "b".repeat(40));
+                    assert_eq!(visual["choices"].as_array().unwrap().len(), 1);
+                    let choice = &visual["choices"][0];
+                    assert_eq!(choice["id"], 22);
+                    let config: Configuration = read(
+                        &h.server,
+                        org,
+                        alice,
+                        b"setup-choice",
+                        choice["grant"].as_str().unwrap(),
+                    )
+                    .unwrap();
+                    let Job::GithubChecks(job) = config.job else {
+                        panic!()
+                    };
+                    assert_eq!(job.github_app.as_deref(), Some("chromatic-com"));
+                    assert_eq!(job.check_name, "Visual");
+                }
                 let grant = targets["choices"][0]["grant"].as_str().unwrap();
                 assert!(
                     read::<Configuration>(&h.server, org, bob, b"setup-choice", grant).is_err()

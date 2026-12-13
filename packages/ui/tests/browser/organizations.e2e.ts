@@ -2906,15 +2906,18 @@ test("Netlify OAuth authorization hands an opaque grant to discovery and setup",
   await expect(page.getByText("Website", { exact: true })).toBeVisible();
 });
 
-for (const actions of [true, false]) {
-  test(`guided GitHub ${actions ? "Actions" : "policy"} setup returns to the owner and saves a selection without manual fields`, async ({
+for (const type of ["Actions", "policy", "Chromatic"]) {
+  const actions = type === "Actions";
+  const visual = type === "Chromatic";
+  const publisher = visual ? "chromatic-com" : "socket-security";
+  test(`guided GitHub ${type} setup returns to the owner and saves a selection without manual fields`, async ({
     page,
     context,
   }) => {
     await fixture(page);
     const path = `/api/organizations/${id}/integrations`;
     const provider = actions ? "github_actions" : "github_checks";
-    const name = actions ? "CI" : "Socket";
+    const name = actions ? "CI" : visual ? "Chromatic" : "Socket";
     let saved = false;
     await context.route(
       "https://github.com/settings/apps/new?*",
@@ -2950,10 +2953,10 @@ for (const actions of [true, false]) {
               reviewers: ["clippy"],
               policies: [
                 {
-                  name: "Socket",
-                  id: "socket",
-                  github_app: "socket-security",
-                  category: "Dependency policy",
+                  name: visual ? "Chromatic" : "Socket",
+                  id: visual ? "chromatic" : "socket",
+                  github_app: publisher,
+                  category: visual ? "Visual testing" : "Dependency policy",
                 },
               ],
               items: saved
@@ -2990,17 +2993,27 @@ for (const actions of [true, false]) {
                 ],
               },
             });
+          const feature = visual && data.sample_branch === "feature/ui";
           expect(data).toEqual({
             step: "choices",
             repository_id: 17,
             state: "sealed",
-            ...(actions ? {} : { github_app: "socket-security" }),
+            ...(actions ? {} : { github_app: publisher }),
+            ...(feature && { sample_branch: "feature/ui" }),
           });
           return route.fulfill({
             json: {
-              branch: "main",
-              sha: "b".repeat(40),
-              choices: [{ id: 42, name: "CI", grant: "sealed-selection" }],
+              branches: actions ? [] : ["main", "feature/ui"],
+              branch: feature ? "feature/ui" : "main",
+              sha: (feature ? "c" : "b").repeat(40),
+              choices: [
+                {
+                  id: 42,
+                  name: "CI",
+                  grant:
+                    visual && !feature ? "old-selection" : "sealed-selection",
+                },
+              ],
             },
           });
         }
@@ -3019,7 +3032,7 @@ for (const actions of [true, false]) {
     await page.goto(root + "?tab=integrations");
     await page
       .getByRole("button", {
-        name: actions ? "Connect GitHub Actions" : "Connect Socket policy",
+        name: actions ? "Connect GitHub Actions" : `Connect ${name} policy`,
       })
       .click();
     await expect(page.getByLabel("GitHub App private key (PEM)")).toHaveCount(
@@ -3045,6 +3058,22 @@ for (const actions of [true, false]) {
       }),
       { label: actions ? "CI (#42)" : "CI (App 42)" },
     );
+    if (actions) await expect(page.getByLabel("Sample branch")).toHaveCount(0);
+    if (visual) {
+      await chooseSelectOption(page.getByLabel("Sample branch"), {
+        label: "feature/ui",
+      });
+      await expect(
+        page.getByRole("button", { name: "Save integration" }),
+      ).toBeDisabled();
+      await expect(
+        page.getByText("c".repeat(40), { exact: true }),
+      ).toBeVisible();
+      await chooseSelectOption(
+        page.getByLabel("Published check", { exact: true }),
+        { label: "CI (App 42)" },
+      );
+    }
     await expect(page.getByLabel("Connection name")).toHaveValue(name);
     await page.getByRole("button", { name: "Save integration" }).click();
     await expect(page.getByText(name, { exact: true })).toBeVisible();
