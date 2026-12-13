@@ -2753,3 +2753,85 @@ for (const { provider, name, fields } of [
     },
   );
 }
+
+test("changing the credential after a rejected account lookup clears the old setup", async ({
+  page,
+}) => {
+  await fixture(page);
+  const path = "/api/organizations/" + id + "/integrations";
+  await page.route(
+    (url) => url.pathname.startsWith(path),
+    (route) => {
+      if (route.request().method() === "GET")
+        return route.fulfill({ json: { available: true, items: [] } });
+      expect(new URL(route.request().url()).pathname).toBe(path + "/setup");
+      const input = route.request().postDataJSON();
+      if (input.state === "expired")
+        return route.fulfill({
+          status: 400,
+          json: {
+            error: {
+              message:
+                "Provider authorization expired or changed. Connect again.",
+            },
+          },
+        });
+      if (input.state === "current")
+        return route.fulfill({
+          json: {
+            kind: "project",
+            items: [
+              {
+                label: "Docs",
+                name: "Docs",
+                grant: "preview",
+                production: "production",
+              },
+            ],
+          },
+        });
+      expect(input.provider).toBe("vercel");
+      return route.fulfill({
+        json: {
+          kind: "team",
+          items: [
+            {
+              label: "Web",
+              state: input.secret === "first" ? "expired" : "current",
+            },
+          ],
+        },
+      });
+    },
+  );
+  await page.goto(root + "?tab=integrations");
+  await page.getByRole("button", { name: "Connect Vercel" }).click();
+  const form = page.getByRole("form", { name: "Add integration" });
+  const credential = form.getByLabel("Vercel access token");
+  const start = form.getByRole("button", { name: "Continue with Vercel" });
+  const save = form.getByRole("button", { name: "Save integration" });
+  const reset = form.getByRole("button", { name: "Change credential" });
+  await credential.fill("first");
+  await start.click();
+  await chooseSelectOption(form.getByLabel("Vercel team"), "0");
+  await expect(page.getByText(/Provider authorization expired/)).toBeVisible();
+  await expect(save).toBeDisabled();
+  await reset.click();
+  await expect(credential).toHaveValue("");
+  await credential.fill("replacement");
+  await start.click();
+  await chooseSelectOption(form.getByLabel("Vercel team"), "0");
+  await chooseSelectOption(form.getByLabel("Project", { exact: true }), "0");
+  const name = form.getByLabel("Connection name");
+  await name.fill("Docs deployment");
+  await chooseSelectOption(
+    form.getByLabel("Deployment environment"),
+    "production",
+  );
+  await expect(name).toHaveValue("Docs deployment");
+  await expect(save).toBeEnabled();
+  await reset.click();
+  await expect(save).toBeDisabled();
+  await expect(name).toHaveCount(0);
+  await expect(credential).toHaveValue("");
+});
