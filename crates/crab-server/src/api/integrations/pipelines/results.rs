@@ -32,6 +32,8 @@ pub(super) enum Source {
     Deployment(deployments::Target),
     Sonar(sonar::Job),
     Codecov(Codecov),
+    Circle(workflows::Circle),
+    Bitrise(workflows::Bitrise),
     Github(GithubChecks),
     Gitlab(GitlabStatus),
 }
@@ -42,7 +44,7 @@ pub(super) struct Reader {
     secret: String,
 }
 
-fn valid_name(s: &str) -> bool {
+pub(super) fn valid_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && s.trim() == s && !s.chars().any(char::is_control)
 }
 pub(super) fn valid_repository(s: &str) -> bool {
@@ -167,6 +169,8 @@ impl Reader {
         let valid = match &source {
             Source::Deployment(target) => target.valid() && http::valid_token(&secret),
             Source::Sonar(_) => optional_token,
+            Source::Circle(job) => job.valid() && http::valid_token(&secret),
+            Source::Bitrise(job) => job.valid() && http::valid_token(&secret),
             Source::Codecov(job) => {
                 valid_repository(&job.repository)
                     && (1..=100).contains(&job.minimum)
@@ -210,6 +214,8 @@ impl Reader {
             Source::Deployment(ref target) => target.provider(),
             Source::Sonar(_) => Provider::Sonarqube,
             Source::Codecov(_) => Provider::Codecov,
+            Source::Circle(_) => Provider::Circleci,
+            Source::Bitrise(_) => Provider::Bitrise,
             Source::Github(_) => Provider::GithubChecks,
             Source::Gitlab(_) => Provider::GitlabStatus,
         }
@@ -219,6 +225,8 @@ impl Reader {
         match &self.source {
             Source::Deployment(target) => target.label(),
             Source::Sonar(job) => job.label(),
+            Source::Circle(job) => format!("{} · {}", job.project_slug, job.workflow),
+            Source::Bitrise(job) => format!("{} · {}", job.app_slug, job.workflow),
             Source::Codecov(job) => format!("{} · ≥ {}% coverage", job.repository, job.minimum),
             Source::Github(job) => format!(
                 "{} · {} · {} {}",
@@ -256,6 +264,8 @@ impl Reader {
 
     async fn lookup(&self, sha: &str) -> std::result::Result<Option<Outcome>, ProviderError> {
         match &self.source {
+            Source::Circle(job) => job.lookup(&self.client, &self.secret, sha).await,
+            Source::Bitrise(job) => job.lookup(&self.client, &self.secret, sha).await,
             Source::Deployment(target) => target.lookup(&self.client, &self.secret, sha).await,
             Source::Sonar(job) => job.lookup(&self.client, &self.secret, sha).await,
             Source::Codecov(job) => {

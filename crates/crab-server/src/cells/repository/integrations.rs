@@ -25,6 +25,8 @@ pub(crate) enum Provider {
     Render,
     Sonarqube,
     Codecov,
+    Circleci,
+    Bitrise,
     GithubChecks,
     GitlabStatus,
     Clippy,
@@ -34,7 +36,7 @@ pub(crate) enum Provider {
 }
 
 impl Provider {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 18] = [
         Self::GithubActions,
         Self::Buildkite,
         Self::Gitlab,
@@ -45,6 +47,8 @@ impl Provider {
         Self::Render,
         Self::Sonarqube,
         Self::Codecov,
+        Self::Circleci,
+        Self::Bitrise,
         Self::GithubChecks,
         Self::GitlabStatus,
         Self::Clippy,
@@ -66,6 +70,8 @@ impl Provider {
             Self::Render => "render",
             Self::Sonarqube => "sonarqube",
             Self::Codecov => "codecov",
+            Self::Circleci => "circleci",
+            Self::Bitrise => "bitrise",
             Self::GithubChecks => "github_checks",
             Self::GitlabStatus => "gitlab_status",
             Self::Clippy => "clippy",
@@ -87,6 +93,8 @@ impl Provider {
             Self::Render => "Render",
             Self::Sonarqube => "SonarQube",
             Self::Codecov => "Codecov",
+            Self::Circleci => "CircleCI",
+            Self::Bitrise => "Bitrise",
             Self::GithubChecks => "GitHub Checks",
             Self::GitlabStatus => "GitLab commit status",
             Self::Clippy => "Clippy",
@@ -105,6 +113,8 @@ impl Provider {
                 | Self::Render
                 | Self::Sonarqube
                 | Self::Codecov
+                | Self::Circleci
+                | Self::Bitrise
                 | Self::GithubChecks
                 | Self::GitlabStatus
         )
@@ -122,6 +132,8 @@ impl Provider {
             Self::Render => "urn:crab:integration:render",
             Self::Sonarqube => "urn:crab:integration:sonarqube",
             Self::Codecov => "urn:crab:integration:codecov",
+            Self::Circleci => "urn:crab:integration:circleci",
+            Self::Bitrise => "urn:crab:integration:bitrise",
             Self::GithubChecks => "urn:crab:integration:github-checks",
             Self::GitlabStatus => "urn:crab:integration:gitlab-status",
             Self::Clippy => "urn:crab:integration:clippy",

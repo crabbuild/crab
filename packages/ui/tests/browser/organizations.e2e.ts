@@ -3053,6 +3053,22 @@ for (const actions of [true, false]) {
 
 for (const { provider, name, fields } of [
   {
+    provider: "circleci",
+    name: "CircleCI",
+    fields: [
+      ["sample_pipeline", "Sample pipeline"],
+      ["workflow", "Workflow"],
+    ],
+  },
+  {
+    provider: "bitrise",
+    name: "Bitrise",
+    fields: [
+      ["app", "App"],
+      ["workflow", "Workflow"],
+    ],
+  },
+  {
     provider: "gitlab",
     name: "GitLab CI/CD",
     fields: [
@@ -3179,7 +3195,11 @@ for (const { provider, name, fields } of [
         },
       );
       await page.goto(root + "?tab=integrations");
-      await page
+      const catalog =
+        provider === "circleci" || provider === "bitrise"
+          ? page.getByRole("region", { name: "Workflow result connectors" })
+          : page;
+      await catalog
         .getByRole("button", { name: "Connect " + name, exact: true })
         .click();
       const form = page.getByRole("form", { name: "Add integration" });
