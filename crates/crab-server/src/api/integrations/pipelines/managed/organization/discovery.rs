@@ -18,6 +18,8 @@ pub(super) enum Step {
 
 #[derive(Serialize, Deserialize)]
 enum Scope {
+    CirclePipeline(String, Uuid),
+    BitriseApp(String),
     GitlabControl(Resource),
     GitlabMirror(u64),
     GitlabCommit(u64, String),
@@ -113,6 +115,19 @@ impl Picker<'_> {
         }
         let mut items = Vec::new();
         let kind = match provider {
+            Provider::Circleci => {
+                for (label, slug, id) in workflows::pipelines(&self.secret).await? {
+                    items.push(self.next(label, Scope::CirclePipeline(slug, id))?);
+                }
+                "sample_pipeline"
+            }
+            Provider::Bitrise => {
+                for app in workflows::apps(&self.secret).await? {
+                    let label = format!("{} ({})", app.title, app.slug);
+                    items.push(self.next(label, Scope::BitriseApp(app.slug))?);
+                }
+                "app"
+            }
             Provider::Vercel => return self.deployments(Account::VercelTeams).await,
             Provider::CloudflarePages => {
                 return self.deployments(Account::CloudflareAccounts).await;
@@ -156,6 +171,26 @@ impl Picker<'_> {
     async fn select(&self, scope: Scope) -> Result<Value> {
         let mut items = Vec::new();
         let kind = match scope {
+            Scope::CirclePipeline(project_slug, id) => {
+                for workflow in workflows::circle_names(&self.secret, &project_slug, id).await? {
+                    let job = workflows::Circle {
+                        project_slug: project_slug.clone(),
+                        workflow: workflow.clone(),
+                    };
+                    items.push(self.target(workflow.clone(), &workflow, Job::Circleci(job))?);
+                }
+                "workflow"
+            }
+            Scope::BitriseApp(app_slug) => {
+                for workflow in workflows::bitrise_names(&self.secret, &app_slug).await? {
+                    let job = workflows::Bitrise {
+                        app_slug: app_slug.clone(),
+                        workflow: workflow.clone(),
+                    };
+                    items.push(self.target(workflow.clone(), &workflow, Job::Bitrise(job))?);
+                }
+                "workflow"
+            }
             Scope::Team(team) => return self.deployments(Account::Vercel(team)).await,
             Scope::Account(id) => return self.deployments(Account::CloudflarePages(id)).await,
             Scope::GitlabControl(project) => {
@@ -288,7 +323,11 @@ async fn guided_selection_binds_provider_targets_to_the_owner_and_saves_only_fin
     let pipeline = Uuid::now_v7();
     let project = Uuid::now_v7();
     let handler = move |headers: HeaderMap, uri: axum::http::Uri| async move {
-        if uri.path().starts_with("/gitlab.com/") {
+        if uri.path().starts_with("/circleci.com/") {
+            assert_eq!(headers["circle-token"], "fixture-token");
+        } else if uri.path().starts_with("/api.bitrise.io/") {
+            assert_eq!(headers["authorization"], "fixture-token");
+        } else if uri.path().starts_with("/gitlab.com/") {
             assert_eq!(headers["private-token"], "fixture-token");
         } else if uri.path().starts_with("/dev.azure.com/") {
             assert_eq!(
@@ -299,6 +338,18 @@ async fn guided_selection_binds_provider_targets_to_the_owner_and_saves_only_fin
             assert_eq!(headers["authorization"], "Bearer fixture-token");
         }
         Json(match uri.path() {
+            "/circleci.com/api/v2/pipeline" => json!({"items":[
+                {"project_slug":"gh/team/repo","number":7,"id":pipeline,"trigger_parameters":"private"},
+                {"project_slug":"gh/team/..","number":8,"id":pipeline}
+            ]}),
+            path if path == format!("/circleci.com/api/v2/pipeline/{pipeline}/workflow") => {
+                json!({"items":[{"project_slug":"gh/team/repo","pipeline_id":pipeline,"id":project,"name":"test","status":"success"}]})
+            }
+            "/api.bitrise.io/v0.1/apps" => json!({"data":[
+                {"slug":"app-id","title":"iOS","repo_url":"private"},
+                {"slug":"../other","title":"Invalid"}
+            ]}),
+            "/api.bitrise.io/v0.1/apps/app-id/build-workflows" => json!({"data":["iOS","iOS",""]}),
             "/gitlab.com/api/v4/projects" => {
                 assert_eq!(uri.query(), Some("membership=true&simple=true&per_page=50"));
                 json!([{"id":17,"path_with_namespace":"group/ci","description":"private"}])
@@ -384,6 +435,16 @@ async fn guided_selection_binds_provider_targets_to_the_owner_and_saves_only_fin
             .unwrap()
     });
     let cases = [
+        (
+            Provider::Circleci,
+            "sample_pipeline workflow",
+            json!({"provider":"circleci","project_slug":"gh/team/repo","workflow":"test"}),
+        ),
+        (
+            Provider::Bitrise,
+            "app workflow",
+            json!({"provider":"bitrise","app_slug":"app-id","workflow":"iOS"}),
+        ),
         (
             Provider::Gitlab,
             "project control_branch",

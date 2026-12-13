@@ -43,6 +43,14 @@ const fields = {
     ["project", "Project key"],
     ["branch", "Analysis branch"],
   ],
+  circleci: [
+    ["project_slug", "CircleCI project slug"],
+    ["workflow", "Workflow name"],
+  ],
+  bitrise: [
+    ["app_slug", "Bitrise app slug"],
+    ["workflow", "Workflow name"],
+  ],
   codecov: [
     ["repository", "GitHub repository (owner/name)"],
     ["minimum", "Minimum coverage (%)", "number"],
@@ -100,6 +108,8 @@ const credentials: Record<Provider, string> = {
   cloudflare_pages: "Cloudflare API token",
   render: "Render API key",
   sonarqube: "SonarQube token (optional for public projects)",
+  circleci: "CircleCI personal API token",
+  bitrise: "Bitrise API token",
   codecov: "Codecov API token (optional for public repositories)",
   github_checks: "GitHub token (optional for public repositories)",
   gitlab_status: "GitLab read API token",
@@ -120,6 +130,10 @@ const guidance: Record<Provider, string> = {
     "Use a key that can read the service and its deploys. Choose a Git-backed service. Only a live deploy counts.",
   sonarqube:
     "Use a public HTTPS SonarQube Cloud or Server URL and a token with Browse permission. Use a branch that publishes analyses with the exact Git revision. For PR-only analyses, use GitHub Checks or GitLab commit status.",
+  circleci:
+    "Use the full project slug from CircleCI, such as gh/team/repo or circleci/organization-id/project-id, and the exact workflow name.",
+  bitrise:
+    "Use the app slug from Bitrise and the exact workflow name. Choose a token that can read the app’s builds.",
   codecov:
     "Set a whole percentage from 1 to 100. Crab checks total coverage from Codecov for this GitHub repository. Use a read API token for private repositories.",
   github_checks:

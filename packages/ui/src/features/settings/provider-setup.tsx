@@ -21,6 +21,16 @@ const gitlabTokens = {
   link: "How to create a GitLab project token",
 };
 const access = {
+  circleci: {
+    href: "https://circleci.com/docs/guides/toolkit/managing-api-tokens/",
+    link: "How to create a CircleCI personal API token",
+    help: "Choose Read access for an account that follows the project. Select a recent pipeline to find its workflows.",
+  },
+  bitrise: {
+    href: "https://docs.bitrise.io/en/bitrise-ci/api/authenticating-with-the-bitrise-api",
+    link: "How to create a Bitrise API token",
+    help: "Use a workspace or personal token with read access to the app and its builds.",
+  },
   gitlab: {
     ...gitlabTokens,
     help: "Allow api access for a private control project. Choose a protected branch that can run pipelines.",
@@ -61,6 +71,9 @@ export function hasProviderSetup(provider: string): provider is Supported {
 }
 
 const labels = {
+  sample_pipeline: "Sample pipeline",
+  app: "App",
+  workflow: "Workflow",
   team: "Vercel team",
   account: "Cloudflare account",
   organization: "Buildkite organization",
@@ -74,6 +87,14 @@ const labels = {
 };
 function hint(kind: Level["kind"], provider: Supported, empty: boolean) {
   switch (kind) {
+    case "sample_pipeline":
+      return empty
+        ? "No recent pipelines found for followed projects."
+        : "Crab uses this run only to find workflows in the project.";
+    case "workflow":
+      return empty
+        ? "No workflows found for this selection."
+        : "Crab checks this workflow on each mirrored commit.";
     case "revision":
       if (provider === "azure_pipelines")
         return empty
