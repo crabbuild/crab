@@ -600,6 +600,30 @@ supplies access to referenced tables.
   `write.metadata.delete-after-commit.enabled` has no effect: the catalog never
   deletes a metadata file when it commits, because earlier Git commits name
   it.
+- **[Schema evolution](https://iceberg.apache.org/spec/#schema-evolution).**
+  REST schema changes match fields by ID, including struct members, list
+  elements and map keys and values. They reject moves between parents,
+  narrowing, optional-to-required changes and reuse of retired IDs in new
+  schemas. A required addition to an existing struct needs both defaults.
+  A new nullable struct can contain required children without defaults if
+  the struct itself defaults to null. A non-null struct default must be
+  `{}` and uses child defaults.
+  Crab validates [typed literals](https://iceberg.apache.org/spec/#json-single-value-serialization)
+  and compares initial defaults across retained schemas. A write default
+  can change without altering historical values. V3 date promotion checks
+  local midnight and rejects a bucket source whose hash would change.
+  Registration and Git publication check schema IDs, field identity,
+  default consistency, assigned ID bounds and retained snapshot schema
+  references. They cannot reconstruct schema transitions omitted from
+  imported history. Collection defaults must keep the same JSON encoding
+  after parsing. Complex defaults still need independent reader checks.
+- **Sequence numbers.** Every new snapshot must advance the table sequence,
+  including a new root. Retained positive sequences are unique and bounded
+  by `last-sequence-number`. Older v1 snapshots can share sequence zero.
+  A manifest cannot be newer than its snapshot. Existing live entries
+  must carry data and file sequences unless the manifest predates both
+  fields. Added entries can inherit from the manifest. Crab checks that
+  data sequence ≤ file sequence ≤ manifest sequence.
 - **Snapshots.** Publication reads each retained snapshot's manifest list and
   manifests. Live data files, position and equality delete files, and
   statistics must resolve inside that table's storage with matching sizes.
@@ -640,8 +664,8 @@ supplies access to referenced tables.
   newly added v3 snapshot's declared parent to survive that commit.
   Verification follows retained parent links in sequence order, keeping
   up to 128 MiB of estimated parent evidence until the last child is
-  checked. It cannot compare expired parents or prove that an entirely
-  rewritten file preserves logical values.
+  checked. Expired parents cannot be compared. Data-preserving replacements
+  have the additional checks below.
 - **[Equality deletes](https://iceberg.apache.org/spec/#equality-delete-files).**
   V3 publication includes retained v2 snapshots. The browser uses the same
   matcher for v2 and v3. A delete applies only to data with a strictly
@@ -1121,7 +1145,9 @@ A second fixture upgrades a PyIceberg equality delete, reinserts the deleted
 key, adds a vector and verifies current and historical rows after a sorted
 Spark rewrite. Another fixture rewrites Avro as Parquet after a rename,
 integer, float and decimal widening and addition of a defaulted field.
-It compares live values, nulls and lineage, then reads the old snapshot.
+It rejects an attempted initial default change without moving the metadata
+pointer. Iceberg Java reads the new write default. Spark compares live
+values, nulls and lineage, then reads the old snapshot.
 DuckDB and Trino query Spark's v3 table with initial
 defaults and deletion vectors, and both engines round-trip a nanosecond
 timestamp. DuckDB applies the write default on insert. Spark 4.0.3 reads the

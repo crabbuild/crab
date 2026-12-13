@@ -222,6 +222,9 @@ pub(super) async fn verify(
         .await?
         .manifests;
         for (path, &descriptor) in &paths {
+            if descriptor.sequence > snapshot.sequence_number {
+                return Err(invalid(path, "Manifest sequence exceeds snapshot sequence"));
+            }
             if let Some(previous) = index.get(path) {
                 // An upgraded table assigns row IDs to reused v2 manifests in
                 // the new list. Their Avro entries and inherited sequences stay fixed.
@@ -934,6 +937,21 @@ fn reference(
                 ),
                 _ => (false, false),
             };
+            let sequence_field = entry.get("sequence_number");
+            let file_field = entry.get("file_sequence_number");
+            // Only added files inherit sequences. A v1 manifest predates both
+            // fields and its files have the reserved sequence zero.
+            if status == 0
+                && (manifest.sequence > 0 || sequence_field.is_some() || file_field.is_some())
+                && (optional(sequence_field).is_none() || optional(file_field).is_none())
+            {
+                return Err("Existing Iceberg file has no data or file sequence number".into());
+            }
+            let file_sequence = sequence(file_field, manifest.sequence)?;
+            let sequence = sequence(sequence_field, manifest.sequence)?;
+            if sequence > file_sequence || file_sequence > manifest.sequence {
+                return Err("Invalid Iceberg data or file sequence number".into());
+            }
             if !vectors && !preview && !is_vector {
                 return Ok(Some((path, size)));
             }
@@ -968,16 +986,6 @@ fn reference(
                     Start::Inherited(offset)
                 }
             };
-            let sequence_field = entry.get("sequence_number");
-            if status == 0 && sequence_field.is_some() && optional(sequence_field).is_none() {
-                return Err("Existing Iceberg file has no data sequence number".into());
-            }
-            let inherited = if status == 1 { manifest.sequence } else { 0 };
-            let file_sequence = sequence(entry.get("file_sequence_number"), manifest.sequence)?;
-            let sequence = sequence(sequence_field, inherited)?;
-            if sequence > file_sequence || file_sequence > manifest.sequence {
-                return Err("Invalid Iceberg data or file sequence number".into());
-            }
             if (vectors || preview) && !is_vector {
                 let format = match file.get("file_format") {
                     _ if is_parquet => physical::Format::Parquet,
@@ -1125,6 +1133,55 @@ pub(super) mod versions;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_files_cannot_inherit_rewritten_manifest_sequences() {
+        let manifest = Manifest {
+            first_row: None,
+            size: 10,
+            spec_id: 0,
+            sequence: 4,
+            content: 0,
+        };
+        for (status, data, file, valid) in [
+            (1, None, None, true),
+            (1, Some(2), None, true),
+            (0, Some(2), Some(3), true),
+            (0, None, Some(3), false),
+            (0, Some(2), None, false),
+            (0, Some(3), Some(2), false),
+            (0, Some(3), Some(5), false),
+        ] {
+            let value = Value::Record(vec![
+                ("status".into(), Value::Int(status)),
+                (
+                    "sequence_number".into(),
+                    data.map_or(Value::Null, Value::Long),
+                ),
+                (
+                    "file_sequence_number".into(),
+                    file.map_or(Value::Null, Value::Long),
+                ),
+                (
+                    "data_file".into(),
+                    Value::Record(vec![
+                        ("file_path".into(), Value::String("file.parquet".into())),
+                        ("file_size_in_bytes".into(), Value::Long(10)),
+                    ]),
+                ),
+            ]);
+            let record = Record::File {
+                vectors: false,
+                manifest,
+                preview: false,
+            };
+            assert_eq!(
+                reference(value, record, &mut References::default()).is_ok(),
+                valid,
+                "{status} {data:?} {file:?}"
+            );
+        }
+    }
 
     #[test]
     fn partition_index_preserves_types_and_float_bits() {

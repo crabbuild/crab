@@ -45,7 +45,10 @@ nothing about reading the corresponding data files.
   a previously deleted key and a sorted rewrite.
 - **Change scalar schemas and formats.** Run `spark_schema_rewrite` in the
   Spark gate. Compare rows, IDs and update sequences after rewriting two
-  Avro files as Parquet. Check the old snapshot independently.
+  Avro files as Parquet. Reject a retroactive initial default change, then
+  change the write default and check it with Iceberg Java. Check the old
+  snapshot independently. The registration test submits conflicting
+  retained schemas and checks the branch stays put.
 - **Reopen the dependency index.** Run
   `iceberg::tests::preview::index::publication_rechecks_both_objects_before_reusing_a_projection`.
   The same HTTP test runs as
@@ -57,6 +60,14 @@ nothing about reading the corresponding data files.
   After restoring the vector and rewriting in reverse order, expect three
   HEADs and zero data GETs on the next property update. Swap values in the
   output without changing lineage or length and verify rejection.
+- **Interrupt scheduled compaction.** Run the ignored
+  `server::peer_e2e_tests::iceberg::rustfs_iceberg_release_gate` with the
+  Architecture Gates engine fixture. The storage proxy withholds the successful
+  transaction response. Stop the publishing process and leave it down through
+  lease expiry. The peer must recover the original start time and two input
+  files in one history entry. Verify the new head has the tagged commit as its
+  only parent. PyIceberg must read IDs 0–3 from one file on `maintenance` and
+  two files on `refs/tags/maintenance-before`, including after backup restore.
 - **Exercise the browser.** Run `npm run test:browser -- iceberg-tables.e2e.ts`
   from `packages/ui`. The fixtures use real Parquet and DuckDB-WASM with mocked
   HTTP responses. Check the full-width snapshot ID, deleted rows, missing
@@ -82,7 +93,7 @@ record the revision, actual engine versions, provider and skipped cases.
 | Creation and upgrade | V2 by default, v3 on request. Spark upgrades v2 position and equality deletes, adds vectors and reads earlier snapshots. DuckDB checks the upgraded rows. | Upgrade tables carrying evolved partitions, tags and staged snapshots. Race the upgrade with a v2 writer. Reject downgrade and stale publication without moving the Git head. |
 | [Deletion vectors](https://iceberg.apache.org/spec/#deletion-vectors) | Publication checks target, uniqueness, partition field IDs and values, sequence, [Puffin descriptors](https://iceberg.apache.org/puffin-spec/), disjoint ranges, checksum, bitmap cardinality and positions against record counts reconciled with Parquet metadata or decoded Avro. Retained parent edges preserve prior position deletes on unchanged files. | Check cross-schema rewrites and equality keys with complex defaults. Exercise malformed vectors through every promotion path. Prove the upgrade boundary after history expiration. |
 | [Row lineage](https://iceberg.apache.org/spec/#row-lineage) | Publication checks allocations, stored ID bounds, update sequences and effective ID uniqueness under deletion vectors and equality predicates for Parquet and Avro. Replacements compare live values, partitions, IDs and update sequences across retained v3 parents using field IDs for scalar values and matching physical shapes for complex values. Spark checks stable row IDs and update sequences through MERGE and partitioned rewrites. | Qualify nested schema evolution, complex format conversions and changes to partition specs. Verify unchanged, updated, inserted and deleted IDs under both write modes, compaction, concurrent retries and rollback. |
-| Defaults and schema evolution | Spark rewrites Avro to Parquet after a rename, numeric promotions and an initial default. DuckDB inserts with write defaults. Spark rewrites and aggregates nested structs, arrays, maps and decimals. The browser projects by field ID and distinguishes missing fields from stored nulls. Spark 4.0.3 has limitations on defaulted SQL writes. | Validate default types and immutability, required fields, nested lists/maps/structs, promotions and field ID reuse against Java. Test omitted values separately from explicit nulls. |
+| Defaults and schema evolution | The catalog checks typed defaults, retained field identity and schema promotions. Spark rewrites Avro to Parquet after a rename, numeric promotions and an initial default. DuckDB inserts with write defaults. Spark rewrites and aggregates nested structs, arrays, maps and decimals. The browser projects by field ID and distinguishes missing fields from stored nulls. Spark 4.0.3 has limitations on defaulted SQL writes. | Qualify collection defaults, map key evolution and missing required values across writers against Java. Check provenance when imported histories omit schemas. |
 | V3 logical types | Spark writes and reads variant. The suite includes DuckDB and Trino nanosecond values. Java and PyIceberg parse geometry, geography and unknown. The Java scan fixture checks geometry and geography as Avro WKB bytes. The pinned generic writer rejects spatial columns. | Round-trip real values across writers and readers, including time zones, precision, spatial reference systems and null-only unknown fields. Record unsupported combinations explicitly. |
 | Encryption | Wrapped key metadata round-trips through Java. The catalog refuses active manifest encryption. | Define key ownership, rotation, revocation and restore. Decrypt and validate under bounded resources before publication and GC. Prove inaccessible keys fail safely on every replica. |
 | Layouts and statistics | Spark exercises partition evolution. The server verifies referenced statistics objects and sizes. Browser SQL and native compaction require compatible Parquet. | Test evolved transforms, sort orders, partition statistics and column bounds under nulls, NaNs and truncation. Qualify Avro and ORC data separately from the Avro manifest reader. |
@@ -120,9 +131,10 @@ record the revision, actual engine versions, provider and skipped cases.
    equality delete projections and SQLite contention during publication.
 3. **Prove recovery and retention together.** Reuse the
    [two-replica fixture](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs).
-   It covers owner loss around publication, branch review, pinned reads and
-   restore. The RustFS compaction test races two claims and checks one
-   history entry plus tagged rows. Add interrupted multipart completion,
+   It covers owner loss around catalog publication and after scheduled
+   compaction, branch review, pinned reads and restore. A separate RustFS test
+   races two compaction claims and checks one history entry plus tagged rows.
+   Add interrupted multipart completion,
    replay after failover and GC racing a long scan. Require exactly one commit
    for a replayed key, no partial transaction, identical old tag results and
    zero reachable objects collected. Run separate S3, GCS and Azure jobs

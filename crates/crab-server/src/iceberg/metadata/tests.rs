@@ -456,3 +456,193 @@ fn new_lineage_snapshot_cannot_lose_its_parent_in_the_same_commit() {
         matches!(commit(&table,&table.metadata,updates),Err(CatalogError::BadRequest(message)) if message.contains("retained parent"))
     );
 }
+
+#[test]
+fn schema_history_preserves_nested_field_identity_and_initial_defaults() {
+    let table = table();
+    let mut base = table.metadata.clone();
+    base.format_version = 3;
+    base.next_row_id = Some(0);
+    base.schemas[0]["fields"][2]["type"]["element"] = json!({
+        "type":"struct", "fields":[
+            {"id":5,"name":"value","required":false,"type":"decimal(8, 2)","initial-default":"-1.20","write-default":"0.00"}
+        ]
+    });
+    base.last_column_id = 5;
+    let mut next = base.schemas[0].clone();
+    next["schema-id"] = json!(1);
+    let child = &mut next["fields"][2]["type"]["element"]["fields"][0];
+    child["type"] = json!("decimal(18,2)");
+    child["name"] = json!("price");
+    child["write-default"] = json!("9.99");
+    let changes = |schema: &Value| {
+        json!([
+            {"action":"add-schema","schema":schema},
+            {"action":"set-current-schema","schema-id":-1}
+        ])
+    };
+    let mut accepted = committed(&table, &base, changes(&next));
+    accepted.schemas.reverse();
+    accepted.validate_managed_storage(table.repository).unwrap();
+    for (key, value) in [
+        ("initial-default", json!("1.20")),
+        ("initial-default", Value::Null),
+        ("write-default", json!("0.001")),
+        ("type", json!("decimal(6,2)")),
+        ("required", json!(true)),
+        ("id", json!(4)),
+    ] {
+        let mut bad = next.clone();
+        bad["fields"][2]["type"]["element"]["fields"][0][key] = value;
+        assert!(
+            commit(&table, &base, changes(&bad)).is_err(),
+            "{key}: {bad}"
+        );
+    }
+    let nested = next["fields"][2]["type"]["element"]["fields"]
+        .as_array_mut()
+        .unwrap()
+        .pop()
+        .unwrap();
+    next["fields"].as_array_mut().unwrap().push(nested);
+    assert!(commit(&table, &base, changes(&next)).is_err());
+}
+
+#[test]
+fn schema_changes_protect_retired_ids_and_required_additions() {
+    let table = table();
+    let mut next = schema();
+    next["fields"].as_array_mut().unwrap().pop();
+    let base = committed(
+        &table,
+        &table.metadata,
+        json!([
+            {"action":"upgrade-format-version","format-version":3},
+            {"action":"add-schema","schema":next},{"action":"set-current-schema","schema-id":-1},
+            {"action":"remove-schemas","schema-ids":[0]}
+        ]),
+    );
+    for (id, initial, write, ok) in [
+        (4, Some(1), Some(1), false),
+        (5, None, Some(1), false),
+        (5, Some(1), None, false),
+        (5, Some(1), Some(2), true),
+        (2147483540, Some(1), Some(1), false),
+    ] {
+        let mut proposed = next.clone();
+        let mut field = json!({"id":id,"name":"extra","type":"int","required":true});
+        if let Some(v) = initial {
+            field["initial-default"] = json!(v);
+        }
+        if let Some(v) = write {
+            field["write-default"] = json!(v);
+        }
+        proposed["fields"].as_array_mut().unwrap().push(field);
+        let changes = json!([{"action":"add-schema","schema":proposed},
+            {"action":"set-current-schema","schema-id":-1}]);
+        assert_eq!(commit(&table, &base, changes).is_ok(), ok, "{proposed}");
+    }
+}
+
+#[test]
+fn typed_collection_defaults_reject_invalid_keys_elements_and_nested_values() {
+    let ty = json!({"type":"map","key-id":6,"key":"int","value-id":7,"value-required":true,
+        "value":{"type":"list","element-id":8,"element":"long","element-required":true}});
+    for (value, ok) in [
+        (json!({"keys":[1],"values":[[1,2]]}), true),
+        (json!({"keys":[1,1],"values":[[],[]]}), false),
+        (json!({"keys":[1],"values":[[null]]}), false),
+        (json!({"keys":[1],"values":[null]}), false),
+        (json!({"keys":["1"],"values":[[]]}), false),
+        (json!({"keys":[1],"values":[]}), false),
+    ] {
+        let mut proposed = schema();
+        proposed["fields"].as_array_mut().unwrap().push(json!({
+            "id":5,"name":"map","type":ty,"required":false,"write-default":value
+        }));
+        assert_eq!(schema::columns(&proposed).is_ok(), ok, "{value}");
+    }
+}
+
+#[test]
+fn date_default_promotes_only_to_the_same_local_midnight_without_bucket_changes() {
+    let table = table();
+    let mut base = table.metadata.clone();
+    base.format_version = 3;
+    base.next_row_id = Some(0);
+    base.schemas[0]["fields"][1]["type"] = json!("date");
+    base.schemas[0]["fields"][1]["initial-default"] = json!("1969-12-31");
+    let changes = |default: &str| {
+        let mut proposed = base.schemas[0].clone();
+        proposed["fields"][1]["type"] = json!("timestamp_ns");
+        proposed["fields"][1]["initial-default"] = json!(default);
+        json!([{"action":"add-schema","schema":proposed},{"action":"set-current-schema","schema-id":-1}])
+    };
+    let valid = changes("1969-12-31T00:00:00");
+    assert!(commit(&table, &base, changes("1969-12-31T00:00:00.000000001")).is_err());
+    let result = committed(&table, &base, valid.clone());
+    assert!(
+        commit(
+            &table,
+            &result,
+            json!([{"action":"set-current-schema","schema-id":0}])
+        )
+        .is_err()
+    );
+    base.partition_specs[0]["fields"] =
+        json!([{"field-id":1000,"source-id":2,"transform":"bucket[16]","name":"bucket"}]);
+    assert!(commit(&table, &base, valid).is_err());
+}
+
+#[test]
+fn parentless_snapshots_cannot_rewind_the_table_sequence() {
+    let table = table();
+    let first = committed(&table, &table.metadata, append(&table, 1, None, 2));
+    for sequence in [0, 1, 2] {
+        assert!(commit(&table, &first, append(&table, 2, None, sequence)).is_err());
+    }
+    let second = committed(&table, &first, append(&table, 2, Some(1), 3));
+    for (first, last, valid) in [
+        (0, 0, true),
+        (1, 2, true),
+        (2, 2, false),
+        (2, 1, false),
+        (1, 4, false),
+        (-1, 2, false),
+    ] {
+        let mut imported = second.clone();
+        imported.snapshots[0].sequence_number = first;
+        imported.snapshots[1].sequence_number = last;
+        assert_eq!(
+            imported.validate_managed_storage(table.repository).is_ok(),
+            valid,
+            "{first} {last}"
+        );
+    }
+}
+
+#[test]
+fn retained_snapshots_keep_their_schema_until_expired() {
+    let table = table();
+    let base = committed(&table, &table.metadata, append(&table, 1, None, 1));
+    let mut next = schema();
+    next["fields"][1]["name"] = json!("renamed");
+    let changed = committed(
+        &table,
+        &base,
+        json!([
+            {"action":"add-schema","schema":next},
+            {"action":"set-current-schema","schema-id":-1}
+        ]),
+    );
+    let remove = json!({"action":"remove-schemas","schema-ids":[0]});
+    assert!(commit(&table, &changed, json!([remove])).is_err());
+    let expired = committed(
+        &table,
+        &changed,
+        json!([
+            {"action":"remove-snapshots","snapshot-ids":[1]},remove
+        ]),
+    );
+    assert_eq!(expired.schemas.len(), 1);
+}

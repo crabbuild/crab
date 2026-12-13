@@ -403,7 +403,9 @@ submissions before HTTP effects.
 | `.crab/http-server/v1/s3-uploads` | Multipart upload state, in the storage root. |
 | `src/s3/tables.rs` | Iceberg table storage: bucket `<repository id>--tables`, keys `<table uuid>/<path>` at `StoreLayout::table_path`. Verified create-only writes of at most 5 GiB, ranged reads, and listing. |
 | `src/iceberg/` | Iceberg REST catalog at `/api/iceberg/v1`, served with `[s3]`. The native receive observer validates `.iceberg/` pointers and their files across Git and catalog publication. Keyed mutations use Repository Cell reservations and native receipts. Design and preview gaps: `crab/docs/architecture/iceberg-tables.md`. |
-| `src/iceberg/dependencies/scalar.rs` | Shared Avro and Parquet scalar projection, identity partitions and typed initial defaults for equality deletes and rewrites. |
+| `src/iceberg/metadata/schema.rs` | Schema evolution, nested field identity and default consistency across retained schemas. |
+| `src/iceberg/primitive/` | Shared typed literals and promotions for metadata checks and physical projection. |
+| `src/iceberg/dependencies/scalar.rs` | Avro and Parquet projection and identity partitions for equality deletes and rewrites. |
 | `src/iceberg/dependencies/deletes/rewrite.rs` | Retained v3 replacements compare live values, partitions and row identity before Git publication. |
 | `src/iceberg/manifest_cache.rs` | Disposable manifest, physical verification and replacement index under the Cell data directory. Every publication verifies current object presence and size. |
 | `deploy/iceberg_jobs.py` | Trusted Spark operator entry point for SQL and partitioned rewrites. The engine qualification imports its catalog configuration and rewrite procedure. |

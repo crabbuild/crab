@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::{
     FORMAT_VERSION, FORMAT_VERSION_PROPERTY, GC_ENABLED, MAIN, PARTITION_DATA_ID_START,
     RELOCATING_PROPERTIES, RefKind, Snapshot, SnapshotLogEntry, SnapshotRef, TableMetadata, Update,
-    invalid,
+    invalid, schema,
 };
 use crate::iceberg::{error::CatalogError, tree};
 
@@ -119,7 +119,11 @@ impl Builder {
             } => self.add_schema(schema, last_column_id),
             Update::SetCurrentSchema { schema_id } => {
                 let id = last_added(schema_id, self.last_added_schema, "schema")?;
-                require(&self.metadata.schemas, "schema-id", id, "Schema")?;
+                let next = find(&self.metadata.schemas, "schema-id", id)
+                    .ok_or_else(|| invalid(format!("Schema {id} does not exist")))?;
+                if self.metadata.current_schema_id != id {
+                    schema::evolve(&self.metadata, next, false)?;
+                }
                 self.set(|metadata| &mut metadata.current_schema_id, id);
                 Ok(())
             }
@@ -283,7 +287,7 @@ impl Builder {
 
     /// The changed metadata, or `None` when the updates changed nothing.
     pub(in crate::iceberg) fn finish(mut self) -> Result<Option<Built>, CatalogError> {
-        validate_defaults(&self.metadata)?;
+        validate_structure(&self.metadata)?;
         if self.metadata.properties.get(GC_ENABLED).map(String::as_str) != Some("false") {
             self.metadata
                 .properties
@@ -328,7 +332,7 @@ impl Builder {
         schema: Value,
         last_column_id: Option<i32>,
     ) -> Result<(), CatalogError> {
-        let highest = field_ids(&schema)?.last().copied().unwrap_or(0);
+        let highest = schema::evolve(&self.metadata, &schema, true)?;
         if last_column_id.is_some_and(|last| last < self.metadata.last_column_id) {
             return Err(invalid("The last column ID cannot decrease"));
         }
@@ -425,23 +429,32 @@ impl Builder {
         list: impl Fn(&mut TableMetadata) -> &mut Vec<Value>,
     ) -> Result<i32, CatalogError> {
         let items = list(&mut self.metadata);
-        let without = |value: &Value| {
-            let mut object = value.as_object().cloned().unwrap_or_default();
-            object.remove(key);
-            object
-        };
-        let wanted = without(value);
-        if let Some(id) = items
-            .iter()
-            .find(|item| without(item) == wanted)
-            .and_then(|item| id_of(item, key))
-        {
+        // Compare definitions in place. On a long schema history cloning
+        // each candidate can copy the whole metadata file on every update.
+        let wanted = value
+            .as_object()
+            .ok_or_else(|| invalid("Expected an Iceberg definition"))?;
+        if let Some(id) = items.iter().find_map(|item| {
+            let object = item.as_object()?;
+            let id = id_of(item, key)?;
+            let same = object.len() - 1 == wanted.len() - usize::from(wanted.contains_key(key))
+                && object
+                    .iter()
+                    .all(|(name, value)| name == key || wanted.get(name) == Some(value));
+            same.then_some(id)
+        }) {
             return Ok(id);
         }
         let used: BTreeSet<i32> = items.iter().filter_map(|item| id_of(item, key)).collect();
         let id = match id_of(value, key) {
             Some(id) if id >= minimum && !used.contains(&id) => id,
-            _ => used.last().map_or(minimum, |last| (last + 1).max(minimum)),
+            _ => match used.last() {
+                Some(last) => last
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("Iceberg definition IDs exhausted"))?
+                    .max(minimum),
+                None => minimum,
+            },
         };
         items.push(with_id(value, key, id)?);
         self.changed = true;
@@ -460,9 +473,7 @@ impl Builder {
                 snapshot.snapshot_id
             )));
         }
-        if (self.metadata.next_row_id.is_some() || snapshot.parent_snapshot_id.is_some())
-            && snapshot.sequence_number <= self.metadata.last_sequence_number
-        {
+        if snapshot.sequence_number <= self.metadata.last_sequence_number {
             return Err(invalid(format!(
                 "Snapshot sequence number {} is not after {}",
                 snapshot.sequence_number, self.metadata.last_sequence_number
@@ -611,7 +622,7 @@ impl Builder {
             self.metadata.current_schema_id,
         )
         .ok_or_else(|| invalid("Set a current schema before a partition spec or sort order"))?;
-        field_ids(current)
+        schema::columns(current)
     }
 
     fn check_statistics_path(&self, statistics: &Value) -> Result<(), CatalogError> {
@@ -654,13 +665,9 @@ impl TableMetadata {
     }
 }
 
-pub(super) fn validate_defaults(metadata: &TableMetadata) -> Result<(), CatalogError> {
-    require(
-        &metadata.schemas,
-        "schema-id",
-        metadata.current_schema_id,
-        "Current schema",
-    )?;
+pub(super) fn validate_structure(metadata: &TableMetadata) -> Result<(), CatalogError> {
+    schema::validate(metadata)?;
+    metadata.validate_snapshots()?;
     require(
         &metadata.partition_specs,
         "spec-id",
@@ -752,69 +759,6 @@ fn with_id(value: &Value, key: &str, id: i32) -> Result<Value, CatalogError> {
         .ok_or_else(|| invalid("Expected a JSON object"))?;
     object.insert(key.to_owned(), id.into());
     Ok(Value::Object(object))
-}
-
-/// Every field ID a schema assigns, sorted, refusing duplicates.
-fn field_ids(schema: &Value) -> Result<Vec<i32>, CatalogError> {
-    fn id(object: &serde_json::Map<String, Value>, key: &str) -> Result<i32, CatalogError> {
-        object
-            .get(key)
-            .and_then(as_id)
-            .filter(|id| *id >= 0)
-            .ok_or_else(|| invalid(format!("A schema type needs a valid {key}")))
-    }
-    fn child<'a>(
-        object: &'a serde_json::Map<String, Value>,
-        key: &str,
-    ) -> Result<&'a Value, CatalogError> {
-        object
-            .get(key)
-            .ok_or_else(|| invalid(format!("A schema type needs a {key}")))
-    }
-    fn visit(kind: &Value, ids: &mut Vec<i32>) -> Result<(), CatalogError> {
-        let Some(object) = kind.as_object() else {
-            return if kind.is_string() {
-                Ok(())
-            } else {
-                Err(invalid("A schema type must be a name or an object"))
-            };
-        };
-        match object.get("type").and_then(Value::as_str) {
-            Some("struct") => {
-                for field in fields(kind)? {
-                    let field = field
-                        .as_object()
-                        .ok_or_else(|| invalid("A schema field must be an object"))?;
-                    ids.push(id(field, "id")?);
-                    visit(child(field, "type")?, ids)?;
-                }
-                Ok(())
-            }
-            Some("list") => {
-                ids.push(id(object, "element-id")?);
-                visit(child(object, "element")?, ids)
-            }
-            Some("map") => {
-                ids.push(id(object, "key-id")?);
-                ids.push(id(object, "value-id")?);
-                visit(child(object, "key")?, ids)?;
-                visit(child(object, "value")?, ids)
-            }
-            _ => Err(invalid("Unknown schema type")),
-        }
-    }
-    if schema.get("type").and_then(Value::as_str) != Some("struct") {
-        return Err(invalid("A schema must be a struct type"));
-    }
-    let mut ids = Vec::new();
-    visit(schema, &mut ids)?;
-    let count = ids.len();
-    ids.sort_unstable();
-    ids.dedup();
-    if ids.len() != count {
-        return Err(invalid("A schema assigns each field ID once"));
-    }
-    Ok(ids)
 }
 
 fn snapshot_of(statistics: &Value) -> Result<i64, CatalogError> {
