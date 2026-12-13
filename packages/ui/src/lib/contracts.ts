@@ -56,7 +56,7 @@ export type Session = { sign_in_id: string | null, authenticated: boolean, mode:
 export type IcebergConnection = { warehouse: string, reference: string, s3_endpoint: string | null, region: string, };
 
 // prettier-ignore
-export type IcebergSnapshot = { id: string, operation: string, timestamp_ms: number, };
+export type IcebergSnapshot = { id: string, operation: string, totals: { [key in string]: string }, timestamp_ms: number, };
 
 // prettier-ignore
 export type IcebergTableView = { name: string, location: string, schema: unknown, current_snapshot: string | null, snapshot_count: number, snapshots: Array<IcebergSnapshot>, };

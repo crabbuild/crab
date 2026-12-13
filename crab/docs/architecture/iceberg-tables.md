@@ -16,7 +16,8 @@ decision, and the delivery milestones. It builds on
 The preview serves one workflow: an engine creates a table on a branch,
 appends to it, and reads any snapshot, and every catalog change is a Git
 commit on that branch. It needs `[s3]`; without it the catalog answers 404.
-It is not for production data.
+It is not for production data. See the [parity assessment](iceberg-parity.md)
+for engine coverage, operational limits, and proposed release criteria.
 
 What runs:
 
@@ -61,32 +62,54 @@ What runs:
   table pointers. The browser submits the displayed commit as a precondition
   and retries recover through the native publication receipt. A table pointer
   in a pull request shows schema and snapshot changes between its two revisions.
-  **Rows and SQL** opens the current snapshot at the displayed Git commit.
+  Select a retained snapshot to compare writer-reported file counts, physical
+  records, delete counts and bytes against the current snapshot. Missing
+  totals remain unknown. Enter a monthly USD rate per GiB for an estimate
+  covering that snapshot alone. Shared files, history, requests and storage
+  tiers affect actual charges. Writers on a branch can confirm a restore
+  to move the Iceberg main ref in a new Git commit. The schema, named refs,
+  retention policy and next row ID survive. The displayed branch head is
+  required and a retry with the same request ID recovers the original result.
+  **Rows and SQL** opens the current snapshot with the current schema by default.
+  Select one of the 50 recent snapshot IDs to pin the Git commit and query
+  that snapshot with its recorded schema. Both the table detail and rows
+  endpoints accept an optional decimal `snapshot` ID. IDs stay strings in the
+  browser to preserve all 64 bits. A missing snapshot returns 404. Only a
+  snapshot without a recorded schema ID uses the current schema during time
+  travel, following [Iceberg Java](https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/util/SnapshotUtil.java#L336-L351).
   The server resolves that snapshot's live files and the browser runs read-only
   DuckDB SQL against them, without exposing object credentials. The browser
   supports flat v2 and v3 Parquet schemas with boolean, integer, long, float,
   double, and string columns. It projects by Iceberg field ID across adds,
   drops, reorders, renames, and compatible integer or float promotions. A
   field missing from an older file uses its initial default. A stored null
-  stays null. V3 Puffin deletion vectors remove file-local row positions
-  before any SQL runs. Snapshots with legacy position or equality delete
-  files, encrypted manifests, or incompatible schemas use an external
-  Iceberg engine. The complete snapshot must fit
-  within 64 manifests, 64 data files, 16 MiB of stored data, 32 MiB of
-  uncompressed Parquet data, 128 columns, and 100,000 rows. The server also
-  bounds manifest decoding. SQL results are
+  stays null. [Spark](https://github.com/apache/iceberg/blob/main/spark/v4.0/spark/src/main/java/org/apache/iceberg/spark/SparkTypeToType.java)
+  can assign field ID zero. An absent Parquet field ID is never treated as zero.
+  The server resolves equality deletes, legacy position files and v3 vectors
+  to file-local positions against the pinned snapshot. DuckDB removes those
+  positions before running the query. The browser receives physical files,
+  including deleted rows. This feature requires repository read access and
+  does not enforce row-level permissions. Encrypted manifests, unsupported
+  projections or incompatible schemas need an external engine.
+  The complete snapshot must fit within 64 manifests, 64 live file entries,
+  16 MiB of stored data and deletes (counting the referenced ranges of Puffin
+  files), 32 MiB of uncompressed Parquet data, 128 columns, 100,000 physical
+  data rows and 100,000 delete records. Each vector is limited to 1 MiB.
+  The server also bounds manifest decoding. SQL results are
   capped at 1,000 rows.
-- **Maintenance.** Administrators can schedule daily snapshot expiration on an
-  existing branch or follow the repository default. The Tables tab shows the
-  retention policy, run status, and recent results. Older Git revisions
-  still retain the earlier snapshots.
+- **Maintenance.** Administrators can schedule daily snapshot expiration and
+  bounded v2 Parquet compaction on a selected branch or the repository default.
+  The Tables tab shows policy, run status, and recent results. Repository GC
+  collects eligible orphans while retaining files reachable from Git history
+  and restore checkpoints. See [Maintenance and cleanup](#maintenance-and-cleanup).
 
 Not yet:
 
 - Branch turns hold within the owning server process only.
-- Physical cleanup and managed compaction. Unreferenced table files and
-  superseded metadata stay in storage.
-- Maintenance metrics and audit events.
+- Scheduled native rewrites of partitioned, sorted, delete-bearing or v3
+  tables. Use the [Spark operator job](#spark-operator-jobs) for these.
+- History retention windows, administrative purge and incremental GC indexing.
+- Durable request auditing and maintenance cost attribution.
 - Full v3 engine qualification, encrypted manifest publication, OAuth2, and
   the S3 Tables control plane.
 
@@ -96,6 +119,52 @@ PyIceberg against a running server. The architecture CI job runs the pinned
 Spark, PyIceberg, DuckDB, and Trino suite against two Crab processes backed by
 RustFS. GCS and Azure each need their own provider run before they can be
 qualified for tables.
+
+## Spark operator jobs
+
+Submit [iceberg_jobs.py](../../../crates/crab-server/deploy/iceberg_jobs.py)
+from a trusted operator environment with Spark 4.0.3 and both Iceberg
+1.11.0 jars (`iceberg-spark-runtime-4.0_2.13` and `iceberg-aws-bundle`).
+Give the isolated driver and executors access to the Crab account's S3
+credentials using the AWS SDK credential chain. Keep secrets out of command
+arguments. The server and S3 origins must be reachable from the cluster.
+
+```sh
+spark-submit --jars "$ICEBERG_JARS" crates/crab-server/deploy/iceberg_jobs.py \
+  --server "$CRAB_ORIGIN" --storage "$CRAB_S3" --warehouse team/private/dev \
+  compact analytics.sales --sort id --target-mib 256
+
+spark-submit --jars "$ICEBERG_JARS" crates/crab-server/deploy/iceberg_jobs.py \
+  --server "$CRAB_ORIGIN" --storage "$CRAB_S3" --warehouse team/private/dev \
+  sql report.sql --explain
+```
+
+The [rewrite procedure](https://iceberg.apache.org/docs/latest/spark-procedures/#rewrite_data_files)
+groups files by partition and applies deletes through Iceberg. Specify
+`--sort` repeatedly for ascending top-level keys or omit it for bin packing.
+The 64–512 MiB target defaults to 512 MiB. Actual files may be smaller.
+Use `--rewrite-all` to include files already within size thresholds. Partial
+progress is disabled. On a conflict, inspect the new snapshot before retrying.
+
+Use fully qualified names such as `crab.analytics.sales` in one trusted SQL
+statement. Omit `--explain` to execute and display up to 1,000 rows. The
+operator controls Spark resources and cancellation. SQL executes with the
+operator's privileges and can change data. Never route untrusted browser SQL
+to this entry point. For large scans review Iceberg's
+[planning options](https://iceberg.apache.org/docs/latest/configuration/)
+and compare selected file counts with an unfiltered scan at the same snapshot.
+The engine gate exercises a one-partition selection across 34 files, a
+delete-bearing rewrite with stable row identity and a nested decimal join.
+For spatial values the gate uses [Iceberg's Avro mapping](https://iceberg.apache.org/spec/#avro)
+to check geometry and geography WKB bytes through Java file planning.
+Spark SQL support for these types and spatial predicate evaluation remain open.
+
+Admitted catalog mutations, maintenance, credential issuance, REST table loads
+and browser previews emit structured `crab_server::iceberg::audit` events.
+These carry the repository, operation, result and, where available, a
+repository-scoped actor digest and table UUID. A successful request can be
+a replay. Use Git history to count publications. These operational logs
+exclude direct S3 reads and requests denied before admission.
 
 ## Decisions
 
@@ -161,7 +230,7 @@ Non-goals for the first release:
 | File I/O | S3 API against the table location | Vended STS credentials, S3 only | Crab's S3 listener, with the account's S3 key |
 | Object deletes | The documented data permissions cover reads, writes, and multipart uploads. None covers deletes. | Engine expiration and orphan removal must stay disabled | Refused |
 | Merging | Not applicable | Whole-table conflict. Tagged compaction commits can resolve automatically. | Whole-table conflict through Git merge. Append-only replay comes later. |
-| Maintenance | Managed compaction, snapshot management, and unreferenced file removal | Tables Cleanup Spark job | Crab-owned expiration and file removal. Managed compaction comes later. |
+| Maintenance | Managed compaction, snapshot management, and unreferenced file removal | Tables Cleanup Spark job | Crab-owned expiration and file removal. Scheduled v2 Parquet compaction within one unpartitioned table. |
 | Authentication | SigV4 with the signing name `s3tables` | OAuth2 with lakeFS access keys | SigV4 with Crab S3 access keys. OAuth2 sign-in with the same keys comes in Milestone 5. |
 
 Sources: [S3 Tables Iceberg REST endpoint](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-integrating-open-source.html),
@@ -535,11 +604,172 @@ supplies access to referenced tables.
   manifests. Live data files, position and equality delete files, and
   statistics must resolve inside that table's storage with matching sizes.
   Deleted manifest entries do not add files to a snapshot's reachability.
+  Each v3 deletion vector must target a live data file in the same snapshot.
+  Two live vectors cannot target the same file there, even across manifests.
+  Successive snapshots can replace a vector. Within a snapshot, vector
+  ranges in a shared Puffin file must be disjoint. Publication checks
+  partition spec and tuple, inherited sequence, byte range, checksum,
+  bitmap ordering, cardinality and positions against the target record
+  count. Crab compares partition values by Iceberg field ID so Avro name
+  escaping cannot change applicability. V3 manifests must reference a known
+  partition spec and their partition field IDs must match that spec, even
+  when the decoded manifest comes from the dependency index.
+  Lineage snapshots must allocate space for
+  inherited rows, with non-overlapping file and manifest ranges. Publication
+  rejects new position delete files with file sequences at or beyond the
+  earliest retained lineage snapshot. Upgraded tables can retain older
+  position deletes. Expired history limits proof of the original upgrade date.
+- **[Puffin files](https://iceberg.apache.org/puffin-spec/).** A deletion
+  vector is limited to 32 MiB. Publication checks the file and footer
+  signatures, flags and non-overlapping blob ranges. Each referenced
+  descriptor must name the same target, range and cardinality as its
+  manifest, use the uncompressed deletion vector type and set the
+  snapshot and sequence numbers to `-1`. A plain or single-frame LZ4 footer
+  payload is limited to 4 MiB both stored and decoded. Readers share the
+  footer for new vectors from the same file in a snapshot. Files up to
+  64 KiB need one GET. Larger files use the header, a 64 KiB tail and
+  additional ranges for missing footer bytes or vectors outside the tail.
+- **Delete migration.** The verifier reads legacy position deletes by field
+  ID, checks path and position ordering, and matches live targets by path,
+  partition spec, tuple and data sequence. When a vector and a shared
+  position file apply to the same data file, the vector must already cover
+  all applicable positions. A shared delete file may still serve other
+  targets. A retained file in a v3 child must keep its assigned first row
+  ID and all positions deleted in its parent. Moving a ref back to an
+  existing snapshot is a separate operation. The REST builder requires a
+  newly added v3 snapshot's declared parent to survive that commit.
+  Verification follows retained parent links in sequence order, keeping
+  up to 128 MiB of estimated parent evidence until the last child is
+  checked. It cannot compare expired parents or prove that an entirely
+  rewritten file preserves logical values.
+- **[Equality deletes](https://iceberg.apache.org/spec/#equality-delete-files).**
+  V3 publication includes retained v2 snapshots. The browser uses the same
+  matcher for v2 and v3. A delete applies only to data with a strictly
+  lower data sequence and the same partition spec and tuple. Unpartitioned
+  deletes apply globally, still subject to the sequence check. Every key ID
+  must identify a distinct primitive field in retained schema history and
+  be present in the delete file. A composite key matches only when all
+  values agree, including nulls. Renames, integer and decimal widening,
+  dropped keys still present in schema history and null parent structs
+  use field IDs. Identity partition constants take precedence over defaults.
+  A conflicting physical key rejects the projection. Missing optional keys
+  with no default project as null. Supported non-null initial defaults on
+  missing fields include top-level booleans, integers, strings, binary,
+  fixed, UUID, decimal, date, time and timestamp values. Decimal scale
+  must match. Zoned timestamp literals require a UTC offset of `+00:00`.
+  Unsupported types, unavailable defaults, empty equality files and
+  ambiguous projections fail closed. Projected Parquet chunks are limited
+  to 64 MiB combined per row group, with a 32 MiB decoded batch budget.
+  The verifier shares predicates within a partition and keeps the latest
+  sequence per key. It rechecks the data projection when applicable deletes
+  change. Removing or replacing a predicate cannot make a deleted row live
+  again in a retained data file. A vector can cover the prior matches.
+- **Physical file checks.** For v3, including retained v2 snapshots, Crab
+  checks each live data and non-vector delete file against its declarations
+  across retained snapshots. Parquet footer, row group totals and
+  scalar column counts must agree with the manifest. Crab rejects external
+  column chunks and invalid ranges. It reads a 64 KiB tail, the file magic,
+  any missing footer bytes and the lineage or position delete columns by
+  Iceberg field ID. Avro uses bounded full-file decoding. Explicit row IDs must be
+  nonnegative and below the snapshot allocation ceiling. Update sequences
+  must be nonnegative and no later than the file sequence. Missing and null
+  values inherit as specified by [Iceberg](https://iceberg.apache.org/spec/#row-lineage).
+  The Parquet footer and each compressed or declared uncompressed lineage
+  or delete projection chunk have a 32 MiB limit. Avro files have 32 MiB stored and decoded
+  limits and a 100,000-record limit. Unsupported physical formats including
+  ORC and unreadable encrypted files prevent v3 publication. Check existing
+  files before upgrading. V2 tables keep the storage inventory checks.
+- **Live row identity.** For each snapshot with a lineage allocation, Crab
+  assigns inherited file IDs in manifest entry order. Missing or null IDs
+  use the file base plus the physical row position, including across
+  Parquet row groups. Each stored ID replaces the inherited ID at that
+  position. Vectors and equality matches exclude deleted positions before
+  checking uniqueness. Duplicate live IDs within or across files reject
+  publication. Legacy position files alone cannot authorize reusing an ID.
+  A `replace` snapshot with a retained lineage parent must preserve the exact
+  set of live IDs and the last update sequence of each ID. The verifier
+  pairs lineage columns by physical row position. A missing or null update
+  sequence inherits the manifest entry’s data sequence. Crab compares
+  inherited ranges and sparse exceptions separately for each sequence, so
+  even exchanging two update sequences rejects publication.
+  Unchanged file, vector and predicate combinations reuse their results
+  within a table walk. A changed vector requires a fresh mask and a rescan
+  of stored IDs and update sequences.
+  Inherited ranges stay compact. The verifier estimates bitmap storage
+  from Roaring containers with a 128 MiB budget for retained summaries,
+  discards inactive summaries under pressure and rejects an oversized live
+  set. Concurrent reads and the temporary union need additional memory.
+- **Data-preserving replacements.** Iceberg defines [replace](https://iceberg.apache.org/spec/#snapshots)
+  as preserving table data. On each retained edge into a v3 replacement,
+  Crab decodes changed data files, excludes positions deleted in the
+  respective snapshot and compares BLAKE3 row fingerprints with multiplicity.
+  Each fingerprint includes the partition spec and values, plus the effective
+  row ID when the parent has lineage. A pre-upgrade parent has no assigned IDs.
+  Reordering rows or splitting files is safe. Moving a value to another ID
+  rejects publication. Temporary SQLite storage can spill to disk and holds
+  digests and counts only.
+  Crab projects top-level scalar fields by ID through the replacement
+  snapshot's schema. Without a schema ID the schema must be unambiguous.
+  This permits renames, reordering, Avro to Parquet conversion, widening
+  integers, floats and decimal precision, and promoting dates to local
+  timestamps within range. Identity partition constants take precedence.
+  An absent historical field uses its [initial default](https://iceberg.apache.org/spec/#default-values).
+  An explicit null stays null. A new output file must materialize non-null
+  initial defaults unless the partition supplies the value.
+  Other fields, including nested and dropped fields, require a common
+  physical shape. Parquet normalizes required and optional encodings using the
+  depth of the first missing node on each path. This distinguishes a null
+  parent from a null child and preserves repeated elements. It reads one row group at
+  a time and decodes batches of 1,024 records. The group read span and the
+  sum of the larger stored or declared decoded size per projected column
+  are each limited to 128 MiB. Each repeated column permits two million
+  levels per group. Avro uses the file limits above and sorts map keys.
+  Cross-format rewrites of complex fields, repartitioning and equivalent
+  encodings such as reordered Parquet map entries can be refused.
+  A replacement without a parent must start from an empty table. The
+  comparison cannot prove arbitrary overwrites or recover a named parent
+  that has already expired.
+- **Dependency index.** The receive observer reads each distinct manifest
+  once per table validation. A disposable SQLite index in the server Cell
+  data directory caches decoded summaries by source digest, parser version
+  and inheritance context. The index has a 64 MiB page budget and a 4 MiB
+  entry limit. A missing, corrupt or busy index causes a fresh parse.
+  For a bound storage target, a fresh HEAD matching the previously read
+  provider version and object size permits reuse of a manifest or list
+  without downloading it. The cache key includes the transport identity,
+  path and parser context. Missing versions, [S3 null versions](https://docs.aws.amazon.com/AmazonS3/latest/userguide/AddingObjectstoVersionSuspendedBuckets.html)
+  and ambiguous routes require a fresh bounded GET. Membership is checked
+  separately for each snapshot.
+- **Physical verification reuse.** The same index stores compressed row
+  IDs, update sequences and deletion masks for Parquet and Avro data.
+  On a hit, Crab confirms the current version and size of the data file
+  and any referenced Puffin file. A table walk shares that observation
+  across snapshots and vectors. On a miss, each ranged response
+  must agree on the object size and any available version and ETag. A change
+  during the read rejects publication. Unversioned objects and mutable
+  null versions cannot populate a reusable summary. The physical key
+  includes the data declaration, partition, sequence and vector descriptor.
+  Equality files are re-read and the projected matches depend on a digest
+  of their typed keys, field IDs, schemas and partition specs. Position
+  files are also read directly. Neither file contents nor equality key
+  values are stored in the row summaries. Snapshot allocation bounds,
+  uniqueness, delete coverage and lineage checks still run on hits.
+  A separate successful replacement comparison can be reused only with
+  fresh immutable versions for every changed input and matching storage
+  targets, paths, declarations, partitions, allocations, delete masks,
+  replacement schema, partition specs and snapshot sequence.
+  Unversioned storage requires fresh comparison reads.
+  Browser reads always project the bytes they return.
+- **Object inventory.** Whole-file reads and verified versioned reads
+  prove presence and size. For 32 or more remaining objects a table-prefix listing checks
+  sizes and presence. Smaller inventories use at most 16 concurrent HEADs.
+  Physical checks run on up to four files concurrently per table validation.
+  Neither GC nor recovery relies on this local index.
 - **`remove-snapshots`** from a client is accepted. It edits metadata and
   deletes no file.
-- **Formats.** Format version 2 is supported first. Version 3 follows
-  qualification of the metadata engine's row lineage and deletion vectors, and
-  encryption keys answer 400 until then.
+- **Formats.** Tables default to v2. Clients can create v3 tables or upgrade
+  v2 to v3. The catalog accepts wrapped key metadata, but rejects activating
+  manifest encryption because publication requires readable metadata.
 - **Dropping** a table removes its pointer. `purgeRequested` deletes nothing,
   because tags and history may still reach the files.
 
@@ -885,7 +1115,14 @@ whole files. Crab's publication boundary needs independent limits on Avro
 blocks, expanded bytes, records, and referenced object ranges, even if the
 metadata builder is adopted later. The server keeps its bounded Avro reader
 and managed-storage policy. Spark covers v3 publication, variant values,
-and historical reads. DuckDB and Trino query Spark's v3 table with initial
+and historical reads. The gate verifies a v2 position delete carried into a
+v3 vector and checks replacement vectors and row identity after a merge.
+A second fixture upgrades a PyIceberg equality delete, reinserts the deleted
+key, adds a vector and verifies current and historical rows after a sorted
+Spark rewrite. Another fixture rewrites Avro as Parquet after a rename,
+integer, float and decimal widening and addition of a defaulted field.
+It compares live values, nulls and lineage, then reads the old snapshot.
+DuckDB and Trino query Spark's v3 table with initial
 defaults and deletion vectors, and both engines round-trip a nanosecond
 timestamp. DuckDB applies the write default on insert. Spark 4.0.3 reads the
 initial default for older rows and rejects inserts that omit the defaulted
@@ -903,13 +1140,13 @@ SigV4 verification needs no new dependency. `crab-server` already depends on
 | **2. Native catalog** | `crab-iceberg`, SigV4 verification with S3 keys, the routes under [Endpoints](#endpoints), the table rules, the commit protocol with branch turns, idempotency, multi-table transactions, and limits. | PyIceberg and Spark create and append on `dev` with one S3 key each, and `main` does not see the table. Trino reads it. Spark CTAS lands through a staged create. A read-scoped key loads tables and is refused commits. Two writers race on one table: one gets 409 and succeeds after refreshing. Eight writers to eight tables on one branch all land. A server killed after publication answers the retried key with the published result, and the branch has one Git commit. A protected `main` refuses direct commits. A two-table transaction lands as one Git commit. A killed Spark write and a failed insert leave the table readable although their file deletes are refused. DuckDB attaches the catalog with SigV4, or the gap is recorded for Milestone 5. Commits per second per branch and the metadata bytes written per commit are measured. |
 | **3. Branch workflows** | Pull request table diffs, table conflicts in merges, the merge check for pointers outside the target's table storage, and repository-level warehouses with the ref as a namespace level. | A pull request shows a schema change and record counts, then merges code and table together. A tag reproduces the earlier rows after more commits. Trino reads two branches through one catalog. A fork's pull request that changes a pointer is refused with a reason. |
 | **4. Production operation** | Snapshot expiration, file removal in the GC engine with incremental reachability, history retention, table purge, history-preserving external imports, metrics and audit events, and replication and backup qualification. Benchmarks. | After expiration and removal on `main`, the old tag still reads its rows. Unpublished uploads and failed metadata disappear after the safety window. A purged table is gone from storage and says so on every ref. A restored backup and a replicated repository read their tables. Commit latency, scan throughput, and object-store request cost are measured against lakeFS and S3 Tables on one workload. |
-| **5. Reach** | OAuth2 sign-in with S3 keys, managed compaction, expanded browser table queries, and an S3 Tables control-plane adapter if AWS client compatibility becomes a product requirement. | Set by each design. |
+| **5. Reach** | OAuth2 sign-in with S3 keys, v3 compaction, expanded browser table queries, and an S3 Tables control-plane adapter if AWS client compatibility becomes a product requirement. | Set by each design. |
 
 The preview supports writing an Iceberg table on a branch, querying it
 with Trino, reviewing its schema and snapshots in a pull request, and
-reproducing earlier results from a tag. Storage grows until physical
-cleanup ships. The production gate must verify that tags still reproduce
-their results after cleanup.
+reproducing earlier results from a tag. Expiration alone does not reclaim
+bytes reachable from Git history. The RustFS gate exercises tagged reads
+after scheduled compaction and repository GC.
 
 The standalone gateway's ecosystem matrix already round-trips PyIceberg with
 a SQLite catalog through branch paths

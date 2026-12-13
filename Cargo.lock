@@ -3327,6 +3327,7 @@ dependencies = [
  "hyper 1.13.0",
  "hyper-util",
  "jsonwebtoken 11.0.0",
+ "lz4_flex 0.14.2",
  "md-5 0.11.0",
  "metrics",
  "metrics-exporter-prometheus",

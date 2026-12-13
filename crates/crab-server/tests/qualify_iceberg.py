@@ -5,10 +5,12 @@ import hashlib
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -104,13 +106,9 @@ def large_objects(location):
 def spark_gate(root):
     from pyspark.sql import SparkSession
 
-    options = {
-        "type": "rest", "uri": f"{SERVER}/api/iceberg", "warehouse": WAREHOUSE + "dev",
-        "rest.auth.type": "sigv4", "rest.auth.sigv4.delegate-auth-type": "none",
-        "rest.signing-name": "execute-api", "rest.signing-region": "us-east-1",
-        "io-impl": "org.apache.iceberg.aws.s3.S3FileIO",
-        "client.region": "us-east-1", "s3.endpoint": S3, "s3.path-style-access": "true",
-    }
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
+    import iceberg_jobs
+
     builder = (
         SparkSession.builder.master("local[2]").appName("Crab Iceberg qualification")
         .config("spark.ui.enabled", "false")
@@ -120,15 +118,11 @@ def spark_gate(root):
         .config("spark.local.dir", str(root / "spark"))
         .config("spark.sql.warehouse.dir", str(root / "warehouse"))
         .config("spark.jars", os.environ["CRAB_ICEBERG_JARS"])
-        .config("spark.sql.extensions", "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions")
-        .config("spark.sql.catalog.crab", "org.apache.iceberg.spark.SparkCatalog")
         .config("spark.sql.catalog.source", "org.apache.iceberg.spark.SparkCatalog")
         .config("spark.sql.catalog.source.type", "hadoop")
         .config("spark.sql.catalog.source.warehouse", str(root / "source"))
     )
-    for name, value in options.items():
-        builder = builder.config(f"spark.sql.catalog.crab.{name}", value)
-    spark = builder.getOrCreate()
+    spark = iceberg_jobs.configure(builder, SERVER, WAREHOUSE + "dev", S3).getOrCreate()
     spark.sparkContext.setLogLevel("ERROR")
     try:
         assert spark.sql("SELECT count(*) FROM crab.qualification.events").first()[0] == 4
@@ -167,13 +161,250 @@ def spark_gate(root):
         assert spark.sql(f"SELECT count(*) FROM {compacted} VERSION AS OF {before}").first()[0] == 4
         assert_ids(catalog("dev").load_table("qualification.compacted"), range(4))
         print("Spark compacted four Iceberg data files and preserved the pre-compaction snapshot", flush=True)
+        spark_equality_upgrade(spark, iceberg_jobs)
         spark_v3(spark)
+        spark_partitioned_rewrite(spark, iceberg_jobs)
+        spark_schema_rewrite(spark, iceberg_jobs)
+        spark_scan_planning(spark)
+        spark_spatial_avro(spark)
+        refresh_gate()
     finally:
         spark.stop()
     print("Spark staged create, all v2 DELETE types, time travel, evolution, MERGE and overwrite passed", flush=True)
 
 
+def spark_partitioned_rewrite(spark, jobs):
+    from decimal import Decimal
+
+    table = "crab.qualification.v3_sales"
+    spark.sql(f"""CREATE TABLE {table} (
+        id BIGINT, dept INT, amount DECIMAL(14,2),
+        profile STRUCT<name: STRING,tags: ARRAY<STRING>>, props MAP<STRING,INT>)
+        USING iceberg PARTITIONED BY (dept)
+        TBLPROPERTIES ('format-version'='3','write.delete.mode'='merge-on-read',
+                       'read.data-planning-mode'='distributed','read.delete-planning-mode'='distributed')""")
+    for start in (0, 8):
+        spark.sql(f"""INSERT INTO {table}
+            SELECT id, CAST(id % 2 AS INT), CAST(id + 0.25 AS DECIMAL(14,2)),
+            CASE WHEN id = 1 THEN NULL ELSE named_struct(
+                'name', concat('user', id),
+                'tags', CASE WHEN id = 5 THEN array()
+                             WHEN id = 7 THEN NULL
+                             ELSE array('sale', NULL, concat('item', id)) END) END,
+            map('weight', 2, 'department', CAST(id % 2 AS INT))
+            FROM range({start}, {start+8})""")
+    spark.sql(f"DELETE FROM {table} WHERE id = 3")
+    assert spark.sql(f"SELECT count(*) FROM {table}.files WHERE content = 1").first()[0] > 0
+    before = catalog("dev").load_table("qualification.v3_sales").current_snapshot().snapshot_id
+    columns = "id, dept, amount, profile, props, _row_id, _last_updated_sequence_number"
+
+    def contents(revision):
+        return spark.sql(f"SELECT {columns} FROM {table} {revision} ORDER BY id").collect()
+
+    original = contents("")
+    assert [row.id for row in original] == [i for i in range(16) if i != 3]
+    profiles = {row.id: row.profile for row in original}
+    assert profiles[1] is None and profiles[5].tags == [] and profiles[7].tags is None
+    assert profiles[2].tags == ["sale", None, "item2"]
+    result = jobs.compact(spark, "qualification.v3_sales", 64, ["id"], rewrite_all=True)
+    assert result.rewritten_data_files_count >= 4 and result.added_data_files_count >= 2
+    assert contents("") == original == contents(f"VERSION AS OF {before}")
+    assert spark.sql(f"SELECT count(*) FROM {table}.files WHERE content = 1").first()[0] == 0
+    query = spark.sql(f"""SELECT s.dept, sum(s.amount * s.props['weight']) AS subtotal
+        FROM {table} s JOIN crab.qualification.events e ON e.id = s.id
+        WHERE s.dept = 0 AND s.profile.tags[0] = 'sale' GROUP BY s.dept""")
+    assert query.collect() == [(0, Decimal("5.00"))]
+    print("Spark v3 partitioned sorted rewrite, lineage, nested decimal join and aggregate passed", flush=True)
+
+
+def spark_schema_rewrite(spark, jobs):
+    from decimal import Decimal
+
+    identifier = "qualification.v3_evolution"
+    table = f"crab.{identifier}"
+    spark.sql(f"""CREATE TABLE {table} (id INT, score FLOAT, amount DECIMAL(9,2), old_name STRING)
+        USING iceberg TBLPROPERTIES ('format-version'='3', 'write.format.default'='avro')""")
+    for values in ["(1, 1.25, -12.34, 'first')", "(2, NULL, 0.00, NULL)"]:
+        spark.sql(f"INSERT INTO {table} VALUES {values}")
+
+    def formats():
+        return {r.file_format for r in spark.sql(f"SELECT file_format FROM {table}.files").collect()}
+
+    assert formats() == {"AVRO"}
+    before = catalog("dev").load_table(identifier).current_snapshot().snapshot_id
+    spark.sql(f"ALTER TABLE {table} RENAME COLUMN old_name TO label")
+    spark.sql(f"ALTER TABLE {table} ALTER COLUMN id TYPE BIGINT")
+    spark.sql(f"ALTER TABLE {table} ALTER COLUMN score TYPE DOUBLE")
+    spark.sql(f"ALTER TABLE {table} ALTER COLUMN amount TYPE DECIMAL(14,2)")
+    loaded = catalog("dev").load_table(identifier)
+    schema = loaded.schema().model_dump(mode="json", by_alias=True)
+    schema["schema-id"] += 1
+    schema["fields"].insert(1, {
+        "id": loaded.metadata.last_column_id + 1, "name": "origin", "type": "string",
+        "required": False, "initial-default": "historic", "write-default": "new",
+    })
+    updated = catalog_http("namespaces/qualification/tables/v3_evolution", {"updates": [
+        {"action": "add-schema", "schema": schema},
+        {"action": "set-current-schema", "schema-id": -1},
+        {"action": "set-properties", "updates": {"write.format.default": "parquet"}},
+    ]})
+    assert updated.ok, updated.text
+    spark.catalog.refreshTable(table)
+    query = f"SELECT id, origin, score, amount, label, _row_id, _last_updated_sequence_number FROM {table} ORDER BY id"
+    original = spark.sql(query).collect()
+    assert [tuple(row[:5]) for row in original] == [
+        (1, "historic", 1.25, Decimal("-12.34"), "first"),
+        (2, "historic", None, Decimal("0.00"), None),
+    ]
+    assert all(row[5] is not None and row[6] is not None for row in original)
+    result = jobs.compact(spark, identifier, 64, ["id"], rewrite_all=True)
+    assert result.rewritten_data_files_count == 2 and formats() == {"PARQUET"}
+    assert spark.sql(query).collect() == original
+    assert [row.id for row in spark.sql(f"SELECT id FROM {table} VERSION AS OF {before} ORDER BY id").collect()] == [1, 2]
+    print("Spark Avro to Parquet rewrite with promotions, rename, defaults, nulls and lineage passed", flush=True)
+
+
+def spark_scan_planning(spark):
+    table = "crab.qualification.v3_partitions"
+    # Exceed the small-table HEAD budget and republish the same manifest.
+    spark.sql(f"""CREATE TABLE {table} USING iceberg PARTITIONED BY (dept)
+        TBLPROPERTIES ('format-version'='3', 'read.data-planning-mode'='distributed')
+        AS SELECT id, CAST(id AS INT) AS dept FROM range(34)""")
+    spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('qualification'='validated')")
+    iceberg = spark._jvm.org.apache.iceberg
+    source = iceberg.spark.Spark3Util.loadIcebergTable(spark._jsparkSession, table)
+    snapshot = source.currentSnapshot().snapshotId()
+    scan = source.newScan().useSnapshot(snapshot)
+
+    def planned_files(plan):
+        tasks = plan.planFiles()
+        try:
+            iterator = tasks.iterator()
+            files = set()
+            while iterator.hasNext():
+                files.add(iterator.next().file().location())
+            return files
+        finally:
+            tasks.close()
+
+    selected = planned_files(scan.filter(iceberg.expressions.Expressions.equal("dept", 17)))
+    full = planned_files(scan)
+    assert len(full) == 34 and len(selected) == 1 and selected < full
+    rows = spark.sql(f"SELECT id, _file FROM {table} VERSION AS OF {snapshot} WHERE dept = 17")
+    assert [tuple(row) for row in rows.collect()] == [(17, next(iter(selected)))]
+    print("Spark pinned partition scan selected one of 34 files", flush=True)
+
+
+def spark_spatial_avro(spark):
+    # The pinned Spark SQL planner and Java generic writer do not support
+    # spatial types. Use the spec's WKB encoding and Iceberg Java's file API.
+    fields = (("shape", "geometry"), ("point", "geography"))
+    created = catalog_http("namespaces/qualification/tables", {
+        "name": "v3_spatial", "properties": {"format-version": "3"},
+        "schema": {"type": "struct", "schema-id": 0, "fields": [
+            {"id": i, "name": name, "type": kind, "required": False}
+            for i, (name, kind) in enumerate(fields, 1)
+        ]},
+    })
+    created.raise_for_status()
+    iceberg = spark._jvm.org.apache.iceberg
+    catalog = spark._jsparkSession.sessionState().catalogManager().catalog("crab").icebergCatalog()
+    table = catalog.loadTable(iceberg.catalog.TableIdentifier.parse("qualification.v3_spatial"))
+    avro = spark._jvm.org.apache.avro
+    buffer = spark._jvm.java.nio.ByteBuffer
+    points = {"shape": struct.pack("<BIdd", 1, 1, 12.125, 48.5),
+              "point": struct.pack("<BIdd", 1, 1, -123.10, 49.25)}
+    schema = avro.Schema.Parser().parse(json.dumps({
+        "type": "record", "name": "spatial", "fields": [
+            {"name": name, "field-id": table.schema().findField(name).fieldId(),
+             "type": ["null", "bytes"], "default": None} for name in points
+        ],
+    }))
+    row = avro.generic.GenericData.Record(schema)
+    for name, point in points.items():
+        row.put(name, buffer.wrap(point))
+    output = table.io().newOutputFile(table.locationProvider().newDataLocation("points.avro"))
+    writer = avro.file.DataFileWriter(avro.generic.GenericDatumWriter(schema))
+    writer.create(schema, output.create())
+    try:
+        writer.append(row)
+    finally:
+        writer.close()
+    data = (iceberg.DataFiles.builder(table.spec()).withInputFile(output.toInputFile())
+            .withFormat("avro").withRecordCount(1).build())
+    table.newAppend().appendFile(data).commit()
+    table.refresh()
+    tasks = table.newScan().planFiles()
+    try:
+        iterator = tasks.iterator()
+        path = iterator.next().file().location()
+        assert not iterator.hasNext()
+    finally:
+        tasks.close()
+    stream = table.io().newInputFile(path).newStream()
+    reader = avro.file.DataFileStream(stream, avro.generic.GenericDatumReader())
+    try:
+        row = reader.next()
+        for name, point in points.items():
+            assert row.get(name).equals(buffer.wrap(point))
+        assert not reader.hasNext()
+    finally:
+        reader.close()
+    print("Iceberg Java scan and Avro geometry and geography WKB round trip passed", flush=True)
+
+
+def spark_v3_changes(spark):
+    table = "crab.qualification.v3_changes"
+    spark.sql(f"CREATE TABLE {table} USING iceberg TBLPROPERTIES "
+              "('format-version'='3','write.delete.mode'='merge-on-read','write.merge.mode'='merge-on-read') "
+              "AS SELECT /*+ COALESCE(1) */ id, 'original' AS label FROM range(8)")
+
+    def lineage():
+        rows = spark.sql(f"SELECT id, _row_id, _last_updated_sequence_number FROM {table}").collect()
+        assert all(row[1] is not None and row[2] is not None for row in rows)
+        assert len({row[1] for row in rows}) == len(rows)
+        return {row[0]: (row[1], row[2]) for row in rows}
+
+    initial = lineage()
+    assert set(initial) == set(range(8))
+    spark.sql(f"DELETE FROM {table} WHERE id = 1")
+    before = catalog("dev").load_table("qualification.v3_changes").current_snapshot().snapshot_id
+    spark.sql(f"DELETE FROM {table} WHERE id = 2")
+    vectors = spark.sql(f"SELECT file_format, record_count FROM {table}.files WHERE content = 1").collect()
+    assert [tuple(row) for row in vectors] == [("PUFFIN", 2)]
+    assert spark.sql(f"SELECT id FROM {table} VERSION AS OF {before} WHERE id IN (1, 2)").collect() == [(2,)]
+    spark.sql(f"MERGE INTO {table} t USING (SELECT 3L AS id, 'updated' AS label UNION ALL "
+              "SELECT 8L, 'new') s ON t.id=s.id WHEN MATCHED THEN UPDATE SET * "
+              "WHEN NOT MATCHED THEN INSERT *")
+    after = lineage()
+    assert set(after) == {0, 3, 4, 5, 6, 7, 8}
+    assert all(after[key] == initial[key] for key in (0, 4, 5, 6, 7))
+    assert after[3][0] == initial[3][0] and after[3][1] > initial[3][1]
+    assert after[8][0] not in {row_id for row_id, _ in initial.values()}
+    print("Spark v3 replacement vectors, historical deletes and MERGE lineage passed", flush=True)
+
+    # Keep the same physical file across the upgrade. Its first vector must
+    # incorporate the position already deleted by the v2 writer.
+    table = "crab.qualification.upgraded_deletes"
+    spark.sql(f"CREATE TABLE {table} USING iceberg TBLPROPERTIES "
+              "('format-version'='2','write.delete.mode'='merge-on-read') "
+              "AS SELECT /*+ COALESCE(1) */ id FROM range(4)")
+    spark.sql(f"DELETE FROM {table} WHERE id = 1")
+    before = catalog("dev").load_table("qualification.upgraded_deletes").current_snapshot().snapshot_id
+    assert spark.sql(f"SELECT file_format FROM {table}.files WHERE content = 1").collect() == [("PARQUET",)]
+    spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('format-version'='3')")
+    spark.sql(f"DELETE FROM {table} WHERE id = 2")
+    vectors = spark.sql(f"SELECT file_format, record_count FROM {table}.files WHERE content = 1").collect()
+    assert [tuple(row) for row in vectors] == [("PUFFIN", 2)]
+    assert spark.sql(f"SELECT id FROM {table} ORDER BY id").collect() == [(0,), (3,)]
+    assert spark.sql(f"SELECT id FROM {table} VERSION AS OF {before} ORDER BY id").collect() == [
+        (0,), (2,), (3,),
+    ]
+    print("Spark upgraded a v2 position delete into a v3 vector and retained the v2 rows", flush=True)
+
+
 def spark_v3(spark):
+    spark_v3_changes(spark)
     spark.sql("CREATE NAMESPACE source.qualification")
     spark.sql("CREATE TABLE source.qualification.events USING iceberg "
               "TBLPROPERTIES ('format-version'='2') AS SELECT id FROM range(4)")
@@ -210,7 +441,7 @@ def spark_v3(spark):
         "id": loaded.metadata.last_column_id + 1, "name": "event", "type": "string",
         "required": False, "initial-default": "previous", "write-default": "new",
     })
-    updated = commit_http("namespaces/qualification/tables/v3_events", {"updates": [
+    updated = catalog_http("namespaces/qualification/tables/v3_events", {"updates": [
         {"action": "add-schema", "schema": schema},
         {"action": "set-current-schema", "schema-id": -1},
     ]})
@@ -221,7 +452,7 @@ def spark_v3(spark):
     ]
     assert updated.json()["metadata"]["schemas"][-1]["fields"][-1]["write-default"] == "new"
     route = "namespaces/qualification/tables/v3_events"
-    wrapped = commit_http(route, {"updates": [{
+    wrapped = catalog_http(route, {"updates": [{
         "action": "add-encryption-key",
         "encryption-key": {"key-id": "qualification-key", "encrypted-key-metadata": "Zml4dHVyZQ=="},
     }]})
@@ -232,12 +463,12 @@ def spark_v3(spark):
     assert metadata.encryptionKeys().get(0).keyId() == "qualification-key"
     spark.catalog.refreshTable(table)
     assert spark.sql(f"SELECT count(*) FROM {table}").first()[0] == 5
-    removed = commit_http(route, {"updates": [{
+    removed = catalog_http(route, {"updates": [{
         "action": "remove-encryption-key", "key-id": "qualification-key",
     }]})
     assert removed.ok and not removed.json()["metadata"].get("encryption-keys"), removed.text
     types = ("timestamp_ns", "timestamptz_ns", "unknown", "geometry", "geography")
-    created = commit_http("namespaces/qualification/tables", {
+    created = catalog_http("namespaces/qualification/tables", {
         "name": "v3_types", "properties": {"format-version": "3"},
         "schema": {"type": "struct", "schema-id": 0, "fields": [
             {"id": index, "name": f"field_{index}", "type": data_type, "required": False}
@@ -269,7 +500,34 @@ def spark_v3(spark):
           flush=True)
 
 
-def equality_fixture(tables):
+def spark_equality_upgrade(spark, jobs):
+    tables = catalog("dev")
+    name = "upgraded_equality"
+    equality_fixture(tables, name)
+    identifier = f"qualification.{name}"
+    table = f"crab.{identifier}"
+    before = tables.load_table(identifier).current_snapshot().snapshot_id
+    spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES "
+              "('format-version'='3', 'write.delete.mode'='merge-on-read')")
+    # The v2 predicate deletes the old 1. A newer file with the same key
+    # must survive, even when a vector deletes a different row in the old file.
+    spark.sql(f"INSERT INTO {table} VALUES (1)")
+    spark.sql(f"DELETE FROM {table} WHERE id = 2")
+    assert {row.content for row in spark.sql(f"SELECT content FROM {table}.files").collect()} == {0, 1, 2}
+    query = f"SELECT id, _row_id, _last_updated_sequence_number FROM {table} ORDER BY id"
+    original = spark.sql(query).collect()
+    assert [row.id for row in original] == [0, 1, 3]
+    assert len({row[1] for row in original}) == 3
+    rewritten = jobs.compact(spark, identifier, 64, ["id"], rewrite_all=True)
+    assert rewritten.rewritten_data_files_count == 2
+    assert spark.sql(query).collect() == original
+    assert spark.sql(f"SELECT id FROM {table} VERSION AS OF {before} ORDER BY id").collect() == [
+        (0,), (2,), (3,),
+    ]
+    print("Spark equality upgrade, newer matching insert, vector, sorted rewrite and time travel passed", flush=True)
+
+
+def equality_fixture(tables, name="equality"):
     import pyarrow.parquet as pq
     from pyiceberg.manifest import (
         DataFile, DataFileContent, FileFormat, ManifestContent, ManifestEntry, ManifestEntryStatus,
@@ -298,7 +556,7 @@ def equality_fixture(tables):
             data_file = data.model_copy(update={"field_type": StructType(*fields)})
             return Schema(*(data_file if field == data else field for field in schema.fields))
 
-    table = tables.create_table("qualification.equality", schema=SCHEMA)
+    table = tables.create_table(f"qualification.{name}", schema=SCHEMA)
     table.append(rows(0, 1, 2, 3))
     previous = table.current_snapshot()
     sequence = previous.sequence_number + 1
@@ -324,7 +582,7 @@ def equality_fixture(tables):
     listing = f"{location}/metadata/equality-snapshot.avro"
     with write_manifest_list(2, table.io.new_output(listing), snapshot, previous.snapshot_id, sequence, "null") as manifest_list:
         manifest_list.add_manifests([*previous.manifests(table.io), writer.to_manifest_file()])
-    route = "namespaces/qualification/tables/equality"
+    route = f"namespaces/qualification/tables/{name}"
     commit = {
         "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": previous.snapshot_id}],
         "updates": [
@@ -336,15 +594,15 @@ def equality_fixture(tables):
             {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": snapshot},
         ],
     }
-    missing = commit_http(route, commit)
+    missing = catalog_http(route, commit)
     assert missing.status_code == 400 and delete_path in missing.text, missing.text
-    assert tables.load_table("qualification.equality").current_snapshot().snapshot_id == previous.snapshot_id
+    assert tables.load_table(f"qualification.{name}").current_snapshot().snapshot_id == previous.snapshot_id
     with table.io.new_output(delete_path).create() as file:
         file.write(delete)
-    commit_http(route, commit).raise_for_status()
+    catalog_http(route, commit).raise_for_status()
 
     statistics_path = f"{location}/metadata/missing.puffin"
-    missing = commit_http(route, {"requirements": [], "updates": [{
+    missing = catalog_http(route, {"requirements": [], "updates": [{
         "action": "set-statistics", "statistics": {"snapshot-id": snapshot,
             "statistics-path": statistics_path, "file-size-in-bytes": 64,
             "file-footer-size-in-bytes": 32, "blob-metadata": []},
@@ -352,7 +610,7 @@ def equality_fixture(tables):
     assert missing.status_code == 400 and statistics_path in missing.text, missing.text
 
 
-def commit_http(path, payload):
+def catalog_http(path, payload=None):
     from botocore.auth import SigV4Auth
     from botocore.awsrequest import AWSRequest
     from botocore.credentials import Credentials
@@ -364,8 +622,40 @@ def commit_http(path, payload):
     config = signed("GET", f"{SERVER}/api/iceberg/v1/config?warehouse=team%2Fprivate%2Fdev")
     config.raise_for_status()
     prefix = config.json()["overrides"]["prefix"]
-    response = signed("POST", f"{SERVER}/api/iceberg/v1/{prefix}/{path}", json.dumps(payload).encode())
-    return response
+    url = f"{SERVER}/api/iceberg/v1/{prefix}/{path}"
+    if payload is None:
+        return signed("GET", url)
+    return signed("POST", url, json.dumps(payload).encode())
+
+
+def refresh_gate():
+    identifier = "qualification.v3_sales"
+    table = catalog("dev").load_table(identifier)
+    own = urlsplit(table.metadata_location)
+    other = urlsplit(catalog("dev").load_table("qualification.v3_events").metadata_location)
+    previous = None
+    for _ in range(2):
+        response = catalog_http("namespaces/qualification/tables/v3_sales/credentials")
+        response.raise_for_status()
+        assert "no-store" in response.headers["Cache-Control"]
+        grant, = response.json()["storage-credentials"]
+        assert grant["prefix"] == table.location().rstrip("/") + "/"
+        config = grant["config"]
+        assert time.time() < int(config["s3.session-token-expires-at-ms"]) / 1000 <= time.time() + 901
+        assert previous != config["s3.access-key-id"]
+        previous = config["s3.access-key-id"]
+        with closing(boto3.client("s3", endpoint_url=S3, region_name="us-east-1",
+                          aws_access_key_id=previous, aws_secret_access_key=config["s3.secret-access-key"],
+                          aws_session_token=config["s3.session-token"],
+                          config=Config(s3={"addressing_style": "path"}))) as client:
+            assert client.head_object(Bucket=own.netloc, Key=own.path.lstrip("/"))["ContentLength"] > 0
+            try:
+                client.head_object(Bucket=other.netloc, Key=other.path.lstrip("/"))
+            except ClientError as error:
+                assert error.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+            else:
+                raise AssertionError("A refreshed table credential could read another table")
+    print("Table credential renewal and table scope passed", flush=True)
 
 
 def transaction_gate(tables):
@@ -382,10 +672,10 @@ def transaction_gate(tables):
     left = change("first_tx", first.metadata.table_uuid)
     right = change("second_tx", first.metadata.table_uuid)
     route = "transactions/commit"
-    assert commit_http(route, {"table-changes": [left, right]}).status_code == 409
+    assert catalog_http(route, {"table-changes": [left, right]}).status_code == 409
     assert "qualification" not in tables.load_table("qualification.first_tx").properties
     right = change("second_tx", second.metadata.table_uuid)
-    commit_http(route, {"table-changes": [left, right]}).raise_for_status()
+    catalog_http(route, {"table-changes": [left, right]}).raise_for_status()
     for identifier in ("qualification.first_tx", "qualification.second_tx"):
         assert tables.load_table(identifier).properties["qualification"] == "published"
     print("Two-table transaction publishes all changes or none", flush=True)
@@ -406,9 +696,19 @@ def duckdb_gate():
         assert db.execute("SELECT id FROM crab.qualification.events ORDER BY id").fetchall() == [
             (0,), (1,), (2,), (3,),
         ]
+        assert db.execute("SELECT id FROM crab.qualification.upgraded_deletes ORDER BY id").fetchall() == [
+            (0,), (3,),
+        ]
+        assert db.execute("SELECT id, label FROM crab.qualification.v3_changes ORDER BY id").fetchall() == [
+            (0, "original"), (3, "updated"), (4, "original"), (5, "original"),
+            (6, "original"), (7, "original"), (8, "new"),
+        ]
         assert db.execute("SELECT id, event FROM crab.qualification.v3_events ORDER BY id").fetchall() == [
             (id, "previous") for id in (0, 2, 3, 4, 5)
         ]
+        assert db.execute("""
+            SELECT id FROM crab.qualification.v3_sales ORDER BY id
+        """).fetchall() == [(i,) for i in range(16) if i != 3]
         db.execute("""
             CREATE TABLE crab.qualification.duckdb_v3_writes WITH ('format-version' = 3) AS
             SELECT TIMESTAMP_NS '2026-05-20 12:00:00.123456789' AS recorded
@@ -529,7 +829,7 @@ def main():
     first = table.current_snapshot().snapshot_id
     stale = tables.load_table("qualification.events")
     table.append(rows(2))
-    refused = commit_http("namespaces/qualification/tables/events", {
+    refused = catalog_http("namespaces/qualification/tables/events", {
         "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": first}],
         "updates": [{"action": "set-properties", "updates": {"stale": "must not publish"}}],
     })

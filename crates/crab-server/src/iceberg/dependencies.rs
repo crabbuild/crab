@@ -1,12 +1,26 @@
-use std::collections::{BTreeMap, BTreeSet};
+mod deletes;
+mod equality;
+mod lineage;
+mod physical;
+mod puffin;
+mod scalar;
+mod source;
 
-use apache_avro::types::Value;
+use std::collections::BTreeMap;
+
+use apache_avro::{Schema, types::Value};
 use bytes::Bytes;
 use crab_metadata::iceberg_avro::{self, ParseResult};
 use crab_storage::{StorageError, Store, StoreLayout};
 use futures_util::{StreamExt, TryStreamExt, stream};
+use serde::{Deserialize, Serialize};
 
-use super::{CatalogError, metadata::TableMetadata, tree};
+use super::{
+    CatalogError,
+    manifest_cache::{self, Index},
+    metadata::TableMetadata,
+    tree,
+};
 use uuid::Uuid;
 
 const MAX_AVRO_BYTES: u64 = 32 * 1024 * 1024;
@@ -18,77 +32,280 @@ const HEAD_CONCURRENCY: usize = 16;
 
 type Files = BTreeMap<String, u64>;
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct References {
     files: Files,
-    data_files: BTreeSet<String>,
-    vector_targets: BTreeSet<String>,
+    claims: BTreeMap<String, physical::Claim>,
     preview_blocked: bool,
-    preview_manifests: BTreeMap<String, Manifest>,
-    preview_data: BTreeMap<String, DataFile>,
-    preview_vectors: BTreeMap<String, (DataFile, Vector)>,
+    manifests: BTreeMap<String, Manifest>,
+    records: BTreeMap<String, DataFile>,
+    vectors: BTreeMap<String, (DataFile, Vector)>,
+    inherited_rows: i64,
+    partition_fields: Option<BTreeMap<String, i32>>,
+}
+
+struct VerifiedManifest {
+    descriptor: Manifest,
+    references: References,
+}
+
+// Resolve delete applicability inside each snapshot before checking
+// whether its replacement vectors preserve the parent's deleted rows.
+fn check_snapshot<'a>(
+    snapshot: &super::metadata::Snapshot,
+    paths: &BTreeMap<String, Manifest>,
+    index: &'a BTreeMap<String, VerifiedManifest>,
+    upper: i64,
+) -> Result<BTreeMap<String, lineage::File<'a>>, CatalogError> {
+    let mut files = BTreeMap::new();
+    let mut vectors = BTreeMap::new();
+    let mut ranges = Vec::new();
+    for (path, descriptor) in paths {
+        let Some(manifest) = index.get(path) else {
+            return Err(invalid(path, "Unverified Iceberg manifest"));
+        };
+        let entries = &manifest.references;
+        if descriptor.sequence > snapshot.sequence_number {
+            return Err(invalid(path, "Manifest sequence exceeds snapshot sequence"));
+        }
+        if descriptor.first_row.is_some_and(|start| {
+            descriptor.content != 0
+                || start > upper
+                || (descriptor.sequence == snapshot.sequence_number
+                    && snapshot.first_row_id.is_some_and(|first| start < first))
+        }) {
+            return Err(invalid(path, "Invalid manifest first row ID"));
+        }
+        for (location, &claim) in &entries.claims {
+            let mut first = None;
+            let record = entries
+                .records
+                .get(location)
+                .ok_or_else(|| invalid(location, "Missing Iceberg file declaration"))?;
+            if claim.content == 0 && snapshot.first_row_id.is_some() && record.rows > 0 {
+                let start = match record.start {
+                    Start::Explicit(base) => base,
+                    Start::Inherited(offset) => descriptor
+                        .first_row
+                        .ok_or_else(|| invalid(path, "Data manifest is missing its first row ID"))?
+                        .checked_add(offset)
+                        .ok_or_else(|| invalid(path, "Invalid manifest row allocation"))?,
+                };
+                let end = start
+                    .checked_add(record.rows as i64)
+                    .filter(|end| *end <= upper)
+                    .ok_or_else(|| {
+                        invalid(location, "Data file exceeds snapshot row allocation")
+                    })?;
+                ranges.push((start, end));
+                first = Some(start as u64);
+            }
+            let input = lineage::File {
+                record,
+                claim,
+                first,
+                vector: None,
+            };
+            if files.insert(location.clone(), input).is_some() {
+                return Err(invalid(location, "Repeated Iceberg file in snapshot"));
+            }
+        }
+        for (target, pair) in &entries.vectors {
+            if vectors.insert(target, pair).is_some() {
+                return Err(invalid(
+                    path,
+                    "Multiple deletion vectors target one file in the same snapshot",
+                ));
+            }
+        }
+    }
+    ranges.sort_unstable();
+    if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err(CatalogError::BadRequest(
+            "Overlapping Iceberg row IDs".into(),
+        ));
+    }
+    let mut blobs = Vec::new();
+    for (target, (delete, vector)) in vectors {
+        let Some(file) = files.get_mut(target).filter(|f| f.claim.content == 0) else {
+            return Err(invalid(
+                target,
+                "A deletion vector targets a file outside its snapshot",
+            ));
+        };
+        applicable(file.record, delete, vector)?;
+        blobs.push((&vector.location, vector.range.start, vector.range.end));
+        file.vector = Some(vector.clone());
+    }
+    // A Puffin file can hold many independent blobs, each for one target.
+    blobs.sort_unstable();
+    for pair in blobs.windows(2) {
+        if pair[0].0 == pair[1].0 && pair[0].2 > pair[1].1 {
+            return Err(invalid(pair[0].0, "Overlapping deletion vector ranges"));
+        }
+    }
+    Ok(files)
+}
+
+fn applicable(file: &DataFile, delete: &DataFile, vector: &Vector) -> Result<(), CatalogError> {
+    if delete.sequence < file.sequence
+        || delete.partition != file.partition
+        || vector.cardinality > file.rows
+    {
+        return Err(invalid(
+            &vector.location,
+            "Invalid deletion vector partition, sequence or cardinality",
+        ));
+    }
+    Ok(())
+}
+
+fn check_partition(
+    path: &str,
+    descriptor: Manifest,
+    references: &References,
+    specs: &BTreeMap<i32, std::collections::BTreeSet<i32>>,
+) -> Result<(), CatalogError> {
+    let expected = specs
+        .get(&descriptor.spec_id)
+        .ok_or_else(|| invalid(path, "Unknown Iceberg partition spec ID"))?;
+    if let Some(fields) = &references.partition_fields
+        && (fields.len() != expected.len() || fields.values().any(|id| !expected.contains(id)))
+    {
+        return Err(invalid(
+            path,
+            "Partition field IDs disagree with Iceberg spec",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) async fn verify(
     repository: Uuid,
     layout: &StoreLayout<Store>,
     metadata: &TableMetadata,
+    cache: Option<&std::path::Path>,
 ) -> Result<(), CatalogError> {
     let root = tree::table_location(repository, metadata.table_uuid);
-    let mut manifests = Files::new();
-    let mut lists = BTreeSet::new();
-    for snapshot in &metadata.snapshots {
-        if lists.insert(&snapshot.manifest_list) {
-            let content = read(
-                repository,
-                layout,
-                &root,
-                &snapshot.manifest_list,
-                None,
-                MAX_AVRO_BYTES,
+    let cache = Index::open(cache).await;
+    let mut index = BTreeMap::<String, VerifiedManifest>::new();
+    let mut verified =
+        lineage::Verifier::new(&metadata.schemas, &metadata.partition_specs, cache.clone());
+    let mut remaining = MAX_REFERENCES;
+    let mut files = Files::new();
+    let vectors = metadata.format_version == 3;
+    let specs = vectors.then(|| metadata.partition_ids()).transpose()?;
+    let first_lineage = metadata
+        .snapshots
+        .iter()
+        .filter(|snapshot| snapshot.first_row_id.is_some())
+        .map(|snapshot| snapshot.sequence_number)
+        .min();
+    let mut snapshots: Vec<_> = metadata.snapshots.iter().collect();
+    let mut history = if vectors {
+        deletes::History::new(&snapshots)?
+    } else {
+        deletes::History::default()
+    };
+    if vectors {
+        snapshots.sort_by_key(|snapshot| snapshot.sequence_number);
+    }
+    for snapshot in snapshots {
+        let location = &snapshot.manifest_list;
+        let paths = indexed(
+            layout.store(),
+            key(repository, layout, &root, location)?,
+            location,
+            Record::Manifest { preview: false },
+            &cache,
+        )
+        .await?
+        .manifests;
+        for (path, &descriptor) in &paths {
+            if let Some(previous) = index.get(path) {
+                // An upgraded table assigns row IDs to reused v2 manifests in
+                // the new list. Their Avro entries and inherited sequences stay fixed.
+                if previous.descriptor
+                    != (Manifest {
+                        first_row: previous.descriptor.first_row,
+                        ..descriptor
+                    })
+                {
+                    return Err(invalid(path, "Conflicting Iceberg manifest descriptors"));
+                }
+                continue;
+            }
+            if index.len() >= MAX_REFERENCES {
+                return Err(CatalogError::BadRequest(
+                    "Too many Iceberg manifests in one table".into(),
+                ));
+            }
+            let mut references = indexed(
+                layout.store(),
+                key(repository, layout, &root, path)?,
+                path,
+                Record::File {
+                    vectors,
+                    manifest: descriptor,
+                    preview: false,
+                },
+                &cache,
             )
             .await?;
-            for (path, size) in records(content, Record::Manifest { preview: false })
-                .await?
-                .files
-            {
-                insert(&mut manifests, path, size)?;
+            // A cached manifest can be reused under different table metadata.
+            // Resolve its field IDs against this table even on a cache hit.
+            if let Some(specs) = &specs {
+                check_partition(path, descriptor, &references, specs)?;
             }
+            // Rewritten v2 manifests may carry old position deletes. Only
+            // the file sequence identifies when the physical file was added.
+            if let Some(first) = first_lineage
+                && let Some((location, _)) = references
+                    .claims
+                    .iter()
+                    .find(|(_, claim)| claim.content == 1 && claim.file_sequence >= first)
+            {
+                return Err(invalid(
+                    location,
+                    "New v3 position deletes require deletion vectors",
+                ));
+            }
+            // Multiple manifests can name the same paths. Bound the retained
+            // summaries as well as the unique object inventory.
+            remaining = remaining
+                .checked_sub(references.claims.len() + references.vectors.len())
+                .ok_or_else(|| invalid(path, "Too many live Iceberg manifest entries"))?;
+            for (location, length) in std::mem::take(&mut references.files) {
+                insert(&mut files, location, length)?;
+            }
+            index.insert(
+                path.clone(),
+                VerifiedManifest {
+                    descriptor,
+                    references,
+                },
+            );
+        }
+        if vectors {
+            let next = metadata
+                .next_row_id
+                .ok_or_else(|| invalid(&snapshot.manifest_list, "Missing row allocation"))?;
+            let upper = match snapshot.first_row_id {
+                Some(first) => first
+                    .checked_add(snapshot.added_rows.unwrap_or_default())
+                    .ok_or_else(|| invalid(location, "Invalid snapshot row allocation"))?,
+                None => next,
+            };
+            let live = check_snapshot(snapshot, &paths, &index, upper)?;
+            verified
+                .check(repository, layout, &root, &live, upper)
+                .await?;
+            history
+                .observe(snapshot, &live, &verified, &root, layout.store())
+                .await?;
         }
     }
-
-    let mut files = Files::new();
-    let mut data_files = BTreeSet::new();
-    let mut vector_targets = BTreeSet::new();
-    for (path, size) in manifests {
-        let content = read(repository, layout, &root, &path, Some(size), MAX_AVRO_BYTES).await?;
-        let references = records(
-            content,
-            Record::File {
-                vectors: metadata.format_version == 3,
-                preview: None,
-            },
-        )
-        .await?;
-        for (path, size) in references.files {
-            insert(&mut files, path, size)?;
-        }
-        data_files.extend(references.data_files);
-        vector_targets.extend(references.vector_targets);
-        if vector_targets.len() > MAX_REFERENCES {
-            return Err(CatalogError::BadRequest(
-                "Too many deletion vector targets in one table".into(),
-            ));
-        }
-    }
-    for target in vector_targets {
-        if !data_files.contains(&target) {
-            return Err(invalid(
-                &target,
-                "Deletion vector target is missing from the table manifests",
-            ));
-        }
-    }
+    drop(index);
     for statistics in metadata
         .statistics
         .iter()
@@ -108,57 +325,160 @@ pub(super) async fn verify(
         insert(&mut files, path.to_owned(), size)?;
     }
 
-    stream::iter(files)
-        .map(|(location, size)| {
-            let root = &root;
-            async move {
-                let path = key(repository, layout, root, &location)?;
-                let stored = layout
-                    .store()
-                    .head(&path)
-                    .await
-                    .map_err(|e| load_error(&location, e))?;
-                if stored.size != size {
-                    return Err(invalid(
-                        &location,
-                        "Object size differs from Iceberg metadata",
-                    ));
-                }
-                Ok(())
+    // Full reads and version-bound range responses prove the object size.
+    // Keep the independent inventory check for other partial reads.
+    files.retain(|location, _| !verified.size_checked(location));
+    inventory(repository, layout, metadata, &root, files).await
+}
+
+async fn inventory(
+    repository: Uuid,
+    layout: &StoreLayout<Store>,
+    metadata: &TableMetadata,
+    root: &str,
+    files: Files,
+) -> Result<(), CatalogError> {
+    // A fresh listing proves presence after GC or restore. Never substitute
+    // cached manifest results for the current object inventory.
+    if files.len() >= 2 * HEAD_CONCURRENCY {
+        let prefix = layout.table_path(&metadata.table_uuid.to_string());
+        let mut wanted = files
+            .iter()
+            .map(|(location, size)| Ok((key(repository, layout, root, location)?, *size)))
+            .collect::<Result<BTreeMap<_, _>, CatalogError>>()?;
+        let mut inventory = layout.store().list_stream(&prefix);
+        while let Some(object) = inventory.try_next().await.map_err(super::storage_failure)? {
+            if wanted
+                .remove(&object.location)
+                .is_some_and(|size| size != object.size)
+            {
+                return Err(invalid(
+                    object.location.as_ref(),
+                    "Object size differs from Iceberg metadata",
+                ));
             }
+            if wanted.is_empty() {
+                return Ok(());
+            }
+        }
+        return Err(CatalogError::BadRequest(
+            "Missing Iceberg table dependency".into(),
+        ));
+    }
+
+    stream::iter(files)
+        .map(|(location, size)| async move {
+            let path = key(repository, layout, root, &location)?;
+            let stored = layout
+                .store()
+                .head(&path)
+                .await
+                .map_err(|e| load_error(&location, e))?;
+            if stored.size != size {
+                return Err(invalid(
+                    &location,
+                    "Object size differs from Iceberg metadata",
+                ));
+            }
+            Ok(())
         })
         .buffer_unordered(HEAD_CONCURRENCY)
         .try_for_each(|()| async { Ok(()) })
         .await
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Manifest {
+    first_row: Option<i64>,
     size: u64,
     spec_id: i32,
     sequence: i64,
     content: i32,
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Serialize, Deserialize)]
 struct Partition {
     spec_id: i32,
-    values: Option<BTreeMap<String, Value>>,
+    values: BTreeMap<i32, PartitionValue>,
 }
 
+// Preserve logical types and float bits across index restarts. An untagged
+// JSON number would conflate int and long, and lose NaN and signed zero.
+#[derive(PartialEq, Serialize, Deserialize)]
+enum PartitionValue {
+    Null,
+    Boolean(bool),
+    Int(i32),
+    Long(i64),
+    Float(u32),
+    Double(u64),
+    String(String),
+    Bytes(Vec<u8>),
+    Fixed(Vec<u8>),
+    Decimal(apache_avro::Decimal),
+    Uuid(Uuid),
+    Date(i32),
+    Time(i64),
+    Timestamp(i64),
+    TimestampNs(i64),
+    LocalTimestamp(i64),
+    LocalTimestampNs(i64),
+}
+
+impl PartitionValue {
+    fn parse(value: Value) -> ParseResult<Self> {
+        Ok(match value {
+            Value::Union(_, inner) => return Self::parse(*inner),
+            Value::Null => Self::Null,
+            Value::Boolean(v) => Self::Boolean(v),
+            Value::Int(v) => Self::Int(v),
+            Value::Long(v) => Self::Long(v),
+            Value::Float(v) => Self::Float(v.to_bits()),
+            Value::Double(v) => Self::Double(v.to_bits()),
+            Value::String(v) => Self::String(v),
+            Value::Bytes(v) => Self::Bytes(v),
+            Value::Fixed(_, v) => Self::Fixed(v),
+            Value::Decimal(v) => Self::Decimal(v),
+            Value::Uuid(v) => Self::Uuid(v),
+            Value::Date(v) => Self::Date(v),
+            Value::TimeMicros(v) => Self::Time(v),
+            Value::TimestampMicros(v) => Self::Timestamp(v),
+            Value::TimestampNanos(v) => Self::TimestampNs(v),
+            Value::LocalTimestampMicros(v) => Self::LocalTimestamp(v),
+            Value::LocalTimestampNanos(v) => Self::LocalTimestampNs(v),
+            _ => return Err("Invalid Iceberg partition value".into()),
+        })
+    }
+}
+
+// Inheritance follows the order of live records in the Avro stream.
+// Sorting filenames later must not change a file's assigned row IDs.
+#[derive(Serialize, Deserialize)]
+enum Start {
+    Explicit(i64),
+    Inherited(i64),
+}
+
+#[derive(Serialize, Deserialize)]
 struct DataFile {
+    equality_ids: Vec<i32>,
+    target: Option<String>,
+    start: Start,
+    rows: u64,
     size: u64,
     sequence: i64,
-    partition: Partition,
+    partition: std::sync::Arc<Partition>,
 }
 
 pub(super) struct PreviewFile {
-    pub(super) size: u64,
-    pub(super) vector: Option<Vector>,
+    pub(super) bytes: Bytes,
+    pub(super) deleted: roaring::RoaringTreemap,
 }
 
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Vector {
     location: String,
+    file_size: u64,
     range: std::ops::Range<u64>,
     pub(super) cardinality: u64,
 }
@@ -167,36 +487,18 @@ impl Vector {
     pub(super) fn size(&self) -> u64 {
         self.range.end - self.range.start
     }
-
-    pub(super) async fn read(
-        &self,
-        repository: Uuid,
-        layout: &StoreLayout<Store>,
-        root: &str,
-    ) -> Result<Bytes, CatalogError> {
-        let path = key(repository, layout, root, &self.location)?;
-        let bytes = layout
-            .store()
-            .range_get(&path, self.range.clone())
-            .await
-            .map_err(|error| load_error(&self.location, error))?;
-        if bytes.len() as u64 != self.size() {
-            return Err(invalid(
-                &self.location,
-                "Incomplete Iceberg deletion vector range",
-            ));
-        }
-        Ok(bytes)
-    }
 }
 
 pub(super) async fn preview_files(
     repository: Uuid,
     layout: &StoreLayout<Store>,
     root: &str,
-    manifest_list: &str,
-    format_version: u8,
-) -> Result<BTreeMap<String, PreviewFile>, CatalogError> {
+    metadata: &TableMetadata,
+    snapshot: &super::metadata::Snapshot,
+) -> Result<Vec<PreviewFile>, CatalogError> {
+    use super::preview::{MAX_DATA_BYTES, MAX_ROWS, MAX_VECTOR_BYTES, unsupported};
+    let manifest_list = &snapshot.manifest_list;
+    let format_version = metadata.format_version;
     let list = read(
         repository,
         layout,
@@ -219,9 +521,10 @@ pub(super) async fn preview_files(
     if manifests.files.len() > PREVIEW_FILE_LIMIT {
         return Err(limit());
     }
-    let mut files = BTreeMap::new();
-    let mut vectors = BTreeMap::new();
-    for (location, descriptor) in manifests.preview_manifests {
+    let mut index = BTreeMap::new();
+    let specs = metadata.partition_ids()?;
+    let mut count = 0;
+    for (location, &descriptor) in &manifests.manifests {
         let size = descriptor.size;
         if size > PREVIEW_MANIFEST_BYTES || size > PREVIEW_STORED_MANIFEST_BYTES - stored_bytes {
             return Err(super::preview::unsupported(
@@ -233,7 +536,7 @@ pub(super) async fn preview_files(
             repository,
             layout,
             root,
-            &location,
+            location,
             Some(size),
             PREVIEW_MANIFEST_BYTES,
         )
@@ -242,60 +545,63 @@ pub(super) async fn preview_files(
             manifest,
             Record::File {
                 vectors: format_version == 3,
-                preview: Some(descriptor),
+                manifest: descriptor,
+                preview: true,
             },
         )
         .await?;
         if entries.preview_blocked {
-            return Err(super::preview::unsupported(
-                "The snapshot has legacy delete files or data outside the supported Parquet format",
+            return Err(unsupported(
+                "The snapshot uses encrypted files or data outside the supported Parquet format",
             ));
         }
-        for (path, data) in entries.preview_data {
-            if files.insert(path, data).is_some() {
-                return Err(super::preview::unsupported(
-                    "The snapshot references a data file more than once",
-                ));
-            }
-        }
-        for (target, vector) in entries.preview_vectors {
-            if vectors.insert(target, vector).is_some() {
-                return Err(super::preview::unsupported(
-                    "Multiple deletion vectors target one data file",
-                ));
-            }
-        }
-        if files.len() > PREVIEW_FILE_LIMIT || vectors.len() > PREVIEW_FILE_LIMIT {
+        check_partition(location, descriptor, &entries, &specs)?;
+        count += entries.claims.len() + entries.vectors.len();
+        if count > PREVIEW_FILE_LIMIT {
             return Err(limit());
         }
+        index.insert(
+            location.clone(),
+            VerifiedManifest {
+                descriptor,
+                references: entries,
+            },
+        );
     }
-    if vectors.keys().any(|target| !files.contains_key(target)) {
-        return Err(super::preview::unsupported(
-            "A deletion vector targets a file outside the current snapshot",
-        ));
+    let upper = metadata.next_row_id.unwrap_or(i64::MAX);
+    let live = check_snapshot(snapshot, &manifests.manifests, &index, upper)?;
+    let mut bytes = 0;
+    let mut rows = [0, 0];
+    for file in live.values() {
+        let vector_bytes = file.vector.as_ref().map_or(0, Vector::size);
+        if file.claim.size == 0
+            || vector_bytes > MAX_VECTOR_BYTES
+            || file.claim.size.saturating_add(vector_bytes) > MAX_DATA_BYTES - bytes
+        {
+            return Err(unsupported(
+                "The snapshot exceeds the browser scan byte limit",
+            ));
+        }
+        bytes += file.claim.size + vector_bytes;
+        rows[usize::from(file.claim.content != 0)] += file.claim.rows;
+        rows[1] += file.vector.as_ref().map_or(0, |v| v.cardinality);
+        if rows.iter().any(|n| *n > u64::from(MAX_ROWS)) {
+            return Err(unsupported(
+                "The snapshot exceeds the browser data or delete row limit",
+            ));
+        }
     }
-    files
-        .into_iter()
-        .map(|(path, data)| {
-            let vector = if let Some((delete, vector)) = vectors.remove(&path) {
-                if delete.sequence < data.sequence || delete.partition != data.partition {
-                    return Err(super::preview::unsupported(
-                        "A deletion vector does not match the target sequence or partition",
-                    ));
-                }
-                Some(vector)
-            } else {
-                None
-            };
-            Ok((
-                path,
-                PreviewFile {
-                    size: data.size,
-                    vector,
-                },
-            ))
-        })
-        .collect()
+    let mut verified = lineage::Verifier::preview(metadata);
+    verified
+        .check(repository, layout, root, &live, upper)
+        .await
+        .map_err(|e| match e {
+            CatalogError::BadRequest(reason) => {
+                unsupported(&format!("Invalid Iceberg data or delete file: {reason}"))
+            }
+            other => other,
+        })?;
+    deletes::State::new(snapshot, &live, &verified, root)?.preview()
 }
 
 fn insert(files: &mut Files, path: String, size: u64) -> Result<(), CatalogError> {
@@ -317,6 +623,14 @@ fn key(
     root: &str,
     location: &str,
 ) -> Result<object_store::path::Path, CatalogError> {
+    validate_location(root, location)?;
+    let key = tree::storage_key(repository, location)
+        .filter(|key| key.len() <= 1024)
+        .ok_or_else(|| invalid(location, "Invalid Iceberg storage key"))?;
+    Ok(layout.table_path(&key))
+}
+
+fn validate_location(root: &str, location: &str) -> Result<(), CatalogError> {
     let relative = location
         .strip_prefix(root)
         .and_then(|value| value.strip_prefix('/'));
@@ -330,10 +644,7 @@ fn key(
             "Iceberg file is outside the table's storage",
         ));
     }
-    let key = tree::storage_key(repository, location)
-        .filter(|key| key.len() <= 1024)
-        .ok_or_else(|| invalid(location, "Invalid Iceberg storage key"))?;
-    Ok(layout.table_path(&key))
+    Ok(())
 }
 
 pub(super) async fn read(
@@ -380,19 +691,105 @@ fn load_error(location: &str, error: StorageError) -> CatalogError {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize)]
 enum Record {
     Manifest {
         preview: bool,
     },
     File {
         vectors: bool,
-        preview: Option<Manifest>,
+        manifest: Manifest,
+        preview: bool,
     },
 }
 
 async fn records(bytes: Bytes, record: Record) -> Result<References, CatalogError> {
-    tokio::task::spawn_blocking(move || parse_container(&bytes, record))
+    parse(bytes, record, &Index::default(), None).await
+}
+
+#[derive(Serialize, Deserialize)]
+struct Versioned {
+    version: String,
+    size: u64,
+    references: References,
+}
+
+async fn indexed(
+    store: &Store,
+    path: object_store::path::Path,
+    location: &str,
+    record: Record,
+    cache: &Index,
+) -> Result<References, CatalogError> {
+    let expected = match record {
+        Record::Manifest { .. } => None,
+        Record::File { manifest, .. } => Some(manifest.size),
+    };
+    // A path alone can be reused after GC, restore or a provider move.
+    // A fresh HEAD may replace the GET only for a specific transport and
+    // immutable version returned with the bytes that populated the index.
+    let source = store
+        .read_prefix_target_identity(&path)
+        .filter(|_| cache.enabled())
+        .and_then(|target| manifest_cache::key(path.as_ref().as_bytes(), (target, record)).ok());
+    if let Some(key) = source
+        && let Ok(Some(hit)) = cache
+            .run(move |db| manifest_cache::lookup::<Versioned>(db?, &key))
+            .await
+    {
+        let current = store
+            .head(&path)
+            .await
+            .map_err(|e| load_error(location, e))?;
+        if current.version.as_ref() == Some(&hit.version)
+            && current.size == hit.size
+            && expected.is_none_or(|size| size == hit.size)
+        {
+            return Ok(hit.references);
+        }
+    }
+    let (bytes, identity) = store
+        .get_with_etag_bounded(&path, MAX_AVRO_BYTES)
+        .await
+        .map_err(|e| load_error(location, e))?;
+    if expected.is_some_and(|size| size != bytes.len() as u64) {
+        return Err(invalid(
+            location,
+            "Object size differs from Iceberg metadata",
+        ));
+    }
+    let version = identity.version.filter(|v| source::immutable(v));
+    parse(bytes, record, cache, source.zip(version)).await
+}
+
+async fn parse(
+    bytes: Bytes,
+    record: Record,
+    cache: &Index,
+    versioned: Option<([u8; 32], String)>,
+) -> Result<References, CatalogError> {
+    cache
+        .run(move |db| {
+            let Some(db) = db else {
+                return parse_container(&bytes, record);
+            };
+            if let Some((key, version)) = versioned {
+                let entry = Versioned {
+                    version,
+                    size: bytes.len() as u64,
+                    references: parse_container(&bytes, record)?,
+                };
+                manifest_cache::save(db, &key, &entry);
+                return Ok(entry.references);
+            }
+            let key = manifest_cache::key(&bytes, record)?;
+            if let Some(hit) = manifest_cache::lookup(db, &key) {
+                return Ok(hit);
+            }
+            let refs = parse_container(&bytes, record)?;
+            manifest_cache::save(db, &key, &refs);
+            Ok(refs)
+        })
         .await
         .map_err(|error| {
             tracing::error!(?error, "Iceberg manifest reader failed");
@@ -406,18 +803,21 @@ async fn records(bytes: Bytes, record: Record) -> Result<References, CatalogErro
 fn parse_container(bytes: &[u8], record: Record) -> ParseResult<References> {
     let limit = if matches!(
         record,
-        Record::Manifest { preview: true }
-            | Record::File {
-                preview: Some(_),
-                ..
-            }
+        Record::Manifest { preview: true } | Record::File { preview: true, .. }
     ) {
         PREVIEW_MANIFEST_BYTES
     } else {
         MAX_AVRO_BYTES
     } as usize;
     let mut references = References::default();
-    iceberg_avro::visit(bytes, limit, |value| {
+    iceberg_avro::visit_with_schema(bytes, limit, |schema, value| {
+        if matches!(
+            record,
+            Record::File { vectors: true, .. } | Record::File { preview: true, .. }
+        ) && references.partition_fields.is_none()
+        {
+            references.partition_fields = Some(partition_fields(schema)?);
+        }
         if let Some((path, size)) = reference(value, record, &mut references)?
             && let Some(existing) = references.files.insert(path, size)
             && existing != size
@@ -427,6 +827,39 @@ fn parse_container(bytes: &[u8], record: Record) -> ParseResult<References> {
         Ok(())
     })?;
     Ok(references)
+}
+
+// File writers may escape or rename Avro fields. Iceberg identifies
+// partition values by the field IDs in the writer schema.
+fn partition_fields(mut schema: &Schema) -> ParseResult<BTreeMap<String, i32>> {
+    for name in ["data_file", "partition"] {
+        let Schema::Record(record) = schema else {
+            return Err("Expected an Iceberg Avro record".into());
+        };
+        schema = &record
+            .fields
+            .iter()
+            .find(|field| field.name == name)
+            .ok_or("Missing Iceberg partition schema")?
+            .schema;
+    }
+    let Schema::Record(tuple) = schema else {
+        return Err("Invalid Iceberg partition tuple".into());
+    };
+    let mut fields = BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for field in &tuple.fields {
+        let id = field
+            .custom_attributes
+            .get("field-id")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|id| i32::try_from(id).ok())
+            .ok_or("Missing or invalid partition field ID")?;
+        if !seen.insert(id) || fields.insert(field.name.clone(), id).is_some() {
+            return Err("Duplicate Iceberg partition field".into());
+        }
+    }
+    Ok(fields)
 }
 
 fn reference(
@@ -462,28 +895,31 @@ fn reference(
 
     let mut entry = fields(value)?;
     match record {
-        Record::Manifest { preview } => {
+        Record::Manifest { .. } => {
             let (path, size) = path(&entry, "manifest_path", "manifest_length")?;
-            if preview {
-                let content = int(&entry, "content")?;
-                references.preview_blocked |= content > 1 || encrypted(entry.get("key_metadata"));
-                let manifest = Manifest {
-                    size,
-                    content,
-                    spec_id: int(&entry, "partition_spec_id")?,
-                    sequence: sequence(entry.get("sequence_number"), 0)?,
-                };
-                if references
-                    .preview_manifests
-                    .insert(path.clone(), manifest)
-                    .is_some()
-                {
-                    return Err("Repeated Iceberg manifest".into());
-                }
+            let content = int(&entry, "content")?;
+            references.preview_blocked |= content > 1 || encrypted(entry.get("key_metadata"));
+            let manifest = Manifest {
+                first_row: row_id(&entry)?,
+                size,
+                content,
+                spec_id: int(&entry, "partition_spec_id")?,
+                sequence: sequence(entry.get("sequence_number"), 0)?,
+            };
+            if references
+                .manifests
+                .insert(path.clone(), manifest)
+                .is_some()
+            {
+                return Err("Repeated Iceberg manifest".into());
             }
             Ok(Some((path, size)))
         }
-        Record::File { vectors, preview } => {
+        Record::File {
+            vectors,
+            manifest,
+            preview,
+        } => {
             let status = match entry.remove("status") {
                 Some(Value::Int(2)) => return Ok(None), // Deleted entries do not contribute files to this snapshot.
                 Some(Value::Int(status @ (0 | 1))) => status,
@@ -498,82 +934,138 @@ fn reference(
                 ),
                 _ => (false, false),
             };
-            let content = if preview.is_some() {
-                int(&file, "content")?
-            } else if matches!(file.get("content"), Some(Value::Int(0))) {
-                0
-            } else {
-                1
+            if !vectors && !preview && !is_vector {
+                return Ok(Some((path, size)));
+            }
+            let content = int(&file, "content")?;
+            if content > 2 || manifest.content != i32::from(content != 0) {
+                return Err("Iceberg file and manifest content disagree".into());
+            }
+            let rows = match file.get("record_count") {
+                Some(Value::Long(count)) => u64::try_from(*count)?,
+                _ => return Err("Missing Iceberg record count".into()),
             };
-            let vector = if is_vector {
-                if !vectors {
-                    if preview.is_some() {
-                        references.preview_blocked = true;
-                        return Ok(None);
+            if content == 2 && rows == 0 {
+                return Err("Empty equality delete file".into());
+            }
+            let first = row_id(&file)?;
+            if content != 0 && first.is_some() {
+                return Err("Delete files cannot assign row IDs".into());
+            }
+            let start = match first {
+                Some(base) => {
+                    base.checked_add(i64::try_from(rows)?)
+                        .ok_or("Iceberg file row ID overflow")?;
+                    Start::Explicit(base)
+                }
+                None => {
+                    let offset = references.inherited_rows;
+                    if content == 0 {
+                        references.inherited_rows = offset
+                            .checked_add(i64::try_from(rows)?)
+                            .ok_or("Iceberg row ID overflow")?;
                     }
-                    return Err("Deletion vectors require Iceberg format version 3".into());
+                    Start::Inherited(offset)
                 }
-                let (target, range) = deletion_vector(&file)?;
-                if !references.vector_targets.insert(target.to_owned()) {
-                    return Err(
-                        "Two deletion vectors in a manifest target the same data file".into(),
-                    );
+            };
+            let sequence_field = entry.get("sequence_number");
+            if status == 0 && sequence_field.is_some() && optional(sequence_field).is_none() {
+                return Err("Existing Iceberg file has no data sequence number".into());
+            }
+            let inherited = if status == 1 { manifest.sequence } else { 0 };
+            let file_sequence = sequence(entry.get("file_sequence_number"), manifest.sequence)?;
+            let sequence = sequence(sequence_field, inherited)?;
+            if sequence > file_sequence || file_sequence > manifest.sequence {
+                return Err("Invalid Iceberg data or file sequence number".into());
+            }
+            if (vectors || preview) && !is_vector {
+                let format = match file.get("file_format") {
+                    _ if is_parquet => physical::Format::Parquet,
+                    Some(Value::String(name)) if name.eq_ignore_ascii_case("avro") => {
+                        physical::Format::Avro
+                    }
+                    _ => return Err("Unsupported Iceberg v3 physical file format".into()),
+                };
+                let claim = physical::Claim {
+                    format,
+                    rows,
+                    size,
+                    file_sequence,
+                    content,
+                };
+                if references.claims.insert(path.clone(), claim).is_some() {
+                    return Err("Repeated Iceberg physical file".into());
                 }
-                if preview.is_some() {
-                    let Some(Value::Long(cardinality)) = file.get("record_count") else {
-                        return Err("Deletion vector is missing its record count".into());
-                    };
-                    Some((
-                        target.to_owned(),
-                        Vector {
-                            location: path.clone(),
-                            range,
-                            cardinality: u64::try_from(*cardinality)?,
-                        },
-                    ))
-                } else {
-                    None
+            }
+            let mut partition = Partition {
+                spec_id: manifest.spec_id,
+                values: BTreeMap::new(),
+            };
+            if let Some(ids) = &references.partition_fields {
+                for (name, value) in fields(file.remove("partition").ok_or("Missing partition")?)? {
+                    let id = ids.get(&name).ok_or("Unknown Iceberg partition field")?;
+                    partition.values.insert(*id, PartitionValue::parse(value)?);
+                }
+                if partition.values.len() != ids.len() {
+                    return Err("Incomplete Iceberg partition tuple".into());
+                }
+            }
+            let target = if content == 1 && !is_vector {
+                match optional(file.get("referenced_data_file")) {
+                    None => None,
+                    Some(Value::String(target)) => Some(target.clone()),
+                    _ => return Err("Invalid Iceberg position delete target".into()),
                 }
             } else {
                 None
             };
-            if vectors && content == 0 {
-                references.data_files.insert(path.clone());
-            }
-            if let Some(manifest) = preview {
-                if encrypted(file.get("key_metadata")) {
-                    references.preview_blocked = true;
+            let equality_ids = equality::ids(content, optional(file.get("equality_ids")))?;
+            let data = DataFile {
+                equality_ids,
+                target,
+                start,
+                size,
+                rows,
+                sequence,
+                partition: partition.into(),
+            };
+            references.preview_blocked |= encrypted(file.get("key_metadata"));
+            if is_vector {
+                if !vectors {
+                    return Err("Deletion vectors require Iceberg format version 3".into());
                 }
-                let values = file.remove("partition").map(fields).transpose()?;
-                let partition = Partition {
-                    spec_id: manifest.spec_id,
-                    values,
+                let (target, range) = deletion_vector(&file)?;
+                let vector = Vector {
+                    location: path.clone(),
+                    file_size: size,
+                    range,
+                    cardinality: rows,
                 };
-                let sequence_field = entry.get("sequence_number");
-                if status == 0 && sequence_field.is_some() && optional(sequence_field).is_none() {
-                    return Err("Existing Iceberg file has no data sequence number".into());
+                if references
+                    .vectors
+                    .insert(target.to_owned(), (data, vector))
+                    .is_some()
+                {
+                    return Err(
+                        "Two deletion vectors in a manifest target the same data file".into(),
+                    );
                 }
-                let sequence = sequence(
-                    sequence_field,
-                    if status == 1 { manifest.sequence } else { 0 },
-                )?;
-                let data = DataFile {
-                    size,
-                    sequence,
-                    partition,
-                };
-                if let Some((target, vector)) = vector.filter(|_| manifest.content == 1) {
-                    references.preview_vectors.insert(target, (data, vector));
-                } else if manifest.content == 0 && content == 0 && is_parquet {
-                    if references.preview_data.insert(path.clone(), data).is_some() {
-                        return Err("Repeated Iceberg data file".into());
-                    }
-                } else {
-                    references.preview_blocked = true;
+            } else {
+                references.preview_blocked |= content == 0 && !is_parquet;
+                if references.records.insert(path.clone(), data).is_some() {
+                    return Err("Repeated Iceberg content file".into());
                 }
             }
             Ok(Some((path, size)))
         }
+    }
+}
+
+fn row_id(fields: &BTreeMap<String, Value>) -> ParseResult<Option<i64>> {
+    match optional(fields.get("first_row_id")) {
+        None => Ok(None),
+        Some(Value::Long(id)) if *id >= 0 => Ok(Some(*id)),
+        _ => Err("Invalid Iceberg first row ID".into()),
     }
 }
 
@@ -625,4 +1117,90 @@ fn deletion_vector(fields: &BTreeMap<String, Value>) -> ParseResult<(&str, std::
         target,
         u64::try_from(*offset)?..u64::try_from(offset + length)?,
     ))
+}
+
+#[cfg(test)]
+pub(super) mod versions;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partition_index_preserves_types_and_float_bits() {
+        for value in [
+            Value::Float(f32::NAN),
+            Value::Double(-0.0),
+            Value::Long(i64::MAX),
+            Value::Int(0),
+            Value::Null,
+        ] {
+            let part = PartitionValue::parse(value).unwrap();
+            let encoded = serde_json::to_vec(&part).unwrap();
+            assert!(serde_json::from_slice::<PartitionValue>(&encoded).unwrap() == part);
+        }
+    }
+
+    #[test]
+    fn avro_partition_fields_require_unambiguous_iceberg_ids() {
+        let fields = |ids: [Option<i32>; 2]| {
+            let columns: Vec<_> = ids
+                .into_iter()
+                .enumerate()
+                .map(|(index, id)| {
+                    let mut field =
+                        serde_json::json!({"name": format!("escaped_{index}"), "type": "int"});
+                    if let Some(id) = id {
+                        field["field-id"] = id.into();
+                    }
+                    field
+                })
+                .collect();
+            let schema = serde_json::json!({"type":"record", "name":"entry", "fields":[
+                {"name":"data_file", "type":{"type":"record", "name":"file", "fields":[
+                    {"name":"partition", "type":{"type":"record", "name":"tuple", "fields":columns}}
+                ]}}
+            ]});
+            partition_fields(&Schema::parse(&schema).unwrap())
+        };
+        let valid = fields([Some(1001), Some(1000)]).unwrap();
+        assert_eq!(valid["escaped_0"], 1001);
+        assert!(fields([Some(1000), Some(1000)]).is_err());
+        assert!(fields([None, Some(1000)]).is_err());
+    }
+
+    #[test]
+    fn vector_applicability_includes_spec_partition_sequence_and_cardinality() {
+        let file = |spec_id, part, sequence, rows| DataFile {
+            equality_ids: Vec::new(),
+            target: None,
+            start: Start::Inherited(0),
+            size: 1,
+            sequence,
+            rows,
+            partition: Partition {
+                spec_id,
+                values: BTreeMap::from([(1000, PartitionValue::Int(part))]),
+            }
+            .into(),
+        };
+        let target = file(2, 4, 7, 3);
+        for (spec, partition, sequence, cardinality, valid) in [
+            (2, 4, 7, 3, true),
+            (2, 4, 8, 2, true),
+            (1, 4, 8, 2, false),
+            (2, 5, 8, 2, false),
+            (2, 4, 6, 2, false),
+            (2, 4, 8, 4, false),
+        ] {
+            let delete = file(spec, partition, sequence, cardinality);
+            let vector = Vector {
+                location: "vector.puffin".to_owned(),
+                file_size: 8,
+                range: 4..8,
+                cardinality,
+            };
+            assert_eq!(applicable(&target, &delete, &vector).is_ok(), valid);
+        }
+    }
 }

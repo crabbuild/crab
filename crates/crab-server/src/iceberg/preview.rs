@@ -16,9 +16,9 @@ use tokio::sync::OwnedSemaphorePermit;
 use super::{Catalog, CatalogError, dependencies, names::TableName, tree};
 use crate::{app, auth::Principal, server::Server};
 
-const MAX_DATA_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_VECTOR_BYTES: u64 = 1024 * 1024;
-const MAX_ROWS: u32 = 100_000;
+pub(super) const MAX_DATA_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_VECTOR_BYTES: u64 = 1024 * 1024;
+pub(super) const MAX_ROWS: u32 = 100_000;
 const MAX_SCHEMA_BYTES: usize = 512 * 1024;
 
 struct Payload {
@@ -38,6 +38,7 @@ pub(super) struct Selection {
     rev: String,
     namespace: String,
     table: String,
+    snapshot: Option<i64>,
 }
 
 pub(super) async fn fetch(
@@ -77,84 +78,47 @@ pub(super) async fn fetch(
             reference: revision.to_string(),
         };
         let reader = catalog.read().await?;
+        let mut table_id = None;
         let result = async {
             let pointer = reader.table(&table).await?;
+            table_id = Some(pointer.table_uuid);
             let metadata = catalog.metadata(&pointer).await?;
-            let mut payload = projection(&metadata)?;
-            if let Some(current) = metadata.current_snapshot_id {
-                let snapshot = metadata
-                    .snapshots
-                    .iter()
-                    .find(|snapshot| snapshot.snapshot_id == current)
-                    .ok_or_else(|| unsupported("The current snapshot is missing"))?;
+            let (snapshot, schema_id) = metadata.browser_snapshot(selection.snapshot)?;
+            let mut payload = projection(&metadata, schema_id)?;
+            if let Some(snapshot) = snapshot {
                 let root = tree::table_location(repository.id, metadata.table_uuid);
                 let files = dependencies::preview_files(
                     repository.id,
                     &repository.layout,
                     &root,
-                    &snapshot.manifest_list,
-                    metadata.format_version,
+                    &metadata,
+                    snapshot,
                 )
                 .await?;
-                let mut total = 0;
-                let mut positions_total = 0;
-                for file in files.values() {
-                    let vector_size = file.vector.as_ref().map_or(0, dependencies::Vector::size);
-                    if file.size == 0
-                        || vector_size > MAX_VECTOR_BYTES
-                        || file.size.saturating_add(vector_size) > MAX_DATA_BYTES - total
-                    {
-                        return Err(unsupported(
-                            "The snapshot exceeds the browser scan byte limit",
-                        )
-                        .into());
-                    }
-                    total += file.size + vector_size;
-                    if let Some(vector) = &file.vector {
-                        if vector.cardinality > u64::from(MAX_ROWS) - positions_total {
-                            return Err(unsupported(
-                                "The snapshot exceeds the browser deletion vector limit",
-                            )
-                            .into());
-                        }
-                        positions_total += vector.cardinality;
-                    }
-                }
-                // Each file carries the validated physical row positions to
-                // remove before the browser exposes the snapshot to SQL.
-                for (path, file) in files {
-                    let deleted = if let Some(vector) = file.vector {
-                        let bytes = vector
-                            .read(repository.id, &repository.layout, &root)
-                            .await?;
-                        positions(&bytes, vector.cardinality).ok_or_else(|| {
-                            unsupported("Invalid or oversized Iceberg deletion vector")
-                        })?
-                    } else {
-                        roaring::RoaringBitmap::new()
-                    };
-                    let bytes = dependencies::read(
-                        repository.id,
-                        &repository.layout,
-                        &root,
-                        &path,
-                        Some(file.size),
-                        file.size,
-                    )
-                    .await?;
-                    payload.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                    payload.extend_from_slice(&(deleted.len() as u32).to_le_bytes());
-                    for position in deleted {
+                // The browser removes these file-local positions before
+                // exposing rows to SQL, regardless of the delete encoding.
+                for file in files {
+                    payload.extend_from_slice(&(file.bytes.len() as u32).to_le_bytes());
+                    payload.extend_from_slice(&(file.deleted.len() as u32).to_le_bytes());
+                    for position in file.deleted {
+                        let position = u32::try_from(position)
+                            .map_err(|_| unsupported("Invalid Iceberg delete position"))?;
                         payload.extend_from_slice(&position.to_le_bytes());
                     }
-                    payload.extend_from_slice(&bytes);
+                    payload.extend_from_slice(&file.bytes);
                 }
             }
             Ok(payload)
         }
         .await;
-        let payload = reader.finish(result).await?;
-        super::admit(&server, &principal, &repository).await?;
+        let result = async {
+            let payload = reader.finish(result).await?;
+            super::admit(&server, &principal, &repository).await?;
+            Ok::<_, CatalogError>(payload)
+        }
+        .await;
+        catalog.audit("preview", table_id, result.is_ok());
+        let payload = result?;
         Ok::<_, CatalogError>(
             (
                 [
@@ -185,12 +149,15 @@ pub(super) async fn fetch(
     }
 }
 
-fn projection(metadata: &super::metadata::TableMetadata) -> Result<Vec<u8>, CatalogError> {
+fn projection(
+    metadata: &super::metadata::TableMetadata,
+    schema_id: i32,
+) -> Result<Vec<u8>, CatalogError> {
     let error = || unsupported("The Iceberg schema is unavailable for browser queries");
     let mut schema = metadata
         .schemas
         .iter()
-        .find(|schema| schema["schema-id"].as_i64() == Some(i64::from(metadata.current_schema_id)))
+        .find(|schema| schema["schema-id"].as_i64() == Some(i64::from(schema_id)))
         .cloned()
         .ok_or_else(error)?;
     let fields = schema["fields"].as_array_mut().ok_or_else(error)?;
@@ -220,31 +187,43 @@ fn projection(metadata: &super::metadata::TableMetadata) -> Result<Vec<u8>, Cata
     Ok(frame)
 }
 
-fn positions(bytes: &[u8], cardinality: u64) -> Option<roaring::RoaringBitmap> {
+// Each 32-bit bitmap is independent. Validate one at a time so a sparse
+// vector on a large file never expands into a list of row numbers.
+pub(super) fn decode_vector(
+    bytes: &[u8],
+    cardinality: u64,
+    rows: u64,
+    mut visit: impl FnMut(u32, roaring::RoaringBitmap),
+) -> Option<()> {
     let (length, rest) = bytes.split_at_checked(4)?;
     let length = u32::from_be_bytes(length.try_into().ok()?) as usize;
     let (body, checksum) = rest.split_at_checked(length)?;
     let mut crc = flate2::Crc::new();
     crc.update(body);
-    if crc.sum().to_be_bytes() != checksum || cardinality > u64::from(MAX_ROWS) {
+    if crc.sum().to_be_bytes() != checksum || cardinality > rows {
         return None;
     }
     let bitmap = body.strip_prefix(&[0xd1, 0xd3, 0x39, 0x64])?;
-    let (count, bitmap) = bitmap.split_at_checked(8)?;
-    match (u64::from_le_bytes(count.try_into().ok()?), cardinality) {
-        (0, 0) if bitmap.is_empty() => Some(roaring::RoaringBitmap::new()),
-        (1, _) => {
-            // Browser previews cannot contain positions outside the first
-            // 32-bit partition of the portable Roaring vector.
-            let mut bitmap = bitmap.strip_prefix(&[0; 4])?;
-            let decoded = roaring::RoaringBitmap::deserialize_from(&mut bitmap).ok()?;
-            (bitmap.is_empty()
-                && decoded.len() == cardinality
-                && decoded.max().is_none_or(|position| position < MAX_ROWS))
-            .then_some(decoded)
+    let (count, mut bitmap) = bitmap.split_at_checked(8)?;
+    let mut previous = None;
+    let mut total = 0_u64;
+    for _ in 0..u64::from_le_bytes(count.try_into().ok()?) {
+        let (key, rest) = bitmap.split_at_checked(4)?;
+        bitmap = rest;
+        let high = u32::from_le_bytes(key.try_into().ok()?);
+        if previous.is_some_and(|last| last >= high) {
+            return None;
         }
-        _ => None,
+        previous = Some(high);
+        let decoded = roaring::RoaringBitmap::deserialize_from(&mut bitmap).ok()?;
+        let last = (u64::from(high) << 32) | u64::from(decoded.max()?);
+        total = total.checked_add(decoded.len())?;
+        if last >= rows || total > cardinality {
+            return None;
+        }
+        visit(high, decoded);
     }
+    (bitmap.is_empty() && total == cardinality).then_some(())
 }
 
 pub(super) fn unsupported(reason: &str) -> CatalogError {
@@ -255,7 +234,16 @@ pub(super) fn unsupported(reason: &str) -> CatalogError {
 
 #[cfg(test)]
 mod tests {
-    use super::positions;
+    fn positions(bytes: &[u8], cardinality: u64) -> Option<roaring::RoaringBitmap> {
+        let mut positions = roaring::RoaringBitmap::new();
+        super::decode_vector(
+            bytes,
+            cardinality,
+            u64::from(super::MAX_ROWS),
+            |_, bitmap| positions = bitmap,
+        )?;
+        Some(positions)
+    }
 
     #[test]
     fn validates_puffin_blob_and_reads_file_local_positions() {
@@ -271,6 +259,8 @@ mod tests {
             [0, 1, 70_000]
         );
         assert!(positions(&blob, 2).is_none());
+        assert!(super::decode_vector(&blob, 3, 70_000, |_, _| {}).is_none());
+        assert!(super::decode_vector(&blob, 3, 70_001, |_, _| {}).is_some());
         let mut corrupt = blob;
         corrupt[9] ^= 1;
         assert!(positions(&corrupt, 3).is_none());

@@ -438,3 +438,21 @@ fn staged_create_can_add_an_unpartitioned_spec_before_selecting_schema() {
     let metadata = builder.finish().unwrap().unwrap().metadata;
     assert_eq!(metadata.default_spec_id, 0);
 }
+
+#[test]
+fn new_lineage_snapshot_cannot_lose_its_parent_in_the_same_commit() {
+    let table = table();
+    let old = snapshot(&table, 1, None, 1, "append");
+    let mut child = snapshot(&table, 2, Some(1), 2, "delete");
+    child["first-row-id"] = json!(0);
+    child["added-rows"] = json!(1);
+    let updates = json!([
+        {"action":"add-snapshot","snapshot":old},
+        {"action":"upgrade-format-version","format-version":3},
+        {"action":"add-snapshot","snapshot":child},
+        {"action":"remove-snapshots","snapshot-ids":[1]}
+    ]);
+    assert!(
+        matches!(commit(&table,&table.metadata,updates),Err(CatalogError::BadRequest(message)) if message.contains("retained parent"))
+    );
+}

@@ -1226,7 +1226,7 @@ async fn publish_attempt(
         inspect_visible_tip,
         linear_refs,
     );
-    options.subtree = Some(crate::iceberg::publication_observer(entry));
+    options.subtree = Some(crate::iceberg::publication_observer(server, entry));
     let closing_issues = Arc::new(Mutex::new((BTreeMap::new(), BTreeMap::new())));
     let observe_qualified = entry.organization.is_some()
         && current

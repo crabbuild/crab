@@ -1,6 +1,6 @@
 //! Applies table updates the way Iceberg Java's metadata builder does.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 use uuid::Uuid;
@@ -292,6 +292,20 @@ impl Builder {
         }
         if !self.changed {
             return Ok(None);
+        }
+        // Publication reconciles v3 deletes with the actual parent. A
+        // newly submitted edge must still be provable after all updates.
+        for snapshot in &self.added {
+            if snapshot.first_row_id.is_some()
+                && let Some(parent) = snapshot.parent_snapshot_id
+                && !self
+                    .metadata
+                    .snapshots
+                    .iter()
+                    .any(|s| s.snapshot_id == parent)
+            {
+                return Err(invalid("New v3 snapshot requires its retained parent"));
+            }
         }
         self.prune_snapshot_log();
         self.metadata.last_updated_ms = self.last_updated.unwrap_or(self.now_ms);
@@ -611,6 +625,32 @@ impl Builder {
             ));
         }
         Ok(())
+    }
+}
+
+impl TableMetadata {
+    pub(in crate::iceberg) fn partition_ids(
+        &self,
+    ) -> Result<BTreeMap<i32, BTreeSet<i32>>, CatalogError> {
+        let mut specs = BTreeMap::new();
+        for spec in &self.partition_specs {
+            let spec_id = id_of(spec, "spec-id")
+                .filter(|id| *id >= 0)
+                .ok_or_else(|| invalid("Invalid Iceberg partition spec ID"))?;
+            let mut ids = BTreeSet::new();
+            for field in fields(spec)? {
+                let id = id_of(field, "field-id")
+                    .filter(|id| *id >= 0)
+                    .ok_or_else(|| invalid("Invalid Iceberg partition field ID"))?;
+                if !ids.insert(id) {
+                    return Err(invalid("Duplicate Iceberg partition field ID"));
+                }
+            }
+            if specs.insert(spec_id, ids).is_some() {
+                return Err(invalid("Duplicate Iceberg partition spec ID"));
+            }
+        }
+        Ok(specs)
     }
 }
 

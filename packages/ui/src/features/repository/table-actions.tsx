@@ -11,8 +11,10 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { endpoint, type Repository } from "@/lib/api";
+import type { IcebergSnapshot } from "@/lib/contracts";
 
 const actions = {
+  restore_snapshot: "Restore snapshot",
   create_namespace: "Create namespace",
   create_table: "Create table",
   rename_table: "Rename table",
@@ -43,6 +45,7 @@ type Props = {
   expectedHead: string;
   namespace?: string;
   table?: string;
+  snapshots?: IcebergSnapshot[];
   onRefresh: () => void;
   onComplete: (namespace?: string, table?: string) => void;
 };
@@ -55,6 +58,7 @@ export function TableActions(props: Props) {
     : namespace
       ? ["create_table", "create_namespace"]
       : ["create_namespace"];
+  if (table && props.snapshots?.length) available.unshift("restore_snapshot");
   return (
     <div className="flex flex-wrap gap-2">
       {available.map((item) => (
@@ -83,6 +87,7 @@ function TableCommand({
   csrf,
   reference,
   expectedHead,
+  snapshots,
   namespace,
   table,
   action,
@@ -100,6 +105,9 @@ function TableCommand({
   const nextColumn = useRef(2);
   const attempt = useRef<{ payload: string; id: string } | null>(null);
   const dropping = action === "drop_table";
+  const restoring = action === "restore_snapshot";
+  const confirmName = dropping || restoring;
+  const [snapshot, setSnapshot] = useState("");
   const branch = reference.replace(/^refs\/heads\//, "");
 
   function updateColumn(id: number, update: Partial<Column>) {
@@ -125,7 +133,9 @@ function TableCommand({
             }
           : action === "rename_table"
             ? { kind: action, namespace, name: table, destination: name }
-            : { kind: action, namespace, name: table };
+            : restoring
+              ? { kind: action, namespace, name: table, snapshot }
+              : { kind: action, namespace, name: table };
     const input = { reference, expected_head: expectedHead, change };
     const payload = JSON.stringify(input);
     if (attempt.current?.payload !== payload) {
@@ -140,7 +150,11 @@ function TableCommand({
     onClose();
     onComplete(
       action === "create_namespace" ? newNamespace : namespace,
-      action === "create_table" || action === "rename_table" ? name : undefined,
+      action === "create_table" || action === "rename_table"
+        ? name
+        : restoring
+          ? table
+          : undefined,
     );
   }
 
@@ -155,7 +169,13 @@ function TableCommand({
         <DialogHeader>
           <DialogTitle>{actions[action]}</DialogTitle>
           <DialogDescription>
-            {dropping ? (
+            {restoring ? (
+              <>
+                Make a retained snapshot current on <strong>{branch}</strong>.
+                This creates a Git commit. The current schema, retention
+                settings and other snapshots stay in place.
+              </>
+            ) : dropping ? (
               <>
                 Remove{" "}
                 <strong>
@@ -173,9 +193,28 @@ function TableCommand({
         </DialogHeader>
         <form onSubmit={(event) => void submit(event)} className="space-y-4">
           <fieldset disabled={mutation.pending} className="space-y-4">
+            {restoring && (
+              <label className="block space-y-1">
+                <span>Snapshot to restore</span>
+                <select
+                  className="w-full rounded-md border bg-background p-2 text-sm"
+                  required
+                  value={snapshot}
+                  onChange={(event) => setSnapshot(event.currentTarget.value)}
+                >
+                  <option value="">Choose a snapshot</option>
+                  {snapshots?.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {new Date(item.timestamp_ms).toLocaleString()} ·{" "}
+                      {item.operation} · {item.id}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             <label className="block space-y-1">
               <span>
-                {dropping
+                {confirmName
                   ? `Type ${table} to confirm`
                   : action === "create_namespace"
                     ? "Namespace name"
@@ -184,7 +223,7 @@ function TableCommand({
               <Input
                 required
                 autoComplete="off"
-                pattern={dropping ? table : "[a-z0-9_]+"}
+                pattern={confirmName ? table : "[a-z0-9_]+"}
                 maxLength={128}
                 value={name}
                 onChange={(event) => setName(event.currentTarget.value)}
@@ -301,7 +340,11 @@ function TableCommand({
             <Button
               type="submit"
               variant={dropping ? "destructive" : "default"}
-              disabled={mutation.pending || (dropping && name !== table)}
+              disabled={
+                mutation.pending ||
+                (confirmName && name !== table) ||
+                (restoring && !snapshot)
+              }
             >
               {mutation.pending ? "Committing…" : actions[action]}
             </Button>

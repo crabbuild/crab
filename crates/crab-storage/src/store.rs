@@ -1356,24 +1356,60 @@ impl Store {
         range: Option<Range<u64>>,
     ) -> Result<(ObjectMeta, Range<u64>, StorageByteStream)> {
         let got = retry(&self.retry, || {
-            let path = path.clone();
-            let range = range.clone();
-            async move {
-                self.record_read_request(StorageReadKind::Stream);
-                self.read_inner_for(&path)
-                    .get_opts(
-                        &path,
-                        GetOptions {
-                            range: range.map(GetRange::Bounded),
-                            ..GetOptions::default()
-                        },
-                    )
-                    .await
-                    .map_err(|error| map_object_store_error(error, path.as_ref()))
-            }
+            self.open_read(path, range.clone(), StorageReadKind::Stream)
         })
         .await?;
         self.stream_response(path, range, got)
+    }
+
+    /// Reads a bounded range and its metadata from the same provider response.
+    ///
+    /// The range is clamped at EOF. Returns an error on inconsistent framing,
+    /// including a short body. Callers requiring the exact range must also
+    /// check the returned length against their expected size.
+    pub async fn range_get_with_meta(
+        &self,
+        path: &Path,
+        range: Range<u64>,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        // A signed byte-only read cannot prove which object generation supplied
+        // this range. Retry the entire buffered response before exposing bytes.
+        retry(&self.retry, || async {
+            let got = self
+                .open_read(path, Some(range.clone()), StorageReadKind::Range)
+                .await?;
+            let (meta, actual, mut body) = self.stream_response(path, Some(range.clone()), got)?;
+            let length = usize::try_from(actual.end - actual.start)
+                .map_err(|_| StorageError::Internal("Range exceeds addressable memory".into()))?;
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(length)
+                .map_err(|_| StorageError::Internal("Cannot allocate range buffer".into()))?;
+            while let Some(chunk) = body.next().await {
+                bytes.extend_from_slice(&chunk?);
+            }
+            Ok((Bytes::from(bytes), meta))
+        })
+        .await
+    }
+
+    async fn open_read(
+        &self,
+        path: &Path,
+        range: Option<Range<u64>>,
+        kind: StorageReadKind,
+    ) -> Result<object_store::GetResult> {
+        self.record_read_request(kind);
+        self.read_inner_for(path)
+            .get_opts(
+                path,
+                GetOptions {
+                    range: range.map(GetRange::Bounded),
+                    ..GetOptions::default()
+                },
+            )
+            .await
+            .map_err(|error| map_object_store_error(error, path.as_ref()))
     }
 
     fn stream_response(
@@ -5854,6 +5890,35 @@ mod tests {
                 StorageReadKind::Get,
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn buffered_range_carries_the_version_and_rejects_incomplete_framing() {
+        let inner = Arc::new(InMemory::new());
+        let path = Path::from("blobs/observed-range");
+        let written = inner
+            .put(&path, Bytes::from_static(b"abcdef").into())
+            .await
+            .unwrap();
+        let store = Store::new(inner.clone());
+        let (bytes, meta) = store.range_get_with_meta(&path, 2..10).await.unwrap();
+        assert_eq!(bytes, b"cdef"[..]);
+        assert_eq!(meta.size, 6);
+        assert_eq!(meta.e_tag, written.e_tag);
+        for fault in [
+            ReadFault::Range(1..5),
+            ReadFault::Body(vec![Bytes::from_static(b"cd")]),
+            ReadFault::Body(vec![Bytes::from_static(b"cdefg")]),
+        ] {
+            let store = Store::new(Arc::new(ReadFaultStore {
+                inner: inner.clone(),
+                fault,
+            }));
+            assert!(matches!(
+                store.range_get_with_meta(&path, 2..6).await,
+                Err(StorageError::CorruptObject { .. })
+            ));
+        }
     }
 
     #[tokio::test]

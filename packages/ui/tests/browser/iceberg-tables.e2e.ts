@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { mockPullRequest } from "./pulls/fixture";
 
 test("table creation pins the displayed branch and retries the same request", async ({
@@ -42,6 +42,19 @@ test("table creation pins the displayed branch and retries the same request", as
           lifecycle.repositoryId,
         );
         const input = request.postDataJSON();
+        if (input.change.kind === "restore_snapshot") {
+          expect(input).toMatchObject({
+            reference: branch,
+            expected_head: lifecycle.head,
+            change: {
+              kind: "restore_snapshot",
+              namespace: "analytics",
+              name: "events",
+              snapshot: "9007199254740995",
+            },
+          });
+          return route.fulfill({ json: { committed: true } });
+        }
         writes.push(input);
         expect(input).toMatchObject({
           reference: branch,
@@ -81,9 +94,22 @@ test("table creation pins the displayed branch and retries the same request", as
                 schema: {
                   fields: [{ name: "id", type: "long", required: true }],
                 },
-                current_snapshot: null,
-                snapshot_count: 0,
-                snapshots: [],
+                current_snapshot: "712",
+                snapshot_count: 2,
+                snapshots: [
+                  {
+                    id: "712",
+                    operation: "append",
+                    timestamp_ms: 1700000001000,
+                    totals: {},
+                  },
+                  {
+                    id: "9007199254740995",
+                    operation: "append",
+                    timestamp_ms: 1700000000000,
+                    totals: {},
+                  },
+                ],
               }
             : null,
         },
@@ -114,6 +140,16 @@ test("table creation pins the displayed branch and retries the same request", as
   await expect(
     page.getByRole("button", { name: "Rename table" }),
   ).toBeVisible();
+  await page.getByRole("button", { name: "Restore snapshot" }).click();
+  const restore = page.getByRole("dialog", { name: "Restore snapshot" });
+  const confirm = restore.getByRole("button", { name: "Restore snapshot" });
+  await expect(confirm).toBeDisabled();
+  await restore
+    .getByLabel("Snapshot to restore")
+    .selectOption("9007199254740995");
+  await restore.getByLabel("Type events to confirm").fill("events");
+  await confirm.click();
+  await expect(restore).toHaveCount(0);
   await page.goto(
     `/team/project/tables/${lifecycle.head}?namespace=analytics&table=events`,
     { waitUntil: "domcontentloaded" },
@@ -287,15 +323,19 @@ const previewSchema = {
   ],
 };
 
-function frame() {
-  const schema = Buffer.from(JSON.stringify(previewSchema));
+function frame(
+  definition = previewSchema,
+  files = previewFiles,
+  deletedPositions = [0],
+) {
+  const schema = Buffer.from(JSON.stringify(definition));
   const header = Buffer.alloc(4);
   header.writeUInt32LE(schema.length);
   return Buffer.concat([
     header,
     schema,
-    ...previewFiles.flatMap((file, index) => {
-      const deleted = index === 2 ? [0] : [];
+    ...files.flatMap((file, index) => {
+      const deleted = index === 2 ? deletedPositions : [];
       const frame = Buffer.alloc(8 + deleted.length * 4);
       frame.writeUInt32LE(file.length);
       frame.writeUInt32LE(deleted.length, 4);
@@ -307,10 +347,7 @@ function frame() {
   ]);
 }
 
-test("queries the complete pinned Iceberg snapshot in the browser", async ({
-  page,
-}) => {
-  test.setTimeout(120_000);
+async function mockSnapshots(page: Page, schema: typeof previewSchema) {
   const { lifecycle } = await mockPullRequest(page);
   await page.route(
     (url) => url.pathname === "/api/repos/team/project/tables",
@@ -329,14 +366,43 @@ test("queries the complete pinned Iceberg snapshot in the browser", async ({
           table: {
             name: "analytics.events",
             location: "s3://fixture--tables/events",
-            schema: previewSchema,
+            schema,
             current_snapshot: "712",
-            snapshot_count: 1,
-            snapshots: [],
+            snapshot_count: 2,
+            snapshots: [
+              {
+                id: "712",
+                operation: "delete",
+                timestamp_ms: 1700000001000,
+                totals: {
+                  "total-records": "9007199254740993",
+                  "total-data-files": "3",
+                  "total-files-size": "2147483648",
+                },
+              },
+              {
+                id: "9007199254740995",
+                operation: "append",
+                timestamp_ms: 1700000000000,
+                totals: {
+                  "total-records": "9007199254740992",
+                  "total-data-files": "2",
+                  "total-files-size": "1073741824",
+                },
+              },
+            ],
           },
         },
       }),
   );
+  return lifecycle;
+}
+
+test("queries the complete pinned Iceberg snapshot in the browser", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const lifecycle = await mockSnapshots(page, previewSchema);
   let attempts = 0;
   await page.route(
     (url) => url.pathname === "/api/repos/team/project/tables/rows",
@@ -345,7 +411,20 @@ test("queries the complete pinned Iceberg snapshot in the browser", async ({
       expect(request.headers()["x-crab-repository-id"]).toBe(
         lifecycle.repositoryId,
       );
-      expect(Object.fromEntries(new URL(request.url()).searchParams)).toEqual({
+      const query = new URL(request.url()).searchParams;
+      if (query.has("snapshot")) {
+        expect(Object.fromEntries(query)).toEqual({
+          rev: lifecycle.head,
+          namespace: "analytics",
+          table: "events",
+          snapshot: "9007199254740995",
+        });
+        return route.fulfill({
+          contentType: "application/octet-stream",
+          body: frame(previewSchema, previewFiles, []),
+        });
+      }
+      expect(Object.fromEntries(query)).toEqual({
         rev: lifecycle.head,
         namespace: "analytics",
         table: "events",
@@ -409,4 +488,76 @@ test("queries the complete pinned Iceberg snapshot in the browser", async ({
     workbench.getByRole("cell", { name: "deleted-row" }),
   ).toHaveCount(0);
   expect(attempts).toBe(2);
+  await page
+    .getByRole("link", { name: "View snapshot 9007199254740995" })
+    .click();
+  await expect(page).toHaveURL(
+    new RegExp(
+      `/tables/${lifecycle.head}\\?namespace=analytics&table=events&snapshot=9007199254740995$`,
+    ),
+  );
+  await expect(
+    page.getByRole("heading", { name: "Snapshot schema" }),
+  ).toBeVisible();
+  await expect(workbench).toHaveCount(0);
+  const stats = page.getByRole("region", { name: "Snapshot statistics" });
+  await expect(
+    stats.getByRole("row", { name: /Physical records/ }),
+  ).toContainText("+1");
+  await stats.getByLabel(/Storage rate/).fill("0.125");
+  await expect(stats.getByRole("status")).toContainText("$0.125 per month");
+  await page.getByRole("button", { name: "Open rows and SQL" }).click();
+  await expect(
+    workbench.getByRole("cell", { name: "deleted-row" }),
+  ).toBeVisible();
+  await page.getByRole("link", { name: "Back to current table" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Current schema" }),
+  ).toBeVisible();
+  await expect(workbench).toHaveCount(0);
+});
+
+test("distinguishes Spark field ID zero from an absent Parquet ID", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const schema = {
+    fields: [{ id: 0, name: "renamed", type: "long", required: false }],
+  };
+  await mockSnapshots(page, schema);
+  // PyArrow writes the same spark_key value twice, once with PARQUET:field_id
+  // set to 0 and once without a mapping. Only the former can be projected.
+  const mapped =
+    "UEFSMRUAFRwVHCwVAhUAFQYVBhwAAAACAAAAAgEqAAAAAAAAABUEGSw1ABgGc2NoZW1hFQIAFQQlAhgJc3Bhcmtfa2V5VQAAFgIZHBkcJgAcFQQZJQYAGRgJc3Bhcmtfa2V5FQAWAhZCFkImCEkcFQAVABUCADwpBhkmAAIAAAAWQhYCJggWQgAoIHBhcnF1ZXQtY3BwLWFycm93IHZlcnNpb24gMjYuMC4xGRwcAAAAjAAAAFBBUjE=";
+  const unmapped =
+    "UEFSMRUAFRwVHCwVAhUAFQYVBhwAAAACAAAAAgEqAAAAAAAAABUEGSw1ABgGc2NoZW1hFQIAFQQlAhgJc3Bhcmtfa2V5ABYCGRwZHCYAHBUEGSUGABkYCXNwYXJrX2tleRUAFgIWQhZCJghJHBUAFQAVAgA8KQYZJgACAAAAFkIWAiYIFkIAKCBwYXJxdWV0LWNwcC1hcnJvdyB2ZXJzaW9uIDI2LjAuMRkcHAAAAIoAAABQQVIx";
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/tables/rows",
+    (route) => {
+      const historical = new URL(route.request().url()).searchParams.has(
+        "snapshot",
+      );
+      const file = Buffer.from(historical ? unmapped : mapped, "base64");
+      return route.fulfill({
+        contentType: "application/octet-stream",
+        body: frame(schema, [file]),
+      });
+    },
+  );
+  await page.goto("/team/project/tables/main?namespace=analytics&table=events");
+  const open = page.getByRole("button", { name: "Open rows and SQL" });
+  await open.click();
+  await expect(page.getByRole("cell", { name: "42", exact: true })).toBeVisible(
+    { timeout: 20000 },
+  );
+  await page
+    .getByRole("link", { name: "View snapshot 9007199254740995" })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Snapshot schema" }),
+  ).toBeVisible();
+  await open.click();
+  await expect(page.getByText(/different Parquet column layout/)).toBeVisible({
+    timeout: 20000,
+  });
 });
