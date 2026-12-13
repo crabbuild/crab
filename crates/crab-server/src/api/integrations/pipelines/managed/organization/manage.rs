@@ -1,6 +1,6 @@
 use super::*;
 
-async fn current(server: &Server, org: Uuid, id: Uuid, version: u64) -> Result<Entry> {
+pub(super) async fn current(server: &Server, org: Uuid, id: Uuid, version: u64) -> Result<Entry> {
     entries(server, org)
         .await?
         .into_iter()
@@ -9,15 +9,7 @@ async fn current(server: &Server, org: Uuid, id: Uuid, version: u64) -> Result<E
 }
 
 async fn configuration(server: &Server, org: Uuid, entry: &Entry) -> Result<Configuration> {
-    let sealed = server
-        .cells()
-        .ok_or(Error::CellUnavailable)?
-        .query::<Encrypted>(target(org)?, None, entry.id)
-        .await
-        .map_err(read_error)?
-        .output
-        .ok_or(Error::Conflict)?;
-    decrypt(&key(server)?, &aad(org, entry.id, &entry.revision), &sealed)
+    vault::configuration(server, org, entry.id, &entry.revision, entry.authorization).await
 }
 
 #[derive(Deserialize)]
@@ -38,6 +30,9 @@ pub(super) async fn update(
     let expected = input.expected;
     let entry = current(&server, org, id, expected).await?;
     let sealed = if let Some(secret) = input.secret {
+        if entry.authorization.is_some() {
+            return Err(Error::Invalid("Rotate this key in Provider accounts"));
+        }
         let mut config = configuration(&server, org, &entry).await?;
         config.secret = if entry.provider == Provider::Netlify {
             netlify::resolve(&server, org, actor, secret)?

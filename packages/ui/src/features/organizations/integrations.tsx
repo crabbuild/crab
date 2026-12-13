@@ -2,6 +2,8 @@ import { useState } from "react";
 import { ShieldCheckIcon, PlusIcon, SearchIcon } from "@primer/octicons-react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ProviderMark } from "@/features/settings/provider-mark";
+import { ProviderAccounts } from "./provider-accounts";
+import type { GithubAccount } from "@/features/settings/github-setup";
 import { SharedConnection, type SharedJob } from "./shared-connection";
 import { useMutation } from "@/components/discussion/mutations";
 import { Result } from "@/components/request/result";
@@ -56,12 +58,14 @@ export function OrganizationIntegrations({
   const path = `/api/organizations/${organization}/integrations`;
   const state = useRequest<{
     items: SharedJob[];
+    accounts?: GithubAccount[];
     available: boolean;
     reviewers: IntegrationProvider[];
     policies?: Policy[];
   }>(path);
   const mutation = useMutation(csrf, null);
   const [query, setQuery] = useState("");
+  const [account, setAccount] = useState<string>();
   const [provider, setProvider] = useState<Provider>();
   const [preset, setPreset] = useState<Policy>();
   const [tab, setTab] = useState<string>();
@@ -82,7 +86,6 @@ export function OrganizationIntegrations({
     if ("ci_token" in result) setTokens(result);
     setQuery("");
     setTab(undefined);
-    state.retry();
     return true;
   }
 
@@ -128,7 +131,13 @@ export function OrganizationIntegrations({
         </div>
       )}
       <Result state={state} timingLabel="Organization connections">
-        {({ available, items, reviewers = [], policies = [] }) => (
+        {({
+          available,
+          items,
+          accounts = [],
+          reviewers = [],
+          policies = [],
+        }) => (
           <>
             {available && provider ? (
               <div className="rounded-lg border">
@@ -138,6 +147,10 @@ export function OrganizationIntegrations({
                   organization={{
                     discover: (input) =>
                       mutation.run(path + "/setup", "POST", input),
+                    accounts,
+                    account,
+                    manage: (input) =>
+                      mutation.run(path + "/github/connections", "POST", input),
                     githubSetup: (input) =>
                       mutation.run(path + "/github/setup", "POST", input),
                     authorizeNetlify: (input) =>
@@ -147,7 +160,9 @@ export function OrganizationIntegrations({
                     close: () => {
                       mutation.reset();
                       setProvider(undefined);
+                      setAccount(undefined);
                       setPreset(undefined);
+                      state.retry();
                     },
                   }}
                   lookup={(input) =>
@@ -167,13 +182,19 @@ export function OrganizationIntegrations({
                 className="min-w-0 gap-5"
               >
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <TabsList aria-label="Integration views">
+                  <TabsList
+                    className="max-w-full overflow-x-auto justify-start"
+                    aria-label="Integration views"
+                  >
                     <TabsTrigger value="available" className="px-3">
                       Available
                     </TabsTrigger>
                     <TabsTrigger value="connected" className="px-3">
                       Connected{" "}
                       <span className="font-mono text-xs">{items.length}</span>
+                    </TabsTrigger>
+                    <TabsTrigger value="accounts">
+                      Provider accounts
                     </TabsTrigger>
                   </TabsList>
                   <div className="relative w-full sm:w-64">
@@ -197,6 +218,25 @@ export function OrganizationIntegrations({
                     server.
                   </p>
                 )}
+                <TabsContent value="accounts">
+                  <ProviderAccounts
+                    accounts={accounts}
+                    jobs={items}
+                    path={path}
+                    csrf={csrf}
+                    query={query}
+                    disabled={!available || Boolean(tokens)}
+                    refresh={() => {
+                      setQuery("");
+                      state.retry();
+                    }}
+                    add={(kind, id) => {
+                      setQuery("");
+                      setAccount(id);
+                      setProvider(kind);
+                    }}
+                  />
+                </TabsContent>
                 <TabsContent value="connected">
                   <section
                     aria-label="Shared connections"

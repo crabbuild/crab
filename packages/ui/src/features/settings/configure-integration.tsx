@@ -3,7 +3,11 @@ import { useSubmission } from "@/components/discussion/hooks";
 import { Button } from "@/components/ui/button";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { GithubSetupForm, type GithubSetup } from "./github-setup";
+import {
+  GithubSetupForm,
+  type GithubAccount,
+  type GithubSetup,
+} from "./github-setup";
 import {
   ProviderSetup,
   hasProviderSetup,
@@ -194,6 +198,9 @@ export function ConfigureIntegration({
     close: () => void;
     authorizeNetlify: AuthorizeNetlify;
     githubSetup: GithubSetup;
+    accounts: GithubAccount[];
+    account?: string;
+    manage: GithubSetup;
     discover: Discover;
   };
   lookup: (input: object) => Promise<Resource[] | undefined>;
@@ -432,6 +439,9 @@ export function ConfigureIntegration({
           key={github}
           provider={github}
           setup={organization.githubSetup}
+          accounts={organization.accounts}
+          account={organization.account}
+          manage={organization.manage}
           pending={pending}
           publisher={githubApp}
           select={setChoice}

@@ -1,10 +1,21 @@
 import { useEffect, useRef, useState } from "react";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Button } from "@/components/ui/button";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { IntegrationSelect } from "./integration-select";
 
 export type GithubSetup = <T>(input: object) => Promise<T | undefined>;
+export interface GithubAccount {
+  id: string;
+  app_id: number;
+  installation: number;
+  account: string;
+  slug: string;
+  version: number;
+  actions: boolean;
+  checks: boolean;
+}
 interface Registration {
   state: string;
   slug: string;
@@ -30,16 +41,27 @@ export function GithubSetupForm({
   provider,
   publisher,
   setup,
+  accounts,
+  account,
+  manage,
   pending,
   select,
 }: {
   provider: "github_actions" | "github_checks";
   publisher?: string;
   setup: GithubSetup;
+  accounts: GithubAccount[];
+  account?: string;
+  manage: GithubSetup;
   pending: boolean;
   select: (choice?: Choice) => void;
 }) {
   const actions = provider === "github_actions";
+  const eligible = accounts.filter((a) => (actions ? a.actions : a.checks));
+  const [selected, setSelected] = useState(account ?? eligible[0]?.id ?? "new");
+  const saved = eligible.find((a) => a.id === selected);
+  const [both, setBoth] = useState(false);
+  const [connected, setConnected] = useState<Registration>();
   const target = actions ? "workflow" : "check";
   const [owner, setOwner] = useState("");
   const [waiting, setWaiting] = useState(false);
@@ -85,7 +107,8 @@ export function GithubSetupForm({
       public: false,
       default_permissions: {
         contents: "read",
-        ...(actions ? { actions: "write" } : { checks: "read" }),
+        ...(actions || both ? { actions: "write" } : {}),
+        ...(!actions || both ? { checks: "read" } : {}),
       },
     });
     form.append(manifest);
@@ -96,7 +119,15 @@ export function GithubSetupForm({
   }
 
   async function refresh() {
-    if (!app) return;
+    const connection =
+      connected ??
+      (await manage<Registration>(
+        saved
+          ? { action: "use", id: saved.id, expected: saved.version, provider }
+          : { action: "connect", state: app?.state },
+      ));
+    if (!connection) return;
+    setConnected(connection);
     select();
     setRepo("");
     setBranches([]);
@@ -104,13 +135,13 @@ export function GithubSetupForm({
     setRepos(undefined);
     const result = await setup<{ repositories: Repo[] }>({
       step: "repositories",
-      state: app.state,
+      state: connection.state,
     });
     setRepos(result?.repositories);
   }
 
   async function loadChoices(id: string, sampleBranch?: string) {
-    if (!app || pending) return;
+    if (!connected || pending) return;
     // A previous grant must not survive a branch change, even if discovery fails.
     select();
     if (id !== repo) setBranches([]);
@@ -118,7 +149,7 @@ export function GithubSetupForm({
     setTargets(undefined);
     const page = await setup<Targets>({
       step: "choices",
-      state: app.state,
+      state: connected.state,
       repository_id: Number(id),
       github_app: publisher,
       sample_branch: sampleBranch,
@@ -129,76 +160,137 @@ export function GithubSetupForm({
     }
   }
 
-  if (!app)
+  if (!app && !connected)
     return (
       <div className="grid gap-3 text-sm">
-        <p>
-          Create a private GitHub App for this connection. Review its
-          permissions on GitHub, then install it only on the repositories you
-          want Crab to access.
-        </p>
-        <p className="text-muted-foreground">
-          {actions
-            ? "Crab needs read access to contents and write access to Actions on a private control repository."
-            : "Crab needs read access to contents and checks to find published results on a sample branch."}
-        </p>
-        <details>
-          <summary className="cursor-pointer">
-            Register under a GitHub organization
-          </summary>
-          <p className="mt-2 text-muted-foreground">
-            For organization repositories, use the organization’s GitHub handle.
-            A private App can only be installed on its owner’s account.
-          </p>
-          <Field className="mt-2">
-            <FieldLabel htmlFor="github-app-owner">
-              GitHub organization handle
-            </FieldLabel>
-            <Input
-              id="github-app-owner"
-              value={owner}
-              maxLength={39}
-              onChange={(e) => setOwner(e.target.value)}
-              placeholder="Leave blank for your personal account"
+        {eligible.length > 0 && (
+          <Field>
+            <FieldLabel htmlFor="github-account">GitHub App</FieldLabel>
+            <IntegrationSelect
+              id="github-account"
+              value={selected}
+              disabled={pending || waiting}
+              onValueChange={setSelected}
+              options={[
+                ...eligible.map((a) => ({
+                  value: a.id,
+                  label: a.account + " · " + a.slug,
+                })),
+                { value: "new", label: "Register another GitHub App" },
+              ]}
             />
           </Field>
-        </details>
-        <Button
-          className="w-fit"
-          type="button"
-          onClick={register}
-          disabled={
-            pending ||
-            (!!owner.trim() && !/^[A-Za-z0-9][A-Za-z0-9-]*$/.test(owner.trim()))
-          }
-        >
-          {waiting ? "Reopen GitHub" : "Continue with GitHub"}
-        </Button>
-        {waiting && (
-          <p role="status">
-            Complete registration in the GitHub tab. Keep this page open.
-          </p>
+        )}
+        {saved ? (
+          <>
+            <p className="text-muted-foreground">
+              Reuse this installation to choose a {target}. Its private key
+              stays in the organization.
+            </p>
+            <Button
+              className="w-fit"
+              type="button"
+              disabled={pending}
+              onClick={refresh}
+            >
+              Use GitHub App
+            </Button>
+          </>
+        ) : (
+          <>
+            <p>
+              Create a private GitHub App for this connection. Review its
+              permissions on GitHub, then install it only on the repositories
+              you want Crab to access.
+            </p>
+            <p className="text-muted-foreground">
+              {actions
+                ? "Crab needs read access to contents and write access to Actions on a private control repository."
+                : "Crab needs read access to contents and checks to find published results on a sample branch."}
+            </p>
+            <Field orientation="horizontal">
+              <Checkbox
+                id="github-both"
+                checked={both}
+                onCheckedChange={(v) => setBoth(v === true)}
+                disabled={pending || waiting}
+              />
+              <FieldLabel htmlFor="github-both">
+                {actions
+                  ? "Also allow this App to read GitHub Checks"
+                  : "Also allow this App to dispatch Actions workflows (write access)"}
+              </FieldLabel>
+            </Field>
+            <details>
+              <summary className="cursor-pointer">
+                Register under a GitHub organization
+              </summary>
+              <p className="mt-2 text-muted-foreground">
+                For organization repositories, use the organization’s GitHub
+                handle. A private App can only be installed on its owner’s
+                account.
+              </p>
+              <Field className="mt-2">
+                <FieldLabel htmlFor="github-app-owner">
+                  GitHub organization handle
+                </FieldLabel>
+                <Input
+                  id="github-app-owner"
+                  value={owner}
+                  maxLength={39}
+                  onChange={(e) => setOwner(e.target.value)}
+                  placeholder="Leave blank for your personal account"
+                />
+              </Field>
+            </details>
+            <Button
+              className="w-fit"
+              type="button"
+              onClick={register}
+              disabled={
+                pending ||
+                (!!owner.trim() &&
+                  !/^[A-Za-z0-9][A-Za-z0-9-]*$/.test(owner.trim()))
+              }
+            >
+              {waiting ? "Reopen GitHub" : "Continue with GitHub"}
+            </Button>
+            {waiting && (
+              <p role="status">
+                Complete registration in the GitHub tab. Keep this page open.
+              </p>
+            )}
+          </>
         )}
       </div>
     );
 
   return (
     <div className="grid min-w-0 gap-3 text-sm">
-      <p>
-        Install <strong>{app.slug}</strong> on GitHub, then return to load
-        repositories. Finish within 10 minutes. Canceling setup leaves the App
-        on GitHub.
-      </p>
+      {connected ? (
+        <p>
+          Using <strong>{connected.slug}</strong>. This App is saved in Provider
+          accounts. Finish your selection within 10 minutes.
+        </p>
+      ) : (
+        <p>
+          Install <strong>{app?.slug}</strong> on GitHub. Loading repositories
+          saves this App for organization owners to reuse, even if you cancel
+          the job. Finish within 10 minutes.
+        </p>
+      )}
       <div className="flex flex-wrap gap-2">
-        <Button asChild size="sm">
-          <a
-            target="_blank"
-            rel="noreferrer"
-            href={`https://github.com/apps/${app.slug}/installations/new`}
-          >
-            Install on GitHub ↗
-          </a>
-        </Button>
+        {app && !connected && (
+          <Button asChild size="sm">
+            <a
+              target="_blank"
+              rel="noreferrer"
+              href={`https://github.com/apps/${app.slug}/installations/new`}
+            >
+              Install on GitHub ↗
+            </a>
+          </Button>
+        )}
         <Button
           type="button"
           size="sm"
@@ -206,7 +298,7 @@ export function GithubSetupForm({
           disabled={pending}
           onClick={refresh}
         >
-          Load repositories
+          {connected ? "Reload repositories" : "Load repositories"}
         </Button>
       </div>
       {repos &&

@@ -156,6 +156,7 @@ pub(in crate::api::integrations) async fn configure(
         input.id,
         input.configuration,
         input.reviewer,
+        None,
     )?;
     let row = stored::Connection {
         id: input.id,
@@ -192,8 +193,12 @@ fn seal(
     id: Uuid,
     config: Configuration,
     reviewer: Option<Reviewer>,
+    authorization: Option<Uuid>,
 ) -> Result<(Source, [u8; 32], String)> {
-    let bytes = serde_json::to_vec(&config)?;
+    let bytes = match authorization {
+        Some(id) => organization::vault::encode(id, &config)?,
+        None => serde_json::to_vec(&config)?,
+    };
     let policies = &config.policies;
     if policies.len() > stored::policies::CATALOG.len()
         || policies
@@ -210,8 +215,8 @@ fn seal(
             "Advisory reviews and policy reports require a CI job",
         ));
     }
-    // A retry reuses its connection ID. Compare the entire request, including
-    // its credential, independently of the randomized encryption nonce.
+    // Linked jobs identify the authorization, never its rotating key. A retry
+    // compares the saved target independently of the encryption nonce.
     let revision = *blake3::keyed_hash(
         &blake3::derive_key("crab CI configuration identity v1", &key),
         &bytes,

@@ -1,5 +1,6 @@
 //! Register a private GitHub App, then bind a selected result or workflow.
 use super::*;
+use crate::cells::organization::integrations::GithubApp;
 use crate::config::{pinned, valid_repository_component};
 use github::api_request;
 use jsonwebtoken::EncodingKey;
@@ -31,16 +32,25 @@ pub(super) enum Step {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Registration {
-    id: u64,
-    slug: String,
-    pem: String,
+pub(super) struct Registration {
+    pub id: u64,
+    pub slug: String,
+    pub pem: String,
+}
+
+#[derive(Deserialize)]
+struct Account {
+    login: String,
 }
 
 #[derive(Deserialize)]
 struct Installation {
     id: u64,
     app_id: u64,
+    app_slug: String,
+    account: Account,
+    permissions: Value,
+    suspended_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -74,7 +84,62 @@ async fn api<T: serde::de::DeserializeOwned>(request: reqwest::RequestBuilder) -
     ))
 }
 
+impl Purpose {
+    pub(super) fn require(self, app: &GithubApp) -> Result<()> {
+        match self {
+            Self::GithubActions if app.actions => Ok(()),
+            Self::GithubChecks if app.checks => Ok(()),
+            _ => Err(Error::Invalid(
+                "This GitHub installation lacks the required permissions",
+            )),
+        }
+    }
+}
+
 impl Registration {
+    pub(super) async fn verify(&self, id: Uuid, version: u64) -> Result<GithubApp> {
+        if self.pem.len() > 16384 {
+            return Err(Error::Invalid("GitHub App key too large"));
+        }
+        let client =
+            http::client().map_err(|_| Error::CellContract("GitHub client unavailable"))?;
+        let installations: Vec<Installation> =
+            api(api_request(&client, Method::GET, "app/installations").bearer_auth(self.jwt()?))
+                .await?;
+        let [installation] = installations.as_slice() else {
+            return Err(Error::Invalid(
+                "Install the private App on one account, then refresh repositories.",
+            ));
+        };
+        if installation.app_id != self.id
+            || app::number(installation.id).is_err()
+            || installation.suspended_at.is_some()
+            || !valid_repository_component(&installation.app_slug)
+            || !valid_repository_component(&installation.account.login)
+        {
+            return Err(Error::Invalid(
+                "Expected an active installation of this GitHub App",
+            ));
+        }
+        let permissions = &installation.permissions;
+        let readable = |value: &Value| matches!(value.as_str(), Some("read" | "write"));
+        if !readable(&permissions["contents"]) {
+            return Err(Error::Invalid(
+                "The GitHub installation needs Contents read access",
+            ));
+        }
+        Ok(GithubApp {
+            id,
+            version,
+            app_id: self.id,
+            installation: installation.id,
+            slug: installation.app_slug.clone(),
+            account: installation.account.login.clone(),
+            actions: permissions["actions"] == "write",
+            checks: readable(&permissions["checks"]),
+        })
+    }
+
     fn jwt(&self) -> Result<String> {
         let invalid = |_| Error::Invalid("GitHub App key unavailable");
         let key = EncodingKey::from_rsa_pem(self.pem.as_bytes()).map_err(invalid)?;
@@ -104,7 +169,13 @@ async fn exchange(server: &Server, org: Uuid, actor: Uuid, input: Step) -> Resul
                 return Err(Error::Invalid("Invalid GitHub App registration"));
             }
             app.jwt()?;
-            let state = issue(server, org, actor, b"github-app", (provider, &app))?;
+            let state = issue(
+                server,
+                org,
+                actor,
+                b"github-app",
+                (provider, Uuid::now_v7(), &app),
+            )?;
             return Ok(json!({"state":state,"slug":app.slug}));
         }
         Step::Repositories { state } => (state, None),
@@ -115,21 +186,16 @@ async fn exchange(server: &Server, org: Uuid, actor: Uuid, input: Step) -> Resul
             sample_branch,
         } => (state, Some((repository_id, github_app, sample_branch))),
     };
-    let (purpose, app): (Purpose, Registration) = read(server, org, actor, b"github-app", &state)?;
-    let jwt = app.jwt()?;
-    let installations: Vec<Installation> =
-        api(api_request(&client, Method::GET, "app/installations").bearer_auth(&jwt)).await?;
-    // The private manifest permits installation only on the App owner's account.
-    let [installation] = installations.as_slice() else {
-        return Err(Error::Invalid(
-            "Install the private App on one account, then refresh repositories.",
-        ));
+    let (purpose, reference): (Purpose, vault::Reference) =
+        read(server, org, actor, b"github-selection", &state)?;
+    let (info, pem) = vault::resolve(server, org, reference).await?;
+    purpose.require(&info)?;
+    let app = Registration {
+        id: info.app_id,
+        slug: info.slug,
+        pem,
     };
-    if installation.app_id != app.id || app::number(installation.id).is_err() {
-        return Err(Error::Invalid(
-            "GitHub returned a different App installation",
-        ));
-    }
+    let jwt = app.jwt()?;
     #[derive(Deserialize)]
     struct Token {
         token: String,
@@ -138,7 +204,7 @@ async fn exchange(server: &Server, org: Uuid, actor: Uuid, input: Step) -> Resul
         api_request(
             &client,
             Method::POST,
-            &format!("app/installations/{}/access_tokens", installation.id),
+            &format!("app/installations/{}/access_tokens", info.installation),
         )
         .bearer_auth(&jwt)
     };
@@ -260,7 +326,7 @@ async fn exchange(server: &Server, org: Uuid, actor: Uuid, input: Step) -> Resul
         let job = match purpose {
             Purpose::GithubActions => Job::GithubActions(GitHubActionsJob {
                 app_id: app.id,
-                installation: installation.id,
+                installation: info.installation,
                 repository: repo.full_name.clone(),
                 repository_id: repo.id,
                 workflow: item.id,
@@ -274,215 +340,22 @@ async fn exchange(server: &Server, org: Uuid, actor: Uuid, input: Step) -> Resul
                 check_name: item.name.clone(),
                 reader: Some(github::Installation {
                     app_id: app.id,
-                    installation: installation.id,
+                    installation: info.installation,
                     repository_id: repo.id,
                 }),
             }),
         };
-        let config = Configuration {
-            policies: vec![],
-            job,
-            secret: app.pem.clone(),
-        };
-        let grant = issue(server, org, actor, b"setup-choice", config)?;
+        let grant = issue(
+            server,
+            org,
+            actor,
+            b"setup-choice",
+            vault::Choice { job, reference },
+        )?;
         choices.push(json!({"name":item.name,"id":item.id,"grant":grant}));
     }
     Ok(json!({"choices":choices,"branches":branches,"branch":branch,"sha":head.sha}))
 }
 
 #[cfg(test)]
-#[tokio::test]
-async fn github_manifest_binds_discovery_and_saved_targets_to_the_authorizing_owner() {
-    use crate::tests::http::Harness;
-    let h = Harness::with_pipelines(|_| async { Pipelines::default() }).await;
-    let (org, alice, bob) = crate::tests::http::organizations::bootstrap(&h).await;
-    let session = h.login().await;
-    let key = std::process::Command::new("openssl")
-        .args(["genpkey", "-algorithm", "RSA"])
-        .output()
-        .unwrap();
-    assert!(key.status.success());
-    let pem = String::from_utf8(key.stdout).unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let handler = move |request: axum::extract::Request| {
-        let pem = pem.clone();
-        async move {
-            let path = request
-                .uri()
-                .path()
-                .strip_prefix("/api.github.com/")
-                .unwrap()
-                .to_owned();
-            let sha = "a".repeat(40);
-            Json(match path.as_str() {
-                "app-manifests/code/conversions" => {
-                    json!({"id":7,"slug":"demo","pem":pem,"client_secret":"unused"})
-                }
-                "app/installations" => json!([{"id":8,"app_id":7}]),
-                "app/installations/8/access_tokens" => {
-                    let bytes = axum::body::to_bytes(request.into_body(), 2048)
-                        .await
-                        .unwrap();
-                    let input: Value = serde_json::from_slice(&bytes).unwrap();
-                    if input["permissions"]["metadata"].is_null() {
-                        assert_eq!(input["repository_ids"], json!([42]));
-                        assert_ne!(input["permissions"]["actions"], "write");
-                    }
-                    json!({"token":"fixture-token"})
-                }
-                "installation/repositories" => json!({"repositories":[
-                    {"id":42,"full_name":"team/ci","private":true,"default_branch":"main"},
-                    {"id":43,"full_name":"team/public","private":false,"default_branch":"main"}
-                ]}),
-                "repos/team/ci/commits" => json!([{"sha":sha}]),
-                "repos/team/ci/branches" => json!([
-                    {"name":"feature/ui","commit":{"sha":"b".repeat(40)}},
-                    {"name":"broken","commit":{"sha":"HEAD"}}
-                ]),
-                path if path == format!("repos/team/ci/commits/{}/check-runs", "b".repeat(40)) => {
-                    json!({"total_count":2,"check_runs":[
-                        {"id":15,"app":{"id":21,"slug":"other"},"head_sha":"b".repeat(40),"name":"Visual","status":"completed","conclusion":"success"},
-                        {"id":16,"app":{"id":22,"slug":"chromatic-com"},"head_sha":"b".repeat(40),"name":"Visual","status":"completed","conclusion":"success"}
-                    ]})
-                }
-                "repos/team/ci/actions/workflows" => {
-                    json!({"workflows":[{"id":13,"state":"active","name":"CI"}]})
-                }
-                path if path == format!("repos/team/ci/commits/{sha}/check-runs") => {
-                    json!({"total_count":1,"check_runs":[
-                        {"id":14,"app":{"id":13,"slug":"socket-security"},"head_sha":sha,"name":"CI","status":"completed","conclusion":"success"}
-                    ]})
-                }
-                _ => panic!("unexpected GitHub request"),
-            })
-        }
-    };
-    let task = tokio::spawn(async move {
-        axum::serve(listener, Router::new().fallback(handler))
-            .await
-            .unwrap()
-    });
-    deployments::tests::FIXTURE
-        .scope(origin, async {
-            for provider in [Purpose::GithubActions, Purpose::GithubChecks] {
-                let run = |actor, step| exchange(&h.server, org, actor, step);
-                let start = run(
-                    alice,
-                    Step::Register {
-                        code: "code".into(),
-                        provider,
-                    },
-                )
-                .await
-                .unwrap();
-                assert!(!start.to_string().contains("PRIVATE KEY"));
-                let state = start["state"].as_str().unwrap().to_owned();
-                assert!(
-                    run(
-                        bob,
-                        Step::Repositories {
-                            state: state.clone()
-                        }
-                    )
-                    .await
-                    .is_err()
-                );
-                let repos = run(
-                    alice,
-                    Step::Repositories {
-                        state: state.clone(),
-                    },
-                )
-                .await
-                .unwrap();
-                let actions = matches!(provider, Purpose::GithubActions);
-                assert_eq!(
-                    repos["repositories"].as_array().unwrap().len(),
-                    if actions { 1 } else { 2 }
-                );
-                let select = |id| Step::Choices {
-                    state: state.clone(),
-                    repository_id: id,
-                    github_app: (!actions).then(|| "socket-security".into()),
-                    sample_branch: None,
-                };
-                assert!(run(alice, select(99)).await.is_err());
-                let targets = run(alice, select(42)).await.unwrap();
-                assert!(!targets.to_string().contains("PRIVATE KEY"));
-                let sample = |branch: &str| Step::Choices {
-                    state: state.clone(),
-                    repository_id: 42,
-                    github_app: Some("chromatic-com".into()),
-                    sample_branch: Some(branch.to_owned()),
-                };
-                if actions {
-                    assert!(run(alice, sample("feature/ui")).await.is_err());
-                } else {
-                    assert_eq!(targets["branches"], json!(["main", "feature/ui"]));
-                    assert!(run(alice, sample("missing")).await.is_err());
-                    let visual = run(alice, sample("feature/ui")).await.unwrap();
-                    assert_eq!(visual["sha"], "b".repeat(40));
-                    assert_eq!(visual["choices"].as_array().unwrap().len(), 1);
-                    let choice = &visual["choices"][0];
-                    assert_eq!(choice["id"], 22);
-                    let config: Configuration = read(
-                        &h.server,
-                        org,
-                        alice,
-                        b"setup-choice",
-                        choice["grant"].as_str().unwrap(),
-                    )
-                    .unwrap();
-                    let Job::GithubChecks(job) = config.job else {
-                        panic!()
-                    };
-                    assert_eq!(job.github_app.as_deref(), Some("chromatic-com"));
-                    assert_eq!(job.check_name, "Visual");
-                }
-                let grant = targets["choices"][0]["grant"].as_str().unwrap();
-                assert!(
-                    read::<Configuration>(&h.server, org, bob, b"setup-choice", grant).is_err()
-                );
-                assert!(
-                    read::<Configuration>(&h.server, Uuid::now_v7(), alice, b"setup-choice", grant)
-                        .is_err()
-                );
-                let config: Configuration =
-                    read(&h.server, org, alice, b"setup-choice", grant).unwrap();
-                if let Job::GithubActions(job) = &config.job {
-                    assert_eq!(
-                        (
-                            job.app_id,
-                            job.installation,
-                            job.repository_id,
-                            job.workflow
-                        ),
-                        (7, 8, 42, 13)
-                    );
-                    assert_eq!(job.commit, "a".repeat(40));
-                } else {
-                    let Source::Results(reader) = config.adapter(&h.server).unwrap() else {
-                        panic!()
-                    };
-                    reader.inspect(Some(&"a".repeat(40))).await.unwrap();
-                }
-                let path = format!("/api/organizations/{org}/integrations");
-                let response = h
-                    .write(
-                        Method::POST,
-                        &path,
-                        &session,
-                        json!({"id":Uuid::now_v7(),"name":provider,"setup_grant":grant}),
-                    )
-                    .await
-                    .error_for_status()
-                    .unwrap();
-                let body: Value = response.json().await.unwrap();
-                assert_eq!(body["ci_token"].is_string(), actions);
-            }
-        })
-        .await;
-    task.abort();
-    h.close().await;
-}
+mod tests;
