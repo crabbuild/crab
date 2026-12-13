@@ -1,18 +1,8 @@
 import { useState } from "react";
-import {
-  MarkGithubIcon,
-  ShieldCheckIcon,
-  TriangleUpIcon,
-  GlobeIcon,
-  RocketIcon,
-  GraphIcon,
-  GitBranchIcon,
-  StackIcon,
-  CloudIcon,
-  PlugIcon,
-  PlusIcon,
-  SearchIcon,
-} from "@primer/octicons-react";
+import { ShieldCheckIcon, PlusIcon, SearchIcon } from "@primer/octicons-react";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { ProviderMark } from "@/features/settings/provider-mark";
+import { SharedConnection, type SharedJob } from "./shared-connection";
 import { useMutation } from "@/components/discussion/mutations";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
@@ -33,84 +23,24 @@ import {
 import { MutationError } from "./feedback";
 
 const providers = {
-  vercel: [
-    TriangleUpIcon,
-    "Check preview or production deployments for a team project",
-    "bg-foreground text-background",
-  ],
-  netlify: [
-    GlobeIcon,
-    "Check Deploy Previews, branch deploys or production builds",
-    "bg-teal-500/15 text-teal-700 dark:text-teal-300",
-  ],
-  cloudflare_pages: [
-    CloudIcon,
-    "Check the final deploy stage for a Pages project",
-    "bg-orange-500/15 text-orange-700 dark:text-orange-300",
-  ],
-  render: [
-    RocketIcon,
-    "Check when a Git commit goes live on a service",
-    "bg-purple-500/15 text-purple-700 dark:text-purple-300",
-  ],
-  sonarqube: [
-    GraphIcon,
-    "Read the quality gate for a project analysis by commit",
-    "bg-sky-500/15 text-sky-700 dark:text-sky-300",
-  ],
-  codecov: [
-    GraphIcon,
-    "Require a minimum coverage percentage by commit",
-    "bg-pink-500/15 text-pink-700 dark:text-pink-300",
-  ],
-  github_checks: [
-    MarkGithubIcon,
-    "Read security, quality and coverage checks by commit",
-    "bg-foreground text-background",
-  ],
-  gitlab_status: [
-    GitBranchIcon,
-    "Read security, test and deployment statuses by commit",
-    "bg-orange-500/15 text-orange-700 dark:text-orange-300",
-  ],
-  github_actions: [
-    MarkGithubIcon,
-    "Run a workflow with a GitHub App",
-    "bg-foreground text-background",
-  ],
-  gitlab: [
-    GitBranchIcon,
-    "Start a GitLab.com project pipeline",
-    "bg-orange-500/15 text-orange-700 dark:text-orange-300",
-  ],
-  buildkite: [
-    StackIcon,
-    "Queue builds on your Buildkite agents",
-    "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
-  ],
-  azure_pipelines: [
-    CloudIcon,
-    "Run an Azure DevOps YAML pipeline",
-    "bg-blue-500/15 text-blue-700 dark:text-blue-300",
-  ],
-  external: [
-    PlugIcon,
-    "Connect a custom runner over HTTPS",
-    "bg-purple-500/15 text-purple-700 dark:text-purple-300",
-  ],
-} satisfies Record<Provider, [typeof PlugIcon, string, string]>;
+  vercel: "Check preview and production deployments",
+  netlify: "Check preview, branch or production builds",
+  cloudflare_pages: "Check the final deploy stage for a Pages project",
+  render: "Check when a Git commit goes live on a service",
+  sonarqube: "Read the quality gate for a project analysis by commit",
+  codecov: "Require a minimum coverage percentage by commit",
+  github_checks: "Read security, quality and coverage checks",
+  gitlab_status: "Read security, test and deployment statuses",
+  github_actions: "Run a workflow with a GitHub App",
+  gitlab: "Start a GitLab.com project pipeline",
+  buildkite: "Queue builds on your Buildkite agents",
+  azure_pipelines: "Run an Azure DevOps YAML pipeline",
+  external: "Connect a custom runner over HTTPS",
+} satisfies Record<Provider, string>;
 
 interface Tokens {
   ci_token: string;
   review_token?: string | null;
-}
-
-interface Job {
-  id: string;
-  name: string;
-  label: string;
-  provider: Provider;
-  reviewer?: IntegrationProvider | null;
 }
 
 export function OrganizationIntegrations({
@@ -122,7 +52,7 @@ export function OrganizationIntegrations({
 }) {
   const path = `/api/organizations/${organization}/integrations`;
   const state = useRequest<{
-    items: Job[];
+    items: SharedJob[];
     available: boolean;
     reviewers: IntegrationProvider[];
     policies?: Policy[];
@@ -131,10 +61,10 @@ export function OrganizationIntegrations({
   const [query, setQuery] = useState("");
   const [provider, setProvider] = useState<Provider>();
   const [preset, setPreset] = useState<Policy>();
-  const [removing, setRemoving] = useState<string>();
+  const [tab, setTab] = useState<string>();
   const [tokens, setTokens] = useState<Tokens>();
   const choices = (Object.keys(providers) as Provider[]).filter((key) =>
-    `${providerName(key)} ${providers[key][1]}`
+    `${providerName(key)} ${providers[key]}`
       .toLowerCase()
       .includes(query.trim().toLowerCase()),
   );
@@ -148,26 +78,20 @@ export function OrganizationIntegrations({
     if (!result) return false;
     if ("ci_token" in result) setTokens(result);
     setQuery("");
+    setTab(undefined);
     state.retry();
     return true;
   }
 
-  async function remove(id: string) {
-    if (!(await mutation.run(`${path}/${id}`, "DELETE", {}))) return;
-    setRemoving(undefined);
-    state.retry();
-  }
-
   return (
-    <section className="grid gap-5" aria-labelledby="org-ci-title">
+    <section className="grid min-w-0 gap-5" aria-labelledby="org-ci-title">
       <div>
         <h2 id="org-ci-title" className="text-xl font-semibold">
           Integrations
         </h2>
         <p className="mt-1 text-sm text-muted-foreground">
-          Share trusted CI jobs, advisory reviews and existing results with this
-          organization. Repository admins can use it for pull requests and merge
-          candidates without seeing provider credentials.
+          Connect a service once. Repository admins can use its checks without
+          seeing your credentials.
         </p>
       </div>
       <MutationError error={mutation.error} />
@@ -203,76 +127,16 @@ export function OrganizationIntegrations({
       <Result state={state} timingLabel="Organization connections">
         {({ available, items, reviewers = [], policies = [] }) => (
           <>
-            {items.length > 0 && (
-              <section aria-label="Shared connections" className="grid gap-2">
-                <h3 className="font-semibold">Shared connections</h3>
-                <ul className="divide-y rounded-lg border">
-                  {items.map((job) => (
-                    <li key={job.id} className="grid gap-2 p-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="min-w-0 break-words text-sm">
-                          <strong>{job.name}</strong>
-                          <p className="text-muted-foreground">
-                            {providerName(job.provider)} · {job.label}
-                            {job.reviewer &&
-                              ` · ${providerName(job.reviewer)} review`}
-                          </p>
-                        </div>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          aria-label={`Remove ${job.name}`}
-                          disabled={
-                            mutation.pending || Boolean(provider || tokens)
-                          }
-                          onClick={() => setRemoving(job.id)}
-                        >
-                          Remove
-                        </Button>
-                      </div>
-                      {removing === job.id && (
-                        <div className="grid gap-2 rounded-md bg-muted p-3 text-sm">
-                          <p>
-                            All repositories will lose access. Required checks
-                            using this connection will block merges until their
-                            rules change.
-                          </p>
-                          <div className="flex gap-2">
-                            <Button
-                              size="sm"
-                              variant="destructive"
-                              disabled={mutation.pending}
-                              onClick={() => void remove(job.id)}
-                            >
-                              Remove connection
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              disabled={mutation.pending}
-                              onClick={() => setRemoving(undefined)}
-                            >
-                              Cancel
-                            </Button>
-                          </div>
-                        </div>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-              </section>
-            )}
-            {!available ? (
-              <p>
-                Integrations need a shared authentication state key on the
-                server.
-              </p>
-            ) : provider ? (
+            {available && provider ? (
               <div className="rounded-lg border">
                 <ConfigureIntegration
                   pending={mutation.pending}
                   policies={policies}
                   organization={{
+                    githubSetup: (input) =>
+                      mutation.run(path + "/github/setup", "POST", input),
+                    authorizeNetlify: (input) =>
+                      mutation.run(path + "/netlify/oauth", "POST", input),
                     preset,
                     provider,
                     close: () => {
@@ -289,10 +153,25 @@ export function OrganizationIntegrations({
                 />
               </div>
             ) : (
-              <div className="grid gap-3">
+              <Tabs
+                value={tab ?? (items.length ? "connected" : "available")}
+                onValueChange={(value) => {
+                  setTab(value);
+                  setQuery("");
+                }}
+                className="min-w-0 gap-5"
+              >
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <h3 className="font-semibold">Connector catalog</h3>
-                  <div className="relative w-full sm:w-56">
+                  <TabsList aria-label="Integration views">
+                    <TabsTrigger value="available" className="px-3">
+                      Available
+                    </TabsTrigger>
+                    <TabsTrigger value="connected" className="px-3">
+                      Connected{" "}
+                      <span className="font-mono text-xs">{items.length}</span>
+                    </TabsTrigger>
+                  </TabsList>
+                  <div className="relative w-full sm:w-64">
                     <SearchIcon
                       aria-hidden="true"
                       className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground"
@@ -307,80 +186,143 @@ export function OrganizationIntegrations({
                     />
                   </div>
                 </div>
-                {[
-                  {
-                    name: "Connector catalog",
-                    title: "CI/CD jobs and code review",
-                    items: choices.filter((key) => !readsResults(key)),
-                  },
-                  {
-                    name: "Deployment connectors",
-                    title: "Deployments and previews",
-                    items: choices.filter(isDeployment),
-                  },
-                  {
-                    name: "Result connectors",
-                    title: "Security and quality results",
-                    items: choices.filter(
-                      (key) => readsResults(key) && !isDeployment(key),
-                    ),
-                  },
-                ].map(({ name, title, items: group }) => {
-                  if (!group.length) return null;
-                  return (
-                    <section
-                      key={name}
-                      aria-label={name}
-                      className="grid gap-2"
-                    >
-                      <h4 className="text-sm font-semibold">{title}</h4>
-                      <div className="grid gap-2 lg:grid-cols-2">
-                        {group.map((key) => {
-                          const [Icon, description, color] = providers[key];
-                          return (
-                            <button
-                              type="button"
-                              className="flex items-center gap-3 rounded-lg border p-3 text-left transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                              key={key}
-                              disabled={Boolean(tokens || removing)}
-                              aria-label={`Connect ${providerName(key)}`}
-                              onClick={() => setProvider(key)}
-                            >
-                              <span
-                                className={`grid size-9 shrink-0 place-items-center rounded-lg ${color}`}
-                              >
-                                <Icon size={20} aria-hidden="true" />
-                              </span>
-                              <span className="flex-1 text-sm">
-                                <strong className="block font-medium">
-                                  {providerName(key)}
-                                </strong>
-                                <span className="text-muted-foreground">
-                                  {description}
-                                </span>
-                              </span>
-                              <PlusIcon
-                                aria-hidden="true"
-                                className="shrink-0 text-muted-foreground"
-                              />
-                            </button>
-                          );
-                        })}
+                {!available && (
+                  <p>
+                    Integrations need a shared authentication state key on the
+                    server.
+                  </p>
+                )}
+                <TabsContent value="connected">
+                  <section
+                    aria-label="Shared connections"
+                    className="grid min-w-0 gap-3"
+                  >
+                    <h3 className="font-semibold">Shared connections</h3>
+                    {items.length === 0 ? (
+                      <div className="grid justify-items-start gap-3 rounded-lg border border-dashed p-6">
+                        <p>No shared connections yet.</p>
+                        <Button
+                          size="sm"
+                          onClick={() => {
+                            setTab("available");
+                            setQuery("");
+                          }}
+                        >
+                          Browse connectors
+                        </Button>
                       </div>
-                    </section>
-                  );
-                })}
-                <PolicyCatalog
-                  policies={policies}
-                  query={query}
-                  hasMatches={choices.length > 0}
-                  disabled={Boolean(tokens || removing)}
-                  choose={(policy) => {
-                    setPreset(policy);
-                    setProvider("github_checks");
-                  }}
-                />
-              </div>
+                    ) : (
+                      <ul className="divide-y rounded-lg border">
+                        {items
+                          .filter((job) =>
+                            [job.name, job.label, providerName(job.provider)]
+                              .join(" ")
+                              .toLowerCase()
+                              .includes(query.trim().toLowerCase()),
+                          )
+                          .map((job) => (
+                            <SharedConnection
+                              key={job.id + ":" + job.version}
+                              job={job}
+                              csrf={csrf}
+                              path={path}
+                              disabled={!available || Boolean(tokens)}
+                              refresh={() => {
+                                setQuery("");
+                                state.retry();
+                              }}
+                            />
+                          ))}
+                        <li className="hidden p-4 only:block" role="status">
+                          No matching connections.
+                        </li>
+                      </ul>
+                    )}
+                  </section>
+                </TabsContent>
+                <TabsContent
+                  value="available"
+                  className="grid gap-5 data-[state=inactive]:hidden"
+                >
+                  {[
+                    {
+                      name: "Connector catalog",
+                      title: "CI/CD jobs and code review",
+                      items: choices.filter((key) => !readsResults(key)),
+                    },
+                    {
+                      name: "Deployment connectors",
+                      title: "Deployments and previews",
+                      items: choices.filter(isDeployment),
+                    },
+                    {
+                      name: "Result connectors",
+                      title: "Security and quality results",
+                      items: choices.filter(
+                        (key) => readsResults(key) && !isDeployment(key),
+                      ),
+                    },
+                  ].map(({ name, title, items: group }) => {
+                    if (!group.length) return null;
+                    return (
+                      <section
+                        key={name}
+                        aria-label={name}
+                        className="grid gap-2"
+                      >
+                        <h3 className="text-sm font-semibold">{title}</h3>
+                        <div className="grid gap-x-6 gap-y-1 lg:grid-cols-2">
+                          {group.map((key) => {
+                            const description = providers[key];
+                            const connected = items.filter(
+                              (job) => job.provider === key,
+                            ).length;
+                            return (
+                              <button
+                                type="button"
+                                className="group flex min-w-0 items-center gap-3 rounded-lg p-2 text-left transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                                key={key}
+                                disabled={!available || Boolean(tokens)}
+                                aria-label={`Connect ${providerName(key)}`}
+                                onClick={() => setProvider(key)}
+                              >
+                                <ProviderMark provider={key} />
+                                <span className="flex-1 text-sm">
+                                  <strong className="flex flex-wrap items-center gap-x-2 font-medium">
+                                    {providerName(key)}
+                                    {connected > 0 && (
+                                      <span className="text-xs font-normal text-muted-foreground">
+                                        {connected} connected
+                                      </span>
+                                    )}
+                                  </strong>
+                                  <span className="text-muted-foreground">
+                                    {description}
+                                  </span>
+                                </span>
+                                <PlusIcon
+                                  aria-hidden="true"
+                                  className="shrink-0 text-muted-foreground group-hover:text-foreground"
+                                />
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </section>
+                    );
+                  })}
+                  <PolicyCatalog
+                    policies={policies}
+                    query={query}
+                    hasMatches={choices.length > 0}
+                    disabled={!available || Boolean(tokens)}
+                    choose={(policy) => {
+                      setPreset(policy);
+                      setProvider("github_checks");
+                    }}
+                  />
+                </TabsContent>
+              </Tabs>
             )}
           </>
         )}
@@ -417,7 +359,7 @@ function PolicyCatalog({
     );
   return (
     <section aria-label="Policy integrations" className="grid gap-3">
-      <h4 className="text-sm font-semibold">Policy results</h4>
+      <h3 className="text-sm font-semibold">Policy results</h3>
       <p className="text-sm text-muted-foreground">
         Use a published GitHub check, a GitLab status or a trusted CI job. Crab
         reads the decision through that source. No vendor credentials are
@@ -442,7 +384,7 @@ function PolicyCatalog({
             </span>
             <PlusIcon
               aria-hidden="true"
-              className="shrink-0 text-muted-foreground"
+              className="shrink-0 text-muted-foreground group-hover:text-foreground"
             />
           </button>
         ))}

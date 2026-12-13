@@ -4,11 +4,13 @@ use super::*;
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct GithubChecks {
-    repository: String,
-    app_id: u64,
+    pub repository: String,
+    pub app_id: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    github_app: Option<String>,
-    check_name: String,
+    pub reader: Option<github::Installation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_app: Option<String>,
+    pub check_name: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -43,7 +45,7 @@ pub(super) struct Reader {
 fn valid_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && s.trim() == s && !s.chars().any(char::is_control)
 }
-fn valid_repository(s: &str) -> bool {
+pub(super) fn valid_repository(s: &str) -> bool {
     s.split_once('/').is_some_and(|(owner, repo)| {
         [owner, repo]
             .into_iter()
@@ -65,13 +67,12 @@ fn github_checks(
     sha: &str,
     token: &str,
 ) -> reqwest::RequestBuilder {
-    let request = client
-        .get(format!(
-            "https://api.github.com/repos/{repo}/commits/{sha}/check-runs"
-        ))
-        .header("X-GitHub-Api-Version", github::API_VERSION)
-        .header("Accept", "application/vnd.github+json")
-        .query(&[("filter", "latest")]);
+    let request = github::api_request(
+        client,
+        reqwest::Method::GET,
+        &format!("repos/{repo}/commits/{sha}/check-runs"),
+    )
+    .query(&[("filter", "latest")]);
     authenticated(request, token)
 }
 
@@ -174,7 +175,10 @@ impl Reader {
                     && valid_publisher(job.github_app.as_deref())
                     && app::number(job.app_id).is_ok()
                     && valid_name(&job.check_name)
-                    && optional_token
+                    && job
+                        .reader
+                        .as_ref()
+                        .map_or(optional_token, |reader| reader.valid(&secret))
             }
             Source::Gitlab(job) => {
                 app::number(job.project_id).is_ok()
@@ -228,6 +232,26 @@ impl Reader {
         }
     }
 
+    pub(super) async fn inspect(&self, sha: Option<&str>) -> Result<Value> {
+        if let Source::Deployment(target) = &self.source {
+            let (account, selected) = target.resource();
+            let items = account.resources(&self.secret).await?;
+            return Ok(json!({"items":items, "selected":selected}));
+        }
+        let sha = sha.ok_or(Error::Invalid("Enter a commit SHA with a published result"))?;
+        statuses::parse_oid(sha)?;
+        let outcome = self
+            .lookup(sha)
+            .await
+            .map_err(|_| {
+                Error::Invalid(
+                    "Could not verify the provider result. Check the source and permissions.",
+                )
+            })?
+            .ok_or(Error::Invalid("No matching result for this commit"))?;
+        Ok(json!({"message":outcome.summary}))
+    }
+
     async fn lookup(&self, sha: &str) -> std::result::Result<Option<Outcome>, ProviderError> {
         match &self.source {
             Source::Deployment(target) => target.lookup(&self.client, &self.secret, sha).await,
@@ -247,8 +271,15 @@ impl Reader {
                 job.verify(sha, commit)
             }
             Source::Github(job) => {
-                let request = github_checks(&self.client, &job.repository, sha, &self.secret)
-                    .query(&[
+                let token;
+                let credential = if let Some(reader) = &job.reader {
+                    token = reader.checks_token(&self.client, &self.secret).await?;
+                    &token
+                } else {
+                    &self.secret
+                };
+                let request =
+                    github_checks(&self.client, &job.repository, sha, credential).query(&[
                         ("app_id", job.app_id.to_string()),
                         ("check_name", job.check_name.clone()),
                         ("per_page", "2".into()),
@@ -515,6 +546,7 @@ mod tests {
         let job = GithubChecks {
             repository: "team/ci".into(),
             app_id: 7,
+            reader: None,
             github_app: None,
             check_name: "Policy".into(),
         };
@@ -552,6 +584,7 @@ mod tests {
         let job = GithubChecks {
             repository: "team/repo".into(),
             app_id: 7,
+            reader: None,
             github_app: Some("socket-security".into()),
             check_name: "Policy".into(),
         };

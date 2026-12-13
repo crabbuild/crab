@@ -213,18 +213,22 @@ fn seal(
         &bytes,
     )
     .as_bytes();
+    let sealed = encrypt(&key, &aad(scope, id, &revision), &bytes)?;
+    Ok((adapter, revision, sealed))
+}
+
+fn encrypt(key: &[u8; 32], context: &[u8], bytes: &[u8]) -> Result<String> {
     let nonce: [u8; 24] = rand::random();
-    let ciphertext = XChaCha20Poly1305::new((&key).into())
+    let ciphertext = XChaCha20Poly1305::new(key.into())
         .encrypt(
             XNonce::from_slice(&nonce),
             Payload {
-                msg: &bytes,
-                aad: &aad(scope, id, &revision),
+                msg: bytes,
+                aad: context,
             },
         )
         .map_err(|_| Error::CellContract("Could not encrypt CI configuration"))?;
-    let sealed = STANDARD.encode([nonce.as_slice(), &ciphertext].concat());
-    Ok((adapter, revision, sealed))
+    Ok(STANDARD.encode([nonce.as_slice(), &ciphertext].concat()))
 }
 
 pub(super) async fn adapter(
@@ -264,20 +268,28 @@ fn open(
     revision: &[u8; 32],
     sealed: String,
 ) -> Result<Source> {
+    let config: Configuration = decrypt(&key, &aad(scope, id, revision), &sealed)?;
+    config.adapter(server)
+}
+
+fn decrypt<T: serde::de::DeserializeOwned>(
+    key: &[u8; 32],
+    context: &[u8],
+    sealed: &str,
+) -> Result<T> {
     let unreadable = || Error::CellContract("Could not read the stored CI configuration");
     let bytes = STANDARD.decode(sealed).map_err(|_| unreadable())?;
     let (nonce, ciphertext) = bytes.split_at_checked(24).ok_or_else(unreadable)?;
-    let plaintext = XChaCha20Poly1305::new((&key).into())
+    let plaintext = XChaCha20Poly1305::new(key.into())
         .decrypt(
             XNonce::from_slice(nonce),
             Payload {
                 msg: ciphertext,
-                aad: &aad(scope, id, revision),
+                aad: context,
             },
         )
         .map_err(|_| unreadable())?;
-    let config: Configuration = serde_json::from_slice(&plaintext).map_err(|_| unreadable())?;
-    config.adapter(server)
+    serde_json::from_slice(&plaintext).map_err(|_| unreadable())
 }
 
 #[cfg(test)]

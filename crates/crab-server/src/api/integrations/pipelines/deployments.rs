@@ -144,6 +144,18 @@ impl Account {
 }
 
 impl Target {
+    pub(super) fn resource(&self) -> (Account, &str) {
+        match self {
+            Self::Vercel(job) => (Account::Vercel(job.team_id.clone()), &job.project_id),
+            Self::Netlify(job) => (Account::Netlify, &job.site_id),
+            Self::CloudflarePages(job) => (
+                Account::CloudflarePages(job.account_id.clone()),
+                &job.project,
+            ),
+            Self::Render(job) => (Account::Render, &job.service_id),
+        }
+    }
+
     pub(super) fn provider(&self) -> Provider {
         match self {
             Self::Vercel(_) => Provider::Vercel,
@@ -370,4 +382,4 @@ fn render(deploy: &Value) -> Option<CheckConclusion> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -10,6 +10,30 @@ pub(super) struct Buildkite {
     builds: String,
 }
 
+pub(super) async fn resources(organization: &str, token: &str) -> Result<Vec<Value>> {
+    #[derive(Deserialize)]
+    struct Pipeline {
+        id: Uuid,
+        name: String,
+    }
+    let client = http::client().map_err(|_| Error::CellContract("Buildkite client unavailable"))?;
+    let url = format!("https://api.buildkite.com/v2/organizations/{organization}/pipelines");
+    let request = client
+        .get(url)
+        .query(&[("per_page", "50")])
+        .bearer_auth(token);
+    let rows: Vec<Pipeline> = http::send(request).await.map_err(|_| {
+        Error::Invalid(
+            "Could not list Buildkite pipelines. Check organization and pipeline read access.",
+        )
+    })?;
+    Ok(rows
+        .into_iter()
+        .take(50)
+        .map(|r| json!({"id":r.id,"name":r.name}))
+        .collect())
+}
+
 impl Buildkite {
     pub(super) async fn load(config: &crate::BuildkiteBinding) -> crate::Result<Self> {
         Self::new(

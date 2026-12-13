@@ -8,6 +8,10 @@ use crate::{
 };
 use hmac::Mac;
 
+mod github_setup;
+mod manage;
+mod netlify;
+
 pub(in crate::api::integrations) fn routes() -> Router<Arc<Server>> {
     Router::new()
         .route(
@@ -24,7 +28,21 @@ pub(in crate::api::integrations) fn routes() -> Router<Arc<Server>> {
         )
         .route(
             "/api/organizations/{id}/integrations/{binding}",
-            axum::routing::delete(remove),
+            axum::routing::delete(remove)
+                .put(manage::update)
+                .layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route(
+            "/api/organizations/{id}/integrations/{binding}/test",
+            axum::routing::post(manage::test_connection).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/organizations/{id}/integrations/github/setup",
+            axum::routing::post(github_setup::setup).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route(
+            "/api/organizations/{id}/integrations/netlify/oauth",
+            axum::routing::post(netlify::authorize).layer(DefaultBodyLimit::max(4096)),
         )
         .route(
             "/api/repos/{owner}/{name}/settings/integrations/attach",
@@ -37,6 +55,60 @@ fn key(server: &Server) -> Result<[u8; 32]> {
         "crab organization CI configuration encryption v1",
         &encryption_key(server)?,
     ))
+}
+
+#[derive(Deserialize, Serialize)]
+struct Receipt<T> {
+    value: T,
+    expires: i64,
+}
+
+fn now() -> Result<i64> {
+    crate::cells::unix_now_ms().map_err(|_| Error::CellContract("Clock unavailable"))
+}
+
+fn context(org: Uuid, actor: Uuid, kind: &[u8]) -> Vec<u8> {
+    [
+        b"organization-connector-v1".as_slice(),
+        org.as_bytes(),
+        actor.as_bytes(),
+        kind,
+    ]
+    .concat()
+}
+
+fn issue<T: Serialize>(
+    server: &Server,
+    org: Uuid,
+    actor: Uuid,
+    kind: &[u8],
+    value: T,
+) -> Result<String> {
+    let receipt = Receipt {
+        value,
+        expires: now()?.saturating_add(600_000),
+    };
+    encrypt(
+        &key(server)?,
+        &context(org, actor, kind),
+        &serde_json::to_vec(&receipt)?,
+    )
+}
+
+fn read<T: serde::de::DeserializeOwned>(
+    server: &Server,
+    org: Uuid,
+    actor: Uuid,
+    kind: &[u8],
+    sealed: &str,
+) -> Result<T> {
+    let invalid = || Error::Invalid("Provider authorization expired or changed. Connect again.");
+    let receipt: Receipt<T> =
+        decrypt(&key(server)?, &context(org, actor, kind), sealed).map_err(|_| invalid())?;
+    if receipt.expires <= now()? {
+        return Err(invalid());
+    }
+    Ok(receipt.value)
 }
 
 async fn owner(server: &Server, principal: &Principal, id: Uuid) -> Result<Uuid> {
@@ -102,7 +174,13 @@ async fn resources(
     Path(id): Path<Uuid>,
     Json(input): Json<Lookup>,
 ) -> Result<Json<Value>> {
-    owner(&server, &principal, id).await?;
+    let actor = owner(&server, &principal, id).await?;
+    let input = match input {
+        Lookup::Netlify { secret } => Lookup::Netlify {
+            secret: netlify::resolve(&server, id, actor, secret)?,
+        },
+        other => other,
+    };
     let jobs = discover(input).await?;
     owner(&server, &principal, id).await?;
     Ok(Json(jobs))
@@ -173,13 +251,19 @@ async fn list(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>> {
     owner(&server, &principal, id).await?;
-    let items: Vec<_> = entries(&server, id)
-        .await?
+    let entries = entries(&server, id).await?;
+    owner(&server, &principal, id).await?;
+    let items: Vec<_> = entries
         .into_iter()
         .map(|entry| {
-            json!({
-                "id":entry.id,"name":entry.name,"provider":entry.provider,"label":entry.label,"reviewer":entry.reviewer
-            })
+            let mut item = json!({
+                "id":entry.id,"version":entry.version,"name":entry.name,"provider":entry.provider,"label":entry.label,"reviewer":entry.reviewer
+            });
+            // Only the owner needs the reader App ID to rotate its key.
+            if let Some(id) = entry.reader_app_id {
+                item["reader_app_id"] = json!(id);
+            }
+            item
         })
         .collect();
     Ok(Json(
@@ -212,13 +296,55 @@ async fn write(server: Arc<Server>, principal: Principal, id: Uuid, change: Chan
     }
 }
 
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Connection {
+    Manual(Setup),
+    Github {
+        id: Uuid,
+        name: String,
+        github_grant: String,
+        reviewer: Option<Reviewer>,
+        #[serde(default)]
+        policies: Vec<String>,
+    },
+}
+
 async fn save(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
-    Json(input): Json<Setup>,
+    Json(input): Json<Connection>,
 ) -> Result<Json<Value>> {
     let actor = owner(&server, &principal, id).await?;
+    let mut input = match input {
+        Connection::Manual(setup) => setup,
+        Connection::Github {
+            id: binding,
+            name,
+            github_grant,
+            reviewer,
+            policies,
+        } => {
+            let mut configuration: Configuration =
+                read(&server, id, actor, b"github-choice", &github_grant)?;
+            configuration.policies = policies;
+            Setup {
+                id: binding,
+                name,
+                reviewer,
+                configuration,
+            }
+        }
+    };
+    if matches!(&input.configuration.job, Job::Netlify(_)) {
+        input.configuration.secret =
+            netlify::resolve(&server, id, actor, input.configuration.secret)?;
+    }
+    let reader_app_id = match &input.configuration.job {
+        Job::GithubChecks(job) => job.reader.as_ref().map(|reader| reader.app_id),
+        _ => None,
+    };
     let policies = input.configuration.policies.clone();
     let (adapter, revision, sealed) = seal(
         &server,
@@ -233,9 +359,11 @@ async fn save(
         name: input.name,
         provider: adapter.provider(),
         label: adapter.label(&policies),
+        reader_app_id,
         policies,
         reviewer: input.reviewer,
         revision,
+        version: 0,
     };
     let response = if entry.provider.reads_results() {
         json!({"attached":true})
@@ -283,6 +411,7 @@ async fn remove(
 #[derive(Serialize)]
 pub(in crate::api::integrations) struct JobOption {
     pub id: Uuid,
+    version: u64,
     name: String,
     provider: Provider,
     pub label: String,
@@ -329,6 +458,7 @@ pub(in crate::api::integrations) async fn options(
             scope.update(&entry.revision);
             JobOption {
                 id: entry.id,
+                version: entry.version,
                 name: entry.name,
                 provider: entry.provider,
                 label: entry.label,

@@ -4,11 +4,13 @@ use crate::tests::http::Harness;
 use reqwest::Method;
 
 tokio::task_local! {
-    static FIXTURE: String;
+    pub(in crate::api::integrations::pipelines) static FIXTURE: String;
 }
 
 // Only the task running this test can direct requests to the local fixture.
-pub(super) fn route(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+pub(in crate::api::integrations::pipelines) fn route(
+    request: reqwest::RequestBuilder,
+) -> reqwest::RequestBuilder {
     let Ok(origin) = FIXTURE.try_with(Clone::clone) else {
         return request;
     };

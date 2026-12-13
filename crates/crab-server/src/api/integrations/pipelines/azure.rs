@@ -3,9 +3,9 @@ use super::*;
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Job {
-    organization: String,
-    project: String,
-    pipeline_id: u64,
+    pub(super) organization: String,
+    pub(super) project: String,
+    pub(super) pipeline_id: u64,
     branch: String,
     commit: String,
 }
