@@ -394,6 +394,25 @@ A `2xx` response confirms delivery.
   timeout, and reconcile current branch/PR state against Crab's API when
   ordering matters.
 
+## Inspect native workflow sources
+
+Signed-in readers can request
+`GET /api/repos/{owner}/{name}/actions/workflows`. Crab reads direct
+`.yml` and `.yaml` children of `.github/workflows/` from a single default
+branch snapshot. The response identifies the commit and lists each path,
+Git object ID (`oid`) and source diagnostic. An empty repository has a null
+commit. Repeating the request after a push reflects additions and removals.
+
+The listing reports `not_regular_file`, `workflow_too_large` (over 64 KiB)
+or `not_git_text` for individual files. A non-UTF-8 workflow path, more than
+32 paths or over 1 MiB of combined source produces a top-level diagnostic
+and an empty list. Check that diagnostic before interpreting an empty list.
+No links are followed and no large-file pointers are hydrated.
+
+This preview reports `execution_enabled: false`. A null source diagnostic
+does not certify workflow syntax or compatibility. Discovery starts no jobs,
+contacts no external workflow service and creates no required checks.
+
 ## Connect a CI pipeline
 
 Crab can start a configured CI pipeline for each ready pull request,

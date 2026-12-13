@@ -1,3 +1,4 @@
+mod actions;
 mod activity;
 mod archive;
 pub(crate) mod artifact_content;
@@ -655,6 +656,10 @@ pub(crate) fn routes(server: Arc<Server>) -> axum::Router<Arc<Server>> {
         .merge(releases::routes(Arc::clone(&server)))
         .merge(pulls::routes(Arc::clone(&server)))
         .merge(statuses::routes(Arc::clone(&server)))
+        .route(
+            "/api/repos/{owner}/{name}/actions/workflows",
+            axum::routing::get(actions::workflows),
+        )
         .route(
             "/api/repos/{owner}/{name}/code-search",
             axum::routing::get(code_search::search),

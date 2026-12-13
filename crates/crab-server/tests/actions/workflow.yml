@@ -1,0 +1,31 @@
+name: Single job
+on: push
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      value: ${{ steps.build.outputs.value }}
+    steps:
+      - id: build
+        run: |
+          echo prepare >> "$EFFECTS"
+          echo value=repeated >> "$GITHUB_OUTPUT"
+  test:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        variant: [first, second]
+    steps:
+      - uses: fixture/record@v1
+        with:
+          value: ${{ needs.prepare.outputs.value }}
+          variant: ${{ matrix.variant }}
+      - if: matrix.variant == 'first'
+        run: exit 23
+      - run: echo "finished $RECORDED" >> "$EFFECTS"
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo publish >> "$EFFECTS"

@@ -8,6 +8,22 @@ mod ui_assets;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     service_metadata::emit("../build/service_metadata.rs")?;
     let manifest = std::env::var("CARGO_MANIFEST_DIR")?;
+    // The CLI and management endpoint must report the same SDK as the binary.
+    let lock = Path::new(&manifest).join("../../Cargo.lock");
+    println!("cargo:rerun-if-changed={}", lock.display());
+    let packages = std::fs::read_to_string(lock)?.parse::<toml::Table>()?;
+    let mut versions = packages
+        .get("package")
+        .and_then(toml::Value::as_array)
+        .ok_or("missing locked packages")?
+        .iter()
+        .filter(|p| p.get("name").and_then(toml::Value::as_str) == Some("cellar-main"))
+        .filter_map(|p| p.get("version")?.as_str());
+    let version = versions.next().ok_or("missing locked cellar-main")?;
+    if versions.next().is_some() {
+        return Err("multiple locked cellar-main versions".into());
+    }
+    println!("cargo:rustc-env=CRAB_CELLAR_VERSION={version}");
     let root = Path::new(&manifest).join("../../packages/ui/dist");
     println!("cargo:rerun-if-changed={}", root.display());
     if !root.join("index.html").is_file() {

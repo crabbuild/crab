@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Inventory immutable workflow inputs offline. Never evaluate or execute repository code."""
+
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+
+import yaml
+
+
+class Source(yaml.BaseLoader):
+    """Preserve scalar spelling (including 'on') and reject ambiguous input."""
+
+    def compose_node(self, parent, index):
+        if self.check_event(yaml.AliasEvent):
+            raise ValueError(f"line {self.peek_event().start_mark.line + 1}: YAML alias")
+        return super().compose_node(parent, index)
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key, _ in node.value:
+            if not isinstance(key, yaml.ScalarNode) or key.value in seen:
+                raise ValueError(f"line {key.start_mark.line + 1}: complex or duplicate key")
+            seen.add(key.value)
+        return super().construct_mapping(node, deep)
+
+
+def inventory(data):
+    workflow = yaml.load(data.decode("utf-8"), Loader=Source)
+    if not isinstance(workflow, dict) or "on" not in workflow or not workflow.get("jobs"):
+        raise ValueError("missing on or jobs")
+    events = workflow["on"]
+    if isinstance(events, str):
+        events = [events]
+    if not isinstance(events, (dict, list)) or not isinstance(workflow["jobs"], dict):
+        raise ValueError("invalid on or jobs")
+    uses, calls, labels, signals = set(), set(), set(), set()
+    for job in workflow["jobs"].values():
+        if not isinstance(job, dict):
+            raise ValueError("invalid job")
+        if "uses" in job:
+            calls.add(job["uses"])
+            signals.add("reusable workflow")
+            continue
+        if "container" in job or "services" in job:
+            signals.add("job or service container")
+        platform = job.get("runs-on")
+        if not isinstance(platform, str):
+            signals.add("non-scalar or absent runs-on")
+        elif match := re.fullmatch(r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}", platform):
+            # Inventory declared targets only. Exclusions and expressions need a real planner.
+            strategy = job.get("strategy")
+            matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
+            if not isinstance(matrix, dict):
+                matrix = {}
+            axis = matrix.get(match[1])
+            if isinstance(axis, list) and axis and all(isinstance(v, str) for v in axis):
+                labels.update(axis)
+            else:
+                signals.add("matrix requires resolution")
+            if "include" in matrix or "exclude" in matrix:
+                signals.add("matrix requires resolution")
+                for item in matrix.get("include", []):
+                    if isinstance(item, dict) and isinstance(item.get(match[1]), str):
+                        labels.add(item[match[1]])
+        elif "${{" in platform:
+            signals.add("expression in runs-on")
+        else:
+            labels.add(platform)
+        for step in job.get("steps", []):
+            if not isinstance(step, dict):
+                raise ValueError("invalid step")
+            if "uses" in step:
+                uses.add(step["uses"])
+            if re.search(r"\b(?:github\.com|githubusercontent\.com|ghcr\.io)\b", step.get("run", ""), re.I):
+                signals.add("GitHub host in run")
+    if not all(isinstance(name, str) for name in uses | calls):
+        raise ValueError("invalid uses")
+    return {
+        "events": sorted(events),
+        "uses": sorted(uses),
+        "calls": sorted(calls),
+        "runner_labels": sorted(labels),
+        "outside_linux_profile": sorted(labels - {"ubuntu-latest", "ubuntu-24.04"}),
+        "review": sorted(signals),
+    }
+
+
+def dependencies(root, files):
+    # Only the bounded, already inspected Git tree can supply workflow bytes.
+    # Visit each file once per root even when several jobs share a callee.
+    active = set()
+    resolved = {}
+    nested = set()
+    review = set(root["review"])
+
+    def visit(row):
+        active.add(row["path"])
+        for call in row["calls"]:
+            if not call.startswith("./"):
+                review.add(f"external workflow: {call}")
+                continue
+            path = call[2:]
+            target = files.get(path)
+            if path in active:
+                review.add(f"workflow cycle: {path}")
+            elif not target or "error" in target:
+                review.add(f"unavailable workflow: {path}")
+            elif "workflow_call" not in target["events"]:
+                review.add(f"missing workflow_call: {path}")
+            elif path not in resolved:
+                resolved[path] = target["oid"]
+                nested.update(target["uses"])
+                visit(target)
+        active.remove(row["path"])
+
+    visit(root)
+    root.update(local_workflows=resolved, nested_uses=sorted(nested), review=sorted(review))
+
+
+def scan(repo, commit):
+    def git(*args):
+        return subprocess.check_output(["git", "--no-lazy-fetch", "--no-replace-objects", "-C", repo, *args])
+
+    if not re.fullmatch("[0-9a-f]{40}", commit) or git("cat-file", "-t", commit) != b"commit\n":
+        raise ValueError("expected a complete commit SHA")
+    tree = git("ls-tree", "-zl", commit, "--", ".github/workflows/")
+    files = []
+    total = 0
+    for entry in tree.split(b"\0"):
+        if not entry:
+            continue
+        fields, path = entry.split(b"\t", 1)
+        if not path.endswith((b".yml", b".yaml")):
+            continue
+        mode, _, oid, size = fields.split()
+        row = {"path": path.decode("utf-8"), "oid": oid.decode("ascii")}
+        files.append(row)
+        if mode not in (b"100644", b"100755"):
+            row["error"] = "not a regular Git file"
+        else:
+            total += int(size)
+            if int(size) > 64 * 1024:
+                row["error"] = "exceeds 64 KiB"
+    if len(files) > 32 or total > 1024 * 1024:
+        raise ValueError("workflow tree exceeds 32 files or 1 MiB")
+    for row in files:
+        if "error" in row:
+            continue
+        data = git("cat-file", "blob", row["oid"])
+        try:
+            row.update(inventory(data))
+        except yaml.MarkedYAMLError as error:
+            mark = error.problem_mark
+            row["error"] = f"invalid YAML at line {mark.line + 1}" if mark else "invalid YAML"
+        except (yaml.YAMLError, UnicodeError, RecursionError, TypeError):
+            row["error"] = "unsupported YAML or field type"
+        except ValueError as error:
+            row["error"] = str(error)
+    by_path = {row["path"]: row for row in files}
+    for row in files:
+        if row.get("calls"):
+            dependencies(row, by_path)
+    return {"commit": commit, "workflows": files}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("repo", type=Path)
+    parser.add_argument("commit")
+    args = parser.parse_args()
+    print(json.dumps(scan(args.repo, args.commit), sort_keys=True, indent=2))
