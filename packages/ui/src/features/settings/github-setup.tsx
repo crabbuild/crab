@@ -7,6 +7,7 @@ import { IntegrationSelect } from "./integration-select";
 
 export type GithubSetup = <T>(input: object) => Promise<T | undefined>;
 export interface GithubAccount {
+  kind: "github";
   id: string;
   app_id: number;
   installation: number;

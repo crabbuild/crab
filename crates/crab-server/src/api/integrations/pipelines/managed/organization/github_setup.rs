@@ -97,7 +97,7 @@ impl Purpose {
 }
 
 impl Registration {
-    pub(super) async fn verify(&self, id: Uuid, version: u64) -> Result<GithubApp> {
+    pub(super) async fn verify(&self) -> Result<GithubApp> {
         if self.pem.len() > 16384 {
             return Err(Error::Invalid("GitHub App key too large"));
         }
@@ -129,8 +129,6 @@ impl Registration {
             ));
         }
         Ok(GithubApp {
-            id,
-            version,
             app_id: self.id,
             installation: installation.id,
             slug: installation.app_slug.clone(),
@@ -189,10 +187,11 @@ async fn exchange(server: &Server, org: Uuid, actor: Uuid, input: Step) -> Resul
     let (purpose, reference): (Purpose, vault::Reference) =
         read(server, org, actor, b"github-selection", &state)?;
     let (info, pem) = vault::resolve(server, org, reference).await?;
-    purpose.require(&info)?;
+    let info = info.github()?;
+    purpose.require(info)?;
     let app = Registration {
         id: info.app_id,
-        slug: info.slug,
+        slug: info.slug.clone(),
         pem,
     };
     let jwt = app.jwt()?;
@@ -349,8 +348,12 @@ async fn exchange(server: &Server, org: Uuid, actor: Uuid, input: Step) -> Resul
             server,
             org,
             actor,
-            b"setup-choice",
-            vault::Choice { job, reference },
+            b"setup-choice-v2",
+            Configuration {
+                job,
+                secret: vault::Access::Saved(reference),
+                policies: vec![],
+            },
         )?;
         choices.push(json!({"name":item.name,"id":item.id,"grant":grant}));
     }

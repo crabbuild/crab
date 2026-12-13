@@ -1,92 +1,98 @@
-# Organization provider connections
+# Provider connections and credential storage
 
 ## Decision
 
-Authorize a GitHub App installation once and reuse it across independently pinned workflows
-and published checks. Keep credentials inside the Organization Cell. A repository admin
-can attach a job but cannot browse the installation or obtain its key. Maintain repository
-ownership epochs, required-check identity, and existing runner credentials.
+Use one organization credential per explicitly saved account. Each integration
+binds a specific target to that account. Repository admins can attach a shared
+integration without seeing the account inventory or credentials. Repository-only
+jobs have isolated credentials. Operator-provisioned files stay under operator
+control.
 
-## Data and authority
+| Credential | Allowed use |
+| --- | --- |
+| GitHub App | Actions and Checks according to verified installation permissions |
+| GitHub token | GitHub Checks only |
+| GitLab CI/CD token | Pipelines and commit statuses |
+| GitLab status token | Commit statuses only |
+| Buildkite, Azure Pipelines, CircleCI, Bitrise | Same provider only |
+| Vercel, Cloudflare Pages, Netlify, Render | Same provider only, including Netlify OAuth grants |
+| Codecov | Coverage checks |
+| External connector or SonarQube | Same provider and exact normalized endpoint, including path |
 
-| Owner | Record | Lifetime |
+Policy presets use the configured result source or runner. Advisory reviewers
+use separate Crab-issued credentials. Public GitHub Checks, Codecov and SonarQube
+targets can omit a credential. No empty account is created.
+
+## Hard cutover
+
+There is no legacy credential reader, background import or adoption action.
+Before upgrading, inventory jobs, permissions, pins and required rules. Arrange
+fresh credentials or upstream authorization. Back up the state key and Cell
+data together. Drain old replicas, then deploy matching server and UI builds.
+
+1. Reconnect organization providers, including existing GitHub Apps. Save each
+   additional integration by choosing the account. Install the new runner
+   credentials for dispatching jobs. Organization runner tokens use a new
+   derivation domain to prevent an old token from regaining access.
+2. Recreate repository-only managed jobs. Old local jobs and organization
+   attachments appear unavailable. Replace attachments and required rules
+   after verifying the new jobs. Disconnect obsolete rows. Keep rules in
+   place until their replacements pass. Operator file bindings are unaffected.
+3. Revoke obsolete credentials upstream. Old encrypted documents and backups
+   follow storage retention. This release does not erase historical bytes.
+   Rollback requires restoring the pre-upgrade snapshot and matching binaries.
+
+## Storage and authority
+
+| Cell | Logical key | Contents |
 | --- | --- | --- |
-| Organization | Provider ID, GitHub App and installation IDs, account, capabilities, credential version | Until the owner disconnects the provider |
-| Organization | One separately encrypted PEM per provider ID | Replaced on rotation, deleted on disconnect |
-| Organization | Integration ID, provider reference, pinned job and policy choices | Independent of credential rotation |
-| Repository | Existing binding ID and ownership-scoped revision | Existing attach and transfer rules |
+| Organization | `organization/v2/providers` | Up to 32 account identities, scopes and versions |
+| Organization | `organization/v2/credentials/{id}` | One encrypted PEM or token per account |
+| Organization | `organization/v2/integrations` | Up to 32 jobs with names, revisions, versions and optional account IDs |
+| Organization | `organization/v2/integrations/{id}` | Encrypted target, policy choices and optional account ID |
+| Repository | `ci/v2/configurations/{id}` | Encrypted target, policies and optional credential reference |
+| Repository | `ci/v2/credentials/{id}` | Encrypted credential for one repository-managed job |
 
-Use Cellar's transactional documents and the existing shared state key. Derive a separate
-vault key with BLAKE3. Bind XChaCha20-Poly1305 encryption to the organization,
-provider ID, installation identity and credential version. Never send a PEM to a repository,
-store it in linked jobs, or persist installation tokens. A server with the state key can
-decrypt credentials. Losing that key still requires recovery from separately managed key
-material. Local deletion removes active state, not historical backups or GitHub access.
+The existing shared state key feeds separate BLAKE3 derivation domains for
+job and credential encryption. XChaCha20-Poly1305 binds each organization
+credential to its organization, account identity and version. Repository
+credentials bind to the repository, job ID and credential reference.
+The first save derives a retry-stable reference from the scope, job ID and
+submitted credential using a keyed hash. Equal tokens on independent jobs
+are never automatically shared. Linked job revisions exclude rotating secrets.
+Anyone with the shared state key and stored data can decrypt these records.
+This is application encryption within Cellar. External KMS is outside this design.
 
-## Flow and failure semantics
+## API and lifecycle
 
-1. Owner registers a [private App](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest)
-   or selects an existing connection. Default to just the requested capability. Allow
-   explicit opt-in to both. Validate the installation with GitHub before persisting it.
-2. Issue ten-minute encrypted discovery grants bound to owner, organization, purpose
-   and provider version. Discover only installed repositories and request
-   [scoped installation tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app).
-   Keep Actions private and pinned to the approved default branch commit. Checks use
-   a sample commit only to select a publisher and check name.
-3. Validate the grant and credential version again when committing the job. Resolve
-   the current credential at execution and test time. A missing binding or unreadable
-   key cannot supply passing evidence. Never reuse one job's runner tokens for another.
-4. Validate a replacement key against the same App and installation. Compare versions
-   in the Cell transaction. Stale discovery and concurrent writes fail. Job revisions
-   and attached repositories stay unchanged.
-5. Serialize disconnect with organization merge policy writes. In one transaction
-   retire the provider, delete the key and retire its dependent jobs. Existing
-   attachments lose eligibility, including previously successful results. Do not
-   remove required rules or silently attach a new identity. Already dispatched
-   provider work may finish. Uninstall or revoke the App on GitHub separately.
+Organization-owner requests use `/api/organizations/{id}/integrations` and
+the existing browser CSRF boundary. The list returns public account metadata
+and an optional `authorization` on each job. Repository pickers return job
+summaries only.
 
-## Implementation plan and gates
-
-1. Add the organization vault and transactional metadata, version checks and retirement.
-2. Integrate GitHub registration, reuse, selection, saved tests and runtime lookup.
-   Keep manual jobs and other providers independent. Support explicit owner adoption
-   of an existing App-backed job without changing its ID or pin. Never group credentials
-   by account name or broaden a token-only connection into App authority.
-3. Add owner controls for accounts, capabilities, dependencies, rotation, removal and
-   existing-job adoption. Reuse the current repository attachment UI.
-4. Exercise grant scope, failed rotations, races, reuse and cascading removal with
-   server fixtures. Cover the owner workflow with browser tests. Qualify a temporary
-   installation on a private repository, verify persisted reuse after restart, test a
-   pinned resource, then remove test data and the installation.
-
-Deploy matching server and UI versions to all replicas before enabling linked jobs.
-An older binary cannot resolve the new key references. Before rollback remove linked
-jobs or restore a consistent pre-upgrade snapshot. Other vendor adapters, upstream
-revocation, external KMS and generic OAuth refresh are outside this first slice.
-
-## API and consistency
-
-All actions below run under the existing organization integrations route,
-`/api/organizations/{id}/integrations`. Browser mutations use the existing CSRF
-boundary. The owner list returns `accounts` and an optional `authorization` ID on
-linked items. The repository picker still returns only eligible job summaries.
-
-| Operation | Request | Server check |
-| --- | --- | --- |
-| Register | POST `github/setup`, step `register` | Exchange manifest code, return an expiring encrypted registration |
-| Save installation | POST `github/connections`, action `connect` | Verify a single active installation and selected capability |
-| Reuse | POST `github/connections`, action `use` | Match ID, expected version and purpose |
-| Discover | POST `github/setup`, steps `repositories` and `choices` | Resolve the reference, list installed repositories, issue a scoped choice |
-| Bind | POST to the integrations route with `setup_grant` | Validate owner, scope and provider version, atomically save the encrypted target and index |
-| Adopt | POST `github/connections`, action `adopt` | Match binding and expected job version, verify App identity and rewrite that job atomically |
-| Rotate | POST `github/connections`, action `rotate` | Verify PEM against the pinned installation, compare versions and invalidate in-flight tests |
-| Disconnect | POST `github/connections`, action `revoke` | Match expected provider version and ordered dependent job IDs before retiring them |
-
-Under the Organization Cell, `organization/v1/providers` holds the bounded account
-index and `organization/v1/credentials/{id}` holds the encrypted PEM. The existing
-`organization/v1/integrations/{id}` document for a linked job contains the
-authorization ID, job and policy choices. These names are logical Cell keys.
-The repository never accepts a provider ID as a substitute for an approved job ID.
+1. Choose a [GitHub App](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest)
+   through `github/setup` and `connections` with `connect` or `use`. Request
+   [scoped installation tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)
+   as needed. The saved App remains available when setup is cancelled.
+2. Token-based `setup`, `resources` and manual `configuration` accept a
+   `secret` string for first use or a saved reference object containing
+   `id` and `version`. First-use Netlify OAuth exchanges go through
+   `netlify/oauth`. Encrypted setup continuations expire after ten minutes
+   and bind to the organization, actor and purpose. Saved-account selections
+   carry the reference only. Each lookup validates its provider.
+3. POST the selected `setup_grant` or manual configuration. Validate the
+   target and policies. Commit a new token account with its first job, or
+   compare the selected account version in the same transaction as the job.
+   Resolve the credential at test and execution time.
+4. POST `connections` with `rotate`, account ID, expected version and new
+   `secret`. Tokens receive syntax validation. App PEMs require installation
+   verification. Increment dependent job versions to invalidate concurrent
+   tests and edits. Preserve their revisions and repository ownership epochs.
+5. POST `connections` with `revoke`, ID, expected version and ordered `jobs`
+   IDs. Check the exact dependencies under the organization policy write
+   lease. Retire those jobs and remove their active documents and account
+   credential in one Cell transaction. Already dispatched work may finish.
+   Removing a single job leaves the account available.
 
 ## Release verification
 

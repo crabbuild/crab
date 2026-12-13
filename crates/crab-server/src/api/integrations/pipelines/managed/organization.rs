@@ -12,7 +12,7 @@ mod discovery;
 mod github_setup;
 mod manage;
 mod netlify;
-pub(super) mod vault;
+mod vault;
 
 pub(in crate::api::integrations) fn routes() -> Router<Arc<Server>> {
     Router::new()
@@ -43,7 +43,7 @@ pub(in crate::api::integrations) fn routes() -> Router<Arc<Server>> {
             axum::routing::post(discovery::setup).layer(DefaultBodyLimit::max(8192)),
         )
         .route(
-            "/api/organizations/{id}/integrations/github/connections",
+            "/api/organizations/{id}/integrations/connections",
             axum::routing::post(vault::manage).layer(DefaultBodyLimit::max(32 * 1024)),
         )
         .route(
@@ -142,40 +142,51 @@ async fn entries(server: &Server, id: Uuid) -> Result<Vec<Entry>> {
 
 #[derive(Deserialize)]
 #[serde(tag = "provider", rename_all = "snake_case", deny_unknown_fields)]
-enum Lookup {
+enum LookupTarget {
     Vercel {
         team_id: String,
-        secret: String,
     },
-    Netlify {
-        secret: String,
-    },
+    Netlify {},
     CloudflarePages {
         account_id: String,
-        secret: String,
     },
-    Render {
-        secret: String,
-    },
+    Render {},
     GithubChecks {
         github_app: Option<String>,
         repository: String,
         sha: String,
-        secret: String,
     },
     GitlabStatus {
         project_id: u64,
         sha: String,
-        secret: String,
     },
-    Gitlab {
-        secret: String,
-    },
+    Gitlab {},
     AzurePipelines {
         organization: String,
         project: String,
-        secret: String,
     },
+}
+
+#[derive(Deserialize)]
+struct Lookup {
+    secret: vault::Access,
+    #[serde(flatten)]
+    target: LookupTarget,
+}
+
+impl LookupTarget {
+    fn provider(&self) -> Provider {
+        match self {
+            Self::Vercel { .. } => Provider::Vercel,
+            Self::Netlify { .. } => Provider::Netlify,
+            Self::CloudflarePages { .. } => Provider::CloudflarePages,
+            Self::Render { .. } => Provider::Render,
+            Self::GithubChecks { .. } => Provider::GithubChecks,
+            Self::GitlabStatus { .. } => Provider::GitlabStatus,
+            Self::Gitlab { .. } => Provider::Gitlab,
+            Self::AzurePipelines { .. } => Provider::AzurePipelines,
+        }
+    }
 }
 
 async fn resources(
@@ -185,13 +196,11 @@ async fn resources(
     Json(input): Json<Lookup>,
 ) -> Result<Json<Value>> {
     let actor = owner(&server, &principal, id).await?;
-    let input = match input {
-        Lookup::Netlify { secret } => Lookup::Netlify {
-            secret: netlify::resolve(&server, id, actor, secret)?,
-        },
-        other => other,
-    };
-    let jobs = discover(input).await?;
+    let secret = input
+        .secret
+        .token(&server, id, actor, input.target.provider())
+        .await?;
+    let jobs = discover(input.target, secret).await?;
     owner(&server, &principal, id).await?;
     Ok(Json(jobs))
 }
@@ -204,29 +213,31 @@ async fn repository_resources(
 ) -> Result<Json<Value>> {
     let repo = admin(&server, &principal, &path)?;
     require_admin(&server, &principal, &repo).await?;
-    let jobs = discover(input).await?;
+    let vault::Access::New(secret) = input.secret else {
+        return Err(Error::Invalid("Choose a repository credential"));
+    };
+    let jobs = discover(input.target, secret).await?;
     require_admin(&server, &principal, &repo).await?;
     Ok(Json(jobs))
 }
 
-async fn discover(input: Lookup) -> Result<Value> {
+async fn discover(input: LookupTarget, secret: String) -> Result<Value> {
     use deployments::Account;
     let jobs = match input {
-        Lookup::Vercel { team_id, secret } => {
+        LookupTarget::Vercel { team_id } => {
             return Account::Vercel(team_id).resources(&secret).await;
         }
-        Lookup::Netlify { secret } => return Account::Netlify.resources(&secret).await,
-        Lookup::CloudflarePages { account_id, secret } => {
+        LookupTarget::Netlify {} => return Account::Netlify.resources(&secret).await,
+        LookupTarget::CloudflarePages { account_id } => {
             return Account::CloudflarePages(account_id)
                 .resources(&secret)
                 .await;
         }
-        Lookup::Render { secret } => return Account::Render.resources(&secret).await,
-        Lookup::GithubChecks {
+        LookupTarget::Render {} => return Account::Render.resources(&secret).await,
+        LookupTarget::GithubChecks {
             github_app,
             repository,
             sha,
-            secret,
         } => {
             results::resources(
                 results::Mirror::Github(repository, github_app),
@@ -235,18 +246,13 @@ async fn discover(input: Lookup) -> Result<Value> {
             )
             .await?
         }
-        Lookup::GitlabStatus {
-            project_id,
-            sha,
-            secret,
-        } => results::resources(results::Mirror::Gitlab(project_id), &sha, &secret).await?,
-        Lookup::Gitlab { secret } if http::valid_token(&secret) => {
-            gitlab::resources(&secret).await?
+        LookupTarget::GitlabStatus { project_id, sha } => {
+            results::resources(results::Mirror::Gitlab(project_id), &sha, &secret).await?
         }
-        Lookup::AzurePipelines {
+        LookupTarget::Gitlab {} if http::valid_token(&secret) => gitlab::resources(&secret).await?,
+        LookupTarget::AzurePipelines {
             organization,
             project,
-            secret,
         } if http::valid_token(&secret) => {
             azure::resources(&organization, &project, &secret).await?
         }
@@ -272,10 +278,6 @@ async fn list(
             });
             if let Some(id) = entry.authorization {
                 item["authorization"] = json!(id);
-            }
-            // Only the owner needs the reader App ID to rotate its key.
-            if let Some(id) = entry.reader_app_id {
-                item["reader_app_id"] = json!(id);
             }
             item
         })
@@ -313,7 +315,7 @@ async fn write(server: Arc<Server>, principal: Principal, id: Uuid, change: Chan
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Connection {
-    Manual(Setup),
+    Manual(Setup<vault::Access>),
     Guided {
         id: Uuid,
         name: String,
@@ -331,8 +333,7 @@ async fn save(
     Json(input): Json<Connection>,
 ) -> Result<Json<Value>> {
     let actor = owner(&server, &principal, id).await?;
-    let mut reference = None;
-    let mut input = match input {
+    let input = match input {
         Connection::Manual(setup) => setup,
         Connection::Guided {
             id: binding,
@@ -341,24 +342,8 @@ async fn save(
             reviewer,
             policies,
         } => {
-            #[derive(Deserialize)]
-            #[serde(untagged)]
-            enum Selection {
-                Linked(vault::Choice),
-                Inline(Configuration),
-            }
-            let mut configuration = match read(&server, id, actor, b"setup-choice", &setup_grant)? {
-                Selection::Inline(config) => config,
-                Selection::Linked(choice) => {
-                    let (_, secret) = vault::resolve(&server, id, choice.reference).await?;
-                    reference = Some(choice.reference);
-                    Configuration {
-                        job: choice.job,
-                        secret,
-                        policies: vec![],
-                    }
-                }
-            };
+            let mut configuration: Configuration<vault::Access> =
+                read(&server, id, actor, b"setup-choice-v2", &setup_grant)?;
             configuration.policies = policies;
             Setup {
                 id: binding,
@@ -368,31 +353,27 @@ async fn save(
             }
         }
     };
-    if matches!(&input.configuration.job, Job::Netlify(_)) {
-        input.configuration.secret =
-            netlify::resolve(&server, id, actor, input.configuration.secret)?;
-    }
-    let reader_app_id = match &input.configuration.job {
-        Job::GithubChecks(job) => job.reader.as_ref().map(|reader| reader.app_id),
-        _ => None,
-    };
+    let (secret, authorization) = vault::bind(&server, id, actor, &input).await?;
     let policies = input.configuration.policies.clone();
     let (adapter, revision, sealed) = seal(
         &server,
         key(&server)?,
         id,
         input.id,
-        input.configuration,
+        Configuration {
+            job: input.configuration.job,
+            policies: input.configuration.policies,
+            secret,
+        },
         input.reviewer,
-        reference.map(|r| r.id),
+        authorization.id(),
     )?;
     let entry = Entry {
-        authorization: reference.map(|r| r.id),
+        authorization: authorization.id(),
         id: input.id,
         name: input.name,
         provider: adapter.provider(),
         label: adapter.label(&policies),
-        reader_app_id,
         policies,
         reviewer: input.reviewer,
         revision,
@@ -415,7 +396,7 @@ async fn save(
         id,
         Change {
             actor,
-            action: Action::Add(entry, sealed, reference.map(|r| r.version)),
+            action: Action::Add(entry, sealed, authorization),
         },
     )
     .await?;

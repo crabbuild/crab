@@ -1,16 +1,19 @@
-//! Owner-authorized GitHub installation credentials, independent of job revisions.
+//! Owner-authorized provider credentials, independent of job revisions.
 use super::github_setup::{Purpose, Registration};
 use super::*;
-use crate::cells::organization::integrations::{Credential, GithubApp, Providers};
+use crate::cells::organization::integrations::{
+    Account, Authorization, Credential, GithubApp, Identity, Providers,
+};
 
 #[derive(Serialize, Deserialize, Clone, Copy)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Reference {
     pub id: Uuid,
     pub version: u64,
 }
 
-impl From<&GithubApp> for Reference {
-    fn from(app: &GithubApp) -> Self {
+impl From<&Account> for Reference {
+    fn from(app: &Account) -> Self {
         Self {
             id: app.id,
             version: app.version,
@@ -18,59 +21,103 @@ impl From<&GithubApp> for Reference {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Choice {
-    pub job: Job,
-    pub reference: Reference,
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum Access {
+    Saved(Reference),
+    New(String),
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Linked<T> {
-    authorization: Uuid,
-    job: T,
-    policies: Vec<String>,
+impl Account {
+    pub(super) fn github(&self) -> Result<&GithubApp> {
+        match &self.identity {
+            Identity::Github(app) => Ok(app),
+            _ => Err(Error::Conflict),
+        }
+    }
+
+    fn require_token(&self, target: Provider, url: Option<&str>) -> Result<()> {
+        let Identity::Token {
+            provider, endpoint, ..
+        } = &self.identity
+        else {
+            return Err(Error::Conflict);
+        };
+        // A read-only status connection must never authorize a pipeline dispatch.
+        let permitted = *provider == target
+            || (*provider == Provider::Gitlab && target == Provider::GitlabStatus);
+        if !permitted || endpoint.as_deref() != url {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
 }
 
-pub(in crate::api::integrations::pipelines::managed) fn encode(
-    id: Uuid,
-    config: &Configuration,
-) -> Result<Vec<u8>> {
-    Ok(serde_json::to_vec(&Linked {
-        authorization: id,
-        job: &config.job,
-        policies: config.policies.clone(),
-    })?)
+impl Job {
+    fn provider(&self) -> Provider {
+        match self {
+            Self::Vercel(_) => Provider::Vercel,
+            Self::Netlify(_) => Provider::Netlify,
+            Self::CloudflarePages(_) => Provider::CloudflarePages,
+            Self::Render(_) => Provider::Render,
+            Self::Sonarqube(_) => Provider::Sonarqube,
+            Self::Codecov(_) => Provider::Codecov,
+            Self::Circleci(_) => Provider::Circleci,
+            Self::Bitrise(_) => Provider::Bitrise,
+            Self::GithubChecks(_) => Provider::GithubChecks,
+            Self::GitlabStatus(_) => Provider::GitlabStatus,
+            Self::GithubActions(_) => Provider::GithubActions,
+            Self::Buildkite(_) => Provider::Buildkite,
+            Self::External(_) => Provider::External,
+            Self::Gitlab(_) => Provider::Gitlab,
+            Self::AzurePipelines(_) => Provider::AzurePipelines,
+        }
+    }
+
+    fn endpoint(&self) -> Option<&str> {
+        match self {
+            Self::Sonarqube(j) => Some(j.endpoint.as_str()),
+            Self::External(j) => Some(j.endpoint.as_str()),
+            _ => None,
+        }
+    }
+
+    fn installation(&self) -> Option<(u64, u64, Purpose)> {
+        match self {
+            Self::GithubActions(j) => Some((j.app_id, j.installation, Purpose::GithubActions)),
+            Self::GithubChecks(j) => j
+                .reader
+                .as_ref()
+                .map(|r| (r.app_id, r.installation, Purpose::GithubChecks)),
+            _ => None,
+        }
+    }
+
+    fn require(&self, account: &Account) -> Result<()> {
+        if let Some((id, installation, purpose)) = self.installation() {
+            let app = account.github()?;
+            if app.app_id != id || app.installation != installation {
+                return Err(Error::Conflict);
+            }
+            return purpose.require(app);
+        }
+        account.require_token(self.provider(), self.endpoint())
+    }
 }
 
-fn vault_key(server: &Server) -> Result<[u8; 32]> {
-    Ok(blake3::derive_key(
-        "crab organization provider credential v1",
-        &key(server)?,
-    ))
+fn context(org: Uuid, account: &Account) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&(org, account))?)
 }
 
-fn context(org: Uuid, app: &GithubApp) -> Result<Vec<u8>> {
-    // Bind the stable identity, not mutable display attributes or struct layout.
-    Ok(serde_json::to_vec(&(
-        org,
-        app.id,
-        app.app_id,
-        app.installation,
-        app.version,
-    ))?)
-}
-
-fn seal_key(server: &Server, org: Uuid, app: &GithubApp, pem: &str) -> Result<String> {
+fn seal_key(server: &Server, org: Uuid, account: &Account, secret: &str) -> Result<String> {
     encrypt(
-        &vault_key(server)?,
-        &context(org, app)?,
-        &serde_json::to_vec(pem)?,
+        &credential_key(&key(server)?),
+        &context(org, account)?,
+        &serde_json::to_vec(secret)?,
     )
 }
 
-pub(super) async fn list(server: &Server, org: Uuid) -> Result<Vec<GithubApp>> {
+pub(super) async fn list(server: &Server, org: Uuid) -> Result<Vec<Account>> {
     Ok(server
         .cells()
         .ok_or(Error::CellUnavailable)?
@@ -80,7 +127,7 @@ pub(super) async fn list(server: &Server, org: Uuid) -> Result<Vec<GithubApp>> {
         .output)
 }
 
-async fn credential(server: &Server, org: Uuid, id: Uuid) -> Result<(GithubApp, String)> {
+async fn credential(server: &Server, org: Uuid, id: Uuid) -> Result<(Account, String)> {
     let (app, sealed) = server
         .cells()
         .ok_or(Error::CellUnavailable)?
@@ -89,40 +136,98 @@ async fn credential(server: &Server, org: Uuid, id: Uuid) -> Result<(GithubApp, 
         .map_err(read_error)?
         .output
         .ok_or(Error::Conflict)?;
-    let pem = decrypt(&vault_key(server)?, &context(org, &app)?, &sealed)?;
-    Ok((app, pem))
+    let secret = decrypt(
+        &credential_key(&key(server)?),
+        &context(org, &app)?,
+        &sealed,
+    )?;
+    Ok((app, secret))
 }
 
 pub(super) async fn resolve(
     server: &Server,
     org: Uuid,
     reference: Reference,
-) -> Result<(GithubApp, String)> {
-    let (app, pem) = credential(server, org, reference.id).await?;
+) -> Result<(Account, String)> {
+    let (app, secret) = credential(server, org, reference.id).await?;
     if app.version != reference.version {
         return Err(Error::Conflict);
     }
-    Ok((app, pem))
+    Ok((app, secret))
 }
 
-fn identity(job: &Job) -> Result<(u64, u64, Purpose)> {
-    match job {
-        Job::GithubActions(j) => Ok((j.app_id, j.installation, Purpose::GithubActions)),
-        Job::GithubChecks(j) => j
-            .reader
-            .as_ref()
-            .map(|reader| (reader.app_id, reader.installation, Purpose::GithubChecks))
-            .ok_or(Error::Invalid("Choose a GitHub App integration")),
-        _ => Err(Error::Invalid("Choose a GitHub App integration")),
+impl Access {
+    pub(super) async fn token(
+        &self,
+        server: &Server,
+        org: Uuid,
+        actor: Uuid,
+        provider: Provider,
+    ) -> Result<String> {
+        match self {
+            Self::Saved(reference) => {
+                let (account, secret) = resolve(server, org, *reference).await?;
+                account.require_token(provider, None)?;
+                Ok(secret)
+            }
+            Self::New(secret) if provider == Provider::Netlify => {
+                netlify::resolve(server, org, actor, secret.clone())
+            }
+            Self::New(secret) => Ok(secret.clone()),
+        }
     }
 }
 
-fn check(app: &GithubApp, job: &Job) -> Result<()> {
-    let (id, installation, purpose) = identity(job)?;
-    if app.app_id != id || app.installation != installation {
-        return Err(Error::Conflict);
+pub(super) async fn bind(
+    server: &Server,
+    org: Uuid,
+    actor: Uuid,
+    input: &Setup<Access>,
+) -> Result<(String, Authorization)> {
+    let job = &input.configuration.job;
+    let access = &input.configuration.secret;
+    if let Access::Saved(reference) = access {
+        let (account, secret) = resolve(server, org, *reference).await?;
+        job.require(&account)?;
+        return Ok((
+            secret,
+            Authorization::Existing {
+                id: reference.id,
+                version: reference.version,
+            },
+        ));
     }
-    purpose.require(app)
+    let secret = access.token(server, org, actor, job.provider()).await?;
+    if secret.is_empty() {
+        // Only adapters supporting public results accept an empty credential.
+        return Ok((secret, Authorization::Public));
+    }
+    let identity = if let Some((id, _, _)) = job.installation() {
+        let registration = Registration {
+            id,
+            pem: secret.clone(),
+            slug: String::new(),
+        };
+        Identity::Github(registration.verify().await?)
+    } else {
+        if !http::valid_token(&secret) {
+            return Err(Error::Invalid("Enter a provider API token"));
+        }
+        Identity::Token {
+            provider: job.provider(),
+            name: input.name.clone(),
+            endpoint: job.endpoint().map(str::to_owned),
+        }
+    };
+    let id = credential_id(&key(server)?, org, input.id, &secret);
+    let account = Account {
+        id,
+        version: 0,
+        identity,
+    };
+    job.require(&account)?;
+    let sealed = seal_key(server, org, &account, &secret)?;
+    Ok((secret, Authorization::Create(Box::new((account, sealed)))))
 }
 
 pub(super) async fn configuration(
@@ -142,15 +247,17 @@ pub(super) async fn configuration(
         .ok_or(Error::Conflict)?;
     let key = key(server)?;
     let aad = aad(org, id, revision);
-    let Some(provider) = authorization else {
-        return decrypt(&key, &aad, &sealed);
-    };
-    let linked: Linked<Job> = decrypt(&key, &aad, &sealed)?;
-    if linked.authorization != provider {
+    let linked: Target<Job> = decrypt(&key, &aad, &sealed)?;
+    if linked.authorization != authorization {
         return Err(Error::Conflict);
     }
-    let (app, secret) = credential(server, org, provider).await?;
-    check(&app, &linked.job)?;
+    let secret = if let Some(provider) = authorization {
+        let (account, secret) = credential(server, org, provider).await?;
+        linked.job.require(&account)?;
+        secret
+    } else {
+        String::new()
+    };
     Ok(Configuration {
         job: linked.job,
         policies: linked.policies,
@@ -169,14 +276,10 @@ pub(super) enum Request {
         expected: u64,
         provider: Purpose,
     },
-    Adopt {
-        binding: Uuid,
-        expected: u64,
-    },
     Rotate {
         id: Uuid,
         expected: u64,
-        pem: String,
+        secret: String,
     },
     Revoke {
         id: Uuid,
@@ -207,14 +310,15 @@ pub(super) async fn prepare(
     actor: Uuid,
     input: Request,
 ) -> Result<(Option<Action>, Value)> {
-    let state = |purpose: Purpose, app: &GithubApp| -> Result<Value> {
+    let state = |purpose: Purpose, account: &Account| -> Result<Value> {
+        let app = account.github()?;
         purpose.require(app)?;
         let state = issue(
             server,
             org,
             actor,
             b"github-selection",
-            (purpose, Reference::from(app)),
+            (purpose, Reference::from(account)),
         )?;
         Ok(json!({"state":state,"slug":app.slug}))
     };
@@ -224,17 +328,14 @@ pub(super) async fn prepare(
         } => {
             let (purpose, id, app): (Purpose, Uuid, Registration) =
                 read(server, org, actor, b"github-app", &registration)?;
-            let info = app.verify(id, 0).await?;
+            let info = Account {
+                id,
+                version: 0,
+                identity: Identity::Github(app.verify().await?),
+            };
             let response = state(purpose, &info)?;
             let sealed = seal_key(server, org, &info, &app.pem)?;
-            (
-                Some(Action::Connect {
-                    app: info,
-                    sealed,
-                    adopt: None,
-                }),
-                response,
-            )
+            (Some(Action::Connect(info, sealed)), response)
         }
         Request::Use {
             id,
@@ -248,37 +349,12 @@ pub(super) async fn prepare(
                 .ok_or(Error::Conflict)?;
             (None, state(provider, &app)?)
         }
-        Request::Adopt { binding, expected } => {
-            let entry = super::manage::current(server, org, binding, expected).await?;
-            if entry.authorization.is_some() {
-                return Err(Error::Conflict);
-            }
-            let mut config = configuration(server, org, binding, &entry.revision, None).await?;
-            let (app_id, _, _) = identity(&config.job)?;
-            let registration = Registration {
-                id: app_id,
-                pem: std::mem::take(&mut config.secret),
-                slug: String::new(),
-            };
-            let app = registration.verify(Uuid::now_v7(), 0).await?;
-            check(&app, &config.job)?;
-            let sealed = seal_key(server, org, &app, &registration.pem)?;
-            let job = encrypt(
-                &key(server)?,
-                &aad(org, binding, &entry.revision),
-                &encode(app.id, &config)?,
-            )?;
-            (
-                Some(Action::Connect {
-                    app,
-                    sealed,
-                    adopt: Some((binding, expected, job)),
-                }),
-                json!({"connected":true}),
-            )
-        }
-        Request::Rotate { id, expected, pem } => {
-            let (old, _) = resolve(
+        Request::Rotate {
+            id,
+            expected,
+            secret,
+        } => {
+            let (mut account, _) = resolve(
                 server,
                 org,
                 Reference {
@@ -287,22 +363,41 @@ pub(super) async fn prepare(
                 },
             )
             .await?;
-            let registration = Registration {
-                id: old.app_id,
-                slug: old.slug,
-                pem,
+            let secret = match &mut account.identity {
+                Identity::Github(old) => {
+                    let registration = Registration {
+                        id: old.app_id,
+                        slug: old.slug.clone(),
+                        pem: secret,
+                    };
+                    let app = registration.verify().await?;
+                    if old.installation != app.installation
+                        || (old.actions && !app.actions)
+                        || (old.checks && !app.checks)
+                    {
+                        return Err(Error::Invalid(
+                            "Use a key for the same installation with its approved permissions",
+                        ));
+                    }
+                    *old = app;
+                    registration.pem
+                }
+                Identity::Token { provider, .. } => {
+                    let token = Access::New(secret)
+                        .token(server, org, actor, *provider)
+                        .await?;
+                    if !http::valid_token(&token) {
+                        return Err(Error::Invalid("Enter a provider API token"));
+                    }
+                    token
+                }
             };
-            let app = registration.verify(id, old.version + 1).await?;
-            if old.installation != app.installation
-                || (old.actions && !app.actions)
-                || (old.checks && !app.checks)
-            {
-                return Err(Error::Invalid(
-                    "Use a key for the same installation with its approved permissions",
-                ));
-            }
-            let sealed = seal_key(server, org, &app, &registration.pem)?;
-            (Some(Action::Rotate(app, sealed)), json!({"rotated":true}))
+            account.version += 1;
+            let sealed = seal_key(server, org, &account, &secret)?;
+            (
+                Some(Action::Rotate(account, sealed)),
+                json!({"rotated":true}),
+            )
         }
         Request::Revoke { id, expected, jobs } => (
             Some(Action::Revoke { id, expected, jobs }),
@@ -310,4 +405,82 @@ pub(super) async fn prepare(
         ),
     };
     Ok(result)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn manual_result_accounts_are_reusable_but_public_results_need_no_account() {
+    let h = crate::tests::http::Harness::with_pipelines(|_| async { Pipelines::default() }).await;
+    let (org, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
+    let session = h.login().await;
+    let path = format!("/api/organizations/{org}/integrations");
+    let save = async |name: String, job: Value, secret: Value| {
+        let body =
+            json!({"id":Uuid::now_v7(),"name":name,"configuration":{"job":job,"secret":secret}});
+        h.write(reqwest::Method::POST, &path, &session, body).await
+    };
+    for job in [
+        json!({"provider":"sonarqube","endpoint":"https://sonarcloud.io","project":"team","branch":"main"}),
+        json!({"provider":"github_checks","repository":"team/project","app_id":42,"check_name":"verify"}),
+        json!({"provider":"codecov","repository":"team/project","minimum":80}),
+    ] {
+        let provider = job["provider"].as_str().unwrap();
+        let count = list(&h.server, org).await.unwrap().len();
+        save(format!("{provider} public"), job.clone(), json!(""))
+            .await
+            .error_for_status()
+            .unwrap();
+        assert_eq!(list(&h.server, org).await.unwrap().len(), count);
+        save(
+            format!("{provider} private"),
+            job.clone(),
+            json!("fixture-token"),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        let account = list(&h.server, org).await.unwrap().pop().unwrap();
+        let reference = json!(Reference::from(&account));
+        save(format!("{provider} reuse"), job.clone(), reference.clone())
+            .await
+            .error_for_status()
+            .unwrap();
+        assert_eq!(list(&h.server, org).await.unwrap().len(), count + 1);
+        if provider == "sonarqube" {
+            let mut changed = job.clone();
+            changed["endpoint"] = json!("https://sonarcloud.io/another");
+            assert_eq!(
+                save("other".into(), changed, reference).await.status(),
+                StatusCode::CONFLICT
+            );
+        }
+    }
+    let entries = entries(&h.server, org).await.unwrap();
+    for group in entries.chunks_exact(3) {
+        assert!(group[0].authorization.is_none());
+        assert!(group[1].authorization.is_some());
+        assert_eq!(group[1].authorization, group[2].authorization);
+    }
+    h.close().await;
+}
+
+#[cfg(test)]
+#[test]
+fn gitlab_status_accounts_cannot_dispatch_pipelines() {
+    for (provider, dispatch) in [(Provider::Gitlab, true), (Provider::GitlabStatus, false)] {
+        let account = Account {
+            id: Uuid::now_v7(),
+            version: 0,
+            identity: Identity::Token {
+                provider,
+                name: "CI".into(),
+                endpoint: None,
+            },
+        };
+        assert!(account.require_token(Provider::GitlabStatus, None).is_ok());
+        assert_eq!(
+            account.require_token(Provider::Gitlab, None).is_ok(),
+            dispatch
+        );
+    }
 }

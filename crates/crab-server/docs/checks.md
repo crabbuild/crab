@@ -398,9 +398,10 @@ name the check, and enter the trusted job and its credential.
 
 Choose **Save integration**, then copy the issued Crab CI token into the trusted
 provider job as `CRAB_CI_TOKEN`. Set `CRAB_ORIGIN` to Crab's canonical HTTPS
-origin. The server encrypts the provider configuration with a key derived from
-the shared state key and saves it alongside the connection in the Repository
-Cell. All serving replicas read the same connection. The running worker picks
+origin. The Repository Cell stores the job and its credential in separate encrypted
+documents. Each uses a different key derived from the shared state key.
+Repository credentials belong to a single job. Use an organization provider
+account to share access. All serving replicas read the same connection. The running worker picks
 it up without a server configuration change or restart. Disconnecting removes
 the active configuration and revokes the job's access to Crab. To replace a
 provider credential or pinned job, add the replacement, update any required
@@ -508,8 +509,8 @@ all kinds per repository.
 ### Choose resources by name
 
 In **Organization settings → Integrations → Available**, choose a provider.
-Follow the provider link to create a scoped credential or use an existing one.
-Enter it once and choose **Continue**. For Azure, also enter the organization
+Select a saved **Provider account**, or choose **Use a new credential**
+and follow the provider link to create a scoped token. Choose **Continue**. For Azure, also enter the organization
 name from `dev.azure.com/{organization}`. Crab discovers resources using read-only
 requests. Complete each selection within ten minutes. **Change credential**
 clears all choices. Changing a project, branch or pipeline clears its dependent
@@ -546,7 +547,9 @@ GitHub Checks and policy integrations with GitHub Checks as the result source.
 If you already have a saved installation with the required permissions, choose
 it and select **Use GitHub App**. Otherwise register a private
 [GitHub App from a manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest).
-To keep an individual integration's credential separate, select **Set up manually**.
+For an App you already manage, use **Set up manually** and supply its PEM.
+Crab checks the App installation before saving. To use a GitHub token for
+Checks, select manual setup and choose a saved token or enter a new one.
 
 1. For repositories owned by a GitHub organization, expand **Register under a
    GitHub organization** and enter its handle. Leave this blank for a personal
@@ -579,36 +582,44 @@ setup with a sample commit SHA for checks outside this list.
 
 Crab saves the publishing App ID and check name. Each run checks the pull head
 or merge candidate independently of the sample. The reader App is separate from
-the publisher. For a dedicated key use the reader App ID shown under **Edit**.
+the publisher. Use the reader App ID shown under **Provider accounts** for rotation.
+
+### Manage provider accounts
+
+Open **Organization settings → Integrations → Provider accounts**. Owners see
+each account, its credential version and the integrations that use it. The
+organization can save up to 32 accounts and 32 jobs. See the
+[credential vault design and cutover](provider-connections.md#hard-cutover).
+
+- To add a token account, choose a connector under **Available**. Saving its
+  first integration creates an account named after that integration. To keep
+  two credentials separate, choose **Use a new credential**. Entering the
+  same token again creates an independent account. Public GitHub Checks,
+  Codecov and SonarQube results with a blank token create no account.
+- Choose **Add integration** on the account to reuse it. A GitLab CI/CD
+  account can also **Add status**. A status account cannot dispatch jobs.
+  External CI and SonarQube accounts are bound to the exact saved endpoint.
+- **Rotate token** changes access for all listed jobs. Crab checks the token
+  format. Test the affected jobs before revoking the old token upstream.
+  Netlify also supports reauthorization through its OAuth ticket flow.
+- **Disconnect account** removes the credential and its dependent jobs.
+  Attached repositories show the pipelines as unavailable. Required rules
+  continue to block merges. Remove the access separately at the provider.
 
 ### Manage GitHub Apps
 
-In **Organization settings → Integrations → Provider accounts**, review the
-GitHub account, App, installation and dependent jobs. Choose **Add workflow**
-or **Add check** to use that installation again. Each organization can save
-up to 32 Apps. Only the first 50 repositories are listed.
-
-- **Reuse existing App** moves an existing dedicated organization App key
-  into the [credential vault](provider-connections.md) after verifying its
-  installation. This lets all organization owners discover the App's granted
-  repositories. It keeps the job ID and attachments. A token-only connection
-  cannot be converted. Crab expects a single installation for a private App.
-- **Rotate key** verifies a replacement PEM for the same App and installation
-  and updates all linked jobs together. Restart unfinished setup selections.
-  Test the jobs before retiring the previous key on GitHub.
-- **Disconnect App** deletes the active key and all listed integrations in
-  Crab. Attached required checks will block merges until you update their rules.
-  Separately uninstall the App or remove its keys on GitHub if no longer needed.
-  Removing one job under **Connected** keeps the shared App available.
+Choose **Add workflow** or **Add check** on a saved App. The installation
+must grant the corresponding capability. Crab expects a single active
+installation and lists the first 50 repositories. **Rotate key** verifies
+a replacement PEM against the same installation. **Disconnect App** removes
+the saved key and dependent jobs. Uninstall the App separately on GitHub.
 
 ### Manage shared connections
 
-Organization owners can search **Connected** by name, provider or target.
-Choose **Edit** to rename a connection or replace a dedicated credential.
-An empty credential keeps the current one. The next provider request uses
-the saved credential. Existing repository check names, required checks,
-Crab runner credentials and the pinned job stay unchanged. Revoke the old
-credential at the provider after testing the replacement.
+Owners can search **Connected** by name, provider or target. **Edit** renames
+a job. Removing one job keeps its account available. Rotating an account
+invalidates unfinished selections and preserves existing pins, attachments,
+required checks and Crab runner credentials.
 
 Choose **Test connection** to check read access without starting a job.
 

@@ -8,7 +8,7 @@ use deployments::Account;
 pub(super) enum Step {
     Start {
         provider: Provider,
-        secret: String,
+        secret: vault::Access,
         organization: Option<String>,
     },
     Select {
@@ -50,27 +50,15 @@ async fn discover(server: &Server, org: Uuid, actor: Uuid, input: Step) -> Resul
             secret,
             organization,
         } => {
-            if !http::valid_token(&secret) {
-                return Err(Error::Invalid("Enter a provider API token"));
-            }
-            let picker = Picker {
-                server,
-                org,
-                actor,
-                secret,
-            };
+            let picker = Picker::new(server, org, actor, provider, secret).await?;
             picker.start(provider, organization).await
         }
         Step::Select { state } => {
-            let (secret, scope) = read(server, org, actor, b"setup-scope", &state)?;
-            Picker {
-                server,
-                org,
-                actor,
-                secret,
-            }
-            .select(scope)
-            .await
+            let (provider, access, scope) = read(server, org, actor, b"setup-scope-v2", &state)?;
+            Picker::new(server, org, actor, provider, access)
+                .await?
+                .select(scope)
+                .await
         }
     }
 }
@@ -79,7 +67,32 @@ struct Picker<'a> {
     server: &'a Server,
     org: Uuid,
     actor: Uuid,
+    provider: Provider,
+    access: vault::Access,
     secret: String,
+}
+
+impl<'a> Picker<'a> {
+    async fn new(
+        server: &'a Server,
+        org: Uuid,
+        actor: Uuid,
+        provider: Provider,
+        access: vault::Access,
+    ) -> Result<Self> {
+        let secret = access.token(server, org, actor, provider).await?;
+        if !http::valid_token(&secret) {
+            return Err(Error::Invalid("Enter a provider API token"));
+        }
+        Ok(Self {
+            server,
+            org,
+            actor,
+            provider,
+            access,
+            secret,
+        })
+    }
 }
 
 impl Picker<'_> {
@@ -88,8 +101,8 @@ impl Picker<'_> {
             self.server,
             self.org,
             self.actor,
-            b"setup-scope",
-            (&self.secret, scope),
+            b"setup-scope-v2",
+            (self.provider, &self.access, scope),
         )?;
         Ok(json!({"label":label,"state":state}))
     }
@@ -97,10 +110,16 @@ impl Picker<'_> {
     fn grant(&self, job: Job) -> Result<String> {
         let config = Configuration {
             job,
-            secret: self.secret.clone(),
+            secret: self.access.clone(),
             policies: vec![],
         };
-        issue(self.server, self.org, self.actor, b"setup-choice", config)
+        issue(
+            self.server,
+            self.org,
+            self.actor,
+            b"setup-choice-v2",
+            config,
+        )
     }
 
     fn target(&self, label: String, name: &str, job: Job) -> Result<Value> {
@@ -484,74 +503,90 @@ async fn guided_selection_binds_provider_targets_to_the_owner_and_saves_only_fin
     let cases_len = cases.len();
     let verify = async {
         for (provider, kinds, expected) in cases {
-            let mut page = discover(
-                &h.server,
-                org,
-                alice,
-                Step::Start {
-                    provider,
-                    organization: (provider == Provider::AzurePipelines).then(|| "team".into()),
-                    secret: "fixture-token".into(),
-                },
-            )
-            .await
-            .unwrap();
-            for kind in kinds.split_whitespace() {
-                assert_eq!(page["kind"], kind);
-                assert!(
-                    !page.to_string().contains("private")
-                        && !page.to_string().contains("fixture-token")
-                );
-                assert_eq!(
-                    page["items"].as_array().unwrap().len(),
-                    if kind == "sample_branch" { 2 } else { 1 }
-                );
-                let item = &page["items"][0];
-                if let Some(state) = item["state"].as_str() {
-                    let step = || Step::Select {
-                        state: state.to_owned(),
-                    };
-                    assert!(discover(&h.server, org, bob, step()).await.is_err());
-                    assert!(
-                        read::<Configuration>(&h.server, org, alice, b"setup-choice", state)
-                            .is_err()
-                    );
-                    page = discover(&h.server, org, alice, step()).await.unwrap();
-                    continue;
-                }
-                let grant = item[if kind == "project" {
-                    "production"
-                } else {
-                    "grant"
-                }]
-                .as_str()
-                .unwrap();
-                let config: Configuration =
-                    read(&h.server, org, alice, b"setup-choice", grant).unwrap();
-                assert_eq!(serde_json::to_value(config.job).unwrap(), expected);
-                let response = h
-                    .write(
-                        Method::POST,
-                        &path,
-                        &session,
-                        json!({"id":Uuid::now_v7(),"name":provider,"setup_grant":grant}),
-                    )
-                    .await
-                    .error_for_status()
-                    .unwrap();
-                let saved: Value = response.json().await.unwrap();
-                assert_eq!(
-                    saved["ci_token"].is_string(),
-                    matches!(
+            let mut access = vault::Access::New("fixture-token".into());
+            for attempt in 0..2 {
+                let mut page = discover(
+                    &h.server,
+                    org,
+                    alice,
+                    Step::Start {
                         provider,
-                        Provider::Buildkite | Provider::Gitlab | Provider::AzurePipelines
-                    )
-                );
+                        organization: (provider == Provider::AzurePipelines).then(|| "team".into()),
+                        secret: access.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+                for kind in kinds.split_whitespace() {
+                    assert_eq!(page["kind"], kind);
+                    assert!(
+                        !page.to_string().contains("private")
+                            && !page.to_string().contains("fixture-token")
+                    );
+                    assert_eq!(
+                        page["items"].as_array().unwrap().len(),
+                        if kind == "sample_branch" { 2 } else { 1 }
+                    );
+                    let item = &page["items"][0];
+                    if let Some(state) = item["state"].as_str() {
+                        let step = || Step::Select {
+                            state: state.to_owned(),
+                        };
+                        assert!(discover(&h.server, org, bob, step()).await.is_err());
+                        assert!(
+                            read::<Configuration>(&h.server, org, alice, b"setup-choice-v2", state)
+                                .is_err()
+                        );
+                        page = discover(&h.server, org, alice, step()).await.unwrap();
+                        continue;
+                    }
+                    let grant = item[if kind == "project" {
+                        "production"
+                    } else {
+                        "grant"
+                    }]
+                    .as_str()
+                    .unwrap();
+                    let config: Configuration<vault::Access> =
+                        read(&h.server, org, alice, b"setup-choice-v2", grant).unwrap();
+                    assert_eq!(serde_json::to_value(config.job).unwrap(), expected);
+                    assert_eq!(
+                        matches!(config.secret, vault::Access::Saved(_)),
+                        attempt == 1
+                    );
+                    let name = format!("{}-{attempt}", provider.id());
+                    let input = json!({"id":Uuid::now_v7(),"name":name,"setup_grant":grant});
+                    let response = h
+                        .write(Method::POST, &path, &session, input)
+                        .await
+                        .error_for_status()
+                        .unwrap();
+                    let saved: Value = response.json().await.unwrap();
+                    assert_eq!(
+                        saved["ci_token"].is_string(),
+                        matches!(
+                            provider,
+                            Provider::Buildkite | Provider::Gitlab | Provider::AzurePipelines
+                        )
+                    );
+                }
+                let latest = vault::list(&h.server, org).await.unwrap().pop().unwrap();
+                access = vault::Access::Saved(vault::Reference::from(&latest));
             }
         }
     };
     deployments::tests::FIXTURE.scope(origin, verify).await;
-    assert_eq!(entries(&h.server, org).await.unwrap().len(), cases_len);
+    let saved = entries(&h.server, org).await.unwrap();
+    assert_eq!(saved.len(), cases_len * 2);
+    assert_eq!(vault::list(&h.server, org).await.unwrap().len(), cases_len);
+    for entry in saved {
+        let reference = entry.authorization.unwrap();
+        let loaded =
+            vault::configuration(&h.server, org, entry.id, &entry.revision, Some(reference))
+                .await
+                .unwrap();
+        assert!(loaded.secret == "fixture-token");
+    }
     task.abort();
     h.close().await;
 }

@@ -3,7 +3,7 @@ use super::*;
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Job {
-    endpoint: url::Url,
+    pub endpoint: url::Url,
     project: String,
     branch: String,
 }

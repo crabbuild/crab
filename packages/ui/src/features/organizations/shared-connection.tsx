@@ -7,9 +7,7 @@ import {
 import { useMutation } from "@/components/discussion/mutations";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
 import { ProviderMark } from "@/features/settings/provider-mark";
-import { NetlifyAccess } from "@/features/settings/netlify-access";
 import type {
   Provider,
   Resource,
@@ -27,7 +25,6 @@ export interface SharedJob {
   version: number;
   name: string;
   label: string;
-  reader_app_id?: number | null;
   authorization?: string;
   provider: Provider;
   reviewer?: IntegrationProvider | null;
@@ -52,7 +49,6 @@ export function SharedConnection({
   const [panel, setPanel] = useState<"edit" | "test" | "remove">();
   const [report, setReport] = useState<Report>();
   const [failed, setFailed] = useState(false);
-  const [authorizing, setAuthorizing] = useState(false);
   const mutation = useMutation(csrf, null);
   const url = path + "/" + job.id;
   const needsSha = readsResults(job.provider) && !isDeployment(job.provider);
@@ -62,7 +58,6 @@ export function SharedConnection({
     ("message" in report || report.items.some((r) => r.id === report.selected));
   function show(next?: typeof panel) {
     mutation.reset();
-    setAuthorizing(false);
     setPanel(next);
   }
   async function test(sha?: string) {
@@ -77,14 +72,12 @@ export function SharedConnection({
   }
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (authorizing || busy) return;
+    if (busy) return;
     const form = new FormData(event.currentTarget);
-    const secret = String(form.get("secret") ?? "").trim();
     if (
       await mutation.run(url, "PUT", {
         expected: job.version,
         name: String(form.get("name")).trim(),
-        secret: secret || undefined,
       })
     ) {
       setReport(undefined);
@@ -93,31 +86,6 @@ export function SharedConnection({
       refresh();
     }
   }
-  const appKey = job.provider === "github_actions" || !!job.reader_app_id;
-  const token = (
-    <label className="grid gap-1">
-      {job.reader_app_id
-        ? `Replacement GitHub App key for reader #${job.reader_app_id}`
-        : appKey
-          ? "Replacement GitHub App key"
-          : "Replacement provider token"}
-      {appKey ? (
-        <Textarea
-          name="secret"
-          autoComplete="off"
-          maxLength={16384}
-          spellCheck={false}
-        />
-      ) : (
-        <Input
-          type="password"
-          name="secret"
-          autoComplete="off"
-          maxLength={1024}
-        />
-      )}
-    </label>
-  );
   const cancel = (
     <Button
       type="button"
@@ -288,34 +256,14 @@ export function SharedConnection({
                 defaultValue={job.name}
               />
             </label>
-            {job.authorization ? (
+            {job.authorization && (
               <p className="text-muted-foreground">
-                Manage the shared GitHub App key in Provider accounts.
+                Manage the shared credential in Provider accounts.
               </p>
-            ) : (
-              <>
-                {job.provider === "netlify" ? (
-                  <NetlifyAccess
-                    change={setAuthorizing}
-                    authorize={(input) =>
-                      mutation.run(path + "/netlify/oauth", "POST", input)
-                    }
-                  >
-                    {token}
-                  </NetlifyAccess>
-                ) : (
-                  token
-                )}
-                <p className="text-muted-foreground">
-                  Leave the credential blank to keep it. Changes apply to every
-                  attached repository. Create a new connection to change the
-                  target.
-                </p>
-              </>
             )}
           </fieldset>
           <div className="flex gap-2">
-            <Button type="submit" size="sm" disabled={busy || authorizing}>
+            <Button type="submit" size="sm" disabled={busy}>
               Save changes
             </Button>
             {cancel}

@@ -18,20 +18,44 @@ pub(super) struct Resource {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::api::integrations) struct Setup {
+pub(in crate::api::integrations) struct Setup<T = String> {
     id: Uuid,
     name: String,
     reviewer: Option<Reviewer>,
-    configuration: Configuration,
+    configuration: Configuration<T>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Configuration {
+struct Configuration<T = String> {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     policies: Vec<String>,
     job: Job,
-    secret: String,
+    secret: T,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Target<T> {
+    authorization: Option<Uuid>,
+    job: T,
+    policies: Vec<String>,
+}
+
+fn credential_key(key: &[u8; 32]) -> [u8; 32] {
+    blake3::derive_key("crab CI credential vault v2", key)
+}
+
+// Bind retries to the originally supplied secret without using a stable,
+// cross-job token fingerprint as a public identifier.
+fn credential_id(key: &[u8; 32], scope: Uuid, id: Uuid, secret: &str) -> Uuid {
+    let mut hash = blake3::Hasher::new_keyed(&credential_key(key));
+    hash.update(scope.as_bytes())
+        .update(id.as_bytes())
+        .update(secret.as_bytes());
+    let mut bytes = [0; 16];
+    hash.finalize_xof().fill(&mut bytes);
+    Uuid::from_bytes(bytes)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -136,7 +160,7 @@ fn encryption_key(server: &Server) -> Result<[u8; 32]> {
     ))
 }
 
-fn aad(repo: Uuid, id: Uuid, revision: &[u8; 32]) -> Vec<u8> {
+fn aad(repo: Uuid, id: Uuid, revision: &[u8]) -> Vec<u8> {
     [repo.as_bytes().as_slice(), id.as_bytes(), revision].concat()
 }
 
@@ -149,14 +173,27 @@ pub(in crate::api::integrations) async fn configure(
     let repo = admin(&server, &principal, &key)?;
     require_admin(&server, &principal, &repo).await?;
     let policies = input.configuration.policies.clone();
+    let key = encryption_key(&server)?;
+    let secret = &input.configuration.secret;
+    let authorization =
+        (!secret.is_empty()).then(|| credential_id(&key, repo.id, input.id, secret));
+    let credential = authorization
+        .map(|id| {
+            encrypt(
+                &credential_key(&key),
+                &aad(repo.id, input.id, id.as_bytes()),
+                &serde_json::to_vec(secret)?,
+            )
+        })
+        .transpose()?;
     let (adapter, revision, sealed) = seal(
         &server,
-        encryption_key(&server)?,
+        key,
         repo.id,
         input.id,
         input.configuration,
         input.reviewer,
-        None,
+        authorization,
     )?;
     let row = stored::Connection {
         id: input.id,
@@ -179,7 +216,13 @@ pub(in crate::api::integrations) async fn configure(
             .command::<stored::Configure>(
                 routed.target,
                 app::mutation_identity()?,
-                (row, Some(sealed)),
+                (
+                    row,
+                    Some(stored::Sealed {
+                        job: sealed,
+                        credential,
+                    }),
+                ),
             )
             .await,
     )?;
@@ -195,10 +238,11 @@ fn seal(
     reviewer: Option<Reviewer>,
     authorization: Option<Uuid>,
 ) -> Result<(Source, [u8; 32], String)> {
-    let bytes = match authorization {
-        Some(id) => organization::vault::encode(id, &config)?,
-        None => serde_json::to_vec(&config)?,
-    };
+    let bytes = serde_json::to_vec(&Target {
+        authorization,
+        job: &config.job,
+        policies: config.policies.clone(),
+    })?;
     let policies = &config.policies;
     if policies.len() > stored::policies::CATALOG.len()
         || policies
@@ -275,10 +319,24 @@ fn open(
     scope: Uuid,
     id: Uuid,
     revision: &[u8; 32],
-    sealed: String,
+    sealed: stored::Sealed,
 ) -> Result<Source> {
-    let config: Configuration = decrypt(&key, &aad(scope, id, revision), &sealed)?;
-    config.adapter(server)
+    let target: Target<Job> = decrypt(&key, &aad(scope, id, revision), &sealed.job)?;
+    let secret = match (target.authorization, sealed.credential) {
+        (Some(reference), Some(data)) => decrypt(
+            &credential_key(&key),
+            &aad(scope, id, reference.as_bytes()),
+            &data,
+        )?,
+        (None, None) => String::new(),
+        _ => return Err(Error::Conflict),
+    };
+    Configuration {
+        job: target.job,
+        policies: target.policies,
+        secret,
+    }
+    .adapter(server)
 }
 
 fn decrypt<T: serde::de::DeserializeOwned>(
@@ -381,7 +439,15 @@ mod tests {
                 )
                 .unwrap()
             };
-            let ciphertext = STANDARD.decode(stored().await.unwrap()).unwrap();
+            let saved = stored().await.unwrap();
+            let target: Target<Job> = decrypt(
+                &encryption_key(&h.server).unwrap(),
+                &aad(repo.id, id, &rows[0].pipeline.revision),
+                &saved.job,
+            )
+            .unwrap();
+            assert!(target.authorization.is_some());
+            let ciphertext = STANDARD.decode(saved.credential.unwrap()).unwrap();
             assert!(
                 !ciphertext
                     .windows(secret.len())

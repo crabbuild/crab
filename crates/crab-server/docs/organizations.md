@@ -147,25 +147,32 @@ its own sessions. The normal suite ignores it because it needs an external brows
 
 Organization owners can register pinned [CI jobs](checks.md#share-a-job-across-an-organization)
 with an optional advisory reviewer and [required policy results](checks.md#require-policy-results-from-a-trusted-job), or [import existing results](checks.md#import-existing-check-results)
-from GitHub Checks, GitLab commit statuses, SonarQube and Codecov in **Settings → Integrations**.
+from GitHub Checks, GitLab commit statuses, SonarQube, Codecov, CircleCI and Bitrise in **Settings → Integrations**.
 The [deployment connectors](checks.md#check-deployments-and-previews) read Vercel,
 Netlify, Cloudflare Pages and Render results directly.
 Jobs receive CI credentials and a separate reporting credential when reviews
-are enabled. Read-only sources issue no runner credentials. The Organization Cell stores encrypted configuration
-and a separate catalog. The owner API uses `GET` and `POST` at
+are enabled. Read-only sources issue no runner credentials. The Organization Cell stores encrypted targets and credentials separately.
+See the [vault cutover instructions](provider-connections.md#hard-cutover) before upgrading. The owner API uses `GET` and `POST` at
 `/api/organizations/{id}/integrations`, `POST` at its `/resources` child for
 temporary project, service and result lookups, and `DELETE` at `/{binding}` for removal.
 Repository admins can also use `POST /api/repos/{owner}/{name}/settings/integrations/resources`
 with their own credentials. Lookup returns only resource names and IDs. Numeric
-IDs and string IDs keep their provider-specific types. Lookup credentials are
-not saved until the connection is created.
+IDs and string IDs keep their provider-specific types. The first token-based
+job creates its provider account atomically. A GitHub App is saved at installation
+confirmation, even if the owner cancels the subsequent job selection.
 The server checks owner authority before provider calls and the Cell checks
 ownership on writes. Deleted binding IDs cannot be reused.
 
 Owners [manage shared connections](checks.md#manage-shared-connections) in
 **Connected**. Each entry includes a version. Send that version as `expected`
-in `PUT /api/organizations/{id}/integrations/{binding}` with `name` and
-an optional replacement provider `secret`. A stale version returns HTTP 409.
+in `PUT /api/organizations/{id}/integrations/{binding}` with `name` to rename it.
+A stale version returns HTTP 409. Match an integration's `authorization` to
+its entry in `accounts` to find the credential and its version. Owners
+[manage provider accounts](checks.md#manage-provider-accounts) via
+`POST /api/organizations/{id}/integrations/connections`. Send `action`,
+account `id` and account version as `expected`. Use `rotate` with `secret`
+or `revoke` with the ordered list of dependent job IDs as `jobs`.
+
 Use `POST` on the binding’s `/test` endpoint with `expected` and, for commit
 results, `sha`. Tests return resource IDs and names or a result summary.
 Repository admins cannot use these owner endpoints.
@@ -173,18 +180,22 @@ Repository admins cannot use these owner endpoints.
 For [guided GitHub setup](checks.md#connect-through-github), owners use
 `POST /api/organizations/{id}/integrations/github/setup`. Send `step: "register"`
 with the one-time manifest `code` and `provider` (`github_actions` or
-`github_checks`). Use the returned `state` with `step: "repositories"` after
-installation, then `step: "choices"` with the same state, `repository_id` and
+`github_checks`). After installation, send the registration `state` with
+`action: "connect"` to `/connections`. For a saved App send `action: "use"`,
+`id`, `expected` and `provider` instead. Use the selection state from
+`/connections` at `/github/setup` with `step: "repositories"`, then
+`step: "choices"` with the same state, `repository_id` and
 the optional policy publisher slug `github_app`. The selected choice's
 opaque `grant` becomes `setup_grant` on the organization integration POST
 alongside `id`, `name` and optional job-only `policies` and `reviewer`.
 Crab binds the encrypted state and choices to the initiating owner,
-organization and setup step for ten minutes. A saved GitHub Checks entry's
-`reader_app_id` identifies the App used to read checks.
+organization and setup step for ten minutes.
 
 For [guided resource selection](checks.md#choose-resources-by-name), owners
-send `provider` (`buildkite`, `vercel`, `cloudflare_pages` or `render`) and
-`secret` to `POST /api/organizations/{id}/integrations/setup`. Each response
+send `provider` and `secret` to `POST /api/organizations/{id}/integrations/setup`.
+Include `organization` for Azure Pipelines. Use a new token string or a saved
+account reference object with `id` and `version` for `secret`. The same choice
+applies to organization `/resources` and manual `configuration.secret`. Each response
 contains a `kind` and labeled `items`. To continue, send only the selected
 item's `state` to the same endpoint. A final item has a suggested `name` and
 a `grant`. For production deployments choose its `production` grant instead.

@@ -106,6 +106,16 @@ const fields = {
 } as const;
 
 export type Provider = keyof typeof fields;
+export interface TokenAccount {
+  kind: "token";
+  provider: Provider;
+  id: string;
+  version: number;
+  name: string;
+  endpoint?: string | null;
+}
+export type ProviderAccount = TokenAccount | GithubAccount;
+
 const credentials: Record<Provider, string> = {
   vercel: "Vercel access token",
   netlify: "Netlify access token",
@@ -198,7 +208,7 @@ export function ConfigureIntegration({
     close: () => void;
     authorizeNetlify: AuthorizeNetlify;
     githubSetup: GithubSetup;
-    accounts: GithubAccount[];
+    accounts: ProviderAccount[];
     account?: string;
     manage: GithubSetup;
     discover: Discover;
@@ -223,7 +233,13 @@ export function ConfigureIntegration({
   const published =
     provider === "github_checks" || provider === "gitlab_status";
   const resourceField = resourceFields[provider];
-  const [manual, setManual] = useState(false);
+  const [manual, setManual] = useState(
+    () =>
+      provider === "github_checks" &&
+      !!organization?.accounts.some(
+        (a) => a.kind === "token" && a.id === organization.account,
+      ),
+  );
   const [choice, setChoice] = useState<Selection>();
   const github =
     organization &&
@@ -233,6 +249,18 @@ export function ConfigureIntegration({
   const supported =
     organization && hasProviderSetup(provider) ? provider : undefined;
   const guided = (github || supported) && !manual;
+  const [selectedAccount, setSelectedAccount] = useState(organization?.account);
+  const accounts = organization?.accounts ?? [];
+  const tokens = accounts.filter(
+    (a): a is TokenAccount =>
+      a.kind === "token" &&
+      (a.provider === provider ||
+        (a.provider === "gitlab" && provider === "gitlab_status")),
+  );
+  const selectedToken = selectedAccount ?? tokens[0]?.id ?? "new";
+  const saved =
+    guided && github ? undefined : tokens.find((a) => a.id === selectedToken);
+  const reference = saved && { id: saved.id, version: saved.version };
   function resetSetup(manual: boolean) {
     setChoice(undefined);
     setResources(undefined);
@@ -255,7 +283,7 @@ export function ConfigureIntegration({
     const value = (name: string) => String(data.get(name)).trim();
     const scope: Record<string, unknown> = {
       provider,
-      secret: value("secret"),
+      secret: reference ?? value("secret"),
     };
     switch (provider) {
       case "vercel":
@@ -294,7 +322,7 @@ export function ConfigureIntegration({
         : {
             configuration: {
               job: readJob(provider, data, githubApp),
-              secret: String(data.get("secret")).trim(),
+              secret: reference ?? String(data.get("secret")).trim(),
               ...policies,
             },
           }),
@@ -308,7 +336,7 @@ export function ConfigureIntegration({
     }
   }
 
-  const credential = (
+  const credential = saved ? null : (
     <Field>
       <FieldLabel htmlFor="ci-provider-secret">
         {credentials[provider]}
@@ -382,6 +410,7 @@ export function ConfigureIntegration({
             disabled={pending}
             onValueChange={(key) => {
               resetSetup(false);
+              setSelectedAccount(undefined);
               setProvider(key as Provider);
             }}
             options={(Object.keys(fields) as Provider[])
@@ -408,6 +437,36 @@ export function ConfigureIntegration({
         >
           {manual ? "Use guided setup" : "Set up manually"}
         </Button>
+      )}
+      {organization && !(guided && github) && (
+        <div className="grid gap-2">
+          {tokens.length > 0 && (
+            <Field>
+              <FieldLabel htmlFor="saved-account">Provider account</FieldLabel>
+              <IntegrationSelect
+                id="saved-account"
+                value={selectedToken}
+                disabled={pending}
+                onValueChange={(id) => {
+                  resetSetup(manual);
+                  setSelectedAccount(id);
+                }}
+                options={[
+                  ...tokens.map((a) => ({
+                    value: a.id,
+                    label: a.name + " · " + a.id.slice(-8),
+                  })),
+                  { value: "new", label: "Use a new credential" },
+                ]}
+              />
+            </Field>
+          )}
+          <p className="text-sm text-muted-foreground">
+            {saved
+              ? "This integration will use the saved credential. Rotate it in Provider accounts."
+              : "Saving a credential creates a reusable provider account named after this integration. Organization owners can use it for other integrations."}
+          </p>
+        </div>
       )}
       {!guided && (
         <p className="text-sm text-muted-foreground">{guidance[provider]}</p>
@@ -439,8 +498,13 @@ export function ConfigureIntegration({
           key={github}
           provider={github}
           setup={organization.githubSetup}
-          accounts={organization.accounts}
-          account={organization.account}
+          accounts={accounts.filter((a) => a.kind === "github")}
+          account={
+            organization.account &&
+            tokens.some((a) => a.id === organization.account)
+              ? undefined
+              : organization.account
+          }
           manage={organization.manage}
           pending={pending}
           publisher={githubApp}
@@ -449,7 +513,8 @@ export function ConfigureIntegration({
       )}
       {guided && supported && organization && (
         <ProviderSetup
-          key={supported}
+          key={supported + selectedToken}
+          reference={reference}
           provider={supported}
           discover={organization.discover}
           pending={pending}
@@ -523,10 +588,14 @@ export function ConfigureIntegration({
                   id={`ci-job-${name}`}
                   name={name}
                   type={type ?? "text"}
+                  key={name === "endpoint" ? selectedToken : name}
+                  readOnly={name === "endpoint" && !!saved}
                   defaultValue={
-                    provider === "sonarqube" && name === "endpoint"
-                      ? "https://sonarcloud.io"
-                      : undefined
+                    name === "endpoint" && saved?.endpoint
+                      ? saved.endpoint
+                      : provider === "sonarqube" && name === "endpoint"
+                        ? "https://sonarcloud.io"
+                        : undefined
                   }
                   required
                   min={type === "number" ? 1 : undefined}
@@ -542,7 +611,7 @@ export function ConfigureIntegration({
               )}
             </Field>
           ))}
-          {organization && provider === "netlify" ? (
+          {organization && !saved && provider === "netlify" ? (
             <NetlifyAccess
               authorize={organization.authorizeNetlify}
               change={(waiting) => {
