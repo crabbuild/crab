@@ -52,8 +52,10 @@ nothing about reading the corresponding data files.
   `iceberg::tests::preview::index::versioned_rustfs_rechecks_both_objects_before_reusing_a_projection`
   against a separate versioned RustFS bucket in Architecture Gates. Check that an
   unchanged data file and vector need two HEADs and zero body reads on the
-  next commit. Replace either file at the same length and check rejection,
-  restore the files, verify the preview mask and remove the vector.
+  next commit. Replace either file at the same length and check rejection.
+  Corrupt the first ordinary Parquet page with intact file magic, footer and
+  lineage columns. Verify rejection without advancing Git, restore the
+  files, verify the preview mask and remove the vector.
   After restoring the vector and rewriting in reverse order, expect three
   HEADs and zero data GETs on the next property update. Swap values in the
   output without changing lineage or length and verify rejection.
@@ -93,7 +95,7 @@ record the revision, actual engine versions, provider and skipped cases.
    `crates/crab-server/src/iceberg/dependencies.rs` decodes each distinct
    manifest once per table and evaluates deletes separately in each owning
    snapshot. The [physical reader](../../../crates/crab-server/src/iceberg/dependencies/physical.rs)
-   checks Parquet counts and column ranges, decodes bounded Avro, and validates
+   checks Parquet ranges, decodes all Parquet columns and bounded Avro, and validates
    explicit lineage values by field ID. The [equality reader](../../../crates/crab-server/src/iceberg/dependencies/equality/mod.rs)
    handles multi-column keys, nulls, strict sequence ordering and global
    or partition-specific applicability. The [snapshot verifier](../../../crates/crab-server/src/iceberg/dependencies/lineage.rs)
@@ -102,7 +104,7 @@ record the revision, actual engine versions, provider and skipped cases.
    checks retained files through branching and vector replacement. The
    [rewrite comparison](../../../crates/crab-server/src/iceberg/dependencies/deletes/rewrite.rs)
    binds live values to row IDs across changed files on retained replacement
-   edges. Ordinary append data pages, nested schema evolution and
+   edges. Nested schema evolution, physical type compatibility and
    non-replacement operations still need independent checks. Drive malformed fixtures through registration,
    Git push and PR merge as well as REST. Check prior rows and Git heads.
 2. **Scale to long histories.** A persistent, disposable per-server index

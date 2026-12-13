@@ -109,9 +109,15 @@ async fn verify_reuse(prefix: &str, provider: Provider, target: [u8; 32]) {
     };
     let browse = "/api/repos/team/private/tables?rev=dev&namespace=analytics&table=events";
     let before = h.json(browse, &alice).await;
-    for (location, bytes) in [(&dv, &puffin), (&data, &parquet)] {
+    // Byte four starts the first ordinary column page. Destroying its
+    // header preserves the magic, footer, lengths and both lineage chunks.
+    for (location, bytes, offset) in [
+        (&dv, &puffin, 0),
+        (&data, &parquet, 0),
+        (&data, &parquet, 4),
+    ] {
         let mut corrupt = bytes.clone();
-        corrupt[0] ^= 1;
+        corrupt[offset] = 0;
         store
             .inner()
             .put(&object(location), corrupt.into())

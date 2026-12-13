@@ -667,15 +667,23 @@ supplies access to referenced tables.
 - **Physical file checks.** For v3, including retained v2 snapshots, Crab
   checks each live data and non-vector delete file against its declarations
   across retained snapshots. Parquet footer, row group totals and
-  scalar column counts must agree with the manifest. Crab rejects external
-  column chunks and invalid ranges. It reads a 64 KiB tail, the file magic,
-  any missing footer bytes and the lineage or position delete columns by
-  Iceberg field ID. Avro uses bounded full-file decoding. Explicit row IDs must be
+  decoded row and level counts must agree with the manifest and column
+  metadata. Crab rejects external chunks and invalid ranges. Cold validation
+  reads the file magic and a 64 KiB tail, then scans all Parquet columns
+  through an 8 MiB read window. A larger page can extend a single read to
+  32 MiB. The decoder checks [page CRCs](https://parquet.apache.org/docs/file-format/data-pages/checksumming/)
+  when present. A validly encoded value change without a checksum can escape
+  these checks. Only matching immutable object versions can reuse a persistent
+  validation result. Lineage and delete projections use Iceberg field IDs.
+  Avro uses bounded full-file decoding. Explicit row IDs must be
   nonnegative and below the snapshot allocation ceiling. Update sequences
   must be nonnegative and no later than the file sequence. Missing and null
   values inherit as specified by [Iceberg](https://iceberg.apache.org/spec/#row-lineage).
   The Parquet footer and each compressed or declared uncompressed lineage
-  or delete projection chunk have a 32 MiB limit. Avro files have 32 MiB stored and decoded
+  or delete projection chunk have a 32 MiB limit. Each page allows a 1 MiB
+  header, 32 MiB stored and expanded, and 4,194,304 values. Repeated columns
+  allow 4,194,304 levels per chunk because one record can span many pages.
+  Avro files have 32 MiB stored and decoded
   limits and a 100,000-record limit. Unsupported physical formats including
   ORC and unreadable encrypted files prevent v3 publication. Check existing
   files before upgrading. V2 tables keep the storage inventory checks.

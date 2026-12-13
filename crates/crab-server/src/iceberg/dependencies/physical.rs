@@ -1,5 +1,7 @@
 //! Project lineage, position deletes and equality keys by Iceberg field ID.
-//! Only the separate rewrite comparison projects all ordinary data columns.
+//! Publication also checks ordinary pages before retaining a validation receipt.
+
+mod pages;
 
 use std::{ops::Range, sync::Arc};
 
@@ -12,7 +14,7 @@ use parquet::{
     column::reader::ColumnReaderImpl,
     data_type::{ByteArrayType, Int64Type},
     file::{
-        metadata::{ColumnChunkMetaData, ParquetMetaDataReader},
+        metadata::{ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader},
         serialized_reader::SerializedPageReader,
     },
 };
@@ -156,13 +158,24 @@ pub(super) async fn verify(
     let (footer, offset, tail) = footer(store, object, location, source.as_ref()).await?;
     let start = claim.size - tail.len() as u64;
     let schema = plan.clone();
-    let groups = decode(location, move || inspect(&footer, offset, claim, &schema)).await?;
+    let (groups, metadata) =
+        decode(location, move || inspect(&footer, offset, claim, &schema)).await?;
+    // Browser previews receive their own bounded file copy. Publication is
+    // the only path allowed to persist a receipt for an immutable version.
+    let window = if source.is_none() {
+        pages::verify(store, object, location, metadata, tail.clone()).await?
+    } else {
+        pages::Window::default()
+    };
     let chunk_bytes = |chunk: &Chunk| {
         let range = chunk.range.clone();
         let tail = &tail;
+        let window = &window;
         async move {
             if range.start >= start {
                 Ok(tail.slice((range.start - start) as usize..(range.end - start) as usize))
+            } else if let Some(bytes) = window.get(&range) {
+                Ok(bytes)
             } else {
                 read(range).await
             }
@@ -397,7 +410,12 @@ pub(super) fn rebase(column: &ColumnChunkMetaData, start: u64) -> ParseResult<Co
         .build()?)
 }
 
-fn inspect(footer: &[u8], offset: u64, claim: Claim, plan: &Plan) -> ParseResult<Vec<Group>> {
+fn inspect(
+    footer: &[u8],
+    offset: u64,
+    claim: Claim,
+    plan: &Plan,
+) -> ParseResult<(Vec<Group>, ParquetMetaData)> {
     let metadata = ParquetMetaDataReader::decode_metadata(footer)?;
     let file = metadata.file_metadata();
     let mut rows = 0_u64;
@@ -470,7 +488,7 @@ fn inspect(footer: &[u8], offset: u64, claim: Claim, plan: &Plan) -> ParseResult
     if rows != claim.rows || i64::try_from(rows)? != file.num_rows() {
         return Err("Parquet record count differs from manifest or row groups".into());
     }
-    Ok(groups)
+    Ok((groups, metadata))
 }
 
 fn parquet_lineage(
