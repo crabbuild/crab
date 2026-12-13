@@ -1,7 +1,5 @@
 //! Shared Iceberg primitive conversions for equality and rewrite projections.
 
-mod literals;
-
 use apache_avro::{Schema, types::Value};
 use bytes::Bytes;
 use crab_metadata::iceberg_avro::ParseResult;
@@ -13,13 +11,8 @@ use parquet::{
 };
 use serde_json::Value as Json;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Cell {
-    Null,
-    Boolean(bool),
-    Number(i128),
-    Binary(Bytes),
-}
+pub(super) use crate::iceberg::primitive::Cell;
+use crate::iceberg::primitive::Kind;
 
 impl Cell {
     pub(super) fn digest(&self, hash: &mut blake3::Hasher) {
@@ -34,88 +27,12 @@ impl Cell {
         };
     }
 
-    fn float(value: f64) -> Self {
-        Self::Number(
-            if value.is_nan() {
-                f64::NAN.to_bits()
-            } else {
-                value.to_bits()
-            }
-            .into(),
-        )
-    }
-
     pub(super) fn weight(&self) -> u64 {
         size_of::<Self>() as u64
             + match self {
                 Self::Binary(b) => b.len() as u64,
                 _ => 0,
             }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Boolean,
-    Float,
-    Double,
-    Int,
-    Long,
-    String,
-    Binary,
-    Fixed(usize),
-    Uuid,
-    Decimal(i32, i32),
-    Date,
-    Time,
-    Timestamp { nanos: bool, utc: bool },
-}
-
-impl Kind {
-    fn parse(name: &str) -> ParseResult<Self> {
-        Ok(match name {
-            "boolean" => Self::Boolean,
-            "float" => Self::Float,
-            "double" => Self::Double,
-            "int" => Self::Int,
-            "long" => Self::Long,
-            "string" => Self::String,
-            "binary" => Self::Binary,
-            "uuid" => Self::Uuid,
-            "date" => Self::Date,
-            "time" => Self::Time,
-            "timestamp" | "timestamptz" | "timestamp_ns" | "timestamptz_ns" => Self::Timestamp {
-                nanos: name.ends_with("_ns"),
-                utc: name.contains("tz"),
-            },
-            _ if let Some(size) = name
-                .strip_prefix("fixed[")
-                .and_then(|s| s.strip_suffix(']')) =>
-            {
-                Self::Fixed(size.trim().parse()?)
-            }
-            _ if let Some((p, s)) = name
-                .strip_prefix("decimal(")
-                .and_then(|s| s.strip_suffix(')'))
-                .and_then(|s| s.split_once(',')) =>
-            {
-                let (precision, scale) = (p.trim().parse::<i32>()?, s.trim().parse::<i32>()?);
-                if !(1..=38).contains(&precision) || !(0..=precision).contains(&scale) {
-                    return Err("Invalid decimal key type".into());
-                }
-                Self::Decimal(precision, scale)
-            }
-            _ => return Err("Unsupported Iceberg scalar type".into()),
-        })
-    }
-
-    fn merge(self, other: Self) -> ParseResult<Self> {
-        match (self, other) {
-            (Self::Int, Self::Long) | (Self::Long, Self::Int) => Ok(Self::Long),
-            (Self::Decimal(a, s), Self::Decimal(b, t)) if s == t => Ok(Self::Decimal(a.max(b), s)),
-            _ if self == other => Ok(self),
-            _ => Err("Incompatible equality key type across schemas".into()),
-        }
     }
 }
 
@@ -156,27 +73,33 @@ impl Column {
                     .ok_or("Equality keys must be primitive")?,
             )
         };
+        let mut selected = first;
         let mut kind = parse(first)?;
         if matches!(kind, Kind::Float | Kind::Double) {
             return Err("Floating point equality keys are not allowed".into());
         }
+        // The metadata check has already proved initial default equivalence.
+        // Use the widest type's literal, including local midnight for dates.
         for (field, child) in found {
-            if field["initial-default"] != first["initial-default"] || child != nested {
+            let next = parse(field)?;
+            if child != nested {
                 return Err("Inconsistent equality key history".into());
             }
-            kind = kind.merge(parse(field)?)?;
+            if kind.promotes_to(next, 3) {
+                kind = next;
+                selected = field;
+            } else if !next.promotes_to(kind, 3) {
+                return Err("Incompatible equality key type across schemas".into());
+            }
         }
-        Self::from_field(id, first, kind, nested)
+        Self::from_field(id, selected, kind, nested)
     }
 
     pub(super) fn projected(id: i32, field: &Json) -> ParseResult<Option<Self>> {
         let Some(name) = field["type"].as_str() else {
             return Ok(None);
         };
-        if matches!(name, "variant" | "unknown" | "geometry" | "geography")
-            || name.starts_with("geometry(")
-            || name.starts_with("geography(")
-        {
+        if Kind::null_defaults_only(name) {
             return Ok(None);
         }
         Self::from_field(id, field, Kind::parse(name)?, false).map(Some)
@@ -233,7 +156,7 @@ impl Column {
                 (Kind::Boolean, V::Boolean(v)) => Cell::Boolean(*v),
                 (Kind::Float | Kind::Double, V::Float(v)) => Cell::float(f32::from_bits(*v).into()),
                 (Kind::Double, V::Double(v)) => Cell::float(f64::from_bits(*v)),
-                (Kind::Timestamp { utc: false, .. }, V::Date(v)) => self.int32(*v)?,
+                (Kind::Timestamp { utc: false, .. }, V::Date(v)) => self.kind.int32(*v)?,
                 (Kind::Int | Kind::Long, V::Int(v)) | (Kind::Date, V::Date(v)) => {
                     Cell::Number((*v).into())
                 }
@@ -343,21 +266,6 @@ impl Column {
         Ok(())
     }
 
-    fn int32(&self, value: i32) -> ParseResult<Cell> {
-        if let Kind::Timestamp { nanos, utc: false } = self.kind {
-            let units_per_day = if nanos {
-                86_400_000_000_000
-            } else {
-                86_400_000_000
-            };
-            let instant = i64::from(value)
-                .checked_mul(units_per_day)
-                .ok_or("Iceberg date promotion overflows timestamp")?;
-            return Ok(Cell::Number(instant.into()));
-        }
-        Ok(Cell::Number(value.into()))
-    }
-
     pub(super) fn digest(&self, cell: &Cell, row: &mut blake3::Hasher) -> ParseResult<()> {
         if self.conflicts(cell) || (self.required && cell == &Cell::Null) {
             return Err("Iceberg rewrite value conflicts with identity or required field".into());
@@ -411,7 +319,7 @@ impl Column {
         Ok(match value {
             None | Some(Value::Null) => Cell::Null,
             Some(Value::Boolean(v)) => Cell::Boolean(*v),
-            Some(Value::Int(v) | Value::Date(v)) => self.int32(*v)?,
+            Some(Value::Int(v) | Value::Date(v)) => self.kind.int32(*v)?,
             Some(Value::Float(v)) => Cell::float((*v).into()),
             Some(Value::Double(v)) => Cell::float(*v),
             Some(
@@ -461,7 +369,7 @@ pub(super) fn read(
     use ColumnReader::*;
     match reader {
         BoolColumnReader(r) => values(r, level, size, budget, |v| Ok(Cell::Boolean(v))),
-        Int32ColumnReader(r) => values(r, level, size, budget, |v| field.int32(v)),
+        Int32ColumnReader(r) => values(r, level, size, budget, |v| field.kind.int32(v)),
         FloatColumnReader(r) => values(r, level, size, budget, |v| Ok(Cell::float(v.into()))),
         DoubleColumnReader(r) => values(r, level, size, budget, |v| Ok(Cell::float(v))),
         Int64ColumnReader(r) => values(r, level, size, budget, |v| Ok(Cell::Number(v.into()))),

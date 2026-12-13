@@ -25,6 +25,7 @@ mod metadata;
 mod names;
 mod pagination;
 mod preview;
+mod primitive;
 mod replay;
 pub(crate) mod tree;
 mod views;

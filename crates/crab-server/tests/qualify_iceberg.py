@@ -257,6 +257,28 @@ def spark_schema_rewrite(spark, jobs):
         (2, "historic", None, Decimal("0.00"), None),
     ]
     assert all(row[5] is not None and row[6] is not None for row in original)
+    # Changing the initial default would silently reinterpret both old
+    # files. A new write default must leave their projection untouched.
+    route = "namespaces/qualification/tables/v3_evolution"
+    schema["schema-id"] += 1
+    origin = schema["fields"][1]
+    changes = {"updates": [
+        {"action": "add-schema", "schema": schema},
+        {"action": "set-current-schema", "schema-id": -1},
+    ]}
+    origin["initial-default"] = "retroactive"
+    refused = catalog_http(route, changes)
+    assert refused.status_code == 400, refused.status_code
+    assert "initial-default" in refused.json()["error"]["message"]
+    assert catalog_http(route).json()["metadata-location"] == updated.json()["metadata-location"]
+    origin["initial-default"] = "historic"
+    origin["write-default"] = "future"
+    changed = catalog_http(route, changes)
+    assert changed.ok, changed.text
+    java = spark._jvm.org.apache.iceberg.TableMetadataParser.fromJson(json.dumps(changed.json()["metadata"]))
+    assert str(java.schema().findField("origin").writeDefault()) == "future"
+    spark.catalog.refreshTable(table)
+    assert spark.sql(query).collect() == original
     result = jobs.compact(spark, identifier, 64, ["id"], rewrite_all=True)
     assert result.rewritten_data_files_count == 2 and formats() == {"PARQUET"}
     assert spark.sql(query).collect() == original

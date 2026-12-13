@@ -206,6 +206,43 @@ async fn registration_adopts_only_verified_managed_metadata() {
     });
     let (status, answer) = call(&h, &key, Method::POST, &register, Some(foreign)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    // Registration bypasses the update builder. A forged retained
+    // schema must not change the projection of historical files.
+    let mut forged = staged["metadata"].clone();
+    let mut next = forged["schemas"][0].clone();
+    next["schema-id"] = json!(1);
+    next["fields"][1]["initial-default"] = json!("retroactive");
+    forged["schemas"].as_array_mut().unwrap().push(next);
+    forged["current-schema-id"] = json!(1);
+    forged["format-version"] = json!(3);
+    forged["next-row-id"] = json!(0);
+    let bad_location = format!("{root}/metadata/00000-{}.metadata.json", Uuid::now_v7());
+    let url = bad_location.replacen("s3://", &format!("{}/", s3.endpoint), 1);
+    let bytes = serde_json::to_vec(&forged).unwrap();
+    let (status, answer) = text(signed(&h, Method::PUT, &url, &bytes, &key)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let browse = "/api/repos/team/private/tables?rev=dev&namespace=data";
+    let before = h.json(browse, &alice).await;
+    let (status, answer) = call(
+        &h,
+        &key,
+        Method::POST,
+        &register,
+        Some(json!({
+            "name":"imported","metadata-location":bad_location
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert!(
+        answer["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("initial-default"),
+        "{answer}"
+    );
+    assert!(before["commit"].is_string());
+    assert_eq!(h.json(browse, &alice).await["commit"], before["commit"]);
     let url = location.replacen("s3://", &format!("{}/", s3.endpoint), 1);
     let bytes = serde_json::to_vec(&staged["metadata"]).unwrap();
     let (status, answer) = text(signed(&h, Method::PUT, &url, &bytes, &key)).await;
@@ -589,6 +626,23 @@ async fn catalog_changes_publish_commits_on_the_warehouse_branch() {
     // A writer that read the table before the append fails and reloads.
     let stale = append(&table, 2, None);
     upload_manifests(&h, &s3, &key, &stale).await;
+    // A writer can omit the parent without dropping its optimistic
+    // requirement. It must still advance the sequence for the whole table.
+    let mut rewind = append(&table, 2, Some(1));
+    let snapshot = &mut rewind["updates"][0]["snapshot"];
+    snapshot
+        .as_object_mut()
+        .unwrap()
+        .remove("parent-snapshot-id");
+    snapshot["sequence-number"] = json!(1);
+    let (status, refused) = call(&h, &key, Method::POST, &path, Some(rewind)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("sequence number")
+    );
     let (status, stale) = call(&h, &key, Method::POST, &path, Some(stale)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{stale}");
     assert_eq!(stale["error"]["type"], "CommitFailedException");

@@ -1,13 +1,14 @@
 //! Iceberg table metadata: creation, requirement checks, and updates.
 //!
 //! The catalog applies the REST specification's table requirements and
-//! updates to format version 2 metadata, following Iceberg Java's metadata
+//! updates to format version 2 and 3 metadata, following Iceberg Java's metadata
 //! builder. Creation runs the same updates from empty metadata, so a staged
 //! create that an engine commits later lands exactly as a direct create.
 //! Schemas, partition specs, sort orders, and statistics stay JSON values:
-//! the catalog reads only their IDs and source columns.
+//! the catalog validates field identity, evolution and default values.
 
 mod builder;
+mod schema;
 
 use std::collections::BTreeMap;
 
@@ -375,25 +376,7 @@ impl TableMetadata {
     }
 
     pub(super) fn validate_managed_storage(&self, repository: Uuid) -> Result<(), CatalogError> {
-        builder::validate_defaults(self)?;
-        let snapshots: std::collections::HashSet<_> = self
-            .snapshots
-            .iter()
-            .map(|snapshot| snapshot.snapshot_id)
-            .collect();
-        if snapshots.len() != self.snapshots.len()
-            || self
-                .current_snapshot_id
-                .is_some_and(|id| !snapshots.contains(&id))
-            || self
-                .refs
-                .values()
-                .any(|reference| !snapshots.contains(&reference.snapshot_id))
-        {
-            return Err(invalid(
-                "Table metadata contains duplicate or missing snapshots",
-            ));
-        }
+        builder::validate_structure(self)?;
         if self.location != tree::table_location(repository, self.table_uuid) {
             return Err(invalid(
                 "Iceberg metadata names an unexpected table location",
@@ -434,6 +417,49 @@ impl TableMetadata {
             return Err(invalid(
                 "Iceberg encryption key metadata requires format version 3",
             ));
+        }
+        Ok(())
+    }
+
+    fn validate_snapshots(&self) -> Result<(), CatalogError> {
+        let mut snapshots = BTreeMap::new();
+        let mut sequences = std::collections::BTreeSet::new();
+        if self.last_sequence_number < 0 {
+            return Err(invalid("Negative Iceberg last-sequence-number"));
+        }
+        for snapshot in &self.snapshots {
+            let sequence = snapshot.sequence_number;
+            // Retained v1 snapshots can share zero after an upgrade.
+            // Positive sequence numbers belong to exactly one snapshot.
+            if sequence < 0
+                || sequence > self.last_sequence_number
+                || (sequence == 0 && snapshot.first_row_id.is_some())
+                || (sequence > 0 && !sequences.insert(sequence))
+                || snapshots.insert(snapshot.snapshot_id, sequence).is_some()
+            {
+                return Err(invalid(
+                    "Invalid or duplicate Iceberg snapshot ID or sequence number",
+                ));
+            }
+        }
+        if self
+            .current_snapshot_id
+            .is_some_and(|id| !snapshots.contains_key(&id))
+            || self
+                .refs
+                .values()
+                .any(|reference| !snapshots.contains_key(&reference.snapshot_id))
+        {
+            return Err(invalid("Table metadata references missing snapshots"));
+        }
+        for snapshot in &self.snapshots {
+            if let Some(id) = snapshot.parent_snapshot_id
+                && let Some(&parent) = snapshots.get(&id)
+                && (id == snapshot.snapshot_id
+                    || (parent > 0 && parent >= snapshot.sequence_number))
+            {
+                return Err(invalid("Invalid Iceberg parent sequence"));
+            }
         }
         Ok(())
     }
