@@ -1,5 +1,10 @@
 //! One isolated SQL execution over verified, in-memory Crab table frames.
 mod projection;
+mod ranges;
+#[path = "../../iceberg/scan_plan.rs"]
+mod scan_plan;
+
+use scan_plan::{Comparison, ScanPlan};
 
 use bytes::Bytes;
 use datafusion::{
@@ -24,7 +29,7 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const MAX_INPUT: u64 = 36 * 1024 * 1024;
+const MAX_INPUT: u64 = 68 * 1024 * 1024;
 const MAX_RESULT: usize = 4 * 1024 * 1024;
 
 fn main() -> ExitCode {
@@ -66,7 +71,10 @@ fn run() -> Result<()> {
     let output = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(execute(input.into()))?;
+        .block_on(execute(
+            input.into(),
+            std::env::args().nth(1).as_deref() == Some("--plan"),
+        ))?;
     std::io::stdout().lock().write_all(&output)?;
     Ok(())
 }
@@ -83,7 +91,7 @@ fn frame(input: &mut Bytes) -> Result<Bytes> {
     Ok(input.split_to(len))
 }
 
-async fn execute(mut input: Bytes) -> Result<Vec<u8>> {
+async fn execute(mut input: Bytes, planning: bool) -> Result<Vec<u8>> {
     let (sql, aliases): (String, Vec<String>) = serde_json::from_slice(&frame(&mut input)?)?;
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_limit(128 * 1024 * 1024, 1.0)
@@ -123,6 +131,9 @@ async fn execute(mut input: Bytes) -> Result<Vec<u8>> {
         .with_allow_statements(false)
         .verify_plan(&plan)?;
     validate(&plan, &aliases)?;
+    if planning {
+        return Ok(serde_json::to_vec(&scan_plan(&plan)?)?);
+    }
     let plan = widen_sums(plan)?;
     let mut stream = ctx
         .execute_logical_plan(plan)
@@ -201,6 +212,63 @@ fn validate(plan: &LogicalPlan, aliases: &[String]) -> Result<()> {
         return Err(unsupported().into());
     }
     Ok(())
+}
+
+// Work from the resolved, unoptimized statement. A self-join, subquery or
+// alias may bind the same field more than once under different predicates.
+fn scan_plan(plan: &LogicalPlan) -> Result<ScanPlan> {
+    let mut columns = std::collections::BTreeSet::new();
+    let mut filters = Vec::new();
+    let mut simple = true;
+    plan.apply(|node| {
+        match node {
+            LogicalPlan::Join(_) | LogicalPlan::SubqueryAlias(_) => simple = false,
+            LogicalPlan::Filter(filter)
+                if matches!(filter.input.as_ref(), LogicalPlan::TableScan(_)) =>
+            {
+                predicates(&filter.predicate, &mut filters);
+            }
+            _ => (),
+        }
+        node.apply_expressions(|expr| {
+            columns.extend(expr.column_refs().into_iter().map(|col| col.name.clone()));
+            Ok(TreeNodeRecursion::Continue)
+        })
+    })?;
+    if !simple {
+        return Ok(ScanPlan::default());
+    }
+    Ok(ScanPlan {
+        columns: Some(columns),
+        filters,
+    })
+}
+
+fn predicates(expr: &Expr, out: &mut Vec<(String, Comparison, i64)>) {
+    use datafusion::common::ScalarValue;
+    let Expr::BinaryExpr(expr) = expr else { return };
+    if expr.op == Operator::And {
+        predicates(&expr.left, out);
+        predicates(&expr.right, out);
+        return;
+    }
+    let (column, op, value) = match (expr.left.as_ref(), expr.right.as_ref()) {
+        (Expr::Column(c), Expr::Literal(v, _)) => (c, Some(expr.op), v),
+        (Expr::Literal(v, _), Expr::Column(c)) => (c, expr.op.swap(), v),
+        _ => return,
+    };
+    let op = match op {
+        Some(Operator::Eq) => Comparison::Eq,
+        Some(Operator::NotEq) => Comparison::Ne,
+        Some(Operator::Lt) => Comparison::Lt,
+        Some(Operator::LtEq) => Comparison::Le,
+        Some(Operator::Gt) => Comparison::Gt,
+        Some(Operator::GtEq) => Comparison::Ge,
+        _ => return,
+    };
+    if let ScalarValue::Int64(Some(value)) = value {
+        out.push((column.name.clone(), op, *value));
+    }
 }
 
 // DataFusion accumulates integer SUM with wrapping addition. Two 100k-row

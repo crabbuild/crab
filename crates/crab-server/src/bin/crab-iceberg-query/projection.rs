@@ -6,13 +6,10 @@ use datafusion::{
         array::BooleanArray,
         compute::{CastOptions, cast_with_options, filter_record_batch},
         datatypes::{DataType, Field, Schema, SchemaRef},
-        record_batch::RecordBatch,
+        record_batch::{RecordBatch, RecordBatchOptions},
     },
     common::ScalarValue,
-    parquet::arrow::{
-        PARQUET_FIELD_ID_META_KEY,
-        arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder},
-    },
+    parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -106,29 +103,35 @@ pub(super) fn decode(mut bytes: Bytes) -> Result<(SchemaRef, Vec<RecordBatch>)> 
             return Err("short file frame".into());
         }
         let deleted: Vec<_> = (0..count).map(|_| bytes.get_u32_le() as usize).collect();
-        // The embedded Arrow schema is supplied by the writer. Only Parquet
-        // field IDs can bind a renamed, reordered or reused Iceberg column.
-        let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
-        let builder =
-            ParquetRecordBatchReaderBuilder::try_new_with_options(bytes.split_to(len), options)?;
-        let expected = usize::try_from(builder.metadata().file_metadata().num_rows())?;
+        let (builder, expected) = super::ranges::Ranges::reader(bytes.split_to(len))?;
         if expected > 100_000 - physical_rows {
             return Err("input exceeds the row budget".into());
         }
         physical_rows += expected;
         let mut ids = HashMap::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut selected = Vec::new();
         for (i, field) in builder.schema().fields().iter().enumerate() {
             let id = field
                 .metadata()
                 .get(PARQUET_FIELD_ID_META_KEY)
                 .ok_or("missing field ID")?
                 .parse::<i32>()?;
-            if ids.insert(id, i).is_some() {
+            if !seen.insert(id) {
                 return Err("duplicate field ID".into());
             }
+            if projection.fields.iter().any(|field| field.id == id) {
+                ids.insert(id, selected.len());
+                selected.push(i);
+            }
         }
+        let mask = ProjectionMask::roots(builder.parquet_schema(), selected);
         let mut offset = 0;
-        for raw in builder.with_batch_size(1024).build()? {
+        for raw in builder
+            .with_projection(mask)
+            .with_batch_size(1024)
+            .build()?
+        {
             let raw = raw?;
             let mut arrays = Vec::new();
             for (column, field) in projection.fields.iter().zip(schema.fields()) {
@@ -154,7 +157,9 @@ pub(super) fn decode(mut bytes: Bytes) -> Result<(SchemaRef, Vec<RecordBatch>)> 
                 };
                 arrays.push(array);
             }
-            let projected = RecordBatch::try_new(Arc::clone(&schema), arrays)?;
+            let options = RecordBatchOptions::new().with_row_count(Some(raw.num_rows()));
+            let projected =
+                RecordBatch::try_new_with_options(Arc::clone(&schema), arrays, &options)?;
             let end = offset + raw.num_rows();
             let keep =
                 BooleanArray::from_iter((offset..end).map(|i| deleted.binary_search(&i).is_err()));

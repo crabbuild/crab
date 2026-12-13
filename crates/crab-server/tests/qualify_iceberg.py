@@ -179,6 +179,23 @@ def spark_gate(root, *, native_query=False):
 def compare_native_queries(spark):
     """Exercise the opt-in query worker on the authenticated demo server."""
     tables = catalog("dev")
+    partitioned = "crab.qualification.v3_partitions"
+    previous = tables.load_table("qualification.v3_partitions").current_snapshot().snapshot_id
+    spark.sql(f"ALTER TABLE {partitioned} DROP PARTITION FIELD dept")
+    spark.sql(f"INSERT INTO {partitioned} VALUES (100, 17)")
+    # A single file larger than both the browser and query transfer budgets.
+    # Two deletes force file-relative ordinals to survive row-group pruning.
+    wide = "crab.qualification.v3_ranges"
+    spark.sql(f"""CREATE TABLE {wide} USING iceberg TBLPROPERTIES (
+        'format-version'='3','write.delete.mode'='merge-on-read',
+        'write.parquet.compression-codec'='uncompressed',
+        'write.parquet.row-group-size-bytes'='1048576',
+        'write.parquet.page-size-bytes'='65536')
+        AS SELECT /*+ COALESCE(1) */ id, repeat(sha2(cast(id as string), 256), 16) AS label
+        FROM range(40960)""")
+    sizes = spark.sql(f"SELECT file_size_in_bytes FROM {wide}.files WHERE content = 0").collect()
+    assert len(sizes) == 1 and sizes[0][0] > 32 << 20, sizes
+    spark.sql(f"DELETE FROM {wide} WHERE id IN (2, 40123)")
     endpoint = f"{SERVER}/api/repos/team/private/tables"
     location = tables.load_table("qualification.events").location()
     repo = uuid.UUID(urlsplit(location).netloc.split("--")[0])
@@ -190,7 +207,7 @@ def compare_native_queries(spark):
     }
     commit = session.get(endpoint, params={"rev": "dev"}).json()["commit"]
 
-    def query(sql, **sources):
+    def query(sql, *, metrics=None, **sources):
         # Qualification uses Python 3.12, before uuid.uuid7 was added.
         bits = (time.time_ns() // 1_000_000) << 80 | 7 << 76 | 2 << 62
         request_id = uuid.UUID(int=bits | (uuid.uuid4().int & ((1 << 62) - 1)))
@@ -203,12 +220,42 @@ def compare_native_queries(spark):
         assert response.headers["x-crab-commit"] == commit
         bound = json.loads(response.headers["x-crab-table-inputs"])
         assert [item["alias"] for item in bound] == list(sources)
+        if metrics is not None:
+            metrics.update(bound[0]["scan"])
         for item in bound:
             snapshot = sources[item["alias"]][1]
             if snapshot is not None:
                 assert item["snapshot"] == snapshot
         return pa.ipc.open_stream(response.content).read_all().to_pylist()
 
+    for snapshot, expected_files in ((str(previous), 1), (None, 2)):
+        version = f" VERSION AS OF {snapshot}" if snapshot else ""
+        reference = spark.sql(f"SELECT id FROM {partitioned}{version} WHERE dept=17 ORDER BY id")
+        metrics = {}
+        actual = query("SELECT id FROM t WHERE dept=17 ORDER BY id", metrics=metrics,
+                       t=("v3_partitions", snapshot))
+        assert actual == [row.asDict() for row in reference.collect()]
+        assert metrics["files"] == 33 + expected_files and metrics["groups"] == expected_files, metrics
+        assert metrics["reads"] == expected_files, metrics
+        print("Native partition scan", metrics, flush=True)
+
+    def compare(sql):
+        metrics = {}
+        reference = spark.sql(sql.replace("FROM t", f"FROM {wide}")).collect()
+        actual = query(sql, metrics=metrics, t=("v3_ranges", None))
+        assert actual == [row.asDict() for row in reference], sql
+        return metrics
+
+    count = compare("SELECT count(*) AS n FROM t")
+    ids = compare("SELECT count(*) AS n, sum(id) AS total FROM t")
+    assert count["read_bytes"] < ids["read_bytes"] < 2 << 20, (count, ids)
+    stripe = compare("SELECT id, label FROM t WHERE id >= 40000 AND id < 40500 ORDER BY id")
+    assert 0 < stripe["selected_groups"] < stripe["groups"] and stripe["read_bytes"] < 8 << 20, stripe
+    assert stripe["selected_rows"] < 40960
+    # OR is residual only. Check the same selection through a full ID scan.
+    full = compare("SELECT id FROM t WHERE (id >= 40000 AND id < 40500) OR id = 40123 ORDER BY id")
+    assert full["selected_groups"] == full["groups"] == stripe["groups"], full
+    print("Native range scan", sizes[0][0], stripe, "count", count, "IDs", ids, flush=True)
     reads = 0
     for name in ("v3_changes", "upgraded_deletes", "equality", "upgraded_equality"):
         table = tables.load_table(f"qualification.{name}")

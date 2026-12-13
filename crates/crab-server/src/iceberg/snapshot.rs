@@ -13,6 +13,8 @@ use super::{
     Catalog, CatalogError, Failure, Reader, TableMetadata, TableName, dependencies,
     preview::unsupported, tree,
 };
+#[cfg(feature = "iceberg-query")]
+use super::{dependencies::scan, scan_plan::ScanPlan};
 use crate::api::artifact_content::Capture;
 
 const MAX_SCHEMA_BYTES: usize = 512 * 1024;
@@ -43,7 +45,34 @@ pub(super) struct Pinned<'a> {
     _owner: RetainedRead,
 }
 
+pub(super) enum Scan {
+    Preview,
+    #[cfg(feature = "iceberg-query")]
+    Query(ScanPlan),
+}
+
+pub(super) struct Bound {
+    metadata: TableMetadata,
+    requested: Option<i64>,
+    schema: Value,
+}
+
+impl Bound {
+    pub(super) fn frame(&self) -> Result<Vec<u8>, CatalogError> {
+        let error = || unsupported("The Iceberg schema is unavailable for table queries");
+        let schema = serde_json::to_vec(&self.schema).map_err(|_| error())?;
+        if schema.len() > MAX_SCHEMA_BYTES {
+            return Err(error());
+        }
+        let mut frame = (schema.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(&schema);
+        Ok(frame)
+    }
+}
+
 pub(super) struct Rows {
+    #[cfg(feature = "iceberg-query")]
+    pub metrics: scan::Metrics,
     pub table: Uuid,
     #[cfg(feature = "iceberg-query")]
     pub snapshot: Option<i64>,
@@ -99,37 +128,88 @@ impl<'a> Pinned<'a> {
         Ok(output)
     }
 
+    pub(super) async fn bind(
+        &self,
+        table: &TableName,
+        requested: Option<i64>,
+    ) -> Result<Bound, Failure> {
+        let pointer = self.reader.table(table).await?;
+        let metadata = self.catalog.metadata(&pointer).await?;
+        let (_, id) = metadata.select_snapshot(requested)?;
+        let schema = projection(&metadata, id)?;
+        Ok(Bound {
+            metadata,
+            requested,
+            schema,
+        })
+    }
+
     pub(super) async fn rows(
         &self,
         table: &TableName,
         requested: Option<i64>,
     ) -> Result<Rows, Failure> {
+        let bound = self.bind(table, requested).await?;
+        self.capture(bound, &Scan::Preview).await
+    }
+
+    pub(super) async fn capture(&self, bound: Bound, scan: &Scan) -> Result<Rows, Failure> {
         tokio::select! {
             biased;
             _ = self.pin.cancellation().cancelled() => Err(lost().into()),
-            result = self.load(table, requested) => result,
+            result = self.load(bound,scan) => result,
         }
     }
 
-    async fn load(&self, table: &TableName, requested: Option<i64>) -> Result<Rows, Failure> {
-        let pointer = self.reader.table(table).await?;
-        let catalog = self.catalog;
-        let repository = &catalog.repository;
-        let metadata = catalog.metadata(&pointer).await?;
-        let (snapshot, schema_id) = metadata.select_snapshot(requested)?;
-        let mut payload = projection(&metadata, schema_id)?;
+    async fn load(&self, bound: Bound, scan: &Scan) -> Result<Rows, Failure> {
+        let repository = &self.catalog.repository;
+        #[cfg(feature = "iceberg-query")]
+        let mut bound = bound;
+        #[cfg(feature = "iceberg-query")]
+        if let Scan::Query(plan) = scan
+            && let Some(columns) = &plan.columns
+        {
+            let fields = bound.schema["fields"]
+                .as_array_mut()
+                .ok_or_else(|| unsupported("Missing projection fields"))?;
+            fields.retain(|field| {
+                field["name"]
+                    .as_str()
+                    .is_some_and(|name| columns.contains(name))
+            });
+        }
+        let mut payload = bound.frame()?;
+        let metadata = &bound.metadata;
+        let (snapshot, _schema_id) = metadata.select_snapshot(bound.requested)?;
+        #[cfg(feature = "iceberg-query")]
+        let mut metrics = scan::Metrics::default();
         if let Some(snapshot) = snapshot {
-            let root = tree::table_location(repository.id, metadata.table_uuid);
-            let files = dependencies::preview_files(
-                repository.id,
-                &repository.layout,
-                &root,
-                &metadata,
-                snapshot,
-            )
-            .await?;
-            // Both query engines remove these file-local positions before
-            // exposing rows to SQL, regardless of the delete encoding.
+            let files = match scan {
+                Scan::Preview => {
+                    let root = tree::table_location(repository.id, metadata.table_uuid);
+                    dependencies::preview_files(
+                        repository.id,
+                        &repository.layout,
+                        &root,
+                        metadata,
+                        snapshot,
+                    )
+                    .await?
+                }
+                #[cfg(feature = "iceberg-query")]
+                Scan::Query(plan) => {
+                    scan::files(
+                        repository.id,
+                        &repository.layout,
+                        metadata,
+                        snapshot,
+                        &bound.schema,
+                        plan,
+                        &mut metrics,
+                    )
+                    .await?
+                }
+            };
             for file in files {
                 payload.extend_from_slice(&(file.bytes.len() as u32).to_le_bytes());
                 payload.extend_from_slice(&(file.deleted.len() as u32).to_le_bytes());
@@ -142,17 +222,19 @@ impl<'a> Pinned<'a> {
             }
         }
         Ok(Rows {
-            table: pointer.table_uuid,
+            table: metadata.table_uuid,
+            #[cfg(feature = "iceberg-query")]
+            metrics,
             #[cfg(feature = "iceberg-query")]
             snapshot: snapshot.map(|s| s.snapshot_id),
             #[cfg(feature = "iceberg-query")]
-            schema: schema_id,
+            schema: _schema_id,
             payload,
         })
     }
 }
 
-fn projection(metadata: &TableMetadata, schema_id: i32) -> Result<Vec<u8>, CatalogError> {
+fn projection(metadata: &TableMetadata, schema_id: i32) -> Result<Value, CatalogError> {
     let error = || unsupported("The Iceberg schema is unavailable for table queries");
     let mut schema = metadata
         .schemas
@@ -178,11 +260,5 @@ fn projection(metadata: &TableMetadata, schema_id: i32) -> Result<Vec<u8>, Catal
         .filter_map(|field| field["source-id"].as_i64())
         .collect();
     schema["identity-ids"] = serde_json::json!(identity_ids);
-    let schema = serde_json::to_vec(&schema).map_err(|_| error())?;
-    if schema.len() > MAX_SCHEMA_BYTES {
-        return Err(error());
-    }
-    let mut frame = (schema.len() as u32).to_le_bytes().to_vec();
-    frame.extend_from_slice(&schema);
-    Ok(frame)
+    Ok(schema)
 }

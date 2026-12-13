@@ -4,6 +4,8 @@ mod lineage;
 mod physical;
 mod puffin;
 mod scalar;
+#[cfg(feature = "iceberg-query")]
+pub(super) mod scan;
 mod source;
 
 use std::collections::BTreeMap;
@@ -492,14 +494,21 @@ impl Vector {
     }
 }
 
-pub(super) async fn preview_files(
+async fn scan_manifests(
     repository: Uuid,
     layout: &StoreLayout<Store>,
     root: &str,
     metadata: &TableMetadata,
     snapshot: &super::metadata::Snapshot,
-) -> Result<Vec<PreviewFile>, CatalogError> {
-    use super::preview::{MAX_DATA_BYTES, MAX_ROWS, MAX_VECTOR_BYTES, unsupported};
+    limit_files: usize,
+) -> Result<
+    (
+        BTreeMap<String, Manifest>,
+        BTreeMap<String, VerifiedManifest>,
+    ),
+    CatalogError,
+> {
+    use super::preview::unsupported;
     let manifest_list = &snapshot.manifest_list;
     let format_version = metadata.format_version;
     let list = read(
@@ -519,9 +528,11 @@ pub(super) async fn preview_files(
         ));
     }
     let limit = || {
-        super::preview::unsupported("The snapshot exceeds the 64-manifest or 64-file browser limit")
+        super::preview::unsupported(&format!(
+            "The snapshot exceeds the {limit_files}-manifest or {limit_files}-file limit"
+        ))
     };
-    if manifests.files.len() > PREVIEW_FILE_LIMIT {
+    if manifests.files.len() > limit_files {
         return Err(limit());
     }
     let mut index = BTreeMap::new();
@@ -560,7 +571,7 @@ pub(super) async fn preview_files(
         }
         check_partition(location, descriptor, &entries, &specs)?;
         count += entries.claims.len() + entries.vectors.len();
-        if count > PREVIEW_FILE_LIMIT {
+        if count > limit_files {
             return Err(limit());
         }
         index.insert(
@@ -571,8 +582,28 @@ pub(super) async fn preview_files(
             },
         );
     }
+    Ok((manifests.manifests, index))
+}
+
+pub(super) async fn preview_files(
+    repository: Uuid,
+    layout: &StoreLayout<Store>,
+    root: &str,
+    metadata: &TableMetadata,
+    snapshot: &super::metadata::Snapshot,
+) -> Result<Vec<PreviewFile>, CatalogError> {
+    use super::preview::{MAX_DATA_BYTES, MAX_ROWS, MAX_VECTOR_BYTES, unsupported};
+    let (manifests, index) = scan_manifests(
+        repository,
+        layout,
+        root,
+        metadata,
+        snapshot,
+        PREVIEW_FILE_LIMIT,
+    )
+    .await?;
     let upper = metadata.next_row_id.unwrap_or(i64::MAX);
-    let live = check_snapshot(snapshot, &manifests.manifests, &index, upper)?;
+    let live = check_snapshot(snapshot, &manifests, &index, upper)?;
     let mut bytes = 0;
     let mut rows = [0, 0];
     for file in live.values() {

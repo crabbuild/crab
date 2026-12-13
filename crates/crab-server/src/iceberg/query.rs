@@ -17,7 +17,8 @@ use uuid::Uuid;
 
 use super::{
     Catalog, CatalogError, Failure, Namespace, TableName,
-    snapshot::{Pinned, Rows},
+    scan_plan::ScanPlan,
+    snapshot::{Pinned, Scan},
 };
 use crate::{
     api::read_admission,
@@ -232,9 +233,20 @@ async fn run(
         _ = &mut stop => Err(Failure::Catalog(busy())),
         result = async {
             change(catalog, lease, Action::Bind { commit: commit.clone() }).await?;
-            let mut rows = Vec::new();
+            let mut bindings = Vec::new();
+            let mut schemas = Vec::new();
             for (table, snapshot) in tables {
-                rows.push(reader.rows(table, *snapshot).await?);
+                let bound = reader.bind(table, *snapshot).await?;
+                schemas.push(bound.frame()?);
+                bindings.push(bound);
+            }
+            authorize(catalog).await?;
+            let hints = worker(request, schemas, true).await?;
+            let plan: ScanPlan = serde_json::from_slice(&hints).map_err(|_| busy())?;
+            let scan = Scan::Query(plan);
+            let mut rows = Vec::new();
+            for bound in bindings {
+                rows.push(reader.capture(bound, &scan).await?);
             }
             Ok::<_, Failure>(rows)
         } => result,
@@ -251,6 +263,7 @@ async fn run(
                 "alias": source.alias,
                 "uuid": rows.table,
                 "schema": rows.schema,
+                "scan": rows.metrics,
                 "snapshot": rows.snapshot.map(|s| s.to_string())
             })
         })
@@ -260,13 +273,18 @@ async fn run(
         _ = &mut stop => return Err(busy()),
         output = async {
             authorize(catalog).await?;
-            worker(request, rows).await
+            let frames = rows.into_iter().map(|row| row.payload).collect();
+            worker(request, frames, false).await
         } => output?,
     };
     Ok((commit, serde_json::Value::Array(inputs).to_string(), bytes))
 }
 
-async fn worker(request: &Request, rows: Vec<Rows>) -> Result<Vec<u8>, CatalogError> {
+async fn worker(
+    request: &Request,
+    frames: Vec<Vec<u8>>,
+    planning: bool,
+) -> Result<Vec<u8>, CatalogError> {
     let aliases = request.inputs.iter().map(|s| &s.alias).collect::<Vec<_>>();
     let header = super::tree::canonical(&(&request.sql, aliases))?;
     #[cfg(test)]
@@ -278,7 +296,11 @@ async fn worker(request: &Request, rows: Vec<Rows>) -> Result<Vec<u8>, CatalogEr
         "crab-iceberg-query{}",
         std::env::consts::EXE_SUFFIX
     ));
-    let mut child = Command::new(path)
+    let mut command = Command::new(path);
+    if planning {
+        command.arg("--plan");
+    }
+    let mut child = command
         .env_clear()
         .kill_on_drop(true)
         .stdin(Stdio::piped())
@@ -290,7 +312,7 @@ async fn worker(request: &Request, rows: Vec<Rows>) -> Result<Vec<u8>, CatalogEr
             busy()
         })?;
     let mut stdin = child.stdin.take().ok_or_else(busy)?;
-    for frame in std::iter::once(header).chain(rows.into_iter().map(|row| row.payload)) {
+    for frame in std::iter::once(header).chain(frames) {
         stdin
             .write_u32_le(frame.len() as u32)
             .await

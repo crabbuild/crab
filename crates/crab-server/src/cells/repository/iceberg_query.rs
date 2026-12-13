@@ -113,6 +113,7 @@ impl Ledger {
 }
 
 pub(crate) struct Change;
+
 impl Mutation for Change {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 523;
@@ -137,6 +138,7 @@ impl Mutation for Change {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn takeover_preserves_commit_and_fences_displaced_attempts() {
         let first = Attempt {

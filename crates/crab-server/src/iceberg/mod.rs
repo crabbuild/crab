@@ -29,6 +29,8 @@ mod primitive;
 #[cfg(feature = "iceberg-query")]
 mod query;
 mod replay;
+#[cfg(feature = "iceberg-query")]
+mod scan_plan;
 mod snapshot;
 pub(crate) mod tree;
 mod views;

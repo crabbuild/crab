@@ -407,6 +407,7 @@ submissions before HTTP effects.
 | `src/iceberg/` | Iceberg REST catalog at `/api/iceberg/v1`, served with `[s3]`. The native receive observer validates `.iceberg/` pointers and their files across Git and catalog publication. Keyed mutations use Repository Cell reservations and native receipts. Design and preview gaps: `crab/docs/architecture/iceberg-tables.md`. |
 | `src/iceberg/snapshot.rs` | One retained repository view and delete-aware row frames for previews and native queries. |
 | `src/iceberg/query.rs` | Opt-in SQL route. `src/cells/repository/iceberg_query.rs` owns leases and pinned retries. `src/bin/crab-iceberg-query/` runs one DataFusion statement. See `crab/docs/architecture/iceberg-query.md` for qualification commands. |
+| `src/iceberg/dependencies/scan.rs` | Native SQL partition and row-group pruning, byte budgets and file-relative delete offsets. Worker hints in `src/iceberg/scan_plan.rs` never replace the SQL filter. |
 | `src/iceberg/metadata/schema.rs` | Schema evolution, nested field identity and default consistency across retained schemas. |
 | `src/iceberg/primitive/` | Shared typed literals and promotions for metadata checks and physical projection. |
 | `src/iceberg/dependencies/scalar.rs` | Avro and Parquet projection and identity partitions for equality deletes and rewrites. |

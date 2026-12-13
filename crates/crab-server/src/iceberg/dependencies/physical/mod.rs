@@ -162,7 +162,11 @@ pub(super) async fn verify(
         decode(location, move || inspect(&footer, offset, claim, &schema)).await?;
     // Browser previews receive their own bounded file copy. Publication is
     // the only path allowed to persist a receipt for an immutable version.
-    let window = if source.is_none() {
+    #[cfg(feature = "iceberg-query")]
+    let publication = source.is_none() && object.scan.is_none();
+    #[cfg(not(feature = "iceberg-query"))]
+    let publication = source.is_none();
+    let window = if publication {
         pages::verify(store, object, location, metadata, tail.clone()).await?
     } else {
         pages::Window::default()
