@@ -171,6 +171,30 @@ async fn writes_publish_commits_that_reads_and_listings_follow() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn concurrent_create_only_writes_preserve_the_winning_object() {
+    let h = Harness::with_ci_key("s3-conditional-create").await;
+    let alice = h.login().await;
+    let writer = create_key(&h, &alice, "write").await;
+    let s3 = serve(&h).await;
+    let object = format!("{}/team/private/data/winner", s3.endpoint);
+    let create = |body: &[u8]| {
+        text(signed(&h, Method::PUT, &object, body, &writer).header("if-none-match", "*"))
+    };
+    let ((first, _), (second, _)) = tokio::join!(create(b"first"), create(b"second"));
+    let winner = match (first, second) {
+        (StatusCode::OK, StatusCode::PRECONDITION_FAILED) => "first",
+        (StatusCode::PRECONDITION_FAILED, StatusCode::OK) => "second",
+        other => {
+            panic!("expected one successful create and one failed precondition, got {other:?}")
+        }
+    };
+    let (status, body) = text(signed(&h, Method::GET, &object, b"", &writer)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, winner);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn protected_branches_refuse_direct_s3_writes() {
     let h = Harness::with_ci_key("s3").await;
     let alice = h.login().await;
