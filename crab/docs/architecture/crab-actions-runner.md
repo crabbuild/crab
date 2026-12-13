@@ -1591,9 +1591,18 @@ remain open. Two release constraints also block production readiness.
 `compute-2` and one reserved output spool per configured host instance. A native node test with a
 simulated Engine held unread data after exit, refused another submit at
 revision zero without creating an exec, replayed and read the first target,
-then accepted the second command after explicit retirement. This checks the
-admission protocol. Repeat on a released SDK with real cgroup measurements
-and concurrent collectors before enabling execution. Crab still uses 0.2.2.
+then accepted the second command after explicit retirement.
+
+Two temporary tests of Cellar `bfbbcca74433` repeated the single-slot
+sequence on a real ARM64 Docker daemon with gVisor. Linux reported
+`cpu.max = 200000 100000` and `memory.max = 4294967296`. The second
+trial touched 2 GiB of buffers and reached 2,211,115,008
+bytes in `memory.peak`. In both tests, stopping the original container
+freed compute capacity while its unread output still blocked execution.
+The old target replayed, the original frame remained readable and a new
+command started only after retirement. The temporary harness used the
+upstream checkout independently. Crab still uses 0.2.2. Repeat on a
+released SDK with concurrent collectors before enabling execution.
 
 ### Phase 1 — durable admission, parser and workflow-run state
 
