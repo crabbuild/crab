@@ -422,7 +422,10 @@ creates fail instead of overwriting
 (`crates/crab-storage/src/provider_store.rs:742`).
 
 Multipart uploads reuse the listener's upload store
-(`crates/crab-server/src/s3/multipart.rs`). Completion there reads the parts
+(`crates/crab-server/src/s3/multipart.rs`). PyArrow can stream concurrent
+parts without a declared length. Each such part reserves local disk as it
+arrives, rounded up to the next MiB. Upload quota still reserves the full
+part limit until the length is known. Completion reads the parts
 back and writes them as one object, so a large data file is written twice.
 Milestone 1 measures that against passing parts through to the backing
 store's own multipart upload, and picks one.

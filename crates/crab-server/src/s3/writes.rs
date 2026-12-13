@@ -5,7 +5,7 @@
 //! takes the representation [`Content::representation`] chooses, and a Git
 //! LFS object is uploaded before the commit that points at it.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::response::IntoResponse;
 use base64::Engine as _;
@@ -493,6 +493,19 @@ impl Tenants {
             .await
             {
                 Ok(()) => return Ok(etag),
+                // A competing ref lease refuses admission before publication.
+                // Rebuild on the next tip so conditional writes are checked again.
+                Err(ReceiveError::Coordination(
+                    crab_coordination::CoordinationError::PushLockHeld { ref_name, .. },
+                )) if ref_name == branch => {
+                    if attempt == PUBLISH_ATTEMPTS {
+                        return Err(busy());
+                    }
+                    tokio::select! {
+                        () = cancellation.cancelled() => return Err(busy()),
+                        () = tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))) => {}
+                    }
+                }
                 Err(error) if error.branch_moved() && attempt < PUBLISH_ATTEMPTS => continue,
                 Err(error) => return Err(publication_error(&error)),
             }

@@ -102,6 +102,12 @@ impl Content {
             .reserve_upload(repository, reserved)
             .await
             .map_err(|error| staging_error(error, reserved))?;
+        // PyArrow can upload multiple parts concurrently without a length.
+        // Keep the upload quota at the maximum, but grow disk reservations
+        // in MiB increments so small parts can share the staging budget.
+        let staging_bytes = |size: u64| {
+            declared.unwrap_or_else(|| size.next_multiple_of(DEFAULT_GIT_BLOB_MAX_BYTES).min(limit))
+        };
         let mut digester = Digester::new();
         let mut memory = Vec::new();
         let mut spool: Option<Spool> = None;
@@ -124,11 +130,18 @@ impl Content {
                 }
                 digester.update(&chunk);
                 if let Some(spool) = &mut spool {
+                    if next > spool.staging.reserved_bytes() {
+                        let bytes = staging_bytes(next);
+                        server
+                            .local_staging
+                            .resize(&spool.staging, bytes)
+                            .map_err(|error| staging_error(error, bytes))?;
+                    }
                     spool.write(&chunk).await?;
                 } else if memory.len() + chunk.len() <= BLOB_MAX_BYTES {
                     memory.extend_from_slice(&chunk);
                 } else {
-                    let mut started = Spool::create(server, reserved).await?;
+                    let mut started = Spool::create(server, staging_bytes(next)).await?;
                     started.write(&memory).await?;
                     started.write(&chunk).await?;
                     memory = Vec::new();
@@ -242,8 +255,7 @@ impl Content {
             .saturating_mul(2)
             .saturating_add(XET_OVERHEAD_BYTES);
         if let Some(upload) = &self.upload {
-            // A spilled body retains its entire local reservation, even if
-            // an unknown-length stream finished below its upper bound.
+            // Include the rounded disk reservation for a chunked body.
             let body = match &self.source {
                 Source::File { _staging, .. } => _staging.reserved_bytes(),
                 _ => self.size,
@@ -601,4 +613,40 @@ pub(super) fn too_large(limit: u64) -> S3Error {
         s3s::S3ErrorCode::EntityTooLarge,
         format!("The object exceeds this server's {limit}-byte limit for the operation"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::http::Harness;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_chunked_parts_share_staging_and_grow_before_spilling() {
+        let h = Harness::with_ci_key("s3-chunked-parts").await;
+        let repo = h
+            .server
+            .repositories
+            .get(&("team".into(), "private".into()))
+            .unwrap();
+        let receive = |byte: u8| {
+            let chunk = Bytes::from(vec![byte; BLOB_MAX_BYTES / 2]);
+            let body = StreamingBlob::wrap(futures_util::stream::iter(
+                (0..9).map(move |_| Ok::<_, std::io::Error>(chunk.clone())),
+            ));
+            Content::receive(&h.server, &repo, Some(body), None, MAX_PUT_BYTES)
+        };
+        // Hold both files until both streams finish, as two in-flight parts
+        // would. Two maximum PUT reservations exceed the test server's 8 GiB.
+        let ((a, _), (b, _)) = tokio::try_join!(receive(1), receive(2)).unwrap();
+        for (content, byte) in [(a, 1), (b, 2)] {
+            let Source::File { path, _staging } = content.source else {
+                panic!("large part stayed in memory");
+            };
+            assert_eq!(_staging.reserved_bytes(), 5 * DEFAULT_GIT_BLOB_MAX_BYTES);
+            let bytes = tokio::fs::read(path).await.unwrap();
+            assert_eq!(bytes.len(), 9 * BLOB_MAX_BYTES / 2);
+            assert!(bytes.iter().all(|&value| value == byte));
+        }
+        h.close().await;
+    }
 }
