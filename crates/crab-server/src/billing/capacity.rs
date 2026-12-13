@@ -94,7 +94,7 @@ impl Billing {
         keys: &[String],
     ) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
-        release(&mut tx, repo, Some(keys)).await?;
+        release(&mut tx, repo, Release::Collected(keys)).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -189,6 +189,8 @@ async fn claim(
             Err(Error::Conflict)
         };
     };
+    // A fresh writer may reuse a key after an interrupted sweep. Clear
+    // the old deletion intent without spending the existing reservation twice.
     let (growth, inconsistent): (i64, bool) = query_as(
         "WITH incoming AS (
             SELECT DISTINCT * FROM unnest($4::text[], $5::bigint[]) AS input(object_key,encoded_bytes)
@@ -196,10 +198,12 @@ async fn claim(
             SELECT object_key,encoded_bytes FROM crab_billing_storage_claims
              WHERE organization=$6 AND repository=$2 AND placement_generation=$3
          ), added AS (
-            INSERT INTO crab_billing_storage_claims
+            INSERT INTO crab_billing_storage_claims AS saved
                  (organization,repository,placement_generation,object_key,encoded_bytes)
-            SELECT $1,$2,$3,object_key,encoded_bytes FROM incoming
-            ON CONFLICT DO NOTHING RETURNING object_key,encoded_bytes
+            SELECT $1,$2,$3,object_key,max(encoded_bytes) FROM incoming GROUP BY object_key
+            ON CONFLICT (organization,object_key,repository,placement_generation)
+            DO UPDATE SET sweep_digest=NULL WHERE saved.sweep_digest IS NOT NULL
+            RETURNING object_key,encoded_bytes
          )
          SELECT COALESCE(sum(encoded_bytes),0)::bigint,
             EXISTS (SELECT 1 FROM incoming i JOIN crab_billing_storage_claims c USING (object_key)
@@ -226,13 +230,24 @@ async fn claim(
     Ok(())
 }
 
+pub(super) enum Release<'a> {
+    Transferred,
+    Collected(&'a [String]),
+    Swept(&'a [String], &'a str),
+}
+
 // Called only under exclusive cleanup admission or at a verified handoff.
 // A sibling repository can still retain the same physical Xet key.
 pub(super) async fn release(
     tx: &mut PgConnection,
     repo: &Repository,
-    keys: Option<&[String]>,
+    reason: Release<'_>,
 ) -> Result<(), Error> {
+    let (keys, sweep) = match reason {
+        Release::Transferred => (None, None),
+        Release::Collected(keys) => (Some(keys), None),
+        Release::Swept(keys, digest) => (Some(keys), Some(digest)),
+    };
     let Some(payer) = repo.owning_organization() else {
         return Ok(());
     };
@@ -245,6 +260,7 @@ pub(super) async fn release(
             DELETE FROM crab_billing_storage_claims
              WHERE organization=$1 AND repository=$2 AND placement_generation=$3
                AND ($4::text[] IS NULL OR object_key=ANY($4))
+               AND ($5::text IS NULL OR sweep_digest=$5)
              RETURNING object_key,encoded_bytes
          )
          UPDATE crab_billing_accounts SET storage_reserved_bytes=storage_reserved_bytes-(
@@ -258,6 +274,7 @@ pub(super) async fn release(
     .bind(repo.id)
     .bind(placement(repo)?)
     .bind(keys)
+    .bind(sweep)
     .execute(tx)
     .await?;
     Ok(())

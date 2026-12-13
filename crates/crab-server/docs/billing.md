@@ -244,6 +244,16 @@ pass. After a 24-hour grace period, the worker queues a repository-local
 sweep. It records the exact root fence before publishing it. A replacement
 worker resumes the saved sweep after it obtains exclusive storage and ownership
 admission, including the normal quarantine for an expired storage lease.
+
+Before deleting objects the worker marks matching storage claims with the
+fenced root digest. If a batch stops or its database acknowledgement is lost,
+the next worker checks those keys under exclusive admission, even if the
+native fence has already been released. It checks 64 keys per page with at
+most 16 concurrent requests. Only a confirmed missing object frees capacity.
+An existing object keeps its reservation and needs a new sweep decision.
+Other storage errors leave the page pending. A writer reusing a key clears
+the old marker so a delayed acknowledgement cannot release its reservation.
+
 `reclaimed` shows when an eligible sweep has finished and released its native
 fence. Active reader claims can defer completion. Use the managed command so
 object intervals have an ordered source and billing can replay the retirement
@@ -367,11 +377,20 @@ limit allows new writes immediately.
 
 Use the operational balance to admit writes. The Billing page and invoices
 use only verified retention intervals. A reservation can outlast a failed
-write, a lost transfer response or a retired reference. A complete history
-sweep releases its verified candidate set. If provider cleanup succeeds but
-the database acknowledgement is lost, reconcile the remaining claims under
-exclusive admission before reusing capacity. Never reset the counter or
-release shared keys from one repository's listing.
+write, a lost transfer response or a retired reference. To investigate a
+stalled history sweep, inspect outstanding checks on the billing database.
+
+```sql
+SELECT organization, repository, placement_generation, sweep_digest,
+       count(*) AS pending_keys
+FROM crab_billing_storage_claims
+WHERE sweep_digest IS NOT NULL
+GROUP BY organization, repository, placement_generation, sweep_digest;
+```
+
+Restore provider access and worker connectivity and allow the sweep to
+resume. Never reset the counter or release shared keys from one repository's
+listing.
 
 This limit covers admitted payloads. Immutable preparation can write Git
 and Xet artifacts before the decision. Qualify cleanup of abandoned artifacts,

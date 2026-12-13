@@ -60,10 +60,29 @@ async fn storage_limits_serialize_claims_and_block_publication_without_blocking_
         _ => panic!("exactly one worker should acquire the last eight bytes"),
     };
     assert_eq!(configure(1).await.unwrap().status(), StatusCode::OK);
+    let key: String = query_scalar(
+        "UPDATE crab_billing_storage_claims SET sweep_digest=repeat('a',64)
+                        WHERE repository=$1 AND encoded_bytes=8 RETURNING object_key",
+    )
+    .bind(id)
+    .fetch_one(&billing.pool)
+    .await
+    .unwrap();
     second
         .protect_lfs_uploads(&repo, &[(winner, 8)])
         .await
         .unwrap();
+    // A delayed acknowledgement from the old collector cannot consume the
+    // writer's renewed claim, even if the object key and size are identical.
+    let mut tx = billing.pool.begin().await.unwrap();
+    crate::billing::capacity::release(
+        &mut tx,
+        &repo,
+        crate::billing::capacity::Release::Swept(&[key], &"a".repeat(64)),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
     assert!(matches!(
         billing.protect_lfs_uploads(&repo, &[(winner, 7)]).await,
         Err(Error::Reconcile)

@@ -34,9 +34,13 @@ CREATE TABLE crab_billing_storage_claims (
     placement_generation bigint NOT NULL,
     object_key text NOT NULL,
     encoded_bytes bigint NOT NULL CHECK (encoded_bytes >= 0),
+    sweep_digest text CHECK (sweep_digest ~ '^[0-9a-f]{64}$'),
     PRIMARY KEY (organization, object_key, repository, placement_generation)
 );
 CREATE INDEX crab_billing_storage_placement ON crab_billing_storage_claims (repository, placement_generation, organization);
+
+CREATE INDEX crab_billing_pending_storage_sweep ON crab_billing_storage_claims
+    (repository, placement_generation, sweep_digest, object_key) WHERE sweep_digest IS NOT NULL;
 
 CREATE TABLE crab_billing_periods (
     organization uuid NOT NULL,

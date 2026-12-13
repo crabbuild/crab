@@ -15,7 +15,10 @@ use crate::{
 };
 
 use super::{Billing, Error, UPLOAD_GRACE_SECONDS, object_path, placement};
-use crate::billing::assets::matches_placement;
+use crate::billing::{
+    assets::matches_placement,
+    capacity::{self, Release},
+};
 
 impl Billing {
     pub(in crate::billing) async fn expire_unlinked_lfs(
@@ -241,7 +244,7 @@ impl Billing {
             .execute(&mut *tx)
             .await?;
             if !linked && removed.rows_affected() == 1 {
-                crate::billing::capacity::release(&mut tx, repository, Some(&[key])).await?;
+                capacity::release(&mut tx, repository, Release::Collected(&[key])).await?;
             }
             tx.commit().await?;
         }

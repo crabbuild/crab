@@ -488,9 +488,12 @@ fresh account before its first repository, alongside `billing uploads` and
 `billing egress`. A shared physical key consumes capacity once per payer.
 Reserve both placements during a transfer until catalog replay proves the
 handoff. The operating limit can include protected or uncertain writes.
-Only the retained interval projection contributes to the invoice. Qualify
-orphan cleanup after rejected or interrupted immutable preparation and
-reconcile capacity after a crash between provider deletion and SQL release.
+Only the retained interval projection contributes to the invoice. History
+sweeps persist deletion intent on matching claims before provider cleanup.
+After a crash, workers recheck those keys under exclusive admission and
+release only confirmed absences still bound to that sweep. Qualify this
+recovery on the deployed origin and exercise orphan cleanup after rejected
+or interrupted immutable preparation.
 See the [capacity runbook](../crates/crab-server/docs/billing.md#limit-stored-payloads-for-an-organization).
 Metered charges alone do not cap resource consumption. An alert or customer
 spend limit requires its own admission and reservation proof.

@@ -722,16 +722,81 @@ async fn exercise_retired_lfs(h: crate::tests::http::Harness, versioned: bool) {
             .await
             .unwrap()
     );
-    billing
+    // A real foreign-key refusal rolls back the capacity transaction after
+    // provider deletion. The next worker cannot see the key by listing.
+    query(
+        "CREATE TABLE block_capacity_release (
+               organization uuid, object_key text, repository uuid, placement_generation bigint,
+               FOREIGN KEY (organization,object_key,repository,placement_generation)
+               REFERENCES crab_billing_storage_claims)",
+    )
+    .execute(&billing.pool)
+    .await
+    .unwrap();
+    let blocked = query(
+        "INSERT INTO block_capacity_release
+                         SELECT organization,object_key,repository,placement_generation
+                         FROM crab_billing_storage_claims WHERE repository=$1 AND object_key=$2",
+    )
+    .bind(id)
+    .bind(&key)
+    .execute(&billing.pool)
+    .await
+    .unwrap();
+    assert_eq!(blocked.rows_affected(), 1);
+    let before_release = billing
+        .storage_limit(organization)
+        .await
+        .unwrap()
+        .reserved_bytes;
+    let interrupted = billing
         .resume_aged_history_sweep_fixture(&h.server, &repository, &cancel)
+        .await;
+    query("DROP TABLE block_capacity_release")
+        .execute(&billing.pool)
         .await
         .unwrap();
+    assert!(interrupted.is_err());
+    assert!(reserved().await.unwrap());
+    assert_eq!(
+        billing
+            .storage_limit(organization)
+            .await
+            .unwrap()
+            .reserved_bytes,
+        before_release
+    );
     assert!(matches!(
         retained_lfs.get(&oid).await,
         Err(crab_lfs::LfsError::ObjectMissing { .. })
     ));
     assert_eq!(retained_lfs.get(&live_oid).await.unwrap(), live);
     assert!(retained_lfs.get(&orphan_oid).await.is_ok());
+    assert!(matches!(
+        super::history_retirement::require_idle(&h.server, id).await,
+        Err(crate::app::Error::Conflict)
+    ));
+    let replacement = super::Billing::open(&restoration::billing_config())
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        replacement
+            .resume_history_sweep(&h.server, &repository, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            replacement
+                .storage_limit(organization)
+                .await
+                .unwrap()
+                .reserved_bytes,
+            before_release - body.len() as i64
+        );
+    }
+    replacement.pool.close().await;
+    super::history_retirement::require_idle(&h.server, id)
+        .await
+        .unwrap();
     assert!(!reserved().await.unwrap());
     if versioned {
         let recovery = s3_clock::versioned_get(

@@ -674,6 +674,8 @@ These are the cross-path rules. Read them before changing any owner above.
   capture records after replay under exclusive GC admission. The separate sweep
   persists its fence before publication, observes provider grace and keeps
   exclusive admission through admitted deletes and native fence release.
+  Mark claims before dispatch. Resolve interrupted batches under fresh
+  admission before clearing the job, even after native fence release.
 - `src/billing/capacity.rs` owns per-payer physical payload reservations.
   Reserve before a publication becomes irrevocable. Release only after
   verified cleanup or custody transfer. Customer charges use independently
