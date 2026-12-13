@@ -264,6 +264,34 @@ pub(super) async fn dispatch(
     )?)
 }
 
+pub(super) async fn cancel(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, run)): Path<(String, String, Uuid)>,
+) -> Result<StatusCode> {
+    let repo = app::repository(&server, &principal, &(owner, name))?;
+    let member = app::membership(&server, &principal, &repo).await?;
+    if !member.principal.can_write(repo.id) {
+        return Err(Error::Forbidden);
+    }
+    app::actor(&member.principal)?;
+    let request = queue::CancelRun {
+        repository: repo.id,
+        owner_epoch: repo.ownership_epoch,
+        run,
+    };
+    let cell = app::repository_cell(&server, &repo)?;
+    match app::command_output(
+        cell.client
+            .command::<queue::CancelRun>(repo.id, app::mutation_identity()?, request)
+            .await,
+    )? {
+        queue::CancelResult::Missing => Err(Error::NotFound),
+        queue::CancelResult::Accepted => Ok(StatusCode::ACCEPTED),
+        queue::CancelResult::Finished => Ok(StatusCode::NO_CONTENT),
+    }
+}
+
 pub(super) async fn run(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -274,9 +302,10 @@ pub(super) async fn run(
     let entry = app::query_output(cell.client.query::<queue::Lookup>(repo.id, None, id).await)?
         .filter(|e| e.run.key.repository == repo.id && e.run.owner_epoch == repo.ownership_epoch)
         .ok_or(Error::NotFound)?;
-    if entry.superseded_by.is_some() && !entry.finished {
+    let superseded_by = entry.superseded_by();
+    if entry.cancelling() {
         return Ok(Json(
-            json!({"run":entry.run,"status":"cancelling","superseded_by":entry.superseded_by,"execution_enabled":false}),
+            json!({"run":entry.run,"status":"cancelling","superseded_by":superseded_by,"execution_enabled":false}),
         ));
     }
     if entry.pending {
@@ -287,7 +316,7 @@ pub(super) async fn run(
     let target = Address::ActionRun(entry.run.key);
     let view = app::query_output(cell.client.query::<Inspect>(target, None, entry.run).await)?;
     Ok(Json(
-        json!({"run":view.run,"status":view.status,"superseded_by":entry.superseded_by,"jobs":view.jobs,"execution_enabled":false}),
+        json!({"run":view.run,"status":view.status,"superseded_by":superseded_by,"jobs":view.jobs,"execution_enabled":false}),
     ))
 }
 

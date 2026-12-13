@@ -550,12 +550,13 @@ infrastructure failure and retire it. Never claim process or working-tree resume
 Captured SHA strings alone do not retain Git/Xet/LFS data. Reserve internal
 `refs/crab/actions/events/<event>/...` roots for source and definition commits
 through the shared publication owner before releasing source protection. Runs
-hold references to that capture; a rerun reuses it while retained.
-
-Validate the
-namespace against receive, advertisement, GC and native read consumers. Existing
-reserved-namespace checks cover merge-queue refs only; Actions protection is new
-work. User operations through server admission cannot forge/remove these roots.
+hold references to that capture; a rerun reuses it while retained. Validate the
+namespace against receive, advertisement, GC and native read consumers.
+The server's shared ref mutation policy rejects writes to the event tree
+and its ancestors, including deletions. Sibling names such as
+`refs/crab/actions/events-other` remain available. The server does not yet
+publish these roots. Direct storage, SDK writes, read visibility and GC
+still need verification.
 Internal root publication must not recursively trigger another workflow.
 
 For a server-mediated push, reserve capture intent before publication and include
@@ -1825,9 +1826,12 @@ loses its UUID, and a transfer resets all workflow identities. The Repository
 stores a retryable start alongside the queue slot. The ActionRun owns the job
 rows, queue expiry and cancellation. Workflow and queued job concurrency
 replace pending group owners in the admission transaction. A job replacement
-cancels only the displaced matrix leg and records the replacing run. A superseded attempt
-keeps its queue charge until its terminal receipt arrives. These records
-grant no execution or check-publication authority.
+cancels only the displaced matrix leg and records the replacing run.
+A writer may cancel the whole attempt through the manual API. This shares
+the durable delivery queue with replacements, even while waiting for
+start acknowledgement. The attempt keeps its charge until its terminal
+receipt arrives. These records grant no execution or check-publication
+authority.
 
 The planning subset covers typed manual inputs, branch and path previews,
 dependency ordering, static matrix expansion, [bounded conditions](../../../crates/crab-server/docs/checks.md#planning-conditions)
@@ -1862,7 +1866,7 @@ still completes while Actions work is due.
 
 #### Manual admission evidence
 
-All 24 focused server tests passed with the published Cellar 0.2.2 SDK.
+All 25 focused server tests passed with the published Cellar 0.2.2 SDK.
 This covers the manual admission
 exit scenario, with a bounded planning subset and execution disabled.
 
@@ -1870,15 +1874,19 @@ exit scenario, with a bounded planning subset and execution disabled.
   pushed real Git commits, previewed an unchanged Node workflow and
   dispatched a workflow with two matrix legs and a local dependent job.
   The job used `contains(fromJSON(...), github.event_name)` to check a
-  list of events and `startsWith` in its concurrency policy.
+  list of events, `join` to match the runner input and `startsWith` in its
+  concurrency policy.
   A second dispatch with a different workflow group displaced just the
   shared matrix job. The other leg stayed queued and its dependent stayed
   blocked. A later workflow cancellation preserved the job replacement ID.
   Two successive replacements cancelled older runs across case variants
   of one input-derived group while an unrelated group stayed queued.
-  The original submission replayed after a branch move. A stale new
-  submission, changed duplicate, invalid choice and replay following a
-  write downgrade were refused.
+  A writer cancelled the unrelated run, including its blocked job. The
+  replacement run stayed queued. The API returned 404 for an unknown run,
+  202 on cancellation and 204 after the terminal receipt. The original
+  submission replayed after a branch move. A stale new submission, changed
+  duplicate and invalid choice were refused. Both replay and cancellation
+  returned 403 after a write downgrade.
 - The [native test](../../../crates/crab-server/src/cells/native_tests.rs)
   dropped both replies after the durable mutation, restarted the node and
   recovered the same queued attempt. A different actor could not reuse it.
@@ -1898,7 +1906,7 @@ Cargo target directory set.
 
 ```sh
 cargo nextest run --locked -p crab-server --lib -j 2 -E \
-  'test(actions::plan::) | test(only_continuously_present_paths) | test(api::actions::tests::) | test(issue_transfer_alarm_publishes) | test(cells::native_tests::) | test(api::integrations::pipelines::github::tests::) | test(buildkite_runs_the_crab_head_and_reports_an_advisory_review)'
+  'test(candidate_refs_bind_the_comparison) | test(actions::plan::) | test(only_continuously_present_paths) | test(api::actions::tests::) | test(issue_transfer_alarm_publishes) | test(cells::native_tests::) | test(api::integrations::pipelines::github::tests::) | test(buildkite_runs_the_crab_head_and_reports_an_advisory_review)'
 ```
 
 ### Phase 2 — one isolated job through the selected engine
@@ -1950,6 +1958,11 @@ survives an unread reply. No green check is published in this phase.
 ### Phase 3 — native checkout, job services and retention
 
 **Dependencies:** Phase 2. **Owners:** auth, receive/publication, storage and read.
+
+The [Git push test](../../../crates/crab-server/src/api/pulls/tests/candidate.rs)
+verified that writers cannot create a source ref in the reserved event tree
+or block it by creating an ancestor. A neighboring ref succeeded. This
+only protects the shared server write path. No retained checkout exists yet.
 
 - Implement source/definition retention roots through existing publication APIs.
   Close capture/GC races with the receipt-bound ref transaction. Cover hosted

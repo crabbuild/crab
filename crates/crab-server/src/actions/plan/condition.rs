@@ -157,6 +157,7 @@ fn truth(v: &Value) -> bool {
         Value::Bool(b) => *b,
         Value::String(s) => !s.is_empty(),
         Value::Number(n) => n.as_f64() != Some(0.0),
+        Value::Array(_) => true,
         _ => false,
     }
 }
@@ -229,6 +230,46 @@ impl Parser<'_> {
             _ => return Err("ordered comparisons require numbers"),
         };
         Ok(Some(Value::Bool(value)))
+    }
+
+    fn join(&mut self, depth: usize) -> Check<Operand> {
+        let items = self.or(depth + 1)?;
+        let separator = if self.take(",") {
+            self.or(depth + 1)?
+        } else {
+            Some(Value::from(","))
+        };
+        if !self.take(")") {
+            return Err("expected one or two join arguments");
+        }
+        let items = match &items {
+            Some(Value::Array(values)) => Some(values.as_slice()),
+            Some(value @ Value::String(_)) => Some(std::slice::from_ref(value)),
+            None => None,
+            _ => return Err("join requires a string or array of strings"),
+        };
+        let separator = match &separator {
+            Some(Value::String(s)) if s.is_ascii() => s.as_str(),
+            None => return Ok(None),
+            _ => return Err("expected an ASCII separator"),
+        };
+        let Some(items) = items else { return Ok(None) };
+        let mut result = String::new();
+        // Check before appending. Repeated separators can amplify a short
+        // expression, especially when one join feeds another.
+        for (index, value) in items.iter().enumerate() {
+            let text = value
+                .as_str()
+                .filter(|s| s.is_ascii())
+                .ok_or("expected an ASCII string")?;
+            let between = if index == 0 { "" } else { separator };
+            if result.len() + between.len() + text.len() > 16 * 1024 {
+                return Err("join result exceeds 16 KiB");
+            }
+            result.push_str(between);
+            result.push_str(text);
+        }
+        Ok(Some(Value::String(result)))
     }
 
     fn predicate(&mut self, name: &str, depth: usize) -> Check<Operand> {
@@ -327,6 +368,7 @@ impl Parser<'_> {
                 }
                 Ok(Some(Value::Bool(token == "success")))
             }
+            name if name.eq_ignore_ascii_case("join") && self.take("(") => self.join(depth),
             name if name.eq_ignore_ascii_case("fromJSON") && self.take("(") => {
                 let arg = self.or(depth + 1)?;
                 if !self.take(")") {
@@ -447,6 +489,11 @@ fn json_membership_matches_whole_strings_and_defers_job_outputs() {
         ),
         (r#"contains(fromJSON('["push"]'), 'us')"#, Some(false)),
         ("fromJSON('3') > 2 && !fromJSON('false')", Some(true)),
+        ("fromJSON('[]') && true", Some(true)),
+        (r#"join(fromJSON('["a","B"]')) == 'a,b'"#, Some(true)),
+        ("join(fromJSON('[]'), '-')", Some(false)),
+        ("join('abc', '-') == 'abc'", Some(true)),
+        ("join(fromJSON(needs.build.outputs.tags), '-')", None),
         (
             "contains(fromJSON(needs.build.outputs.events), 'push')",
             None,
@@ -460,6 +507,10 @@ fn json_membership_matches_whole_strings_and_defers_job_outputs() {
         "fromJSON('{}')",
         "startsWith(fromJSON('[]'), 's')",
         "fromJSON('true', 'false')",
+        "join(true)",
+        "join(needs.build.outputs.tags, false)",
+        "join('a', 'b', 'c')",
+        &format!(r#"join(fromJSON('["a","b","c"]'), '{}')"#, "x".repeat(8192)),
         &format!("fromJSON('{}')", Value::from(vec!["x"; 257])),
     ] {
         assert!(evaluate(invalid).is_err(), "{invalid}");

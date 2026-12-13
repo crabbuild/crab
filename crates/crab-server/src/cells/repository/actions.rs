@@ -180,10 +180,47 @@ pub(crate) struct Entry {
     pub finished: bool,
     groups: BTreeMap<String, Option<usize>>,
     cancellation: Option<Scope>,
-    pub superseded_by: Option<Uuid>,
+    stop: Option<Stop>,
+}
+
+// Keep the first workflow-wide cause after its delivery is acknowledged.
+// A later group claim must not relabel a writer's cancellation.
+#[derive(Deserialize, Serialize)]
+enum Stop {
+    Writer,
+    Replacement(Uuid),
 }
 
 impl Entry {
+    pub(crate) fn cancelling(&self) -> bool {
+        self.stop.is_some() && !self.finished
+    }
+
+    pub(crate) fn superseded_by(&self) -> Option<Uuid> {
+        match self.stop {
+            Some(Stop::Replacement(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn arm_cancel(&self, ctx: &Transaction<'_>) -> Result<()> {
+        // The start wake must create ActionRun before cancellation. Replacements
+        // during delivery share its retry and are merged on acknowledgement.
+        if !self.pending && self.cancellation.is_none() {
+            let now = ctx.now_ms();
+            let id = self.run.key.run;
+            ctx.put_document(&wake(id, now), &(now, id))?;
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self, ctx: &Transaction<'_>, cause: Stop) -> Result<()> {
+        self.arm_cancel(ctx)?;
+        self.stop = Some(cause);
+        self.cancellation = Some(Scope::Workflow);
+        Ok(())
+    }
+
     fn claim(&mut self, ctx: &mut Transaction<'_>, group: &str, job: Option<usize>) -> Result<()> {
         let id = self.run.key.run;
         let digest = blake3::hash(group.as_bytes());
@@ -208,17 +245,11 @@ impl Entry {
         if self.finished {
             return Err(Error::Invalid("Terminal group owner"));
         }
-        if self.superseded_by.is_some() {
+        if self.stop.is_some() {
             return Ok(());
         }
-        // A start has to create the ActionRun before any cancellation. Merge
-        // replacements behind one wake, including during a delivery retry.
-        if !self.pending && self.cancellation.is_none() {
-            let now = ctx.now_ms();
-            let id = self.run.key.run;
-            ctx.put_document(&wake(id, now), &(now, id))?;
-        }
         if let Some(index) = job {
+            self.arm_cancel(ctx)?;
             let Scope::Jobs(jobs) = self
                 .cancellation
                 .get_or_insert_with(|| Scope::Jobs(BTreeMap::new()))
@@ -227,8 +258,7 @@ impl Entry {
             };
             jobs.insert(index, by);
         } else {
-            self.superseded_by = Some(by);
-            self.cancellation = Some(Scope::Workflow);
+            self.stop(ctx, Stop::Replacement(by))?;
         }
         Ok(())
     }
@@ -358,7 +388,7 @@ impl Mutation for Admit {
             pending: true,
             finished: false,
             groups: BTreeMap::new(),
-            superseded_by: None,
+            stop: None,
             cancellation: None,
         };
         if let Some(policy) = &plan.concurrency {
@@ -478,6 +508,46 @@ pub(in crate::cells) fn acknowledged(
         schedule(ctx)?;
     }
     Ok(())
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct CancelRun {
+    pub repository: Uuid,
+    pub owner_epoch: u32,
+    pub run: Uuid,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) enum CancelResult {
+    Missing,
+    Accepted,
+    Finished,
+}
+
+impl Mutation for CancelRun {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 6103;
+    type Input = Self;
+    type Output = CancelResult;
+
+    fn execute(ctx: &mut Transaction<'_>, request: Self) -> Result<MutationResult<CancelResult>> {
+        let Some(mut entry) = Lookup::execute(ctx, request.run)?.filter(|entry| {
+            entry.run.key.repository == request.repository
+                && entry.run.owner_epoch == request.owner_epoch
+        }) else {
+            return Ok(MutationResult::Rejected(CancelResult::Missing));
+        };
+        if entry.finished {
+            return Ok(MutationResult::Success(CancelResult::Finished));
+        }
+        if !entry.cancelling() {
+            entry.stop(ctx, Stop::Writer)?;
+            ctx.put_document(&index(request.run), &entry)?;
+            super::advance_revision(ctx)?;
+            schedule(ctx)?;
+        }
+        Ok(MutationResult::Success(CancelResult::Accepted))
+    }
 }
 
 pub(in crate::cells) struct Finish;

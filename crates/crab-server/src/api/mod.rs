@@ -667,6 +667,10 @@ pub(crate) fn routes(server: Arc<Server>) -> axum::Router<Arc<Server>> {
                 .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
+            "/api/repos/{owner}/{name}/actions/runs/{run}/cancel",
+            axum::routing::post(actions::cancel),
+        )
+        .route(
             "/api/repos/{owner}/{name}/actions/runs/{run}",
             axum::routing::get(actions::run),
         )

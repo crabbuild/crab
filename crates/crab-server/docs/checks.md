@@ -445,8 +445,11 @@ Unsupported functions and unknown names return 422.
 Use `fromJSON` to parse a boolean, number, string or an array of up to
 256 ASCII strings from at most 16 KiB. For example,
 `contains(fromJSON('["push","pull_request"]'), github.event_name)`
-checks membership by whole string, ignoring ASCII case. Runtime outputs
-remain unknown during planning.
+checks membership by whole string, ignoring ASCII case. Arrays evaluate
+as true, including empty arrays. `join(fromJSON('["a","b"]'), '-')` yields
+`a-b`. The separator defaults to a comma. A single string passes through
+unchanged. Use ASCII strings and separators, with a 16 KiB result limit.
+Runtime outputs remain unknown during planning.
 
 - All events expose the top-level `github.workflow` name or file path.
   Manual and push events provide `github.event_name`, `github.ref` and
@@ -490,6 +493,14 @@ and their dependencies. **Execution remains disabled.** The queue deadline
 is one hour. No repository commands run and no merge check is issued.
 The preview only resolves the small offline qualification catalog. It has
 no production runner or trusted release catalog.
+
+Writers can cancel a pending or queued attempt with
+`POST /api/repos/{owner}/{name}/actions/runs/{run}/cancel` (no body).
+HTTP 202 means cancellation is pending. Poll the same run until it leaves
+`cancelling`. Cancellation includes blocked jobs. A timeout that already
+committed still wins. Repeating the request after the terminal receipt
+returns 204. Unknown runs and runs from a previous ownership epoch return
+404. A writer cancellation leaves the run's `superseded_by` empty.
 
 Workflow and ordinary job `concurrency` accept a string or a mapping such as
 

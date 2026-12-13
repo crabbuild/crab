@@ -71,8 +71,10 @@ reply without replacing the original plan or resetting its deadlines.
 The receiving ActionRun initializes its own schema only on a start command.
 The Repository replaces pending workflow and queued job group owners
 atomically with admission. Each run tracks its remaining slots by digest.
-Job replacements share one pending cancellation per run. A workflow
-replacement supersedes the whole batch. If a batch changes during delivery,
+Job replacements share one pending cancellation per run. A writer
+cancellation or workflow replacement supersedes the whole batch. The
+first whole-run request owns the cause. Only a replacement sets the
+run's `superseded_by`. If a batch changes during delivery,
 the acknowledgement re-arms the merged scope. The Repository defers
 cancellation until the old start is acknowledged, so
 a lost start reply cannot send cancellation to an uninitialized ActionRun.
