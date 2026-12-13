@@ -20,7 +20,7 @@ async fn failed_visits_share_the_session_budget_across_prefixes_and_resume_at_th
     let mut scan = audit::Scan::default();
     for (visits, complete) in [(3, false), (1, true)] {
         let progress = auth
-            .reconcile_session_audit(&cells, &mut scan, 3, true)
+            .reconcile_session_audit(&cells, &mut scan, 3, true, &Default::default())
             .await
             .unwrap();
         assert_eq!(progress.attempted, visits);

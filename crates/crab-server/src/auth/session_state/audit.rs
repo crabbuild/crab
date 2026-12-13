@@ -19,20 +19,24 @@ impl Authentication {
         scan: &mut Scan,
         maximum: u32,
         finish_sessions: bool,
+        prefixes: &accounts::audit::AuditPrefixes,
     ) -> Result<accounts::audit::ReconcileProgress, AuthError> {
         let mut progress = accounts::audit::ReconcileProgress::default();
         while progress.attempted < maximum {
             let children = scan.children;
             let stream = scan.objects.get_or_insert_with(|| {
-                self.state.store.list_stream(&ObjectPath::from(format!(
-                    "{}/{}",
-                    self.state.prefix,
-                    if children {
-                        "git-tokens"
-                    } else {
-                        "identity-sessions"
-                    }
-                )))
+                prefixes.stream(
+                    &self.state,
+                    &ObjectPath::from(format!(
+                        "{}/{}",
+                        self.state.prefix,
+                        if children {
+                            "git-tokens"
+                        } else {
+                            "identity-sessions"
+                        }
+                    )),
+                )
             });
             let Some(item) = stream.next().await else {
                 scan.objects = None;

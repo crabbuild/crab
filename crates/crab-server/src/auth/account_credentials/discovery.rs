@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     app,
+    auth::accounts::audit::{AuditPrefixes, Preparation, ReconcileProgress},
     cells::{Address, CellClient},
 };
 use futures_util::StreamExt;
@@ -11,14 +12,7 @@ pub(in crate::auth) struct Scan {
 }
 
 impl Authentication {
-    pub(in crate::auth) async fn reconcile_credentials(
-        &self,
-        cells: &CellClient,
-        family: Family,
-        scan: &mut Scan,
-        maximum: usize,
-    ) -> Result<super::super::accounts::audit::ReconcileProgress, AuthError> {
-        let mut progress = super::super::accounts::audit::ReconcileProgress::default();
+    pub(in crate::auth) async fn audit_credentials_ready(&self) -> Result<bool, AuthError> {
         // Migration admissions must remain untouched before explicit preparation
         // completes. Delivery of existing sources needs no derivation key.
         match self
@@ -29,23 +23,24 @@ impl Authentication {
         {
             Ok((body, _)) => {
                 let record: super::preparation::PreparationRecord = serde_json::from_slice(&body)?;
-                if record.format != 2
-                    || record.state != super::super::accounts::audit::Preparation::Ready
-                {
-                    progress.sweep_complete = true;
-                    return Ok(progress);
-                }
+                Ok(record.format == 2 && record.state == Preparation::Ready)
             }
-            Err(StorageError::NotFound { .. }) => {
-                progress.sweep_complete = true;
-                return Ok(progress);
-            }
-            Err(error) => return Err(error.into()),
+            Err(StorageError::NotFound { .. }) => Ok(false),
+            Err(error) => Err(error.into()),
         }
+    }
+
+    pub(in crate::auth) async fn reconcile_credentials(
+        &self,
+        cells: &CellClient,
+        family: Family,
+        scan: &mut Scan,
+        maximum: usize,
+        prefixes: &AuditPrefixes,
+    ) -> ReconcileProgress {
+        let mut progress = ReconcileProgress::default();
         let objects = scan.objects.get_or_insert_with(|| {
-            self.state
-                .store
-                .list_stream(&self.state.primary_prefix(family))
+            prefixes.stream(&self.state, &self.state.primary_prefix(family))
         });
         for _ in 0..maximum {
             let Some(meta) = objects.next().await else {
@@ -124,7 +119,7 @@ impl Authentication {
                 }
             }
         }
-        Ok(progress)
+        progress
     }
 }
 

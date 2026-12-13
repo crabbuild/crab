@@ -582,7 +582,13 @@ receive up to three visits each, PAT, S3 and Flow up to two each, and one
 Repository Cell receives one pending-event attempt. Failures advance the cursor.
 Session markers and Git tokens share three visits. When the other sources
 have finished, the worker can use remaining visits for Git tokens in the same
-frame. Background repository discovery can use a successful catalog refresh
+frame. Both credential families share one preparation read per frame.
+After a quiet single-frame sweep with at most two records, the next sweep
+can list the immediate directories under the authentication prefix once
+and skip absent directories. Each sweep checks again. If the parent listing
+fails, the worker lists each source independently.
+
+Background repository discovery can use a successful catalog refresh
 once, within five seconds of starting that refresh. This includes deleted
 repositories. A newly created repository may first appear in the next sweep.
 Manual discovery always reads the catalog when starting a repository scan.
