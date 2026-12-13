@@ -769,9 +769,13 @@ impl Repository {
     ) -> Result<RemoteGitRepository> {
         // Native Git and mutation validation must not depend on optional browse
         // indexes or pay their origin requests on the foreground push path.
-        self.open_capsule_repository(server, options, cancellation)
-            .await
-            .map(|(_, repository)| repository)
+        self.open_capsule_repository(
+            server,
+            options.without_ref_namespace(crate::git::ACTIONS_EVENTS),
+            cancellation,
+        )
+        .await
+        .map(|(_, repository)| repository)
     }
 
     async fn open_browse(
@@ -789,7 +793,9 @@ impl Repository {
                 layout.clone(),
                 identity.clone(),
                 Arc::clone(&server.runtime),
-                server.options,
+                server
+                    .options
+                    .without_ref_namespace(crate::git::ACTIONS_EVENTS),
                 2 * 1024 * 1024 * 1024,
                 cancellation,
                 None,

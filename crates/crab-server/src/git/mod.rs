@@ -260,8 +260,11 @@ async fn acquire_discovery(
 
 // A retention root keeps objects live for a captured run. It must never
 // grant normal Git clients access to an otherwise unreachable commit.
-fn actions_event_ref(name: &str) -> bool {
-    name == "refs/crab/actions/events" || name.starts_with("refs/crab/actions/events/")
+pub(crate) const ACTIONS_EVENTS: &str = "refs/crab/actions/events";
+
+pub(crate) fn actions_event_ref(name: &str) -> bool {
+    name.strip_prefix(ACTIONS_EVENTS)
+        .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
 }
 
 fn advertised_refs(refs: &RepositoryRefs) -> impl Iterator<Item = &crab_remote_git::RepositoryRef> {
