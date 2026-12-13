@@ -632,6 +632,42 @@ def equality_fixture(tables, name="equality"):
     assert missing.status_code == 400 and statistics_path in missing.text, missing.text
 
 
+def page_integrity_gate(tables):
+    import pyarrow.parquet as pq
+
+    values = [1, 0x11223344556677, 0x22334455667788]
+    output = pa.BufferOutputStream()
+    pq.write_table(rows(*values), output, compression="NONE", use_dictionary=False,
+                   write_page_checksum=True)
+    data = bytearray(output.getvalue())
+    # Change a non-extreme value in a plain page. Footer statistics, file
+    # length and row counts still match, so only the page CRC detects it.
+    offset = data.index(struct.pack("<q", values[1]))
+    for name in ("checksummed", "damaged"):
+        table = tables.create_table(f"qualification.{name}", schema=SCHEMA,
+                                    properties={"format-version": "2"})
+        location = f"{table.location()}/data/values.parquet"
+        if name == "damaged":
+            data[offset] ^= 1
+        with table.io.new_output(location).create() as file:
+            file.write(bytes(data))
+        table.add_files([location])
+        response = catalog_http(f"namespaces/qualification/tables/{name}", {
+            "requirements": [{"type": "assert-table-uuid", "uuid": str(table.metadata.table_uuid)}],
+            "updates": [{"action": "upgrade-format-version", "format-version": 3}],
+        })
+        current = tables.load_table(f"qualification.{name}")
+        if name == "damaged":
+            assert response.status_code == 400 and "CRC" in response.text, response.text
+            assert current.metadata_location == table.metadata_location
+            tables.drop_table(f"qualification.{name}")
+        else:
+            response.raise_for_status()
+            assert current.metadata.format_version == 3
+            assert_ids(current, sorted(values))
+    print("Parquet checksum validation during v2 to v3 upgrade passed", flush=True)
+
+
 def catalog_http(path, payload=None):
     from botocore.auth import SigV4Auth
     from botocore.awsrequest import AWSRequest
@@ -881,6 +917,7 @@ def main():
         list(pool.map(lambda writer: writer[0].append(rows(writer[1])), writers))
     assert_ids(peer.load_table("qualification.first_tx"), (4,))
     assert_ids(tables.load_table("qualification.second_tx"), (5,))
+    page_integrity_gate(tables)
     equality_fixture(tables)
     with tempfile.TemporaryDirectory(prefix="iceberg-") as directory:
         root = Path(directory)

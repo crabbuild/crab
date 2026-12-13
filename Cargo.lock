@@ -3334,6 +3334,7 @@ dependencies = [
  "object_store 0.14.2",
  "openidconnect",
  "parquet 59.3.1",
+ "parquet-format-safe",
  "pulldown-cmark",
  "rand 0.9.4",
  "regex",
@@ -8378,6 +8379,7 @@ dependencies = [
  "brotli",
  "bytes",
  "chrono",
+ "crc32fast",
  "flate2",
  "half",
  "hashbrown 0.17.0",
@@ -8391,6 +8393,12 @@ dependencies = [
  "twox-hash",
  "zstd 0.13.3",
 ]
+
+[[package]]
+name = "parquet-format-safe"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1131c54b167dd4e4799ce762e1ab01549ebb94d5bdd13e6ec1b467491c378e1f"
 
 [[package]]
 name = "paste"
