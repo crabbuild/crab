@@ -16,9 +16,9 @@ pub(super) struct GithubChecks {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct GitlabStatus {
-    project_id: u64,
-    author_id: u64,
-    status_name: String,
+    pub(super) project_id: u64,
+    pub(super) author_id: u64,
+    pub(super) status_name: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -146,6 +146,8 @@ pub(super) async fn resources(
         Mirror::Gitlab(project) if app::number(project).is_ok() && http::valid_token(secret) => {
             let request =
                 gitlab_statuses(&client, project, sha, secret).query(&[("per_page", "50")]);
+            #[cfg(test)]
+            let request = deployments::tests::route(request);
             let statuses: Vec<Status> = http::send(request).await.map_err(failed)?;
             for status in statuses {
                 add(status.sha, status.name, status.author);

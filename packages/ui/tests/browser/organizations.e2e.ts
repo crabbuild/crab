@@ -2172,6 +2172,7 @@ test("owners search, configure and revoke an organization CI job", async ({
   await page.getByLabel("Search connectors").fill("gitlab");
   await expect(catalog.getByRole("button")).toHaveCount(1);
   await catalog.getByRole("button", { name: "Connect GitLab CI/CD" }).click();
+  await page.getByRole("button", { name: "Set up manually" }).click();
   await page.getByLabel("Connection name").fill("Linux checks");
   await page.getByLabel("Control branch").fill("main");
   await page.getByLabel("Control commit SHA").fill("b".repeat(40));
@@ -2222,6 +2223,7 @@ test("Azure pipeline lookup errors preserve the setup form and allow retry", asy
   );
   await page.goto(root + "?tab=integrations");
   await page.getByRole("button", { name: "Connect Azure Pipelines" }).click();
+  await page.getByRole("button", { name: "Set up manually" }).click();
   await page.getByLabel("Connection name").fill("Build");
   await page.getByLabel("Azure DevOps organization").fill("team");
   await page.getByLabel("Project slug or ID").fill("product");
@@ -2371,6 +2373,7 @@ test("an organization review step gets its own reporting token", async ({
   );
   await page.goto(root + "?tab=integrations");
   await page.getByRole("button", { name: "Connect GitLab CI/CD" }).click();
+  await page.getByRole("button", { name: "Set up manually" }).click();
   await page.getByLabel("Connection name").fill("Lint");
   await page.getByLabel("GitLab.com project ID").fill("17");
   await page.getByLabel("Control branch").fill("main");
@@ -2554,6 +2557,7 @@ test("policy setup binds multiple required decisions to the chosen CI job", asyn
   await page.goto(root + "?tab=integrations");
   await page.getByRole("button", { name: "Connect Snyk policy" }).click();
   await chooseSelectOption(page.getByLabel("Result source"), "gitlab");
+  await page.getByRole("button", { name: "Set up manually" }).click();
   await expect(page.getByRole("checkbox", { name: "Snyk" })).toBeChecked();
   await page.getByRole("checkbox", { name: "Cosign" }).check();
   await expect(page.locator("pre")).toContainText('"provider": "cosign"');
@@ -3049,6 +3053,32 @@ for (const actions of [true, false]) {
 
 for (const { provider, name, fields } of [
   {
+    provider: "gitlab",
+    name: "GitLab CI/CD",
+    fields: [
+      ["project", "Project"],
+      ["control_branch", "Protected control branch"],
+    ],
+  },
+  {
+    provider: "gitlab_status",
+    name: "GitLab commit status",
+    fields: [
+      ["project", "Project"],
+      ["sample_branch", "Sample branch"],
+      ["status", "Published status"],
+    ],
+  },
+  {
+    provider: "azure_pipelines",
+    name: "Azure Pipelines",
+    fields: [
+      ["project", "Project"],
+      ["pipeline", "Control pipeline"],
+      ["revision", "Control build"],
+    ],
+  },
+  {
     provider: "buildkite",
     name: "Buildkite",
     fields: [
@@ -3082,8 +3112,9 @@ for (const { provider, name, fields } of [
     async ({ page }) => {
       await fixture(page);
       const path = "/api/organizations/" + id + "/integrations";
-      const deploy = fields.length === 2;
-      const build = provider === "buildkite";
+      const deploy = provider === "vercel" || provider === "cloudflare_pages";
+      const azure = provider === "azure_pipelines";
+      const build = azure || provider === "buildkite" || provider === "gitlab";
       const secret = "fixture-access";
       let saved = false;
       await page.route(
@@ -3109,10 +3140,14 @@ for (const { provider, name, fields } of [
           const input = request.postDataJSON();
           if (new URL(request.url()).pathname === path + "/setup") {
             if (input.state === "empty")
-              return route.fulfill({ json: { kind: "project", items: [] } });
+              return route.fulfill({
+                json: { kind: fields[fields.length - 1][0], items: [] },
+              });
             const level = input.state ? Number(input.state) : 0;
             expect(input).toEqual(
-              level ? { state: String(level) } : { provider, secret },
+              level
+                ? { state: String(level) }
+                : { provider, secret, ...(azure && { organization: "team" }) },
             );
             const [kind] = fields[level];
             const items =
@@ -3151,11 +3186,34 @@ for (const { provider, name, fields } of [
       const save = form.getByRole("button", { name: "Save integration" });
       await expect(save).toBeDisabled();
       await form.locator('input[type="password"]').fill(secret);
-      await form.getByRole("button", { name: "Continue with " + name }).click();
+      const proceed = form.getByRole("button", {
+        name: "Continue with " + name,
+      });
+      if (azure) {
+        await proceed.click();
+        const org = form.getByLabel("Azure DevOps organization");
+        await expect(org).toBeFocused();
+        await org.fill("team");
+      }
+      await proceed.click();
       await expect(form.locator('input[type="password"]')).toHaveCount(0);
       for (const [, label] of fields)
         await chooseSelectOption(form.getByLabel(label, { exact: true }), "0");
       await expect(form.getByLabel("Connection name")).toHaveValue("Docs");
+      if (provider === "gitlab_status") {
+        const branch = form.getByLabel("Sample branch", { exact: true });
+        await chooseSelectOption(branch, "1");
+        await expect(
+          form.getByText(/No published statuses found/),
+        ).toBeVisible();
+        await expect(save).toBeDisabled();
+        await expect(form.getByLabel("Connection name")).toHaveCount(0);
+        await chooseSelectOption(branch, "0");
+        await chooseSelectOption(
+          form.getByLabel("Published status", { exact: true }),
+          "0",
+        );
+      }
       if (deploy) {
         await chooseSelectOption(
           form.getByLabel(fields[0][1], { exact: true }),

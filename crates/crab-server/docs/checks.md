@@ -467,12 +467,12 @@ access.
 
 1. An organization owner opens **Organization settings → Integrations → Available**, searches
    the catalog and chooses a provider. For GitHub, use
-   [guided setup](#connect-through-github). For Buildkite, Vercel, Cloudflare
-   Pages and Render, [choose resources by name](#choose-resources-by-name).
+   [guided setup](#connect-through-github). For GitLab, Azure Pipelines, Buildkite,
+   Vercel, Cloudflare Pages and Render, [choose resources by name](#choose-resources-by-name).
    Select **Set up manually** to enter a known target directly.
    For manual setup, enter a unique connection name, the trusted job
    settings above and a credential scoped to the control project.
-   For GitLab, enter the token and choose **Find GitLab projects**. For Azure,
+   For manual GitLab CI/CD setup, choose **Find GitLab projects**. For Azure,
    enter the organization, project and token, then **Find Azure pipelines**.
    These optional lookups return up to 50 resources. Enter an ID directly if
    the desired job is outside that list.
@@ -509,20 +509,26 @@ all kinds per repository.
 
 In **Organization settings → Integrations → Available**, choose a provider.
 Follow the provider link to create a scoped credential or use an existing one.
-Enter it once and choose **Continue**. Crab discovers resources using read-only
+Enter it once and choose **Continue**. For Azure, also enter the organization
+name from `dev.azure.com/{organization}`. Crab discovers resources using read-only
 requests. Complete each selection within ten minutes. **Change credential**
-clears the current selection. Changing accounts also clears the previous target.
+clears all choices. Changing a project, branch or pipeline clears its dependent
+selections.
 
 | Provider | Access | Choose |
 | --- | --- | --- |
+| [GitLab CI/CD](https://docs.gitlab.com/user/project/settings/project_access_tokens/) | `api` and permission to run the control pipeline | Private project and [protected branch](https://docs.gitlab.com/api/branches/). Crab pins its current commit. Update the connection if the branch moves. |
+| [GitLab commit status](https://docs.gitlab.com/api/commits/#list-commit-statuses) | `read_api` on the mirror | Project, sample branch and published status. Crab saves the status name and author ID. Each check reads the corresponding pull request or merge commit. |
+| [Azure Pipelines](https://learn.microsoft.com/en-us/azure/devops/organizations/accounts/use-personal-access-tokens-to-authenticate) | Project and Team (Read) and Build (Read & execute) | Project, trusted YAML pipeline and [successful branch build](https://learn.microsoft.com/en-us/rest/api/azure/devops/build/builds/list?view=azure-devops-rest-7.1). Crab pins the project ID, pipeline ID, branch and commit. |
 | [Buildkite](https://buildkite.com/docs/apis/managing-api-tokens) | `read_organizations`, `read_pipelines`, `read_builds` and `write_builds` for dispatch | Organization, control pipeline and a trusted passed build. Crab pins the pipeline UUID, branch and exact commit. |
 | [Vercel](https://vercel.com/account/tokens) | Access to the team's projects and deployments, plus team listing | Team, project and Preview or Production |
 | [Cloudflare Pages](https://developers.cloudflare.com/api/resources/accounts/methods/list/) | Account Settings Read and Pages Read on the intended account | Account, Pages project and Preview or Production |
 | [Render](https://render.com/docs/api) | API key with service and deploy access | A Git-backed service |
 
 Review the suggested name before saving. Deployment checks read results for the
-exact Git commit. Buildkite also needs the [trusted job and agent](#buildkite)
-and the Crab credentials displayed after saving. Confirm a real run under
+exact Git commit. For [GitLab CI/CD](#gitlab-cicd), [Azure Pipelines](#azure-pipelines)
+and [Buildkite](#buildkite), configure a trusted job with the Crab credentials
+displayed after saving. Confirm a real run under
 **Recent runs** before requiring a check.
 
 The picker reads the first page of up to 50 resources, 10 for Pages projects.
@@ -694,7 +700,7 @@ An organization owner saves the source once. Repository admins attach it with
 | [SonarQube Cloud or Server](https://sonarcloud.io/web_api/api/qualitygates/project_status) | Public HTTPS base URL, project key, branch and a token with Browse permission for private projects | Exactly one matching revision among the 100 most recent branch analyses and an `OK` quality gate for that analysis ID |
 | [Codecov](https://docs.codecov.com/reference/repos_commits_retrieve) | GitHub owner/repository and minimum whole percentage from 1 to 100. Supply a Codecov API token for private data. | Completed commit report whose total coverage meets the threshold |
 
-For GitHub or GitLab in either settings page, enter a sample commit SHA
+For manual GitHub or GitLab setup in either settings page, enter a sample commit SHA
 and choose **Find published results**. Select the name and publisher together
 from the first 50 results. The sample SHA is used only for discovery.
 For GitHub Code Security, Snyk, Socket, GitGuardian, Dependabot, Renovate,
@@ -755,7 +761,7 @@ crab-check:
 
 ### Azure Pipelines
 
-Use an Azure DevOps Services YAML pipeline. Enter a project ID if the name
+Use an Azure DevOps Services YAML pipeline. For manual setup, enter a project ID if the name
 contains spaces. In the pipeline UI allow [queue-time overrides](https://learn.microsoft.com/en-us/azure/devops/pipelines/process/variables?view=azure-devops#allow-at-queue-time)
 for `CRAB_RUN_URL`, `CRAB_HEAD_SHA`, `CRAB_BASE_SHA`, `CRAB_REVIEW` and
 `CRAB_DISPATCH`. Keep `CRAB_ORIGIN` fixed and `CRAB_CI_TOKEN` secret.
