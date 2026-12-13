@@ -239,9 +239,10 @@ fn api_routes_to_runner_and_retires_at_capacity() {
         assert!(!allocation.group.try_exists().unwrap());
         println!("API routed {id} to runner and retired it at capacity");
         let logs = tempfile::tempdir().unwrap();
-        exercise(&client, &address, "node", &profile.image, logs.path()).await;
+        let result = exercise(&client, &address, "node", &profile.image, logs.path()).await;
         shutdown(api, ShutdownMode::Preserve).await;
         shutdown(runner, ShutdownMode::Preserve).await;
         finish_test_host(&allocation.host).await;
+        result.expect("node: expected output before exit");
     });
 }
