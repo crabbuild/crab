@@ -12,6 +12,7 @@ mod discovery;
 mod github_setup;
 mod manage;
 mod netlify;
+pub(super) mod vault;
 
 pub(in crate::api::integrations) fn routes() -> Router<Arc<Server>> {
     Router::new()
@@ -40,6 +41,10 @@ pub(in crate::api::integrations) fn routes() -> Router<Arc<Server>> {
         .route(
             "/api/organizations/{id}/integrations/setup",
             axum::routing::post(discovery::setup).layer(DefaultBodyLimit::max(8192)),
+        )
+        .route(
+            "/api/organizations/{id}/integrations/github/connections",
+            axum::routing::post(vault::manage).layer(DefaultBodyLimit::max(32 * 1024)),
         )
         .route(
             "/api/organizations/{id}/integrations/github/setup",
@@ -257,6 +262,7 @@ async fn list(
 ) -> Result<Json<Value>> {
     owner(&server, &principal, id).await?;
     let entries = entries(&server, id).await?;
+    let accounts = vault::list(&server, id).await?;
     owner(&server, &principal, id).await?;
     let items: Vec<_> = entries
         .into_iter()
@@ -264,6 +270,9 @@ async fn list(
             let mut item = json!({
                 "id":entry.id,"version":entry.version,"name":entry.name,"provider":entry.provider,"label":entry.label,"reviewer":entry.reviewer
             });
+            if let Some(id) = entry.authorization {
+                item["authorization"] = json!(id);
+            }
             // Only the owner needs the reader App ID to rotate its key.
             if let Some(id) = entry.reader_app_id {
                 item["reader_app_id"] = json!(id);
@@ -272,7 +281,7 @@ async fn list(
         })
         .collect();
     Ok(Json(
-        json!({"items":items,"available":shared_key(&server).is_some(),"reviewers":Reviewer::ALL,"policies":stored::policies::CATALOG}),
+        json!({"accounts":accounts,"items":items,"available":shared_key(&server).is_some(),"reviewers":Reviewer::ALL,"policies":stored::policies::CATALOG}),
     ))
 }
 
@@ -322,6 +331,7 @@ async fn save(
     Json(input): Json<Connection>,
 ) -> Result<Json<Value>> {
     let actor = owner(&server, &principal, id).await?;
+    let mut reference = None;
     let mut input = match input {
         Connection::Manual(setup) => setup,
         Connection::Guided {
@@ -331,8 +341,24 @@ async fn save(
             reviewer,
             policies,
         } => {
-            let mut configuration: Configuration =
-                read(&server, id, actor, b"setup-choice", &setup_grant)?;
+            #[derive(Deserialize)]
+            #[serde(untagged)]
+            enum Selection {
+                Linked(vault::Choice),
+                Inline(Configuration),
+            }
+            let mut configuration = match read(&server, id, actor, b"setup-choice", &setup_grant)? {
+                Selection::Inline(config) => config,
+                Selection::Linked(choice) => {
+                    let (_, secret) = vault::resolve(&server, id, choice.reference).await?;
+                    reference = Some(choice.reference);
+                    Configuration {
+                        job: choice.job,
+                        secret,
+                        policies: vec![],
+                    }
+                }
+            };
             configuration.policies = policies;
             Setup {
                 id: binding,
@@ -358,8 +384,10 @@ async fn save(
         input.id,
         input.configuration,
         input.reviewer,
+        reference.map(|r| r.id),
     )?;
     let entry = Entry {
+        authorization: reference.map(|r| r.id),
         id: input.id,
         name: input.name,
         provider: adapter.provider(),
@@ -387,7 +415,7 @@ async fn save(
         id,
         Change {
             actor,
-            action: Action::Add(entry, sealed),
+            action: Action::Add(entry, sealed, reference.map(|r| r.version)),
         },
     )
     .await?;
@@ -429,6 +457,8 @@ pub(in crate::api::integrations) struct JobOption {
     pub revision: [u8; 32],
     #[serde(skip)]
     original: [u8; 32],
+    #[serde(skip)]
+    authorization: Option<Uuid>,
 }
 
 impl JobOption {
@@ -472,6 +502,7 @@ pub(in crate::api::integrations) async fn options(
                 organization,
                 revision: *scope.finalize().as_bytes(),
                 original: entry.revision,
+                authorization: entry.authorization,
             }
         })
         .collect())
@@ -535,14 +566,7 @@ pub(super) async fn adapter(
     else {
         return Ok(None);
     };
-    let cells = server.cells().ok_or(Error::CellUnavailable)?;
-    let Some(sealed) = cells
-        .query::<Encrypted>(target(org)?, None, job.id)
-        .await
-        .map_err(read_error)?
-        .output
-    else {
-        return Ok(None);
-    };
-    open(server, key(server)?, org, job.id, &job.original, sealed).map(Some)
+    let config =
+        vault::configuration(server, org, job.id, &job.original, job.authorization).await?;
+    config.adapter(server).map(Some)
 }

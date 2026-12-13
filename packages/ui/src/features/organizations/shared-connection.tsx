@@ -28,6 +28,7 @@ export interface SharedJob {
   name: string;
   label: string;
   reader_app_id?: number | null;
+  authorization?: string;
   provider: Provider;
   reviewer?: IntegrationProvider | null;
 }
@@ -287,22 +288,31 @@ export function SharedConnection({
                 defaultValue={job.name}
               />
             </label>
-            {job.provider === "netlify" ? (
-              <NetlifyAccess
-                change={setAuthorizing}
-                authorize={(input) =>
-                  mutation.run(path + "/netlify/oauth", "POST", input)
-                }
-              >
-                {token}
-              </NetlifyAccess>
+            {job.authorization ? (
+              <p className="text-muted-foreground">
+                Manage the shared GitHub App key in Provider accounts.
+              </p>
             ) : (
-              token
+              <>
+                {job.provider === "netlify" ? (
+                  <NetlifyAccess
+                    change={setAuthorizing}
+                    authorize={(input) =>
+                      mutation.run(path + "/netlify/oauth", "POST", input)
+                    }
+                  >
+                    {token}
+                  </NetlifyAccess>
+                ) : (
+                  token
+                )}
+                <p className="text-muted-foreground">
+                  Leave the credential blank to keep it. Changes apply to every
+                  attached repository. Create a new connection to change the
+                  target.
+                </p>
+              </>
             )}
-            <p className="text-muted-foreground">
-              Leave the credential blank to keep it. Changes apply to every
-              attached repository. Create a new connection to change the target.
-            </p>
           </fieldset>
           <div className="flex gap-2">
             <Button type="submit" size="sm" disabled={busy || authorizing}>

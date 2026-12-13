@@ -2973,6 +2973,12 @@ for (const type of ["Actions", "policy", "Chromatic"]) {
             },
           });
         const data = req.postDataJSON();
+        if (req.url().endsWith("/github/connections")) {
+          expect(data).toEqual({ action: "connect", state: "sealed" });
+          return route.fulfill({
+            json: { state: "reference", slug: "crab-demo" },
+          });
+        }
         if (req.url().endsWith("/github/setup")) {
           if (data.step === "register") {
             expect(data).toEqual({
@@ -2984,7 +2990,7 @@ for (const type of ["Actions", "policy", "Chromatic"]) {
               json: { state: "sealed", slug: "crab-demo" },
             });
           }
-          expect(data.state).toBe("sealed");
+          expect(data.state).toBe("reference");
           if (data.step === "repositories")
             return route.fulfill({
               json: {
@@ -2997,7 +3003,7 @@ for (const type of ["Actions", "policy", "Chromatic"]) {
           expect(data).toEqual({
             step: "choices",
             repository_id: 17,
-            state: "sealed",
+            state: "reference",
             ...(actions ? {} : { github_app: publisher }),
             ...(feature && { sample_branch: "feature/ui" }),
           });
@@ -3376,4 +3382,138 @@ test("changing the credential after a rejected account lookup clears the old set
   await expect(save).toBeDisabled();
   await expect(name).toHaveCount(0);
   await expect(credential).toHaveValue("");
+});
+
+test("owners reuse the saved App and review all dependent jobs before disconnecting", async ({
+  page,
+}) => {
+  await fixture(page);
+  const path = `/api/organizations/${id}/integrations`;
+  const account = {
+    id: "app",
+    app_id: 4,
+    installation: 5,
+    slug: "crab-test",
+    account: "team",
+    version: 0,
+    actions: true,
+    checks: true,
+  };
+  const jobs = [
+    {
+      name: "Checks",
+      provider: "github_checks",
+      id: "job",
+      version: 0,
+      label: "org/project",
+      authorization: account.id,
+    },
+  ];
+  let deleted = false;
+  await page.route(
+    (url) => url.pathname.startsWith(path),
+    (route) => {
+      const req = route.request();
+      if (req.method() === "GET")
+        return route.fulfill({
+          json: {
+            available: true,
+            accounts: deleted ? [] : [account],
+            items: deleted ? [] : jobs,
+          },
+        });
+      const data = req.postDataJSON();
+      if (req.url().endsWith("/github/connections")) {
+        if (data.action === "rotate") {
+          expect(data).toEqual({
+            action: "rotate",
+            id: "app",
+            expected: 0,
+            pem: "fixture",
+          });
+          account.version++;
+          return route.fulfill({ json: { rotated: true } });
+        }
+        if (data.action === "revoke") {
+          expect(data).toEqual({
+            action: "revoke",
+            id: "app",
+            expected: 1,
+            jobs: ["job", "job2"],
+          });
+          deleted = true;
+          return route.fulfill({ json: { disconnected: true } });
+        }
+        expect(data).toEqual({
+          action: "use",
+          id: "app",
+          expected: 0,
+          provider: "github_actions",
+        });
+        return route.fulfill({
+          json: { state: "reference", slug: account.slug },
+        });
+      }
+      if (req.url().endsWith("/github/setup")) {
+        expect(data.state).toBe("reference");
+        if (data.step === "repositories")
+          return route.fulfill({
+            json: {
+              repositories: [
+                { id: 17, full_name: "org/project", default_branch: "main" },
+              ],
+            },
+          });
+        expect(data.step).toBe("choices");
+        return route.fulfill({
+          json: {
+            branch: "main",
+            branches: [],
+            sha: "c".repeat(40),
+            choices: [{ name: "Rust CI", id: 42, grant: "job-grant" }],
+          },
+        });
+      }
+      expect(data).toEqual({
+        id: expect.any(String),
+        name: "Rust CI",
+        reviewer: null,
+        setup_grant: "job-grant",
+      });
+      jobs.push({
+        name: "Rust CI",
+        provider: "github_actions",
+        id: "job2",
+        version: 0,
+        label: "org/project",
+        authorization: account.id,
+      });
+      return route.fulfill({ json: { ci_token: "fixture-ci" } });
+    },
+  );
+  await page.goto(root + "?tab=integrations");
+  const accounts = page.getByRole("tab", { name: "Provider accounts" });
+  const button = (name: string) =>
+    page.getByRole("button", { name, exact: true });
+  await accounts.click();
+  await button("Add workflow").click();
+  await button("Use GitHub App").click();
+  await chooseSelectOption(page.getByLabel("GitHub repository"), {
+    label: "org/project",
+  });
+  await chooseSelectOption(page.getByLabel("Workflow", { exact: true }), {
+    label: "Rust CI (#42)",
+  });
+  await button("Save integration").click();
+  await button("Done").click();
+  await accounts.click();
+  await expect(page.getByText("Used by Checks, Rust CI")).toBeVisible();
+  await button("Rotate key").click();
+  await page.getByLabel(/New private key/).fill("fixture");
+  await button("Verify and rotate").click();
+  await expect(page.getByText(/Key version 2/)).toBeVisible();
+  await button("Disconnect App").click();
+  await expect(page.getByText(/all 2 listed integrations/)).toBeVisible();
+  await button("Disconnect and remove integrations").click();
+  await expect(page.getByText("No GitHub Apps connected yet.")).toBeVisible();
 });

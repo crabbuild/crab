@@ -575,6 +575,8 @@ pub(in crate::cells) fn authorize(
             | properties::GetValues::ID
             | properties::search::MatchRepositories::ID
             | properties::search::Fields::ID
+            | integrations::Providers::ID
+            | integrations::Credential::ID
             | integrations::List::ID
             | integrations::Configuration::ID
             | issue_types::Active::ID
@@ -780,6 +782,8 @@ pub(in crate::cells) fn dispatch_read(
         rulesets::Applicable::ID => invoke_read::<rulesets::Applicable>(context, input),
         rulesets::NameProtection::ID => invoke_read::<rulesets::NameProtection>(context, input),
         properties::GetSchema::ID => invoke_read::<properties::GetSchema>(context, input),
+        integrations::Providers::ID => invoke_read::<integrations::Providers>(context, input),
+        integrations::Credential::ID => invoke_read::<integrations::Credential>(context, input),
         integrations::List::ID => invoke_read::<integrations::List>(context, input),
         integrations::Configuration::ID => {
             invoke_read::<integrations::Configuration>(context, input)

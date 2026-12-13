@@ -543,17 +543,22 @@ listing permission.
 
 Organization owners can use **Continue with GitHub** for GitHub Actions,
 GitHub Checks and policy integrations with GitHub Checks as the result source.
-This creates a new private [GitHub App from a manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest)
-for the connection. To use an existing App, select **Set up manually**.
+If you already have a saved installation with the required permissions, choose
+it and select **Use GitHub App**. Otherwise register a private
+[GitHub App from a manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest).
+To keep an individual integration's credential separate, select **Set up manually**.
 
 1. For repositories owned by a GitHub organization, expand **Register under a
    GitHub organization** and enter its handle. Leave this blank for a personal
    account. A private App can only be installed on its owning account.
-2. Select **Continue with GitHub** and keep the Crab tab open. Review and
+2. If the same installation should support both workflows and checks,
+   opt in to the additional permission. Otherwise keep the default.
+   Select **Continue with GitHub** and keep the Crab tab open. Review and
    create the App in the GitHub tab. GitHub returns a temporary code to Crab.
    The server exchanges the code and keeps the private key encrypted.
 3. Select **Install on GitHub**. Approve access only to the intended
-   repositories. Return to Crab and choose **Load repositories**. Select
+   repositories. Return to Crab and choose **Load repositories**. This saves
+   the installation for all owners even if you cancel the integration. Select
    a repository, then a workflow or a published check. The picker uses the
    first 50 repositories and up to 50 workflows or check runs.
 4. Review the suggested name and target, then **Save integration**. Finish
@@ -574,13 +579,32 @@ setup with a sample commit SHA for checks outside this list.
 
 Crab saves the publishing App ID and check name. Each run checks the pull head
 or merge candidate independently of the sample. The reader App is separate from
-the publisher. When rotating its key under **Edit**, use the displayed reader
-App ID.
+the publisher. For a dedicated key use the reader App ID shown under **Edit**.
+
+### Manage GitHub Apps
+
+In **Organization settings → Integrations → Provider accounts**, review the
+GitHub account, App, installation and dependent jobs. Choose **Add workflow**
+or **Add check** to use that installation again. Each organization can save
+up to 32 Apps. Only the first 50 repositories are listed.
+
+- **Reuse existing App** moves an existing dedicated organization App key
+  into the [credential vault](provider-connections.md) after verifying its
+  installation. This lets all organization owners discover the App's granted
+  repositories. It keeps the job ID and attachments. A token-only connection
+  cannot be converted. Crab expects a single installation for a private App.
+- **Rotate key** verifies a replacement PEM for the same App and installation
+  and updates all linked jobs together. Restart unfinished setup selections.
+  Test the jobs before retiring the previous key on GitHub.
+- **Disconnect App** deletes the active key and all listed integrations in
+  Crab. Attached required checks will block merges until you update their rules.
+  Separately uninstall the App or remove its keys on GitHub if no longer needed.
+  Removing one job under **Connected** keeps the shared App available.
 
 ### Manage shared connections
 
 Organization owners can search **Connected** by name, provider or target.
-Choose **Edit** to rename a connection or replace its provider credential.
+Choose **Edit** to rename a connection or replace a dedicated credential.
 An empty credential keeps the current one. The next provider request uses
 the saved credential. Existing repository check names, required checks,
 Crab runner credentials and the pinned job stay unchanged. Revoke the old
