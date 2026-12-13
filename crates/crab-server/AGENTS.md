@@ -678,7 +678,9 @@ These are the cross-path rules. Read them before changing any owner above.
   admission before clearing the job, even after native fence release.
 - `src/billing/capacity.rs` owns per-payer physical payload reservations.
   Reserve before a publication becomes irrevocable. Release only after
-  verified cleanup or custody transfer. Customer charges use independently
+  verified cleanup or custody transfer. Lock both payers in order before
+  copying claims. Check the sending epoch after locking the balance for
+  ordinary claims and cleanup. Customer charges use independently
   projected intervals. See private `billing storage` in `docs/billing.md`.
 - `src/billing/transfer_capture.rs` owns the pending transfer reservation.
   Require complete source audit replay and a superseded or fenced catalog

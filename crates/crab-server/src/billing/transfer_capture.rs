@@ -16,7 +16,7 @@ use crate::{
 use super::{
     Billing, Error,
     assets::matches_placement,
-    capacity::{self, Release},
+    capacity,
     payloads::{check_cancel, frontier_digest},
     restoration_capture::verify_custody,
     retirement_capture::RetirementCut,
@@ -202,14 +202,7 @@ impl Billing {
             .fetch_optional(&mut *tx)
             .await?;
             if let Some((destination, generation)) = discarded {
-                capacity::release_at(
-                    &mut tx,
-                    destination,
-                    repository,
-                    generation,
-                    Release::Transfer,
-                )
-                .await?;
+                capacity::release_transfer(&mut tx, destination, repository, generation).await?;
             }
             tx.commit().await?;
         }
@@ -364,7 +357,7 @@ impl Billing {
             return Err(Error::Reconcile);
         }
         verify_custody(&mut tx, &layout, payload, asset, cut.git).await?;
-        capacity::release(&mut tx, &repo, Release::Transfer).await?;
+        capacity::release_transfer(&mut tx, source, record.id, generation).await?;
         query("UPDATE crab_billing_repository_transfers SET new_payload=$2,new_asset=$3 WHERE event=$1")
             .bind(event).bind(payload).bind(asset).execute(&mut *tx).await?;
         tx.commit().await?;

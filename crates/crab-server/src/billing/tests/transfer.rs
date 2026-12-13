@@ -131,11 +131,25 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
     let recovery = crate::billing::Billing::open(&restoration::billing_config())
         .await
         .unwrap();
+    let (existing, size) = initial.first_key_value().unwrap();
+    let late_write = || billing.protect_lfs_uploads(&old, &[([9; 32], 7)]);
     for decline in [true, false] {
         let revision = catalog.load_snapshot().await.unwrap().0.version;
         let prepare =
             || billing.prepare_transfer(&harness.server, &catalog, &old, destination, revision);
         prepare().await.unwrap();
+        // A request can have passed admission while this was still the owner.
+        // Neither a new upload nor a delayed cleanup may change the pinned set.
+        assert!(matches!(
+            late_write().await,
+            Err(crate::billing::Error::Conflict)
+        ));
+        assert!(matches!(
+            billing
+                .release_collected(&old, &[existing.to_string()])
+                .await,
+            Err(crate::billing::Error::Conflict)
+        ));
         assert!(matches!(
             prepare().await,
             Err(crate::billing::Error::Conflict)
@@ -163,6 +177,10 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
         // Drop the accepting handler before its catalog write. A quiet
         // catalog needs an explicit fence, a declined offer already has one.
         recovery.capture_assets(&harness.server).await.unwrap();
+        billing
+            .reserve_objects(&old, [(existing.clone(), *size)])
+            .await
+            .unwrap();
         assert_eq!(
             billing
                 .storage_limit(destination)
@@ -301,6 +319,10 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
 
     billing.capture_assets(&harness.server).await.unwrap();
     billing.capture_payloads(&harness.server).await.unwrap();
+    assert!(matches!(
+        late_write().await,
+        Err(crate::billing::Error::Conflict)
+    ));
     assert_eq!(
         billing.storage_limit(source).await.unwrap().reserved_bytes,
         0

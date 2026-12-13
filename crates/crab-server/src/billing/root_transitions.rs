@@ -141,7 +141,7 @@ impl Observer {
             let mut tx = self.billing.pool.begin().await?;
             super::capacity::reserve_at(
                 &mut tx,
-                self.owner.organization,
+                self.owner,
                 self.repository,
                 self.placement,
                 objects,

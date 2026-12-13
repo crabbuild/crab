@@ -183,11 +183,14 @@ inventory. A private repository can transfer between active billing
 organizations on the same managed placement. Crab pins the native Git and
 asset positions before the ownership CAS and records both payer epochs in
 one catalog audit event. A single pending preparation per repository binds
-the expected catalog revision and the receiver's storage reservation. To
-discard it, the worker requires complete sender audit replay and proof the
-original write cannot still commit. If the revision has not advanced, it
-conditionally fences that attempt under the ownership lease, preserving
-the offer. For a committed transfer, the worker closes the sender's inventory, verifies
+the expected catalog revision and the receiver's storage reservation.
+The copy waits for earlier reservations under both payer locks. Preparation
+freezes new claims and releases for the sender's ownership epoch. To reopen
+that epoch after a failed attempt, the worker must replay the sender's audit
+and prove the original write cannot still commit. If the revision has not
+advanced, it conditionally fences that attempt under the ownership lease,
+preserving the offer. For a committed transfer, the worker closes the
+sender's inventory, verifies
 custody, and starts the receiver's inventory at the same qualified time.
 Downloads use the payer that owned the repository at admission. Physical
 moves between placements still need a qualified cutover. Independent audit

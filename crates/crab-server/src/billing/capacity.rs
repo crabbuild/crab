@@ -1,10 +1,12 @@
 use crab_write::capsule_protocol::PublicationCandidate;
 use object_store::path::Path;
-use sqlx_core::{query::query, query_as::query_as};
+use sqlx_core::{query::query, query_as::query_as, query_scalar::query_scalar};
 use sqlx_postgres::PgConnection;
 use uuid::Uuid;
 
-use crate::{app, repository::Repository, server::Server};
+use crate::{
+    app, cells::repository::git_publication::BillingOwner, repository::Repository, server::Server,
+};
 
 use super::{Billing, Error, root_transitions::placement};
 
@@ -30,7 +32,7 @@ impl Billing {
     }
 
     pub(crate) async fn set_storage_limit(&self, payer: Uuid, bytes: i64) -> Result<Status, Error> {
-        let reserved_bytes = sqlx_core::query_scalar::query_scalar(
+        let reserved_bytes = query_scalar(
             "UPDATE crab_billing_accounts SET storage_max_bytes=$2 WHERE organization=$1
              RETURNING storage_reserved_bytes",
         )
@@ -125,12 +127,16 @@ pub(super) async fn reserve(
     let Some(payer) = repo.owning_organization() else {
         return Ok(());
     };
-    reserve_at(tx, payer, repo.id, placement(repo)?, objects).await
+    let owner = BillingOwner {
+        organization: payer,
+        ownership_epoch: repo.ownership_epoch,
+    };
+    reserve_at(tx, owner, repo.id, placement(repo)?, objects).await
 }
 
 pub(super) async fn reserve_at(
     tx: &mut PgConnection,
-    payer: Uuid,
+    owner: BillingOwner,
     repository: Uuid,
     generation: i64,
     objects: impl IntoIterator<Item = (Path, u64)>,
@@ -141,17 +147,39 @@ pub(super) async fn reserve_at(
         keys.push(key.to_string());
         sizes.push(i64::try_from(size).map_err(|_| Error::Reconcile)?);
     }
-    claim(tx, payer, repository, generation, &keys, &sizes, None).await
+    claim(
+        tx,
+        owner.organization,
+        repository,
+        generation,
+        &keys,
+        &sizes,
+        Claim::Publication(owner.ownership_epoch),
+    )
+    .await
 }
 
-// The transfer lease freezes the source. Keep both reservations until the
-// catalog decision has been replayed, including after a lost CAS response.
+enum Claim {
+    Publication(u32),
+    Transfer(Uuid),
+}
+
 pub(super) async fn reserve_transfer(
     tx: &mut PgConnection,
     repo: &Repository,
     destination: Uuid,
 ) -> Result<(), Error> {
     let source = repo.owning_organization().ok_or(Error::Conflict)?;
+    // Intake may have passed authorization before the ownership lease.
+    // Lock both payers in order before copying. NO KEY UPDATE permits
+    // concurrent foreign-key references from a transfer in the other direction.
+    query(
+        "SELECT organization FROM crab_billing_accounts WHERE organization=ANY($1)
+           ORDER BY organization FOR NO KEY UPDATE",
+    )
+    .bind(&[source, destination][..])
+    .execute(&mut *tx)
+    .await?;
     claim(
         tx,
         destination,
@@ -159,7 +187,7 @@ pub(super) async fn reserve_transfer(
         placement(repo)?,
         &[],
         &[],
-        Some(source),
+        Claim::Transfer(source),
     )
     .await
 }
@@ -171,23 +199,29 @@ async fn claim(
     generation: i64,
     keys: &[String],
     sizes: &[i64],
-    source: Option<Uuid>,
+    claim: Claim,
 ) -> Result<(), Error> {
     // Lock before taking the statement snapshot used to price new keys.
     // This also serializes limit changes and releases across replicas.
     let Some((limit, used)): Option<(Option<i64>, i64)> = query_as(
         "SELECT storage_max_bytes,storage_reserved_bytes FROM crab_billing_accounts
-         WHERE organization=$1 FOR UPDATE",
+         WHERE organization=$1 FOR NO KEY UPDATE",
     )
     .bind(payer)
     .fetch_optional(&mut *tx)
     .await?
     else {
-        return if source.is_none() {
-            Ok(())
-        } else {
-            Err(Error::Conflict)
+        return match claim {
+            Claim::Publication(_) => Ok(()),
+            Claim::Transfer(_) => Err(Error::Conflict),
         };
+    };
+    let source = match claim {
+        Claim::Publication(epoch) => {
+            require_custody(tx, payer, repository, epoch).await?;
+            None
+        }
+        Claim::Transfer(source) => Some(source),
     };
     // A fresh writer may reuse a key after an interrupted sweep. Clear
     // the old deletion intent without spending the existing reservation twice.
@@ -230,8 +264,31 @@ async fn claim(
     Ok(())
 }
 
+// Check in a fresh statement after locking the payer. An unresolved pin
+// freezes the sender until recovery. A committed pin fences the old epoch
+// permanently, including when the repository subsequently moves back.
+async fn require_custody(
+    tx: &mut PgConnection,
+    payer: Uuid,
+    repository: Uuid,
+    epoch: u32,
+) -> Result<(), Error> {
+    if query_scalar(
+        "SELECT EXISTS (SELECT FROM crab_billing_repository_transfers
+          WHERE repository=$1 AND source=$2 AND outgoing_epoch >= $3)",
+    )
+    .bind(repository)
+    .bind(payer)
+    .bind(i64::from(epoch))
+    .fetch_one(tx)
+    .await?
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
 pub(super) enum Release<'a> {
-    Transfer,
     Collected(&'a [String]),
     Swept(&'a [String], &'a str),
 }
@@ -246,25 +303,51 @@ pub(super) async fn release(
     let Some(payer) = repo.owning_organization() else {
         return Ok(());
     };
-    release_at(tx, payer, repo.id, placement(repo)?, reason).await
+    release_at(
+        tx,
+        payer,
+        repo.id,
+        placement(repo)?,
+        Removal::Cleanup(repo.ownership_epoch, reason),
+    )
+    .await
 }
 
-pub(super) async fn release_at(
+enum Removal<'a> {
+    Cleanup(u32, Release<'a>),
+    Transfer,
+}
+
+pub(super) async fn release_transfer(
     tx: &mut PgConnection,
     payer: Uuid,
     repository: Uuid,
     generation: i64,
-    reason: Release<'_>,
 ) -> Result<(), Error> {
-    let (keys, sweep) = match reason {
-        Release::Transfer => (None, None),
-        Release::Collected(keys) => (Some(keys), None),
-        Release::Swept(keys, digest) => (Some(keys), Some(digest)),
-    };
-    query("SELECT organization FROM crab_billing_accounts WHERE organization=$1 FOR UPDATE")
+    release_at(tx, payer, repository, generation, Removal::Transfer).await
+}
+
+async fn release_at(
+    tx: &mut PgConnection,
+    payer: Uuid,
+    repository: Uuid,
+    generation: i64,
+    removal: Removal<'_>,
+) -> Result<(), Error> {
+    query("SELECT organization FROM crab_billing_accounts WHERE organization=$1 FOR NO KEY UPDATE")
         .bind(payer)
         .execute(&mut *tx)
         .await?;
+    let (keys, sweep) = match removal {
+        Removal::Transfer => (None, None),
+        Removal::Cleanup(epoch, reason) => {
+            require_custody(tx, payer, repository, epoch).await?;
+            match reason {
+                Release::Collected(keys) => (Some(keys), None),
+                Release::Swept(keys, digest) => (Some(keys), Some(digest)),
+            }
+        }
+    };
     query(
         "WITH removed AS (
             DELETE FROM crab_billing_storage_claims
