@@ -5,7 +5,7 @@ use super::collaboration::lifecycle::{
 use super::{CLASS, Mutation, MutationResult, Read, SqlValue, Transaction, schedule};
 use crate::cells::{
     Error, Result,
-    actions::{Capture, Key, Run},
+    actions::{Cancellation, Capture, Key, Run, Scope},
     directory::IdentityKey,
 };
 use serde::{Deserialize, Serialize};
@@ -178,8 +178,60 @@ pub(crate) struct Entry {
     pub run: Run,
     pub pending: bool,
     pub finished: bool,
-    group: Option<String>,
+    groups: BTreeMap<String, Option<usize>>,
+    cancellation: Option<Scope>,
     pub superseded_by: Option<Uuid>,
+}
+
+impl Entry {
+    fn claim(&mut self, ctx: &mut Transaction<'_>, group: &str, job: Option<usize>) -> Result<()> {
+        let id = self.run.key.run;
+        let digest = blake3::hash(group.as_bytes());
+        let slot = format!("actions/v1/groups/{}/{digest}", self.run.owner_epoch);
+        if let Some(previous) = self.groups.insert(slot.clone(), job) {
+            // Matrix expansion order determines the last pending leg in this run.
+            self.displace(ctx, previous, id)?;
+        } else if let Some(old) = ctx.document::<Uuid>(&slot)? {
+            let mut prior =
+                Lookup::execute(ctx, old)?.ok_or(Error::Invalid("Missing group owner"))?;
+            let previous = prior
+                .groups
+                .remove(&slot)
+                .ok_or(Error::Invalid("Invalid group owner"))?;
+            prior.displace(ctx, previous, id)?;
+            ctx.put_document(&index(old), &prior)?;
+        }
+        ctx.put_document(&slot, &id)
+    }
+
+    fn displace(&mut self, ctx: &Transaction<'_>, job: Option<usize>, by: Uuid) -> Result<()> {
+        if self.finished {
+            return Err(Error::Invalid("Terminal group owner"));
+        }
+        if self.superseded_by.is_some() {
+            return Ok(());
+        }
+        // A start has to create the ActionRun before any cancellation. Merge
+        // replacements behind one wake, including during a delivery retry.
+        if !self.pending && self.cancellation.is_none() {
+            let now = ctx.now_ms();
+            let id = self.run.key.run;
+            ctx.put_document(&wake(id, now), &(now, id))?;
+        }
+        if let Some(index) = job {
+            let Scope::Jobs(jobs) = self
+                .cancellation
+                .get_or_insert_with(|| Scope::Jobs(BTreeMap::new()))
+            else {
+                return Err(Error::Invalid("Invalid cancellation scope"));
+            };
+            jobs.insert(index, by);
+        } else {
+            self.superseded_by = Some(by);
+            self.cancellation = Some(Scope::Workflow);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -301,28 +353,27 @@ impl Mutation for Admit {
             queue_deadline_ms: now + QUEUE_MS,
             deadline_ms: now + 21_600_000,
         };
-        // Only pending work exists until execution permits are enabled. Replacing
-        // a pending run is independent of the policy for an in-progress run.
-        let group = plan.concurrency.as_ref().map(|c| {
-            let digest = blake3::hash(c.group.as_bytes());
-            format!("actions/v1/groups/{}/{digest}", run.owner_epoch)
-        });
-        if let Some(slot) = &group {
-            if let Some(old) = ctx.document::<Uuid>(slot)? {
-                let mut prior =
-                    Lookup::execute(ctx, old)?.ok_or(Error::Invalid("Missing group owner"))?;
-                if prior.group != group || prior.finished || prior.superseded_by.is_some() {
-                    return Err(Error::Invalid("Invalid group owner"));
-                }
-                prior.superseded_by = Some(id);
-                ctx.put_document(&index(old), &prior)?;
-                // An outstanding start must initialize the receiver first.
-                // Its acknowledgement arms cancellation in the same transaction.
-                if !prior.pending {
-                    ctx.put_document(&wake(old, now), &(now, old))?;
-                }
+        let mut entry = Entry {
+            run: run.clone(),
+            pending: true,
+            finished: false,
+            groups: BTreeMap::new(),
+            superseded_by: None,
+            cancellation: None,
+        };
+        if let Some(policy) = &plan.concurrency {
+            entry.claim(ctx, &policy.group, None)?;
+        }
+        // Only ready legs can displace pending work. A skipped job or a leg
+        // still waiting for dependencies or max-parallel owns no queue slot.
+        for (&i, policy) in &plan.job_groups {
+            let job = plan
+                .jobs
+                .get(i)
+                .ok_or(Error::Invalid("Invalid grouped job"))?;
+            if job.state == "queued" {
+                entry.claim(ctx, &policy.group, Some(i))?;
             }
-            ctx.put_document(slot, &id)?;
         }
         ledger.queued += 1;
         ctx.put_document(STATE, &ledger)?;
@@ -333,16 +384,7 @@ impl Mutation for Admit {
                 run: run.clone(),
             },
         )?;
-        ctx.put_document(
-            &index(id),
-            &Entry {
-                run: run.clone(),
-                pending: true,
-                finished: false,
-                group,
-                superseded_by: None,
-            },
-        )?;
+        ctx.put_document(&index(id), &entry)?;
         ctx.put_document(
             &outbox(id),
             &Capture {
@@ -371,7 +413,7 @@ pub(super) fn deadline(ctx: &Transaction<'_>) -> Result<Option<i64>> {
 
 pub(in crate::cells) enum Delivery {
     Start(Capture),
-    Cancel(Run),
+    Cancel(Cancellation),
 }
 
 pub(in crate::cells) fn due(ctx: &Transaction<'_>) -> Result<Option<(Delivery, i64)>> {
@@ -386,9 +428,14 @@ pub(in crate::cells) fn due(ctx: &Transaction<'_>) -> Result<Option<(Delivery, i
         None => {
             let row = ctx
                 .document::<Entry>(&index(id))?
-                .filter(|r| !r.pending && r.superseded_by.is_some())
+                .filter(|r| !r.pending)
                 .ok_or(Error::Invalid("Missing Actions delivery"))?;
-            Delivery::Cancel(row.run)
+            Delivery::Cancel(Cancellation {
+                run: row.run,
+                scope: row
+                    .cancellation
+                    .ok_or(Error::Invalid("Missing cancellation"))?,
+            })
         }
     };
     let retry = ctx.now_ms() + 30_000;
@@ -402,7 +449,7 @@ pub(in crate::cells) fn acknowledged(
     ctx: &Transaction<'_>,
     key: Key,
     at: i64,
-    start: bool,
+    delivered: Option<Scope>,
 ) -> Result<()> {
     let id = key.run;
     let mut row = ctx
@@ -412,16 +459,22 @@ pub(in crate::cells) fn acknowledged(
         return Err(Error::RequestConflict);
     }
     // A delayed reply cannot erase the wake owned by a newer delivery.
-    if row.pending == start && ctx.delete_document(&wake(id, at))? {
-        if start {
+    if row.pending == delivered.is_none() && ctx.delete_document(&wake(id, at))? {
+        if row.pending {
             ctx.delete_document(&outbox(id))?;
             row.pending = false;
-            ctx.put_document(&index(id), &row)?;
-            if row.superseded_by.is_some() && !row.finished {
-                let now = ctx.now_ms();
-                ctx.put_document(&wake(id, now), &(now, id))?;
-            }
+        } else if row.cancellation == delivered {
+            row.cancellation = None;
         }
+        // A newer replacement may have joined the batch during the RPC.
+        // Replay the merged scope, which is idempotent at the receiver.
+        if row.finished {
+            row.cancellation = None;
+        } else if row.cancellation.is_some() {
+            let now = ctx.now_ms();
+            ctx.put_document(&wake(id, now), &(now, id))?;
+        }
+        ctx.put_document(&index(id), &row)?;
         schedule(ctx)?;
     }
     Ok(())
@@ -447,12 +500,15 @@ impl Mutation for Finish {
                 .queued
                 .checked_sub(1)
                 .ok_or(Error::Invalid("Actions quota underflow"))?;
-            // A late receipt must never release a newer run's group.
-            if let Some(slot) = &entry.group
-                && ctx.document::<Uuid>(slot)? == Some(run.key.run)
-            {
+            // Displacement removed the old owner's claim in the same
+            // transaction that replaced it. Only release surviving claims.
+            for slot in entry.groups.keys() {
+                if ctx.document::<Uuid>(slot)? != Some(run.key.run) {
+                    return Err(Error::Invalid("Group ownership changed"));
+                }
                 ctx.delete_document(slot)?;
             }
+            entry.groups.clear();
             entry.finished = true;
             ctx.put_document(STATE, &ledger)?;
             ctx.put_document(&index(run.key.run), &entry)?;

@@ -105,7 +105,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `src/cells/address.rs` | Identifies Repository, Directory and Organization targets. Commands and reads declare their native class. |
 | `src/cells/repository/schema.rs` | Repository initialization, using the canonical `src/cells/schema.sql`. |
 | `src/cells/repository/mod.rs` | Repository Cell facade that exposes typed operations. |
-| `cells/repository/actions.rs`, `cells/actions.rs`, `cells/application/action_recovery.rs` | Manual submission receipts, the Repository start queue, per-attempt ActionRun state and deadline delivery. Repository Actions and issue transfers share one alarm via `repository::schedule`. |
+| `cells/repository/actions.rs`, `cells/actions.rs`, `cells/application/action_recovery.rs` | Manual submission receipts, the Repository start queue, pending workflow and job groups, per-attempt ActionRun state and deadline delivery. Repository Actions and issue transfers share one alarm via `repository::schedule`. |
 | `cells/repository/deploy_tokens/` | Deploy-token ledger and atomic issue/revoke security outbox. |
 | `cells/repository/file_commands/` | Compact UUID-bound file reservations and frozen author, time, and ref metadata. `api/contents/` hashes bytes and builds Git. `git/receive/` owns publication proof. |
 

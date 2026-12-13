@@ -635,8 +635,12 @@ older generations still need observation or cleanup.
 Repository job permits are durable, attempt-keyed receipts. Request them through
 an outbox before sandbox admission and return them through a deduplicated release
 after refusal/retirement proof. Their occupancy does not expire with the shorter
-authorization lease. Queue overflow records a visible admission rejection and
-blocking result; it cannot drop a publication event or overcommit compute.
+authorization lease. Distinguish a refused sandbox open from a refused
+command on a ready sandbox. The latter leaves a live allocation, so the
+permit must stay charged through a bounded retry of the same command or
+confirmed retirement. Never replay an ambiguous command as a new attempt.
+Queue overflow records a visible admission rejection and blocking result.
+It cannot drop a publication event or overcommit compute.
 
 The queued-run limit counts active records; terminal rejection tombstones do not
 retain plans/logs or source roots. Refuse a new managed publication before its
@@ -1820,8 +1824,9 @@ default branch's complete path set against the last admitted Git generation.
 Older generations cannot overwrite newer ones. A path absent from a capture
 loses its UUID, and a transfer resets all workflow identities. The Repository
 stores a retryable start alongside the queue slot. The ActionRun owns the job
-rows, queue expiry and cancellation. Workflow concurrency replaces the
-pending group owner in the admission transaction. A superseded attempt
+rows, queue expiry and cancellation. Workflow and queued job concurrency
+replace pending group owners in the admission transaction. A job replacement
+cancels only the displaced matrix leg and records the replacing run. A superseded attempt
 keeps its queue charge until its terminal receipt arrives. These records
 grant no execution or check-publication authority.
 
@@ -1833,9 +1838,9 @@ encoded plans over 96 KiB to stay within the 128 KiB Cell document limit.
 This is more restrictive than the proposed 256 KiB product budget.
 
 Remaining work includes observing changes between manual captures, full
-expression support, job groups, running-job cancellation, trusted catalog and image
-selection, execution leases and running-job permits. A deletion and re-add
-between captures is invisible to the registry. The unsigned planning catalog
+expression support, promotion of blocked jobs, running-job cancellation,
+trusted catalog and image selection, execution leases and running-job
+permits. A deletion and re-add between captures is invisible to the registry. The unsigned planning catalog
 cannot authorize execution. Automatic capture and check selection remain
 Phase 4 work.
 
@@ -1858,13 +1863,18 @@ still completes while Actions work is due.
 
 #### Manual admission evidence
 
-On the admission branch based on `6b6fca8d1a1`, 22 focused server tests
-passed with the published Cellar 0.2.2 SDK. This covers the manual admission
+All 24 focused server tests passed with the published Cellar 0.2.2 SDK.
+This covers the manual admission
 exit scenario, with a bounded planning subset and execution disabled.
 
 - The [HTTP tests](../../../crates/crab-server/src/api/actions_tests.rs)
   pushed real Git commits, previewed an unchanged Node workflow and
   dispatched a workflow with two matrix legs and a local dependent job.
+  The job used `contains(fromJSON(...), github.event_name)` to check a
+  list of events and `startsWith` in its concurrency policy.
+  A second dispatch with a different workflow group displaced just the
+  shared matrix job. The other leg stayed queued and its dependent stayed
+  blocked. A later workflow cancellation preserved the job replacement ID.
   Two successive replacements cancelled older runs across case variants
   of one input-derived group while an unrelated group stayed queued.
   The original submission replayed after a branch move. A stale new

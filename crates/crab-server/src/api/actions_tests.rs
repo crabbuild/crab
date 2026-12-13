@@ -161,8 +161,13 @@ async fn manual_dispatch_freezes_the_plan_and_replays_after_branch_movement() {
 concurrency: {group: 'ci-${{ inputs.lane }}', cancel-in-progress: false}
 jobs:
   build:
-    if: github.ref == 'refs/heads/main' && inputs.linux == 'ubuntu-24.04'
+    if: >-
+      github.ref == 'refs/heads/main' && inputs.linux == 'ubuntu-24.04'
+      && contains(fromJSON('["push","workflow_dispatch"]'), github.event_name)
     runs-on: ${{ inputs.linux }}
+    concurrency:
+      group: "build-${{ matrix.variant }}-${{ matrix.variant == 'a' && 'shared' || inputs.lane }}"
+      cancel-in-progress: "${{ startsWith(github.ref, 'refs/heads/') }}"
     strategy:
       matrix: {variant: [a, b]}
     steps: [{run: echo building}]
@@ -237,11 +242,26 @@ jobs:
         .unwrap()
     };
     let other = submit("green").await;
+    let replaced_job = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let run = h.json(&detail, &alice).await;
+            if run["jobs"][0]["state"] == "cancelled" {
+                break run;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(replaced_job["jobs"][0]["superseded_by"], other);
+    assert_eq!(replaced_job["jobs"][1]["state"], "queued");
+    assert_eq!(replaced_job["jobs"][2]["state"], "blocked");
     let second = submit("BLUE").await;
     let replaced = observe(&accepted["run"]["key"]["run"]).await;
     assert_eq!(replaced["status"], "cancelled");
     assert_eq!(replaced["superseded_by"], second);
     assert_eq!(replaced["jobs"][0]["state"], "cancelled");
+    assert_eq!(replaced["jobs"][0]["superseded_by"], other);
     assert_eq!(replaced["jobs"][2]["state"], "cancelled");
     // The first receipt must leave the replacement's group intact.
     let third = submit("blue").await;
