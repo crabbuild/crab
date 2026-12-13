@@ -1,6 +1,6 @@
 # Deployment profiles
 
-The server embeds Cellar 0.2.1. Provider, fault, restore, scale, and upgrade
+The server embeds Cellar 0.2.2. Provider, fault, restore, scale, and upgrade
 qualification remain required before release. See [the runtime contract](../CELLAR.md)
 for version-specific verification.
 
