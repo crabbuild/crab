@@ -1219,10 +1219,14 @@ docker build --pull=false --network=none --build-arg BASE="$image" \
 ./cellar-runsc --test-threads=1 --nocapture 2>&1 | tee cellar-runsc.log
 ```
 
-The host submits only fixed fixtures through `SandboxCatalog`. Docker CLI
-calls in the test inspect the resulting resources. The local output sink
-accepts synthetic fixtures only. Production needs redaction and durable
-object storage before acknowledgement. No server driver is enabled.
+The host submits only fixed fixtures through `SandboxCatalog`. Cellar owns
+creation, cancellation and retirement of every child. The Docker CLI supplies
+independent observations. After shutdown and a ten-second watch for late
+helpers, the harness removes only empty bridges with the exact test host
+label and expected name. Each test uses unique temporary state. Production
+hosts reuse these networks across restarts and must retain them. The local
+output sink accepts synthetic fixtures only. Production needs redaction and
+durable object storage before acknowledgement. No server driver is enabled.
 
 On 2026-12-12 the Linux ARM64 test ran on Ubuntu 24.04, kernel 6.8.0-117,
 Docker 29.5.2 and gVisor release-20261207.4. The Go executable had SHA-256
@@ -1366,12 +1370,88 @@ no late helpers and the daemon had no remaining containers.
   configured keys only. Credential tracing across all child processes and
   network paths remains open.
 
+#### Signed offline bundle probe
+
+The [bundle verifier](../../../crates/crab-server/tests/actions/qualify_bundle.sh)
+binds the exact tar digest to the installed base image ID, OS and architecture.
+It verifies a private copy before Docker consumes the context. Provide a
+trusted public key independently of the media. For this qualification only,
+sign the following three-line record with an isolated P-256 test key. The
+producer must verify the base and build inputs before signing.
+
+```sh
+base=$(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$image")
+digest=$(shasum -a 256 <probe.tar)
+printf 'crab-actions-probe-v1\n%s\n%s\n' "$base" "${digest%% *}" |
+  openssl dgst -sha256 -sign "$signing_key" -out probe.sig
+crates/crab-server/tests/actions/qualify_bundle.sh "$trusted_key" "$image" probe.tar probe.sig
+```
+
+With the ARM64 inputs above, appending a byte to the tar and substituting a
+different local base independently failed verification. The signed context
+rebuilt the same image offline. All four assigned-job cases and all four
+Node cases passed with `runsc` and networking disabled. This experiment
+used a temporary test key. Production key provisioning, revocation, version
+retention and upgrade testing remain open. The serving process cannot load
+or execute this test bundle.
+
+#### Direct sandbox pressure probe
+
+Run [qualify_limits.sh](../../../crates/crab-server/tests/actions/qualify_limits.sh)
+only on the disposable, idle Linux VM after verifying the offline image.
+The script runs three bounded workloads with the same image, `runsc`,
+network disabled, 0.25 CPU and 1 GiB memory with no extra swap allowance.
+
+On ARM64 the allocator logged 896 MiB before Docker reported exit 137
+and `OOMKilled=true`. With a PID limit of 256, the control started all
+65 children. At 64, the same program started 17 before receiving
+`ENOMEM`, with no OOM kill. The guest child count is not a measure of
+the host's task count. All three containers were removed.
+
+This isolates Docker runtime behavior. The reduced PID limit is a control for
+the probe. It does not establish the guest process count at Cellar's limit.
+
+#### Managed pressure and host lifetime
+
+The [managed fixture](../../../crates/crab-server/tests/actions/runsc.rs)
+now holds 576 MiB of touched buffers and twelve sleeping children, reports
+the live cgroup charge and task count, and cancels the exact execution.
+A separate allocation repeats that load before crossing the memory ceiling.
+It must acknowledge the final output, match the Docker `exec_die` event for
+that execution, independently verify the container OOM kill, then retire
+the allocation and confirm the original container and cgroup are gone.
+
+With the published 0.2.2 adapter and ARM64 probe image above, the loaded
+cancel case charged 631,287,808 bytes and increased the cgroup task count
+from 33 to 62. The second case charged 631,406,592 bytes before the final
+allocation loop. Cellar reported exit 128, matching Docker's event for
+that exec ID. Docker independently reported `OOMKilled=true` and exit
+137 for the container. Both output frames were acknowledged. Each case
+confirmed retirement before the next allocation. [Cellar inspects the exec](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/containers/mod.rs#L2452-L2473)
+so the exit code alone cannot identify a container OOM kill.
+
+Repeated runs on a reused VM exposed a host lifetime problem in the
+qualification harness. With 29 empty Cellar bridges, Docker refused a
+fresh network because its default address pools were exhausted. The
+managed open returned an unknown outcome. [Cellar's network owner](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/containers/mod.rs#L1085-L1155)
+retains compatible bridges for each stable host. Fresh temporary state
+directories create different hosts. A stopped child alone does not release
+those subnets. The harness now checks bridge teardown after the final
+shutdown of each temporary host.
+
+The final Linux binary had SHA-256
+`c1b57e75795474570677a5bb0d1ac8f3ae8ba732498a00ff0fdecc1c9326c63a`.
+All three top-level tests passed in 149 seconds. The owner-loss test
+invoked the ignored helper in its own subprocesses. The final daemon
+inventory showed no containers and only the three default networks.
+
 #### Remaining Cellar gates
 
 These recovery cases cover process loss with local state and a surviving
 daemon. Unresolved daemon creates, machine loss, cross-host placement and
-draining, memory and PID pressure, broader traffic checks and credential
-tracing remain open. Two release constraints also block production readiness.
+draining, saturation of the managed PID limit, pressure on the approved
+production profile, broader traffic checks and credential tracing remain
+open. Two release constraints also block production readiness.
 
 - The [0.2.2 resource table](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/containers/mod.rs#L139-L153)
   has no 2 vCPU, 4 GiB class. `standard-1` reserves 0.5 vCPU and 4 GiB.
