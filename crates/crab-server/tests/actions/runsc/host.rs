@@ -139,7 +139,67 @@ impl Profile {
     }
 }
 
+// The SDK's handoff event includes a full actor snapshot. Limit output to
+// counters so a failed drain cannot copy actor data into qualification logs.
+struct DrainCounters;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DrainCounters {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().fields().field("drain_state").is_some() {
+            event.record(&mut DrainCounters);
+        }
+    }
+}
+
+impl tracing::field::Visit for DrainCounters {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() != "drain_state" {
+            return;
+        }
+        let Ok(snapshot) = serde_json::from_str::<Value>(value) else {
+            return;
+        };
+        if let Some(pins) = snapshot["drainPins"].as_array() {
+            for pin in pins {
+                for key in [
+                    "ageMs",
+                    "activeRequestCount",
+                    "outputGateCount",
+                    "regularWebsocketCount",
+                    "outboundWebsocketCount",
+                ] {
+                    if let Some(count) = pin[key].as_u64() {
+                        eprintln!("Cellar drain pin {key}={count}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if matches!(
+            field.name(),
+            "occupied"
+                | "activating"
+                | "quiescing"
+                | "evicting"
+                | "releasing"
+                | "adopting"
+                | "handed_off"
+                | "settled_handoffs"
+                | "drain_ms"
+        ) {
+            eprintln!("Cellar handoff {}={value}", field.name());
+        }
+    }
+
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+}
+
 async fn launch(host: native::Prepared) -> (Node, String) {
+    use tracing_subscriber::prelude::*;
+    static LOG: std::sync::Once = std::sync::Once::new();
+    LOG.call_once(|| tracing_subscriber::registry().with(DrainCounters).init());
     let node = Node::start(host.config, host.services, host.graph, host.applications)
         .await
         .unwrap();

@@ -176,6 +176,7 @@ impl Cell for Parent {
             // Only fixed fixtures can run. The live test never accepts a caller's command.
             let script = match name {
                 "workflow" => WORKFLOW,
+                "failure" => "echo started; sleep 3; exit 23",
                 "node" | "broken" => NODE,
                 "pressure" | "oom" => PRESSURE,
                 "tasks" => TASK_LIMIT,
@@ -256,7 +257,17 @@ impl Cell for Parent {
             } else {
                 catalog.get(&ctx, name)?.unwrap()
             };
-            let result = if action == "allocation" {
+            let result = if action == "result" {
+                // Only the catalog tombstone for the sealed generation releases
+                // the outcome. A new allocation cannot inherit a prior result.
+                if child.state == SandboxAllocationState::Deleted {
+                    ctx.storage()?
+                        .get_json(&format!("result/{}", child.execution_scope))?
+                        .unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                }
+            } else if action == "allocation" {
                 serde_json::to_value(&child)?
             } else if action == "inspect" {
                 catalog.inspect_child(&ctx, &child).await?
@@ -285,12 +296,39 @@ impl Cell for Parent {
                         "container.execution.ack"
                     }
                     "cancel" => "container.execution.cancel",
-                    "observe" => "container.execution.observe",
+                    "observe" | "seal" => "container.execution.observe",
                     _ => return Ok(Output::Done),
                 };
-                catalog
+                let observed = catalog
                     .execute_child(&ctx, &child, operation, input)
-                    .await?
+                    .await?;
+                if action == "seal" {
+                    // Derive the outcome from the managed execution, never stdout
+                    // or a caller-supplied exit code. Persist before retirement.
+                    let outcome = match (observed["state"].as_str(), observed["exit_code"].as_i64())
+                    {
+                        _ if observed["cancel_requested"] == true => Some("cancelled"),
+                        (Some("terminated"), Some(0)) => Some("success"),
+                        (Some("terminated"), Some(_)) => Some("failure"),
+                        _ => None,
+                    };
+                    if let Some(outcome) =
+                        outcome.filter(|_| observed["cursor"] == observed["position"])
+                    {
+                        let storage = ctx.storage()?;
+                        let key = format!("result/{}", child.execution_scope);
+                        if storage.get_json(&key)?.is_none() {
+                            storage
+                                .put_json(&key, &json!({"outcome":outcome,"execution":observed}))?;
+                            storage.sync().await?;
+                        }
+                        json!(true)
+                    } else {
+                        json!(false)
+                    }
+                } else {
+                    observed
+                }
             };
             Ok(Output::Http(
                 http::Response::from_json(&result)?.into_http(&ctx)?,
@@ -442,7 +480,7 @@ async fn exercise(
     name: &str,
     image: &str,
     logs: &Path,
-) -> Result<(), String> {
+) -> Result<Option<Value>, String> {
     let request = async |action: &str| call(client, address, name, action).await;
     admit(client, address, name).await;
     // Check the actual child before any workflow code runs, including jobs
@@ -516,6 +554,9 @@ async fn exercise(
                 break;
             }
         } else if status["position"].as_u64().unwrap() > cursor {
+            if name == "workflow" && cursor == 0 {
+                assert_eq!(request("seal").await, false);
+            }
             let page = request(&format!("read/{cursor}")).await;
             cursor += 1;
             assert_eq!(page["sequence"], cursor);
@@ -590,6 +631,10 @@ async fn exercise(
             assert!(live);
             assert_eq!(status["cancel_requested"], false);
             assert_eq!(status["cursor"], status["position"]);
+            if name == "failure" {
+                assert_eq!(status["exit_code"], 23);
+                break;
+            }
             if name == "oom" {
                 assert!(loaded);
                 let code = status["exit_code"].as_i64().unwrap();
@@ -679,6 +724,16 @@ async fn exercise(
             "true 137"
         );
     }
+    let outcome = match name {
+        "workflow" => Some("success"),
+        "failure" => Some("failure"),
+        "cancel" => Some("cancelled"),
+        _ => None,
+    };
+    if live && outcome.is_some() {
+        assert_eq!(request("seal").await, true);
+        assert!(request("result").await.is_null());
+    }
     assert_eq!(request("retire").await, true);
     assert_absent(id);
     assert!(
@@ -689,7 +744,15 @@ async fn exercise(
     if cursor > 0 && !live {
         return Err(allocation.host);
     }
-    Ok(())
+    Ok(if let Some(outcome) = outcome {
+        let receipt = request("result").await;
+        assert_eq!(receipt["outcome"], outcome);
+        assert_eq!(receipt["execution"]["target"], *target);
+        assert_eq!(receipt["execution"]["cursor"], cursor);
+        Some(receipt)
+    } else {
+        None
+    })
 }
 
 fn assert_absent(id: &str) {
@@ -749,12 +812,18 @@ async fn managed_runsc() {
         .timeout(Duration::from_secs(30))
         .build()
         .unwrap();
+    let mut receipts = Vec::new();
     for name in [
-        "workflow", "cancel", "timeout", "pressure", "oom", "node", "broken", "overflow", "tasks",
+        "workflow", "failure", "cancel", "timeout", "pressure", "oom", "node", "broken",
+        "overflow", "tasks",
     ] {
-        if let Err(host) = exercise(&client, &address, name, &image, logs.path()).await {
-            handoff(node, &host).await;
-            panic!("{name}: expected output before exit");
+        match exercise(&client, &address, name, &image, logs.path()).await {
+            Ok(Some(result)) => receipts.push((name, result)),
+            Ok(None) => {}
+            Err(host) => {
+                handoff(node, &host).await;
+                panic!("{name}: expected output before exit");
+            }
         }
     }
 
@@ -765,6 +834,11 @@ async fn managed_runsc() {
     let allocation = profile(id, &image);
     assert_stopped(node.shutdown(ShutdownMode::Preserve).await.unwrap());
     let (node, address, _) = start(directory.path(), false).await;
+    assert_eq!(receipts.len(), 3);
+    for (name, receipt) in receipts {
+        assert_eq!(call(&client, &address, name, "result").await, receipt);
+        println!("{name} recovered durable outcome={}", receipt["outcome"]);
+    }
     verify_lost(&client, &address, &first).await;
     retire(&client, &address, id, allocation, node).await;
 }
