@@ -109,6 +109,7 @@ async fn verify_reuse(prefix: &str, provider: Provider, target: [u8; 32]) {
     };
     let browse = "/api/repos/team/private/tables?rev=dev&namespace=analytics&table=events";
     let before = h.json(browse, &alice).await;
+    let metadata = body["metadata-location"].as_str().unwrap();
     // Byte four starts the first ordinary column page. Destroying its
     // header preserves the magic, footer, lengths and both lineage chunks.
     for (location, bytes, offset) in [
@@ -125,6 +126,22 @@ async fn verify_reuse(prefix: &str, provider: Provider, target: [u8; 32]) {
             .unwrap();
         let (status, body) = update(1, "invalid").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        if offset == 4 {
+            let (status, answer) = call(
+                &h,
+                &key,
+                Method::POST,
+                &format!("{namespaces}/analytics/register"),
+                Some(json!({"name":"imported", "metadata-location":metadata})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+            assert!(
+                answer.to_string().contains("Invalid Iceberg file"),
+                "{answer}"
+            );
+            reject_damaged_promotion(&h, &alice).await;
+        }
         assert_eq!(h.json(browse, &alice).await["commit"], before["commit"]);
         store
             .inner()
@@ -207,4 +224,97 @@ async fn verify_reuse(prefix: &str, provider: Provider, target: [u8; 32]) {
     );
     assert_eq!(h.json(browse, &alice).await["commit"], before["commit"]);
     h.close().await;
+}
+
+// Both promotions point to an already-known commit. Reusing its Git objects
+// must not bypass validation of the table's current storage generation.
+async fn reject_damaged_promotion(h: &Harness, alice: &str) {
+    use crate::tests::git::{git, success};
+    let token: Value = h
+        .write(
+            Method::POST,
+            "/api/git-token",
+            alice,
+            json!({"owner":"team","repository":"private","access":"write"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut remote = url::Url::parse(&format!("{}/git/team/private.git", h.origin)).unwrap();
+    remote.set_username("crab").unwrap();
+    remote.set_password(token["token"].as_str()).unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let path = checkout.path();
+    success(path, &["init", "-q", "--object-format=sha1"]).await;
+    assert!(
+        git(path, &["fetch", remote.as_str(), "refs/heads/dev"])
+            .await
+            .status
+            .success()
+    );
+    let root = success(path, &["rev-list", "--max-parents=0", "FETCH_HEAD"]).await;
+    let base = "refs/heads/landing";
+    assert!(
+        git(path, &["push", remote.as_str(), &format!("{root}:{base}")])
+            .await
+            .status
+            .success()
+    );
+    let pulls = "/api/repos/team/private/pulls";
+    h.write(
+        Method::POST,
+        pulls,
+        alice,
+        json!({
+            "request_id":Uuid::now_v7(), "title":"Publish table", "body":"",
+            "base_ref":base, "head_ref":"refs/heads/dev",
+        }),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    let pull = h.json(&format!("{pulls}/1"), alice).await;
+    assert_eq!(pull["base_oid"], root);
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let pushed = git(
+        path,
+        &["push", remote.as_str(), &format!("FETCH_HEAD:{base}")],
+    )
+    .await;
+    assert!(!pushed.status.success());
+    assert!(String::from_utf8_lossy(&pushed.stderr).contains("Invalid Iceberg file"));
+    assert_eq!(
+        repo.ref_oid(base).await.unwrap().as_deref(),
+        Some(root.as_str())
+    );
+
+    let response = h
+        .write(
+            Method::POST,
+            &format!("{pulls}/1/merge"),
+            alice,
+            json!({
+                "request_id":Uuid::now_v7(), "method":"fast_forward", "version":pull["version"],
+                "base_oid":pull["base_oid"], "head_oid":pull["head_oid"],
+            }),
+        )
+        .await;
+    let status = response.status();
+    let error = response.text().await.unwrap();
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+    assert!(
+        error.contains("iceberg_publication") && error.contains("Invalid Iceberg file"),
+        "{error}"
+    );
+    assert_eq!(
+        repo.ref_oid(base).await.unwrap().as_deref(),
+        Some(root.as_str())
+    );
 }

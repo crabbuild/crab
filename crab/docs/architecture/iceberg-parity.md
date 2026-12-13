@@ -54,7 +54,9 @@ nothing about reading the corresponding data files.
   unchanged data file and vector need two HEADs and zero body reads on the
   next commit. Replace either file at the same length and check rejection.
   Corrupt the first ordinary Parquet page with intact file magic, footer and
-  lineage columns. Verify rejection without advancing Git, restore the
+  lineage columns. A REST update and registration must fail on the source.
+  A Git push and fast-forward pull request merge of that already-known
+  commit must fail on the target. Check both branch heads, restore the
   files, verify the preview mask and remove the vector.
   After restoring the vector and rewriting in reverse order, expect three
   HEADs and zero data GETs on the next property update. Swap values in the
@@ -105,8 +107,9 @@ record the revision, actual engine versions, provider and skipped cases.
    [rewrite comparison](../../../crates/crab-server/src/iceberg/dependencies/deletes/rewrite.rs)
    binds live values to row IDs across changed files on retained replacement
    edges. Nested schema evolution, physical type compatibility and
-   non-replacement operations still need independent checks. Drive malformed fixtures through registration,
-   Git push and PR merge as well as REST. Check prior rows and Git heads.
+   non-replacement operations still need independent checks. Extend the cross-path
+   page corruption test to malformed delete and row allocation fixtures.
+   Check prior rows and Git heads.
 2. **Scale to long histories.** A persistent, disposable per-server index
    reuses parsed summaries across commits. Bound, immutable provider versions
    can replace reads of manifests, lists, data files and Puffin vectors
