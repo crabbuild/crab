@@ -432,6 +432,25 @@ The response includes the definition commit, whether it matched and the
 planned jobs. A supported event with no match returns an empty job list.
 Unsupported patterns or a missing comparison return 422.
 
+### Planning conditions
+
+The planner checks job and step `if` expressions before admitting any
+matrix leg. Supported operations include `!`, `&&`, `||`, parentheses,
+`==` and `!=`. Compare like types, using single quotes for ASCII string
+literals. Conditions are limited to 16 KiB, 256 operands and 24 levels
+of nesting. Unsupported functions and unknown names return 422.
+
+- Manual and push events provide `github.event_name`, `github.ref` and
+  `github.ref_name`. Pull request previews supply `github.event_name` and
+  `github.base_ref`. They do not have an authenticated merge ref.
+- Job conditions can use typed inputs and direct dependencies. Matrix
+  values become available after the job condition. The planner validates
+  step conditions and checks references against earlier step IDs. Actual
+  dependency results, outputs and step outcomes require a running job.
+- Step timeouts, `continue-on-error` and the qualified setup-node input
+  can reference a single input or matrix value. Every leg must resolve
+  to a supported value. Node 22 is the only qualified tool version.
+
 ### Queue a manual run for planning
 
 Writers can submit a workflow that declares `workflow_dispatch` to

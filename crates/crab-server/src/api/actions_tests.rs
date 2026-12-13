@@ -159,6 +159,7 @@ async fn manual_dispatch_freezes_the_plan_and_replays_after_branch_movement() {
         required: true
 jobs:
   build:
+    if: github.ref == 'refs/heads/main' && inputs.linux == 'ubuntu-24.04'
     runs-on: ${{ inputs.linux }}
     strategy:
       matrix: {variant: [a, b]}

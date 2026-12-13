@@ -1,4 +1,5 @@
 //! Bound and freeze the manual workflow graph before submitting any Cell mutation.
+mod condition;
 mod event;
 mod matrix;
 pub(crate) use event::Event;
@@ -182,32 +183,6 @@ fn resolve(v: &Value, matrix: &Fields, inputs: &Fields) -> Check<Value> {
     map.get(name).cloned().ok_or("unknown planning variable")
 }
 
-// Conditions referring to completed work cannot be decided from a queued
-// plan. Preserve the source for the executor and leave those jobs blocked.
-fn job_enabled(value: Option<&Value>, args: &Fields, needs: bool) -> Check<bool> {
-    let Some(value) = value else { return Ok(true) };
-    if let Some(value) = value.as_bool() {
-        return Ok(value);
-    }
-    let text = value.as_str().ok_or("invalid job condition")?.trim();
-    let expr = text
-        .strip_prefix("${{")
-        .and_then(|s| s.strip_suffix("}}"))
-        .unwrap_or(text)
-        .trim();
-    match expr {
-        "false" => Ok(false),
-        "true" | "success()" | "always()" => Ok(true),
-        "failure()" | "cancelled()" => Ok(needs),
-        _ if expr.starts_with("inputs.") => args
-            .get(&expr[7..])
-            .and_then(Value::as_bool)
-            .ok_or("job condition requires a boolean input"),
-        _ if needs && expr.starts_with("needs.") => Ok(true),
-        _ => Err("unsupported job condition"),
-    }
-}
-
 fn permissions(v: Option<&Value>) -> Check<()> {
     if let Some(v) = v
         && !fields(v, &["contents"])?
@@ -242,7 +217,13 @@ fn environment(fields: &Fields) -> Check<usize> {
 
 // The planning catalog only describes the inputs exercised offline. A pin is
 // evidence of a required artifact, never authority to run an unsigned bundle.
-fn steps(job: &Fields, pins: &mut BTreeMap<String, String>, inherited: usize) -> Check<()> {
+fn steps(
+    job: &Fields,
+    pins: &mut BTreeMap<String, String>,
+    inherited: usize,
+    context: &condition::Context<'_>,
+    matrix: &Fields,
+) -> Check<()> {
     let steps = job
         .get("steps")
         .and_then(Value::as_array)
@@ -271,11 +252,22 @@ fn steps(job: &Fields, pins: &mut BTreeMap<String, String>, inherited: usize) ->
         if inherited + environment(step)? > 32768 {
             return Err("environment exceeds 32 KiB");
         }
-        if step
-            .get("timeout-minutes")
-            .is_some_and(|v| !matches!(v.as_u64(), Some(1..=60)))
+        // Only earlier step IDs exist at this boundary. Validate the expression
+        // now and leave its final outcome to the step runner.
+        let scope = condition::Context {
+            step: Some((matrix, &ids)),
+            ..*context
+        };
+        scope.enabled(step.get("if"))?;
+        if let Some(v) = step.get("timeout-minutes")
+            && !matches!(resolve(v, matrix, context.inputs)?.as_u64(), Some(1..=60))
         {
             return Err("invalid step timeout");
+        }
+        if let Some(v) = step.get("continue-on-error")
+            && !resolve(v, matrix, context.inputs)?.is_boolean()
+        {
+            return Err("invalid step continue-on-error");
         }
         if let Some(id) = step.get("id")
             && !id.as_str().is_some_and(|s| identifier(s) && ids.insert(s))
@@ -306,7 +298,10 @@ fn steps(job: &Fields, pins: &mut BTreeMap<String, String>, inherited: usize) ->
                             .then(|| format!("{sha}:{checksum}"))
                     })
                     .ok_or("action revision absent from catalog")?;
-                let args = values(step.get("with"))?;
+                let mut args = values(step.get("with"))?;
+                for value in args.values_mut() {
+                    *value = resolve(value, matrix, context.inputs)?;
+                }
                 if !match name {
                     "checkout" => args.is_empty(),
                     "setup-node" => {
@@ -330,6 +325,7 @@ fn steps(job: &Fields, pins: &mut BTreeMap<String, String>, inherited: usize) ->
 struct Builder<'a> {
     discovery: &'a Discovery,
     preview: Option<&'a Event>,
+    github: &'a Fields,
     plan: Plan,
     stack: Vec<String>,
     edges: usize,
@@ -341,8 +337,15 @@ pub(crate) fn manual(
     discovery: &Discovery,
     path: &str,
     arguments: Fields,
+    reference: &str,
 ) -> Result<Plan, Diagnostic> {
-    build(discovery, path, arguments, None)
+    build(
+        discovery,
+        path,
+        arguments,
+        None,
+        branch_context("workflow_dispatch", reference),
+    )
 }
 
 pub(crate) fn preview(
@@ -350,7 +353,26 @@ pub(crate) fn preview(
     path: &str,
     event: &Event,
 ) -> Result<Vec<Job>, Diagnostic> {
-    build(discovery, path, Fields::new(), Some(event)).map(|plan| plan.jobs)
+    let github = match event {
+        Event::Push { branch, .. } => branch_context("push", &format!("refs/heads/{branch}")),
+        // A preview supplies the base but no verified pull number or merge ref.
+        Event::PullRequest { base, .. } => Fields::from_iter([
+            ("event_name".into(), Value::from("pull_request")),
+            ("base_ref".into(), Value::from(base.clone())),
+        ]),
+    };
+    build(discovery, path, Fields::new(), Some(event), github).map(|plan| plan.jobs)
+}
+
+fn branch_context(event: &str, reference: &str) -> Fields {
+    Fields::from_iter([
+        ("event_name".into(), Value::from(event)),
+        ("ref".into(), Value::from(reference)),
+        (
+            "ref_name".into(),
+            Value::from(reference.strip_prefix("refs/heads/").unwrap_or(reference)),
+        ),
+    ])
 }
 
 fn build(
@@ -358,6 +380,7 @@ fn build(
     path: &str,
     arguments: Fields,
     preview: Option<&Event>,
+    github: Fields,
 ) -> Result<Plan, Diagnostic> {
     let plan = Plan {
         sources: BTreeMap::new(),
@@ -369,6 +392,7 @@ fn build(
     let mut builder = Builder {
         discovery,
         preview,
+        github: &github,
         plan,
         stack: Vec::new(),
         edges: 0,
@@ -515,7 +539,7 @@ impl Builder<'_> {
                     continue;
                 }
                 let mut dependencies = BTreeSet::new();
-                for need in needs {
+                for &need in &needs {
                     if let Some(legs) = completed.get(need) {
                         dependencies.extend(legs.iter().cloned());
                     }
@@ -525,7 +549,13 @@ impl Builder<'_> {
                 }
                 let dependencies: Vec<_> = dependencies.into_iter().collect();
                 permissions(job.get("permissions"))?;
-                let enabled = job_enabled(job.get("if"), &args, !dependencies.is_empty())?;
+                let context = condition::Context {
+                    inputs: &args,
+                    github: self.github,
+                    needs: &needs,
+                    step: None,
+                };
+                let enabled = context.enabled(job.get("if"))? != Some(false);
                 let strategy = job.get("strategy");
                 let legs = matrix::expand(strategy)?;
                 let max_parallel = strategy
@@ -595,7 +625,18 @@ impl Builder<'_> {
                     if self.plan.jobs.len() >= 32 || self.edges > 256 {
                         return Err("expanded plan exceeds job or dependency limit");
                     }
-                    steps(job, &mut self.plan.pins, globals + environment(job)?)?;
+                    if let Some(v) = job.get("continue-on-error")
+                        && !resolve(v, &matrix, &args)?.is_boolean()
+                    {
+                        return Err("invalid job continue-on-error");
+                    }
+                    steps(
+                        job,
+                        &mut self.plan.pins,
+                        globals + environment(job)?,
+                        &context,
+                        &matrix,
+                    )?;
                     let state = if !enabled {
                         "skipped"
                     } else if dependencies.is_empty() && (index as u64) < max_parallel {
@@ -639,7 +680,7 @@ pub(crate) fn fixture(source: &str) -> Result<Plan, Diagnostic> {
             source: Some(source.into()),
         }],
     };
-    manual(&d, path, Fields::new())
+    manual(&d, path, Fields::new(), "refs/heads/main")
 }
 
 #[cfg(test)]
@@ -708,6 +749,94 @@ jobs:
         assert_eq!(state("optional[0]"), "skipped");
         assert_eq!(state("test[0]"), "queued");
         assert_eq!(state("test[1]"), "blocked");
+    }
+
+    #[test]
+    fn manual_conditions_validate_each_scope_and_every_action_input() {
+        let source = r#"on:
+  workflow_dispatch:
+    inputs:
+      run: {type: boolean, default: true}
+      timeout: {type: number, default: 5}
+jobs:
+  build:
+    if: ${{ (github.ref == 'refs/heads/MAIN' && inputs.run) || false }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: {node: [22, '22']}
+    steps:
+      - id: setup
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - if: steps.setup.outcome == 'success' && !cancelled()
+        timeout-minutes: ${{ inputs.timeout }}
+        continue-on-error: ${{ inputs.run }}
+        run: npm test
+  dependent:
+    if: needs.build.result == 'success' && github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    steps: [{run: echo done}]
+  other:
+    if: github.ref_name != 'main' || !inputs.run && true
+    runs-on: ubuntu-latest
+    steps: [{run: echo other}]
+"#;
+        let plan = fixture(source).unwrap();
+        let state = |name| {
+            plan.jobs
+                .iter()
+                .find(|j| j.id == name)
+                .unwrap()
+                .state
+                .as_str()
+        };
+        assert_eq!(state("build[0]"), "queued");
+        assert_eq!(state("build[1]"), "queued");
+        assert_eq!(state("dependent[0]"), "blocked");
+        assert_eq!(state("other[0]"), "skipped");
+        for (from, to) in [
+            ("[22, '22']", "[22, 24]"),
+            ("matrix.node", "matrix.absent"),
+            ("needs.build.result", "needs.other.result"),
+            ("needs.build.result", "needs.build.unrecognized"),
+            ("steps.setup.outcome", "steps.future.outcome"),
+            ("inputs.run) || false", "inputs.run) || matrix.node"),
+            (
+                "timeout-minutes: ${{ inputs.timeout }}",
+                "timeout-minutes: 61",
+            ),
+            (
+                "continue-on-error: ${{ inputs.run }}",
+                "continue-on-error: 'yes'",
+            ),
+        ] {
+            assert!(fixture(&source.replace(from, to)).is_err(), "{to}");
+        }
+    }
+
+    #[test]
+    fn condition_syntax_and_complexity_are_bounded_even_on_inactive_paths() {
+        let source = |expression: &str| {
+            format!(
+                "on: workflow_dispatch\njobs:\n  job:\n    if: {expression}\n    runs-on: ubuntu-latest\n    steps: [{{run: echo ok}}]"
+            )
+        };
+        assert!(fixture(&source("github.event_name != 'can''t' && (true || false)")).is_ok());
+        for bad in [
+            "true || needs.ghost.result",
+            "true || (false",
+            "true || inputs.unknown",
+            "true &&",
+            "github.ref == 'oops",
+            "always() garbage",
+            "true || ${{ true }}",
+            &format!("{}true{}", "(".repeat(25), ")".repeat(25)),
+            &"true || ".repeat(257),
+        ] {
+            assert!(fixture(&source(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]
