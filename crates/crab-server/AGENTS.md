@@ -405,6 +405,8 @@ submissions before HTTP effects.
 | `.crab/http-server/v1/s3-uploads` | Multipart upload state, in the storage root. |
 | `src/s3/tables.rs` | Iceberg table storage: bucket `<repository id>--tables`, keys `<table uuid>/<path>` at `StoreLayout::table_path`. Verified create-only writes of at most 5 GiB, ranged reads, and listing. |
 | `src/iceberg/` | Iceberg REST catalog at `/api/iceberg/v1`, served with `[s3]`. The native receive observer validates `.iceberg/` pointers and their files across Git and catalog publication. Keyed mutations use Repository Cell reservations and native receipts. Design and preview gaps: `crab/docs/architecture/iceberg-tables.md`. |
+| `src/iceberg/snapshot.rs` | One retained repository view and delete-aware row frames for previews and native queries. |
+| `src/iceberg/query.rs` | Opt-in SQL route. `src/cells/repository/iceberg_query.rs` owns leases and pinned retries. `src/bin/crab-iceberg-query/` runs one DataFusion statement. See `crab/docs/architecture/iceberg-query.md` for qualification commands. |
 | `src/iceberg/metadata/schema.rs` | Schema evolution, nested field identity and default consistency across retained schemas. |
 | `src/iceberg/primitive/` | Shared typed literals and promotions for metadata checks and physical projection. |
 | `src/iceberg/dependencies/scalar.rs` | Avro and Parquet projection and identity partitions for equality deletes and rewrites. |

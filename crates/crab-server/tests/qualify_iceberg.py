@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -103,7 +104,7 @@ def large_objects(location):
     print("Two concurrent 512 MiB multipart objects and peer range scans passed", flush=True)
 
 
-def spark_gate(root):
+def spark_gate(root, *, native_query=False):
     from pyspark.sql import SparkSession
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
@@ -168,9 +169,68 @@ def spark_gate(root):
         spark_scan_planning(spark)
         spark_spatial_avro(spark)
         refresh_gate()
+        if native_query:
+            compare_native_queries(spark)
     finally:
         spark.stop()
     print("Spark staged create, all v2 DELETE types, time travel, evolution, MERGE and overwrite passed", flush=True)
+
+
+def compare_native_queries(spark):
+    """Exercise the opt-in query worker on the authenticated demo server."""
+    tables = catalog("dev")
+    endpoint = f"{SERVER}/api/repos/team/private/tables"
+    location = tables.load_table("qualification.events").location()
+    repo = uuid.UUID(urlsplit(location).netloc.split("--")[0])
+    session = requests.Session()
+    session.get(f"{SERVER}/auth/login?return_to=%2Fteam%2Fprivate").raise_for_status()
+    headers = {
+        "origin": SERVER, "x-crab-repository-id": str(repo),
+        "x-csrf-token": session.get(f"{SERVER}/api/session").json()["csrf"],
+    }
+    commit = session.get(endpoint, params={"rev": "dev"}).json()["commit"]
+
+    def query(sql, **sources):
+        # Qualification uses Python 3.12, before uuid.uuid7 was added.
+        bits = (time.time_ns() // 1_000_000) << 80 | 7 << 76 | 2 << 62
+        request_id = uuid.UUID(int=bits | (uuid.uuid4().int & ((1 << 62) - 1)))
+        inputs = [dict(alias=alias, namespace=["qualification"], table=name, snapshot=snapshot)
+                  for alias, (name, snapshot) in sources.items()]
+        response = session.post(f"{endpoint}/query", headers=headers, timeout=60, json={
+            "rev": "dev", "request_id": str(request_id), "inputs": inputs, "sql": sql,
+        })
+        response.raise_for_status()
+        assert response.headers["x-crab-commit"] == commit
+        bound = json.loads(response.headers["x-crab-table-inputs"])
+        assert [item["alias"] for item in bound] == list(sources)
+        for item in bound:
+            snapshot = sources[item["alias"]][1]
+            if snapshot is not None:
+                assert item["snapshot"] == snapshot
+        return pa.ipc.open_stream(response.content).read_all().to_pylist()
+
+    reads = 0
+    for name in ("v3_changes", "upgraded_deletes", "equality", "upgraded_equality"):
+        table = tables.load_table(f"qualification.{name}")
+        for snapshot in [None, *(str(s.snapshot_id) for s in table.snapshots())]:
+            version = f" VERSION AS OF {snapshot}" if snapshot else ""
+            result = spark.sql(f"SELECT id FROM crab.qualification.{name}{version}").collect()
+            ids = sorted(row.id for row in result)
+            for predicate, expected in (
+                ("", ids),
+                (" WHERE id > 1", [n for n in ids if n > 1]),
+                (" WHERE id = 1", [n for n in ids if n == 1]),
+            ):
+                rows = query("SELECT id FROM t" + predicate, t=(name, snapshot))
+                assert sorted(row["id"] for row in rows) == expected, (name, snapshot, predicate)
+                count = query("SELECT count(*) AS n FROM t" + predicate, t=(name, snapshot))
+                assert count == [{"n": len(expected)}], (name, snapshot, predicate)
+            reads += 1
+    joined = query("SELECT count(*) AS n, sum(a.id) AS total FROM a JOIN b ON a.id=b.id",
+                   a=("v3_changes", None), b=("upgraded_deletes", None))
+    assert joined == [{"n": 2, "total": 3}]
+    session.close()
+    print(f"Native SQL matched Spark rows and counts across {reads} reads and passed the join", flush=True)
 
 
 def spark_partitioned_rewrite(spark, jobs):
@@ -888,6 +948,20 @@ s3.aws-secret-key={SECRET}
 
 def main():
     phase = sys.argv[1]
+    if phase == "native-query":
+        # Only seed dev on the disposable demo server.
+        settings = Path(os.environ["CRAB_ICEBERG_DEMO_DIR"]) / "server.env"
+        demo = dict(line.split("=", 1) for line in settings.read_text().splitlines())
+        if (SERVER, S3) != (demo["SERVER"], demo["S3"]):
+            raise ValueError("Use the endpoints from the Iceberg demo server")
+        s3_client(S3).put_object(Bucket="team", Key="private/dev/README.md", Body=b"iceberg")
+        tables = catalog("dev")
+        tables.create_namespace("qualification")
+        tables.create_table("qualification.events", schema=SCHEMA).append(rows(0, 1, 2, 3))
+        equality_fixture(tables)
+        with tempfile.TemporaryDirectory(prefix="iceberg-query-") as directory:
+            spark_gate(Path(directory), native_query=True)
+        return
     tables = catalog("maintenance" if phase == "prepare-maintenance" else "dev")
     if phase == "advance":
         tables.load_table("qualification.events").append(rows(4))

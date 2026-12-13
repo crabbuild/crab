@@ -18,7 +18,7 @@ use super::{
     Catalog, CatalogError,
     commit::Change,
     handlers::parse,
-    metadata::{CreateTable, Snapshot, TableMetadata},
+    metadata::{CreateTable, TableMetadata},
     names::{Namespace, TableName},
     pagination::{Item, List},
     replay::Key,
@@ -30,13 +30,18 @@ const SNAPSHOT_LIMIT: usize = 50;
 const MAX_SCHEMA_BYTES: usize = 512 * 1024;
 
 pub(crate) fn routes() -> Router<Arc<Server>> {
-    Router::new()
+    let routes = Router::new()
         .route("/api/repos/{owner}/{name}/tables", get(browse).post(apply))
         .route(
             "/api/repos/{owner}/{name}/tables/rows",
             get(super::preview::fetch),
-        )
-        .layer(DefaultBodyLimit::max(64 * 1024))
+        );
+    #[cfg(feature = "iceberg-query")]
+    let routes = routes.route(
+        "/api/repos/{owner}/{name}/tables/query",
+        axum::routing::post(super::query::execute),
+    );
+    routes.layer(DefaultBodyLimit::max(64 * 1024))
 }
 
 #[derive(Deserialize)]
@@ -248,37 +253,13 @@ pub(crate) struct IcebergSnapshot {
     timestamp_ms: i64,
 }
 
-impl TableMetadata {
-    pub(super) fn browser_snapshot(
-        &self,
-        requested: Option<i64>,
-    ) -> Result<(Option<&Snapshot>, i32), CatalogError> {
-        let Some(id) = requested.or(self.current_snapshot_id) else {
-            return Ok((None, self.current_schema_id));
-        };
-        let snapshot = self
-            .snapshots
-            .iter()
-            .find(|snapshot| snapshot.snapshot_id == id)
-            .ok_or_else(|| {
-                CatalogError::NotFound(format!("Snapshot {id} is unavailable at this Git revision"))
-            })?;
-        // A schema-only commit does not advance the snapshot. Explicit time travel
-        // uses the recorded schema, while ordinary reads see the latest schema.
-        let schema_id = requested
-            .and(snapshot.schema_id)
-            .unwrap_or(self.current_schema_id);
-        Ok((Some(snapshot), schema_id))
-    }
-}
-
 impl IcebergTableView {
     fn new(
         table: TableName,
         metadata: TableMetadata,
         requested: Option<i64>,
     ) -> Result<Self, CatalogError> {
-        let (_, schema_id) = metadata.browser_snapshot(requested)?;
+        let (_, schema_id) = metadata.select_snapshot(requested)?;
         let schema = metadata
             .schemas
             .into_iter()

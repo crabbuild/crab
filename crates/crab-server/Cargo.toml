@@ -5,12 +5,20 @@ edition.workspace = true
 license.workspace = true
 description = "Self-hosted repository web application backed by Crab object storage."
 publish = false
+default-run = "crab-server"
+
+[[bin]]
+name = "crab-iceberg-query"
+path = "src/bin/crab-iceberg-query/main.rs"
+required-features = ["iceberg-query"]
 
 [features]
+iceberg-query = ["dep:datafusion", "dep:rustix"]
 provider-cdn = ["dep:crab-auth-store", "crab-auth-store/operator-cdn", "dep:crab-cache", "dep:crab-cache-store", "crab-cache-store/lfs", "crab-s3-gateway/provider-cdn"]
 provider-cdn-qualification = ["provider-cdn", "crab-storage/provider-cdn-qualification", "crab-s3-gateway/provider-cdn-qualification"]
 
 [dependencies]
+datafusion = { version = "=54.2.0", default-features = false, features = ["sql", "recursive_protection", "parquet"], optional = true }
 apache-avro = "0.21"
 async-trait = { workspace = true }
 crab-auth-store = { workspace = true, optional = true }
@@ -106,6 +114,9 @@ uuid = { workspace = true }
 x509-cert = "0.2.5"
 zip = { version = "6.0", default-features = false, features = ["deflate"] }
 zstd = "0.13"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"], optional = true }
 
 [build-dependencies]
 serde = { workspace = true }

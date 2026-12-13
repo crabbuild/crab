@@ -8,29 +8,14 @@ use axum::{
     http::header,
     response::{IntoResponse, Response},
 };
-use bytes::Bytes;
 use serde::Deserialize;
-use serde_json::Value;
-use tokio::sync::OwnedSemaphorePermit;
 
-use super::{Catalog, CatalogError, dependencies, names::TableName, tree};
+use super::{Catalog, CatalogError, names::TableName};
 use crate::{app, auth::Principal, server::Server};
 
 pub(super) const MAX_DATA_BYTES: u64 = 16 * 1024 * 1024;
 pub(super) const MAX_VECTOR_BYTES: u64 = 1024 * 1024;
 pub(super) const MAX_ROWS: u32 = 100_000;
-const MAX_SCHEMA_BYTES: usize = 512 * 1024;
-
-struct Payload {
-    bytes: Vec<u8>,
-    _permit: OwnedSemaphorePermit,
-}
-
-impl AsRef<[u8]> for Payload {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,42 +62,11 @@ pub(super) async fn fetch(
             principal: reader_principal,
             reference: revision.to_string(),
         };
-        let reader = catalog.read().await?;
-        let mut table_id = None;
+        let reader = super::snapshot::Pinned::open(&catalog).await?;
+        let result = reader.rows(&table, selection.snapshot).await;
+        let table_id = result.as_ref().ok().map(|rows| rows.table);
         let result = async {
-            let pointer = reader.table(&table).await?;
-            table_id = Some(pointer.table_uuid);
-            let metadata = catalog.metadata(&pointer).await?;
-            let (snapshot, schema_id) = metadata.browser_snapshot(selection.snapshot)?;
-            let mut payload = projection(&metadata, schema_id)?;
-            if let Some(snapshot) = snapshot {
-                let root = tree::table_location(repository.id, metadata.table_uuid);
-                let files = dependencies::preview_files(
-                    repository.id,
-                    &repository.layout,
-                    &root,
-                    &metadata,
-                    snapshot,
-                )
-                .await?;
-                // The browser removes these file-local positions before
-                // exposing rows to SQL, regardless of the delete encoding.
-                for file in files {
-                    payload.extend_from_slice(&(file.bytes.len() as u32).to_le_bytes());
-                    payload.extend_from_slice(&(file.deleted.len() as u32).to_le_bytes());
-                    for position in file.deleted {
-                        let position = u32::try_from(position)
-                            .map_err(|_| unsupported("Invalid Iceberg delete position"))?;
-                        payload.extend_from_slice(&position.to_le_bytes());
-                    }
-                    payload.extend_from_slice(&file.bytes);
-                }
-            }
-            Ok(payload)
-        }
-        .await;
-        let result = async {
-            let payload = reader.finish(result).await?;
+            let payload = reader.finish(result).await?.payload;
             super::admit(&server, &principal, &repository).await?;
             Ok::<_, CatalogError>(payload)
         }
@@ -125,12 +79,7 @@ pub(super) async fn fetch(
                     (header::CACHE_CONTROL, "no-store"),
                     (header::CONTENT_TYPE, "application/octet-stream"),
                 ],
-                // Keep admission until the final body buffer is released,
-                // even if a client reads its response slowly.
-                Bytes::from_owner(Payload {
-                    bytes: payload,
-                    _permit: permit,
-                }),
+                super::snapshot::body(payload, permit),
             )
                 .into_response(),
         )
@@ -147,44 +96,6 @@ pub(super) async fn fetch(
             response
         }
     }
-}
-
-fn projection(
-    metadata: &super::metadata::TableMetadata,
-    schema_id: i32,
-) -> Result<Vec<u8>, CatalogError> {
-    let error = || unsupported("The Iceberg schema is unavailable for browser queries");
-    let mut schema = metadata
-        .schemas
-        .iter()
-        .find(|schema| schema["schema-id"].as_i64() == Some(i64::from(schema_id)))
-        .cloned()
-        .ok_or_else(error)?;
-    let fields = schema["fields"].as_array_mut().ok_or_else(error)?;
-    for field in fields {
-        let field = field.as_object_mut().ok_or_else(error)?;
-        // A JSON number would lose precision during browser decoding. Cast
-        // the original numeric lexeme in the SQL engine instead.
-        if let Some(default @ Value::Number(_)) = field.get_mut("initial-default") {
-            *default = Value::String(default.to_string());
-        }
-    }
-    let identity_ids: std::collections::BTreeSet<i64> = metadata
-        .partition_specs
-        .iter()
-        .filter_map(|spec| spec["fields"].as_array())
-        .flatten()
-        .filter(|field| field["transform"].as_str() == Some("identity"))
-        .filter_map(|field| field["source-id"].as_i64())
-        .collect();
-    schema["identity-ids"] = serde_json::json!(identity_ids);
-    let schema = serde_json::to_vec(&schema).map_err(|_| error())?;
-    if schema.len() > MAX_SCHEMA_BYTES {
-        return Err(error());
-    }
-    let mut frame = (schema.len() as u32).to_le_bytes().to_vec();
-    frame.extend_from_slice(&schema);
-    Ok(frame)
 }
 
 // Each 32-bit bitmap is independent. Validate one at a time so a sparse

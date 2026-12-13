@@ -1,11 +1,99 @@
 # Server-side SQL for Crab Tables
 
-**Proposal for Crab v2, 13 December 2026.** The first deliverable is a
-read-only query over two tables at **one Git commit**. A user can run a join
-on a development branch, see which snapshots contributed, then reproduce the
-answer at that commit after the branch moves. This document describes a
-proposed API. The current [Tables preview](iceberg-tables.md#preview-status)
-still runs SQL in the browser. No new endpoint ships with this design.
+**Crab v2 preview, 13 December 2026.** The opt-in synchronous worker
+below implements the first bounded read path. The asynchronous service,
+distributed planning and workbench remain proposals. The existing
+[Tables preview](iceberg-tables.md#preview-status) still runs SQL locally.
+
+## Native worker preview
+
+Build both binaries together. Deploy the matching `crab-iceberg-query`
+executable beside `crab-server`. Default builds omit the SQL route and worker.
+Use a dedicated qualification deployment with authentication and S3 enabled.
+An authenticated repository administrator needs the current table read grant.
+Local unauthenticated mode and public visibility do not grant compute access.
+
+```sh
+npm run build --prefix packages/ui
+cargo build -p crab-server --features iceberg-query --locked --bins
+cargo test -p crab-server --features iceberg-query --locked --bin crab-iceberg-query
+cargo test -p crab-server --features iceberg-query --locked --lib iceberg::tests::preview::query -- --include-ignored
+cargo test -p crab-server --locked --lib cells::repository::iceberg_query
+```
+
+Send the [request body below](#proposed-http-contract) with a fresh UUIDv7
+to **POST** `/api/repos/{owner}/{name}/tables/query` (singular). Use the
+same session, origin, CSRF and repository UUID headers as a table change.
+Pass optional snapshot IDs as decimal strings to preserve all 64 bits.
+The synchronous response is an Arrow IPC stream with `Cache-Control: no-store`.
+`X-Crab-Commit` gives the full Git commit. `X-Crab-Table-Inputs` contains
+a JSON array with each alias, table UUID, schema ID and snapshot ID as a
+string or null. Read the Arrow schema before decoding numeric results.
+
+- The [shared reader](../../../crates/crab-server/src/iceberg/snapshot.rs)
+  creates a native GC claim for the same view it uses for Git lookups.
+  Browser row previews also use this path and require the server to write
+  retention records. The claim ends once verified bytes and file-local
+  delete masks have been captured. The worker cannot fetch further files.
+- The [Repository Cell](../../../crates/crab-server/src/cells/repository/iceberg_query.rs)
+  serializes one attempt per repository. It records a digest of the actor,
+  repository placement, ownership and request, then binds the selected commit
+  before the first table lookup. The ledger holds at most 128 bindings. The
+  retry window ends 15 minutes after UUIDv7 issuance. Clock skew into the
+  future is limited to 30 seconds. A lost attempt expires after 90 seconds.
+  A retry after binding reopens the original commit or fails if unavailable.
+  The worker recomputes results. Use ORDER BY with a unique key for stable
+  ordering. There is no saved result or exactly-once execution guarantee.
+- The [server](../../../crates/crab-server/src/iceberg/query.rs) accepts one
+  or two lowercase aliases, 8 KiB of SQL and one active query per process.
+  It shares bulk read admission and gives capture and execution a 45-second
+  deadline. It rechecks current access before dispatch and delivery.
+  Disconnect and shutdown cancel the attempt. A stale lease cannot release
+  a successor or deliver output. A retry with changed inputs returns 409.
+- The [worker](../../../crates/crab-server/src/bin/crab-iceberg-query/main.rs)
+  accepts one read-only SELECT with comparisons, filters, inner joins,
+  grouping, count, sum, min, max, ordering and limit. No table functions,
+  external scans, writes or scalar subqueries. It applies delete masks
+  before SQL. It binds flat columns by Parquet field ID, preserves stored
+  nulls and supplies initial defaults for absent fields. Integer sums use
+  decimal accumulators. Decimal sums accept up to 28 input digits.
+- Each input must fit the full browser scan budget. A selective WHERE or
+  LIMIT does not reduce storage reads yet. Each decoded projection has a
+  64 MiB budget. DataFusion receives a 128 MiB operator pool with spill
+  disabled. The Unix CPU limit is 15 seconds. Linux also sets a 1 GiB
+  address-space ceiling. Other systems need external memory isolation.
+  More than 10,000 output rows or 4 MiB of Arrow IPC fails the entire query.
+  Unsupported inputs include encrypted files, Avro, nested fields, lineage
+  projections and omitted identity partition fields.
+
+The next step is to qualify range-based planning against this full scan,
+then add durable result publication, organization quotas and recovery across
+replicas. The rest of this document describes that target service and the
+experiments that informed it.
+
+### Reproducing the integrated check
+
+Use the Python 3.12 packages, Java 17 and `CRAB_ICEBERG_JARS` from the
+[engine qualification job](../../../.github/workflows/architecture.yml).
+After building the worker, start a fresh disposable server with the
+[demo setup](../../../crates/crab-server/tests/demo_iceberg.py). Include
+`--features iceberg-query` on the server test command. In a second shell,
+export the same `CRAB_ICEBERG_DEMO_DIR` and the demo's `server.env` settings.
+Run the following from the repository root.
+
+```sh
+CRAB_ICEBERG_SERVER="$SERVER" CRAB_ICEBERG_S3="$S3" \
+  python3 crates/crab-server/tests/qualify_iceberg.py native-query
+```
+
+The [native-query phase](../../../crates/crab-server/tests/qualify_iceberg.py)
+seeds `dev` once. Spark reads each current and historical snapshot in the
+[four delete fixtures](#deletes-and-pruning). All **108 checks** matched on
+one in-memory server with Cellar 0.2.2. For each of 18 reads, the worker
+returned the expected IDs and counts for the full scan, `id > 1` and `id = 1`.
+Joining `v3_changes` to `upgraded_deletes` returned two matches with a sum
+of three. Multi-replica recovery and provider qualification remain separate
+gates.
 
 ## Decision
 
@@ -37,7 +125,7 @@ that a selective query over a larger snapshot reads only the required files.
 
 ## Reader qualification
 
-The baseline was main `e0471ee0487`. The local demo server used
+The original reader experiment used main `e0471ee0487`. The local demo server used
 `c327a7f7b67` with Cellar 0.2.2 and ephemeral storage. Its Iceberg source,
 qualification script, Cell client, runtime and dependency lockfile matched
 main. The SQL runner and Rust scanner ran as separate research processes.
@@ -66,8 +154,8 @@ The probe used the real repository browser endpoints. It fetched each
 file-local deleted positions and registered the Arrow batches in DataFusion
 Python 54.1.0. Resolving the branch independently returned `(2, 1)`.
 Using A for both inputs and using C for both returned `(1, 0)` each time.
-This demonstrates a risk of composing separate reads. Crab has no native
-multi-table SQL endpoint today.
+This demonstrates a risk of composing separate reads. The native worker avoids this
+race by binding both inputs through one retained view.
 
 ### A snapshot ID alone loses schema changes
 
@@ -85,7 +173,7 @@ ordinary read, and its [physical scan][physical] passes projected names to the
 builder. A static provider solves catalog refresh but still needs a projection
 test at this boundary.
 
-Use [Crab's schema selection](../../../crates/crab-server/src/iceberg/browser.rs)
+Use [Crab's schema selection](../../../crates/crab-server/src/iceberg/metadata/mod.rs)
 for every binding. Resolve output names to field IDs, map them to the selected
 scan schema, read the required IDs, then reconstruct the requested schema.
 Apply promotions and initial defaults before evaluating SQL. A missing field,
@@ -265,6 +353,7 @@ sequenceDiagram
 
 ### Proposed HTTP contract
 
+Generate a new UUIDv7 for each submission. Replace the example ID.
 Use the repository API alongside `/tables/rows`. Keep the Apache Iceberg
 REST endpoint for catalog clients. A SQL job is a Crab operation. A future
 [Iceberg REST scan plan][rest] can consume the same validated tasks after
@@ -277,7 +366,7 @@ Content-Type: application/json
 
 ```json
 {
-  "request_id": "c36cbd2e-3b45-48e1-bd16-7751747c00b1",
+  "request_id": "019a4aad-1d00-70a0-99b9-955beb9d40e7",
   "rev": "dev",
   "inputs": [
     {"alias": "a", "namespace": ["qualification"], "table": "v3_changes"},
@@ -493,16 +582,13 @@ can process files concurrently. Distributed joins still need exchange,
 partitioning, backpressure, attempt fencing and cleanup. Keep Spark for those
 workloads until Crab can prove equivalent answers.
 
-### First implementation boundary
+### Shared reader boundary
 
-Start with a private, testable binding in
-`crates/crab-server/src/iceberg/`. Inputs are a repository reader, aliases
-and optional snapshot IDs. Output is an immutable set of table descriptors
-plus the retained read lifetime. Move the existing schema choice into shared
-metadata code and use it from the browser and the new binder. This
-change can prove the Git and schema invariants with existing dependencies.
-Keep the retention claim alive after Git resolution and test cancellation
-before adding the SQL worker.
+The browser and native worker share schema selection, managed location
+checks and delete verification. Both read the full snapshot before handing
+bytes to a SQL engine. Preserve the same commit and retention lifetime when
+replacing the bounded materialization with a range-based reader. Validate
+the pruned output against both the current full scan and Java.
 
 [spec]: https://iceberg.apache.org/spec/#scan-planning
 [rest]: https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml

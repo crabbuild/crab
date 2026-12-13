@@ -1,0 +1,181 @@
+use super::*;
+use crate::iceberg::{Catalog, Namespace, TableName, snapshot::Pinned};
+
+async fn setup() -> (Harness, Listener, Key, String, String) {
+    let h = Harness::with_ci_key("iceberg-query").await;
+    let alice = h.login().await;
+    let key = create_key(&h, &alice, "write").await;
+    let s3 = serve(&h).await;
+    let prefix = catalog(&h, &s3, &key, "dev").await;
+    let namespaces = format!("{prefix}/namespaces");
+    let (status, _) = call(
+        &h,
+        &key,
+        Method::POST,
+        &namespaces,
+        Some(json!({"namespace":["analytics"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let path = format!("{namespaces}/analytics/tables");
+    for name in ["first", "second"] {
+        let (status, table) = call(&h, &key, Method::POST, &path, Some(create(name))).await;
+        assert_eq!(status, StatusCode::OK, "{table}");
+    }
+    (h, s3, key, alice, path)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_retained_view_survives_a_drop_between_table_lookups() {
+    let (h, _s3, key, _alice, path) = setup().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let catalog = Catalog {
+        server: Arc::clone(&h.server),
+        repository: Arc::clone(&repo),
+        principal: crate::auth::Principal::local(),
+        reference: "refs/heads/dev".into(),
+    };
+    let prefix = repo.layout.read_retention_prefix();
+    let claims = || async {
+        // Released records remain in storage until GC sweeps them.
+        let objects = repo.store.list_prefix(&prefix).await.unwrap();
+        crab_remote::repository_gc::reader_claims(&repo.layout, &objects, None)
+            .await
+            .unwrap()
+            .len()
+    };
+    let before = claims().await;
+    let pinned = Pinned::open(&catalog).await.unwrap();
+    let table = |name| TableName::new(Namespace::top("analytics").unwrap(), name).unwrap();
+    let first = pinned.rows(&table("first"), None).await.ok().unwrap();
+    let (status, _) = call(&h, &key, Method::DELETE, &format!("{path}/second"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(claims().await, before + 1);
+    let second = pinned.rows(&table("second"), None).await;
+    let second = pinned.finish(second).await.unwrap();
+    assert_ne!(first.table, second.table);
+    let fresh = Pinned::open(&catalog).await.unwrap();
+    let missing = fresh.rows(&table("second"), None).await;
+    assert!(matches!(
+        fresh.finish(missing).await,
+        Err(crate::iceberg::CatalogError::NoSuchTable(_))
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while claims().await != before {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    h.close().await;
+}
+
+#[cfg(feature = "iceberg-query")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "build the debug crab-iceberg-query binary first"]
+async fn native_join_replays_the_pinned_revision_after_a_drop() {
+    use datafusion::arrow::{
+        array::{Decimal128Array, Int64Array},
+        ipc::reader::StreamReader,
+    };
+    let (h, s3, key, alice, path) = setup().await;
+    let put = async |location: &str, bytes: &[u8]| {
+        let url = location.replacen("s3://", &format!("{}/", s3.endpoint), 1);
+        let (status, body) = text(signed(&h, Method::PUT, &url, bytes, &key)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    };
+    for (name, ids) in [("first", [7, 11]), ("second", [11, 13])] {
+        let url = format!("{path}/{name}");
+        let (_, table) = call(&h, &key, Method::GET, &url, None).await;
+        let root = table["metadata"]["location"].as_str().unwrap();
+        let location = format!("{root}/data/rows.parquet");
+        let data = parquet_columns("message t { REQUIRED INT64 old_name = 1; }", &[&ids]);
+        put(&location, &data).await;
+        let manifest = format!("{root}/metadata/rows.avro");
+        let entries = manifest_records(&[(&location, 1, 0, data.len() as i64)], 2);
+        put(&manifest, &entries).await;
+        let change = append(&table, 1, None);
+        let list = change["updates"][0]["snapshot"]["manifest-list"]
+            .as_str()
+            .unwrap();
+        put(
+            list,
+            &manifest_list_bytes(&manifest, entries.len() as i64, 0),
+        )
+        .await;
+        let (status, body) = call(&h, &key, Method::POST, &url, Some(change)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let session = h.json("/api/session", &alice).await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let submit = async |body: &Value| {
+        h.http
+            .post(format!("{}/api/repos/team/private/tables/query", h.origin))
+            .header("cookie", &alice)
+            .header("origin", &h.origin)
+            .header("x-csrf-token", session["csrf"].as_str().unwrap())
+            .header("x-crab-repository-id", repo.id.to_string())
+            .json(body)
+            .send()
+            .await
+            .unwrap()
+    };
+    let mut request = json!({
+        "request_id":Uuid::now_v7(), "rev":"dev",
+        "inputs":[{"alias":"a","namespace":["analytics"],"table":"first"},
+                  {"alias":"b","namespace":["analytics"],"table":"second","snapshot":"1"}],
+        "sql":"SELECT count(*) AS n, sum(a.id) AS total FROM a JOIN b ON a.id=b.id WHERE b.id > 0"
+    });
+    let original = h
+        .json("/api/repos/team/private/tables?rev=dev", &alice)
+        .await;
+    for attempt in 0..2 {
+        let response = submit(&request).await;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response.bytes().await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(
+            headers["x-crab-commit"],
+            original["commit"].as_str().unwrap()
+        );
+        let mut rows = StreamReader::try_new(bytes.as_ref(), None).unwrap();
+        let row = rows.next().unwrap().unwrap();
+        let count = row
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        let sum = row
+            .column(1)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!((row.num_rows(), count, sum), (1, 1, 11));
+        assert!(rows.next().is_none());
+        if attempt == 0 {
+            let (status, _) = call(&h, &key, Method::DELETE, &format!("{path}/second"), None).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+    }
+    request["sql"] = json!("select count(*) from b");
+    assert_eq!(submit(&request).await.status(), StatusCode::CONFLICT);
+    request["request_id"] = json!(Uuid::now_v7());
+    assert_eq!(submit(&request).await.status(), StatusCode::NOT_FOUND);
+    h.close().await;
+}
