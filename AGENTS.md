@@ -73,6 +73,13 @@ composes native v2 SDK reads and the bundled CLI. There is no Python package.
 - Keep old behavior only for an explicit public API/config/data contract, tagged upgrade path, security/migration boundary, or dependency contract.
 - If unsure, ask before preserving compat. Do not keep aliases, shims, fallback stacks, stale names, or obsolete tests just in case.
 
+### Cloud cost
+
+- Treat cloud cost as a design constraint. For features that change cloud usage, estimate cost per user action or background job at typical and large repository sizes. Factor in how often the work runs, including idle polling.
+- Count object-store requests by operation (`GET`, `HEAD`, `LIST`, `PUT`, `DELETE`), including range reads, pagination and retries. Track bytes transferred and retained. Compare against the existing path or set a budget for a new operation.
+- If a design exceeds its budget or scales with unrelated data, redesign before merging. For example, avoid a repository-wide scan or one `HEAD` per file to answer a single lookup. Prefer bounded lookups, batching or verified reuse. Parallelism alone does not reduce request counts.
+- For cost-sensitive paths, report measured usage against the baseline or budget in the PR. Guard against regressions with a request-count test or benchmark. Preserve authorization, integrity and durability.
+
 ## Rust builds across worktrees
 
 This host runs [huacnlee/cargo](https://huacnlee.github.io/cargo/), a Cargo
