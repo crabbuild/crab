@@ -1456,12 +1456,30 @@ cancellation. The probe verified the exact target, stop and retirement.
 All three top-level tests passed in 196 seconds. The daemon retained no
 containers or custom networks.
 
+The PID result was **not repeatable**. After the workspace layout change,
+two runs of the same rebuilt probe (SHA-256
+`07e6d35fe82bc2b42c52c3c15f94be8135429b1d3ed4950d3347ee373519fa1e`)
+hit the kernel PID controller on their exact container cgroups. In both
+cases Docker recorded exec exit 128 and container exit 2. The first
+acknowledged output was no longer live. The first container reported
+`OOMKilled=false`. These observations establish enforcement, but leave
+graceful cancellation under PID pressure unproven. They do not identify
+the reason for the runtime exit. One repeat also failed the independent
+owner-loss shutdown check after retiring the allocation.
+
+The fixture now runs the PID case after the other pressure and workflow
+checks. If the first frame arrives too late to prove live output it records
+the observed state and exec exit, retires the allocation and verifies host
+cleanup before failing. Keep the same live-output, PID refusal, cancellation
+and retirement requirements on subsequent runs.
+
 #### Remaining Cellar gates
 
 These recovery cases cover process loss with local state and a surviving
-daemon. Unresolved daemon creates, machine loss, cross-host placement and
-draining, pressure on the approved production profile, broader traffic
-checks and credential tracing remain open. Two release constraints also block production readiness.
+daemon. Repeatable cancellation under PID pressure, consistent owner-loss
+draining, unresolved daemon creates, machine loss, cross-host placement,
+production-profile pressure, broader traffic checks and credential tracing
+remain open. Two release constraints also block production readiness.
 
 - The [0.2.2 resource table](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/containers/mod.rs#L139-L153)
   has no 2 vCPU, 4 GiB class. `standard-1` reserves 0.5 vCPU and 4 GiB.

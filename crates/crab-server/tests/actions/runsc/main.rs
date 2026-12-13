@@ -425,7 +425,13 @@ async fn admit(client: &reqwest::Client, address: &str, name: &str) {
     }
 }
 
-async fn exercise(client: &reqwest::Client, address: &str, name: &str, image: &str, logs: &Path) {
+async fn exercise(
+    client: &reqwest::Client,
+    address: &str,
+    name: &str,
+    image: &str,
+    logs: &Path,
+) -> Result<(), String> {
     let request = async |action: &str| call(client, address, name, action).await;
     admit(client, address, name).await;
     // Check the actual child before any workflow code runs, including jobs
@@ -521,8 +527,17 @@ async fn exercise(client: &reqwest::Client, address: &str, name: &str, image: &s
             assert_eq!(receipt["sequence"], cursor);
             if cursor == 1 {
                 assert_eq!(receipt, request(&ack).await);
-                live = request("observe").await["state"] == "running";
-                assert!(live, "expected output before exit");
+                let observed = request("observe").await;
+                live = observed["state"] == "running";
+                if !live {
+                    // A runtime exit under pressure must fail qualification, but
+                    // the allocation and temporary bridges still need an owner.
+                    eprintln!(
+                        "{name} premature exit target={id} state={} exec_exit={}",
+                        observed["state"], observed["exit_code"]
+                    );
+                    break;
+                }
             }
             if name == "cancel" && stdout.ends_with(b"child-started\n") {
                 assert_eq!(request("cancel").await["cancel_requested"], true);
@@ -660,6 +675,10 @@ async fn exercise(client: &reqwest::Client, address: &str, name: &str, image: &s
         "{name} retained its cgroup"
     );
     println!("{name} target={id} live_output={live} acknowledged={cursor} retired=true");
+    if cursor > 0 && !live {
+        return Err(allocation.host);
+    }
+    Ok(())
 }
 
 fn assert_absent(id: &str) {
@@ -704,9 +723,13 @@ async fn managed_runsc() {
         .build()
         .unwrap();
     for name in [
-        "workflow", "cancel", "timeout", "pressure", "tasks", "oom", "node", "broken", "overflow",
+        "workflow", "cancel", "timeout", "pressure", "oom", "node", "broken", "overflow", "tasks",
     ] {
-        exercise(&client, &address, name, &image, logs.path()).await;
+        if let Err(host) = exercise(&client, &address, name, &image, logs.path()).await {
+            shutdown(node, ShutdownMode::Handoff).await;
+            finish_test_host(&host).await;
+            panic!("{name}: expected output before exit");
+        }
     }
 
     // A lost output spool must leave the original target unknown. Resubmission
