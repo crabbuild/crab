@@ -122,8 +122,12 @@ impl Server {
             "test".into(),
         ));
         let local_staging = crate::local_disk::LocalStaging::for_test();
+        let iceberg = crate::iceberg::State::new(local_staging.test_cache_root());
         #[cfg(feature = "provider-cdn")]
-        let lfs_read_cache = lfs_read_cache(local_staging.test_cache_root(), 16 * 1024 * 1024);
+        let lfs_read_cache = lfs_read_cache(
+            local_staging.test_cache_root().join("lfs-read-cache"),
+            16 * 1024 * 1024,
+        );
         Self {
             download_url: None,
             repositories,
@@ -158,7 +162,7 @@ impl Server {
             receives: tokio_util::task::TaskTracker::new(),
             auth: None,
             s3: None,
-            iceberg: Default::default(),
+            iceberg,
             huggingface: None,
             package_storage,
             oci_token_key: *blake3::hash(b"crab/test-oci-token-key/v1").as_bytes(),

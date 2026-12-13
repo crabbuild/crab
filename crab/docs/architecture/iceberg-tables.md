@@ -709,8 +709,24 @@ supplies access to referenced tables.
   without downloading it. The cache key includes the transport identity,
   path and parser context. Missing versions, [S3 null versions](https://docs.aws.amazon.com/AmazonS3/latest/userguide/AddingObjectstoVersionSuspendedBuckets.html)
   and ambiguous routes require a fresh bounded GET. Membership is checked
-  separately for each snapshot. Whole-file reads also prove presence
-  and size. For 32 or more remaining objects a table-prefix listing checks
+  separately for each snapshot.
+- **Physical verification reuse.** The same index stores compressed row
+  IDs, update sequences and deletion masks for Parquet and Avro data.
+  On a hit, Crab confirms the current version and size of the data file
+  and any referenced Puffin file. A table walk shares that observation
+  across snapshots and vectors. On a miss, each ranged response on a
+  bound target must agree on the object size, version and ETag. A change
+  during the read rejects publication. Unversioned objects and mutable
+  null versions cannot populate a reusable summary. The physical key
+  includes the data declaration, partition, sequence and vector descriptor.
+  Equality files are re-read and the projected matches depend on a digest
+  of their typed keys, field IDs, schemas and partition specs. Position
+  files are also read directly. Neither file contents nor equality key
+  values are stored in the row summaries. Snapshot allocation bounds,
+  uniqueness, delete coverage and rewrite checks still run on hits.
+  Browser reads always project the bytes they return.
+- **Object inventory.** Whole-file reads and verified versioned reads
+  prove presence and size. For 32 or more remaining objects a table-prefix listing checks
   sizes and presence. Smaller inventories use at most 16 concurrent HEADs.
   Physical checks run on up to four files concurrently per table validation.
   Neither GC nor recovery relies on this local index.

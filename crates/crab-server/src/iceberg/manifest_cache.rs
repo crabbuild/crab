@@ -3,7 +3,10 @@
 
 use rusqlite::Connection;
 use serde::{Serialize, de::DeserializeOwned};
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 pub(super) fn key(bytes: &[u8], context: impl Serialize) -> serde_json::Result<[u8; 32]> {
     let mut digest = blake3::Hasher::new_derive_key("crab/iceberg/manifest-index/v6");
@@ -12,10 +15,10 @@ pub(super) fn key(bytes: &[u8], context: impl Serialize) -> serde_json::Result<[
     Ok(*digest.finalize().as_bytes())
 }
 
-// A single connection moves between blocking workers for a verification.
-// No transaction or lock spans a provider request.
-#[derive(Default)]
-pub(super) struct Index(Option<Connection>);
+// Concurrent projections share one connection. Only blocking workers
+// touch the mutex, and no lock or transaction spans a storage request.
+#[derive(Clone, Default)]
+pub(super) struct Index(Option<Arc<Mutex<Connection>>>);
 
 impl Index {
     pub(super) async fn open(path: Option<&Path>) -> Self {
@@ -26,22 +29,21 @@ impl Index {
             tokio::task::spawn_blocking(move || open(&path))
                 .await
                 .ok()
-                .flatten(),
+                .flatten()
+                .map(|db| Arc::new(Mutex::new(db))),
         )
     }
 
     pub(super) async fn run<T: Send + 'static>(
-        &mut self,
+        &self,
         work: impl FnOnce(Option<&mut Connection>) -> T + Send + 'static,
     ) -> Result<T, tokio::task::JoinError> {
-        let mut db = self.0.take();
-        let (db, result) = tokio::task::spawn_blocking(move || {
-            let result = work(db.as_mut());
-            (db, result)
+        let connection = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut db = connection.as_ref().and_then(|db| db.lock().ok());
+            work(db.as_deref_mut())
         })
-        .await?;
-        self.0 = db;
-        Ok(result)
+        .await
     }
 
     pub(super) fn enabled(&self) -> bool {

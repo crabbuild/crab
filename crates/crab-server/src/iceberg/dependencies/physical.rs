@@ -7,7 +7,6 @@ use apache_avro::{Schema, types::Value};
 use bytes::Bytes;
 use crab_metadata::iceberg_avro::{self, ParseResult};
 use crab_storage::Store;
-use object_store::path::Path;
 use parquet::{
     basic::{ConvertedType, Type},
     column::reader::ColumnReaderImpl,
@@ -19,7 +18,7 @@ use parquet::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{CatalogError, equality::Plan, invalid, lineage::Rows, load_error};
+use super::{CatalogError, equality::Plan, invalid, lineage::Rows, source::Source};
 
 const FILE_PATH: i32 = 2147483546;
 const POSITION: i32 = 2147483545;
@@ -62,32 +61,9 @@ struct Group {
     columns: [Option<Chunk>; 2],
 }
 
-pub(super) async fn read(
-    store: &Store,
-    path: &Path,
-    location: &str,
-    size: u64,
-    range: Range<u64>,
-) -> Result<Bytes, CatalogError> {
-    let len = range.end - range.start;
-    let bytes = if range == (0..size) {
-        store
-            .get_with_etag_bounded(path, size)
-            .await
-            .map(|(bytes, _)| bytes)
-    } else {
-        store.range_get(path, range).await
-    }
-    .map_err(|e| load_error(location, e))?;
-    if bytes.len() as u64 != len {
-        return Err(invalid(location, "Truncated Iceberg file"));
-    }
-    Ok(bytes)
-}
-
 pub(super) async fn verify(
     store: &Store,
-    path: &Path,
+    object: &Source,
     location: &str,
     claim: Claim,
     upper: i64,
@@ -100,7 +76,7 @@ pub(super) async fn verify(
         async move {
             match source {
                 Some(bytes) => Ok(bytes.slice(range.start as usize..range.end as usize)),
-                None => read(store, path, location, claim.size, range).await,
+                None => object.read(store, location, range).await,
             }
         }
     };
@@ -534,7 +510,7 @@ fn parquet_lineage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use object_store::memory::InMemory;
+    use object_store::{memory::InMemory, path::Path};
     use parquet::{file::writer::SerializedFileWriter, schema::parser::parse_message_type};
 
     #[tokio::test]
@@ -573,7 +549,7 @@ mod tests {
             };
             let result = verify(
                 &store,
-                &path,
+                &super::super::source::Source::new(&store, path.clone(), claim.size),
                 path.as_ref(),
                 claim,
                 upper,
@@ -634,7 +610,7 @@ mod tests {
         }));
         verify(
             &store,
-            &path,
+            &super::super::source::Source::new(&store, path.clone(), claim.size),
             path.as_ref(),
             claim,
             20_000,
@@ -685,7 +661,7 @@ mod tests {
             store.put(&path, bytes.into()).await.unwrap();
             let result = verify(
                 &store,
-                &path,
+                &super::super::source::Source::new(&store, path.clone(), claim.size),
                 path.as_ref(),
                 claim,
                 2,

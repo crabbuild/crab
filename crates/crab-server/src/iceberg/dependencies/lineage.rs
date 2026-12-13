@@ -1,21 +1,25 @@
 //! Resolve stored and inherited IDs with the delete mask of the owning snapshot.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use crab_metadata::iceberg_avro::ParseResult;
 use crab_storage::{Store, StoreLayout};
 use futures_util::{TryStreamExt, stream::FuturesUnordered};
 use roaring::RoaringTreemap;
+use serde::{Deserialize, Serialize};
+
+mod receipts;
+use receipts::{Receipt, bitmap};
 use uuid::Uuid;
 
 use super::{
     super::preview,
     CatalogError, MAX_AVRO_BYTES, Vector,
     deletes::{Delta, Positions},
-    equality, invalid, key, physical, puffin,
+    equality, invalid, key,
+    manifest_cache::{self, Index},
+    physical, puffin,
+    source::Source,
 };
 
 pub(super) struct File<'a> {
@@ -27,22 +31,31 @@ pub(super) struct File<'a> {
 
 // Store inherited IDs as positions because two branches can assign
 // different bases to the same pre-upgrade file.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Serialize, Deserialize)]
 struct Updated {
+    #[serde(with = "bitmap")]
     ids: RoaringTreemap,
+    #[serde(with = "bitmap")]
     positions: RoaringTreemap,
 }
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Serialize, Deserialize)]
 pub(super) struct Rows {
+    #[serde(skip)]
     pub(super) source: Option<bytes::Bytes>,
     // Keep actual deletes distinct from overrides. An explicit row ID
     // masks inheritance but cannot prove a previously deleted row is gone.
+    #[serde(with = "bitmap")]
     pub(super) deleted: Arc<RoaringTreemap>,
+    #[serde(skip)]
     pub(super) positions: Positions,
+    #[serde(skip)]
     pub(super) keys: equality::Keys,
+    #[serde(with = "bitmap")]
     pub(super) matches: Arc<RoaringTreemap>,
+    #[serde(with = "bitmap")]
     masked: RoaringTreemap,
+    #[serde(with = "bitmap")]
     stored: RoaringTreemap,
     updates: BTreeMap<u64, Updated>,
     maximum: Option<u64>,
@@ -169,7 +182,9 @@ pub(super) struct Verifier<'a> {
     schemas: &'a [serde_json::Value],
     specs: &'a [serde_json::Value],
     files: BTreeMap<String, Verified>,
-    whole_vectors: BTreeSet<String>,
+    sources: BTreeMap<String, Arc<Source>>,
+    cache: Index,
+    schema_key: Option<[u8; 32]>,
     weight: u64,
 }
 
@@ -182,10 +197,19 @@ struct Verified {
 }
 
 impl<'a> Verifier<'a> {
-    pub(super) fn new(schemas: &'a [serde_json::Value], specs: &'a [serde_json::Value]) -> Self {
+    pub(super) fn new(
+        schemas: &'a [serde_json::Value],
+        specs: &'a [serde_json::Value],
+        cache: Index,
+    ) -> Self {
         Self {
             schemas,
             specs,
+            schema_key: cache
+                .enabled()
+                .then(|| manifest_cache::key(&[], (schemas, specs)).ok())
+                .flatten(),
+            cache,
             ..Default::default()
         }
     }
@@ -193,16 +217,22 @@ impl<'a> Verifier<'a> {
     pub(super) fn preview(metadata: &'a super::TableMetadata) -> Self {
         Self {
             preview: true,
-            ..Self::new(&metadata.schemas, &metadata.partition_specs)
+            ..Self::new(
+                &metadata.schemas,
+                &metadata.partition_specs,
+                Index::default(),
+            )
         }
     }
 
-    pub(super) fn read_whole(&self, location: &str) -> bool {
-        self.whole_vectors.contains(location)
+    pub(super) fn size_checked(&self, location: &str) -> bool {
+        self.sources
+            .get(location)
+            .is_some_and(|s| s.version().is_some() || s.size <= physical::TAIL)
             || self
                 .files
                 .get(location)
-                .is_some_and(|file| file.claim.read_whole())
+                .is_some_and(|f| f.claim.read_whole())
     }
 
     pub(super) fn rows(&self, location: &str) -> Result<&Arc<Rows>, CatalogError> {
@@ -275,7 +305,7 @@ impl<'a> Verifier<'a> {
             let predicate = filter.signature();
             // File contents are immutable. Changing a retained file’s
             // declared scope could silently disable a previously valid delete.
-            let binding = super::manifest_cache::key(
+            let binding = manifest_cache::key(
                 &[],
                 (
                     &file.record.equality_ids,
@@ -322,6 +352,21 @@ impl<'a> Verifier<'a> {
             group.into_iter().map(move |item| (item, cell.clone()))
         });
         let mut reads = FuturesUnordered::new();
+        let store = layout.store();
+        let cache = &self.cache;
+        let schema_key = self.schema_key;
+        let mut source = |location: &str, size| -> Result<Arc<Source>, CatalogError> {
+            if let Some(prior) = self.sources.get(location) {
+                if prior.size != size {
+                    return Err(invalid(location, "Conflicting Iceberg object size"));
+                }
+                return Ok(prior.clone());
+            }
+            let path = key(repository, layout, root, location)?;
+            let object = Arc::new(Source::new(store, path, size));
+            self.sources.insert(location.to_owned(), object.clone());
+            Ok(object)
+        };
         loop {
             while reads.len() < 4 {
                 let Some(((location, filter, predicate, binding, read_data), cell)) = groups.next()
@@ -331,75 +376,88 @@ impl<'a> Verifier<'a> {
                 let file = live
                     .get(&location)
                     .ok_or_else(|| invalid(&location, "Missing Iceberg file declaration"))?;
+                let claim = file.claim;
+                let object = source(&location, claim.size)?;
+                let puffin = file
+                    .vector
+                    .as_ref()
+                    .map(|v| source(&v.location, v.file_size))
+                    .transpose()?;
                 reads.push(async move {
-                    let claim = file.claim;
                     let vector = file.vector.clone();
-                    let path = key(repository, layout, root, &location)?;
-                    let mut rows = Rows::default();
-                    if let Some(vector) = &vector {
-                        if vector.size() > MAX_AVRO_BYTES {
-                            return Err(invalid(
-                                &vector.location,
-                                "Deletion vector exceeds 32 MiB",
-                            ));
-                        }
-                        let puffin = cell
-                            .get_or_try_init(|| {
-                                puffin::File::load(repository, layout, root, vector)
+                    let receipt = Receipt {
+                        cache,
+                        location: &location,
+                        data: &object,
+                        vector: puffin.as_deref().zip(vector.as_ref()),
+                    };
+                    // Equality matches also depend on identity constants and
+                    // initial defaults resolved from this metadata version.
+                    let cache_key = if claim.content == 0 && read_data && schema_key.is_some() {
+                        let context = predicate.map(|hash| (schema_key, *hash.as_bytes()));
+                        receipt.key((claim, binding, context))
+                    } else {
+                        None
+                    };
+                    let hit = match cache_key {
+                        Some(key) => receipt.load(store, key, upper).await?,
+                        None => None,
+                    };
+                    let rows = if let Some(hit) = hit {
+                        hit
+                    } else {
+                        let mut rows = Rows::default();
+                        if let Some((source, vector)) = receipt.vector {
+                            if vector.size() > MAX_AVRO_BYTES {
+                                return Err(invalid(
+                                    &vector.location,
+                                    "Deletion vector exceeds 32 MiB",
+                                ));
+                            }
+                            let puffin = cell
+                                .get_or_try_init(|| puffin::File::load(store, source, vector))
+                                .await?;
+                            let bytes = puffin.read(store, source, &location, vector).await?;
+                            let cardinality = vector.cardinality;
+                            rows.deleted = tokio::task::spawn_blocking(move || {
+                                let mut masks = Vec::new();
+                                preview::decode_vector(
+                                    &bytes,
+                                    cardinality,
+                                    claim.rows,
+                                    |high, bitmap| masks.push((high, bitmap)),
+                                )?;
+                                Some(Arc::new(RoaringTreemap::from_bitmaps(masks)))
                             })
-                            .await?;
-                        let bytes = puffin
-                            .read(repository, layout, root, &location, vector)
-                            .await?;
-                        let cardinality = vector.cardinality;
-                        rows.deleted = tokio::task::spawn_blocking(move || {
-                            let mut masks = Vec::new();
-                            preview::decode_vector(
-                                &bytes,
-                                cardinality,
-                                claim.rows,
-                                |high, bitmap| masks.push((high, bitmap)),
-                            )?;
-                            Some(Arc::new(RoaringTreemap::from_bitmaps(masks)))
-                        })
-                        .await
-                        .map_err(|_| {
-                            CatalogError::Internal("Deletion vector reader failed".into())
-                        })?
-                        .ok_or_else(|| {
-                            invalid(
-                                &vector.location,
-                                "Corrupt deletion vector or position outside the data file",
+                            .await
+                            .map_err(|_| {
+                                CatalogError::Internal("Deletion vector reader failed".into())
+                            })?
+                            .ok_or_else(|| {
+                                invalid(
+                                    &vector.location,
+                                    "Corrupt deletion vector or position outside the data file",
+                                )
+                            })?;
+                        }
+                        // Browser admission bounds the total before any data
+                        // reads. Match against exactly the bytes sent to DuckDB.
+                        if preview && claim.content == 0 {
+                            rows.source = Some(object.read(store, &location, 0..claim.size).await?);
+                        }
+                        if read_data && (rows.source.is_none() || deletes) {
+                            let projection = filter.plan(schemas, specs, file.record, &location)?;
+                            rows = physical::verify(
+                                store, &object, &location, claim, upper, rows, projection,
                             )
-                        })?;
-                    }
-                    // Browser admission bounds the total before any data
-                    // reads. Match against exactly the bytes sent to DuckDB.
-                    if preview && claim.content == 0 {
-                        rows.source = Some(
-                            physical::read(
-                                layout.store(),
-                                &path,
-                                &location,
-                                claim.size,
-                                0..claim.size,
-                            )
-                            .await?,
-                        );
-                    }
-                    if read_data && (rows.source.is_none() || deletes) {
-                        let projection = filter.plan(schemas, specs, file.record, &location)?;
-                        rows = physical::verify(
-                            layout.store(),
-                            &path,
-                            &location,
-                            claim,
-                            upper,
-                            rows,
-                            projection,
-                        )
-                        .await?;
-                    }
+                            .await?;
+                        }
+                        let rows = Arc::new(rows);
+                        if let Some(key) = cache_key {
+                            receipt.save(key, rows.clone()).await;
+                        }
+                        rows
+                    };
                     let weight = rows.weight();
                     Ok((
                         location,
@@ -407,7 +465,7 @@ impl<'a> Verifier<'a> {
                             binding,
                             predicate,
                             claim,
-                            result: Some((vector, Arc::new(rows))),
+                            result: Some((vector, rows)),
                             weight,
                         },
                     ))
@@ -416,11 +474,6 @@ impl<'a> Verifier<'a> {
             let Some((location, checked)) = reads.try_next().await? else {
                 break;
             };
-            if let Some((Some(vector), _)) = &checked.result
-                && vector.file_size <= physical::TAIL
-            {
-                self.whole_vectors.insert(vector.location.clone());
-            }
             self.weight += checked.weight;
             if let Some(previous) = self.files.insert(location, checked) {
                 self.weight -= previous.weight;
@@ -558,7 +611,7 @@ mod tests {
             Arc::make_mut(&mut rows.deleted).insert(position);
             let result = physical::verify(
                 &store,
-                &path,
+                &super::super::source::Source::new(&store, path.clone(), claim.size),
                 path.as_ref(),
                 claim,
                 8195,

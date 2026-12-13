@@ -26,7 +26,7 @@ pub(crate) use provider::{KEY_ONE, KEY_TWO, MetadataGate, Provider, start_provid
 
 pub(crate) const TEST_SCIM_TOKEN: &str = "crab-fixture-user-provisioning-token-only";
 
-pub(crate) fn rustfs_store(fixture: &str) -> Store {
+pub(crate) fn rustfs_bucket(fixture: &str) -> (Store, String) {
     let required = |name| std::env::var(name).unwrap_or_else(|_| panic!("missing {name}"));
     let endpoint = required("CRAB_HTTP_CELL_TEST_ENDPOINT");
     assert_eq!(Url::parse(&endpoint).unwrap().host_str(), Some("127.0.0.1"));
@@ -47,6 +47,11 @@ pub(crate) fn rustfs_store(fixture: &str) -> Store {
         required("CRAB_HTTP_CELL_TEST_PREFIX"),
         Uuid::now_v7()
     );
+    (store, prefix)
+}
+
+pub(crate) fn rustfs_store(fixture: &str) -> Store {
+    let (store, prefix) = rustfs_bucket(fixture);
     Store::new(Arc::new(object_store::prefix::PrefixStore::new(
         Arc::clone(store.inner()),
         prefix,

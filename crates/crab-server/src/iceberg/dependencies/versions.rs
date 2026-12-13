@@ -14,12 +14,55 @@ use super::{Index, Record, Store, indexed};
 
 // InMemory assigns an incrementing generation to each put but exposes
 // it only as an ETag. Model a provider that returns it on GET and HEAD.
-#[derive(Debug, Default)]
-struct Provider {
-    inner: InMemory,
+#[derive(Debug, PartialEq)]
+enum Mode {
+    All,
+    TableData,
+    NativeTableData,
+}
+
+#[derive(Debug)]
+pub(in crate::iceberg) struct Provider {
+    mode: Mode,
+    inner: Arc<dyn ObjectStore>,
     gets: AtomicUsize,
     heads: AtomicUsize,
     suspended: AtomicBool,
+}
+
+impl Default for Provider {
+    fn default() -> Self {
+        Self {
+            mode: Mode::All,
+            inner: Arc::new(InMemory::new()),
+            gets: AtomicUsize::new(0),
+            heads: AtomicUsize::new(0),
+            suspended: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Provider {
+    pub(in crate::iceberg) fn tables(origin: Option<&Store>) -> Self {
+        match origin {
+            Some(store) => Self {
+                mode: Mode::NativeTableData,
+                inner: store.inner().clone(),
+                ..Default::default()
+            },
+            None => Self {
+                mode: Mode::TableData,
+                ..Default::default()
+            },
+        }
+    }
+
+    pub(in crate::iceberg) fn take_requests(&self) -> (usize, usize) {
+        (
+            self.gets.swap(0, Ordering::Relaxed),
+            self.heads.swap(0, Ordering::Relaxed),
+        )
+    }
 }
 
 impl std::fmt::Display for Provider {
@@ -31,11 +74,24 @@ impl std::fmt::Display for Provider {
 #[async_trait::async_trait]
 impl ObjectStore for Provider {
     async fn get_opts(&self, path: &Path, opts: GetOptions) -> Result<GetResult> {
+        // Leave metadata CAS and all non-data traffic on the native fixture.
+        if self.mode != Mode::All
+            && !(path.as_ref().contains("/tables/") && path.as_ref().contains("/data/"))
+        {
+            return self.inner.get_opts(path, opts).await;
+        }
         let counter = if opts.head { &self.heads } else { &self.gets };
         counter.fetch_add(1, Ordering::Relaxed);
         let mut result = self.inner.get_opts(path, opts).await?;
+        // In provider qualification the wrapper only counts requests.
+        // Preserve the backend's own version, range metadata and payload.
+        if self.mode == Mode::NativeTableData {
+            return Ok(result);
+        }
         result.meta.version = if self.suspended.load(Ordering::Relaxed) {
             Some("null".into())
+        } else if self.mode == Mode::TableData {
+            result.meta.e_tag.clone()
         } else {
             result.meta.e_tag.take()
         };
@@ -76,13 +132,13 @@ async fn reopening_reuses_only_current_versions_on_the_same_target() {
     let store = Store::new(provider.clone()).with_target_identity([1; 32]);
     let path = Path::from("list.avro");
     let load = async |store: Store| {
-        let mut cache = Index::open(Some(&file)).await;
+        let cache = Index::open(Some(&file)).await;
         indexed(
             &store,
             path.clone(),
             path.as_ref(),
             Record::Manifest { preview: false },
-            &mut cache,
+            &cache,
         )
         .await
     };
@@ -128,4 +184,41 @@ async fn reopening_reuses_only_current_versions_on_the_same_target() {
     load(store.clone()).await.unwrap();
     provider.inner.put(&path, corrupt.into()).await.unwrap();
     assert!(load(store.clone()).await.is_err());
+}
+
+#[tokio::test]
+async fn conflicting_range_generations_and_suspended_versions_never_prove_reuse() {
+    use super::source::Source;
+    let provider = Arc::new(Provider::default());
+    let store = Store::new(provider.clone()).with_target_identity([1; 32]);
+    let path = Path::from("data.parquet");
+    let file = Source::new(&store, path.clone(), 8);
+    store
+        .put(&path, bytes::Bytes::from_static(b"abcdefgh"))
+        .await
+        .unwrap();
+    assert_eq!(
+        file.read(&store, path.as_ref(), 4..8).await.unwrap(),
+        b"efgh"[..]
+    );
+    let original = file.version().unwrap().to_owned();
+    provider
+        .inner
+        .put(&path, PutPayload::from_static(b"ABCDEFGH"))
+        .await
+        .unwrap();
+    assert!(file.read(&store, path.as_ref(), 0..4).await.is_err());
+    let next = Source::new(&store, path.clone(), 8);
+    assert!(
+        !next
+            .matches(&store, path.as_ref(), &original)
+            .await
+            .unwrap()
+    );
+    provider.suspended.store(true, Ordering::Relaxed);
+    let suspended = Source::new(&store, path.clone(), 8);
+    suspended.read(&store, path.as_ref(), 4..8).await.unwrap();
+    assert!(suspended.version().is_none());
+    let wrong_size = Source::new(&store, path.clone(), 9);
+    assert!(wrong_size.read(&store, path.as_ref(), 0..4).await.is_err());
 }

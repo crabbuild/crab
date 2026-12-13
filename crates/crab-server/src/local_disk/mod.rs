@@ -190,9 +190,9 @@ impl LocalStaging {
         staging
     }
 
-    #[cfg(all(test, feature = "provider-cdn"))]
-    pub(crate) fn test_cache_root(&self) -> PathBuf {
-        self.root.join("lfs-read-cache")
+    #[cfg(test)]
+    pub(crate) fn test_cache_root(&self) -> &Path {
+        &self.root
     }
 
     pub(crate) async fn create(

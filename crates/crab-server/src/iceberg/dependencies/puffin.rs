@@ -4,12 +4,11 @@ use std::{collections::BTreeMap, io::Read};
 
 use bytes::Bytes;
 use crab_metadata::iceberg_avro::ParseResult;
-use crab_storage::{Store, StoreLayout};
+use crab_storage::Store;
 use lz4_flex::frame::FrameDecoder;
 use serde::Deserialize;
-use uuid::Uuid;
 
-use super::{CatalogError, Vector, invalid, key, physical};
+use super::{CatalogError, Vector, invalid, physical, source::Source};
 
 const MAGIC: &[u8] = b"PFA1";
 const LIMIT: u64 = 4 << 20;
@@ -60,9 +59,8 @@ pub(super) struct File {
 
 impl File {
     pub(super) async fn load(
-        repository: Uuid,
-        layout: &StoreLayout<Store>,
-        root: &str,
+        store: &Store,
+        source: &Source,
         vector: &Vector,
     ) -> Result<Self, CatalogError> {
         let location = &vector.location;
@@ -71,8 +69,7 @@ impl File {
         if size < 20 {
             return Err(bad());
         }
-        let path = key(repository, layout, root, location)?;
-        let read = |range| physical::read(layout.store(), &path, location, size, range);
+        let read = |range| source.read(store, location, range);
         let start = size.saturating_sub(physical::TAIL);
         let tail = read(start..size).await?;
         let header = if start == 0 {
@@ -106,9 +103,8 @@ impl File {
 
     pub(super) async fn read(
         &self,
-        repository: Uuid,
-        layout: &StoreLayout<Store>,
-        root: &str,
+        store: &Store,
+        source: &Source,
         target: &str,
         vector: &Vector,
     ) -> Result<Bytes, CatalogError> {
@@ -140,7 +136,9 @@ impl File {
                 .tail
                 .slice((offset - self.start) as usize..(vector.range.end - self.start) as usize));
         }
-        vector.read(repository, layout, root).await
+        source
+            .read(store, &vector.location, vector.range.clone())
+            .await
     }
 }
 
@@ -196,9 +194,12 @@ impl Read for ExactFrame<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::key;
     use super::*;
+    use crab_storage::StoreLayout;
     use lz4_flex::frame::{FrameEncoder, FrameInfo};
     use std::io::Write;
+    use uuid::Uuid;
 
     #[test]
     fn compressed_footer_requires_exactly_one_complete_bounded_frame() {
@@ -268,10 +269,10 @@ mod tests {
                 cardinality: 2,
             };
             layout.store().put(&path, bytes.into()).await.unwrap();
-            let file = File::load(repository, &layout, &root, &v).await.unwrap();
-            let read = async |vector: &Vector| {
-                file.read(repository, &layout, &root, &target, vector).await
-            };
+            let source = Source::new(layout.store(), path, v.file_size);
+            let file = File::load(layout.store(), &source, &v).await.unwrap();
+            let read =
+                async |vector: &Vector| file.read(layout.store(), &source, &target, vector).await;
             assert_eq!(read(&v).await.unwrap(), b"read"[..]);
             v.cardinality = 1;
             assert!(read(&v).await.is_err());

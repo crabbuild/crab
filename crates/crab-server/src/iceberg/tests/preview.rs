@@ -105,6 +105,7 @@ async fn browser_rows_follow_the_pinned_manifest_and_refuse_delete_files() {
 }
 
 mod equality;
+mod index;
 mod positions;
 
 async fn preview_deletes(h: &Harness, session: &str, view: &Value) -> Vec<Vec<u32>> {

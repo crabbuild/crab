@@ -549,7 +549,7 @@ mod tests {
         store.put(&path, bytes.into()).await.unwrap();
         let rows = physical::verify(
             &store,
-            &path,
+            &super::super::source::Source::new(&store, path.clone(), claim.size),
             path.as_ref(),
             claim,
             0,

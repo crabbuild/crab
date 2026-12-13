@@ -3,6 +3,7 @@ mod equality;
 mod lineage;
 mod physical;
 mod puffin;
+mod source;
 
 use std::collections::BTreeMap;
 
@@ -185,9 +186,10 @@ pub(super) async fn verify(
     cache: Option<&std::path::Path>,
 ) -> Result<(), CatalogError> {
     let root = tree::table_location(repository, metadata.table_uuid);
-    let mut cache = Index::open(cache).await;
+    let cache = Index::open(cache).await;
     let mut index = BTreeMap::<String, VerifiedManifest>::new();
-    let mut verified = lineage::Verifier::new(&metadata.schemas, &metadata.partition_specs);
+    let mut verified =
+        lineage::Verifier::new(&metadata.schemas, &metadata.partition_specs, cache.clone());
     let mut remaining = MAX_REFERENCES;
     let mut files = Files::new();
     let vectors = metadata.format_version == 3;
@@ -214,7 +216,7 @@ pub(super) async fn verify(
             key(repository, layout, &root, location)?,
             location,
             Record::Manifest { preview: false },
-            &mut cache,
+            &cache,
         )
         .await?
         .manifests;
@@ -246,7 +248,7 @@ pub(super) async fn verify(
                     manifest: descriptor,
                     preview: false,
                 },
-                &mut cache,
+                &cache,
             )
             .await?;
             // A cached manifest can be reused under different table metadata.
@@ -320,9 +322,9 @@ pub(super) async fn verify(
         insert(&mut files, path.to_owned(), size)?;
     }
 
-    // A complete bounded GET proves the size as well as the contents.
-    // Retain the independent inventory check for partial reads.
-    files.retain(|location, _| !verified.read_whole(location));
+    // Full reads and version-bound range responses prove the object size.
+    // Keep the independent inventory check for other partial reads.
+    files.retain(|location, _| !verified.size_checked(location));
     inventory(repository, layout, metadata, &root, files).await
 }
 
@@ -481,27 +483,6 @@ pub(super) struct Vector {
 impl Vector {
     pub(super) fn size(&self) -> u64 {
         self.range.end - self.range.start
-    }
-
-    pub(super) async fn read(
-        &self,
-        repository: Uuid,
-        layout: &StoreLayout<Store>,
-        root: &str,
-    ) -> Result<Bytes, CatalogError> {
-        let path = key(repository, layout, root, &self.location)?;
-        let bytes = layout
-            .store()
-            .range_get(&path, self.range.clone())
-            .await
-            .map_err(|error| load_error(&self.location, error))?;
-        if bytes.len() as u64 != self.size() {
-            return Err(invalid(
-                &self.location,
-                "Incomplete Iceberg deletion vector range",
-            ));
-        }
-        Ok(bytes)
     }
 }
 
@@ -720,7 +701,7 @@ enum Record {
 }
 
 async fn records(bytes: Bytes, record: Record) -> Result<References, CatalogError> {
-    parse(bytes, record, &mut Index::default(), None).await
+    parse(bytes, record, &Index::default(), None).await
 }
 
 #[derive(Serialize, Deserialize)]
@@ -735,7 +716,7 @@ async fn indexed(
     path: object_store::path::Path,
     location: &str,
     record: Record,
-    cache: &mut Index,
+    cache: &Index,
 ) -> Result<References, CatalogError> {
     let expected = match record {
         Record::Manifest { .. } => None,
@@ -774,17 +755,14 @@ async fn indexed(
             "Object size differs from Iceberg metadata",
         ));
     }
-    // S3 uses a mutable "null" version when versioning is suspended.
-    let version = identity
-        .version
-        .filter(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("null"));
+    let version = identity.version.filter(|v| source::immutable(v));
     parse(bytes, record, cache, source.zip(version)).await
 }
 
 async fn parse(
     bytes: Bytes,
     record: Record,
-    cache: &mut Index,
+    cache: &Index,
     versioned: Option<([u8; 32], String)>,
 ) -> Result<References, CatalogError> {
     cache
@@ -1139,7 +1117,7 @@ fn deletion_vector(fields: &BTreeMap<String, Value>) -> ParseResult<(&str, std::
 }
 
 #[cfg(test)]
-mod versions;
+pub(super) mod versions;
 
 #[cfg(test)]
 mod tests {

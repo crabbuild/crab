@@ -75,7 +75,7 @@ fn nested_data() -> Vec<u8> {
     writer.into_inner().unwrap()
 }
 
-fn nested_keys() -> Vec<u8> {
+fn nested_keys_for(region: &str) -> Vec<u8> {
     let schema = Schema::parse_str(
         r#"{"type":"record","name":"keys","fields":[
         {"name":"geo","type":"string","field-id":4},
@@ -95,7 +95,7 @@ fn nested_keys() -> Vec<u8> {
         };
         writer
             .append(Value::Record(vec![
-                ("geo".into(), Value::String("west".into())),
+                ("geo".into(), Value::String(region.into())),
                 ("p".into(), parent),
                 ("num".into(), Value::Int(id)),
             ]))
@@ -120,7 +120,7 @@ async fn composite_keys_project_across_formats_and_respect_scope_and_sequence() 
         (path, len)
     };
     let (data_path, data_size) = put("d.parquet", nested_data()).await;
-    let (keys_path, keys_size) = put("k.avro", nested_keys()).await;
+    let (keys_path, keys_size) = put("k.avro", nested_keys_for("west")).await;
     let partition = |spec_id, value: Option<i32>| Partition {
         spec_id,
         values: value
@@ -187,7 +187,7 @@ async fn composite_keys_project_across_formats_and_respect_scope_and_sequence() 
                 },
             ),
         ]);
-        let mut verifier = Verifier::new(&schemas, &[]);
+        let mut verifier = Verifier::new(&schemas, &[], Default::default());
         verifier
             .check(repo, &layout, &root, &live, 8)
             .await
@@ -222,4 +222,125 @@ fn missing_identity_column_uses_partition_before_default_and_rejects_conflicts()
         field.absent(false).unwrap(),
         Cell::Binary(bytes::Bytes::from_static(b"east"))
     );
+}
+
+#[tokio::test]
+async fn cached_matches_follow_replaced_delete_keys_and_schema_defaults() {
+    use super::super::{manifest_cache, versions::Provider};
+    use object_store::ObjectStoreExt;
+    let repo = Uuid::new_v4();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("index");
+    let provider = Arc::new(Provider::default());
+    let store = Store::new(provider.clone()).with_target_identity([1; 32]);
+    let layout = StoreLayout::new(store, "tables".into());
+    let root = tree::table_location(repo, Uuid::new_v4());
+    let data_path = format!("{root}/data/d.parquet");
+    let keys_path = format!("{root}/data/k.avro");
+    let bytes = nested_data();
+    let size = bytes.len() as u64;
+    let put = async |path: &str, bytes: Vec<u8>| {
+        layout
+            .store()
+            .put(&key(repo, &layout, &root, path).unwrap(), bytes.into())
+            .await
+            .unwrap();
+    };
+    put(&data_path, bytes).await;
+    let keys = nested_keys_for("west");
+    let data = DataFile {
+        target: None,
+        rows: 8,
+        size,
+        start: Start::Inherited(0),
+        partition: Partition {
+            spec_id: 0,
+            values: BTreeMap::new(),
+        },
+        sequence: 1,
+        equality_ids: vec![],
+    };
+    let deletes = DataFile {
+        target: None,
+        rows: 2,
+        size: keys.len() as u64,
+        start: Start::Inherited(0),
+        partition: Partition {
+            spec_id: 0,
+            values: BTreeMap::new(),
+        },
+        sequence: 2,
+        equality_ids: vec![1, 3, 4],
+    };
+    let live = BTreeMap::from([
+        (
+            data_path.clone(),
+            File {
+                record: &data,
+                first: Some(0),
+                vector: None,
+                claim: Claim {
+                    format: Format::Parquet,
+                    rows: 8,
+                    size,
+                    file_sequence: 1,
+                    content: 0,
+                },
+            },
+        ),
+        (
+            keys_path.clone(),
+            File {
+                record: &deletes,
+                first: None,
+                vector: None,
+                claim: Claim {
+                    format: Format::Avro,
+                    rows: 2,
+                    size: deletes.size,
+                    file_sequence: 2,
+                    content: 2,
+                },
+            },
+        ),
+    ]);
+    let check = async |default: &str| {
+        let mut schemas = [schema()];
+        schemas[0]["fields"][2]["initial-default"] = json!(default);
+        let mut verifier = Verifier::new(
+            &schemas,
+            &[],
+            manifest_cache::Index::open(Some(&cache)).await,
+        );
+        verifier
+            .check(repo, &layout, &root, &live, 8)
+            .await
+            .unwrap();
+        verifier
+            .rows(&data_path)
+            .unwrap()
+            .matches
+            .iter()
+            .collect::<Vec<_>>()
+    };
+    put(&keys_path, keys).await;
+    assert_eq!(check("west").await, [0, 3, 4, 7]);
+    assert_eq!(provider.take_requests(), (2, 0));
+    assert_eq!(check("west").await, [0, 3, 4, 7]);
+    assert_eq!(provider.take_requests(), (1, 1));
+    assert!(check("east").await.is_empty());
+    let replacement = nested_keys_for("east");
+    assert_eq!(replacement.len() as u64, deletes.size);
+    // Replace the generation below the create-only table API.
+    layout
+        .store()
+        .inner()
+        .put(
+            &key(repo, &layout, &root, &keys_path).unwrap(),
+            replacement.into(),
+        )
+        .await
+        .unwrap();
+    assert!(check("west").await.is_empty());
+    assert_eq!(check("east").await, [0, 3, 4, 7]);
 }

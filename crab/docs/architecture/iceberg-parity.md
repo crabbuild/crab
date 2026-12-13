@@ -41,6 +41,14 @@ nothing about reading the corresponding data files.
   that resurrect a deleted ID or swap two last update sequences must leave
   the Git head unchanged. The Spark gate also
   verifies a newer insert with a previously deleted key and a sorted rewrite.
+- **Reopen the dependency index.** Run
+  `iceberg::tests::preview::index::publication_rechecks_both_objects_before_reusing_a_projection`.
+  The same HTTP test runs as
+  `iceberg::tests::preview::index::versioned_rustfs_rechecks_both_objects_before_reusing_a_projection`
+  against a separate versioned RustFS bucket in Architecture Gates. Check that an
+  unchanged data file and vector need two HEADs and zero body reads on the
+  next commit. Replace either file at the same length and check rejection,
+  restore the files, verify the preview mask and remove the vector.
 - **Exercise the browser.** Run `npm run test:browser -- iceberg-tables.e2e.ts`
   from `packages/ui`. The fixtures use real Parquet and DuckDB-WASM with mocked
   HTTP responses. Check the full-width snapshot ID, deleted rows, missing
@@ -89,14 +97,17 @@ record the revision, actual engine versions, provider and skipped cases.
    Git push and PR merge as well as REST. Check prior rows and Git heads.
 2. **Scale to long histories.** A persistent, disposable per-server index
    reuses parsed summaries across commits. Bound, immutable provider versions
-   can replace a manifest GET with a HEAD. Other sources need fresh bytes.
-   Larger inventories use streaming LIST for partial reads. The
+   can replace reads of manifests, lists, data files and Puffin vectors
+   with HEADs. The [physical reader](../../../crates/crab-server/src/iceberg/dependencies/source.rs)
+   checks response identity across ranges. Other sources need fresh bytes.
+   Larger inventories use streaming LIST for remaining partial reads. The
    server bounds distinct manifests, live file references and retained v3
    data and vector entries at 100,000 each. Measure GET, HEAD and LIST
    counts for sparse updates, restored tables and long histories. Compare
    indexed results with a full walk after GC, replacement and crash recovery.
-   Extend version-bound reuse to physical files and vectors only with proof
-   that all ranges come from the same immutable object generation.
+   Exercise mixed versions, null versions, routing changes, shared vectors
+   and eviction against each deployment. Measure repeated position and
+   equality delete projections and SQLite contention during publication.
 3. **Prove recovery and retention together.** Reuse the
    [two-replica fixture](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs).
    It covers owner loss around publication, branch review, pinned reads and

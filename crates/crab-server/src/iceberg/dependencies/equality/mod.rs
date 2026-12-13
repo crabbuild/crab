@@ -44,6 +44,7 @@ pub(super) fn ids(content: i32, value: Option<&Value>) -> ParseResult<Vec<i32>> 
 #[derive(Default, Debug)]
 pub(super) struct Keys {
     values: BTreeSet<Arc<[Cell]>>,
+    digest: Option<Box<blake3::Hasher>>,
     pub(super) weight: u64,
 }
 
@@ -95,13 +96,23 @@ impl Index {
                 .digest
                 .update(&(path.len() as u64).to_le_bytes())
                 .update(path.as_bytes())
-                .update(&record.sequence.to_le_bytes());
+                .update(&record.sequence.to_le_bytes())
+                .update(&(record.equality_ids.len() as u64).to_le_bytes());
+            for id in &record.equality_ids {
+                scope.digest.update(&id.to_le_bytes());
+            }
+            let keys = &verified.rows(path)?.keys;
+            let digest = keys
+                .digest
+                .as_ref()
+                .ok_or_else(|| invalid(path, "Missing verified equality keys"))?;
+            scope.digest.update(digest.finalize().as_bytes());
             scope.latest = scope.latest.max(record.sequence);
             let group = scope.groups.entry(record.equality_ids.clone()).or_default();
             let group = Arc::get_mut(group)
                 .ok_or_else(|| CatalogError::Internal("Equality group in use".into()))?;
             group.latest = group.latest.max(record.sequence);
-            for key in &verified.rows(path)?.keys.values {
+            for key in &keys.values {
                 let seq = group.keys.entry(key.clone()).or_default();
                 *seq = (*seq).max(record.sequence);
             }
@@ -232,6 +243,20 @@ impl Plan {
                 rows.keys.weight += 96 + tuple.iter().map(Cell::weight).sum::<u64>();
                 if rows.keys.weight > LIMIT {
                     return Err("Iceberg equality key budget exceeded".into());
+                }
+                // A restore can replace a delete file under the same path.
+                // Bind cached matches to the typed tuples actually decoded.
+                let hash = rows.keys.digest.get_or_insert_with(Default::default);
+                for value in tuple {
+                    match value {
+                        Cell::Null => hash.update(&[0]),
+                        Cell::Boolean(v) => hash.update(&[1, u8::from(*v)]),
+                        Cell::Number(n) => hash.update(&[2]).update(&n.to_le_bytes()),
+                        Cell::Binary(b) => hash
+                            .update(&[3])
+                            .update(&(b.len() as u64).to_le_bytes())
+                            .update(b),
+                    };
                 }
                 rows.keys.values.insert(Arc::from(tuple));
             }
