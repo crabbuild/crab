@@ -37,9 +37,13 @@ string or null. Read the Arrow schema before decoding numeric results.
   masks. SQL retains the view throughout execution because the worker can
   request more groups. Losing the pin cancels the query and discards output.
 - The [Repository Cell](../../../crates/crab-server/src/cells/repository/iceberg_query.rs)
-  serializes one attempt per repository. It records a digest of the actor,
-  repository placement, ownership and request, then binds the selected commit
-  before the first table lookup. The ledger holds at most 128 bindings. The
+  serializes one attempt per repository. The server captures a candidate Git
+  view first. One claim transaction records the actor, placement, ownership
+  and request digest together with the commit before any table lookup.
+  A fresh query uses two ledger mutations including release, down from three.
+  An existing binding wins even when the branch moved or disappeared. The
+  server closes a displaced view and reopens the bound commit under the
+  same deadline. The ledger holds at most 128 bindings. The
   retry window ends 15 minutes after UUIDv7 issuance. Clock skew into the
   future is limited to 30 seconds. A lost attempt expires after 90 seconds.
   A retry after binding reopens the original commit or fails if unavailable.
@@ -56,8 +60,11 @@ string or null. Read the Arrow schema before decoding numeric results.
   inner joins, grouping, count, sum, min, max, ordering and limit. No table functions,
   external scans, writes or scalar subqueries. It applies delete masks
   before SQL. It binds flat columns by Parquet field ID, preserves stored
-  nulls and supplies initial defaults for absent fields. Integer sums use
-  decimal accumulators. Decimal sums accept up to 28 input digits.
+  nulls and supplies initial defaults for absent fields. Ungrouped integer
+  [sums](../../../crates/crab-server/src/bin/crab-iceberg-query/sum.rs) reduce
+  typed Arrow buffers into 128-bit totals without a decimal array per batch.
+  Empty and all-null inputs return null. Grouped and distinct sums keep
+  DataFusion's widened decimal path. Decimal sums accept up to 28 input digits.
 - Each input can span more than 16 MiB of data. Admission now charges
   [selected ranges](#range-planning) and rows. DataFusion receives a
   128 MiB operator pool with spill disabled. The Unix CPU limit is 15 seconds.
@@ -69,10 +76,11 @@ string or null. Read the Arrow schema before decoding numeric results.
 ### Range planning
 
 One isolated process handles planning and execution for each statement.
-Process startup overlaps the Cell binding and table lookups. Only after
+Process startup overlaps table lookups after the Cell claim. Only after
 authorization does the server send the SQL and pinned schemas. The process
 reuses its DataFusion session and can reuse the validated logical plan
-when the projected schemas are unchanged. No state crosses requests.
+when the projected schemas are unchanged and no runtime key needs binding.
+No worker state crosses requests.
 
 The [worker planner](../../../crates/crab-server/src/bin/crab-iceberg-query/planner.rs)
 collects columns needed to resolve the original statement and filters
@@ -84,15 +92,29 @@ DataFusion evaluates the complete original SQL over the selected rows.
 
 The [server planner](../../../crates/crab-server/src/iceberg/dependencies/scan/mod.rs)
 checks all manifest locations, specs and sequences before selecting reads.
-For data-only snapshots it compares identity partition summaries in historical
-spec order before fetching manifests. With delete manifests it reads the
-complete set to validate vector targets. Both paths filter identity partition
-tuples before opening files and use exact Parquet statistics for row groups.
+It compares data and delete manifest summaries in historical partition
+spec order. A surviving v3 delete manifest keeps every data manifest in
+the same spec for vector target validation. Unpartitioned equality deletes
+remain global. Crab then filters identity partition tuples before opening
+files and uses exact Parquet statistics for row groups.
 [Inclusive tests](../../../crates/crab-server/src/iceberg/dependencies/scan/predicates.rs)
 cover integers, strings, booleans, nulls, ranges and same-column equality
 lists. Unknown bounds, unsupported transforms and mixed disjunctions retain
 candidates. This assumes valid writer declarations. A query cannot detect
 incorrect partition tuples or statistics in objects it skips.
+
+The server reads each manifest list fresh. Selected manifests reuse the
+[disposable SQLite index](../../../crates/crab-server/src/iceberg/manifest_cache.rs)
+shared with publication, with scan-specific parsing keys. A fresh HEAD must
+confirm the same transport, immutable version and size to avoid the GET.
+Without a stable generation, Crab downloads the bytes and can reuse parsing by
+content hash. Cache loss leaves scan limits, partition and sequence checks intact.
+
+For an inner equijoin on one direct integer key per distinct binding, the
+worker computes live minimum and maximum keys after deletes. Only exhaustion
+publishes the range to the other cursor. A probe that has already started
+cannot use it. Residual filters can make this range wider than required.
+A shared alias, transformed key or LIMIT disables this optimization.
 
 Crab reads the Parquet header, footer and selected column chunks under a
 single observed generation or ETag per object. It reuses chunks already
@@ -108,6 +130,13 @@ group-relative delete positions. The [sparse reader](../../../crates/crab-server
 reuses the parsed footer for later groups in that file. A count without data
 columns still applies deletes. A limit can stop later reads after DataFusion
 has applied deletes and filters. Sorting may still require the entire scan.
+
+The server overlaps up to four column range reads in projection order.
+A cursor schedules up to four groups from one file, capped at 2 MiB of
+framed data or a single larger demand group within the transfer budget.
+During assembly, fetched chunks and output frames can coexist. The window
+limit excludes decoder buffers, the footer probe and storage client overhead.
+LIMIT disables group read-ahead. Cancellation drops queued reads with the request.
 
 A cursor decodes batches of up to 8,192 rows. Identical physical and logical
 types reuse the Arrow array. Each side of a self-join gets its own cursor.
@@ -125,8 +154,12 @@ join bound limits the maximum cardinality for decimal sums. Deletes have
 a separate 100,000-row limit. A statement exceeding a budget fails in full.
 
 Each input in `X-Crab-Table-Inputs` includes a `scan` object. `manifests`
-counts descriptors and `selected_manifests` counts fetched manifests.
-`manifest_bytes` includes the list and those manifests. `files` counts
+counts descriptors and `selected_manifests` counts manifests consulted.
+`manifest_bytes` includes the list and downloaded manifests. A verified
+`manifest_version_hits` entry skips the manifest body. `prefetched_groups`
+counts extra groups scheduled beyond demand and `peak_window_bytes`
+measures the largest scheduled payload. `runtime_filter` indicates that
+a completed join input supplied bounds before the first probe. `files` counts
 live data files in those manifests before partition pruning. `groups` counts
 row groups in files whose footers were inspected. `selected_files`,
 `selected_groups` and `selected_rows` count physical work requested across
@@ -184,7 +217,9 @@ worker stopped after the first group. Capturing all labels would exceed
 the 32 MiB transfer budget. For 1,000 of these limited queries budget
 6,000 data and delete GETs and about 1.22 GB, plus 3,000 metadata GETs
 and about 21 MB for the manifest lists and manifests. The full ID scan
-sent 38 group frames with a largest payload of 94,863 bytes.
+sent 38 group frames with a largest payload of 94,863 bytes. Read-ahead
+covered 28 groups in ten windows. The largest window used 121,311 framed
+bytes. The limited query prefetched zero extra groups.
 
 The join bound the same large file to two independent aliases. It returned
 499 matches, skipping 37 groups per side. Relative to two projected ID scans
@@ -195,24 +230,38 @@ Using one shared alias for that self-join disabled range inference and
 scanned all 38 groups twice, with 83 data and delete reads totaling 830,047
 bytes. Both forms returned identical counts and sums.
 
+A separate 500-key build input needed one 1,226-byte GET. With no SQL range
+predicate the runtime bounds reduced the probe from 38 groups and 42 reads
+to one group and five reads (95,322 bytes). The probe still applied the
+deletion vector before joining. The final result matched Spark.
+
 On a separate four-manifest table, `dept IS NULL` with a string equality
 opened one manifest plus the list (about 13 KiB total) and read one small
 data file. A disjoint range retained the all-null manifest with missing
 bounds, then skipped all data reads. An IN list with a boolean and a null
-test opened three manifests and read two files.
+test opened three manifests and read two files. After a delete in department
+1, department 3 opened two of five manifests and read one data file. Department
+1 retained all five manifests to validate the vector target, then read one
+data file and its vector. With a cold index, the disjoint query saved three
+GETs and 24,593 manifest bytes per execution.
 
 The data and delete stage issues no HEAD,
 LIST, PUT or DELETE operations, persists no additional objects and does no
 idle polling. A two-input query pays for each scan separately. Budget one GET per
-manifest list and per selected manifest. The estimates exclude Git resolution,
+manifest list and per selected manifest on a cold index. On a versioned
+hit substitute one HEAD per manifest. A stale version can cost both HEAD
+and GET. For 1,000 queries with 1,024 selected manifests each, budget
+1,025,000 cold metadata GETs or 1,000 list GETs and 1,024,000 HEADs
+on fully warm versioned storage. The estimates exclude Git resolution,
 retention claims, Cell commands and result delivery. Price requests
 and transfer at the deployment's provider and region rates.
 
 #### Local latency comparison
 
-Two fresh runs each used one warm-up and three timed executions per engine
+Each run used one warm-up and three timed executions per engine
 per workload, alternating engine order and checking the returned values
-each time. These are median milliseconds per run on a shared development
+each time. Timed requests reuse the warm-up request ID and recompute
+against its pinned Git commit. These are median milliseconds per run on a shared development
 machine with concurrent builds. Crab includes HTTP, process startup and
 Arrow decoding on a debug build. Spark includes SQL planning and collection
 in the existing local JVM. These timings are diagnostic. The gate enforces
@@ -220,18 +269,15 @@ results and read budgets, with no latency threshold.
 
 | Workload | Crab run 1 | Spark run 1 | Crab run 2 | Spark run 2 |
 | --- | ---: | ---: | ---: | ---: |
-| Count and sum 250,000 IDs | 112.96 | 38.97 | 131.34 | 47.76 |
-| Two-input selective join with deletes | 97.56 | 202.22 | 94.99 | 210.13 |
+| Count and sum 250,000 IDs | 88.63 | 42.61 | 106.62 | 57.59 |
+| Two-input selective join with deletes | 94.49 | 284.06 | 126.99 | 389.59 |
 
-The join was faster in Crab in both runs. The aggregate remained slower.
-A separate process-level comparison used the previous two-worker build
-and the new single-worker build with identical local Parquet data. Across
-ten timed empty counts after warm-up, median planning and execution fell
-from 22.39 ms to 12.18 ms. Across seven alternating timed trials on
-250,000 uncompressed Int64 values, count and sum fell from 68.05 ms to
-55.81 ms and min and max from 44.64 ms to 32.44 ms. These measurements
-include IPC and exclude HTTP, Git, Cellar and storage. They do not isolate
-the effect of batch size from process startup.
+The aggregate still took longer through Crab HTTP. To measure the worker
+separately, seven paired trials after warm-up alternated the worker from
+`6b46e06c74e` with this build on identical uncompressed Parquet input.
+For 250,000 Int64 values, median count and sum went from 55.25 ms to
+31.71 ms. Min and max took 30.25 ms and 30.84 ms. This comparison includes
+startup, IPC and Arrow decoding and excludes HTTP, Git, Cellar and storage.
 
 ## Decision
 

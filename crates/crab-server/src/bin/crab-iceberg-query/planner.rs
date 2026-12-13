@@ -4,8 +4,9 @@ use super::{
     scan_plan::{Comparison, Literal, Predicate, ScanPlan},
 };
 use datafusion::{
+    arrow::datatypes::DataType,
     common::{
-        ScalarValue,
+        ExprSchema, ScalarValue,
         tree_node::{TreeNode, TreeNodeRecursion},
     },
     logical_expr::{Expr, LogicalPlan, Operator, utils::split_conjunction},
@@ -45,10 +46,38 @@ pub(super) fn plans(
         })
     })?;
     let join = uses.iter().sum::<usize>() > 1;
+    let limited = original.exists(|node| Ok(matches!(node, LogicalPlan::Limit(_))))?;
     for plan in &mut plans {
+        plan.prefetch = !limited;
         plan.join = join;
     }
     optimized.apply(|node| {
+        if let LogicalPlan::Join(join) = node
+            && !limited
+            && !shadows_input
+            && uses == [1, 1]
+            && let [(Expr::Column(left), Expr::Column(right))] = join.on.as_slice()
+            && let (Some(a), Some(b)) = (&left.relation, &right.relation)
+            && let (Some(i), Some(j)) = (index(a.table()), index(b.table()))
+            && i != j
+        {
+            // Restrict the probe only for direct, same-type integer keys.
+            // Aggregate or transformed keys do not describe source rows.
+            let direct = |node: &LogicalPlan| {
+                matches!(node, LogicalPlan::TableScan(_))
+                    || matches!(node, LogicalPlan::Filter(f) if matches!(f.input.as_ref(), LogicalPlan::TableScan(_)))
+            };
+            if direct(&join.left)
+                && direct(&join.right)
+                && let Ok(l) = join.left.schema().field_from_column(left)
+                && let Ok(r) = join.right.schema().field_from_column(right)
+                && l.data_type() == r.data_type()
+                && matches!(l.data_type(),DataType::Int32 | DataType::Int64)
+            {
+                plans[i].join_key = Some(left.name.clone());
+                plans[j].join_key = Some(right.name.clone());
+            }
+        }
         if let LogicalPlan::TableScan(scan) = node
             && let Some(i) = index(scan.table_name.table())
         {

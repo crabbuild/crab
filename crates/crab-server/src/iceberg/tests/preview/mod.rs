@@ -592,7 +592,10 @@ fn manifest_bytes(entries: &[(&str, i32, i32, i64)]) -> Vec<u8> {
     manifest_records(entries, 1)
 }
 
-fn manifest_records(entries: &[(&str, i32, i32, i64)], rows: i64) -> Vec<u8> {
+pub(in crate::iceberg) fn manifest_records(
+    entries: &[(&str, i32, i32, i64)],
+    rows: i64,
+) -> Vec<u8> {
     let schema = Schema::parse_str(
         r#"{
         "type":"record","name":"manifest_entry","fields":[

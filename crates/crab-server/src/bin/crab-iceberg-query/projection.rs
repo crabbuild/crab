@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU8, Ordering},
     },
 };
@@ -9,8 +9,8 @@ use std::{
 use bytes::Bytes;
 use datafusion::{
     arrow::{
-        array::BooleanArray,
-        compute::{CastOptions, cast_with_options, filter_record_batch},
+        array::{BooleanArray, Int32Array, Int64Array},
+        compute::{CastOptions, cast_with_options, filter_record_batch, max, min},
         datatypes::{DataType, Field, Schema, SchemaRef},
         record_batch::{RecordBatch, RecordBatchOptions},
     },
@@ -95,14 +95,18 @@ fn promotes(from: &DataType, to: &DataType) -> bool {
     }
 }
 
-// Self-joins need independent, forward-only cursors over one bound input.
+pub(super) type Bounds = Arc<[OnceLock<(i64, i64)>; 2]>;
+
 #[derive(Clone)]
 struct Partition {
     schema: SchemaRef,
     projection: Arc<Projection>,
     input: u8,
+    // Self-joins need independent forward-only cursors on the same input.
     cursors: Arc<AtomicU8>,
     fetch: Fetch,
+    bounds: Bounds,
+    join_key: Option<usize>,
 }
 
 impl std::fmt::Debug for Partition {
@@ -116,6 +120,7 @@ pub(super) fn table(
     plan: Option<&ScanPlan>,
     input: u8,
     fetch: Fetch,
+    bounds: Bounds,
 ) -> Result<StreamingTable> {
     let mut projection: Projection = serde_json::from_slice(bytes)?;
     if let Some(plan) = plan {
@@ -127,7 +132,13 @@ pub(super) fn table(
         .map(Column::field)
         .collect::<Result<Vec<_>>>()?;
     let schema = Arc::new(Schema::new(fields));
+    let join_key = plan
+        .and_then(|p| p.join_key.as_ref())
+        .map(|name| schema.index_of(name))
+        .transpose()?;
     let partition = Partition {
+        join_key,
+        bounds,
         schema: schema.clone(),
         projection: Arc::new(projection),
         input,
@@ -149,6 +160,7 @@ impl PartitionStream for Partition {
             file: ranges::File::default(),
             current: None,
             physical_rows: 0,
+            range: None,
         };
         let batches = std::iter::from_fn(move || {
             cursor
@@ -177,6 +189,7 @@ struct Cursor {
     file: ranges::File,
     current: Option<Group>,
     physical_rows: usize,
+    range: Option<(i64, i64)>,
 }
 
 impl Cursor {
@@ -228,8 +241,19 @@ impl Cursor {
                 if self.id > 1 {
                     return Err("too many scans".into());
                 }
-                let bytes = (self.partition.fetch)(self.partition.input | (self.id << 1))?;
+                let idx = usize::from(self.partition.input);
+                let bounds = if self.physical_rows == 0 && self.partition.join_key.is_some() {
+                    self.partition.bounds[1 - idx].get().copied()
+                } else {
+                    None
+                };
+                let bytes = (self.partition.fetch)(self.partition.input | (self.id << 1), bounds)?;
                 if bytes.is_empty() {
+                    // Only exhaustion makes a range complete. The scan sees a
+                    // superset of rows that can survive SQL residuals.
+                    if let Some(range) = self.range {
+                        let _ = self.partition.bounds[idx].set(range);
+                    }
                     return Ok(None);
                 }
                 self.current = Some(self.open(bytes)?);
@@ -291,6 +315,21 @@ impl Cursor {
             };
             if end > file.expected || live.get_array_memory_size() > 64 * 1024 * 1024 {
                 return Err("invalid or oversized Iceberg batch".into());
+            }
+            if let Some(index) = self.partition.join_key {
+                let column = live.column(index).as_any();
+                let bounds = if let Some(a) = column.downcast_ref::<Int64Array>() {
+                    min(a).zip(max(a))
+                } else if let Some(a) = column.downcast_ref::<Int32Array>() {
+                    min(a)
+                        .zip(max(a))
+                        .map(|(a, b)| (i64::from(a), i64::from(b)))
+                } else {
+                    return Err("invalid join key".into());
+                };
+                if let Some((lo, hi)) = bounds {
+                    self.range = Some(self.range.map_or((lo, hi), |(a, b)| (lo.min(a), hi.max(b))));
+                }
             }
             file.offset = end;
             return Ok(Some(live));

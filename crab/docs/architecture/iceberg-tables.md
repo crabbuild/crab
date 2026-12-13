@@ -156,6 +156,20 @@ operator's privileges and can change data. Never route untrusted browser SQL
 to this entry point. For large scans review Iceberg's
 [planning options](https://iceberg.apache.org/docs/latest/configuration/)
 and compare selected file counts with an unfiltered scan at the same snapshot.
+
+To schedule both data and delete manifest planning on a Spark cluster, pass
+`--conf spark.sql.iceberg.data-planning-mode=distributed` and
+`--conf spark.sql.iceberg.delete-planning-mode=distributed` to `spark-submit`
+before the job path. Iceberg 1.11.0 selects local planning for driver result
+limits below 256 MiB. Pin the input with `VERSION AS OF` for reproducible
+scans across branch updates. Spark owns task assignment and retries.
+
+Use the [native query fixture](iceberg-query.md#reproducing-the-integrated-check)
+on a fresh disposable server, replacing `native-query` with `distributed-query`.
+This starts two local executor JVMs with one core each and checks actual
+executor IDs in the scan stage. The fixture reads 16 partitions at the
+snapshot after a v3 delete and excludes an insert made after that snapshot.
+It exercises the operator path. The native DataFusion child runs on one server.
 The engine gate exercises a one-partition selection across 34 files, a
 delete-bearing rewrite with stable row identity and a nested decimal join.
 For spatial values the gate uses [Iceberg's Avro mapping](https://iceberg.apache.org/spec/#avro)

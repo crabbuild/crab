@@ -88,9 +88,13 @@ fn lost() -> CatalogError {
 
 impl<'a> Pinned<'a> {
     pub(super) async fn open(catalog: &'a Catalog) -> Result<Self, CatalogError> {
+        Self::at(catalog, &catalog.reference).await
+    }
+
+    pub(super) async fn at(catalog: &'a Catalog, reference: &str) -> Result<Self, CatalogError> {
         let repo = &catalog.repository;
         let server = &catalog.server;
-        let revision = Revision::parse(&catalog.reference).map_err(super::read_failure)?;
+        let revision = Revision::parse(reference).map_err(super::read_failure)?;
         let cancel = server.cancellation.child_token();
         // Both the claim and Git reader must derive from this exact view.
         // Reopening the branch after creating a claim could select a newer root.
@@ -190,6 +194,7 @@ impl<'a> Pinned<'a> {
                     snapshot,
                     &bound.schema,
                     plan,
+                    self.catalog.server.iceberg.cache.as_deref(),
                 )
                 .await?
             }

@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use super::{
     Catalog, CatalogError, Failure, Namespace, TableName,
-    scan_plan::{DONE, ScanPlan},
+    scan_plan::{BOUNDS, DONE, ScanPlan},
     snapshot::{InputScan, Pinned},
 };
 use crate::{
@@ -116,7 +116,7 @@ pub(super) async fn execute(
         .try_acquire_owned()
         .map_err(|_| busy())?;
     let bulk = read_admission::acquire_bulk(&server).map_err(|_| busy())?;
-    let mut catalog = Catalog {
+    let catalog = Catalog {
         server: Arc::clone(&server),
         repository,
         principal,
@@ -130,12 +130,44 @@ pub(super) async fn execute(
         .receives
         .spawn(async move {
             let _bulk = bulk;
-            match change(&catalog, lease, Action::Claim { digest }).await? {
-                Outcome::Claimed(Some(commit)) => catalog.reference = commit,
-                Outcome::Claimed(None) => (),
-                _ => return Err(busy()),
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+            let candidate = tokio::select! {
+                _ = cancel.cancelled() => return Err(busy()),
+                _ = tokio::time::sleep_until(deadline) => return Err(busy()),
+                opened = Pinned::open(&catalog) => opened,
+            };
+            // Resolve first so admission and commit binding share one Cell
+            // transaction. No table lookup can precede the winning binding.
+            let commit = candidate.as_ref().ok().map(Pinned::commit);
+            let claimed = change(&catalog, lease, Action::Claim { digest, commit }).await;
+            let bound = match claimed {
+                Ok(Outcome::Claimed(commit)) => commit,
+                other => {
+                    if let Ok(reader) = candidate {
+                        reader.finish(Ok(())).await?;
+                    }
+                    return Err(other.err().unwrap_or_else(busy));
+                }
+            };
+            let result = async {
+                let reader = match bound {
+                    Some(commit)
+                        if !candidate.as_ref().is_ok_and(|view| view.commit() == commit) =>
+                    {
+                        if let Ok(current) = candidate {
+                            current.finish(Ok(())).await?;
+                        }
+                        tokio::select! {
+                            _ = cancel.cancelled() => return Err(busy()),
+                            _ = tokio::time::sleep_until(deadline) => return Err(busy()),
+                            reader = Pinned::at(&catalog, &commit) => reader?,
+                        }
+                    }
+                    _ => candidate?,
+                };
+                run(&catalog, reader, &request, &tables, &cancel, deadline).await
             }
-            let result = run(&catalog, lease, &request, &tables, &cancel).await;
+            .await;
             let result = async {
                 if change(&catalog, lease, Action::Release).await? != Outcome::Accepted {
                     return Err(busy());
@@ -211,33 +243,20 @@ async fn change(
 
 async fn run(
     catalog: &Catalog,
-    lease: Attempt,
+    reader: Pinned<'_>,
     request: &Request,
     tables: &[(TableName, Option<i64>)],
     cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
 ) -> Result<(String, String, Vec<u8>), CatalogError> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-    let stop = async {
-        tokio::select! {
-            _ = cancel.cancelled() => (),
-            _ = tokio::time::sleep_until(deadline) => (),
-        }
-    };
-    tokio::pin!(stop);
-    let reader = tokio::select! {
-        _ = &mut stop => return Err(busy()),
-        reader = Pinned::open(catalog) => reader?,
-    };
     let commit = reader.commit();
     let result = tokio::select! {
         biased;
-        _ = &mut stop => Err(Failure::Catalog(busy())),
+        _ = cancel.cancelled() => Err(Failure::Catalog(busy())),
+        _ = tokio::time::sleep_until(deadline) => Err(Failure::Catalog(busy())),
         error = reader.expired() => Err(error.into()),
         result = async {
-            // Overlap process startup with binding, but send no table bytes
-            // until the lease, pinned metadata and access checks succeed.
             let mut worker = Worker::spawn()?;
-            change(catalog, lease, Action::Bind { commit: commit.clone() }).await?;
             let mut bindings = Vec::new();
             for (table, snapshot) in tables {
                 bindings.push(reader.bind(table, *snapshot).await?);
@@ -366,7 +385,15 @@ impl Worker {
                 break;
             }
             let input = inputs.get_mut(usize::from(request & 1)).ok_or_else(busy)?;
-            let bytes = input.scan.next(store, usize::from(request >> 1)).await?;
+            if request & BOUNDS != 0 {
+                let lower = self.stdout.read_i64_le().await.map_err(|_| busy())?;
+                let upper = self.stdout.read_i64_le().await.map_err(|_| busy())?;
+                input.scan.restrict(lower, upper)?;
+            }
+            let bytes = input
+                .scan
+                .next(store, usize::from((request & !BOUNDS) >> 1))
+                .await?;
             self.send(&bytes).await?;
         }
         let mut output = Vec::new();

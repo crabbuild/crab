@@ -17,8 +17,10 @@ pub(crate) struct Attempt {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Action {
-    Claim { digest: String },
-    Bind { commit: String },
+    Claim {
+        digest: String,
+        commit: Option<String>,
+    },
     Release,
 }
 
@@ -55,7 +57,7 @@ impl Ledger {
     fn apply(&mut self, now: i64, attempt: Attempt, action: Action) -> Outcome {
         let live = self.active.filter(|(_, until)| *until > now);
         let request = attempt.request;
-        if let Action::Claim { digest } = action {
+        if let Action::Claim { digest, commit } = action {
             // Time-bound IDs let us drop old bindings without letting a late
             // replay resolve the same branch again as a fresh request.
             let Some(timestamp) = request
@@ -73,41 +75,36 @@ impl Ledger {
                 return Outcome::Busy;
             }
             self.bindings.retain(|b| b.expires > now);
-            let commit = if let Some(binding) = self.bindings.iter().find(|b| b.request == request)
-            {
-                if binding.digest != digest {
-                    return Outcome::Conflict;
-                }
-                binding.commit.clone()
-            } else {
-                if self.bindings.len() >= CAPACITY {
-                    return Outcome::Busy;
-                }
-                self.bindings.push(Binding {
-                    request,
-                    digest,
-                    commit: None,
-                    expires: issued + RETRY_MS,
-                });
-                None
-            };
+            let commit =
+                if let Some(binding) = self.bindings.iter_mut().find(|b| b.request == request) {
+                    if binding.digest != digest {
+                        return Outcome::Conflict;
+                    }
+                    // A retry may observe a moved or missing branch. The first
+                    // successful resolution always wins, even after lease loss.
+                    if binding.commit.is_none() {
+                        binding.commit = commit;
+                    }
+                    binding.commit.clone()
+                } else {
+                    if self.bindings.len() >= CAPACITY {
+                        return Outcome::Busy;
+                    }
+                    self.bindings.push(Binding {
+                        request,
+                        digest,
+                        commit: commit.clone(),
+                        expires: issued + RETRY_MS,
+                    });
+                    commit
+                };
             self.active = Some((attempt, now + LEASE_MS));
             return Outcome::Claimed(commit);
         }
         if live.map(|(owner, _)| owner) != Some(attempt) {
             return Outcome::Expired;
         }
-        if let Action::Bind { commit } = action {
-            let Some(binding) = self.bindings.iter_mut().find(|b| b.request == request) else {
-                return Outcome::Expired;
-            };
-            if binding.commit.as_ref().is_some_and(|old| old != &commit) {
-                return Outcome::Conflict;
-            }
-            binding.commit = Some(commit);
-        } else {
-            self.active = None;
-        }
+        self.active = None;
         Outcome::Accepted
     }
 }
@@ -151,38 +148,46 @@ mod tests {
         };
         let now = (first.request.as_u128() >> 80) as i64;
         let mut state = Ledger::default();
-        let claim = || Action::Claim {
+        let claim = |commit: &str| Action::Claim {
             digest: "same".into(),
+            commit: Some(commit.into()),
         };
-        assert_eq!(state.apply(now, first, claim()), Outcome::Claimed(None));
         assert_eq!(
-            state.apply(now, first, Action::Bind { commit: "a".into() }),
-            Outcome::Accepted
+            state.apply(now, first, claim("a")),
+            Outcome::Claimed(Some("a".into()))
         );
-        assert_eq!(state.apply(now, next, claim()), Outcome::Busy);
+        assert_eq!(state.apply(now, next, claim("b")), Outcome::Busy);
         let later = now + LEASE_MS;
         assert_eq!(
-            state.apply(later, next, claim()),
+            state.apply(later, next, claim("b")),
             Outcome::Claimed(Some("a".into()))
         );
         assert_eq!(state.apply(later, first, Action::Release), Outcome::Expired);
-        assert_eq!(
-            state.apply(later, next, Action::Bind { commit: "b".into() }),
-            Outcome::Conflict
-        );
         assert_eq!(state.apply(later, next, Action::Release), Outcome::Accepted);
         assert_eq!(
             state.apply(
                 later,
                 first,
                 Action::Claim {
-                    digest: "changed".into()
+                    digest: "changed".into(),
+                    commit: None
                 }
             ),
             Outcome::Conflict
         );
         assert_eq!(
-            state.apply(now + RETRY_MS, first, claim()),
+            state.apply(
+                later,
+                first,
+                Action::Claim {
+                    digest: "same".into(),
+                    commit: None
+                }
+            ),
+            Outcome::Claimed(Some("a".into()))
+        );
+        assert_eq!(
+            state.apply(now + RETRY_MS, first, claim("a")),
             Outcome::Expired
         );
     }

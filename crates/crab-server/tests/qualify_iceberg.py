@@ -105,14 +105,14 @@ def large_objects(location):
     print("Two concurrent 512 MiB multipart objects and peer range scans passed", flush=True)
 
 
-def spark_gate(root, *, native_query=False):
+def spark_gate(root, *, native_query=False, distributed=False):
     from pyspark.sql import SparkSession
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
     import iceberg_jobs
 
     builder = (
-        SparkSession.builder.master("local[2]").appName("Crab Iceberg qualification")
+        SparkSession.builder.master("local-cluster[2,1,1024]" if distributed else "local[2]").appName("Crab Iceberg qualification")
         .config("spark.ui.enabled", "false")
         .config("spark.driver.host", "127.0.0.1")
         .config("spark.driver.bindAddress", "127.0.0.1")
@@ -124,9 +124,16 @@ def spark_gate(root, *, native_query=False):
         .config("spark.sql.catalog.source.type", "hadoop")
         .config("spark.sql.catalog.source.warehouse", str(root / "source"))
     )
+    if distributed:
+        builder = (builder.config("spark.executor.cores", "1")
+                   .config("spark.executor.memory", "768m")
+                   .config("spark.sql.iceberg.data-planning-mode", "distributed")
+                   .config("spark.sql.iceberg.delete-planning-mode", "distributed"))
     spark = iceberg_jobs.configure(builder, SERVER, WAREHOUSE + "dev", S3).getOrCreate()
     spark.sparkContext.setLogLevel("ERROR")
     try:
+        if distributed:
+            return spark_distributed_scan(spark)
         assert spark.sql("SELECT count(*) FROM crab.qualification.events").first()[0] == 4
         table = "crab.qualification.spark_rows"
         spark.sql(f"CREATE TABLE {table} USING iceberg TBLPROPERTIES "
@@ -177,6 +184,43 @@ def spark_gate(root, *, native_query=False):
     print("Spark staged create, all v2 DELETE types, time travel, evolution, MERGE and overwrite passed", flush=True)
 
 
+def spark_distributed_scan(spark):
+    """Schedule real scan tasks on two separate Spark executor JVMs."""
+    table = "crab.qualification.scheduled"
+    spark.sql(f"""CREATE TABLE {table} USING iceberg PARTITIONED BY (dept)
+        TBLPROPERTIES ('format-version'='3','write.delete.mode'='merge-on-read',
+                       'read.split.target-size'='4194304')
+        AS SELECT /*+ COALESCE(1) */ id, CAST(id % 16 AS INT) AS dept FROM range(160)""")
+    spark.sql(f"DELETE FROM {table} WHERE id < 16")
+    snapshot = catalog("dev").load_table("qualification.scheduled").current_snapshot().snapshot_id
+    spark.sql(f"INSERT INTO {table} VALUES (160, 0)")
+    frame = spark.sql(f"SELECT id FROM {table} VERSION AS OF {snapshot}")
+    # Materialize planning before tagging the scan. No exchanges or reductions
+    # can contribute a second executor to the final result stage.
+    partitions = frame._jdf.queryExecution().executedPlan().execute().getNumPartitions()
+    assert partitions == 16, partitions
+    context = spark.sparkContext
+    group = "pinned-scan"
+    context.setJobGroup(group, "Read pinned Iceberg splits")
+    rows = frame.collect()
+    assert sorted(row.id for row in rows) == list(range(16, 160))
+    tracker = context.statusTracker()
+    store = context._jsc.sc().statusStore()
+    for job in tracker.getJobIdsForGroup(group):
+        for stage in tracker.getJobInfo(job).stageIds:
+            info = tracker.getStageInfo(stage)
+            if info.numTasks != partitions:
+                continue
+            tasks = store.taskList(stage, info.currentAttemptId, partitions).iterator()
+            executors = set()
+            while tasks.hasNext():
+                executors.add(tasks.next().executorId())
+            assert len(executors) == 2 and "driver" not in executors, executors
+            print("Spark pinned scan", partitions, "tasks", len(executors), "executors", len(rows), "rows", flush=True)
+            return
+    raise AssertionError("Missing pinned scan stage")
+
+
 def compare_native_queries(spark):
     """Exercise the opt-in query worker on the authenticated demo server."""
     tables = catalog("dev")
@@ -201,13 +245,18 @@ def compare_native_queries(spark):
     spark.sql(f"""CREATE TABLE {batches} USING iceberg TBLPROPERTIES (
         'format-version'='3', 'write.parquet.compression-codec'='uncompressed')
         AS SELECT /*+ COALESCE(1) */ id FROM range(250000)""")
+    keys = "crab.qualification.v3_keys"
+    spark.sql(f"""CREATE TABLE {keys} USING iceberg TBLPROPERTIES ('format-version'='3')
+        AS SELECT /*+ COALESCE(1) */ id FROM range(40000,40500)""")
     manifests = "crab.qualification.v3_manifests"
     spark.sql(f"""CREATE TABLE {manifests} (id BIGINT, dept INT, tag STRING, active BOOLEAN)
         USING iceberg PARTITIONED BY (dept) TBLPROPERTIES (
-        'format-version'='3','commit.manifest-merge.enabled'='false')""")
+        'format-version'='3','write.delete.mode'='merge-on-read','commit.manifest-merge.enabled'='false')""")
     for i, dept in enumerate(("1", "2", "3", "NULL")):
         spark.sql(f"""INSERT INTO {manifests} VALUES
             ({i}, {dept}, 'keep', true), ({i+4}, {dept}, NULL, false)""")
+    before_delete = str(tables.load_table("qualification.v3_manifests").current_snapshot().snapshot_id)
+    spark.sql(f"DELETE FROM {manifests} WHERE dept=1 AND id=0")
     endpoint = f"{SERVER}/api/repos/team/private/tables"
     location = tables.load_table("qualification.events").location()
     repo = uuid.UUID(urlsplit(location).netloc.split("--")[0])
@@ -219,10 +268,13 @@ def compare_native_queries(spark):
     }
     commit = session.get(endpoint, params={"rev": "dev"}).json()["commit"]
 
-    def query(sql, *, metrics=None, scans=None, **sources):
+    def new_request_id():
         # Qualification uses Python 3.12, before uuid.uuid7 was added.
         bits = (time.time_ns() // 1_000_000) << 80 | 7 << 76 | 2 << 62
-        request_id = uuid.UUID(int=bits | (uuid.uuid4().int & ((1 << 62) - 1)))
+        return uuid.UUID(int=bits | (uuid.uuid4().int & ((1 << 62) - 1)))
+
+    def query(sql, *, metrics=None, scans=None, request_id=None, **sources):
+        request_id = request_id or new_request_id()
         inputs = [dict(alias=alias, namespace=["qualification"], table=name, snapshot=snapshot)
                   for alias, (name, snapshot) in sources.items()]
         response = session.post(f"{endpoint}/query", headers=headers, timeout=60, json={
@@ -264,11 +316,13 @@ def compare_native_queries(spark):
     ids = compare("SELECT count(*) AS n, sum(id) AS total FROM t")
     assert count["read_bytes"] < ids["read_bytes"] < 2 << 20, (count, ids)
     assert 0 < ids["peak_group_bytes"] < ids["read_bytes"] // 4, ids
+    assert ids["prefetched_groups"] > 0 and ids["peak_window_bytes"] <= 2 << 20, ids
     # One ordered physical file, with id=2 deleted in its first group.
     # Reading every label would exceed the transfer budget before LIMIT.
     limited = compare("SELECT id, label FROM t LIMIT 3")
     assert limited["selected_groups"] == 1 < limited["groups"], limited
     assert limited["reads"] <= 6 and limited["read_bytes"] < 2 << 20, limited
+    assert limited["prefetched_groups"] == 0, limited
     print("Native demand scan", limited, flush=True)
     stripe = compare("SELECT id, label FROM t WHERE id >= 40000 AND id < 40500 ORDER BY id")
     assert 0 < stripe["selected_groups"] < stripe["groups"] and stripe["read_bytes"] < 8 << 20, stripe
@@ -277,24 +331,35 @@ def compare_native_queries(spark):
     full = compare("SELECT id FROM t WHERE (id >= 40000 AND id < 40500) OR id = 40123 ORDER BY id")
     assert full["selected_groups"] == full["groups"] == stripe["groups"], full
     print("Native range scan", sizes[0][0], stripe, "count", count, "IDs", ids, flush=True)
-    for predicate, selected in (
-        ("dept IN (1, 3) AND active = true AND tag IS NOT NULL", 3),
-        ("dept IS NULL AND tag = 'keep'", 1),
-        ("dept BETWEEN 5 AND 7", 1),
+    for predicate, selected, snapshot in (
+        ("dept IN (1, 3) AND active = true AND tag IS NOT NULL", 3, before_delete),
+        ("dept IS NULL AND tag = 'keep'", 1, before_delete),
+        ("dept BETWEEN 5 AND 7", 1, before_delete),
+        ("dept=3 AND active=true", 2, None),
+        ("dept=1", 5, None),
     ):
+        version = f" VERSION AS OF {snapshot}" if snapshot else ""
         sql = f"SELECT id FROM t WHERE {predicate} ORDER BY id"
-        reference = spark.sql(sql.replace("FROM t", f"FROM {manifests}")).collect()
+        reference = spark.sql(sql.replace("FROM t", f"FROM {manifests}{version}")).collect()
         metrics = {}
-        actual = query(sql, metrics=metrics, t=("v3_manifests", None))
+        actual = query(sql, metrics=metrics, t=("v3_manifests", snapshot))
         assert actual == [row.asDict() for row in reference], predicate
         # Missing bounds on the all-null partition are inconclusive until
         # its file entries are loaded. The other summaries are conclusive.
-        assert metrics["manifests"] == 4 and metrics["selected_manifests"] == selected, metrics
+        assert metrics["manifests"] == (4 if snapshot else 5) and metrics["selected_manifests"] == selected, metrics
         assert metrics["selected_files"] == len(reference), metrics
-        assert metrics["reads"] == len(reference) and 0 < metrics["manifest_bytes"] < 32 << 10, metrics
+        if snapshot:
+            assert metrics["reads"] == len(reference) and 0 < metrics["manifest_bytes"] < 32 << 10, metrics
+        elif predicate == "dept=1":
+            assert metrics["reads"] > 1, metrics
+        else:
+            assert metrics["reads"] == 1, metrics
         print("Native manifest scan", predicate, metrics, flush=True)
 
     def benchmark(case, sql, reference, **sources):
+        # Repeat one pinned request. Replays execute the query and conserve
+        # the disposable repository's bounded retry ledger.
+        request_id = new_request_id()
         times = {"crab": [], "spark": []}
         for run in range(4):
             scans = []
@@ -302,7 +367,7 @@ def compare_native_queries(spark):
             for engine in (("crab", "spark") if run % 2 else ("spark", "crab")):
                 start = time.perf_counter_ns()
                 if engine == "crab":
-                    results[engine] = query(sql, scans=scans, **sources)
+                    results[engine] = query(sql, scans=scans, request_id=request_id, **sources)
                 else:
                     results[engine] = [row.asDict() for row in spark.sql(reference).collect()]
                 if run:
@@ -325,6 +390,16 @@ def compare_native_queries(spark):
         assert scan["selected_groups"] == stripe["selected_groups"] < scan["groups"], scan
         assert scan["reads"] <= 5 and scan["read_bytes"] < ids["read_bytes"], scan
         assert scan["selected_manifests"] == scan["manifests"] == 2, scan
+
+    dynamic = "SELECT count(*) AS n, sum(b.id) AS total FROM a JOIN b ON a.id=b.id"
+    dynamic_ref = dynamic.replace("FROM a JOIN b", f"FROM {keys} a JOIN {wide} b")
+    scans = []
+    actual = query(dynamic, scans=scans, a=("v3_keys", None), b=("v3_ranges", None))
+    assert actual == [row.asDict() for row in spark.sql(dynamic_ref).collect()]
+    probe = scans[1]
+    assert probe["runtime_filter"] and probe["selected_groups"] == stripe["selected_groups"], scans
+    assert probe["reads"] <= stripe["reads"] and probe["read_bytes"] < ids["read_bytes"], scans
+    print("Native runtime join", scans, flush=True)
 
     # A shared input needs independent cursors even when the optimizer
     # drives the right side first. Only distinct bindings infer ranges.
@@ -1075,7 +1150,7 @@ s3.aws-secret-key={SECRET}
 
 def main():
     phase = sys.argv[1]
-    if phase == "native-query":
+    if phase in ("native-query", "distributed-query"):
         # Only seed dev on the disposable demo server.
         settings = Path(os.environ["CRAB_ICEBERG_DEMO_DIR"]) / "server.env"
         demo = dict(line.split("=", 1) for line in settings.read_text().splitlines())
@@ -1087,7 +1162,7 @@ def main():
         tables.create_table("qualification.events", schema=SCHEMA).append(rows(0, 1, 2, 3))
         equality_fixture(tables)
         with tempfile.TemporaryDirectory(prefix="iceberg-query-") as directory:
-            spark_gate(Path(directory), native_query=True)
+            spark_gate(Path(directory), native_query=True, distributed=phase == "distributed-query")
         return
     tables = catalog("maintenance" if phase == "prepare-maintenance" else "dev")
     if phase == "advance":
