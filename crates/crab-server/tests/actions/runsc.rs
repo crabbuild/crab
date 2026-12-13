@@ -115,6 +115,31 @@ setTimeout(() => {
 ' "$1"
 "#;
 
+// One bounded parent and short-lived leaves. Release the leaves before
+// requesting cancellation so the runtime has room for control operations.
+const TASK_LIMIT: &str = r#"
+exec /probe/runtime/bin/node -e '
+const children = [];
+const spawn = require("node:child_process").spawn;
+let refused;
+try {
+    for (let i = 0; i < 1024; ++i) {
+        const child = spawn("/bin/sleep", ["60"], {stdio:"ignore"});
+        child.on("error", error => { refused = error.code; });
+        if (!child.pid) break;
+        children.push(child);
+    }
+} catch (error) {
+    refused = error.code;
+}
+setImmediate(() => {
+    for (const child of children) child.kill();
+    console.log(children.length, refused);
+    setTimeout(() => process.exit(1), 30000);
+});
+'
+"#;
+
 const WORKFLOW: &str = r#"
 set -eu
 echo started >&2
@@ -148,6 +173,7 @@ impl Cell for Parent {
                 "workflow" => WORKFLOW,
                 "node" | "broken" => NODE,
                 "pressure" | "oom" => PRESSURE,
+                "tasks" => TASK_LIMIT,
                 "cancel" => "sleep 120 & echo child-started; wait",
                 "timeout" => "sleep 120",
                 "lost" => "echo unread; sleep 120",
@@ -415,6 +441,16 @@ async fn exercise(client: &reqwest::Client, address: &str, name: &str, image: &s
             .unwrap()
     };
     let idle_tasks = usage("pids.current");
+    let refusals = || {
+        fs::read_to_string(allocation.group.join("pids.events"))
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("max "))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let initial_refusals = (name == "tasks").then(refusals);
     let listener = if name == "workflow" {
         assert_eq!(
             call(client, address, "cancel", "open").await,
@@ -490,6 +526,21 @@ async fn exercise(client: &reqwest::Client, address: &str, name: &str, image: &s
             }
             if name == "cancel" && stdout.ends_with(b"child-started\n") {
                 assert_eq!(request("cancel").await["cancel_requested"], true);
+                break;
+            }
+            if let Some(initial) = initial_refusals.filter(|_| stdout.ends_with(b"\n")) {
+                let line = std::str::from_utf8(&stdout).unwrap().trim();
+                let (children, errno) = line.split_once(' ').unwrap();
+                assert!((1..1024).contains(&children.parse::<u64>().unwrap()));
+                assert!(matches!(errno, "EAGAIN" | "ENOMEM"), "{line}");
+                // The guest error alone cannot distinguish PID limits from
+                // memory pressure. Require a new kernel refusal on this child.
+                let hits = refusals().checked_sub(initial).unwrap();
+                assert!(hits > 0);
+                println!("tasks children={children} errno={errno} pids_limit_hits={hits}");
+                let cancelled = request("cancel").await;
+                assert_eq!(cancelled["target"], *target);
+                assert_eq!(cancelled["cancel_requested"], true);
                 break;
             }
             if matches!(name, "pressure" | "oom") && stdout == b"loaded\n" && !loaded {
@@ -581,7 +632,10 @@ async fn exercise(client: &reqwest::Client, address: &str, name: &str, image: &s
     }
     // Collection failure is recorded before the asynchronous stop. Prove that
     // stop independently so deletion cannot conceal a missed cancellation.
-    if matches!(name, "cancel" | "timeout" | "overflow" | "pressure" | "oom") {
+    if matches!(
+        name,
+        "cancel" | "timeout" | "overflow" | "pressure" | "oom" | "tasks"
+    ) {
         let stop = std::time::Instant::now() + Duration::from_secs(10);
         while !docker(&["ps", "--quiet", "--filter", &format!("id={id}")]).is_empty() {
             assert!(std::time::Instant::now() < stop, "{name} left {id} running");
@@ -650,7 +704,7 @@ async fn managed_runsc() {
         .build()
         .unwrap();
     for name in [
-        "workflow", "cancel", "timeout", "pressure", "oom", "node", "broken", "overflow",
+        "workflow", "cancel", "timeout", "pressure", "tasks", "oom", "node", "broken", "overflow",
     ] {
         exercise(&client, &address, name, &image, logs.path()).await;
     }

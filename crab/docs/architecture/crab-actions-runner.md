@@ -1439,19 +1439,29 @@ directories create different hosts. A stopped child alone does not release
 those subnets. The harness now checks bridge teardown after the final
 shutdown of each temporary host.
 
-The final Linux binary had SHA-256
+The memory-pressure Linux binary had SHA-256
 `c1b57e75795474570677a5bb0d1ac8f3ae8ba732498a00ff0fdecc1c9326c63a`.
 All three top-level tests passed in 149 seconds. The owner-loss test
 invoked the ignored helper in its own subprocesses. The final daemon
 inventory showed no containers and only the three default networks.
 
+A second Linux build (SHA-256
+`2482ca784c90734bd8b0830566276629fd8287b6e8296be21d80cd89737826b6`)
+added a bounded process fan-out on a fresh managed allocation. Node started
+493 sleeping children before reporting `ENOMEM`. The host observed one new
+`max` event in that allocation's `pids.events` at a 1,024-task ceiling.
+The guest error alone cannot identify the limit, and guest children do not
+map one-to-one to host tasks. The parent released its children before
+cancellation. The probe verified the exact target, stop and retirement.
+All three top-level tests passed in 196 seconds. The daemon retained no
+containers or custom networks.
+
 #### Remaining Cellar gates
 
 These recovery cases cover process loss with local state and a surviving
 daemon. Unresolved daemon creates, machine loss, cross-host placement and
-draining, saturation of the managed PID limit, pressure on the approved
-production profile, broader traffic checks and credential tracing remain
-open. Two release constraints also block production readiness.
+draining, pressure on the approved production profile, broader traffic
+checks and credential tracing remain open. Two release constraints also block production readiness.
 
 - The [0.2.2 resource table](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/containers/mod.rs#L139-L153)
   has no 2 vCPU, 4 GiB class. `standard-1` reserves 0.5 vCPU and 4 GiB.
