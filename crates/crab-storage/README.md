@@ -231,6 +231,11 @@ Stream responses must match the requested range, including EOF clamping. Drain
 the stream through EOF to validate its declared length: short or oversized bodies
 return `CorruptObject`. Provider errors retain their existing classification.
 
+Use `Store::range_get_with_meta` for buffered reads that need the provider
+generation from the same response. The operation charges a range request,
+checks framing through EOF, and retries the complete bounded read on transient
+transport errors. A requested end beyond EOF returns the available bytes.
+
 File downloads share one bounded download path. Returned errors trigger a
 best-effort removal of partial files; callers own cleanup if they cancel by
 dropping the future. No check requires buffering the complete object.
