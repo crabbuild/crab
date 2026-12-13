@@ -382,6 +382,17 @@ const FAULTS: [Fault; 7] = [
 
 #[tokio::test(flavor = "multi_thread")]
 async fn prepared_artifacts_preserve_plan_attribution_through_compaction() {
+    verify_publication(&["refs/heads/main"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn actions_roots_survive_checkpoint_and_gc_preview_without_granting_browse_access() {
+    let event = uuid::Uuid::now_v7();
+    let prefix = format!("refs/crab/actions/events/{event}");
+    verify_publication(&[&format!("{prefix}/source"), &format!("{prefix}/definition")]).await;
+}
+
+async fn verify_publication(roots: &[&str]) {
     use crab_remote::publication::{with_capsule_plan, with_leases};
     type TestError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -396,10 +407,15 @@ async fn prepared_artifacts_preserve_plan_attribution_through_compaction() {
     std::fs::write(&wire_path, wire).unwrap();
     let mut input = std::io::BufReader::new(std::fs::File::open(wire_path).unwrap());
     let request = crab_git::receive_wire::read_request(&mut input).unwrap();
-    let names: Vec<_> = request
-        .updates
+    // Exercise the shared publication owner below the user-facing receive
+    // policy. For a retained capture these are the only roots of the pack.
+    let names: Vec<_> = roots.iter().map(|name| name.to_string()).collect();
+    let updates = names
         .iter()
-        .map(|update| update.name.clone())
+        .map(|name| crab_git::receive_plan::RefUpdate {
+            name: name.clone(),
+            ..request.updates[0].clone()
+        })
         .collect();
     let plan_id = "d".repeat(64);
     let ttl = Duration::from_secs(60);
@@ -445,7 +461,7 @@ async fn prepared_artifacts_preserve_plan_attribution_through_compaction() {
                                 64_u64 * 1024 * 1024,
                             ),
                             Some(input),
-                            request.updates,
+                            updates,
                             BTreeMap::new(),
                             &cancel,
                             crab_remote::prepare::Options {
@@ -506,9 +522,18 @@ async fn prepared_artifacts_preserve_plan_attribution_through_compaction() {
     let crab_remote::prepare::CapsuleCommitOutcome::Committed { transaction_id } = outcome else {
         panic!("successful marker must retain commitment");
     };
+    let checkpoint = crab_remote::checkpoint::publish_capsule_checkpoint(
+        &repo.layout,
+        1,
+        4 * 1024 * 1024,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert!(checkpoint.published);
     repo.invalidate().await;
-    let repository = repo
-        .open_current(&server, RepositoryOptions::default(), &cancel)
+    let (view, repository) = repo
+        .open_capsule_repository(&server, RepositoryOptions::default(), &cancel)
         .await
         .unwrap();
     let receipt = crab_metadata::capsule_protocol::resolve_capsule_plan_receipt(
@@ -520,7 +545,31 @@ async fn prepared_artifacts_preserve_plan_attribution_through_compaction() {
     .unwrap()
     .unwrap();
     assert_eq!(receipt.transaction().id().unwrap(), transaction_id);
-    assert_eq!(repository.refs().entries[0].target.to_string(), oid);
+    assert_eq!(repository.refs().entries.len(), roots.len());
+    for name in roots {
+        assert_eq!(
+            repository.refs().find(name).unwrap().target.to_string(),
+            oid
+        );
+    }
+    let plan = crab_remote::repository_gc::plan(
+        &repo.layout,
+        crab_remote::repository_gc::Snapshot {
+            root: view.root().root(),
+            capsule_runs: view.capsule_run_pointers(),
+            manifest: &view.git_snapshot().unwrap().manifest,
+            protected_keys: &Default::default(),
+            snapshot_at: std::time::SystemTime::now() + Duration::from_secs(7200),
+            grace_period: crab_remote::repository_gc::MINIMUM_GRACE,
+            reader_retirement_time: None,
+            additional_objects: Vec::new(),
+        },
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert!(plan.source_bytes.active > 0);
+    assert_eq!(plan.source_bytes.collectible, 0);
     let operation = repository
         .operation(crab_remote_git::OperationKind::Repository, &cancel)
         .await
@@ -540,6 +589,35 @@ async fn prepared_artifacts_preserve_plan_attribution_through_compaction() {
         .await;
     let content = operation.finish(content).await.unwrap();
     assert_eq!(content.bytes.as_ref(), b"fault qualification\n");
+    if roots.iter().all(|name| crate::git::actions_event_ref(name)) {
+        use crab_remote_git::{OperationKind, Revision, RevisionError};
+        for git in [
+            repo.open_current(&server, RepositoryOptions::default(), &cancel)
+                .await
+                .unwrap(),
+            repo.open(&server, &cancel).await.unwrap().git,
+        ] {
+            assert!(git.refs().entries.is_empty());
+            let op = git
+                .operation(OperationKind::Resolve, &cancel)
+                .await
+                .unwrap();
+            for (revision, expected) in [
+                (
+                    Revision::Reference(roots[0].into()),
+                    RevisionError::NotFound,
+                ),
+                (
+                    Revision::from_oid_hex(&oid).unwrap(),
+                    RevisionError::NotReachable,
+                ),
+            ] {
+                assert!(matches!(git.resolve(&revision, &op).await,
+                    Err(crab_remote_git::Error::Revision {reason}) if reason == expected));
+            }
+            op.finish(Ok(())).await.unwrap();
+        }
+    }
     let mut replayed = false;
     let blocked = with_capsule_plan(
         &repo.store,

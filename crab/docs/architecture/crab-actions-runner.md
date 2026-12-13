@@ -557,8 +557,10 @@ and its ancestors, including deletions. Sibling names such as
 `refs/crab/actions/events-other` remain available. The server does not yet
 publish these roots. Hosted Git filters the event tree from both upload
 and receive advertisements. Fetch uses the same filtered roots for native
-and planned object selection. Direct storage, SDK access, other read
-surfaces and GC still need verification.
+and planned object selection. The server's current and cached browse readers
+exclude event roots before binding the commit graph or walking history.
+Projected ref rows omit the same namespace. Direct storage, SDK access,
+other read surfaces and the complete GC lifecycle still need verification.
 Internal root publication must not recursively trigger another workflow.
 
 For a server-mediated push, reserve capture intent before publication and include
@@ -2003,7 +2005,17 @@ verified that writers cannot create a source ref in the reserved event tree
 or block it by creating an ancestor. A neighboring ref succeeded. This
 covers the shared server write path. A [protocol test](../../../crates/crab-server/src/git/mod.rs)
 checks the listing and fetch roots, including an explicit prefix and a
-symbolic HEAD pointing into the reserved tree. No retained checkout exists yet.
+symbolic HEAD pointing into the reserved tree.
+
+A [storage fixture](../../../crates/crab-server/src/git/receive/tests/faults.rs)
+publishes both event roots pointing at one Git commit with no user branch,
+through the shared Capsule transaction and plan receipt. It forces a logical
+checkpoint, previews GC beyond the grace period and reads the original file
+through the unfiltered storage handle. The current and cached server readers
+must reject both the hidden name and the otherwise unreachable SHA.
+This covers a Git-only fixture. Manual dispatch still publishes no roots.
+Distinct source and definition histories, Xet and LFS data, physical repack,
+destructive GC and release after the final run reference remain open.
 
 - Implement source/definition retention roots through existing publication APIs.
   Close capture/GC races with the receipt-bound ref transaction. Cover hosted
