@@ -8,16 +8,30 @@ pub(super) async fn repository(context: &Context) -> Result<()> {
     let work = storage
         .transaction_sync(|s| Ok(queue::due(&Transaction::alarm(s, now))?))
         .map_err(Error::sdk)?;
-    let Some((capture, retry)) = work else {
+    let Some((delivery, retry)) = work else {
         return Ok(());
     };
-    let key = capture.run.key;
-    // Record the retry before crossing the native output gate. A lost reply
-    // replays the identical capture at the same destination.
-    let result =
-        command_from_alarm::<actions::Start>(context, Address::ActionRun(key), capture).await;
+    // The retry is durable before crossing the native output gate.
+    let start = matches!(delivery, queue::Delivery::Start(_));
+    let (key, result) = match delivery {
+        queue::Delivery::Start(capture) => {
+            let key = capture.run.key;
+            (
+                key,
+                command_from_alarm::<actions::Start>(context, Address::ActionRun(key), capture)
+                    .await,
+            )
+        }
+        queue::Delivery::Cancel(run) => {
+            let key = run.key;
+            (
+                key,
+                command_from_alarm::<actions::Cancel>(context, Address::ActionRun(key), run).await,
+            )
+        }
+    };
     if !matches!(result, Ok(saved) if saved==key) {
-        tracing::warn!(run=%key.run,"Actions start delivery pending");
+        tracing::warn!(run=%key.run,start,"Actions delivery pending");
         return Ok(());
     }
     storage
@@ -26,6 +40,7 @@ pub(super) async fn repository(context: &Context) -> Result<()> {
                 &Transaction::alarm(s, now),
                 key,
                 retry,
+                start,
             )?)
         })
         .map_err(Error::sdk)

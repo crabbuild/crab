@@ -172,6 +172,8 @@ pub(crate) struct Entry {
     pub run: Run,
     pub pending: bool,
     pub finished: bool,
+    group: Option<String>,
+    pub superseded_by: Option<Uuid>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -284,6 +286,29 @@ impl Mutation for Admit {
             queue_deadline_ms: now + QUEUE_MS,
             deadline_ms: now + 21_600_000,
         };
+        // Only pending work exists until execution permits are enabled. Replacing
+        // a pending run is independent of the policy for an in-progress run.
+        let group = plan.concurrency.as_ref().map(|c| {
+            let digest = blake3::hash(c.group.as_bytes());
+            format!("actions/v1/groups/{}/{digest}", run.owner_epoch)
+        });
+        if let Some(slot) = &group {
+            if let Some(old) = ctx.document::<Uuid>(slot)? {
+                let mut prior =
+                    Lookup::execute(ctx, old)?.ok_or(Error::Invalid("Missing group owner"))?;
+                if prior.group != group || prior.finished || prior.superseded_by.is_some() {
+                    return Err(Error::Invalid("Invalid group owner"));
+                }
+                prior.superseded_by = Some(id);
+                ctx.put_document(&index(old), &prior)?;
+                // An outstanding start must initialize the receiver first.
+                // Its acknowledgement arms cancellation in the same transaction.
+                if !prior.pending {
+                    ctx.put_document(&wake(old, now), &(now, old))?;
+                }
+            }
+            ctx.put_document(slot, &id)?;
+        }
         ledger.queued += 1;
         ctx.put_document(STATE, &ledger)?;
         ctx.put_document(
@@ -299,6 +324,8 @@ impl Mutation for Admit {
                 run: run.clone(),
                 pending: true,
                 finished: false,
+                group,
+                superseded_by: None,
             },
         )?;
         ctx.put_document(
@@ -327,24 +354,41 @@ pub(super) fn deadline(ctx: &Transaction<'_>) -> Result<Option<i64>> {
     Ok(next(ctx)?.map(|(at, _)| at))
 }
 
-pub(in crate::cells) fn due(ctx: &Transaction<'_>) -> Result<Option<(Capture, i64)>> {
+pub(in crate::cells) enum Delivery {
+    Start(Capture),
+    Cancel(Run),
+}
+
+pub(in crate::cells) fn due(ctx: &Transaction<'_>) -> Result<Option<(Delivery, i64)>> {
     let Some((at, id)) = next(ctx)? else {
         return Ok(None);
     };
     if at > ctx.now_ms() {
         return Ok(None);
     }
-    let capture = ctx
-        .document::<Capture>(&outbox(id))?
-        .ok_or(Error::Invalid("Missing Actions start"))?;
+    let delivery = match ctx.document::<Capture>(&outbox(id))? {
+        Some(capture) => Delivery::Start(capture),
+        None => {
+            let row = ctx
+                .document::<Entry>(&index(id))?
+                .filter(|r| !r.pending && r.superseded_by.is_some())
+                .ok_or(Error::Invalid("Missing Actions delivery"))?;
+            Delivery::Cancel(row.run)
+        }
+    };
     let retry = ctx.now_ms() + 30_000;
     ctx.delete_document(&wake(id, at))?;
     ctx.put_document(&wake(id, retry), &(retry, id))?;
     schedule(ctx)?;
-    Ok(Some((capture, retry)))
+    Ok(Some((delivery, retry)))
 }
 
-pub(in crate::cells) fn acknowledged(ctx: &Transaction<'_>, key: Key, at: i64) -> Result<()> {
+pub(in crate::cells) fn acknowledged(
+    ctx: &Transaction<'_>,
+    key: Key,
+    at: i64,
+    start: bool,
+) -> Result<()> {
     let id = key.run;
     let mut row = ctx
         .document::<Entry>(&index(id))?
@@ -353,10 +397,16 @@ pub(in crate::cells) fn acknowledged(ctx: &Transaction<'_>, key: Key, at: i64) -
         return Err(Error::RequestConflict);
     }
     // A delayed reply cannot erase the wake owned by a newer delivery.
-    if ctx.delete_document(&wake(id, at))? {
-        ctx.delete_document(&outbox(id))?;
-        row.pending = false;
-        ctx.put_document(&index(id), &row)?;
+    if row.pending == start && ctx.delete_document(&wake(id, at))? {
+        if start {
+            ctx.delete_document(&outbox(id))?;
+            row.pending = false;
+            ctx.put_document(&index(id), &row)?;
+            if row.superseded_by.is_some() && !row.finished {
+                let now = ctx.now_ms();
+                ctx.put_document(&wake(id, now), &(now, id))?;
+            }
+        }
         schedule(ctx)?;
     }
     Ok(())
@@ -370,7 +420,7 @@ impl Mutation for Finish {
     type Output = Key;
     fn execute(ctx: &mut Transaction<'_>, run: Run) -> Result<MutationResult<Key>> {
         let mut entry =
-            Lookup::execute(ctx, run.key.run)?.ok_or(Error::Invalid("Unknown expired run"))?;
+            Lookup::execute(ctx, run.key.run)?.ok_or(Error::Invalid("Unknown terminal run"))?;
         if entry.run != run {
             return Err(Error::RequestConflict);
         }
@@ -380,6 +430,12 @@ impl Mutation for Finish {
                 .queued
                 .checked_sub(1)
                 .ok_or(Error::Invalid("Actions quota underflow"))?;
+            // A late receipt must never release a newer run's group.
+            if let Some(slot) = &entry.group
+                && ctx.document::<Uuid>(slot)? == Some(run.key.run)
+            {
+                ctx.delete_document(slot)?;
+            }
             entry.finished = true;
             ctx.put_document(STATE, &ledger)?;
             ctx.put_document(&index(run.key.run), &entry)?;

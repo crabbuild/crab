@@ -63,7 +63,7 @@ The compiled application binds these Cell classes:
 | Binding | Cell | Owns |
 |---|---|---|
 | `REPOSITORIES` | One native `Repository` Cell per catalog UUID | Repository collaboration records |
-| `ACTION_RUNS` | One native `ActionRun` per repository UUID, run UUID and attempt | Frozen manual plan, initial job states and queued timeout delivery |
+| `ACTION_RUNS` | One native `ActionRun` per repository UUID, run UUID and attempt | Frozen manual plan, job states, cancellation and queue expiry |
 | `DIRECTORY` | One shared native `Directory` Cell | Private qualified account keys and chosen public actor profiles |
 | `ORGANIZATIONS` | Independent native `Organization` Cells | Explicit membership, invitation and team authority |
 | `CATALOG_PARTITIONS` | Name, UUID, prefix, decision, and audit partitions | Repository placement, lifecycle, grants and audit state |
@@ -78,8 +78,12 @@ next issue-transfer and Actions deadlines. Each delivery writes a retry
 before contacting another Cell. An identical start can recover a lost
 reply without replacing the original plan or resetting its deadlines.
 The receiving ActionRun initializes its own schema only on a start command.
-On queue expiry it records the timeout and retries releasing the Repository
-queue slot until acknowledged. No execution class is registered.
+The Repository replaces a pending concurrency group owner atomically with
+admission. It defers cancellation until the old start is acknowledged, so
+a lost start reply cannot send cancellation to an uninitialized ActionRun.
+The first committed cancellation or timeout fixes the terminal state. The
+run retries its receipt until the Repository releases its queue charge.
+Only the current owner can clear the group. No execution class is registered.
 
 Prepare existing repositories through the private
 [`actions-state` route](docs/checks.md#queue-a-manual-run-for-planning).

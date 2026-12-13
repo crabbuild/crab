@@ -482,6 +482,30 @@ is one hour. No repository commands run and no merge check is issued.
 The preview only resolves the small offline qualification catalog. It has
 no production runner or trusted release catalog.
 
+Workflow-level `concurrency` accepts a string or a mapping such as
+
+```yaml
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+```
+
+A group must resolve at admission to 1–256 printable ASCII characters
+with at least one non-space character. Use literals, declared inputs,
+`github.workflow` or the branch and event fields supported by planning.
+Group names are case-insensitive across workflows in the same repository
+and ownership epoch. Include the workflow name to keep distinct workflows
+in separate groups.
+
+With the default `queue: single`, a new admission replaces the group's
+older pending run even when `cancel-in-progress` is false. Poll the
+older run for `superseded_by` and `cancelling`, then `cancelled` once its
+slot is released. A timeout that committed first remains `timed_out`.
+Retrying a submission does not claim the group again. The planner freezes
+a boolean or boolean expression for `cancel-in-progress`, but no jobs
+can start yet. Job-level groups, groups on called workflows and
+`queue: max` are rejected.
+
 New repositories start prepared. For an existing repository use the
 management listener's `GET /internal/repositories/{owner}/{name}/actions-state`.
 If outdated, POST `{"version":0}` there before dispatch. Ordinary requests

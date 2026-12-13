@@ -1,7 +1,9 @@
 //! Each run attempt owns its immutable inputs, job queue and terminal delivery.
 use super::{
     Error, Result,
-    application::{Mutation, MutationResult, Read, SqlValue, Transaction, invoke_read},
+    application::{
+        Mutation, MutationResult, Read, SqlValue, Transaction, invoke_mutation, invoke_read,
+    },
 };
 use crate::actions::plan::{Job, Plan};
 use serde::{Deserialize, Serialize};
@@ -138,19 +140,63 @@ impl Mutation for Start {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+struct Terminal {
+    status: String,
+    delivered: bool,
+}
+
+fn finish(ctx: &Transaction<'_>, status: &str) -> Result<()> {
+    for (key, mut job) in ctx.documents_after::<Job>("actions/v1/jobs/", None, 32)? {
+        if job.state != "skipped" {
+            job.state = status.into();
+            ctx.put_document(&key, &job)?;
+        }
+    }
+    ctx.put_document(
+        RESULT,
+        &Terminal {
+            status: status.into(),
+            delivered: false,
+        },
+    )?;
+    ctx.query(
+        "UPDATE action_run_identity SET app_revision=app_revision+1",
+        &[],
+    )?;
+    Ok(())
+}
+
+pub(super) struct Cancel;
+impl Mutation for Cancel {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 2;
+    type Input = Run;
+    type Output = Key;
+    fn execute(ctx: &mut Transaction<'_>, run: Run) -> Result<MutationResult<Key>> {
+        if ctx.document::<Run>(STATE)?.as_ref() != Some(&run) {
+            return Err(Error::RequestConflict);
+        }
+        // A retried cancellation must preserve a committed timeout or receipt.
+        if ctx.document::<Terminal>(RESULT)?.is_none() {
+            finish(ctx, "cancelled")?;
+            ctx.set_alarm(Some(ctx.now_ms()))?;
+        }
+        Ok(MutationResult::Success(run.key))
+    }
+}
+
 pub(super) fn write(
     ctx: &mut Transaction<'_>,
     key: Key,
     id: u32,
     input: Value,
 ) -> Result<MutationResult<Value>> {
-    let capture: Capture = serde_json::from_value(input)?;
-    if id != Start::ID || capture.run.key != key {
-        return Err(Error::Invalid("Invalid ActionRun target"));
-    }
-    match Start::execute(ctx, capture)? {
-        MutationResult::Success(key) => Ok(MutationResult::Success(serde_json::to_value(key)?)),
-        MutationResult::Rejected(_) => Err(Error::RequestConflict),
+    let target = serde_json::to_value(key)?;
+    match id {
+        Start::ID if input["run"]["key"] == target => invoke_mutation::<Start>(ctx, input),
+        Cancel::ID if input["key"] == target => invoke_mutation::<Cancel>(ctx, input),
+        _ => Err(Error::Invalid("Invalid ActionRun target")),
     }
 }
 
@@ -169,16 +215,10 @@ impl Read for Inspect {
             .into_iter()
             .map(|(_, job)| job)
             .collect();
-        let status = if ctx.document::<bool>(RESULT)?.is_some() {
-            "timed_out"
-        } else {
-            "queued"
-        };
-        Ok(View {
-            run,
-            jobs,
-            status: status.into(),
-        })
+        let status = ctx
+            .document::<Terminal>(RESULT)?
+            .map_or_else(|| "queued".into(), |t| t.status);
+        Ok(View { run, jobs, status })
     }
 }
 pub(super) fn read(ctx: &mut Transaction<'_>, key: Key, id: u32, input: Value) -> Result<Value> {
@@ -188,39 +228,30 @@ pub(super) fn read(ctx: &mut Transaction<'_>, key: Key, id: u32, input: Value) -
     invoke_read::<Inspect>(ctx, input)
 }
 
-// A queued planning run never acquires execution authority. Its deadline
-// still needs a durable result and a retry until the Repository releases it.
+// Both outcomes retain their retry until the Repository releases the slot.
 pub(super) fn due(ctx: &Transaction<'_>) -> Result<Option<Run>> {
     let run = ctx.document::<Run>(STATE)?.ok_or(Error::NotInitialized)?;
-    if ctx.now_ms() < run.queue_deadline_ms {
-        ctx.set_alarm(Some(run.queue_deadline_ms))?;
-        return Ok(None);
-    }
-    match ctx.document::<bool>(RESULT)? {
-        Some(true) => {
+    match ctx.document::<Terminal>(RESULT)? {
+        Some(result) if result.delivered => {
             ctx.set_alarm(None)?;
             return Ok(None);
         }
-        None => {
-            for (key, mut job) in ctx.documents_after::<Job>("actions/v1/jobs/", None, 32)? {
-                if job.state == "skipped" {
-                    continue;
-                }
-                job.state = "timed_out".into();
-                ctx.put_document(&key, &job)?;
-            }
-            ctx.put_document(RESULT, &false)?;
-            ctx.query(
-                "UPDATE action_run_identity SET app_revision=app_revision+1",
-                &[],
-            )?;
+        Some(_) => {}
+        None if ctx.now_ms() < run.queue_deadline_ms => {
+            ctx.set_alarm(Some(run.queue_deadline_ms))?;
+            return Ok(None);
         }
-        Some(false) => {}
+        None => finish(ctx, "timed_out")?,
     }
     ctx.set_alarm(Some(ctx.now_ms() + 30_000))?;
     Ok(Some(run))
 }
+
 pub(super) fn delivered(ctx: &Transaction<'_>) -> Result<()> {
-    ctx.put_document(RESULT, &true)?;
+    let mut result = ctx
+        .document::<Terminal>(RESULT)?
+        .ok_or(Error::NotInitialized)?;
+    result.delivered = true;
+    ctx.put_document(RESULT, &result)?;
     ctx.set_alarm(None)
 }
