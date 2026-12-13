@@ -185,9 +185,7 @@ pub(crate) async fn start_with_buckets(
 ) -> Result<RunningCells> {
     let (bucket, lease_bucket) = buckets;
     let bootstrap = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
-    let key = bootstrap
-        .run(cellar::peer_auth::load_or_create(&bucket))
-        .await;
+    let key = bootstrap.run(PeerAuth::load_or_create(&bucket)).await;
     bootstrap.shutdown().await;
     let key = key.map_err(Error::sdk)?.map_err(Error::sdk)?;
     let peer_auth = Arc::new(PeerAuth::new(key, &node_name).map_err(Error::sdk)?);
@@ -516,6 +514,7 @@ mod shutdown_tests {
             clean_reload_prepared: false,
             drain_timed_out: false,
             deadline_elapsed: false,
+            node_lease_expires_ms: None,
         }
     }
 

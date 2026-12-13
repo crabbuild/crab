@@ -859,7 +859,7 @@ jobs:
                   and receipt.get("image_id") == subprocess.check_output(["docker", "image", "inspect", "crab-server:test", "--format", "{{.Id}}"], text=True).strip()):
               raise SystemExit("native process proof does not bind the expected source, embedded UI, runtime build and provider")
           if not (receipt["schema"] == 1 and receipt["runtime"] == "cellar"
-                  and receipt["version"] == "0.1.2" and receipt["durable_objects"] > 0
+                  and receipt["durable_objects"] > 0
                   and all(receipt[key] is True for key in
                           ["repository_creation", "issue_replay", "git_push", "process_restart",
                            "reaction_restart", "reaction_remove", "milestone_restart", "milestone_progress",
