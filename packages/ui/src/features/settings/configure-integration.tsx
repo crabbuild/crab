@@ -1,8 +1,18 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { useSubmission } from "@/components/discussion/hooks";
 import { Button } from "@/components/ui/button";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { GithubSetupForm, type GithubSetup } from "./github-setup";
+import {
+  ProviderSetup,
+  hasProviderSetup,
+  type Discover,
+  type Selection,
+} from "./provider-setup";
+import { IntegrationSelect } from "./integration-select";
+import { ProviderMark } from "./provider-mark";
+import { NetlifyAccess, type AuthorizeNetlify } from "./netlify-access";
 import { Textarea } from "@/components/ui/textarea";
 import {
   providerName,
@@ -144,6 +154,16 @@ export interface Resource {
   name: string;
 }
 
+function readJob(provider: Provider, data: FormData, githubApp?: string) {
+  const job: Record<string, string | number> = { provider };
+  for (const [name, , type] of fields[provider]) {
+    const value = String(data.get(name)).trim();
+    job[name] = type === "number" ? Number(value) : value;
+  }
+  if (githubApp) job.github_app = githubApp;
+  return job;
+}
+
 export function ConfigureIntegration({
   pending,
   organization,
@@ -158,16 +178,21 @@ export function ConfigureIntegration({
     preset?: Policy;
     provider: Provider;
     close: () => void;
+    authorizeNetlify: AuthorizeNetlify;
+    githubSetup: GithubSetup;
+    discover: Discover;
   };
   lookup: (input: object) => Promise<Resource[] | undefined>;
   reviewers: IntegrationProvider[];
   onSave: (body: object) => Promise<boolean>;
 }) {
+  const formRef = useRef<HTMLFormElement>(null);
   const [open, setOpen] = useState(Boolean(organization));
   const [provider, setProvider] = useState<Provider>(
     organization?.provider ?? "github_actions",
   );
   const receipt = useSubmission();
+  const [authorizing, setAuthorizing] = useState(false);
   const [resources, setResources] = useState<Resource[]>();
   const results = readsResults(provider);
   const preset = organization?.preset;
@@ -177,6 +202,22 @@ export function ConfigureIntegration({
   const published =
     provider === "github_checks" || provider === "gitlab_status";
   const resourceField = resourceFields[provider];
+  const [manual, setManual] = useState(false);
+  const [choice, setChoice] = useState<Selection>();
+  const github =
+    organization &&
+    (provider === "github_actions" || provider === "github_checks")
+      ? provider
+      : undefined;
+  const supported =
+    organization && hasProviderSetup(provider) ? provider : undefined;
+  const guided = (github || supported) && !manual;
+  function resetSetup(manual: boolean) {
+    setChoice(undefined);
+    setResources(undefined);
+    setAuthorizing(false);
+    setManual(manual);
+  }
 
   const resourceName = published
     ? "published result"
@@ -188,6 +229,7 @@ export function ConfigureIntegration({
           ? "pipeline"
           : "project";
   async function discover(form: HTMLFormElement) {
+    if (authorizing) return;
     const data = new FormData(form);
     const value = (name: string) => String(data.get(name)).trim();
     const scope: Record<string, unknown> = {
@@ -220,29 +262,61 @@ export function ConfigureIntegration({
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (authorizing || pending || (guided && !choice)) return;
     const data = new FormData(event.currentTarget);
-    const job: Record<string, string | number> = { provider };
-    for (const [name, , type] of fields[provider]) {
-      const value = String(data.get(name)).trim();
-      job[name] = type === "number" ? Number(value) : value;
-    }
-    if (githubApp) job.github_app = githubApp;
+    const policies = !results && selected.length ? { policies: selected } : {};
     const body = {
       name: String(data.get("name")).trim(),
       reviewer: data.get("reviewer") || null,
-      configuration: {
-        job,
-        secret: String(data.get("secret")).trim(),
-        ...(!results && selected.length ? { policies: selected } : {}),
-      },
+      ...(guided && choice
+        ? { setup_grant: choice.grant, ...policies }
+        : {
+            configuration: {
+              job: readJob(provider, data, githubApp),
+              secret: String(data.get("secret")).trim(),
+              ...policies,
+            },
+          }),
     };
     if (await onSave({ id: receipt(body), ...body })) {
       receipt({});
+      setResources(undefined);
       setSelected([]);
       setOpen(false);
       organization?.close();
     }
   }
+
+  const credential = (
+    <Field>
+      <FieldLabel htmlFor="ci-provider-secret">
+        {credentials[provider]}
+      </FieldLabel>
+      {provider === "github_actions" ? (
+        <Textarea
+          id="ci-provider-secret"
+          name="secret"
+          autoComplete="off"
+          spellCheck={false}
+          maxLength={16384}
+          required
+        />
+      ) : (
+        <Input
+          id="ci-provider-secret"
+          name="secret"
+          type="password"
+          autoComplete="off"
+          maxLength={1024}
+          required={
+            provider !== "github_checks" &&
+            provider !== "codecov" &&
+            provider !== "sonarqube"
+          }
+        />
+      )}
+    </Field>
+  );
 
   if (!open)
     return (
@@ -254,9 +328,10 @@ export function ConfigureIntegration({
     );
   return (
     <form
+      ref={formRef}
       aria-label="Add integration"
       onSubmit={submit}
-      className="grid max-w-xl gap-3 p-4"
+      className="grid w-full min-w-0 max-w-2xl gap-4 p-4 sm:p-5"
     >
       {preset && (
         <div className="grid gap-1">
@@ -269,23 +344,26 @@ export function ConfigureIntegration({
         </div>
       )}
       {organization && !preset ? (
-        <h3 className="font-semibold">Connect {providerName(provider)}</h3>
+        <div className="flex items-center gap-3">
+          <ProviderMark provider={provider} />
+          <h3 className="text-base font-semibold">
+            Connect {providerName(provider)}
+          </h3>
+        </div>
       ) : (
         <Field>
           <FieldLabel htmlFor="ci-provider">
             {preset ? "Result source" : "Provider"}
           </FieldLabel>
-          <select
+          <IntegrationSelect
             id="ci-provider"
-            className="rounded-md border bg-background p-2"
             value={provider}
             disabled={pending}
-            onChange={(event) => {
-              setResources(undefined);
-              setProvider(event.target.value as Provider);
+            onValueChange={(key) => {
+              resetSetup(false);
+              setProvider(key as Provider);
             }}
-          >
-            {(Object.keys(fields) as Provider[])
+            options={(Object.keys(fields) as Provider[])
               .filter(
                 (key) =>
                   !preset ||
@@ -294,15 +372,25 @@ export function ConfigureIntegration({
                   key === "github_checks" ||
                   key === "gitlab_status",
               )
-              .map((key) => (
-                <option key={key} value={key}>
-                  {providerName(key as Provider)}
-                </option>
-              ))}
-          </select>
+              .map((value) => ({ value, label: providerName(value) }))}
+          />
         </Field>
       )}
-      <p className="text-sm text-muted-foreground">{guidance[provider]}</p>
+      {(github || supported) && (
+        <Button
+          type="button"
+          size="sm"
+          className="w-fit"
+          variant="outline"
+          disabled={pending}
+          onClick={() => resetSetup(!manual)}
+        >
+          {manual ? "Use guided setup" : "Set up manually"}
+        </Button>
+      )}
+      {!guided && (
+        <p className="text-sm text-muted-foreground">{guidance[provider]}</p>
+      )}
       {githubApp && (
         <p className="text-sm">
           Only checks published by{" "}
@@ -325,204 +413,205 @@ export function ConfigureIntegration({
           connection never starts a job.
         </p>
       )}
-      <Field>
-        <FieldLabel htmlFor="ci-check-name">
-          {organization ? "Connection name" : "Check name"}
-        </FieldLabel>
-        <Input
-          id="ci-check-name"
-          name="name"
-          defaultValue={preset?.name}
-          maxLength={100}
-          required
+      {guided && github && organization && (
+        <GithubSetupForm
+          key={github}
+          provider={github}
+          setup={organization.githubSetup}
+          pending={pending}
+          publisher={githubApp}
+          select={setChoice}
         />
-      </Field>
-      <fieldset
-        key={provider}
-        className="grid gap-3"
-        disabled={pending}
-        onChange={(event) => {
-          const field = event.target;
-          if (
-            field instanceof HTMLInputElement &&
-            [
-              "team_id",
-              "account_id",
-              "organization",
-              "project",
-              "secret",
-              "repository",
-              "sample",
-              "project_id",
-            ].includes(field.name)
-          )
-            setResources(undefined);
-        }}
-      >
-        <legend className="sr-only">{providerName(provider)} settings</legend>
-        {fields[provider].map(([name, label, type]) => (
-          <Field key={name}>
-            <FieldLabel htmlFor={`ci-job-${name}`}>{label}</FieldLabel>
-            {type === "environment" || type === "context" ? (
-              <select
-                className="rounded-md border bg-background p-2"
-                id={`ci-job-${name}`}
-                name={name}
-              >
-                {type === "context" ? (
-                  <>
-                    <option value="deploy-preview">Deploy Preview</option>
-                    <option value="branch-deploy">Branch deploy</option>
-                  </>
-                ) : (
-                  <option value="preview">Preview</option>
-                )}
-                <option value="production">Production</option>
-              </select>
-            ) : (
-              <Input
-                id={`ci-job-${name}`}
-                name={name}
-                type={type ?? "text"}
-                defaultValue={
-                  provider === "sonarqube" && name === "endpoint"
-                    ? "https://sonarcloud.io"
-                    : undefined
-                }
-                required
-                min={type === "number" ? 1 : undefined}
-                max={
-                  name === "minimum"
-                    ? 100
-                    : type === "number"
-                      ? Number.MAX_SAFE_INTEGER
-                      : undefined
-                }
-                pattern={name === "commit" ? "[0-9a-f]{40}" : undefined}
-              />
-            )}
-          </Field>
-        ))}
+      )}
+      {guided && supported && organization && (
+        <ProviderSetup
+          key={supported}
+          provider={supported}
+          discover={organization.discover}
+          pending={pending}
+          select={setChoice}
+        >
+          {credential}
+        </ProviderSetup>
+      )}
+      {(!guided || choice) && (
         <Field>
-          <FieldLabel htmlFor="ci-provider-secret">
-            {credentials[provider]}
+          <FieldLabel htmlFor="ci-check-name">
+            {organization ? "Connection name" : "Check name"}
           </FieldLabel>
-          {provider === "github_actions" ? (
-            <Textarea
-              id="ci-provider-secret"
-              name="secret"
-              autoComplete="off"
-              spellCheck={false}
-              maxLength={16384}
-              required
-            />
-          ) : (
-            <Input
-              id="ci-provider-secret"
-              name="secret"
-              type="password"
-              autoComplete="off"
-              maxLength={1024}
-              required={
-                provider !== "github_checks" &&
-                provider !== "codecov" &&
-                provider !== "sonarqube"
-              }
-            />
-          )}
+          <Input
+            id="ci-check-name"
+            name="name"
+            key={choice?.targetKey ?? choice?.grant}
+            defaultValue={preset?.name ?? choice?.name.slice(0, 100)}
+            maxLength={100}
+            required
+          />
         </Field>
-        {resourceField && (
-          <>
-            {published && (
-              <Field>
-                <FieldLabel htmlFor="ci-sample">
-                  Sample commit SHA for lookup (optional)
-                </FieldLabel>
-                <Input id="ci-sample" name="sample" maxLength={40} />
-                <p className="text-sm text-muted-foreground">
-                  Enter the repository or project, token and a commit that
-                  already has results. Pick the matching publisher and name
-                  below, or enter both manually.
-                </p>
-              </Field>
-            )}
-            <Button
-              type="button"
-              size="sm"
-              className="w-fit"
-              variant="outline"
-              onClick={(event) => {
-                const form = event.currentTarget.form;
-                if (form) void discover(form);
+      )}
+      {!guided && (
+        <fieldset
+          key={provider}
+          className="grid gap-3"
+          disabled={pending}
+          onChange={(event) => {
+            const field = event.target;
+            if (
+              field instanceof HTMLInputElement &&
+              [
+                "team_id",
+                "account_id",
+                "organization",
+                "project",
+                "secret",
+                "repository",
+                "sample",
+                "project_id",
+              ].includes(field.name)
+            )
+              setResources(undefined);
+          }}
+        >
+          <legend className="sr-only">{providerName(provider)} settings</legend>
+          {fields[provider].map(([name, label, type]) => (
+            <Field key={name}>
+              <FieldLabel htmlFor={`ci-job-${name}`}>{label}</FieldLabel>
+              {type === "environment" || type === "context" ? (
+                <IntegrationSelect
+                  id={`ci-job-${name}`}
+                  name={name}
+                  disabled={pending}
+                  defaultValue={
+                    type === "context" ? "deploy-preview" : "preview"
+                  }
+                  options={[
+                    ...(type === "context"
+                      ? [
+                          { value: "deploy-preview", label: "Deploy Preview" },
+                          { value: "branch-deploy", label: "Branch deploy" },
+                        ]
+                      : [{ value: "preview", label: "Preview" }]),
+                    { value: "production", label: "Production" },
+                  ]}
+                />
+              ) : (
+                <Input
+                  id={`ci-job-${name}`}
+                  name={name}
+                  type={type ?? "text"}
+                  defaultValue={
+                    provider === "sonarqube" && name === "endpoint"
+                      ? "https://sonarcloud.io"
+                      : undefined
+                  }
+                  required
+                  min={type === "number" ? 1 : undefined}
+                  max={
+                    name === "minimum"
+                      ? 100
+                      : type === "number"
+                        ? Number.MAX_SAFE_INTEGER
+                        : undefined
+                  }
+                  pattern={name === "commit" ? "[0-9a-f]{40}" : undefined}
+                />
+              )}
+            </Field>
+          ))}
+          {organization && provider === "netlify" ? (
+            <NetlifyAccess
+              authorize={organization.authorizeNetlify}
+              change={(waiting) => {
+                setResources(undefined);
+                setAuthorizing(waiting);
               }}
             >
-              {published
-                ? "Find published results"
-                : isDeployment(provider)
-                  ? `Find ${providerName(provider)} ${resourceName}s`
-                  : provider === "gitlab"
-                    ? "Find GitLab projects"
-                    : "Find Azure pipelines"}
-            </Button>
-            {resources &&
-              (resources.length ? (
+              {credential}
+            </NetlifyAccess>
+          ) : (
+            credential
+          )}
+          {resourceField && !authorizing && (
+            <>
+              {published && (
                 <Field>
-                  <FieldLabel htmlFor="ci-resources">
-                    Select a {resourceName}
+                  <FieldLabel htmlFor="ci-sample">
+                    Sample commit SHA for lookup (optional)
                   </FieldLabel>
-                  <select
-                    className="w-full min-w-0 rounded-md border bg-background p-2"
-                    id="ci-resources"
-                    defaultValue=""
-                    onChange={(event) => {
-                      const input =
-                        event.currentTarget.form?.elements.namedItem(
-                          resourceField,
-                        );
-                      if (
-                        input instanceof HTMLInputElement &&
-                        event.currentTarget.value
-                      ) {
-                        if (published) {
-                          const result =
-                            resources[Number(event.currentTarget.value)];
-                          const field =
-                            event.currentTarget.form?.elements.namedItem(
-                              provider === "github_checks"
-                                ? "check_name"
-                                : "status_name",
-                            );
-                          if (!(field instanceof HTMLInputElement) || !result)
-                            return;
-                          field.value = result.name;
-                          input.value = String(result.id);
-                        } else input.value = event.currentTarget.value;
-                        input.focus();
-                        setResources(undefined);
-                      }
-                    }}
-                  >
-                    <option value="">Choose a {resourceName}</option>
-                    {resources.map((item, index) => (
-                      <option
-                        key={published ? index : item.id}
-                        value={published ? index : item.id}
-                      >
-                        {item.name}
-                        {item.name !== item.id && ` (#${item.id})`}
-                      </option>
-                    ))}
-                  </select>
+                  <Input id="ci-sample" name="sample" maxLength={40} />
+                  <p className="text-sm text-muted-foreground">
+                    Enter the repository or project, token and a commit that
+                    already has results. Pick the matching publisher and name
+                    below, or enter both manually.
+                  </p>
                 </Field>
-              ) : (
-                <p role="status" className="text-sm text-muted-foreground">
-                  No resources found. Check token access or enter the ID
-                  directly.
-                </p>
-              ))}
-          </>
-        )}
-      </fieldset>
+              )}
+              <Button
+                type="button"
+                size="sm"
+                className="w-fit"
+                variant="outline"
+                onClick={(event) => {
+                  const form = event.currentTarget.form;
+                  if (form) void discover(form);
+                }}
+              >
+                {published
+                  ? "Find published results"
+                  : isDeployment(provider)
+                    ? `Find ${providerName(provider)} ${resourceName}s`
+                    : provider === "gitlab"
+                      ? "Find GitLab projects"
+                      : "Find Azure pipelines"}
+              </Button>
+              {resources &&
+                (resources.length ? (
+                  <Field>
+                    <FieldLabel htmlFor="ci-resources">
+                      Select a {resourceName}
+                    </FieldLabel>
+                    <IntegrationSelect
+                      id="ci-resources"
+                      disabled={pending}
+                      placeholder={`Choose a ${resourceName}`}
+                      options={resources.map((item, index) => ({
+                        value: String(index),
+                        label:
+                          item.name === item.id
+                            ? item.name
+                            : `${item.name} (#${item.id})`,
+                      }))}
+                      onValueChange={(index) => {
+                        const result = resources[Number(index)];
+                        const inputs = formRef.current?.elements;
+                        const input = inputs?.namedItem(resourceField);
+                        if (!result || !(input instanceof HTMLInputElement))
+                          return;
+                        if (published) {
+                          const field = inputs?.namedItem(
+                            provider === "github_checks"
+                              ? "check_name"
+                              : "status_name",
+                          );
+                          if (!(field instanceof HTMLInputElement)) return;
+                          field.value = result.name;
+                        }
+                        input.value = String(result.id);
+                        setResources(undefined);
+                        input.focus();
+                      }}
+                    />
+                  </Field>
+                ) : (
+                  <p role="status" className="text-sm text-muted-foreground">
+                    No resources found. Check token access or enter the ID
+                    directly.
+                  </p>
+                ))}
+            </>
+          )}
+        </fieldset>
+      )}
       {!results && policies.length > 0 && (
         <details
           open={selected.length > 0}
@@ -578,9 +667,19 @@ export function ConfigureIntegration({
           )}
         </details>
       )}
-      {!results && <ReviewField id="ci-setup-reviewer" reviewers={reviewers} />}
+      {!results && (
+        <ReviewField
+          pending={pending}
+          id="ci-setup-reviewer"
+          reviewers={reviewers}
+        />
+      )}
       <div className="flex gap-2">
-        <Button type="submit" size="sm" disabled={pending}>
+        <Button
+          type="submit"
+          size="sm"
+          disabled={pending || authorizing || (guided && !choice)}
+        >
           Save integration
         </Button>
         <Button
@@ -590,6 +689,7 @@ export function ConfigureIntegration({
           disabled={pending}
           onClick={() => {
             receipt({});
+            setResources(undefined);
             setSelected([]);
             setOpen(false);
             organization?.close();
@@ -604,31 +704,30 @@ export function ConfigureIntegration({
 
 export function ReviewField({
   id,
+  pending,
   reviewers,
 }: {
   id: string;
+  pending: boolean;
   reviewers: IntegrationProvider[];
 }) {
-  const [selected, setSelected] = useState("");
+  const [selected, setSelected] = useState("none");
   if (!reviewers.length) return null;
   const provider = reviewers.find((item) => item === selected);
   return (
     <Field>
       <FieldLabel htmlFor={id}>Advisory review</FieldLabel>
-      <select
+      <IntegrationSelect
         id={id}
-        name="reviewer"
-        className="rounded-md border bg-background p-2"
         value={selected}
-        onChange={(event) => setSelected(event.target.value)}
-      >
-        <option value="">None</option>
-        {reviewers.map((item) => (
-          <option key={item} value={item}>
-            {providerName(item)}
-          </option>
-        ))}
-      </select>
+        onValueChange={setSelected}
+        disabled={pending}
+        options={[
+          { value: "none", label: "None" },
+          ...reviewers.map((value) => ({ value, label: providerName(value) })),
+        ]}
+      />
+      {provider && <input type="hidden" name="reviewer" value={provider} />}
       {provider && (
         <p className="text-sm text-muted-foreground">
           {provider === "coderabbit" ? (

@@ -19,6 +19,8 @@ import {
   ReviewField,
   type Resource,
 } from "./configure-integration";
+import { IntegrationSelect } from "./integration-select";
+import { ProviderMark } from "./provider-mark";
 import { IntegrationRuns } from "./integration-runs";
 
 export interface Connection {
@@ -266,13 +268,16 @@ export function IntegrationSettings({
                 {items.map((connection) => (
                   <li key={connection.id} className="grid gap-3 p-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <strong className="break-words text-sm">
-                          {connection.name}
-                        </strong>
-                        <p className="text-sm text-muted-foreground">
-                          {connectionSource(connection)}
-                        </p>
+                      <div className="flex min-w-0 items-center gap-3">
+                        <ProviderMark provider={connection.provider} />
+                        <div className="min-w-0">
+                          <strong className="break-words text-sm">
+                            {connection.name}
+                          </strong>
+                          <p className="text-sm text-muted-foreground">
+                            {connectionSource(connection)}
+                          </p>
+                        </div>
                       </div>
                       <div className="flex flex-wrap gap-2">
                         <IntegrationRuns
@@ -388,12 +393,15 @@ function SharedPipelines({
           key={job.id}
           className="flex flex-wrap items-center justify-between gap-2"
         >
-          <div className="min-w-0 text-sm">
-            <strong>{job.name}</strong>
-            <p className="break-words text-muted-foreground">
-              {providerName(job.provider)} · {job.label}
-              {job.reviewer && ` · ${providerName(job.reviewer)} review`}
-            </p>
+          <div className="flex min-w-0 items-center gap-3">
+            <ProviderMark provider={job.provider} />
+            <div className="min-w-0 text-sm">
+              <strong>{job.name}</strong>
+              <p className="break-words text-muted-foreground">
+                {providerName(job.provider)} · {job.label}
+                {job.reviewer && ` · ${providerName(job.reviewer)} review`}
+              </p>
+            </div>
           </div>
           <Button
             size="sm"
@@ -453,20 +461,18 @@ function PipelineForm({
     >
       <Field>
         <FieldLabel htmlFor="pipeline-binding">Pipeline</FieldLabel>
-        <select
+        <IntegrationSelect
           id="pipeline-binding"
-          className="rounded-md border bg-background p-2"
           value={binding}
-          onChange={(event) => setBinding(event.target.value)}
+          onValueChange={setBinding}
+          disabled={pending}
+          placeholder="Select a pipeline"
+          options={options.map((item) => ({
+            value: item.id,
+            label: `${providerName(item.provider)} · ${item.label}`,
+          }))}
           required
-        >
-          <option value="">Select a pipeline</option>
-          {options.map((item) => (
-            <option key={item.id} value={item.id}>
-              {`${providerName(item.provider)} · ${item.label}`}
-            </option>
-          ))}
-        </select>
+        />
       </Field>
       <Field>
         <FieldLabel htmlFor="pipeline-name">Check name</FieldLabel>
@@ -478,7 +484,12 @@ function PipelineForm({
           required
         />
       </Field>
-      <ReviewField key={binding} id="pipeline-reviewer" reviewers={reviewers} />
+      <ReviewField
+        pending={pending}
+        key={binding}
+        id="pipeline-reviewer"
+        reviewers={reviewers}
+      />
       <Button
         type="submit"
         className="w-fit"

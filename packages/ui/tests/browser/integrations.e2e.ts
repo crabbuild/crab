@@ -1,3 +1,4 @@
+import { chooseSelectOption } from "./select";
 import { expect, test, type Page } from "@playwright/test";
 import type { Connection } from "@/features/settings/integrations";
 import type { BranchProtection } from "@/lib/contracts";
@@ -237,7 +238,7 @@ test("a pipeline can be connected, required by a branch, rotated, and disconnect
   await page.goto("/team/project/settings");
   await page.getByRole("link", { name: "Integrations", exact: true }).click();
   const connect = page.getByRole("form", { name: "Connect pipeline" });
-  await connect.getByLabel("Pipeline").selectOption(binding);
+  await chooseSelectOption(connect.getByLabel("Pipeline"), binding);
   await connect.getByLabel("Check name").fill("ci/test");
   await connect.getByRole("button", { name: "Connect pipeline" }).click();
   await expect(page.getByRole("alert")).toContainText("The response was lost");
@@ -483,7 +484,10 @@ test("a fresh repository can configure Buildkite and receive separate CI and rev
   await page.goto("/team/project/settings/integrations");
   await page.getByRole("button", { name: "Add integration" }).click();
   const form = page.getByRole("form", { name: "Add integration" });
-  await form.getByLabel("Provider", { exact: true }).selectOption("buildkite");
+  await chooseSelectOption(
+    form.getByLabel("Provider", { exact: true }),
+    "buildkite",
+  );
   await form.getByLabel("Check name").fill("Build");
   await form.getByLabel("Organization slug").fill("example");
   await form.getByLabel("Pipeline slug").fill("crab-ci");
@@ -491,7 +495,7 @@ test("a fresh repository can configure Buildkite and receive separate CI and rev
   await form.getByLabel("Control branch").fill("main");
   await form.getByLabel("Control commit SHA").fill("a".repeat(40));
   await form.getByLabel("Buildkite API token").fill("fixture-provider-token");
-  await form.getByLabel("Advisory review").selectOption("coderabbit");
+  await chooseSelectOption(form.getByLabel("Advisory review"), "coderabbit");
   await expect(
     form.getByText("The review step sends pull request changes to CodeRabbit."),
   ).toBeVisible();
@@ -677,7 +681,10 @@ test("repository deployment lookup retries token errors and keeps IDs as strings
   await page.goto("/team/project/settings/integrations");
   await page.getByRole("button", { name: "Add integration" }).click();
   const form = page.getByRole("form", { name: "Add integration" });
-  await form.getByLabel("Provider", { exact: true }).selectOption("render");
+  await chooseSelectOption(
+    form.getByLabel("Provider", { exact: true }),
+    "render",
+  );
   await form.getByLabel("Check name").fill("Deploy");
   const key = form.getByLabel("Render API key");
   const find = form.getByRole("button", { name: "Find Render services" });
@@ -688,7 +695,9 @@ test("repository deployment lookup retries token errors and keeps IDs as strings
   ).toBeVisible();
   await key.fill("replacement-token");
   await find.click();
-  await form.getByLabel("Select a service").selectOption("srv-web");
+  await chooseSelectOption(form.getByLabel("Select a service"), {
+    label: "web (#srv-web)",
+  });
   await form.getByRole("button", { name: "Save integration" }).click();
   await expect(
     page.getByRole("button", { name: "Disconnect Deploy" }),

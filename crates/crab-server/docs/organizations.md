@@ -162,6 +162,42 @@ not saved until the connection is created.
 The server checks owner authority before provider calls and the Cell checks
 ownership on writes. Deleted binding IDs cannot be reused.
 
+Owners [manage shared connections](checks.md#manage-shared-connections) in
+**Connected**. Each entry includes a version. Send that version as `expected`
+in `PUT /api/organizations/{id}/integrations/{binding}` with `name` and
+an optional replacement provider `secret`. A stale version returns HTTP 409.
+Use `POST` on the binding’s `/test` endpoint with `expected` and, for commit
+results, `sha`. Tests return resource IDs and names or a result summary.
+Repository admins cannot use these owner endpoints.
+
+For [guided GitHub setup](checks.md#connect-through-github), owners use
+`POST /api/organizations/{id}/integrations/github/setup`. Send `step: "register"`
+with the one-time manifest `code` and `provider` (`github_actions` or
+`github_checks`). Use the returned `state` with `step: "repositories"` after
+installation, then `step: "choices"` with the same state, `repository_id` and
+the optional policy publisher slug `github_app`. The selected choice's
+opaque `grant` becomes `setup_grant` on the organization integration POST
+alongside `id`, `name` and optional job-only `policies` and `reviewer`.
+Crab binds the encrypted state and choices to the initiating owner,
+organization and setup step for ten minutes. A saved GitHub Checks entry's
+`reader_app_id` identifies the App used to read checks.
+
+For [guided resource selection](checks.md#choose-resources-by-name), owners
+send `provider` (`buildkite`, `vercel`, `cloudflare_pages` or `render`) and
+`secret` to `POST /api/organizations/{id}/integrations/setup`. Each response
+contains a `kind` and labeled `items`. To continue, send only the selected
+item's `state` to the same endpoint. A final item has a suggested `name` and
+a `grant`. For production deployments choose its `production` grant instead.
+Submit the chosen value as `setup_grant` using the same save request as GitHub.
+Each step is encrypted and valid for ten minutes for the initiating owner and
+organization. Discovery never returns the raw token or provider settings.
+
+For Netlify, `POST /api/organizations/{id}/integrations/netlify/oauth` with
+`client_id` starts a ticket. After approval submit the returned `state` to
+the same endpoint. Use the opaque `grant` as the Netlify `secret` for lookup,
+creation or replacement. Each step expires after ten minutes and is bound to
+the initiating owner and organization.
+
 Repository admins discover approved jobs in the `shared` array of
 `GET /api/repos/{owner}/{name}/settings/integrations`. POST `{id, binding}` to
 its `/attach` child with a fresh connection UUID and the selected binding UUID.

@@ -465,9 +465,13 @@ access.
 
 ### Share a job across an organization
 
-1. An organization owner opens **Organization settings → Integrations**, searches
-   the catalog and chooses a provider. Enter a unique connection name, the
-   trusted job settings above and a credential scoped to the control project.
+1. An organization owner opens **Organization settings → Integrations → Available**, searches
+   the catalog and chooses a provider. For GitHub, use
+   [guided setup](#connect-through-github). For Buildkite, Vercel, Cloudflare
+   Pages and Render, [choose resources by name](#choose-resources-by-name).
+   Select **Set up manually** to enter a known target directly.
+   For manual setup, enter a unique connection name, the trusted job
+   settings above and a credential scoped to the control project.
    For GitLab, enter the token and choose **Find GitLab projects**. For Azure,
    enter the organization, project and token, then **Find Azure pipelines**.
    These optional lookups return up to 50 resources. Enter an ID directly if
@@ -488,8 +492,8 @@ access.
 4. Disconnecting in the repository affects only that repository. Removing
    the shared job in organization settings revokes it everywhere. Repositories
    show the pipeline as unavailable and previous successes no longer count.
-   For credential or revision changes, create a replacement, attach it, update
-   the rules and remove the old connection.
+   To change the target, revision, reviewer or policies, create a replacement,
+   attach it, update the rules and remove the old connection.
 
 All repository admins in the organization can opt in to any shared job.
 Grant only the permissions needed for CI. Treat the control job and its
@@ -500,6 +504,88 @@ the job name, provider and label. Provider credentials stay encrypted in the
 Organization Cell. A transfer invalidates the attachment, even after transfer
 back. The limits are 32 shared jobs per organization and 16 connections of
 all kinds per repository.
+
+### Choose resources by name
+
+In **Organization settings → Integrations → Available**, choose a provider.
+Follow the provider link to create a scoped credential or use an existing one.
+Enter it once and choose **Continue**. Crab discovers resources using read-only
+requests. Complete each selection within ten minutes. **Change credential**
+clears the current selection. Changing accounts also clears the previous target.
+
+| Provider | Access | Choose |
+| --- | --- | --- |
+| [Buildkite](https://buildkite.com/docs/apis/managing-api-tokens) | `read_organizations`, `read_pipelines`, `read_builds` and `write_builds` for dispatch | Organization, control pipeline and a trusted passed build. Crab pins the pipeline UUID, branch and exact commit. |
+| [Vercel](https://vercel.com/account/tokens) | Access to the team's projects and deployments, plus team listing | Team, project and Preview or Production |
+| [Cloudflare Pages](https://developers.cloudflare.com/api/resources/accounts/methods/list/) | Account Settings Read and Pages Read on the intended account | Account, Pages project and Preview or Production |
+| [Render](https://render.com/docs/api) | API key with service and deploy access | A Git-backed service |
+
+Review the suggested name before saving. Deployment checks read results for the
+exact Git commit. Buildkite also needs the [trusted job and agent](#buildkite)
+and the Crab credentials displayed after saving. Confirm a real run under
+**Recent runs** before requiring a check.
+
+The picker reads the first page of up to 50 resources, 10 for Pages projects.
+Buildkite offers up to 20 passed builds from the default branch, excluding
+blocked builds and unresolved Git references. Use manual setup for a different
+trusted revision, a resource outside that page or a credential without account
+listing permission.
+
+### Connect through GitHub
+
+Organization owners can use **Continue with GitHub** for GitHub Actions,
+GitHub Checks and policy integrations with GitHub Checks as the result source.
+This creates a new private [GitHub App from a manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest)
+for the connection. To use an existing App, select **Set up manually**.
+
+1. For repositories owned by a GitHub organization, expand **Register under a
+   GitHub organization** and enter its handle. Leave this blank for a personal
+   account. A private App can only be installed on its owning account.
+2. Select **Continue with GitHub** and keep the Crab tab open. Review and
+   create the App in the GitHub tab. GitHub returns a temporary code to Crab.
+   The server exchanges the code and keeps the private key encrypted.
+3. Select **Install on GitHub**. Approve access only to the intended
+   repositories. Return to Crab and choose **Load repositories**. Select
+   a repository, then a workflow or a published check. The picker uses the
+   first 50 repositories and up to 50 workflows or check runs.
+4. Review the suggested name and target, then **Save integration**. Finish
+   each selection within ten minutes. Canceling or disconnecting in Crab
+   leaves the App on GitHub. Remove unused Apps from GitHub settings.
+
+Both flows request Contents read access to resolve the default branch tip.
+Actions also requests Actions write access. Select a private control
+repository and an active workflow that accepts the [Crab inputs](#github-actions).
+Crab pins the branch and commit. Configure the runner credentials as described
+above before using the job.
+
+Checks requests Checks read access. The default branch tip supplies a sample
+for discovery. Crab pins the publishing App ID and check name and verifies
+each subsequent commit independently. The reader App is separate from the
+publisher. When rotating its key under **Edit**, use the displayed reader App ID.
+
+### Manage shared connections
+
+Organization owners can search **Connected** by name, provider or target.
+Choose **Edit** to rename a connection or replace its provider credential.
+An empty credential keeps the current one. The next provider request uses
+the saved credential. Existing repository check names, required checks,
+Crab runner credentials and the pinned job stay unchanged. Revoke the old
+credential at the provider after testing the replacement.
+
+Choose **Test connection** to check read access without starting a job.
+
+- GitHub Actions lists workflows in the control repository. Buildkite and
+  Azure list pipelines. GitLab CI/CD lists projects. Deployment providers
+  list projects, sites or services. Filter the returned page by name or ID.
+  A missing target might be outside the first page.
+- For a security or quality result, enter a commit SHA where the provider
+  already published the configured result. A failed check can still prove
+  read access.
+- External CI has no standard read-only probe. Check **Recent runs** in an
+  attached repository.
+
+Verification reflects the latest manual test in the open view. It does
+not guarantee dispatch permissions or affect merge checks.
 
 ### Require policy results from a trusted job
 
@@ -575,6 +661,13 @@ start builds, promote releases or change traffic.
 | [Netlify](https://docs.netlify.com/api-and-cli-guides/api-guides/get-started-with-api/) | Site ID, deploy context and a token with site access | A matching Deploy Preview, branch deploy or production deploy is ready and was not skipped. |
 | [Cloudflare Pages](https://developers.cloudflare.com/api/resources/pages/subresources/projects/subresources/deployments/methods/list/) | Account ID, project name, preview or production and a token with Pages Read access | The final deploy stage succeeds. A skipped deployment or a checkout marked dirty cannot pass. |
 | [Render](https://api-docs.render.com/reference/list-deploys) | Git-backed service ID and an API key with service access | The service reports a live deployment of the Git commit. Image digests alone do not qualify. |
+
+For organization connections, Netlify also supports **Authorize with Netlify**.
+Enter the public client ID of a [Netlify OAuth application](https://docs.netlify.com/api-and-cli-guides/api-guides/get-started-with-api/).
+Choose **Start authorization**, follow **Approve on Netlify**, review the
+application and permissions, then return and choose **Finish authorization**.
+Select the site and save within 10 minutes. Use the same flow under **Edit**
+to replace a grant. The provider access token stays on the server.
 
 Crab requests up to 50 deployments per lookup (10 for Cloudflare Pages).
 It waits when the requested commit is absent from that page. Multiple
@@ -730,7 +823,7 @@ python3 crab_ci.py confirm
 ### GitHub Actions
 
 Use a private GitHub.com repository as the control repository, and let only trusted
-maintainers push to it. Register a private GitHub App with the **Actions: Read
+maintainers push to it. For manual setup, register a private GitHub App with the **Actions: Read
 and write** repository permission and no webhook. Install it only on the
 control repository. Enter its private key in **Add integration**. For operator provisioning, mount the key on each replica and configure the binding in TOML.
 

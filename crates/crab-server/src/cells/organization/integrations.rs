@@ -9,11 +9,16 @@ pub(crate) struct Entry {
     pub name: String,
     pub provider: Provider,
     pub label: String,
+    // The reader App authenticates Crab. The publishing App in the label identifies the check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader_app_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer: Option<Reviewer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub policies: Vec<String>,
     pub revision: [u8; 32],
+    #[serde(default)]
+    pub version: u64,
 }
 
 pub(crate) struct List;
@@ -50,6 +55,12 @@ pub(crate) struct Change {
 pub(crate) enum Action {
     Add(Entry, String),
     Remove(Uuid),
+    Update {
+        id: Uuid,
+        expected: u64,
+        name: String,
+        sealed: Option<String>,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -70,6 +81,12 @@ impl Mutation for Edit {
         use MutationResult::{Rejected, Success};
         let mut entries = List::execute(context, ())?;
         let retired = |id| format!("{KEY}/retired/{id}");
+        let invalid_name = |name: &str| {
+            name.is_empty()
+                || name.chars().count() > 100
+                || name.trim() != name
+                || name.chars().any(char::is_control)
+        };
         match input.action {
             Action::Add(entry, sealed) => {
                 let id = entry.id;
@@ -85,15 +102,45 @@ impl Mutation for Edit {
                 }
                 if entries.len() >= 32
                     || id.is_nil()
-                    || entry.name.is_empty()
-                    || entry.name.chars().count() > 100
-                    || entry.name.trim() != entry.name
-                    || entry.name.chars().any(char::is_control)
+                    || entry.version != 0
+                    || invalid_name(&entry.name)
                 {
                     return Ok(Rejected(Outcome::Invalid));
                 }
                 context.put_document(&format!("{KEY}/{id}"), &sealed)?;
                 entries.push(entry);
+            }
+            Action::Update {
+                id,
+                expected,
+                name,
+                sealed,
+            } => {
+                if invalid_name(&name) {
+                    return Ok(Rejected(Outcome::Invalid));
+                }
+                if entries
+                    .iter()
+                    .any(|e| e.id != id && e.name.eq_ignore_ascii_case(&name))
+                {
+                    return Ok(Rejected(Outcome::Conflict));
+                }
+                let Some(entry) = entries
+                    .iter_mut()
+                    .find(|e| e.id == id && e.version == expected)
+                else {
+                    return Ok(Rejected(Outcome::Conflict));
+                };
+                if expected >= MAX_VERSION {
+                    return Ok(Rejected(Outcome::Conflict));
+                }
+                // Provider credential rotation cannot change the pinned job. Preserve
+                // the attachment revision so repositories keep their approved target.
+                if let Some(sealed) = sealed {
+                    context.put_document(&format!("{KEY}/{id}"), &sealed)?;
+                }
+                entry.version = expected + 1;
+                entry.name = name;
             }
             Action::Remove(id) => {
                 let Some(index) = entries.iter().position(|entry| entry.id == id) else {

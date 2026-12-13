@@ -1,3 +1,4 @@
+import { chooseSelectOption } from "./select";
 import { expect, test, type Page } from "@playwright/test";
 import {
   expectNoAccessibilityViolations,
@@ -1741,7 +1742,9 @@ test("owners search, configure and revoke an organization CI job", async ({
   await page.getByLabel("Control commit SHA").fill("b".repeat(40));
   await page.getByLabel("GitLab API token").fill("fixture-token");
   await page.getByRole("button", { name: "Find GitLab projects" }).click();
-  await page.getByLabel("Select a project").selectOption("17");
+  await chooseSelectOption(page.getByLabel("Select a project"), {
+    label: "team/ci (#17)",
+  });
   await expect(page.getByLabel("GitLab.com project ID")).toHaveValue("17");
   await page.getByRole("button", { name: "Save integration" }).click();
   await expect(page.getByLabel("Organization CI token")).toHaveValue(
@@ -1796,7 +1799,9 @@ test("Azure pipeline lookup errors preserve the setup form and allow retry", asy
   ).toBeVisible();
   await credential.fill("replacement-token");
   await find.click();
-  await page.getByLabel("Select a pipeline").selectOption("42");
+  await chooseSelectOption(page.getByLabel("Select a pipeline"), {
+    label: "Build (#42)",
+  });
   await expect(page.getByLabel("YAML pipeline ID")).toHaveValue("42");
   await expect(page.getByLabel("Connection name")).toHaveValue("Build");
   await page.getByRole("button", { name: "Cancel", exact: true }).click();
@@ -1834,6 +1839,7 @@ test("GitHub Actions setup preserves the multiline App key and numeric IDs", asy
   );
   await page.goto(root + "?tab=integrations");
   await page.getByRole("button", { name: "Connect GitHub Actions" }).click();
+  await page.getByRole("button", { name: "Set up manually" }).click();
   await page.getByLabel("Connection name").fill("Test PRs");
   await page.getByLabel("Control repository (owner/name)").fill("team/control");
   await page.getByLabel("Repository ID").fill("11");
@@ -1896,6 +1902,7 @@ test("an owner connects existing security results without issuing checkout crede
     page.getByRole("region", { name: "Result connectors" }).getByRole("button"),
   ).toHaveCount(2);
   await page.getByRole("button", { name: "Connect GitHub Checks" }).click();
+  await page.getByRole("button", { name: "Set up manually" }).click();
   await expect(page.getByLabel("Advisory review")).toHaveCount(0);
   await page.getByLabel("Connection name").fill("Release policy");
   await page.getByLabel("GitHub repository (owner/name)").fill("team/mirror");
@@ -1934,7 +1941,7 @@ test("an organization review step gets its own reporting token", async ({
   await page.getByLabel("Control branch").fill("main");
   await page.getByLabel("Control commit SHA").fill("a".repeat(40));
   await page.getByLabel("GitLab API token").fill("fixture-token");
-  await page.getByLabel("Advisory review").selectOption("clippy");
+  await chooseSelectOption(page.getByLabel("Advisory review"), "clippy");
   await expect(
     page.getByText(/cargo clippy --message-format=json/),
   ).toBeVisible();
@@ -2060,12 +2067,13 @@ test("policy setup discovers the exact publisher and published check", async ({
   await page.goto(root + "?tab=integrations");
   await page.getByLabel("Search connectors").fill("socket");
   await page.getByRole("button", { name: "Connect Socket policy" }).click();
+  await page.getByRole("button", { name: "Set up manually" }).click();
   await page.getByLabel("GitHub repository (owner/name)").fill("team/mirror");
   await page.getByLabel("Sample commit SHA").fill(sha);
   await page.getByRole("button", { name: "Find published results" }).click();
-  await page
-    .getByLabel("Select a published result")
-    .selectOption({ label: "Socket policy (#42)" });
+  await chooseSelectOption(page.getByLabel("Select a published result"), {
+    label: "Socket policy (#42)",
+  });
   await expect(page.getByLabel("Publishing GitHub App ID")).toHaveValue("42");
   await expect(page.getByLabel("Exact check name")).toHaveValue(
     "Socket policy",
@@ -2110,7 +2118,7 @@ test("policy setup binds multiple required decisions to the chosen CI job", asyn
   );
   await page.goto(root + "?tab=integrations");
   await page.getByRole("button", { name: "Connect Snyk policy" }).click();
-  await page.getByLabel("Result source").selectOption("gitlab");
+  await chooseSelectOption(page.getByLabel("Result source"), "gitlab");
   await expect(page.getByRole("checkbox", { name: "Snyk" })).toBeChecked();
   await page.getByRole("checkbox", { name: "Cosign" }).check();
   await expect(page.locator("pre")).toContainText('"provider": "cosign"');
@@ -2283,15 +2291,19 @@ for (const example of [
     await catalog
       .getByRole("button", { name: `Connect ${name}`, exact: true })
       .click();
+    if (provider !== "netlify")
+      await page.getByRole("button", { name: "Set up manually" }).click();
     await page.getByLabel("Connection name").fill("Web deployment");
     if (account) await page.getByLabel(account[0]).fill(account[2]);
     if (environment)
-      await page.getByLabel(environment[0]).selectOption(environment[2]);
+      await chooseSelectOption(page.getByLabel(environment[0]), environment[2]);
     await page.getByLabel(example.token).fill(secret);
     await page
       .getByRole("button", { name: `Find ${name} ${resource}s` })
       .click();
-    await page.getByLabel(`Select a ${resource}`).selectOption(example.id);
+    await chooseSelectOption(page.getByLabel(`Select a ${resource}`), {
+      label: example.id === "web" ? "web" : `web (#${example.id})`,
+    });
     await expect(page.getByLabel("Advisory review")).toHaveCount(0);
     await page.getByRole("button", { name: "Save integration" }).click();
     await expect(
@@ -2300,3 +2312,526 @@ for (const example of [
     await expect(page.getByLabel("Organization CI token")).toHaveCount(0);
   });
 }
+
+test("owners verify, browse and rotate shared credentials without changing the target", async ({
+  page,
+}) => {
+  await fixture(page);
+  const path = `/api/organizations/${id}/integrations`;
+  const job = {
+    id: "01900000-0000-7000-8000-000000000077",
+    name: "Docs",
+    version: 0,
+    provider: "netlify",
+    label: "site-1 · production",
+  };
+  let tests = 0;
+  await page.route(
+    (url) => url.pathname.startsWith(path),
+    (route) => {
+      const request = route.request();
+      if (request.method() === "GET")
+        return route.fulfill({ json: { available: true, items: [job] } });
+      if (request.method() === "PUT") {
+        expect(new URL(request.url()).pathname).toBe(path + "/" + job.id);
+        expect(request.postDataJSON()).toEqual({
+          expected: 0,
+          name: "Docs production",
+          secret: "fixture-replacement",
+        });
+        job.version++;
+        job.name = "Docs production";
+        return route.fulfill({ json: { updated: true } });
+      }
+      expect(new URL(request.url()).pathname).toBe(
+        path + "/" + job.id + "/test",
+      );
+      expect(request.postDataJSON()).toEqual({ expected: 0 });
+      tests++;
+      if (tests === 1)
+        return route.fulfill({
+          status: 400,
+          json: { error: { message: "Could not list sites." } },
+        });
+      return route.fulfill({
+        json: {
+          selected: "site-1",
+          items: [
+            { id: "site-1", name: "Public docs" },
+            { id: "site-2", name: "Preview" },
+          ],
+        },
+      });
+    },
+  );
+  await page.goto(root + "?tab=integrations");
+  await expect(page.getByRole("tab", { name: /Connected/ })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await page.getByRole("button", { name: "Test Docs" }).click();
+  await expect(page.getByText("Could not list sites.")).toBeVisible();
+  await page.getByRole("button", { name: "Test again" }).click();
+  await expect(page.getByText("Verified this session")).toBeVisible();
+  await page.getByLabel("Filter resources").fill("site-2");
+  await expect(page.getByText("Preview", { exact: true })).toBeVisible();
+  await expect(page.getByText("Public docs")).toHaveCount(0);
+  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await page.getByRole("button", { name: "Edit Docs" }).click();
+  await page.getByLabel("Connection name").fill("Docs production");
+  await page
+    .getByLabel("Replacement provider token")
+    .fill("fixture-replacement");
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expect(
+    page.getByText("Docs production", { exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText("Not tested", { exact: true })).toBeVisible();
+  await expect(page.getByText(/site-1 · production/)).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+});
+
+test("Netlify OAuth authorization hands an opaque grant to discovery and setup", async ({
+  page,
+}) => {
+  await fixture(page);
+  const path = `/api/organizations/${id}/integrations`;
+  let saved = false;
+  await page.route(
+    (url) => url.pathname.startsWith(path),
+    (route) => {
+      const request = route.request();
+      if (request.method() === "GET")
+        return route.fulfill({
+          json: {
+            available: true,
+            items: saved
+              ? [
+                  {
+                    id: "docs",
+                    name: "Website",
+                    version: 0,
+                    provider: "netlify",
+                    label: "web",
+                  },
+                ]
+              : [],
+          },
+        });
+      const body = request.postDataJSON();
+      const suffix = new URL(request.url()).pathname.slice(path.length);
+      if (suffix === "/netlify/oauth") {
+        if (body.client_id === "client")
+          return route.fulfill({
+            json: { ticket: "test-ticket", state: "sealed-state" },
+          });
+        expect(body).toEqual({ state: "sealed-state" });
+        return route.fulfill({ json: { grant: "netlify-grant:opaque" } });
+      }
+      if (suffix === "/resources") {
+        expect(body).toEqual({
+          provider: "netlify",
+          secret: "netlify-grant:opaque",
+        });
+        return route.fulfill({ json: [{ id: "web", name: "Docs" }] });
+      }
+      expect(body.configuration).toEqual({
+        job: { provider: "netlify", site_id: "web", context: "deploy-preview" },
+        secret: "netlify-grant:opaque",
+      });
+      saved = true;
+      return route.fulfill({ json: { attached: true } });
+    },
+  );
+  await page.goto(root + "?tab=integrations");
+  await page.getByRole("button", { name: "Connect Netlify" }).click();
+  await page.getByLabel("Connection name").fill("Website");
+  await page.getByRole("button", { name: "Authorize with Netlify" }).click();
+  await expect(
+    page.getByRole("button", { name: "Save integration" }),
+  ).toBeDisabled();
+  await page.getByLabel("Netlify OAuth client ID").fill("client");
+  await page.getByRole("button", { name: "Start authorization" }).click();
+  await expect(
+    page.getByRole("link", { name: /Approve on Netlify/ }),
+  ).toHaveAttribute(
+    "href",
+    "https://app.netlify.com/authorize?response_type=ticket&ticket=test-ticket",
+  );
+  await page.getByRole("button", { name: "Finish authorization" }).click();
+  await page.getByRole("button", { name: "Find Netlify sites" }).click();
+  await chooseSelectOption(page.getByLabel("Select a site"), {
+    label: "Docs (#web)",
+  });
+  await page.getByRole("button", { name: "Save integration" }).click();
+  await expect(page.getByText("Website", { exact: true })).toBeVisible();
+});
+
+for (const actions of [true, false]) {
+  test(`guided GitHub ${actions ? "Actions" : "policy"} setup returns to the owner and saves a selection without manual fields`, async ({
+    page,
+    context,
+  }) => {
+    await fixture(page);
+    const path = `/api/organizations/${id}/integrations`;
+    const provider = actions ? "github_actions" : "github_checks";
+    const name = actions ? "CI" : "Socket";
+    let saved = false;
+    await context.route(
+      "https://github.com/settings/apps/new?*",
+      async (route) => {
+        const req = route.request();
+        const state = new URL(req.url()).searchParams.get("state");
+        const form = new URLSearchParams(req.postData()!);
+        const manifest = JSON.parse(form.get("manifest")!);
+        expect(req.method()).toBe("POST");
+        expect(manifest.public).toBe(false);
+        expect(manifest.default_permissions).toEqual(
+          actions
+            ? { contents: "read", actions: "write" }
+            : { contents: "read", checks: "read" },
+        );
+        expect(manifest.redirect_url).toBe(new URL("/", page.url()).href);
+        return route.fulfill({
+          status: 303,
+          headers: {
+            location: manifest.redirect_url + "?code=example&state=" + state,
+          },
+        });
+      },
+    );
+    await page.route(
+      (url) => url.pathname.startsWith(path),
+      (route) => {
+        const req = route.request();
+        if (req.method() === "GET")
+          return route.fulfill({
+            json: {
+              available: true,
+              reviewers: ["clippy"],
+              policies: [
+                {
+                  name: "Socket",
+                  id: "socket",
+                  github_app: "socket-security",
+                  category: "Dependency policy",
+                },
+              ],
+              items: saved
+                ? [
+                    {
+                      name,
+                      provider,
+                      id: "job",
+                      version: 0,
+                      label: "org/project",
+                    },
+                  ]
+                : [],
+            },
+          });
+        const data = req.postDataJSON();
+        if (req.url().endsWith("/github/setup")) {
+          if (data.step === "register") {
+            expect(data).toEqual({
+              step: "register",
+              code: "example",
+              provider,
+            });
+            return route.fulfill({
+              json: { state: "sealed", slug: "crab-demo" },
+            });
+          }
+          expect(data.state).toBe("sealed");
+          if (data.step === "repositories")
+            return route.fulfill({
+              json: {
+                repositories: [
+                  { id: 17, full_name: "org/project", default_branch: "main" },
+                ],
+              },
+            });
+          expect(data).toEqual({
+            step: "choices",
+            repository_id: 17,
+            state: "sealed",
+            ...(actions ? {} : { github_app: "socket-security" }),
+          });
+          return route.fulfill({
+            json: {
+              branch: "main",
+              sha: "b".repeat(40),
+              choices: [{ id: 42, name: "CI", grant: "sealed-selection" }],
+            },
+          });
+        }
+        expect(data).toEqual({
+          id: expect.any(String),
+          name,
+          reviewer: null,
+          setup_grant: "sealed-selection",
+        });
+        saved = true;
+        return route.fulfill({
+          json: actions ? { ci_token: "fixture-ci" } : { attached: true },
+        });
+      },
+    );
+    await page.goto(root + "?tab=integrations");
+    await page
+      .getByRole("button", {
+        name: actions ? "Connect GitHub Actions" : "Connect Socket policy",
+      })
+      .click();
+    await expect(page.getByLabel("GitHub App private key (PEM)")).toHaveCount(
+      0,
+    );
+    await expect(
+      page.getByRole("button", { name: "Save integration" }),
+    ).toBeDisabled();
+    await page.getByRole("button", { name: "Continue with GitHub" }).click();
+    await expect(
+      page.getByRole("link", { name: /Install on GitHub/ }),
+    ).toHaveAttribute(
+      "href",
+      "https://github.com/apps/crab-demo/installations/new",
+    );
+    await page.getByRole("button", { name: "Load repositories" }).click();
+    await chooseSelectOption(page.getByLabel("GitHub repository"), {
+      label: "org/project",
+    });
+    await chooseSelectOption(
+      page.getByLabel(actions ? "Workflow" : "Published check", {
+        exact: true,
+      }),
+      { label: actions ? "CI (#42)" : "CI (App 42)" },
+    );
+    await expect(page.getByLabel("Connection name")).toHaveValue(name);
+    await page.getByRole("button", { name: "Save integration" }).click();
+    await expect(page.getByText(name, { exact: true })).toBeVisible();
+  });
+}
+
+for (const { provider, name, fields } of [
+  {
+    provider: "buildkite",
+    name: "Buildkite",
+    fields: [
+      ["organization", "Buildkite organization"],
+      ["pipeline", "Control pipeline"],
+      ["revision", "Control build"],
+    ],
+  },
+  {
+    provider: "vercel",
+    name: "Vercel",
+    fields: [
+      ["team", "Vercel team"],
+      ["project", "Project"],
+    ],
+  },
+  {
+    provider: "cloudflare_pages",
+    name: "Cloudflare Pages",
+    fields: [
+      ["account", "Cloudflare account"],
+      ["project", "Project"],
+    ],
+  },
+  { provider: "render", name: "Render", fields: [["service", "Service"]] },
+]) {
+  test(
+    "guided setup saves a selected " +
+      name +
+      " target without resending the token",
+    async ({ page }) => {
+      await fixture(page);
+      const path = "/api/organizations/" + id + "/integrations";
+      const deploy = fields.length === 2;
+      const build = provider === "buildkite";
+      const secret = "fixture-access";
+      let saved = false;
+      await page.route(
+        (url) => url.pathname.startsWith(path),
+        (route) => {
+          const request = route.request();
+          if (request.method() === "GET")
+            return route.fulfill({
+              json: {
+                available: true,
+                items: saved
+                  ? [
+                      {
+                        id: "connection",
+                        name: "Docs",
+                        provider,
+                        label: "test",
+                      },
+                    ]
+                  : [],
+              },
+            });
+          const input = request.postDataJSON();
+          if (new URL(request.url()).pathname === path + "/setup") {
+            if (input.state === "empty")
+              return route.fulfill({ json: { kind: "project", items: [] } });
+            const level = input.state ? Number(input.state) : 0;
+            expect(input).toEqual(
+              level ? { state: String(level) } : { provider, secret },
+            );
+            const [kind] = fields[level];
+            const items =
+              level + 1 === fields.length
+                ? [
+                    {
+                      label: "Docs",
+                      name: "Docs",
+                      grant: "selected",
+                      ...(deploy ? { production: "production" } : {}),
+                    },
+                  ]
+                : [
+                    { label: "Team", state: String(level + 1) },
+                    { label: "Empty", state: "empty" },
+                  ];
+            return route.fulfill({ json: { kind, items } });
+          }
+          expect(input).toEqual({
+            id: expect.any(String),
+            name: "Docs",
+            setup_grant: deploy ? "production" : "selected",
+            reviewer: null,
+          });
+          saved = true;
+          return route.fulfill({
+            json: build ? { ci_token: "fixture-ci" } : { attached: true },
+          });
+        },
+      );
+      await page.goto(root + "?tab=integrations");
+      await page
+        .getByRole("button", { name: "Connect " + name, exact: true })
+        .click();
+      const form = page.getByRole("form", { name: "Add integration" });
+      const save = form.getByRole("button", { name: "Save integration" });
+      await expect(save).toBeDisabled();
+      await form.locator('input[type="password"]').fill(secret);
+      await form.getByRole("button", { name: "Continue with " + name }).click();
+      await expect(form.locator('input[type="password"]')).toHaveCount(0);
+      for (const [, label] of fields)
+        await chooseSelectOption(form.getByLabel(label, { exact: true }), "0");
+      await expect(form.getByLabel("Connection name")).toHaveValue("Docs");
+      if (deploy) {
+        await chooseSelectOption(
+          form.getByLabel(fields[0][1], { exact: true }),
+          "1",
+        );
+        await expect(form.getByText(/No matching resources/)).toBeVisible();
+        await expect(save).toBeDisabled();
+        await expect(form.getByLabel("Deployment environment")).toHaveCount(0);
+        for (const [, label] of fields)
+          await chooseSelectOption(
+            form.getByLabel(label, { exact: true }),
+            "0",
+          );
+        await chooseSelectOption(
+          form.getByLabel("Deployment environment"),
+          "production",
+        );
+      }
+      await save.click();
+      await expect(form).toHaveCount(0);
+      const connections = page.getByRole("region", {
+        name: "Shared connections",
+      });
+      await expect(
+        connections.getByText("Docs", { exact: true }),
+      ).toBeVisible();
+      await expect(page.getByLabel("Organization CI token")).toHaveCount(
+        build ? 1 : 0,
+      );
+    },
+  );
+}
+
+test("changing the credential after a rejected account lookup clears the old setup", async ({
+  page,
+}) => {
+  await fixture(page);
+  const path = "/api/organizations/" + id + "/integrations";
+  await page.route(
+    (url) => url.pathname.startsWith(path),
+    (route) => {
+      if (route.request().method() === "GET")
+        return route.fulfill({ json: { available: true, items: [] } });
+      expect(new URL(route.request().url()).pathname).toBe(path + "/setup");
+      const input = route.request().postDataJSON();
+      if (input.state === "expired")
+        return route.fulfill({
+          status: 400,
+          json: {
+            error: {
+              message:
+                "Provider authorization expired or changed. Connect again.",
+            },
+          },
+        });
+      if (input.state === "current")
+        return route.fulfill({
+          json: {
+            kind: "project",
+            items: [
+              {
+                label: "Docs",
+                name: "Docs",
+                grant: "preview",
+                production: "production",
+              },
+            ],
+          },
+        });
+      expect(input.provider).toBe("vercel");
+      return route.fulfill({
+        json: {
+          kind: "team",
+          items: [
+            {
+              label: "Web",
+              state: input.secret === "first" ? "expired" : "current",
+            },
+          ],
+        },
+      });
+    },
+  );
+  await page.goto(root + "?tab=integrations");
+  await page.getByRole("button", { name: "Connect Vercel" }).click();
+  const form = page.getByRole("form", { name: "Add integration" });
+  const credential = form.getByLabel("Vercel access token");
+  const start = form.getByRole("button", { name: "Continue with Vercel" });
+  const save = form.getByRole("button", { name: "Save integration" });
+  const reset = form.getByRole("button", { name: "Change credential" });
+  await credential.fill("first");
+  await start.click();
+  await chooseSelectOption(form.getByLabel("Vercel team"), "0");
+  await expect(page.getByText(/Provider authorization expired/)).toBeVisible();
+  await expect(save).toBeDisabled();
+  await reset.click();
+  await expect(credential).toHaveValue("");
+  await credential.fill("replacement");
+  await start.click();
+  await chooseSelectOption(form.getByLabel("Vercel team"), "0");
+  await chooseSelectOption(form.getByLabel("Project", { exact: true }), "0");
+  const name = form.getByLabel("Connection name");
+  await name.fill("Docs deployment");
+  await chooseSelectOption(
+    form.getByLabel("Deployment environment"),
+    "production",
+  );
+  await expect(name).toHaveValue("Docs deployment");
+  await expect(save).toBeEnabled();
+  await reset.click();
+  await expect(save).toBeDisabled();
+  await expect(name).toHaveCount(0);
+  await expect(credential).toHaveValue("");
+});

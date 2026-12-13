@@ -74,6 +74,69 @@ struct RunRepository {
     id: u64,
 }
 
+pub(super) fn jwt(id: u64, key: &EncodingKey) -> std::result::Result<String, ProviderError> {
+    let now = now_ms()? / 1000;
+    jsonwebtoken::encode(
+        &Header::new(Algorithm::RS256),
+        &Claims {
+            iss: id.to_string(),
+            iat: now.saturating_sub(60),
+            exp: now.saturating_add(480),
+        },
+        key,
+    )
+    .map_err(|_| ProviderError::Rejected)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Installation {
+    pub app_id: u64,
+    pub installation: u64,
+    pub repository_id: u64,
+}
+
+impl Installation {
+    pub(super) fn valid(&self, pem: &str) -> bool {
+        [self.app_id, self.installation, self.repository_id]
+            .into_iter()
+            .all(|id| app::number(id).is_ok())
+            && pem.len() <= MAX_KEY
+            && EncodingKey::from_rsa_pem(pem.as_bytes()).is_ok()
+    }
+
+    pub(super) async fn checks_token(
+        &self,
+        client: &reqwest::Client,
+        pem: &str,
+    ) -> std::result::Result<String, ProviderError> {
+        let key = EncodingKey::from_rsa_pem(pem.as_bytes()).map_err(|_| ProviderError::Rejected)?;
+        let request = api_request(
+            client,
+            reqwest::Method::POST,
+            &format!("app/installations/{}/access_tokens", self.installation),
+        )
+        .bearer_auth(jwt(self.app_id, &key)?)
+        .json(&json!({"repository_ids":[self.repository_id], "permissions":{"checks":"read"}}));
+        let token: Token = http::send(request).await?;
+        Ok(token.token)
+    }
+}
+
+pub(super) fn api_request(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    path: &str,
+) -> reqwest::RequestBuilder {
+    let request = client
+        .request(method, format!("https://api.github.com/{path}"))
+        .header("X-GitHub-Api-Version", API_VERSION)
+        .header("Accept", "application/vnd.github+json");
+    #[cfg(test)]
+    let request = deployments::tests::route(request);
+    request
+}
+
 impl GitHubActions {
     pub(super) async fn load(config: &crate::GitHubActionsBinding) -> crate::Result<Self> {
         let unreadable = || crate::Error::Config("GitHub App key file could not be read");
@@ -119,20 +182,6 @@ impl GitHubActions {
         })
     }
 
-    fn jwt(&self) -> std::result::Result<String, ProviderError> {
-        let now = now_ms()? / 1000;
-        jsonwebtoken::encode(
-            &Header::new(Algorithm::RS256),
-            &Claims {
-                iss: self.config.app_id.to_string(),
-                iat: now.saturating_sub(60),
-                exp: now.saturating_add(480),
-            },
-            &self.key,
-        )
-        .map_err(|_| ProviderError::Rejected)
-    }
-
     fn request(
         &self,
         method: reqwest::Method,
@@ -152,8 +201,12 @@ impl GitHubActions {
     async fn actor(&self) -> std::result::Result<&str, ProviderError> {
         self.actor
             .get_or_try_init(|| async {
-                let app: App =
-                    http::send(self.request(reqwest::Method::GET, "app", &self.jwt()?)?).await?;
+                let app: App = http::send(self.request(
+                    reqwest::Method::GET,
+                    "app",
+                    &jwt(self.config.app_id, &self.key)?,
+                )?)
+                .await?;
                 if app.id != self.config.app_id
                     || app.slug.is_empty()
                     || !app
@@ -183,11 +236,15 @@ impl GitHubActions {
             self.config.installation
         );
         let minted: Token = http::send(
-            self.request(reqwest::Method::POST, &path, &self.jwt()?)?
-                .json(&json!({
-                    "repository_ids": [self.config.repository_id],
-                    "permissions": {"actions": "write"},
-                })),
+            self.request(
+                reqwest::Method::POST,
+                &path,
+                &jwt(self.config.app_id, &self.key)?,
+            )?
+            .json(&json!({
+                "repository_ids": [self.config.repository_id],
+                "permissions": {"actions": "write"},
+            })),
         )
         .await?;
         *cached = Some((minted.token.clone(), now));
@@ -212,6 +269,19 @@ impl GitHubActions {
             return Err(ProviderError::Unconfirmed);
         }
         http::json(response).await
+    }
+
+    pub(super) async fn workflows(&self) -> Result<Vec<managed::Resource>> {
+        #[derive(Deserialize)]
+        struct Page {
+            workflows: Vec<managed::Resource>,
+        }
+        let page: Page = self.api(reqwest::Method::GET, "actions/workflows", |r| {
+            r.query(&[("per_page","50")])
+        }).await.map_err(|_| {
+            Error::Invalid("Could not list workflows. Check the GitHub App installation and repository access.")
+        })?;
+        Ok(page.workflows)
     }
 
     fn url(&self, run: u64) -> String {
