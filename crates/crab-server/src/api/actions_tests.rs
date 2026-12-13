@@ -42,7 +42,7 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
     .await;
     let workflows = path.join(".github/workflows");
     std::fs::create_dir_all(workflows.join("nested")).unwrap();
-    let definition = include_bytes!("../../../tests/actions/node.yml");
+    let definition = include_bytes!("../../tests/actions/node.yml");
     std::fs::write(workflows.join("node.yml"), definition).unwrap();
     std::fs::write(workflows.join("nested/hidden.yaml"), definition).unwrap();
     std::fs::write(workflows.join("large.yaml"), vec![b'x'; 65537]).unwrap();

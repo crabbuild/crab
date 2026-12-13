@@ -67,4 +67,5 @@ pub(super) async fn workflows(
 }
 
 #[cfg(test)]
+#[path = "actions_tests.rs"]
 mod tests;

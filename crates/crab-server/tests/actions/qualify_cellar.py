@@ -69,10 +69,9 @@ def main():
         if args.linux_target:
             # Register one additional integration test in the temporary test
             # harness. Keep the adapter sources, dependencies and lock unchanged.
-            shutil.copyfile(Path(__file__).with_name("runsc.rs"), source / "tests/runsc.rs")
             shutil.copytree(Path(__file__).with_name("runsc"), source / "tests/runsc")
             with (source / "Cargo.toml").open("a") as manifest:
-                manifest.write('\n[[test]]\nname = "runsc"\npath = "tests/runsc.rs"\n')
+                manifest.write('\n[[test]]\nname = "runsc"\npath = "tests/runsc/main.rs"\n')
             output = subprocess.check_output([
                 "cargo", "test", "--locked", "--no-run", "--target", args.linux_target,
                 "--test", "runsc", "--message-format=json-render-diagnostics",
