@@ -22,7 +22,7 @@ use crate::{
 use super::{Billing, Error, assets::matches_placement, root_transitions::observer};
 
 mod cleanup;
-mod lfs;
+mod retired;
 mod sweep;
 
 #[derive(Deserialize)]

@@ -1,5 +1,5 @@
 use crab_read::ReadError;
-use crab_storage::StorageError;
+use crab_storage::{StorageError, content_hash_from_path};
 use futures_util::TryStreamExt;
 use object_store::ObjectMeta;
 use sqlx_core::query_as::query_as;
@@ -11,18 +11,33 @@ use crate::billing::{
     root_transitions::placement,
 };
 
-type Retired = (String, i64, Option<String>, Option<String>, i64, bool);
+type Retired = (
+    String,
+    String,
+    i64,
+    Option<String>,
+    Option<String>,
+    i64,
+    bool,
+);
+
+#[derive(Default)]
+pub(super) struct Candidates {
+    pub(super) lfs: Vec<ObjectMeta>,
+    pub(super) xet_claims: Vec<String>,
+    pub(super) deferred: bool,
+}
 
 impl Billing {
-    pub(super) async fn retired_lfs_candidates(
+    pub(super) async fn retired_candidates(
         &self,
         repository: &Repository,
         job: &str,
         cutoff_ms: i64,
         cancel: &CancellationToken,
-    ) -> Result<(Vec<ObjectMeta>, bool), Error> {
+    ) -> Result<Candidates, Error> {
         let layout = &repository.layout;
-        let mut retired = query_as::<_, Retired>(include_str!("retired_lfs.sql"))
+        let mut retired = query_as::<_, Retired>(include_str!("retired.sql"))
             .bind(repository.id)
             .bind(placement(repository)?)
             .bind(job)
@@ -30,13 +45,31 @@ impl Billing {
             .bind(i64::from(repository.ownership_epoch))
             .bind(UPLOAD_GRACE_SECONDS)
             .fetch(&self.pool);
-        let mut candidates = Vec::new();
-        let mut deferred = false;
-        while let Some((key, size, etag, version, modified, upload)) = tokio::select! {
+        let mut candidates = Candidates::default();
+        while let Some((family, key, size, etag, version, modified, upload)) = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(ReadError::Cancelled.into()),
             item = retired.try_next() => item?,
         } {
+            // Only the repository claim can expire here. Global content must
+            // never enter the repository-local provider deletion plan.
+            if family == "xet" {
+                let path = content_hash_from_path(&key, "shards")
+                    .map(|hash| layout.shard_path(hash))
+                    .or_else(|| {
+                        content_hash_from_path(&key, "xorbs").map(|hash| layout.xorb_path(hash))
+                    })
+                    .ok_or(Error::Reconcile)?;
+                if path.as_ref() != key {
+                    return Err(Error::Reconcile);
+                }
+                if modified >= cutoff_ms {
+                    candidates.deferred = true;
+                } else {
+                    candidates.xet_claims.push(key);
+                }
+                continue;
+            }
             let path = object_path(repository, &key)?;
             let size = u64::try_from(size).map_err(|_| Error::Reconcile)?;
             if etag.is_none() && version.is_none() {
@@ -61,11 +94,11 @@ impl Billing {
                 continue;
             }
             if upload || modified >= cutoff_ms {
-                deferred = true;
+                candidates.deferred = true;
             } else {
-                candidates.push(origin);
+                candidates.lfs.push(origin);
             }
         }
-        Ok((candidates, deferred))
+        Ok(candidates)
     }
 }

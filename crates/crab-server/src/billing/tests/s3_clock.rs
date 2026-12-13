@@ -32,7 +32,7 @@ async fn aws_s3_billing_clock_matches_exact_native_versions() {
 #[ignore = "requires disposable versioned AWS S3, PostgreSQL, and Stripe test credentials"]
 async fn aws_s3_billing_reclaims_only_retired_lfs_incarnations() {
     let (harness, _) = versioned_billing_harness().await;
-    super::exercise_retired_lfs(harness, true).await;
+    super::exercise_retired_payloads(harness, true, false).await;
 }
 
 #[tokio::test]

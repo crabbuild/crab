@@ -239,10 +239,20 @@ async fn expired_draft_attempt_without_a_stripe_match_stays_on_hold() {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
 async fn retained_payload_baseline_keeps_a_historical_lfs_object_once() {
-    exercise_retired_lfs(restoration::billing_harness().await, false).await;
+    exercise_retired_payloads(restoration::billing_harness().await, false, false).await;
 }
 
-async fn exercise_retired_lfs(h: crate::tests::http::Harness, versioned: bool) {
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+async fn retiring_xet_claim_preserves_sibling_capacity_and_download() {
+    exercise_retired_payloads(restoration::billing_harness().await, false, true).await;
+}
+
+async fn exercise_retired_payloads(
+    h: crate::tests::http::Harness,
+    versioned: bool,
+    replace_catalog: bool,
+) {
     use crate::tests::{git, xet};
     use crab_metadata::capsule_protocol::{
         Capsule, CapsuleRefEdit, CapsuleSection, CapsuleSectionKind, CapsuleTransaction,
@@ -296,19 +306,29 @@ async fn exercise_retired_lfs(h: crate::tests::http::Harness, versioned: bool) {
     let stages = scratch.path().join("stage");
     std::fs::create_dir(&stages).unwrap();
     let (native, catalog) = xet::stage_native_file(layout, &input, &stages).await;
-    let expected_xet_count = (catalog.xorbs().len() + catalog.shards().len()) as i64;
-    let expected_xet_bytes = catalog
+    let objects: Vec<_> = catalog
         .xorbs()
-        .values()
-        .map(|entry| entry.encoded_size())
-        .chain(catalog.shards().values().map(|entry| entry.encoded_size()))
-        .sum::<u64>() as i64;
+        .iter()
+        .map(|(hash, entry)| (layout.xorb_path(hash), entry.encoded_size()))
+        .chain(
+            catalog
+                .shards()
+                .iter()
+                .map(|(hash, entry)| (layout.shard_path(hash), entry.encoded_size())),
+        )
+        .collect();
+    let expected_xet_count = objects.len() as i64;
+    let expected_xet_bytes = objects.iter().map(|(_, size)| *size).sum::<u64>() as i64;
+    billing
+        .reserve_objects(&repository, objects.clone())
+        .await
+        .unwrap();
     let history = git::history_with_entries(&[
         ("a.lfs", 0o100644, &pointer),
         ("b.lfs", 0o100644, &pointer),
         ("native.bin", 0o100644, &native),
     ]);
-    let old = xet::publish_history(layout, "refs/heads/main", history, catalog).await;
+    let old = xet::publish_history(layout, "refs/heads/main", history, catalog.clone()).await;
     let cancel = CancellationToken::new();
     let limits = CapsuleReadLimits {
         max_capsule_bytes: crate::integrity::MAX_CONTROL_BYTES,
@@ -371,7 +391,24 @@ async fn exercise_retired_lfs(h: crate::tests::http::Harness, versioned: bool) {
     crab_write::capsule_protocol::publish(layout, base, &transaction, capsule)
         .await
         .unwrap();
-    checkpoint("replacement").await;
+    if replace_catalog {
+        // Only live.lfs remains visible. An ordinary checkpoint reuses
+        // the catalog even after replacing the entire branch history.
+        let current = open_view(layout, limits).await.unwrap();
+        let publication =
+            crab_remote::checkpoint::publish_capsule_checkpoint_with_catalog_from_view(
+                layout,
+                &current,
+                crab_metadata::capsule_protocol::PointerCatalog::new(),
+                crate::integrity::MAX_CONTROL_BYTES,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(publication.published);
+    } else {
+        checkpoint("replacement").await;
+    }
     let view = open_view(layout, limits).await.unwrap();
     assert_ne!(view.refs()["refs/heads/main"], old);
     let history = load_history_chain(
@@ -678,6 +715,57 @@ async fn exercise_retired_lfs(h: crate::tests::http::Harness, versioned: bool) {
     let token = h.write(reqwest::Method::POST, "/api/git-token", &owner, serde_json::json!({
         "owner": repository.config.owner, "repository": repository.config.name, "access": "write",
     })).await.error_for_status().unwrap().json::<serde_json::Value>().await.unwrap();
+    let xet_keys = objects
+        .iter()
+        .map(|(path, _)| path.to_string())
+        .collect::<Vec<_>>();
+    let claims = |repo: Uuid| {
+        query_scalar::<_, i64>(
+        "SELECT count(*) FROM crab_billing_storage_claims WHERE repository=$1 AND object_key=ANY($2)"
+    ).bind(repo).bind(&xet_keys).fetch_one(&billing.pool)
+    };
+    assert_eq!(claims(id).await.unwrap(), expected_xet_count);
+    let sibling = if replace_catalog {
+        let created: serde_json::Value = h.write(
+            reqwest::Method::POST,
+            &format!("/api/organizations/{organization}/repositories/creation"),
+            &owner,
+            serde_json::json!({"request_id": Uuid::now_v7(), "name": "shared-xet", "description": "", "visibility": "private"}),
+        ).await.error_for_status().unwrap().json().await.unwrap();
+        let other = h
+            .server
+            .repositories
+            .by_id(serde_json::from_value(created["id"].clone()).unwrap())
+            .unwrap();
+        let balance = billing
+            .storage_limit(organization)
+            .await
+            .unwrap()
+            .reserved_bytes;
+        billing.reserve_objects(&other, objects).await.unwrap();
+        assert_eq!(
+            billing
+                .storage_limit(organization)
+                .await
+                .unwrap()
+                .reserved_bytes,
+            balance
+        );
+        let commit = xet::publish_history(
+            &other.layout,
+            "refs/heads/main",
+            git::history_with_entries(&[("native.bin", 0o100644, &native)]),
+            catalog,
+        )
+        .await;
+        billing
+            .capture_retained_payloads(&h.server, &other, &cancel)
+            .await
+            .unwrap();
+        Some((other, commit, balance))
+    } else {
+        None
+    };
     let legacy = retained_lfs.head(&oid).await.unwrap();
     let reserved = || {
         query_scalar::<_,bool>("SELECT EXISTS (SELECT 1 FROM crab_billing_storage_claims WHERE repository=$1 AND object_key=$2)")
@@ -705,6 +793,39 @@ async fn exercise_retired_lfs(h: crate::tests::http::Harness, versioned: bool) {
         .await
         .unwrap();
     assert_eq!(retained_lfs.get(&oid).await.unwrap(), body);
+    if let Some((other, commit, balance)) = sibling {
+        assert_eq!(claims(id).await.unwrap(), 0);
+        assert_eq!(claims(other.id).await.unwrap(), expected_xet_count);
+        assert_eq!(
+            billing
+                .storage_limit(organization)
+                .await
+                .unwrap()
+                .reserved_bytes,
+            balance
+        );
+        let bytes = h
+            .http
+            .get(format!(
+                "{}/api/repos/{}/{}/crab-content?rev={commit}&path_hex={}",
+                h.origin,
+                other.config.owner,
+                other.config.name,
+                crate::api::encode_hex(b"native.bin")
+            ))
+            .header(reqwest::header::COOKIE, &owner)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), std::fs::read(&input).unwrap().as_slice());
+    } else {
+        assert_eq!(claims(id).await.unwrap(), expected_xet_count);
+    }
     billing
         .capture_retained_payloads(&h.server, &repository, &cancel)
         .await

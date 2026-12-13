@@ -259,6 +259,15 @@ fence. Active reader claims can defer completion. Use the managed command so
 object intervals have an ordered source and billing can replay the retirement
 before any bytes are removed from current reads.
 
+Xet shards and xorbs are shared across the storage root. The sweep can
+release the retiring repository's claim once the applied retirement closes
+the key's interval, no later interval references it, grace has elapsed and
+readers have drained. A branch rewrite can leave the catalog intact. In
+that case the key remains reserved. A sibling's claim keeps the key in the
+payer's balance. Other organizations keep independent balances. A completed
+sweep says nothing about physical deletion of global Xet objects. Keep
+their provider footprint in the capacity forecast.
+
 For LFS, the sweep uses the verified object incarnation from the interval closed
 by the retirement. Later retained references and recent uploads protect that
 object. Managed Git LFS and catalog S3 uploads hold shared admission and record
@@ -931,7 +940,11 @@ payers. Continuous retained-storage coverage requires separate qualification.
 The payload baseline fixture retains a Git LFS object only through a
 historical checkpoint. It interrupts capture by removing that object from
 the test store, then restores it and verifies cursor recovery, exact LFS
-and Xet totals, and exclusion of an unreferenced LFS upload.
+and Xet totals, and exclusion of an unreferenced LFS upload. The companion
+`retiring_xet_claim_preserves_sibling_capacity_and_download` fixture replaces
+the catalog before capture, retires its historical reference, then verifies
+the sibling's claim, payer balance and byte-identical HTTP download. Run each
+fixture with a fresh database.
 
 The automatic collection fixture attaches a separate Stripe test customer to a
 Test Clock, saves a sandbox payment method, and seals a period from certified

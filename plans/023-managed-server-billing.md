@@ -111,6 +111,12 @@ For repository-local LFS, reclamation uses the verified provider incarnation of
 the lifetime closed by the retirement. It preserves later references, protects
 newly uploaded or reused objects through a renewed 24-hour upload claim, and
 holds shared admission through LFS delivery and publication.
+For Xet, the same interval proof releases only the retiring repository's
+reservation after grace and reader drain. An ordinary checkpoint can retain
+the catalog after a branch rewrite. Only retirement of the last retained
+catalog reference qualifies the key. Sibling claims preserve the payer's
+balance. Physical cleanup of global shards and xorbs requires separate
+storage-root-wide proof of retained references, readers and pending writers.
 Period closing checks certified source totals against the union of physical
 retention intervals and terminal delivery checkpoints. PostgreSQL serializes
 admission with period close for the payer. A request samples the database

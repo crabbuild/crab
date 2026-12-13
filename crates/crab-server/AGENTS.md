@@ -676,6 +676,8 @@ These are the cross-path rules. Read them before changing any owner above.
   exclusive admission through admitted deletes and native fence release.
   Mark claims before dispatch. Resolve interrupted batches under fresh
   admission before clearing the job, even after native fence release.
+  Detach a retired Xet claim only after readers drain and the interval
+  proof excludes reuse. Never pass shared keys to repository-local deletion.
 - `src/billing/capacity.rs` owns per-payer physical payload reservations.
   Reserve before a publication becomes irrevocable. Release only after
   verified cleanup or custody transfer. Lock both payers in order before

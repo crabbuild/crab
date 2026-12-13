@@ -435,8 +435,8 @@ impl Billing {
         )
         .await?;
         let manifest = view.git_snapshot()?.manifest;
-        let (lfs, lfs_deferred) = self
-            .retired_lfs_candidates(repository, job, cutoff_ms, cancel)
+        let retired = self
+            .retired_candidates(repository, job, cutoff_ms, cancel)
             .await?;
         let plan = repository_gc::plan(
             layout,
@@ -453,7 +453,7 @@ impl Billing {
                         .await
                         .map_err(Error::HistoryCleanupLease)?,
                 ),
-                additional_objects: lfs,
+                additional_objects: retired.lfs,
             },
             cancel,
         )
@@ -497,16 +497,26 @@ impl Billing {
         {
             return Err(Error::Reconcile);
         }
-        if !keys.is_empty() {
+        let detach = !live_readers && !retired.xet_claims.is_empty();
+        if !keys.is_empty() || detach {
+            let mut tx = self.pool.begin().await?;
+            if !keys.is_empty() {
+                capacity::release(&mut tx, repository, Release::Swept(&keys, &digest)).await?;
+            }
+            if detach {
+                capacity::release(&mut tx, repository, Release::Collected(&retired.xet_claims))
+                    .await?;
+            }
+            // Recheck after taking the payer lock. Losing exclusive admission
+            // while queued must roll back removal of potentially reused claims.
+            check_cancel(cancel)?;
             lease
                 .read_retention_time()
                 .await
                 .map_err(Error::HistoryCleanupLease)?;
-            let mut tx = self.pool.begin().await?;
-            capacity::release(&mut tx, repository, Release::Swept(&keys, &digest)).await?;
             tx.commit().await?;
         }
-        if live_readers || lfs_deferred {
+        if live_readers || retired.deferred {
             return Ok(());
         }
         query(
