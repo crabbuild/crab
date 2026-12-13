@@ -242,6 +242,6 @@ fn api_routes_to_runner_and_retires_at_capacity() {
         exercise(&client, &address, "node", &profile.image, logs.path()).await;
         shutdown(api, ShutdownMode::Preserve).await;
         shutdown(runner, ShutdownMode::Preserve).await;
-        assert_empty_host(&allocation.host).await;
+        finish_test_host(&allocation.host).await;
     });
 }

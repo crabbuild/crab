@@ -95,6 +95,26 @@ exec /usr/bin/env -i PATH=/probe/runtime/bin:/usr/bin:/bin HOME=/tmp/job TMPDIR=
     npm_config_offline=true /engine.test -test.v -test.timeout=90s -test.run "^TestNodeWorkflow$/^${1}$"
 "#;
 
+// Finite loads, including if the observer disappears. Keep the buffers live
+// until cancellation or the allocation that crosses the basic profile limit.
+const PRESSURE: &str = r#"
+exec /probe/runtime/bin/node -e '
+const pages = [];
+for (let n = 0; n < 12; ++n) {
+    require("node:child_process").spawn("/bin/sleep", ["60"], {stdio:"ignore"});
+}
+for (let n = 0; n < 144; ++n) pages.push(Buffer.alloc(4 * 1024 * 1024, 7));
+console.log("loaded");
+setTimeout(() => {
+    if (process.argv[1] === "oom") {
+        for (let n = 0; n < 160; ++n) pages.push(Buffer.alloc(4 * 1024 * 1024, 7));
+        console.log("over-limit");
+    }
+    console.log(pages.length);
+}, 8000);
+' "$1"
+"#;
+
 const WORKFLOW: &str = r#"
 set -eu
 echo started >&2
@@ -127,6 +147,7 @@ impl Cell for Parent {
             let script = match name {
                 "workflow" => WORKFLOW,
                 "node" | "broken" => NODE,
+                "pressure" | "oom" => PRESSURE,
                 "cancel" => "sleep 120 & echo child-started; wait",
                 "timeout" => "sleep 120",
                 "lost" => "echo unread; sleep 120",
@@ -143,11 +164,11 @@ impl Cell for Parent {
                     address.ip().to_string(),
                     address.port().to_string()
                 ])
-            } else if matches!(name, "node" | "broken") {
-                let case = if name == "node" {
-                    "branch_moved"
-                } else {
-                    "broken_test"
+            } else if matches!(name, "node" | "broken" | "pressure" | "oom") {
+                let case = match name {
+                    "node" => "branch_moved",
+                    "broken" => "broken_test",
+                    _ => name,
                 };
                 json!(["/bin/sh", "-c", script, "probe", case])
             } else {
@@ -241,7 +262,8 @@ impl Cell for Parent {
     }
 }
 
-// Use Docker only for independent host evidence. Cellar owns every lifecycle operation.
+// Cellar owns child lifecycle. Only disposable host networks are removed by
+// the fixture, after shutdown and the late-helper observation window.
 fn docker(args: &[&str]) -> String {
     let output = Command::new("docker")
         .args(["--host", "unix:///var/run/docker.sock"])
@@ -385,6 +407,14 @@ async fn exercise(client: &reqwest::Client, address: &str, name: &str, image: &s
     let only = jobs(image);
     assert_eq!(only.len(), 64);
     let allocation = profile(&only, image);
+    let usage = |file: &str| {
+        fs::read_to_string(allocation.group.join(file))
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let idle_tasks = usage("pids.current");
     let listener = if name == "workflow" {
         assert_eq!(
             call(client, address, "cancel", "open").await,
@@ -405,6 +435,7 @@ async fn exercise(client: &reqwest::Client, address: &str, name: &str, image: &s
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut live = false;
+    let mut loaded = false;
     let expires = std::time::Instant::now() + Duration::from_secs(2);
     let deadline = std::time::Instant::now() + Duration::from_secs(80);
     loop {
@@ -461,9 +492,58 @@ async fn exercise(client: &reqwest::Client, address: &str, name: &str, image: &s
                 assert_eq!(request("cancel").await["cancel_requested"], true);
                 break;
             }
+            if matches!(name, "pressure" | "oom") && stdout == b"loaded\n" && !loaded {
+                let memory = usage("memory.current");
+                let tasks = usage("pids.current");
+                println!(
+                    "{name} charged_bytes={memory} idle_tasks={idle_tasks} loaded_tasks={tasks}"
+                );
+                assert!((512 << 20..=1 << 30).contains(&memory));
+                assert!(tasks > idle_tasks && tasks <= 1024);
+                loaded = true;
+                if name == "pressure" {
+                    let cancelled = request("cancel").await;
+                    assert_eq!(cancelled["target"], *target);
+                    assert_eq!(cancelled["cancel_requested"], true);
+                    break;
+                }
+            }
             continue;
         } else if status["state"] == "terminated" {
             assert!(live);
+            assert_eq!(status["cancel_requested"], false);
+            assert_eq!(status["cursor"], status["position"]);
+            if name == "oom" {
+                assert!(loaded);
+                let code = status["exit_code"].as_i64().unwrap();
+                assert_ne!(code, 0);
+                // Cellar collects the exec exit. Docker's container init can
+                // die with a different code during the very same OOM kill.
+                let until = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+                    + 1;
+                let event = docker(&[
+                    "events",
+                    "--since",
+                    "3m",
+                    "--until",
+                    &until.to_string(),
+                    "--filter",
+                    &format!("container={id}"),
+                    "--filter",
+                    "event=exec_die",
+                    "--format",
+                    r#"{{index .Actor.Attributes "execID"}} {{index .Actor.Attributes "exitCode"}}"#,
+                ]);
+                assert_eq!(
+                    event,
+                    format!("{} {code}", target["exec_id"].as_str().unwrap())
+                );
+                println!("memory limit exec_exit={code}");
+                break;
+            }
             let output = std::str::from_utf8(&stdout).unwrap();
             assert_eq!(
                 status["exit_code"],
@@ -471,8 +551,6 @@ async fn exercise(client: &reqwest::Client, address: &str, name: &str, image: &s
                 "{output} stderr={}",
                 String::from_utf8_lossy(&stderr)
             );
-            assert_eq!(status["cancel_requested"], false);
-            assert_eq!(status["cursor"], status["position"]);
             let passed = match name {
                 "workflow" => {
                     assert_eq!(stderr, b"started\n");
@@ -503,12 +581,23 @@ async fn exercise(client: &reqwest::Client, address: &str, name: &str, image: &s
     }
     // Collection failure is recorded before the asynchronous stop. Prove that
     // stop independently so deletion cannot conceal a missed cancellation.
-    if matches!(name, "cancel" | "timeout" | "overflow") {
+    if matches!(name, "cancel" | "timeout" | "overflow" | "pressure" | "oom") {
         let stop = std::time::Instant::now() + Duration::from_secs(10);
         while !docker(&["ps", "--quiet", "--filter", &format!("id={id}")]).is_empty() {
             assert!(std::time::Instant::now() < stop, "{name} left {id} running");
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
+    }
+    if name == "oom" {
+        assert_eq!(
+            docker(&[
+                "inspect",
+                "--format",
+                "{{.State.OOMKilled}} {{.State.ExitCode}}",
+                id
+            ]),
+            "true 137"
+        );
     }
     assert_eq!(request("retire").await, true);
     assert_absent(id);
@@ -561,7 +650,7 @@ async fn managed_runsc() {
         .build()
         .unwrap();
     for name in [
-        "workflow", "cancel", "timeout", "node", "broken", "overflow",
+        "workflow", "cancel", "timeout", "pressure", "oom", "node", "broken", "overflow",
     ] {
         exercise(&client, &address, name, &image, logs.path()).await;
     }
@@ -609,10 +698,11 @@ async fn retire(
     assert!(!allocation.group.try_exists().unwrap());
     println!("lost target={id} retired=true");
     shutdown(node, ShutdownMode::Handoff).await;
-    assert_empty_host(&allocation.host).await;
+    finish_test_host(&allocation.host).await;
 }
 
-async fn assert_empty_host(host: &str) {
+async fn finish_test_host(host: &str) {
+    assert!(host.len() == 64 && host.bytes().all(|c| c.is_ascii_hexdigit()));
     // The daemon can finish an in-flight create after the first empty list.
     // Watch for late helpers through Cellar's ten-second cleanup budget.
     let until = std::time::Instant::now() + Duration::from_secs(10);
@@ -635,6 +725,27 @@ async fn assert_empty_host(host: &str) {
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+
+    // Cellar retains the two bridges for a restart. These test hosts have
+    // unique temporary state directories and will never reopen after this point.
+    let filter = format!("label=cellar.host={host}");
+    let networks = || docker(&["network", "ls", "--no-trunc", "-q", "--filter", &filter]);
+    let prefix = format!("cellar-{}", &host[..24]);
+    for id in networks().lines() {
+        let data: Vec<Value> = serde_json::from_str(&docker(&["network", "inspect", id])).unwrap();
+        let network = &data[0];
+        assert_eq!(network["Id"], id);
+        assert_eq!(network["Labels"]["cellar.host"], host);
+        assert_eq!(network["Containers"], json!({}));
+        let suffix = if network["Internal"].as_bool().unwrap() {
+            "-internal"
+        } else {
+            ""
+        };
+        assert_eq!(network["Name"], format!("{prefix}{suffix}"));
+        assert_eq!(docker(&["network", "rm", id]), id);
+    }
+    assert!(networks().is_empty());
 }
 
 // Only the subprocess can reach these fault points. Exit without running
