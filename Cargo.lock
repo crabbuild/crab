@@ -2350,6 +2350,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "cellar-container"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "540954671c6752d80a7aeb407b9d076f9b8372e36d4fa159991ed23a7701c336"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bytes",
+ "cellar-egress",
+ "cellar-ltx",
+ "cellar-main",
+ "chrono",
+ "futures-util",
+ "hex",
+ "http-body-util",
+ "hyper 1.13.0",
+ "hyper-util",
+ "libc",
+ "nix 0.31.3",
+ "object_store 0.12.5",
+ "rand 0.8.6",
+ "rustls 0.23.40",
+ "serde",
+ "serde_json",
+ "sha1 0.10.6",
+ "sha2 0.10.9",
+ "subtle",
+ "tokio",
+ "tokio-rustls 0.26.4",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
 name = "cellar-egress"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3672,6 +3706,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "bytes",
+ "cellar-container",
  "cellar-main",
  "chacha20poly1305",
  "clap",

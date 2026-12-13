@@ -1,0 +1,730 @@
+//! Live, disposable Linux node only. Built by qualify_cellar.py in Cellar's test harness.
+use base64::{engine::general_purpose::STANDARD, Engine};
+use cellar::sdk::{containers::*, *};
+use cellar_container::ChildExecutor;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{fs, future::Future, io::Write, path::Path, process::Command, sync::Arc, time::Duration};
+use std::{
+    net::{SocketAddr, TcpListener, TcpStream},
+    sync::OnceLock,
+};
+
+#[path = "runsc/host.rs"]
+mod host;
+#[path = "../../cellar-javascript/tests/support/native.rs"]
+mod native;
+use host::start;
+
+struct App(Arc<dyn SandboxExecutor>);
+struct Parent;
+
+// Withhold the real provider's reply while the child still has durable
+// Starting intent. Only the fault subprocess registers this executor.
+struct StalledStart(Arc<ChildExecutor>);
+
+impl SandboxExecutor for StalledStart {
+    fn configuration_digest(&self) -> &str {
+        self.0.configuration_digest()
+    }
+
+    fn requires_native_capacity(&self) -> bool {
+        self.0.requires_native_capacity()
+    }
+
+    fn managed_executions(&self) -> bool {
+        self.0.managed_executions()
+    }
+
+    fn execute(
+        self: Arc<Self>,
+        context: Context,
+        operation: String,
+        input: Value,
+    ) -> HandlerFuture<Value> {
+        Box::pin(async move {
+            assert_eq!(operation, "container.start");
+            let scope = context.identity().unwrap().scope.clone();
+            self.0.clone().execute(context, operation, input).await?;
+            fs::File::create_new("started")?.write_all(scope.as_bytes())?;
+            std::future::pending().await
+        })
+    }
+}
+
+impl Application for App {
+    fn sandbox_executor(&self, class: &str) -> Option<Arc<dyn SandboxExecutor>> {
+        (class == "Sandbox").then(|| self.0.clone())
+    }
+
+    fn supports_cell(&self, class: &str) -> bool {
+        class == "Parent"
+    }
+
+    fn create_cell(
+        &self,
+        _: Context,
+        identity: &CellIdentity,
+    ) -> <HandlerFuture<Arc<dyn Cell>> as Future>::Output {
+        assert_eq!(identity.class, "Parent");
+        Ok(Arc::new(Parent))
+    }
+
+    fn invoke(self: Arc<Self>, ctx: Context, event: Invocation) -> HandlerFuture<Output> {
+        Box::pin(async move {
+            let Invocation::Fetch(request) = event else {
+                return Ok(Output::Done);
+            };
+            let parent = ctx.namespace("PARENTS")?.get_by_name("probe");
+            Ok(Output::Http(parent.fetch(&ctx, request).await?))
+        })
+    }
+}
+
+fn digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+// Only a test-owned listener on this child's internal bridge is a valid destination.
+static ENDPOINT: OnceLock<SocketAddr> = OnceLock::new();
+
+const NODE: &str = r#"
+set -eu
+echo started >&2
+exec /usr/bin/env -i PATH=/probe/runtime/bin:/usr/bin:/bin HOME=/tmp/job TMPDIR=/tmp/job \
+    npm_config_offline=true /engine.test -test.v -test.timeout=90s -test.run "^TestNodeWorkflow$/^${1}$"
+"#;
+
+const WORKFLOW: &str = r#"
+set -eu
+echo started >&2
+test "$(id -u)" = 65534
+test ! -S /var/run/docker.sock
+test "$(stat -c %d /)" = "$(stat -c %d /tmp)"
+test "$(df -B1 --output=size /tmp | tail -1)" -eq 134217728
+if dd if=/dev/zero of=/tmp/job/limit bs=1M count=129 2>/dev/null; then exit 21; fi
+test "$(stat -c %s /tmp/job/limit)" -gt 0
+test "$(df -B1 --output=avail /tmp | tail -1)" -eq 0
+rm /tmp/job/limit
+rc=0
+timeout 2 bash -c 'echo fixture > "/dev/tcp/$1/$2"' probe "$1" "$2" 2>/dev/null || rc=$?
+test "$rc" = 1 || test "$rc" = 124
+echo profile-ok
+sleep 12
+exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=/tmp TMPDIR=/tmp /engine.test -test.v -test.run '^TestAssignedJob$/^bundled$'
+"#;
+
+impl Cell for Parent {
+    fn invoke(self: Arc<Self>, ctx: Context, event: Invocation) -> HandlerFuture<Output> {
+        Box::pin(async move {
+            let Invocation::Fetch(request) = event else {
+                return Ok(Output::Done);
+            };
+            let mut parts = request.url.split('/').skip(3);
+            let name = parts.next().unwrap();
+            let action = parts.next().unwrap();
+            // Only fixed fixtures can run. The live test never accepts a caller's command.
+            let script = match name {
+                "workflow" => WORKFLOW,
+                "node" | "broken" => NODE,
+                "cancel" => "sleep 120 & echo child-started; wait",
+                "timeout" => "sleep 120",
+                "lost" => "echo unread; sleep 120",
+                "overflow" => "head -c 9437184 /dev/zero; sleep 120",
+                _ => return Ok(Output::Done),
+            };
+            let command = if name == "workflow" && action != "open" {
+                let address = ENDPOINT.get().unwrap();
+                json!([
+                    "/bin/sh",
+                    "-c",
+                    script,
+                    "probe",
+                    address.ip().to_string(),
+                    address.port().to_string()
+                ])
+            } else if matches!(name, "node" | "broken") {
+                let case = if name == "node" {
+                    "branch_moved"
+                } else {
+                    "broken_test"
+                };
+                json!(["/bin/sh", "-c", script, "probe", case])
+            } else {
+                json!(["/bin/sh", "-c", script])
+            };
+            let manifest = digest(&serde_json::to_vec(&command)?);
+            let catalog = SandboxCatalog::open(&ctx)?;
+            let child = if matches!(action, "open" | "interrupt" | "deadline") {
+                let result = catalog
+                    .start_child(
+                        &ctx,
+                        name,
+                        "SANDBOXES",
+                        json!({"options":{"enable_internet":false}}),
+                    )
+                    .await;
+                if action == "open"
+                    && result.as_ref().is_err_and(|error| {
+                        error
+                            .downcast_ref::<SandboxFailure>()
+                            .is_some_and(|failure| failure.kind == SandboxFailureKind::Capacity)
+                    })
+                {
+                    return Ok(Output::Http(
+                        http::Response::from_json(&SandboxFailureKind::Capacity)?
+                            .into_http(&ctx)?,
+                    ));
+                }
+                if action == "deadline" {
+                    let error = result.unwrap_err();
+                    let delivery = error.downcast_ref::<event_stream::DeliveryError>();
+                    assert!(
+                        matches!(delivery, Some(e) if e.code == event_stream::ErrorCode::Ambiguous),
+                        "{error:#}"
+                    );
+                    let reserved = catalog.get(&ctx, name)?.unwrap();
+                    assert_eq!(reserved.state, SandboxAllocationState::Reserved);
+                    assert_eq!(reserved.execution_scope, fs::read_to_string("started")?);
+                    exit_owner(&serde_json::to_value(&reserved)?);
+                }
+                let allocation = result?;
+                if action == "interrupt" {
+                    // Exit before replying. The observer's file is never used for recovery.
+                    assert_eq!(fs::read_to_string("fault")?, "open");
+                    exit_owner(&serde_json::to_value(&allocation)?);
+                }
+                allocation
+            } else {
+                catalog.get(&ctx, name)?.unwrap()
+            };
+            let result = if action == "allocation" {
+                serde_json::to_value(&child)?
+            } else if action == "inspect" {
+                catalog.inspect_child(&ctx, &child).await?
+            } else if action == "retire" {
+                let retired = catalog.destroy_child(&ctx, &child).await?;
+                json!(retired.state == SandboxAllocationState::Deleted)
+            } else {
+                let mut input = json!({"execution_id":"probe", "manifest_digest":manifest});
+                let operation = match action {
+                    "open" => {
+                        input = json!({});
+                        "container.capabilities"
+                    }
+                    "submit" => {
+                        input["cmd"] = command;
+                        "container.execution.submit"
+                    }
+                    "read" => {
+                        input["cursor"] = json!(parts.next().unwrap().parse::<u64>()?);
+                        "container.execution.read"
+                    }
+                    "ack" => {
+                        input["sequence"] = json!(parts.next().unwrap().parse::<u64>()?);
+                        input["chunk_digest"] = json!(parts.next().unwrap());
+                        input["commit_digest"] = json!(parts.next().unwrap());
+                        "container.execution.ack"
+                    }
+                    "cancel" => "container.execution.cancel",
+                    "observe" => "container.execution.observe",
+                    _ => return Ok(Output::Done),
+                };
+                catalog
+                    .execute_child(&ctx, &child, operation, input)
+                    .await?
+            };
+            Ok(Output::Http(
+                http::Response::from_json(&result)?.into_http(&ctx)?,
+            ))
+        })
+    }
+}
+
+// Use Docker only for independent host evidence. Cellar owns every lifecycle operation.
+fn docker(args: &[&str]) -> String {
+    let output = Command::new("docker")
+        .args(["--host", "unix:///var/run/docker.sock"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+struct Allocation {
+    group: std::path::PathBuf,
+    host: String,
+}
+
+fn profile(id: &str, image: &str) -> Allocation {
+    let data: Vec<Value> = serde_json::from_str(&docker(&["container", "inspect", id])).unwrap();
+    let container = &data[0];
+    assert_eq!(container["Id"], id);
+    assert_eq!(container["Image"], image);
+    assert_eq!(container["Config"]["User"], "65534:65534");
+    host::check_environment(&container["Config"]["Env"]);
+    let host = &container["HostConfig"];
+    assert_eq!(host["Runtime"], "runsc");
+    assert_eq!(host["CapDrop"], json!(["ALL"]));
+    assert_eq!(host["SecurityOpt"], json!(["no-new-privileges"]));
+    assert_eq!(host["Privileged"], false);
+    for mount in container["Mounts"].as_array().unwrap() {
+        assert_eq!(mount["Destination"], "/etc/resolv.conf");
+        assert_eq!(mount["RW"], false);
+    }
+    let network = host["NetworkMode"].as_str().unwrap();
+    assert_eq!(
+        docker(&["network", "inspect", "--format", "{{.Internal}}", network]),
+        "true"
+    );
+    let pid = container["State"]["Pid"].as_u64().unwrap();
+    let group = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+    let path = group.trim().strip_prefix("0::/").unwrap();
+    assert!(path.contains(id), "unexpected cgroup {path}");
+    let dir = Path::new("/sys/fs/cgroup").join(path);
+    let limit = |file: &str| {
+        fs::read_to_string(dir.join(file))
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let cpu = limit("cpu.max");
+    let memory = limit("memory.max");
+    let pids = limit("pids.max");
+    println!("{id} runsc internal={network} cpu={cpu} memory={memory} pids={pids}");
+    let (quota, period) = cpu.split_once(' ').unwrap();
+    assert_eq!(
+        quota.parse::<u64>().unwrap() * 4,
+        period.parse::<u64>().unwrap()
+    );
+    assert_eq!(memory, "1073741824");
+    assert_eq!(pids, "1024");
+    Allocation {
+        group: dir,
+        host: container["Config"]["Labels"]["cellar.host"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    }
+}
+
+async fn call(client: &reqwest::Client, address: &str, name: &str, action: &str) -> Value {
+    let url = format!("{address}/{name}/{action}");
+    let send = async || {
+        let response = client.get(&url).send().await?;
+        let status = response.status();
+        let bytes = response.bytes().await?;
+        assert!(
+            status.is_success(),
+            "{name}/{action}: {status} {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        Ok::<_, reqwest::Error>(bytes)
+    };
+    // The sink serializes receipts. Until the next frame the exact latest
+    // ack is replayable, as are observations and reads at the same cursor.
+    let bytes = match send().await {
+        Err(error) if matches!(action.split('/').next(), Some("ack" | "read" | "observe")) => {
+            eprintln!("{name}/{action} lost reply ({error}), repeating once");
+            send().await.unwrap()
+        }
+        result => result.unwrap(),
+    };
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn bridge_listener(id: &str) -> TcpListener {
+    let network = docker(&["inspect", "--format", "{{.HostConfig.NetworkMode}}", id]);
+    let gateway = docker(&[
+        "network",
+        "inspect",
+        "--format",
+        "{{(index .IPAM.Config 0).Gateway}}",
+        &network,
+    ]);
+    let listener = TcpListener::bind((gateway.as_str(), 0)).unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let control = TcpStream::connect_timeout(&endpoint, Duration::from_secs(2)).unwrap();
+    assert_eq!(listener.accept().unwrap().1, control.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    ENDPOINT.set(endpoint).unwrap();
+    listener
+}
+
+async fn admit(client: &reqwest::Client, address: &str, name: &str) {
+    // Peer samples can lag retirement. Only typed pre-submission capacity
+    // refusal allows another start for the same name. A lost reply fails the run.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let caps = call(client, address, name, "open").await;
+        if caps != json!(SandboxFailureKind::Capacity) {
+            assert!(caps["operations"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("container.execution.submit")));
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{name} blocked on capacity"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn exercise(client: &reqwest::Client, address: &str, name: &str, image: &str, logs: &Path) {
+    let request = async |action: &str| call(client, address, name, action).await;
+    admit(client, address, name).await;
+    // Check the actual child before any workflow code runs, including jobs
+    // whose collector may stop the sandbox before the first observation.
+    let only = jobs(image);
+    assert_eq!(only.len(), 64);
+    let allocation = profile(&only, image);
+    let listener = if name == "workflow" {
+        assert_eq!(
+            call(client, address, "cancel", "open").await,
+            json!(SandboxFailureKind::Capacity)
+        );
+        assert_eq!(jobs(image), only);
+        println!("host memory limit refused the second allocation");
+        Some(bridge_listener(&only))
+    } else {
+        None
+    };
+    let first = request("submit").await;
+    let target = &first["target"];
+    let id = target["container_id"].as_str().unwrap();
+    assert_eq!(id, only);
+    assert_eq!(request("submit").await["target"], *target);
+    let mut cursor = 0;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut live = false;
+    let expires = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(80);
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{name} did not settle"
+        );
+        let status = request("observe").await;
+        assert_eq!(status["target"], *target);
+        if name == "timeout" {
+            // A quiet job must be stopped by the host even if no log frame arrives.
+            assert_eq!(status["state"], "running");
+            assert_eq!(status["position"], 0);
+            if std::time::Instant::now() >= expires {
+                let cancellation = request("cancel").await;
+                assert_eq!(cancellation["target"], *target);
+                assert_eq!(cancellation["cancel_requested"], true);
+                break;
+            }
+        } else if name == "overflow" {
+            // No reader relieves backpressure. A 9 MiB write exceeds the 8 MiB spool.
+            if status["state"] == "unknown" {
+                assert!(status["position"].as_u64().unwrap() > 0);
+                assert!(status["exit_code"].is_null());
+                break;
+            }
+        } else if status["position"].as_u64().unwrap() > cursor {
+            let page = request(&format!("read/{cursor}")).await;
+            cursor += 1;
+            assert_eq!(page["sequence"], cursor);
+            let raw = STANDARD.decode(page["data"].as_str().unwrap()).unwrap();
+            let chunk = digest(&raw);
+            assert_eq!(page["chunk_digest"], chunk);
+            match page["channel"].as_str().unwrap() {
+                "stdout" => stdout.extend_from_slice(&raw),
+                "stderr" => stderr.extend_from_slice(&raw),
+                other => panic!("unexpected stream {other}"),
+            }
+            // Only synthetic fixture output enters this local immutable test sink.
+            let bytes = serde_json::to_vec(&page).unwrap();
+            let mut entry = fs::File::create_new(logs.join(format!("{name}-{cursor}"))).unwrap();
+            entry.write_all(&bytes).unwrap();
+            entry.sync_all().unwrap();
+            fs::File::open(logs).unwrap().sync_all().unwrap();
+            let ack = format!("ack/{cursor}/{chunk}/{}", digest(&bytes));
+            let receipt = request(&ack).await;
+            assert_eq!(receipt["sequence"], cursor);
+            if cursor == 1 {
+                assert_eq!(receipt, request(&ack).await);
+                live = request("observe").await["state"] == "running";
+                assert!(live, "expected output before exit");
+            }
+            if name == "cancel" && stdout.ends_with(b"child-started\n") {
+                assert_eq!(request("cancel").await["cancel_requested"], true);
+                break;
+            }
+            continue;
+        } else if status["state"] == "terminated" {
+            assert!(live);
+            let output = std::str::from_utf8(&stdout).unwrap();
+            assert_eq!(
+                status["exit_code"],
+                0,
+                "{output} stderr={}",
+                String::from_utf8_lossy(&stderr)
+            );
+            assert_eq!(status["cancel_requested"], false);
+            assert_eq!(status["cursor"], status["position"]);
+            let passed = match name {
+                "workflow" => {
+                    assert_eq!(stderr, b"started\n");
+                    assert!(stdout.starts_with(b"profile-ok\n"));
+                    assert_eq!(
+                        listener.as_ref().unwrap().accept().unwrap_err().kind(),
+                        std::io::ErrorKind::WouldBlock
+                    );
+                    println!(
+                        "128 MiB root and /tmp quota reached, bridge listener remained unreachable"
+                    );
+                    "--- PASS: TestAssignedJob/bundled"
+                }
+                "node" => "--- PASS: TestNodeWorkflow/branch_moved",
+                "broken" => {
+                    // The Go assertion passes only when act reports a failed npm test.
+                    assert!(output.contains("result=failure effects="));
+                    "--- PASS: TestNodeWorkflow/broken_test"
+                }
+                _ => panic!("unexpected termination of {name}"),
+            };
+            assert_eq!(output.matches(passed).count(), 1, "{output}");
+            break;
+        } else {
+            assert_eq!(status["state"], "running");
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    // Collection failure is recorded before the asynchronous stop. Prove that
+    // stop independently so deletion cannot conceal a missed cancellation.
+    if matches!(name, "cancel" | "timeout" | "overflow") {
+        let stop = std::time::Instant::now() + Duration::from_secs(10);
+        while !docker(&["ps", "--quiet", "--filter", &format!("id={id}")]).is_empty() {
+            assert!(std::time::Instant::now() < stop, "{name} left {id} running");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+    assert_eq!(request("retire").await, true);
+    assert_absent(id);
+    assert!(
+        !allocation.group.try_exists().unwrap(),
+        "{name} retained its cgroup"
+    );
+    println!("{name} target={id} live_output={live} acknowledged={cursor} retired=true");
+}
+
+fn assert_absent(id: &str) {
+    assert!(docker(&[
+        "ps",
+        "--all",
+        "--quiet",
+        "--no-trunc",
+        "--filter",
+        &format!("id={id}")
+    ])
+    .is_empty());
+}
+
+async fn shutdown(node: Node, mode: ShutdownMode) {
+    let outcome = node.shutdown(mode).await.unwrap();
+    assert!(
+        matches!(outcome, NodeOutcome::Stopped(s) if s.cells_drained && s.application_work_drained && !s.drain_timed_out && !s.deadline_elapsed)
+    );
+}
+
+fn jobs(image: &str) -> String {
+    docker(&[
+        "ps",
+        "--all",
+        "--quiet",
+        "--no-trunc",
+        "--filter",
+        &format!("ancestor={image}"),
+        "--filter",
+        "label=cellar.class=Sandbox",
+    ])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_runsc() {
+    let directory = tempfile::tempdir().unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let (node, address, image) = start(directory.path(), false).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    for name in [
+        "workflow", "cancel", "timeout", "node", "broken", "overflow",
+    ] {
+        exercise(&client, &address, name, &image, logs.path()).await;
+    }
+
+    // A lost output spool must leave the original target unknown. Resubmission
+    // after reopening the same parent must never create a replacement exec.
+    let first = unread(&client, &address).await;
+    let id = first["target"]["container_id"].as_str().unwrap();
+    let allocation = profile(id, &image);
+    shutdown(node, ShutdownMode::Preserve).await;
+    let (node, address, _) = start(directory.path(), false).await;
+    verify_lost(&client, &address, &first).await;
+    retire(&client, &address, id, allocation, node).await;
+}
+
+async fn unread(client: &reqwest::Client, address: &str) -> Value {
+    admit(client, address, "lost").await;
+    let first = call(client, address, "lost", "submit").await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while call(client, address, "lost", "read/0").await.is_null() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    first
+}
+
+async fn verify_lost(client: &reqwest::Client, address: &str, first: &Value) {
+    let retry = call(client, address, "lost", "submit").await;
+    assert_eq!(retry["state"], "unknown");
+    assert_eq!(retry["target"], first["target"]);
+    assert!(retry["exit_code"].is_null());
+}
+
+async fn retire(
+    client: &reqwest::Client,
+    address: &str,
+    id: &str,
+    allocation: Allocation,
+    node: Node,
+) {
+    assert_eq!(call(client, address, "lost", "retire").await, true);
+    assert_absent(id);
+    assert!(!allocation.group.try_exists().unwrap());
+    println!("lost target={id} retired=true");
+    shutdown(node, ShutdownMode::Handoff).await;
+    assert_empty_host(&allocation.host).await;
+}
+
+async fn assert_empty_host(host: &str) {
+    // The daemon can finish an in-flight create after the first empty list.
+    // Watch for late helpers through Cellar's ten-second cleanup budget.
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = docker(&[
+            "ps",
+            "--all",
+            "--no-trunc",
+            "--filter",
+            &format!("label=cellar.host={host}"),
+            "--format",
+            "{{.ID}} {{.State}} {{.Image}}",
+        ]);
+        assert!(
+            remaining.is_empty(),
+            "Cellar resources after shutdown: {remaining}"
+        );
+        if std::time::Instant::now() >= until {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+// Only the subprocess can reach these fault points. Exit without running
+// destructors or Cellar shutdown so Docker and the on-disk state survive.
+fn exit_owner(observed: &Value) -> ! {
+    fs::File::create_new("observer.json")
+        .unwrap()
+        .write_all(&serde_json::to_vec(observed).unwrap())
+        .unwrap();
+    std::process::exit(86)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "subprocess of abrupt_owner_loss"]
+async fn interrupted_owner() {
+    let fault = fs::read_to_string("fault").unwrap();
+    let state = Path::new("state").canonicalize().unwrap();
+    let (_node, address, _) = start(&state, fault == "deadline").await;
+    let client = reqwest::Client::new();
+    match fault.as_str() {
+        "open" | "deadline" => {
+            let action = if fault == "open" {
+                "interrupt"
+            } else {
+                "deadline"
+            };
+            call(&client, &address, "lost", action).await;
+            panic!("unexpected allocation reply")
+        }
+        "unread" => exit_owner(&unread(&client, &address).await),
+        _ => panic!("unknown fault"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn abrupt_owner_loss() {
+    for fault in ["deadline", "open", "unread"] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        fs::create_dir(&state).unwrap();
+        fs::write(dir.path().join("fault"), fault).unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .current_dir(dir.path())
+            .env("CRAB_HOST_ONLY_CANARY", "synthetic")
+            .args(["--exact", "interrupted_owner", "--ignored", "--nocapture"])
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(86));
+        let observed: Value =
+            serde_json::from_slice(&fs::read(dir.path().join("observer.json")).unwrap()).unwrap();
+        let image = docker(&[
+            "image",
+            "inspect",
+            "--format",
+            "{{.Id}}",
+            "crab-runsc-probe",
+        ]);
+        let id = jobs(&image);
+        assert_eq!(id.len(), 64);
+        let allocation = profile(&id, &image);
+        let (node, address, _) = start(&state, false).await;
+        let client = reqwest::Client::new();
+        if fault != "unread" {
+            let found = call(&client, &address, "lost", "allocation").await;
+            for field in ["parent_incarnation", "generation", "execution_scope"] {
+                assert!(!observed[field].is_null());
+                assert_eq!(found[field], observed[field]);
+            }
+            assert_eq!(found["state"], observed["state"]);
+            let inspected = call(&client, &address, "lost", "inspect").await;
+            // Engine connect reaps the previous process's containers. Neither
+            // a reserved nor a ready catalog entry proves the job survived.
+            let phase = if fault == "deadline" {
+                "starting"
+            } else {
+                "ready"
+            };
+            assert_eq!(inspected["state"], phase);
+            assert_eq!(inspected["provider"]["state"], "stopped");
+            assert!(jobs(&image).is_empty());
+            assert!(!allocation.group.try_exists().unwrap());
+            println!(
+                "{fault} recovered state={} phase={phase} provider stopped without replacement",
+                found["state"]
+            );
+        } else {
+            assert_eq!(observed["target"]["container_id"], id);
+            verify_lost(&client, &address, &observed).await;
+            println!("unread execution recovered as unknown");
+        }
+        retire(&client, &address, &id, allocation, node).await;
+    }
+}

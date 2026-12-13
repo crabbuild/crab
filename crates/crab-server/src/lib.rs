@@ -1,5 +1,6 @@
 //! Single-process HTTP composition for object-storage-backed Crab repositories.
 #![recursion_limit = "256"]
+mod actions;
 mod api;
 mod app;
 mod assets;

@@ -331,6 +331,7 @@ submissions before HTTP effects.
 
 | Owner path | Owns |
 | --- | --- |
+| `api/actions.rs`, `actions/` | Authorized, read-only discovery of native workflow files at one default-branch commit. Discovery never dispatches CI or creates check runs. |
 | `cells/repository/integrations/mod.rs` | CI connections, separate repository target and credential documents, bounded run history and required connections. |
 | `cells/repository/integrations/pipelines.rs` | Crab-dispatched pipeline runs: target leases, claim attempts, provider build binding, exact-SHA confirmation, and check and advisory review reports. |
 | `api/integrations/` | CI connection settings, credentials, run history, and retry. `outbound.rs` owns outbound webhook settings. |
@@ -824,6 +825,7 @@ are in `crab/scripts/check-crate-interface-builds.py` and
 
 Dedicated and explicitly ignored qualifications:
 
+- Native Actions engine and Cellar qualification live in `tests/actions/`. Follow the [runner plan](../../crab/docs/architecture/crab-actions-runner.md#phase-0-results-and-remaining-gates). The Linux test needs a disposable daemon and must run serially.
 - Image/service proof: `.github/workflows/http-server-container.yml`. Native fetch proof: `.github/workflows/git-protocol-v2-partial-clone.yml`.
 - Browser UI changes require their own frontend checks.
 - `api::organizations::tests::browser` requires `agent-browser` and built embedded UI assets. It drives two real OIDC sessions through invitation, consent, and removal against isolated native Cells.
