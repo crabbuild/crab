@@ -4,6 +4,16 @@ export type IntegrationProvider =
   | "buildkite"
   | "gitlab"
   | "azure_pipelines"
+  | "vercel"
+  | "netlify"
+  | "cloudflare_pages"
+  | "render"
+  | "sonarqube"
+  | "codecov"
+  | "github_checks"
+  | "gitlab_status"
+  | "clippy"
+  | "reviewdog"
   | "coderabbit"
   | "external";
 
@@ -13,6 +23,16 @@ const names: Record<IntegrationProvider, string> = {
   gitlab: "GitLab CI/CD",
   azure_pipelines: "Azure Pipelines",
   external: "External CI",
+  vercel: "Vercel",
+  netlify: "Netlify",
+  cloudflare_pages: "Cloudflare Pages",
+  render: "Render",
+  sonarqube: "SonarQube Cloud & Server",
+  codecov: "Codecov",
+  github_checks: "GitHub Checks",
+  gitlab_status: "GitLab commit status",
+  clippy: "Clippy",
+  reviewdog: "reviewdog",
   coderabbit: "CodeRabbit",
 };
 
@@ -24,4 +44,25 @@ export function isIntegrationProvider(
   value: unknown,
 ): value is IntegrationProvider {
   return typeof value === "string" && Object.hasOwn(names, value);
+}
+
+export function isDeployment(provider: IntegrationProvider) {
+  return ["vercel", "netlify", "cloudflare_pages", "render"].includes(provider);
+}
+
+export function readsResults(provider: IntegrationProvider) {
+  return (
+    isDeployment(provider) ||
+    provider === "sonarqube" ||
+    provider === "codecov" ||
+    provider === "github_checks" ||
+    provider === "gitlab_status"
+  );
+}
+
+export interface Policy {
+  id: string;
+  name: string;
+  category: string;
+  github_app?: string;
 }

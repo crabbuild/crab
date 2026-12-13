@@ -85,6 +85,8 @@ pub(crate) struct Run {
     pub attempts: u8,
     /// The trusted CI step reported testing exactly `target.oid`.
     pub confirmed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<policies::Decision>,
     check: Option<CheckRunRecord>,
     review_digest: Option<[u8; 32]>,
 }
@@ -212,6 +214,7 @@ impl Mutation for Claim {
                 build: None,
                 attempts: 0,
                 confirmed: false,
+                results: vec![],
                 check: None,
                 review_digest: None,
             }
@@ -394,6 +397,7 @@ impl Mutation for Retry {
             build: None,
             attempts: 0,
             confirmed: false,
+            results: vec![],
             check: None,
             review_digest: None,
         };
@@ -405,6 +409,7 @@ impl Mutation for Retry {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct ConfirmInput {
+    pub results: Vec<policies::Decision>,
     pub id: Uuid,
     pub oid: String,
 }
@@ -422,20 +427,26 @@ impl Mutation for Confirm {
         input: ConfirmInput,
     ) -> crate::cells::Result<MutationResult<bool>> {
         use MutationResult::{Rejected, Success};
-        let Some((mut run, _)) = Get::execute(context, input.id)? else {
+        let Some((mut run, connection)) = Get::execute(context, input.id)? else {
             return Ok(Rejected(false));
         };
-        if run.target.oid != input.oid {
+        if run.target.oid != input.oid || !policies::complete(&connection.policies, &input.results)
+        {
             return Ok(Rejected(false));
         }
         if run.confirmed {
-            return Ok(Success(true));
+            return Ok(if run.results == input.results {
+                Success(true)
+            } else {
+                Rejected(false)
+            });
         }
         // A result decided without the confirmation stays decided.
         if run.check.as_ref().is_some_and(|check| check.status == 2) {
             return Ok(Rejected(false));
         }
         run.confirmed = true;
+        run.results = input.results;
         context.put_document(&run_key(run.id), &run)?;
         Ok(Success(true))
     }

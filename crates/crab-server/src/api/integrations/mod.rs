@@ -131,7 +131,7 @@ async fn settings(
         .collect::<Vec<_>>();
     Ok(Json(
         json!({"available": shared_key(&server).is_some(), "items": items,
-            "shared":shared,"pipelines": server.pipelines.options(repo.id), "reviewers": Reviewer::ALL}),
+            "policies":stored::policies::CATALOG, "shared":shared,"pipelines": server.pipelines.options(repo.id), "reviewers": Reviewer::ALL}),
     ))
 }
 
@@ -219,7 +219,9 @@ async fn edit(
 fn changed(server: &Server, repo: &Repository, outcome: stored::Changed) -> Result<Json<Value>> {
     let key = shared_key(server);
     match outcome {
-        stored::Changed::Saved(row) if row.organization.is_some() => {
+        stored::Changed::Saved(row)
+            if row.organization.is_some() || row.pipeline.provider.reads_results() =>
+        {
             Ok(Json(json!({"attached":true})))
         }
         stored::Changed::Saved(row) => {

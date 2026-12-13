@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import type { Connection } from "@/features/settings/integrations";
 import type { BranchProtection } from "@/lib/contracts";
 import { expectNoAccessibilityViolations } from "./accessibility";
@@ -521,18 +521,8 @@ test("a fresh repository can configure Buildkite and receive separate CI and rev
   ).toHaveCount(0);
 });
 
-test("repository admins reuse a shared pipeline without receiving credentials", async ({
-  page,
-}) => {
+async function repositoryAdmin(page: Page) {
   const { lifecycle } = await mockPullRequest(page);
-  const job = {
-    id: "01900000-0000-7000-8000-000000000101",
-    name: "Linux",
-    provider: "azure_pipelines",
-    label: "org/project #5 · main",
-  };
-  const path = "/api/repos/team/project/settings/integrations";
-  let attached: string | undefined;
   await page.route("**/api/session", (route) =>
     route.fulfill({
       json: {
@@ -564,6 +554,21 @@ test("repository admins reuse a shared pipeline without receiving credentials", 
         },
       }),
   );
+  return lifecycle;
+}
+
+test("repository admins reuse a shared pipeline without receiving credentials", async ({
+  page,
+}) => {
+  const lifecycle = await repositoryAdmin(page);
+  const job = {
+    id: "01900000-0000-7000-8000-000000000101",
+    name: "Linux",
+    provider: "azure_pipelines",
+    label: "org/project #5 · main",
+  };
+  const path = "/api/repos/team/project/settings/integrations";
+  let attached: string | undefined;
   await page.route(
     (url) => url.pathname === path,
     (route) =>
@@ -614,4 +619,82 @@ test("repository admins reuse a shared pipeline without receiving credentials", 
   await expect(
     page.getByRole("button", { name: "Disconnect Linux" }),
   ).toBeVisible();
+});
+
+test("repository deployment lookup retries token errors and keeps IDs as strings", async ({
+  page,
+}) => {
+  const lifecycle = await repositoryAdmin(page);
+  const path = "/api/repos/team/project/settings/integrations";
+  let connection: Connection | undefined;
+  await page.route(
+    (url) => url.pathname === path,
+    (route) =>
+      route.fulfill({
+        json: {
+          available: true,
+          items: connection ? [connection] : [],
+          shared: [],
+          pipelines: [],
+          reviewers: [],
+        },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname === path + "/resources",
+    (route) => {
+      expect(route.request().headers()["x-crab-repository-id"]).toBe(
+        lifecycle.repositoryId,
+      );
+      const body = route.request().postDataJSON();
+      if (body.secret === "old-token")
+        return route.fulfill({
+          status: 400,
+          json: { error: { message: "Check the account and token access." } },
+        });
+      expect(body).toEqual({ provider: "render", secret: "replacement-token" });
+      return route.fulfill({ json: [{ id: "srv-web", name: "web" }] });
+    },
+  );
+  await page.route(
+    (url) => url.pathname === path + "/configure",
+    (route) => {
+      const { id, name, configuration } = route.request().postDataJSON();
+      expect(configuration).toEqual({
+        job: { provider: "render", service_id: "srv-web" },
+        secret: "replacement-token",
+      });
+      connection = {
+        id,
+        name,
+        provider: "render",
+        credential_version: id,
+        pipeline: { binding: id, label: "srv-web", reviewer: null },
+      };
+      return route.fulfill({ json: { attached: true } });
+    },
+  );
+  await page.goto("/team/project/settings/integrations");
+  await page.getByRole("button", { name: "Add integration" }).click();
+  const form = page.getByRole("form", { name: "Add integration" });
+  await form.getByLabel("Provider", { exact: true }).selectOption("render");
+  await form.getByLabel("Check name").fill("Deploy");
+  const key = form.getByLabel("Render API key");
+  const find = form.getByRole("button", { name: "Find Render services" });
+  await key.fill("old-token");
+  await find.click();
+  await expect(
+    page.getByText("Check the account and token access.", { exact: true }),
+  ).toBeVisible();
+  await key.fill("replacement-token");
+  await find.click();
+  await form.getByLabel("Select a service").selectOption("srv-web");
+  await form.getByRole("button", { name: "Save integration" }).click();
+  await expect(
+    page.getByRole("button", { name: "Disconnect Deploy" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: /Rotate credentials/ }),
+  ).toHaveCount(0);
+  await expect(page.getByLabel("CI token")).toHaveCount(0);
 });

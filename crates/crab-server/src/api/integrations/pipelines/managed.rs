@@ -28,6 +28,8 @@ pub(in crate::api::integrations) struct Setup {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Configuration {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    policies: Vec<String>,
     job: Job,
     secret: String,
 }
@@ -35,6 +37,15 @@ struct Configuration {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "provider", rename_all = "snake_case")]
 enum Job {
+    Vercel(deployments::Vercel),
+    Netlify(deployments::Netlify),
+    CloudflarePages(deployments::CloudflarePages),
+    Render(deployments::Render),
+
+    Sonarqube(sonar::Job),
+    Codecov(results::Codecov),
+    GithubChecks(results::GithubChecks),
+    GitlabStatus(results::GitlabStatus),
     GithubActions(GitHubActionsJob),
     Buildkite(BuildkiteJob),
     External(ExternalJob),
@@ -42,21 +53,57 @@ enum Job {
     AzurePipelines(azure::Job),
 }
 
+pub(super) enum Source {
+    Pipeline(Box<dyn Adapter>),
+    Results(results::Reader),
+}
+
+impl Source {
+    fn provider(&self) -> Provider {
+        match self {
+            Self::Pipeline(adapter) => adapter.provider(),
+            Self::Results(reader) => reader.provider(),
+        }
+    }
+
+    fn label(&self, policies: &[String]) -> String {
+        let mut label = match self {
+            Self::Pipeline(adapter) => adapter.label(),
+            Self::Results(reader) => reader.label(),
+        };
+        for policy in policies.iter().filter_map(|id| stored::policies::find(id)) {
+            label.push_str(" · ");
+            label.push_str(policy.name);
+        }
+        label
+    }
+}
+
 impl Configuration {
-    fn adapter(self, server: &Server) -> Result<Box<dyn Adapter>> {
+    fn adapter(self, server: &Server) -> Result<Source> {
         let invalid = Error::Invalid("Invalid pipeline settings or provider credential");
-        match self.job {
-            Job::Gitlab(job) => Ok(Box::new(gitlab::GitLab::new(job, self.secret)?)),
-            Job::AzurePipelines(job) => Ok(Box::new(azure::Azure::new(job, self.secret)?)),
-            Job::GithubActions(job) if job.valid() && self.secret.len() <= 16 * 1024 => {
-                github::GitHubActions::from_pem(&job, self.secret.as_bytes())
-                    .map(|a| Box::new(a) as Box<dyn Adapter>)
-                    .map_err(|_| invalid)
+        let read =
+            |source, secret| results::Reader::new(server, source, secret).map(Source::Results);
+        let deployment = |target, secret| read(results::Source::Deployment(target), secret);
+        let pipeline: Box<dyn Adapter> = match self.job {
+            Job::Vercel(job) => return deployment(deployments::Target::Vercel(job), self.secret),
+            Job::Netlify(job) => return deployment(deployments::Target::Netlify(job), self.secret),
+            Job::CloudflarePages(job) => {
+                return deployment(deployments::Target::CloudflarePages(job), self.secret);
             }
+            Job::Render(job) => return deployment(deployments::Target::Render(job), self.secret),
+            Job::Sonarqube(job) => return read(results::Source::Sonar(job), self.secret),
+            Job::Codecov(job) => return read(results::Source::Codecov(job), self.secret),
+            Job::GithubChecks(job) => return read(results::Source::Github(job), self.secret),
+            Job::GitlabStatus(job) => return read(results::Source::Gitlab(job), self.secret),
+            Job::Gitlab(job) => Box::new(gitlab::GitLab::new(job, self.secret)?),
+            Job::AzurePipelines(job) => Box::new(azure::Azure::new(job, self.secret)?),
+            Job::GithubActions(job) if job.valid() && self.secret.len() <= 16 * 1024 => Box::new(
+                github::GitHubActions::from_pem(&job, self.secret.as_bytes())
+                    .map_err(|_| invalid)?,
+            ),
             Job::Buildkite(job) if job.valid() && http::valid_token(&self.secret) => {
-                buildkite::Buildkite::new(&job, self.secret)
-                    .map(|a| Box::new(a) as Box<dyn Adapter>)
-                    .map_err(|_| invalid)
+                Box::new(buildkite::Buildkite::new(&job, self.secret).map_err(|_| invalid)?)
             }
             Job::External(job) if job.valid() && http::valid_token(&self.secret) => {
                 let policy = server
@@ -67,10 +114,11 @@ impl Configuration {
                     .map_err(|_| Error::Invalid("Use a public HTTPS connector endpoint without credentials, query or fragment"))?;
                 let client = http::managed_client(policy.allow_private_http())
                     .map_err(|_| Error::CellContract("Connector client unavailable"))?;
-                Ok(Box::new(external::External::new(&job, self.secret, client)))
+                Box::new(external::External::new(&job, self.secret, client))
             }
-            _ => Err(invalid),
-        }
+            _ => return Err(invalid),
+        };
+        Ok(Source::Pipeline(pipeline))
     }
 }
 
@@ -96,12 +144,14 @@ pub(in crate::api::integrations) async fn configure(
 ) -> Result<Json<Value>> {
     let repo = admin(&server, &principal, &key)?;
     require_admin(&server, &principal, &repo).await?;
+    let policies = input.configuration.policies.clone();
     let (adapter, revision, sealed) = seal(
         &server,
         encryption_key(&server)?,
         repo.id,
         input.id,
         input.configuration,
+        input.reviewer,
     )?;
     let row = stored::Connection {
         id: input.id,
@@ -113,7 +163,8 @@ pub(in crate::api::integrations) async fn configure(
             revision,
             reviewer: input.reviewer,
         },
-        managed_label: Some(adapter.label()),
+        managed_label: Some(adapter.label(&policies)),
+        policies,
         organization: None,
     };
     let routed = app::repository_cell(&server, &repo)?;
@@ -136,9 +187,25 @@ fn seal(
     scope: Uuid,
     id: Uuid,
     config: Configuration,
-) -> Result<(Box<dyn Adapter>, [u8; 32], String)> {
+    reviewer: Option<Reviewer>,
+) -> Result<(Source, [u8; 32], String)> {
     let bytes = serde_json::to_vec(&config)?;
+    let policies = &config.policies;
+    if policies.len() > stored::policies::CATALOG.len()
+        || policies
+            .iter()
+            .enumerate()
+            .any(|(i, id)| stored::policies::find(id).is_none() || policies[..i].contains(id))
+    {
+        return Err(Error::Invalid("Choose distinct supported policy results"));
+    }
+    let requires_job = reviewer.is_some() || !policies.is_empty();
     let adapter = config.adapter(server)?;
+    if requires_job && adapter.provider().reads_results() {
+        return Err(Error::Invalid(
+            "Advisory reviews and policy reports require a CI job",
+        ));
+    }
     // A retry reuses its connection ID. Compare the entire request, including
     // its credential, independently of the randomized encryption nonce.
     let revision = *blake3::keyed_hash(
@@ -164,7 +231,7 @@ pub(super) async fn adapter(
     server: &Server,
     repo: &Repository,
     row: &stored::Connection,
-) -> Result<Option<Box<dyn Adapter>>> {
+) -> Result<Option<Source>> {
     if let Some(org) = row.organization {
         return organization::adapter(server, repo, org, row).await;
     }
@@ -196,7 +263,7 @@ fn open(
     id: Uuid,
     revision: &[u8; 32],
     sealed: String,
-) -> Result<Box<dyn Adapter>> {
+) -> Result<Source> {
     let unreadable = || Error::CellContract("Could not read the stored CI configuration");
     let bytes = STANDARD.decode(sealed).map_err(|_| unreadable())?;
     let (nonce, ciphertext) = bytes.split_at_checked(24).ok_or_else(unreadable)?;
@@ -284,7 +351,7 @@ mod tests {
             assert_eq!(save(changed).await.status(), StatusCode::CONFLICT);
             let rows = connections(&h.server, repo).await.unwrap();
             let adapter = adapter(&h.server, repo, &rows[0]).await.unwrap().unwrap();
-            assert_eq!(saved["connection"]["pipeline"]["label"], adapter.label());
+            assert_eq!(saved["connection"]["pipeline"]["label"], adapter.label(&[]));
             let stored = async || {
                 app::query_output(
                     cell.client

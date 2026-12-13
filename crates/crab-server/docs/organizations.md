@@ -146,10 +146,19 @@ its own sessions. The normal suite ignores it because it needs an external brows
 ## Share CI connections
 
 Organization owners can register pinned [CI jobs](checks.md#share-a-job-across-an-organization)
-in **Settings → Integrations**. The Organization Cell stores encrypted configuration
+with an optional advisory reviewer and [required policy results](checks.md#require-policy-results-from-a-trusted-job), or [import existing results](checks.md#import-existing-check-results)
+from GitHub Checks, GitLab commit statuses, SonarQube and Codecov in **Settings → Integrations**.
+The [deployment connectors](checks.md#check-deployments-and-previews) read Vercel,
+Netlify, Cloudflare Pages and Render results directly.
+Jobs receive CI credentials and a separate reporting credential when reviews
+are enabled. Read-only sources issue no runner credentials. The Organization Cell stores encrypted configuration
 and a separate catalog. The owner API uses `GET` and `POST` at
 `/api/organizations/{id}/integrations`, `POST` at its `/resources` child for
-temporary GitLab and Azure lookups, and `DELETE` at `/{binding}` for removal.
+temporary project, service and result lookups, and `DELETE` at `/{binding}` for removal.
+Repository admins can also use `POST /api/repos/{owner}/{name}/settings/integrations/resources`
+with their own credentials. Lookup returns only resource names and IDs. Numeric
+IDs and string IDs keep their provider-specific types. Lookup credentials are
+not saved until the connection is created.
 The server checks owner authority before provider calls and the Cell checks
 ownership on writes. Deleted binding IDs cannot be reused.
 

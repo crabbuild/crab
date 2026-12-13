@@ -5,7 +5,7 @@ use url::Url;
 
 use super::*;
 
-const API_VERSION: &str = "2026-03-10";
+pub(super) const API_VERSION: &str = "2026-03-10";
 const MAX_KEY: usize = 16 * 1024;
 // Installation tokens last an hour. Renew early so no request starts with a
 // token that is about to lapse.
@@ -360,7 +360,10 @@ fn now_ms() -> std::result::Result<u64, ProviderError> {
     u64::try_from(millis).map_err(|_| ProviderError::Unconfirmed)
 }
 
-fn state(status: Option<&str>, conclusion: Option<&str>) -> (CheckStatus, Option<CheckConclusion>) {
+pub(super) fn state(
+    status: Option<&str>,
+    conclusion: Option<&str>,
+) -> (CheckStatus, Option<CheckConclusion>) {
     use CheckConclusion::*;
     use CheckStatus::*;
     match status {

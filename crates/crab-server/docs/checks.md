@@ -370,8 +370,10 @@ Git host. For fork PRs, connect the pipeline to the upstream repository. Each
 result can link to its provider build on the PR **Checks** tab. **Settings →
 Integrations → Recent runs** shows dispatch IDs and results. Crab supports
 Buildkite, GitHub Actions, GitLab CI/CD, Azure Pipelines, and [external CI connectors](#external-ci-connectors)
-for pipelines, and CodeRabbit for advisory reviews. A repository can have up to
-16 CI connections.
+for pipelines. CodeRabbit, Clippy and reviewdog publish advisory reviews.
+[Read-only connections](#import-existing-check-results) can also bring in existing
+security, deployment and coverage results, including [deployment checks](#check-deployments-and-previews). Each repository can have up to
+16 connections across both kinds.
 
 CI platforms that already schedule their own jobs can subscribe to signed
 [`pull_request` webhooks](#send-repository-webhooks), fetch the reported head
@@ -429,7 +431,7 @@ variables:
 | `CRAB_RUN_URL` | The build's Crab run under `https://git.example.com/ci/runs/` |
 | `CRAB_HEAD_SHA` | The PR head or merge candidate to test |
 | `CRAB_BASE_SHA` | The PR's base branch tip. Empty for a candidate |
-| `CRAB_REVIEW` | `1` when the connection has a reviewer and the build tests a PR head. Otherwise empty |
+| `CRAB_REVIEW` | `1` for CodeRabbit, `clippy` for Clippy, or `reviewdog` for reviewdog. Empty for merge candidates and jobs without a reviewer |
 
 The run accepts only the connection's current tokens, for 24 hours after Crab
 creates it. Checkout also requires that the PR head and base, or the
@@ -439,7 +441,7 @@ candidate, are still current:
 | --- | --- |
 | `{CRAB_RUN_URL}/head.git` | Git fetch of `CRAB_HEAD_SHA` with Basic user `crab-ci` and password `CRAB_CI_TOKEN` |
 | `{CRAB_RUN_URL}/base.git` | Git fetch of `CRAB_BASE_SHA` for a PR head, with the same credentials |
-| `POST {CRAB_RUN_URL}/confirm` | `{"sha":"<CRAB_HEAD_SHA>"}` with Bearer `CRAB_CI_TOKEN` after the tests pass |
+| `POST {CRAB_RUN_URL}/confirm` | `{"sha":"<CRAB_HEAD_SHA>"}` with Bearer `CRAB_CI_TOKEN` after the tests pass. Include [policy decisions](#require-policy-results-from-a-trusted-job) when configured. |
 | `POST {CRAB_RUN_URL}/review` | The advisory review report with Bearer `CRAB_REVIEW_TOKEN` |
 
 A passed build counts only after its run is confirmed. A build that passes
@@ -450,9 +452,10 @@ control repository. It sends tokens only to a run URL under `CRAB_ORIGIN`:
 
 - `python3 crab_ci.py checkout DIR` fetches `CRAB_HEAD_SHA` into the new
   directory `DIR` and verifies it.
-- `python3 crab_ci.py confirm` confirms `CRAB_HEAD_SHA`.
-- `python3 crab_ci.py review` runs the advisory review below. It does nothing
-  unless `CRAB_REVIEW` is `1`.
+- `python3 crab_ci.py confirm` confirms `CRAB_HEAD_SHA` for a job without policy requirements.
+- `python3 crab_ci.py review` runs CodeRabbit when `CRAB_REVIEW` is `1`.
+  For Clippy or reviewdog use [a report artifact](#import-advisory-review-reports).
+  With an empty `CRAB_REVIEW` the review step exits without posting.
 
 Make failing tests stop the build before it confirms. Run PR code in an
 isolated environment that cannot read `CRAB_CI_TOKEN`, the review secrets, or
@@ -469,7 +472,11 @@ access.
    enter the organization, project and token, then **Find Azure pipelines**.
    These optional lookups return up to 50 resources. Enter an ID directly if
    the desired job is outside that list.
-2. Choose **Save integration**. Install the displayed `CRAB_CI_TOKEN` once in
+2. Optionally choose **Advisory review** or add **Required policy results**.
+   These are independent. Only required results affect the pipeline decision.
+   Choose **Save integration**.
+   If enabled, keep the separate `CRAB_REVIEW_TOKEN` in the reporting step.
+   Install the displayed `CRAB_CI_TOKEN` once in
    the trusted job and set `CRAB_ORIGIN`. Each shared connection has a separate
    token. Use isolated control jobs so one connection cannot overwrite another
    connection's secret. Saving validates the configuration locally. Verify
@@ -477,7 +484,7 @@ access.
 3. In each repository, an admin selects **Settings → Integrations → Available
    from your organization → Use connection**. Crab starts testing ready PRs
    with the selected job. Check **Recent runs**, then require that connection
-   in branch rules if desired. Advisory reviews use repository-local setup.
+   in branch rules if desired. The reviewer applies to every attached repository.
 4. Disconnecting in the repository affects only that repository. Removing
    the shared job in organization settings revokes it everywhere. Repositories
    show the pipeline as unavailable and previous successes no longer count.
@@ -493,6 +500,141 @@ the job name, provider and label. Provider credentials stay encrypted in the
 Organization Cell. A transfer invalidates the attachment, even after transfer
 back. The limits are 32 shared jobs per organization and 16 connections of
 all kinds per repository.
+
+### Require policy results from a trusted job
+
+Choose **Policy results** in the organization catalog. For GitHub or GitLab,
+select an [existing check](#import-existing-check-results) when the provider
+already publishes a decision for each commit. For other tools, select a
+trusted CI job as **Result source**. Repository admins can also start with
+**Add integration**, choose a CI job and expand **Required policy results**.
+One job can report many decisions under one required check.
+
+The catalog lists policy names and their stable IDs in the `policies` array
+of the organization and repository settings responses. These are results
+from your CI job or a published status. Selecting a policy does not install
+the vendor, start a scan, or authorize access to its API.
+
+| Policy area | IDs for trusted job reports |
+| --- | --- |
+| Code and secrets | `github_code_security`, `github_secret_protection`, `semgrep`, `snyk`, `gitguardian` |
+| Review and quality | `sonarqube`, `codacy`, `coderabbit`, `qodo` |
+| Dependencies | `socket`, `dependabot`, `renovate`, `rustsec`, `cargo_deny`, `black_duck`, `dependency_track` |
+| Containers and infrastructure | `trivy`, `docker_scout`, `grype`, `checkov`, `kics` |
+| Artifact integrity and provenance | `sigstore`, `cosign`, `slsa` |
+| Application and release policy | `veracode`, `checkmarx`, `fortify`, `defectdojo` |
+
+For example, a job configured with `configuration.policies` set to
+`["cosign","snyk"]` must report both decisions. Generate a JSON file in a
+trusted step outside the PR checkout. Bind each existing decision to the
+current run and its verified SHA. Never copy a file supplied by PR code or
+treat missing evidence as a pass. This example would block a merge.
+
+```json
+{
+  "sha": "<full CRAB_HEAD_SHA>",
+  "results": [
+    {"provider":"cosign","state":"success"},
+    {"provider":"snyk","state":"failure"}
+  ]
+}
+```
+
+Run `python3 crab_ci.py confirm --results results.json` in place of plain
+confirmation. The helper sends only this aggregate document (up to 4096
+bytes). A successful command means Crab accepted the decisions. A green
+build still requires every decision to be `success`. The other allowed
+states are `failure`, `error` and `skipped`. Each appears as a step in the
+check details. Missing, extra or duplicate policies fail confirmation. A
+retry may repeat the same set in any order. A different decision requires
+a new run. Verify both PR heads and synthetic merge candidates before
+requiring the connection. The CI job is the authority for these results.
+
+### Check deployments and previews
+
+Use a deployment connector when a hosting service already builds the same
+Git commit. Crab reads the deployment API directly. It does not upload code,
+start builds, promote releases or change traffic.
+
+1. Open **Organization settings → Integrations → Deployments and previews**
+   to share a connection, or **Repository settings → Integrations → Add integration**
+   to use it in one repository.
+2. Select a service, name the check and enter its token. Supply the team or
+   account ID where required. Choose **Find** to select a resource from up to
+   50 results (10 for Cloudflare Pages), or enter its identifier manually.
+   Pick the environment or deploy context that should count.
+3. Save the connection. For a shared connection, select **Use connection** in
+   each repository. No runner credentials or workflow changes are needed.
+4. Open a PR with a matching deployment. Check **Recent runs** for its status
+   and deployment ID. Verify that the provider also receives synthetic
+   merge candidates before making the connection a merge requirement.
+
+| Provider | Connection settings | When the check passes |
+| --- | --- | --- |
+| [Vercel](https://vercel.com/docs/rest-api/reference/endpoints/deployments/list-deployments) | Team ID, project ID, preview or production and a token with project and deployment access | Git source SHA matches and the deployment is ready. Production also requires promotion. Custom environments are excluded. |
+| [Netlify](https://docs.netlify.com/api-and-cli-guides/api-guides/get-started-with-api/) | Site ID, deploy context and a token with site access | A matching Deploy Preview, branch deploy or production deploy is ready and was not skipped. |
+| [Cloudflare Pages](https://developers.cloudflare.com/api/resources/pages/subresources/projects/subresources/deployments/methods/list/) | Account ID, project name, preview or production and a token with Pages Read access | The final deploy stage succeeds. A skipped deployment or a checkout marked dirty cannot pass. |
+| [Render](https://api-docs.render.com/reference/list-deploys) | Git-backed service ID and an API key with service access | The service reports a live deployment of the Git commit. Image digests alone do not qualify. |
+
+Crab requests up to 50 deployments per lookup (10 for Cloudflare Pages).
+It waits when the requested commit is absent from that page. Multiple
+matches require attention. Once a deployment ID is recorded, the same
+attempt cannot switch to a new one.
+Results are snapshots. A later rollback does not change a completed check.
+If the service deploys only after merge, leave the check optional.
+
+For Vercel, check the actual deployment target in the dashboard before
+choosing preview or production. Use a Git-backed deployment. A commit SHA
+in CLI upload metadata alone cannot satisfy the check.
+
+### Import existing check results
+
+Choose a result connector in **Organization settings → Integrations → Security
+and quality results** or **Repository settings → Integrations → Add integration**.
+An organization owner saves the source once. Repository admins attach it with
+**Use connection**. Saving a result source issues no checkout or review tokens.
+
+| Source | What to configure | Passing result |
+| --- | --- | --- |
+| [GitHub Checks](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference) | GitHub.com owner/repository, exact check name and numeric publishing App ID. Use a token with Checks read access for private repositories. | One matching completed check with conclusion `success` |
+| [GitLab commit status](https://docs.gitlab.com/api/commits/#list-commit-statuses) | GitLab.com project ID, exact status name, numeric author ID and a token with `read_api` access | One matching status with state `success` |
+| [SonarQube Cloud or Server](https://sonarcloud.io/web_api/api/qualitygates/project_status) | Public HTTPS base URL, project key, branch and a token with Browse permission for private projects | Exactly one matching revision among the 100 most recent branch analyses and an `OK` quality gate for that analysis ID |
+| [Codecov](https://docs.codecov.com/reference/repos_commits_retrieve) | GitHub owner/repository and minimum whole percentage from 1 to 100. Supply a Codecov API token for private data. | Completed commit report whose total coverage meets the threshold |
+
+For GitHub or GitLab in either settings page, enter a sample commit SHA
+and choose **Find published results**. Select the name and publisher together
+from the first 50 results. The sample SHA is used only for discovery.
+For GitHub Code Security, Snyk, Socket, GitGuardian, Dependabot, Renovate,
+SonarQube, Codacy, CodeRabbit and Docker Scout, the catalog preset also
+requires the selected GitHub App slug on every result. Use the generic
+GitHub Checks connector for a custom workflow under another App.
+
+The direct SonarQube reader uses `api/project_analyses/search` and
+`api/qualitygates/project_status`. A missing revision stays pending. Multiple
+matches, a missing gate or an unrecognized gate cannot pass. For PR-only
+analyses absent from the branch history, use a published check or CI job.
+
+For example, use the exact name and publisher of an existing security policy
+check or a staging deployment status. Verify who can publish under that name.
+An App shared by multiple workflows identifies the publisher only. Restrict who
+can change the workflow and avoid duplicate check names. Crab imports the
+outcome and eligible links. It does not execute the job or import individual
+security findings.
+
+Crab sends the commit SHA to the selected provider. It never pushes source
+to a mirror. The configured project must already receive the **same Git
+commit**. A check on a control repository's workflow commit cannot qualify
+the PR's source commit. A shared result source uses one fixed provider
+repository for every attachment. Attach it only where that mapping makes sense.
+
+Check **Recent runs** on a PR before requiring a result. Missing results stay
+pending until the run expires after 24 hours. A mismatched publisher or
+ambiguous result requires attention. Once Crab observes an ID it will not
+switch to another result in the same attempt. **Rerun check** on a completed
+PR head reads the provider again. It never starts a new provider job.
+A completed result is a snapshot. Require a result in branch protection only
+if the provider also receives and reports on the synthetic merge candidate SHA.
+Without that mirror, use a dispatched CI job for the merge requirement.
 
 ### GitLab CI/CD
 
@@ -703,6 +845,34 @@ jobs:
 · [GitHub App installation authentication](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)
 · [GitHub workflow dispatch event](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch)
 
+### Import advisory review reports
+
+Select **Clippy** or **reviewdog** under **Advisory review** when configuring
+a CI job in organization or repository settings. Set `CRAB_REVIEW_TOKEN` in
+the trusted reporting step. Keep the report producer isolated from all Crab
+tokens. When `CRAB_REVIEW` is empty, skip report generation.
+
+1. Produce the report from the exact checked-out PR head in an isolated job.
+   For Clippy, run `cargo clippy --message-format=json > report.json` from
+   the repository root. Keep the full [Cargo JSON stream](https://doc.rust-lang.org/cargo/reference/external-tools.html#json-messages)
+   including the successful `build-finished` event. For reviewdog, supply
+   [RDJSON](https://github.com/reviewdog/reviewdog/blob/master/proto/rdf/reviewdog.proto)
+   with a `diagnostics` array, repository-relative paths, messages and start
+   lines. Use an empty array for a clean report.
+2. Transfer only the report from this same job attempt to the trusted step.
+   Use a fresh artifact path per dispatch. These formats do not authenticate
+   the source SHA. Do not reuse reports across runs.
+3. With the current run inputs, `CRAB_ORIGIN`, `CRAB_CI_TOKEN` and
+   `CRAB_REVIEW_TOKEN`, run `python3 crab_ci.py review --report report.json`
+   from the trusted control repository. Use a separate soft-fail step.
+   Keep the usual test and confirmation steps for required CI.
+
+The helper checks out the current comparison, reads up to 8 MiB, and posts at
+most 30 annotations for changed files. Clippy uses primary warning and error
+spans. RDJSON uses the first line of each diagnostic. Missing or incomplete
+reports require attention. A completed review is neutral and cannot confirm
+a build. Merge candidates skip review.
+
 ### Add an advisory CodeRabbit review
 
 Select CodeRabbit under **Advisory review** to receive a separate reporting
@@ -838,7 +1008,7 @@ and merge candidate. The test checks that Crab publishes the tested candidate.
 ### Require a pipeline result
 
 To require CI, select the connection under **Required CI connections** in the
-branch rule. A passed result needs the expected pipeline, control revision,
+branch rule. For a dispatched job, a pass needs the expected pipeline, control revision,
 dispatch ID, and confirmed SHA. A manual or differently scoped check with the
 same name cannot stand in for it. The review result is advisory. Crab polls
 active builds through the provider API. Crab does not rely on an idempotent

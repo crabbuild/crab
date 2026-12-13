@@ -2,6 +2,15 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_job_confirms_a_real_checkout_and_revocation_invalidates_its_check() {
+    shared_job(&[]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attached_policy_job_requires_every_decision_and_revocation_invalidates_its_check() {
+    shared_job(&["cargo_deny", "slsa"]).await;
+}
+
+async fn shared_job(policies: &[&str]) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let h = Harness::with_pipelines(|_| async { Pipelines::default() }).await;
@@ -15,8 +24,11 @@ async fn shared_job_confirms_a_real_checkout_and_revocation_invalidates_its_chec
     let alice = h.login().await;
     let path = format!("/api/organizations/{org}/integrations");
     let binding = Uuid::now_v7();
-    let setup = json!({"id":binding,"name":"Shared CI","configuration":{"job":{
+    let mut setup = json!({"id":binding,"name":"Shared CI","configuration":{"job":{
         "provider":"external","label":"Test runner","endpoint":endpoint,"job":"checks","revision":"v1"},"secret":"fixture-secret"}});
+    if !policies.is_empty() {
+        setup["configuration"]["policies"] = json!(policies);
+    }
     let save = async |cookie: &str| h.write(Method::POST, &path, cookie, setup.clone()).await;
     let response: Value = save(&alice)
         .await
@@ -120,15 +132,42 @@ async fn shared_job_confirms_a_real_checkout_and_revocation_invalidates_its_chec
     write(Method::PUT,&format!("{root}/settings/branch-protections"),json!({"expected_version":0,"rules":[{"branch":"main","required_approvals":0,"required_integrations":[connection]}]}))
     .await.error_for_status().unwrap();
 
-    let api=Router::new().route("/v1/runs",post(move |headers:HeaderMap, Json(body):Json<Value>|async move {
-        assert!(headers["authorization"]=="Bearer fixture-secret");
-        let run=body["inputs"]["CRAB_RUN_URL"].as_str().unwrap();
-        let sha=body["inputs"]["CRAB_HEAD_SHA"].as_str().unwrap();
-        assert_eq!(sha,head);
-        assert_eq!(fetch(run,&token,sha).await,sha);
-        reqwest::Client::new().post(format!("{run}/confirm")).bearer_auth(token).json(&json!({"sha":sha})).send().await.unwrap().error_for_status().unwrap();
-        Json(json!({"dispatch_id":body["dispatch_id"],"job":"checks","revision":"v1","run_id":"test-1","status":"completed","conclusion":"success"}))
-    }));
+    let results = policies
+        .iter()
+        .map(|provider| json!({"provider":provider,"state":"success"}))
+        .collect::<Vec<_>>();
+    let dispatch = move |headers: HeaderMap, Json(body): Json<Value>| async move {
+        assert!(headers["authorization"] == "Bearer fixture-secret");
+        let run = body["inputs"]["CRAB_RUN_URL"].as_str().unwrap();
+        let sha = body["inputs"]["CRAB_HEAD_SHA"].as_str().unwrap();
+        assert_eq!(sha, head);
+        assert_eq!(fetch(run, &token, sha).await, sha);
+        let client = reqwest::Client::new();
+        let confirm = |document: &Value| {
+            client
+                .post(format!("{run}/confirm"))
+                .bearer_auth(&token)
+                .json(document)
+        };
+        let mut document = json!({"sha":sha});
+        if !results.is_empty() {
+            assert_eq!(
+                confirm(&document).send().await.unwrap().status(),
+                StatusCode::CONFLICT
+            );
+            document["results"] = json!(results);
+        }
+        confirm(&document)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        Json(
+            json!({"dispatch_id":body["dispatch_id"],"job":"checks","revision":"v1","run_id":"test-1","status":"completed","conclusion":"success"}),
+        )
+    };
+    let api = Router::new().route("/v1/runs", post(dispatch));
     let task = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
     let repo = h.server.repositories.by_id(id).unwrap();
     sweep(&h.server, &repo, None).await.unwrap();

@@ -15,6 +15,10 @@ pub(in crate::api::integrations) fn routes() -> Router<Arc<Server>> {
             get(list).post(save).layer(DefaultBodyLimit::max(32 * 1024)),
         )
         .route(
+            "/api/repos/{owner}/{name}/settings/integrations/resources",
+            axum::routing::post(repository_resources).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/api/organizations/{id}/integrations/resources",
             axum::routing::post(resources).layer(DefaultBodyLimit::max(4096)),
         )
@@ -57,6 +61,31 @@ async fn entries(server: &Server, id: Uuid) -> Result<Vec<Entry>> {
 #[derive(Deserialize)]
 #[serde(tag = "provider", rename_all = "snake_case", deny_unknown_fields)]
 enum Lookup {
+    Vercel {
+        team_id: String,
+        secret: String,
+    },
+    Netlify {
+        secret: String,
+    },
+    CloudflarePages {
+        account_id: String,
+        secret: String,
+    },
+    Render {
+        secret: String,
+    },
+    GithubChecks {
+        github_app: Option<String>,
+        repository: String,
+        sha: String,
+        secret: String,
+    },
+    GitlabStatus {
+        project_id: u64,
+        sha: String,
+        secret: String,
+    },
     Gitlab {
         secret: String,
     },
@@ -72,9 +101,57 @@ async fn resources(
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
     Json(input): Json<Lookup>,
-) -> Result<Json<Vec<Resource>>> {
+) -> Result<Json<Value>> {
     owner(&server, &principal, id).await?;
+    let jobs = discover(input).await?;
+    owner(&server, &principal, id).await?;
+    Ok(Json(jobs))
+}
+
+async fn repository_resources(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(path): Path<(String, String)>,
+    Json(input): Json<Lookup>,
+) -> Result<Json<Value>> {
+    let repo = admin(&server, &principal, &path)?;
+    require_admin(&server, &principal, &repo).await?;
+    let jobs = discover(input).await?;
+    require_admin(&server, &principal, &repo).await?;
+    Ok(Json(jobs))
+}
+
+async fn discover(input: Lookup) -> Result<Value> {
+    use deployments::Account;
     let jobs = match input {
+        Lookup::Vercel { team_id, secret } => {
+            return Account::Vercel(team_id).resources(&secret).await;
+        }
+        Lookup::Netlify { secret } => return Account::Netlify.resources(&secret).await,
+        Lookup::CloudflarePages { account_id, secret } => {
+            return Account::CloudflarePages(account_id)
+                .resources(&secret)
+                .await;
+        }
+        Lookup::Render { secret } => return Account::Render.resources(&secret).await,
+        Lookup::GithubChecks {
+            github_app,
+            repository,
+            sha,
+            secret,
+        } => {
+            results::resources(
+                results::Mirror::Github(repository, github_app),
+                &sha,
+                &secret,
+            )
+            .await?
+        }
+        Lookup::GitlabStatus {
+            project_id,
+            sha,
+            secret,
+        } => results::resources(results::Mirror::Gitlab(project_id), &sha, &secret).await?,
         Lookup::Gitlab { secret } if http::valid_token(&secret) => {
             gitlab::resources(&secret).await?
         }
@@ -87,8 +164,7 @@ async fn resources(
         }
         _ => return Err(Error::Invalid("Enter a provider API token")),
     };
-    owner(&server, &principal, id).await?;
-    Ok(Json(jobs))
+    Ok(json!(jobs))
 }
 
 async fn list(
@@ -102,12 +178,12 @@ async fn list(
         .into_iter()
         .map(|entry| {
             json!({
-                "id":entry.id,"name":entry.name,"provider":entry.provider,"label":entry.label
+                "id":entry.id,"name":entry.name,"provider":entry.provider,"label":entry.label,"reviewer":entry.reviewer
             })
         })
         .collect();
     Ok(Json(
-        json!({"items":items,"available":shared_key(&server).is_some()}),
+        json!({"items":items,"available":shared_key(&server).is_some(),"reviewers":Reviewer::ALL,"policies":stored::policies::CATALOG}),
     ))
 }
 
@@ -143,24 +219,35 @@ async fn save(
     Json(input): Json<Setup>,
 ) -> Result<Json<Value>> {
     let actor = owner(&server, &principal, id).await?;
-    if input.reviewer.is_some() {
-        return Err(Error::Invalid(
-            "Configure advisory reviews on a repository connection",
-        ));
-    }
-    let (adapter, revision, sealed) =
-        seal(&server, key(&server)?, id, input.id, input.configuration)?;
+    let policies = input.configuration.policies.clone();
+    let (adapter, revision, sealed) = seal(
+        &server,
+        key(&server)?,
+        id,
+        input.id,
+        input.configuration,
+        input.reviewer,
+    )?;
     let entry = Entry {
         id: input.id,
         name: input.name,
         provider: adapter.provider(),
-        label: adapter.label(),
+        label: adapter.label(&policies),
+        policies,
+        reviewer: input.reviewer,
         revision,
     };
-    let root = shared_key(&server).ok_or(Error::CellContract("Missing CI key"))?;
-    let token = transport::organization_key(root, id, input.id, b"ci")?
-        .finalize()
-        .into_bytes();
+    let response = if entry.provider.reads_results() {
+        json!({"attached":true})
+    } else {
+        let root = shared_key(&server).ok_or(Error::CellContract("Missing CI key"))?;
+        let token = |scope: &[u8]| -> Result<String> {
+            let mac = transport::organization_key(root, id, input.id, scope)?;
+            Ok(crate::api::encode_hex(&mac.finalize().into_bytes()))
+        };
+        let review = input.reviewer.map(|_| token(b"review")).transpose()?;
+        json!({"ci_token":token(b"ci")?, "review_token":review})
+    };
     write(
         server,
         principal,
@@ -171,7 +258,7 @@ async fn save(
         },
     )
     .await?;
-    Ok(Json(json!({"ci_token":crate::api::encode_hex(&token)})))
+    Ok(Json(response))
 }
 
 async fn remove(
@@ -199,8 +286,11 @@ pub(in crate::api::integrations) struct JobOption {
     name: String,
     provider: Provider,
     pub label: String,
+    reviewer: Option<Reviewer>,
     #[serde(skip)]
     organization: Uuid,
+    #[serde(skip)]
+    policies: Vec<String>,
     #[serde(skip)]
     pub revision: [u8; 32],
     #[serde(skip)]
@@ -212,6 +302,8 @@ impl JobOption {
         row.organization == Some(self.organization)
             && row.pipeline.binding == self.id
             && row.pipeline.provider == self.provider
+            && row.policies == self.policies
+            && row.pipeline.reviewer == self.reviewer
             && row.pipeline.revision == self.revision
     }
 }
@@ -240,6 +332,8 @@ pub(in crate::api::integrations) async fn options(
                 name: entry.name,
                 provider: entry.provider,
                 label: entry.label,
+                reviewer: entry.reviewer,
+                policies: entry.policies,
                 organization,
                 revision: *scope.finalize().as_bytes(),
                 original: entry.revision,
@@ -274,12 +368,13 @@ async fn attach(
         credential: input.id,
         name: job.name,
         managed_label: None,
+        policies: job.policies,
         organization: Some(job.organization),
         pipeline: cell::Pipeline {
             provider: job.provider,
             binding: job.id,
             revision: job.revision,
-            reviewer: None,
+            reviewer: job.reviewer,
         },
     };
     let routed = app::repository_cell(&server, &repo)?;
@@ -297,7 +392,7 @@ pub(super) async fn adapter(
     repo: &Repository,
     org: Uuid,
     row: &stored::Connection,
-) -> Result<Option<Box<dyn Adapter>>> {
+) -> Result<Option<Source>> {
     let Some(job) = options(server, repo)
         .await?
         .into_iter()

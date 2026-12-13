@@ -110,7 +110,11 @@ def findings(events, changed, exit_code):
             completion = event
         elif event.get("type") == "finding":
             count += 1
-            annotation = finding_annotation(event, changed)
+            annotation = finding_annotation(
+                changed, event.get("fileName"), event.get("startLine"), event.get("endLine"),
+                event.get("comment") or event.get("codegenInstructions"),
+                event.get("severity") in ("critical", "major"),
+            )
             if annotation and len(annotations) < 30:
                 annotations.append(annotation)
     complete = (
@@ -138,10 +142,7 @@ def findings(events, changed, exit_code):
     }
 
 
-def finding_annotation(event, changed):
-    path = event.get("fileName")
-    start, end = event.get("startLine"), event.get("endLine")
-    message = event.get("comment") or event.get("codegenInstructions")
+def finding_annotation(changed, path, start, end, message, warning):
     if (
         not isinstance(path, str)
         or path not in changed
@@ -157,12 +158,11 @@ def finding_annotation(event, changed):
     message = message.replace("\0", "").encode()[:2000].decode(errors="ignore").strip()
     if not message:
         return None
-    severity = event.get("severity")
     return {
         "path": path,
         "start_line": start,
         "end_line": end,
-        "level": "warning" if severity in ("critical", "major") else "notice",
+        "level": "warning" if warning else "notice",
         "message": message,
     }
 
@@ -195,14 +195,121 @@ def post(endpoint, secret, document, subject, retry=(429, 502, 503, 504)):
     raise SystemExit(f"Crab did not accept the {subject}.")
 
 
-def confirm():
-    """Reports that the tests of the Crab head passed."""
-    post("confirm", "CRAB_CI_TOKEN", {"sha": sha("HEAD")}, "confirmation")
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate field")
+    return fields
 
 
-def review():
-    if os.environ.get("CRAB_REVIEW") != "1":
+def confirm(path=None):
+    """Bind a trusted job's aggregate decisions to the exact tested revision."""
+    head = sha("HEAD")
+    document = {"sha": head}
+    if path is not None:
+        try:
+            if path.is_symlink() or not path.is_file():
+                raise ValueError
+            with path.open("rb") as source:
+                data = source.read(4097)
+            if len(data) > 4096:
+                raise ValueError
+            report = json.loads(data, object_pairs_hook=unique_fields)
+            if set(report) != {"sha", "results"} or report["sha"] != head:
+                raise ValueError
+            results = report["results"]
+            if not isinstance(results, list) or not results:
+                raise ValueError
+            seen = set()
+            for result in results:
+                if (
+                    set(result) != {"provider", "state"}
+                    or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", result["provider"])
+                    or result["provider"] in seen
+                    or result["state"] not in ("success", "failure", "error", "skipped")
+                ):
+                    raise ValueError
+                seen.add(result["provider"])
+            document["results"] = results
+        except (ValueError, TypeError, OSError, RecursionError):
+            raise SystemExit("Invalid policy decisions or mismatched commit SHA.") from None
+    post("confirm", "CRAB_CI_TOKEN", document, "confirmation")
+
+
+def report_findings(provider, data):
+    if provider == "reviewdog":
+        report = json.loads(data)
+        if not isinstance(report["diagnostics"], list):
+            raise ValueError("Invalid diagnostics")
+        for item in report["diagnostics"]:
+            location = item["location"]
+            # RDJSON end positions are exclusive. Anchor to the first line.
+            line = location["range"]["start"]["line"]
+            level = item.get("severity", report.get("severity"))
+            yield location["path"], line, line, item["message"], level in ("WARNING", "ERROR", 1, 2)
         return
+
+    finished = False
+    for line in data.splitlines():
+        event = json.loads(line)
+        if finished:
+            raise ValueError("Unexpected output after build-finished")
+        if event["reason"] == "build-finished":
+            if event["success"] is not True:
+                raise ValueError("Unsuccessful build")
+            finished = True
+        elif event["reason"] == "compiler-message":
+            message = event["message"]
+            if message["level"] not in ("warning", "error"):
+                continue
+            for span in message["spans"]:
+                if span["is_primary"]:
+                    yield (span["file_name"], span["line_start"], span["line_end"],
+                           message["message"], True)
+    if not finished:
+        raise ValueError("Missing successful build-finished event")
+
+
+def report_review(provider, path, changed):
+    name = {"reviewdog": "reviewdog", "clippy": "Clippy"}[provider]
+    annotations = []
+    try:
+        if not path or path.is_symlink() or not path.is_file():
+            raise ValueError("Missing report")
+        limit = 8 * 1024 * 1024
+        with path.open("rb") as stream:
+            data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("Oversized report")
+        count = 0
+        for file, start, end, message, warning in report_findings(provider, data):
+            file = file.removeprefix("./")
+            if file not in changed:
+                continue
+            annotation = finding_annotation(changed, file, start, end, message, warning)
+            if not annotation:
+                raise ValueError("Malformed diagnostic")
+            count += 1
+            if len(annotations) < 30:
+                annotations.append(annotation)
+        complete = True
+        summary = f"Diagnostics in changed files from {name}: {count}. Showing {len(annotations)}."
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        complete = False
+        summary = f"Could not verify a complete {name} report. Check the CI artifact and format."
+        annotations = []
+    return {
+        "head_sha": sha("HEAD"), "base_sha": sha("BASE"), "complete": complete,
+        "output": {"title": f"{name} review", "summary": summary, "annotations": annotations},
+    }
+
+
+def review(report=None):
+    provider = os.environ.get("CRAB_REVIEW")
+    if not provider:
+        return
+    if provider not in ("1", "clippy", "reviewdog"):
+        raise SystemExit("Unknown Crab advisory reviewer.")
     with tempfile.TemporaryDirectory() as temp:
         workdir = Path(temp) / "source"
         checkout(workdir, comparison=True)
@@ -212,41 +319,48 @@ def review():
             .decode(errors="replace")
             .split("\0")
         )
-        env = os.environ.copy()
-        env.pop("CRAB_REVIEW_TOKEN", None)
-        env.pop("CRAB_CI_TOKEN", None)
-        region = env.get("CODERABBIT_REGION", "us")
-        if region not in ("us", "eu"):
-            raise SystemExit("CodeRabbit region must be us or eu.")
-        with tempfile.TemporaryFile() as output:
-            try:
-                result = subprocess.run(
-                    ("coderabbit", "review", "--agent", "--committed", "--base-commit", merge_base,
-                     "--region", region, "--api-key", env.pop("CODERABBIT_API_KEY")),
-                    cwd=workdir, env=env, stdout=output, timeout=1800, check=False,
-                )
-                exit_code = result.returncode
-            except (OSError, subprocess.TimeoutExpired):
-                exit_code = 1
-            output.seek(0)
-            # Crab answers 409 until it records the build that runs this step.
-            post("review", "CRAB_REVIEW_TOKEN", findings(output, changed, exit_code),
-                 "review report", retry=(409, 429, 502, 503, 504))
+        if provider == "1":
+            document = coderabbit(workdir, merge_base, changed)
+        else:
+            document = report_review(provider, report, changed)
+        # Crab answers 409 until it records the build that runs this step.
+        post("review", "CRAB_REVIEW_TOKEN", document, "review report", retry=(409, 429, 502, 503, 504))
+
+
+def coderabbit(workdir, merge_base, changed):
+    env = os.environ.copy()
+    env.pop("CRAB_REVIEW_TOKEN", None)
+    env.pop("CRAB_CI_TOKEN", None)
+    region = env.get("CODERABBIT_REGION", "us")
+    if region not in ("us", "eu"):
+        raise SystemExit("CodeRabbit region must be us or eu.")
+    with tempfile.TemporaryFile() as output:
+        try:
+            result = subprocess.run(
+                ("coderabbit", "review", "--agent", "--committed", "--base-commit", merge_base,
+                 "--region", region, "--api-key", env.pop("CODERABBIT_API_KEY")),
+                cwd=workdir, env=env, stdout=output, timeout=1800, check=False,
+            )
+            exit_code = result.returncode
+        except (OSError, subprocess.TimeoutExpired):
+            exit_code = 1
+        output.seek(0)
+        return findings(output, changed, exit_code)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("checkout").add_argument("directory", type=Path)
-    commands.add_parser("confirm")
-    commands.add_parser("review")
+    commands.add_parser("confirm").add_argument("--results", type=Path)
+    commands.add_parser("review").add_argument("--report", type=Path)
     options = parser.parse_args()
     if options.action == "checkout":
         checkout(options.directory, comparison=False)
     elif options.action == "confirm":
-        confirm()
+        confirm(options.results)
     else:
-        review()
+        review(options.report)
 
 
 if __name__ == "__main__":

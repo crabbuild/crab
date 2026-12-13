@@ -1,6 +1,11 @@
 import { useState } from "react";
 import {
   MarkGithubIcon,
+  ShieldCheckIcon,
+  TriangleUpIcon,
+  GlobeIcon,
+  RocketIcon,
+  GraphIcon,
   GitBranchIcon,
   StackIcon,
   CloudIcon,
@@ -15,12 +20,59 @@ import { Input } from "@/components/ui/input";
 import {
   ConfigureIntegration,
   type Provider,
+  type Resource,
 } from "@/features/settings/configure-integration";
 import { useRequest } from "@/lib/api";
-import { providerName } from "@/lib/integrations";
+import {
+  providerName,
+  readsResults,
+  isDeployment,
+  type IntegrationProvider,
+  type Policy,
+} from "@/lib/integrations";
 import { MutationError } from "./feedback";
 
 const providers = {
+  vercel: [
+    TriangleUpIcon,
+    "Check preview or production deployments for a team project",
+    "bg-foreground text-background",
+  ],
+  netlify: [
+    GlobeIcon,
+    "Check Deploy Previews, branch deploys or production builds",
+    "bg-teal-500/15 text-teal-700 dark:text-teal-300",
+  ],
+  cloudflare_pages: [
+    CloudIcon,
+    "Check the final deploy stage for a Pages project",
+    "bg-orange-500/15 text-orange-700 dark:text-orange-300",
+  ],
+  render: [
+    RocketIcon,
+    "Check when a Git commit goes live on a service",
+    "bg-purple-500/15 text-purple-700 dark:text-purple-300",
+  ],
+  sonarqube: [
+    GraphIcon,
+    "Read the quality gate for a project analysis by commit",
+    "bg-sky-500/15 text-sky-700 dark:text-sky-300",
+  ],
+  codecov: [
+    GraphIcon,
+    "Require a minimum coverage percentage by commit",
+    "bg-pink-500/15 text-pink-700 dark:text-pink-300",
+  ],
+  github_checks: [
+    MarkGithubIcon,
+    "Read security, quality and coverage checks by commit",
+    "bg-foreground text-background",
+  ],
+  gitlab_status: [
+    GitBranchIcon,
+    "Read security, test and deployment statuses by commit",
+    "bg-orange-500/15 text-orange-700 dark:text-orange-300",
+  ],
   github_actions: [
     MarkGithubIcon,
     "Run a workflow with a GitHub App",
@@ -48,11 +100,17 @@ const providers = {
   ],
 } satisfies Record<Provider, [typeof PlugIcon, string, string]>;
 
+interface Tokens {
+  ci_token: string;
+  review_token?: string | null;
+}
+
 interface Job {
   id: string;
   name: string;
   label: string;
   provider: Provider;
+  reviewer?: IntegrationProvider | null;
 }
 
 export function OrganizationIntegrations({
@@ -63,13 +121,18 @@ export function OrganizationIntegrations({
   csrf: string;
 }) {
   const path = `/api/organizations/${organization}/integrations`;
-  const state = useRequest<{ items: Job[]; available: boolean }>(path);
+  const state = useRequest<{
+    items: Job[];
+    available: boolean;
+    reviewers: IntegrationProvider[];
+    policies?: Policy[];
+  }>(path);
   const mutation = useMutation(csrf, null);
   const [query, setQuery] = useState("");
   const [provider, setProvider] = useState<Provider>();
+  const [preset, setPreset] = useState<Policy>();
   const [removing, setRemoving] = useState<string>();
-  const [token, setToken] = useState<string>();
-  const [copy, setCopy] = useState("Copy");
+  const [tokens, setTokens] = useState<Tokens>();
   const choices = (Object.keys(providers) as Provider[]).filter((key) =>
     `${providerName(key)} ${providers[key][1]}`
       .toLowerCase()
@@ -77,10 +140,13 @@ export function OrganizationIntegrations({
   );
 
   async function save(body: object) {
-    const result = await mutation.run<{ ci_token: string }>(path, "POST", body);
+    const result = await mutation.run<Tokens | { attached: true }>(
+      path,
+      "POST",
+      body,
+    );
     if (!result) return false;
-    setToken(result.ci_token);
-    setCopy("Copy");
+    if ("ci_token" in result) setTokens(result);
     setQuery("");
     state.retry();
     return true;
@@ -99,54 +165,43 @@ export function OrganizationIntegrations({
           Integrations
         </h2>
         <p className="mt-1 text-sm text-muted-foreground">
-          Share a trusted CI job with this organization. Repository admins can
-          use it for pull requests and merge candidates without seeing provider
-          credentials.
+          Share trusted CI jobs, advisory reviews and existing results with this
+          organization. Repository admins can use it for pull requests and merge
+          candidates without seeing provider credentials.
         </p>
       </div>
       <MutationError error={mutation.error} />
-      {token && (
+      {tokens && (
         <div className="grid gap-3 rounded-lg border p-4">
           <h3 className="font-semibold">Finish setup in your pipeline</h3>
           <p className="text-sm">
-            Save this token as <code>CRAB_CI_TOKEN</code> in the trusted job and
-            set <code>CRAB_ORIGIN</code> to this server’s public origin. Keep
-            the token away from pull request code. You won’t see it again after
-            closing.
+            Save the credentials below in the trusted job and set{" "}
+            <code>CRAB_ORIGIN</code> to this server’s public origin. Keep them
+            away from pull request code. You won’t see them again after closing.
           </p>
-          <div className="flex gap-2">
-            <Input
-              aria-label="Organization CI token"
-              className="min-w-0 font-mono"
-              readOnly
-              value={token}
-              onFocus={(event) => event.currentTarget.select()}
+          <TokenField
+            label="Organization CI token"
+            name="CRAB_CI_TOKEN"
+            token={tokens.ci_token}
+          />
+          {tokens.review_token && (
+            <TokenField
+              label="Organization review token"
+              name="CRAB_REVIEW_TOKEN"
+              token={tokens.review_token}
             />
-            <Button
-              variant="outline"
-              onClick={async () => {
-                try {
-                  await navigator.clipboard.writeText(token);
-                  setCopy("Copied");
-                } catch {
-                  setCopy("Select and copy manually");
-                }
-              }}
-            >
-              {copy}
-            </Button>
-          </div>
+          )}
           <Button
             className="w-fit"
             size="sm"
-            onClick={() => setToken(undefined)}
+            onClick={() => setTokens(undefined)}
           >
             Done
           </Button>
         </div>
       )}
       <Result state={state} timingLabel="Organization connections">
-        {({ available, items }) => (
+        {({ available, items, reviewers = [], policies = [] }) => (
           <>
             {items.length > 0 && (
               <section aria-label="Shared connections" className="grid gap-2">
@@ -159,6 +214,8 @@ export function OrganizationIntegrations({
                           <strong>{job.name}</strong>
                           <p className="text-muted-foreground">
                             {providerName(job.provider)} · {job.label}
+                            {job.reviewer &&
+                              ` · ${providerName(job.reviewer)} review`}
                           </p>
                         </div>
                         <Button
@@ -166,7 +223,7 @@ export function OrganizationIntegrations({
                           size="sm"
                           aria-label={`Remove ${job.name}`}
                           disabled={
-                            mutation.pending || Boolean(provider || token)
+                            mutation.pending || Boolean(provider || tokens)
                           }
                           onClick={() => setRemoving(job.id)}
                         >
@@ -214,27 +271,27 @@ export function OrganizationIntegrations({
               <div className="rounded-lg border">
                 <ConfigureIntegration
                   pending={mutation.pending}
+                  policies={policies}
                   organization={{
+                    preset,
                     provider,
                     close: () => {
                       mutation.reset();
                       setProvider(undefined);
+                      setPreset(undefined);
                     },
-                    lookup: (input) =>
-                      mutation.run<{ id: number; name: string }[]>(
-                        path + "/resources",
-                        "POST",
-                        input,
-                      ),
                   }}
-                  reviewers={[]}
+                  lookup={(input) =>
+                    mutation.run<Resource[]>(path + "/resources", "POST", input)
+                  }
+                  reviewers={reviewers}
                   onSave={save}
                 />
               </div>
             ) : (
-              <section aria-label="Connector catalog" className="grid gap-3">
+              <div className="grid gap-3">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <h3 className="font-semibold">CI/CD connectors</h3>
+                  <h3 className="font-semibold">Connector catalog</h3>
                   <div className="relative w-full sm:w-56">
                     <SearchIcon
                       aria-hidden="true"
@@ -250,50 +307,186 @@ export function OrganizationIntegrations({
                     />
                   </div>
                 </div>
-                <div className="grid gap-2 lg:grid-cols-2">
-                  {choices.map((key) => {
-                    const [Icon, description, color] = providers[key];
-                    return (
-                      <button
-                        type="button"
-                        className="flex items-center gap-3 rounded-lg border p-3 text-left transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                        key={key}
-                        disabled={Boolean(token || removing)}
-                        aria-label={`Connect ${providerName(key)}`}
-                        onClick={() => setProvider(key)}
-                      >
-                        <span
-                          className={`grid size-9 shrink-0 place-items-center rounded-lg ${color}`}
-                        >
-                          <Icon size={20} aria-hidden="true" />
-                        </span>
-                        <span className="flex-1 text-sm">
-                          <strong className="block font-medium">
-                            {providerName(key)}
-                          </strong>
-                          <span className="text-muted-foreground">
-                            {description}
-                          </span>
-                        </span>
-                        <PlusIcon
-                          aria-hidden="true"
-                          className="shrink-0 text-muted-foreground"
-                        />
-                      </button>
-                    );
-                  })}
-                </div>
-                {!choices.length && (
-                  <p role="status" className="text-sm text-muted-foreground">
-                    No matching connectors. Try a provider name or clear the
-                    search.
-                  </p>
-                )}
-              </section>
+                {[
+                  {
+                    name: "Connector catalog",
+                    title: "CI/CD jobs and code review",
+                    items: choices.filter((key) => !readsResults(key)),
+                  },
+                  {
+                    name: "Deployment connectors",
+                    title: "Deployments and previews",
+                    items: choices.filter(isDeployment),
+                  },
+                  {
+                    name: "Result connectors",
+                    title: "Security and quality results",
+                    items: choices.filter(
+                      (key) => readsResults(key) && !isDeployment(key),
+                    ),
+                  },
+                ].map(({ name, title, items: group }) => {
+                  if (!group.length) return null;
+                  return (
+                    <section
+                      key={name}
+                      aria-label={name}
+                      className="grid gap-2"
+                    >
+                      <h4 className="text-sm font-semibold">{title}</h4>
+                      <div className="grid gap-2 lg:grid-cols-2">
+                        {group.map((key) => {
+                          const [Icon, description, color] = providers[key];
+                          return (
+                            <button
+                              type="button"
+                              className="flex items-center gap-3 rounded-lg border p-3 text-left transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                              key={key}
+                              disabled={Boolean(tokens || removing)}
+                              aria-label={`Connect ${providerName(key)}`}
+                              onClick={() => setProvider(key)}
+                            >
+                              <span
+                                className={`grid size-9 shrink-0 place-items-center rounded-lg ${color}`}
+                              >
+                                <Icon size={20} aria-hidden="true" />
+                              </span>
+                              <span className="flex-1 text-sm">
+                                <strong className="block font-medium">
+                                  {providerName(key)}
+                                </strong>
+                                <span className="text-muted-foreground">
+                                  {description}
+                                </span>
+                              </span>
+                              <PlusIcon
+                                aria-hidden="true"
+                                className="shrink-0 text-muted-foreground"
+                              />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  );
+                })}
+                <PolicyCatalog
+                  policies={policies}
+                  query={query}
+                  hasMatches={choices.length > 0}
+                  disabled={Boolean(tokens || removing)}
+                  choose={(policy) => {
+                    setPreset(policy);
+                    setProvider("github_checks");
+                  }}
+                />
+              </div>
             )}
           </>
         )}
       </Result>
     </section>
+  );
+}
+
+function PolicyCatalog({
+  policies,
+  query,
+  hasMatches,
+  disabled,
+  choose,
+}: {
+  policies: Policy[];
+  query: string;
+  hasMatches: boolean;
+  disabled: boolean;
+  choose: (policy: Policy) => void;
+}) {
+  const visible = policies.filter(({ name, category, id }) =>
+    `${name} ${category} ${id}`
+      .toLowerCase()
+      .includes(query.trim().toLowerCase()),
+  );
+  if (!visible.length)
+    return (
+      !hasMatches && (
+        <p role="status" className="text-sm text-muted-foreground">
+          No matching connectors. Try a provider name or clear the search.
+        </p>
+      )
+    );
+  return (
+    <section aria-label="Policy integrations" className="grid gap-3">
+      <h4 className="text-sm font-semibold">Policy results</h4>
+      <p className="text-sm text-muted-foreground">
+        Use a published GitHub check, a GitLab status or a trusted CI job. Crab
+        reads the decision through that source. No vendor credentials are
+        needed.
+      </p>
+      <div className="grid gap-x-5 gap-y-1 lg:grid-cols-2">
+        {visible.map((policy) => (
+          <button
+            type="button"
+            key={policy.id}
+            aria-label={`Connect ${policy.name} policy`}
+            className="flex items-center gap-3 rounded-lg p-2 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+            disabled={disabled}
+            onClick={() => choose(policy)}
+          >
+            <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
+              <ShieldCheckIcon size={18} aria-hidden="true" />
+            </span>
+            <span className="flex-1 text-sm">
+              <strong className="block font-medium">{policy.name}</strong>
+              <span className="text-muted-foreground">{policy.category}</span>
+            </span>
+            <PlusIcon
+              aria-hidden="true"
+              className="shrink-0 text-muted-foreground"
+            />
+          </button>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function TokenField({
+  label,
+  name,
+  token,
+}: {
+  label: string;
+  name: string;
+  token: string;
+}) {
+  const [copy, setCopy] = useState("Copy");
+  return (
+    <div className="grid gap-1">
+      <code className="text-xs">{name}</code>
+      <div className="flex gap-2">
+        <Input
+          aria-label={label}
+          className="min-w-0 font-mono"
+          readOnly
+          value={token}
+          onFocus={(event) => event.currentTarget.select()}
+        />
+        <Button
+          variant="outline"
+          aria-label={`${copy} ${name}`}
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(token);
+              setCopy("Copied");
+            } catch {
+              setCopy("Select and copy manually");
+            }
+          }}
+        >
+          {copy}
+        </Button>
+      </div>
+    </div>
   );
 }
