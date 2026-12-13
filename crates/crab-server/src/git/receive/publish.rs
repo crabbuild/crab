@@ -925,6 +925,16 @@ impl RefMutation<'_> {
                     "Merge candidate refs are managed by Crab",
                 ));
             }
+            // A ref at either ancestor would also block creation of every event root.
+            if matches!(
+                update.name.as_str(),
+                "refs/crab/actions" | "refs/crab/actions/events"
+            ) || update.name.starts_with("refs/crab/actions/events/")
+            {
+                return Err(ReceiveError::RefRule(
+                    "Actions retention refs are managed by Crab",
+                ));
+            }
             let rewrite = self.rewritten_refs.contains(&update.name);
             for (id, rule) in rules.matches(&update.name, default_ref) {
                 let violation = rule.violation(update, pull).or_else(|| {

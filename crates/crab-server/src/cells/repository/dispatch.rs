@@ -37,6 +37,7 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == dataset_exports::Change::ID
         || id == dataset_sql::Change::ID || id == iceberg_query::Change::ID
         || id == actions::Prepare::ID
+        || id == actions::CancelRun::ID
         || id == actions::Finish::ID
         || id == file_commands::Prepare::ID
         || id == file_commands::Reserve::ID
@@ -352,6 +353,7 @@ pub(in crate::cells) fn dispatch_mutation(
         }
         actions::Prepare::ID => invoke_mutation::<actions::Prepare>(context, input),
         actions::Admit::ID => invoke_mutation::<actions::Admit>(context, input),
+        actions::CancelRun::ID => invoke_mutation::<actions::CancelRun>(context, input),
         actions::Finish::ID => invoke_mutation::<actions::Finish>(context, input),
         file_commands::Prepare::ID => invoke_mutation::<file_commands::Prepare>(context, input),
         file_commands::Reserve::ID => invoke_mutation::<file_commands::Reserve>(context, input),

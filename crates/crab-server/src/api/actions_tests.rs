@@ -164,6 +164,7 @@ jobs:
     if: >-
       github.ref == 'refs/heads/main' && inputs.linux == 'ubuntu-24.04'
       && contains(fromJSON('["push","workflow_dispatch"]'), github.event_name)
+      && join(fromJSON('["ubuntu","24.04"]'), '-') == inputs.linux
     runs-on: ${{ inputs.linux }}
     concurrency:
       group: "build-${{ matrix.variant }}-${{ matrix.variant == 'a' && 'shared' || inputs.lane }}"
@@ -270,6 +271,27 @@ jobs:
     assert_eq!(previous["superseded_by"], third);
     assert_eq!(observe(&other).await["status"], "queued");
     assert_eq!(observe(&third).await["status"], "queued");
+    let cancel = async |id: &Value| {
+        let url = format!(
+            "/api/repos/team/private/actions/runs/{}/cancel",
+            id.as_str().unwrap()
+        );
+        h.write(Method::POST, &url, &alice, json!({}))
+            .await
+            .status()
+    };
+    assert_eq!(
+        cancel(&json!(uuid::Uuid::now_v7())).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(cancel(&other).await, StatusCode::ACCEPTED);
+    let cancelled = observe(&other).await;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert!(cancelled["superseded_by"].is_null());
+    assert_eq!(cancelled["jobs"][1]["state"], "cancelled");
+    assert_eq!(cancelled["jobs"][2]["state"], "cancelled");
+    assert_eq!(cancel(&other).await, StatusCode::NO_CONTENT);
+    assert_eq!(observe(&third).await["status"], "queued");
     std::fs::write(workflows.join("ci.yml"), "on: push").unwrap();
     let next = push().await;
     assert_eq!(
@@ -292,5 +314,7 @@ jobs:
         .await
         .unwrap();
     assert_eq!(dispatch(body).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(cancel(&third).await, StatusCode::FORBIDDEN);
+    assert_eq!(observe(&third).await["status"], "queued");
     h.close().await;
 }
