@@ -133,7 +133,7 @@ async fn composite_keys_project_across_formats_and_respect_scope_and_sequence() 
         rows: 8,
         size: data_size,
         start: Start::Explicit(0),
-        partition: partition(1, Some(8)),
+        partition: partition(1, Some(8)).into(),
         sequence: 2,
         equality_ids: Vec::new(),
     };
@@ -151,7 +151,7 @@ async fn composite_keys_project_across_formats_and_respect_scope_and_sequence() 
             rows: 2,
             size: keys_size,
             start: Start::Inherited(0),
-            partition: partition(spec, value),
+            partition: partition(spec, value).into(),
             sequence,
             equality_ids: vec![1, 3, 4],
         };
@@ -256,7 +256,8 @@ async fn cached_matches_follow_replaced_delete_keys_and_schema_defaults() {
         partition: Partition {
             spec_id: 0,
             values: BTreeMap::new(),
-        },
+        }
+        .into(),
         sequence: 1,
         equality_ids: vec![],
     };
@@ -268,7 +269,8 @@ async fn cached_matches_follow_replaced_delete_keys_and_schema_defaults() {
         partition: Partition {
             spec_id: 0,
             values: BTreeMap::new(),
-        },
+        }
+        .into(),
         sequence: 2,
         equality_ids: vec![1, 3, 4],
     };

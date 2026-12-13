@@ -3,6 +3,7 @@ mod equality;
 mod lineage;
 mod physical;
 mod puffin;
+mod scalar;
 mod source;
 
 use std::collections::BTreeMap;
@@ -466,7 +467,7 @@ struct DataFile {
     rows: u64,
     size: u64,
     sequence: i64,
-    partition: Partition,
+    partition: std::sync::Arc<Partition>,
 }
 
 pub(super) struct PreviewFile {
@@ -1026,7 +1027,7 @@ fn reference(
                 size,
                 rows,
                 sequence,
-                partition,
+                partition: partition.into(),
             };
             references.preview_blocked |= encrypted(file.get("key_metadata"));
             if is_vector {
@@ -1180,7 +1181,8 @@ mod tests {
             partition: Partition {
                 spec_id,
                 values: BTreeMap::from([(1000, PartitionValue::Int(part))]),
-            },
+            }
+            .into(),
         };
         let target = file(2, 4, 7, 3);
         for (spec, partition, sequence, cardinality, valid) in [

@@ -1,12 +1,11 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use super::{Cell, Column, Plan, Rows};
+use super::{Cell, Plan, Rows};
 use apache_avro::{Schema, types::Value};
 use bytes::Bytes;
 use crab_metadata::iceberg_avro::ParseResult;
 use parquet::{
-    column::reader::{ColumnReader, ColumnReaderImpl, get_column_reader},
-    data_type::DataType,
+    column::reader::get_column_reader,
     file::{metadata::ColumnChunkMetaData, serialized_reader::SerializedPageReader},
 };
 
@@ -50,7 +49,9 @@ impl Plan {
                             .ok_or("Iceberg equality batch exceeds memory budget")?;
                         vec![value; size]
                     }
-                    Some((reader, level)) => read(reader, field, *level, size, &mut budget)?,
+                    Some((reader, level)) => {
+                        super::super::scalar::read(reader, field, *level, size, &mut budget)?
+                    }
                 };
                 batch.push(values);
             }
@@ -102,25 +103,12 @@ impl Plan {
                 .and_then(|v| v.as_i64())
                 .and_then(|id| i32::try_from(id).ok())
                 .ok_or("Missing Avro equality projection field ID")?;
-            let mut value = match row {
+            let value = match row {
                 Some(Value::Record(fields)) => Some(&fields.get(i).ok_or("Missing Avro field")?.1),
                 None | Some(Value::Null) => None,
                 _ => return Err("Invalid Avro struct".into()),
             };
-            let mut schema = &field.schema;
-            if let Schema::Union(union) = schema {
-                let mut types = union
-                    .variants()
-                    .iter()
-                    .filter(|s| !matches!(s, Schema::Null));
-                schema = types.next().ok_or("Invalid Avro equality type")?;
-                if types.next().is_some() {
-                    return Err("Ambiguous Avro equality union".into());
-                }
-                if let Some(Value::Union(_, inner)) = value {
-                    value = Some(inner.as_ref());
-                }
-            }
+            let (schema, value) = super::super::scalar::unpack(&field.schema, value)?;
             if let Ok(index) = self.columns.binary_search_by_key(&id, |column| column.id) {
                 let cell = self.columns[index].avro(schema, value)?;
                 if out.insert(id, cell).is_some() {
@@ -132,62 +120,4 @@ impl Plan {
         }
         Ok(())
     }
-}
-
-fn read(
-    reader: &mut ColumnReader,
-    field: &Column,
-    level: i16,
-    size: usize,
-    budget: &mut u64,
-) -> ParseResult<Vec<Cell>> {
-    use ColumnReader::*;
-    match reader {
-        BoolColumnReader(r) => values(r, level, size, budget, |v| Ok(Cell::Boolean(v))),
-        Int32ColumnReader(r) => values(r, level, size, budget, |v| Ok(Cell::Number(v.into()))),
-        Int64ColumnReader(r) => values(r, level, size, budget, |v| Ok(Cell::Number(v.into()))),
-        ByteArrayColumnReader(r) => values(r, level, size, budget, |v| field.bytes(v.data())),
-        FixedLenByteArrayColumnReader(r) => {
-            values(r, level, size, budget, |v| field.bytes(v.data()))
-        }
-        _ => Err("Invalid Parquet equality field".into()),
-    }
-}
-
-fn values<T: DataType>(
-    reader: &mut ColumnReaderImpl<T>,
-    level: i16,
-    size: usize,
-    budget: &mut u64,
-    convert: impl Fn(T::T) -> ParseResult<Cell>,
-) -> ParseResult<Vec<Cell>> {
-    let mut levels = Vec::new();
-    let mut values = Vec::new();
-    let (records, _, _) = reader.read_records(size.max(1), Some(&mut levels), None, &mut values)?;
-    if records != size || (level > 0 && levels.len() != size) {
-        return Err("Incorrect Parquet equality row count".into());
-    }
-    let mut values = values.into_iter();
-    let mut output = Vec::with_capacity(size);
-    if level == 0 {
-        levels.resize(size, 0);
-    }
-    for definition in levels {
-        let cell = if definition != level {
-            if !(0..level).contains(&definition) {
-                return Err("Invalid equality definition level".into());
-            }
-            Cell::Null
-        } else {
-            convert(values.next().ok_or("Missing Parquet equality value")?)?
-        };
-        *budget = budget
-            .checked_sub(cell.weight())
-            .ok_or("Iceberg equality batch exceeds memory budget")?;
-        output.push(cell);
-    }
-    if values.next().is_some() {
-        return Err("Excess Parquet equality values".into());
-    }
-    Ok(output)
 }

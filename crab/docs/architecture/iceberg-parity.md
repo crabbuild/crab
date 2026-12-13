@@ -39,8 +39,13 @@ nothing about reading the corresponding data files.
   `iceberg::tests::preview::equality::upgrade_preserves_equality_matches_without_deleting_same_sequence_inserts`.
   Check the pinned preview positions and rejected predicates. Rewrites
   that resurrect a deleted ID, swap update sequences or change values under
-  intact lineage pairs must leave the Git head unchanged. The Spark gate also
-  verifies a newer insert with a previously deleted key and a sorted rewrite.
+  intact lineage pairs must leave the Git head unchanged. After adding a
+  column, check that omitting its non-null initial default or substituting
+  the write default also fails. The Spark gate verifies a newer insert with
+  a previously deleted key and a sorted rewrite.
+- **Change scalar schemas and formats.** Run `spark_schema_rewrite` in the
+  Spark gate. Compare rows, IDs and update sequences after rewriting two
+  Avro files as Parquet. Check the old snapshot independently.
 - **Reopen the dependency index.** Run
   `iceberg::tests::preview::index::publication_rechecks_both_objects_before_reusing_a_projection`.
   The same HTTP test runs as
@@ -76,8 +81,8 @@ record the revision, actual engine versions, provider and skipped cases.
 | --- | --- | --- |
 | Creation and upgrade | V2 by default, v3 on request. Spark upgrades v2 position and equality deletes, adds vectors and reads earlier snapshots. DuckDB checks the upgraded rows. | Upgrade tables carrying evolved partitions, tags and staged snapshots. Race the upgrade with a v2 writer. Reject downgrade and stale publication without moving the Git head. |
 | [Deletion vectors](https://iceberg.apache.org/spec/#deletion-vectors) | Publication checks target, uniqueness, partition field IDs and values, sequence, [Puffin descriptors](https://iceberg.apache.org/puffin-spec/), disjoint ranges, checksum, bitmap cardinality and positions against record counts reconciled with Parquet metadata or decoded Avro. Retained parent edges preserve prior position deletes on unchanged files. | Check cross-schema rewrites and equality keys with complex defaults. Exercise malformed vectors through every promotion path. Prove the upgrade boundary after history expiration. |
-| [Row lineage](https://iceberg.apache.org/spec/#row-lineage) | Publication checks allocations, stored ID bounds, update sequences and effective ID uniqueness under deletion vectors and equality predicates for Parquet and Avro. Replacements compare live values, partitions, IDs and update sequences across retained v3 parents with matching physical schemas. Spark checks stable row IDs and update sequences through MERGE and partitioned rewrites. | Qualify rewrites across physical schemas, formats and partition specs. Verify unchanged, updated, inserted and deleted IDs under both write modes, compaction, concurrent retries and rollback. |
-| Defaults and schema evolution | Spark reads initial defaults, DuckDB inserts with write defaults. Spark rewrites and aggregates nested structs, arrays, maps and decimals. The browser projects by field ID and distinguishes missing fields from stored nulls. Spark 4.0.3 has limitations on defaulted SQL writes. | Validate default types and immutability, required fields, nested lists/maps/structs, promotions and field ID reuse against Java. Test omitted values separately from explicit nulls. |
+| [Row lineage](https://iceberg.apache.org/spec/#row-lineage) | Publication checks allocations, stored ID bounds, update sequences and effective ID uniqueness under deletion vectors and equality predicates for Parquet and Avro. Replacements compare live values, partitions, IDs and update sequences across retained v3 parents using field IDs for scalar values and matching physical shapes for complex values. Spark checks stable row IDs and update sequences through MERGE and partitioned rewrites. | Qualify nested schema evolution, complex format conversions and changes to partition specs. Verify unchanged, updated, inserted and deleted IDs under both write modes, compaction, concurrent retries and rollback. |
+| Defaults and schema evolution | Spark rewrites Avro to Parquet after a rename, numeric promotions and an initial default. DuckDB inserts with write defaults. Spark rewrites and aggregates nested structs, arrays, maps and decimals. The browser projects by field ID and distinguishes missing fields from stored nulls. Spark 4.0.3 has limitations on defaulted SQL writes. | Validate default types and immutability, required fields, nested lists/maps/structs, promotions and field ID reuse against Java. Test omitted values separately from explicit nulls. |
 | V3 logical types | Spark writes and reads variant. The suite includes DuckDB and Trino nanosecond values. Java and PyIceberg parse geometry, geography and unknown. The Java scan fixture checks geometry and geography as Avro WKB bytes. The pinned generic writer rejects spatial columns. | Round-trip real values across writers and readers, including time zones, precision, spatial reference systems and null-only unknown fields. Record unsupported combinations explicitly. |
 | Encryption | Wrapped key metadata round-trips through Java. The catalog refuses active manifest encryption. | Define key ownership, rotation, revocation and restore. Decrypt and validate under bounded resources before publication and GC. Prove inaccessible keys fail safely on every replica. |
 | Layouts and statistics | Spark exercises partition evolution. The server verifies referenced statistics objects and sizes. Browser SQL and native compaction require compatible Parquet. | Test evolved transforms, sort orders, partition statistics and column bounds under nulls, NaNs and truncation. Qualify Avro and ORC data separately from the Avro manifest reader. |
@@ -97,7 +102,7 @@ record the revision, actual engine versions, provider and skipped cases.
    checks retained files through branching and vector replacement. The
    [rewrite comparison](../../../crates/crab-server/src/iceberg/dependencies/deletes/rewrite.rs)
    binds live values to row IDs across changed files on retained replacement
-   edges. Ordinary append data pages, schema-changing compactions and
+   edges. Ordinary append data pages, nested schema evolution and
    non-replacement operations still need independent checks. Drive malformed fixtures through registration,
    Git push and PR merge as well as REST. Check prior rows and Git heads.
 2. **Scale to long histories.** A persistent, disposable per-server index

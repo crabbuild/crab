@@ -1,5 +1,6 @@
 //! Prove data preservation on retained replace edges. Decode the changed
-//! files only. Compare row digests within a common physical schema.
+//! files only. Project primitives through the replacement schema and
+//! compare nested values within a common physical shape.
 
 mod avro;
 
@@ -22,17 +23,19 @@ use parquet::{
 use rusqlite::Connection;
 
 use super::super::{
-    CatalogError, MAX_AVRO_BYTES, manifest_cache,
+    CatalogError, MAX_AVRO_BYTES, Partition, invalid, manifest_cache,
     physical::{self, Claim, Format, ROW_ID, UPDATED},
+    scalar,
     source::Source,
 };
-use super::{Data, Verifier};
+use super::{Data, Snapshot, Verifier};
 
 struct Input {
     path: String,
     source: Arc<Source>,
     claim: Claim,
     partition: [u8; 32],
+    scope: Arc<Partition>,
     data: Data,
     before: bool,
 }
@@ -40,9 +43,9 @@ struct Input {
 // The physical verifier already observed every source on this walk. A
 // receipt is valid only if those observations cover the exact same rows,
 // including legacy position masks that live outside the physical cache.
-fn receipt(inputs: &[Input], ids: bool) -> Option<[u8; 32]> {
-    let mut hash = Hasher::new_derive_key("crab/iceberg/replace/v1");
-    hash.update(&[u8::from(ids)]);
+fn receipt(inputs: &[Input], ids: bool, context: [u8; 32]) -> Option<[u8; 32]> {
+    let mut hash = Hasher::new_derive_key("crab/iceberg/replace/v2");
+    hash.update(&[u8::from(ids)]).update(&context);
     for file in inputs {
         let context = (
             file.before,
@@ -67,16 +70,20 @@ pub(super) async fn verify(
     before: Vec<(&str, &Data)>,
     after: Vec<(&str, &Data)>,
     ids: bool,
+    snapshot: &Snapshot,
 ) -> Result<(), CatalogError> {
     let mut inputs = Vec::new();
     for (before, files) in [(true, before), (false, after)] {
         for (path, data) in files {
-            let (source, claim, partition) = verified.rewrite_source(path)?;
+            let (source, claim, scope) = verified.rewrite_source(path)?;
+            let partition = manifest_cache::key(&[], &scope)
+                .map_err(|_| invalid(path, "Invalid Iceberg rewrite partition"))?;
             inputs.push(Input {
                 path: path.to_owned(),
                 source,
                 claim,
                 partition,
+                scope,
                 data: data.clone(),
                 before,
             });
@@ -86,9 +93,13 @@ pub(super) async fn verify(
         return Ok(());
     }
     let cache = verified.index();
-    let enabled = cache.enabled();
+    let (schema, specs) = verified.rewrite_context(snapshot.schema_id)?;
+    let context = cache
+        .enabled()
+        .then(|| manifest_cache::key(&[], (schema, specs, snapshot.sequence_number)).ok())
+        .flatten();
     let (inputs, key) = tokio::task::spawn_blocking(move || {
-        let key = if enabled { receipt(&inputs, ids) } else { None };
+        let key = context.and_then(|key| receipt(&inputs, ids, key));
         (inputs, key)
     })
     .await
@@ -101,9 +112,37 @@ pub(super) async fn verify(
         return Ok(());
     }
 
-    let mut comparison = physical::decode("rewrite", Comparison::new).await?;
+    let schema = schema.clone();
+    let (mut comparison, columns) = physical::decode("rewrite", move || {
+        let mut columns = BTreeMap::new();
+        for field in schema["fields"]
+            .as_array()
+            .ok_or("Missing Iceberg rewrite schema fields")?
+        {
+            let id = i32::try_from(
+                field["id"]
+                    .as_i64()
+                    .ok_or("Missing Iceberg rewrite field ID")?,
+            )?;
+            if let Some(column) = scalar::Column::projected(id, field)?
+                && columns.insert(id, column).is_some()
+            {
+                return Err("Duplicate Iceberg rewrite column".into());
+            }
+        }
+        Ok((Comparison::new()?, columns))
+    })
+    .await?;
     for input in inputs {
         let path = input.path.clone();
+        comparison.columns.clone_from(&columns);
+        for column in comparison.columns.values_mut() {
+            column
+                .bind_identity(specs, &input.scope)
+                .map_err(|e| invalid(&path, &format!("Invalid rewrite partition: {e}")))?;
+        }
+        comparison.new_file =
+            !input.before && input.claim.file_sequence == snapshot.sequence_number;
         if input.claim.format == Format::Avro {
             let bytes = input.source.read(store, &path, 0..input.claim.size).await?;
             comparison = physical::decode(&path, move || {
@@ -231,6 +270,7 @@ fn describe(
 
 #[derive(PartialEq)]
 enum Shape {
+    Scalars,
     Parquet(Vec<Field>),
     Avro(Vec<u8>),
 }
@@ -238,6 +278,8 @@ enum Shape {
 struct Comparison {
     db: Connection,
     schema: Option<Shape>,
+    columns: BTreeMap<i32, scalar::Column>,
+    new_file: bool,
 }
 
 impl Input {
@@ -295,7 +337,12 @@ impl Comparison {
              CREATE TABLE live(digest BLOB PRIMARY KEY, n INTEGER NOT NULL) WITHOUT ROWID;
              BEGIN;",
         )?;
-        Ok(Self { db, schema: None })
+        Ok(Self {
+            db,
+            schema: None,
+            columns: BTreeMap::new(),
+            new_file: false,
+        })
     }
 
     fn plan(&mut self, footer: &[u8], end: u64, count: u64) -> ParseResult<Vec<Group>> {
@@ -326,9 +373,21 @@ impl Comparison {
         let mut levels = Levels::new();
         let mut fields = Vec::new();
         for field in schema {
-            describe(&field, 0, &mut Vec::new(), &mut fields, &mut levels)?;
+            if self.columns.contains_key(&field.get_basic_info().id()) {
+                if !field.is_primitive()
+                    || field.get_basic_info().repetition() == Repetition::REPEATED
+                {
+                    return Err("Expected a primitive Iceberg rewrite field".into());
+                }
+            } else {
+                describe(&field, 0, &mut Vec::new(), &mut fields, &mut levels)?;
+            }
         }
-        self.require_shape(Shape::Parquet(fields))?;
+        self.require_shape(if fields.is_empty() {
+            Shape::Scalars
+        } else {
+            Shape::Parquet(fields)
+        })?;
         let levels = Arc::new(levels);
         let mut groups = Vec::new();
         let mut offset = 0_u64;
@@ -386,13 +445,27 @@ impl Comparison {
 
     fn add(&mut self, file: &Input, group: Group, bytes: Bytes, ids: bool) -> ParseResult<()> {
         let mut readers = Vec::new();
+        let mut scalar_readers = BTreeMap::new();
         for (column, part) in group.columns {
             let bytes = bytes.slice(
                 (part.start - group.range.start) as usize..(part.end - group.range.start) as usize,
             );
             let desc = column.column_descr_ptr();
             let pages = SerializedPageReader::new(Arc::new(bytes), &column, group.rows, None)?;
-            readers.push((get_column_reader(desc.clone(), Box::new(pages)), desc));
+            let reader = get_column_reader(desc.clone(), Box::new(pages));
+            let id = desc.self_type().get_basic_info().id();
+            if let Some(field) = self.columns.get(&id) {
+                field.parquet(&desc)?;
+                if desc.path().parts().len() != 1
+                    || scalar_readers
+                        .insert(id, (reader, desc.max_def_level()))
+                        .is_some()
+                {
+                    return Err("Ambiguous scalar Iceberg rewrite column".into());
+                }
+            } else {
+                readers.push((reader, desc));
+            }
         }
         let mut statement = self.statement(file.before)?;
         let mut start = 0;
@@ -401,6 +474,22 @@ impl Comparison {
             let offset = group.offset + start as u64;
             let mut batch = vec![Hasher::new(); len];
             let mut stored = vec![None; len];
+            // Both encodings hash the requested scalars in field-ID order,
+            // including fields that predate the physical file.
+            for (&id, field) in &self.columns {
+                if let Some((reader, level)) = scalar_readers.get_mut(&id) {
+                    let mut budget = 32_u64 << 20;
+                    let cells = scalar::read(reader, field, *level, len, &mut budget)?;
+                    for (row, cell) in batch.iter_mut().zip(cells) {
+                        field.digest(&cell, row)?;
+                    }
+                } else {
+                    let value = field.missing_value(self.new_file)?;
+                    for row in &mut batch {
+                        field.digest(&value, row)?;
+                    }
+                }
+            }
             for (reader, desc) in &mut readers {
                 use ColumnReader::*;
                 let id = desc.self_type().get_basic_info().id();

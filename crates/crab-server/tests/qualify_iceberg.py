@@ -164,6 +164,7 @@ def spark_gate(root):
         spark_equality_upgrade(spark, iceberg_jobs)
         spark_v3(spark)
         spark_partitioned_rewrite(spark, iceberg_jobs)
+        spark_schema_rewrite(spark, iceberg_jobs)
         spark_scan_planning(spark)
         spark_spatial_avro(spark)
         refresh_gate()
@@ -214,6 +215,53 @@ def spark_partitioned_rewrite(spark, jobs):
         WHERE s.dept = 0 AND s.profile.tags[0] = 'sale' GROUP BY s.dept""")
     assert query.collect() == [(0, Decimal("5.00"))]
     print("Spark v3 partitioned sorted rewrite, lineage, nested decimal join and aggregate passed", flush=True)
+
+
+def spark_schema_rewrite(spark, jobs):
+    from decimal import Decimal
+
+    identifier = "qualification.v3_evolution"
+    table = f"crab.{identifier}"
+    spark.sql(f"""CREATE TABLE {table} (id INT, score FLOAT, amount DECIMAL(9,2), old_name STRING)
+        USING iceberg TBLPROPERTIES ('format-version'='3', 'write.format.default'='avro')""")
+    for values in ["(1, 1.25, -12.34, 'first')", "(2, NULL, 0.00, NULL)"]:
+        spark.sql(f"INSERT INTO {table} VALUES {values}")
+
+    def formats():
+        return {r.file_format for r in spark.sql(f"SELECT file_format FROM {table}.files").collect()}
+
+    assert formats() == {"AVRO"}
+    before = catalog("dev").load_table(identifier).current_snapshot().snapshot_id
+    spark.sql(f"ALTER TABLE {table} RENAME COLUMN old_name TO label")
+    spark.sql(f"ALTER TABLE {table} ALTER COLUMN id TYPE BIGINT")
+    spark.sql(f"ALTER TABLE {table} ALTER COLUMN score TYPE DOUBLE")
+    spark.sql(f"ALTER TABLE {table} ALTER COLUMN amount TYPE DECIMAL(14,2)")
+    loaded = catalog("dev").load_table(identifier)
+    schema = loaded.schema().model_dump(mode="json", by_alias=True)
+    schema["schema-id"] += 1
+    schema["fields"].insert(1, {
+        "id": loaded.metadata.last_column_id + 1, "name": "origin", "type": "string",
+        "required": False, "initial-default": "historic", "write-default": "new",
+    })
+    updated = catalog_http("namespaces/qualification/tables/v3_evolution", {"updates": [
+        {"action": "add-schema", "schema": schema},
+        {"action": "set-current-schema", "schema-id": -1},
+        {"action": "set-properties", "updates": {"write.format.default": "parquet"}},
+    ]})
+    assert updated.ok, updated.text
+    spark.catalog.refreshTable(table)
+    query = f"SELECT id, origin, score, amount, label, _row_id, _last_updated_sequence_number FROM {table} ORDER BY id"
+    original = spark.sql(query).collect()
+    assert [tuple(row[:5]) for row in original] == [
+        (1, "historic", 1.25, Decimal("-12.34"), "first"),
+        (2, "historic", None, Decimal("0.00"), None),
+    ]
+    assert all(row[5] is not None and row[6] is not None for row in original)
+    result = jobs.compact(spark, identifier, 64, ["id"], rewrite_all=True)
+    assert result.rewritten_data_files_count == 2 and formats() == {"PARQUET"}
+    assert spark.sql(query).collect() == original
+    assert [row.id for row in spark.sql(f"SELECT id FROM {table} VERSION AS OF {before} ORDER BY id").collect()] == [1, 2]
+    print("Spark Avro to Parquet rewrite with promotions, rename, defaults, nulls and lineage passed", flush=True)
 
 
 def spark_scan_planning(spark):

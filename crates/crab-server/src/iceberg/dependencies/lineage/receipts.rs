@@ -30,7 +30,7 @@ impl Receipt<'_> {
         };
         manifest_cache::key(
             self.location.as_bytes(),
-            ("physical-v1", self.data.binding()?, vector, context),
+            ("physical-v2", self.data.binding()?, vector, context),
         )
         .ok()
     }

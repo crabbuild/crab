@@ -137,7 +137,7 @@ impl History {
                 .map_err(|_| {
                     CatalogError::Internal("Iceberg rewrite verification failed".into())
                 })??;
-            rewrite::verify(store, verified, before, after, compare_ids).await?;
+            rewrite::verify(store, verified, before, after, compare_ids, snapshot).await?;
         }
         self.compare(snapshot, current)
     }

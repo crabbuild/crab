@@ -188,18 +188,38 @@ async fn upgrade_preserves_equality_matches_without_deleting_same_sequence_inser
             Some("rewrite changed the live row count"),
         ),
         (12, 2, [2, 1], [10, 11], None),
+        (17, 2, [2, 1], [10, 11], Some("must materialize")),
+        (18, 2, [2, 1], [10, 11], Some(values)),
+        (19, 2, [2, 1], [10, 11], None),
     ] {
         let before = h.json(browse, &alice).await;
         let object = format!("{root}/data/rewrite-{id}.parquet");
-        let bytes = parquet_columns(
-            "message t { REQUIRED INT64 id = 1; REQUIRED INT64 _row_id = 2147483540; REQUIRED INT64 _last_updated_sequence_number = 2147483539; }",
-            &[&payload, &[first, 1], &updates],
-        );
+        // Evolve after the first successful rewrite. Old files inherit
+        // seven. New files must store it, even though new writes use nine.
+        let evolved = parent == Some(12);
+        let allocation = if evolved { 5 } else { 3 };
+        let bytes = if id == 18 || id == 19 {
+            let defaults = if id == 18 { [7, 9] } else { [7, 7] };
+            parquet_columns(
+                "message t { REQUIRED INT64 origin = 3; REQUIRED INT64 event_id = 1; REQUIRED INT64 _row_id = 2147483540; REQUIRED INT64 _last_updated_sequence_number = 2147483539; }",
+                &[&defaults, &payload, &[first, 1], &updates],
+            )
+        } else {
+            parquet_columns(
+                "message t { REQUIRED INT64 id = 1; REQUIRED INT64 _row_id = 2147483540; REQUIRED INT64 _last_updated_sequence_number = 2147483539; }",
+                &[&payload, &[first, 1], &updates],
+            )
+        };
         put(&object, &bytes).await;
         let manifest = format!("{root}/metadata/rewrite-{id}.avro");
         let data = manifest_records(&[(&object, 1, 0, bytes.len() as i64)], 2);
         put(&manifest, &data).await;
-        let list = manifest_list_at(&[(&manifest, data.len() as i64, 0)], Some(3), id, 0);
+        let list = manifest_list_at(
+            &[(&manifest, data.len() as i64, 0)],
+            Some(allocation),
+            id,
+            0,
+        );
         let mut change = append(&table, id, parent);
         let snapshot = &mut change["updates"][0]["snapshot"];
         put(snapshot["manifest-list"].as_str().unwrap(), &list).await;
@@ -210,8 +230,25 @@ async fn upgrade_preserves_equality_matches_without_deleting_same_sequence_inser
                 .unwrap()
                 .remove("parent-snapshot-id");
         }
-        snapshot["first-row-id"] = json!(3);
+        snapshot["first-row-id"] = json!(allocation);
         snapshot["added-rows"] = json!(2);
+        if evolved {
+            snapshot["schema-id"] = json!(1);
+            let mut schema = table["metadata"]["schemas"][0].clone();
+            schema["schema-id"] = json!(1);
+            schema["fields"][0]["name"] = json!("event_id");
+            schema["fields"].as_array_mut().unwrap().push(json!({
+                "id":3,"name":"origin","type":"long","required":false,
+                "initial-default":7,"write-default":9
+            }));
+            change["updates"].as_array_mut().unwrap().splice(
+                0..0,
+                [
+                    json!({"action":"add-schema","schema":schema}),
+                    json!({"action":"set-current-schema","schema-id":-1}),
+                ],
+            );
+        }
         let (status, answer) = call(
             &h,
             &key,
@@ -234,6 +271,7 @@ async fn upgrade_preserves_equality_matches_without_deleting_same_sequence_inser
         } else {
             assert_eq!(status, StatusCode::OK, "{answer}");
             assert_eq!(after["table"]["current_snapshot"], id.to_string());
+            parent = Some(id);
         }
     }
     h.close().await;

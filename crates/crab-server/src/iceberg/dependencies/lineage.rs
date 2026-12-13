@@ -189,7 +189,7 @@ pub(super) struct Verifier<'a> {
 }
 
 struct Verified {
-    partition: [u8; 32],
+    partition: Arc<super::Partition>,
     binding: [u8; 32],
     predicate: Option<blake3::Hash>,
     claim: physical::Claim,
@@ -236,14 +236,29 @@ impl<'a> Verifier<'a> {
                 .is_some_and(|f| f.claim.read_whole())
     }
 
+    pub(super) fn rewrite_context(
+        &self,
+        id: Option<i32>,
+    ) -> Result<(&serde_json::Value, &[serde_json::Value]), CatalogError> {
+        let schema = match id {
+            Some(id) => self.schemas.iter().find(|schema| schema["schema-id"] == id),
+            None if self.schemas.len() == 1 => self.schemas.first(),
+            None => None,
+        }
+        .ok_or_else(|| {
+            CatalogError::BadRequest("Cannot resolve Iceberg replacement schema".into())
+        })?;
+        Ok((schema, self.specs))
+    }
+
     pub(super) fn rewrite_source(
         &self,
         location: &str,
-    ) -> Result<(Arc<Source>, physical::Claim, [u8; 32]), CatalogError> {
+    ) -> Result<(Arc<Source>, physical::Claim, Arc<super::Partition>), CatalogError> {
         let missing = || invalid(location, "Unverified Iceberg rewrite input");
         let file = self.files.get(location).ok_or_else(missing)?;
         let source = self.sources.get(location).ok_or_else(missing)?;
-        Ok((source.clone(), file.claim, file.partition))
+        Ok((source.clone(), file.claim, file.partition.clone()))
     }
 
     pub(super) fn index(&self) -> &Index {
@@ -358,7 +373,6 @@ impl<'a> Verifier<'a> {
                 filter,
                 predicate,
                 binding,
-                partition,
                 read_data,
             ));
         }
@@ -387,8 +401,7 @@ impl<'a> Verifier<'a> {
         };
         loop {
             while reads.len() < 4 {
-                let Some(((location, filter, predicate, binding, partition, read_data), cell)) =
-                    groups.next()
+                let Some(((location, filter, predicate, binding, read_data), cell)) = groups.next()
                 else {
                     break;
                 };
@@ -481,7 +494,7 @@ impl<'a> Verifier<'a> {
                     Ok((
                         location,
                         Verified {
-                            partition,
+                            partition: file.record.partition.clone(),
                             binding,
                             predicate,
                             claim,

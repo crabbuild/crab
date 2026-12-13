@@ -2,7 +2,6 @@
 //! and column names. A tuple only deletes rows with an older data sequence.
 
 mod projection;
-mod types;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,11 +12,11 @@ use apache_avro::types::Value;
 use crab_metadata::iceberg_avro::ParseResult;
 use serde_json::Value as Json;
 
+use super::scalar::{Cell, Column};
 use super::{
     CatalogError, DataFile, invalid,
     lineage::{File, LIMIT, Rows, Verifier},
 };
-use types::{Cell, Column};
 
 pub(super) fn ids(content: i32, value: Option<&Value>) -> ParseResult<Vec<i32>> {
     match (content, value) {
@@ -248,15 +247,7 @@ impl Plan {
                 // Bind cached matches to the typed tuples actually decoded.
                 let hash = rows.keys.digest.get_or_insert_with(Default::default);
                 for value in tuple {
-                    match value {
-                        Cell::Null => hash.update(&[0]),
-                        Cell::Boolean(v) => hash.update(&[1, u8::from(*v)]),
-                        Cell::Number(n) => hash.update(&[2]).update(&n.to_le_bytes()),
-                        Cell::Binary(b) => hash
-                            .update(&[3])
-                            .update(&(b.len() as u64).to_le_bytes())
-                            .update(b),
-                    };
+                    value.digest(hash);
                 }
                 rows.keys.values.insert(Arc::from(tuple));
             }

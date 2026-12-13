@@ -4,12 +4,13 @@ use apache_avro::{Schema, to_avro_datum, types::Value};
 use blake3::Hasher;
 use crab_metadata::iceberg_avro::{self, ParseResult};
 
-use super::{Comparison, Input, MAX_AVRO_BYTES, ROW_ID, Shape, UPDATED};
+use super::{Comparison, Input, MAX_AVRO_BYTES, ROW_ID, Shape, UPDATED, scalar};
 
 impl Comparison {
     pub(super) fn avro(&mut self, file: &Input, bytes: &[u8], ids: bool) -> ParseResult<()> {
         let mut pos = 0;
         let mut columns = BTreeMap::new();
+        let mut projected = BTreeMap::new();
         let mut row_id = None;
         iceberg_avro::visit_with_schema(bytes, MAX_AVRO_BYTES as usize, |schema, value| {
             let (Schema::Record(record), Value::Record(values)) = (schema, value) else {
@@ -28,6 +29,11 @@ impl Comparison {
                     match id {
                         ROW_ID => row_id = Some(index),
                         UPDATED => (),
+                        _ if self.columns.contains_key(&id) => {
+                            if projected.insert(id, index).is_some() {
+                                return Err("Duplicate Avro rewrite field ID".into());
+                            }
+                        }
                         _ => {
                             if columns.insert(id, index).is_some() {
                                 return Err("Duplicate Avro rewrite field ID".into());
@@ -36,12 +42,26 @@ impl Comparison {
                         }
                     }
                 }
-                if fields.is_empty() {
+                if fields.is_empty() && projected.is_empty() {
                     return Err("Empty Avro rewrite schema".into());
                 }
-                self.require_shape(Shape::Avro(serde_json::to_vec(&fields)?))?;
+                self.require_shape(if fields.is_empty() {
+                    Shape::Scalars
+                } else {
+                    Shape::Avro(serde_json::to_vec(&fields)?)
+                })?;
             }
             let mut row = Hasher::new();
+            for (id, field) in &self.columns {
+                let cell = if let Some(&index) = projected.get(id) {
+                    let value = &values.get(index).ok_or("Missing Avro rewrite value")?.1;
+                    let (ty, value) = scalar::unpack(&record.fields[index].schema, Some(value))?;
+                    field.avro(ty, value)?
+                } else {
+                    field.missing_value(self.new_file)?
+                };
+                field.digest(&cell, &mut row)?;
+            }
             for &index in columns.values() {
                 let value = &values.get(index).ok_or("Missing Avro rewrite value")?.1;
                 encode(&mut row, &record.fields[index].schema, value)?;
@@ -170,6 +190,10 @@ mod tests {
                     content: 0,
                 },
                 partition: [0; 32],
+                scope: Arc::new(super::super::Partition {
+                    spec_id: 0,
+                    values: BTreeMap::new(),
+                }),
                 data: Data {
                     rows: Arc::default(),
                     count: 3,

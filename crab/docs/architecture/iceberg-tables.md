@@ -654,7 +654,9 @@ supplies access to referenced tables.
   use field IDs. Identity partition constants take precedence over defaults.
   A conflicting physical key rejects the projection. Missing optional keys
   with no default project as null. Supported non-null initial defaults on
-  missing fields are top-level booleans, integers and strings.
+  missing fields include top-level booleans, integers, strings, binary,
+  fixed, UUID, decimal, date, time and timestamp values. Decimal scale
+  must match. Zoned timestamp literals require a UTC offset of `+00:00`.
   Unsupported types, unavailable defaults, empty equality files and
   ambiguous projections fail closed. Projected Parquet chunks are limited
   to 64 MiB combined per row group, with a 32 MiB decoded batch budget.
@@ -706,17 +708,24 @@ supplies access to referenced tables.
   Reordering rows or splitting files is safe. Moving a value to another ID
   rejects publication. Temporary SQLite storage can spill to disk and holds
   digests and counts only.
-  The comparison requires a common physical data schema after removing
-  lineage fields and ordering top-level fields by ID. Parquet compares
-  fields by ID and normalizes required and optional encodings using the
+  Crab projects top-level scalar fields by ID through the replacement
+  snapshot's schema. Without a schema ID the schema must be unambiguous.
+  This permits renames, reordering, Avro to Parquet conversion, widening
+  integers, floats and decimal precision, and promoting dates to local
+  timestamps within range. Identity partition constants take precedence.
+  An absent historical field uses its [initial default](https://iceberg.apache.org/spec/#default-values).
+  An explicit null stays null. A new output file must materialize non-null
+  initial defaults unless the partition supplies the value.
+  Other fields, including nested and dropped fields, require a common
+  physical shape. Parquet normalizes required and optional encodings using the
   depth of the first missing node on each path. This distinguishes a null
   parent from a null child and preserves repeated elements. It reads one row group at
   a time and decodes batches of 1,024 records. The group read span and the
   sum of the larger stored or declared decoded size per projected column
   are each limited to 128 MiB. Each repeated column permits two million
   levels per group. Avro uses the file limits above and sorts map keys.
-  Cross-format rewrites, changed physical schemas, repartitioning and
-  equivalent encodings such as reordered Parquet map entries can be refused.
+  Cross-format rewrites of complex fields, repartitioning and equivalent
+  encodings such as reordered Parquet map entries can be refused.
   A replacement without a parent must start from an empty table. The
   comparison cannot prove arbitrary overwrites or recover a named parent
   that has already expired.
@@ -747,7 +756,8 @@ supplies access to referenced tables.
   uniqueness, delete coverage and lineage checks still run on hits.
   A separate successful replacement comparison can be reused only with
   fresh immutable versions for every changed input and matching storage
-  targets, paths, declarations, partitions, allocations and delete masks.
+  targets, paths, declarations, partitions, allocations, delete masks,
+  replacement schema, partition specs and snapshot sequence.
   Unversioned storage requires fresh comparison reads.
   Browser reads always project the bytes they return.
 - **Object inventory.** Whole-file reads and verified versioned reads
@@ -1109,7 +1119,9 @@ and historical reads. The gate verifies a v2 position delete carried into a
 v3 vector and checks replacement vectors and row identity after a merge.
 A second fixture upgrades a PyIceberg equality delete, reinserts the deleted
 key, adds a vector and verifies current and historical rows after a sorted
-Spark rewrite.
+Spark rewrite. Another fixture rewrites Avro as Parquet after a rename,
+integer, float and decimal widening and addition of a defaulted field.
+It compares live values, nulls and lineage, then reads the old snapshot.
 DuckDB and Trino query Spark's v3 table with initial
 defaults and deletion vectors, and both engines round-trip a nanosecond
 timestamp. DuckDB applies the write default on insert. Spark 4.0.3 reads the
