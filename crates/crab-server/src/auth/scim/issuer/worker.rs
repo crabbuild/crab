@@ -242,10 +242,15 @@ impl Issuer<'_> {
         Err(Error::busy())
     }
 
-    pub(in crate::auth::scim) async fn sweep(&self) -> Result<()> {
+    pub(in crate::auth::scim) async fn sweep(&self) -> Result<DirectoryState> {
         for _ in 0..8 {
             let (mut state, etag) = self.auth.scim_snapshot().await?;
             state.ready()?;
+            // Only a confirmed miss of both the directory and legacy groups
+            // produces a snapshot without a provider token.
+            if etag.is_none() {
+                return Ok(DirectoryState::Absent);
+            }
             let users: Vec<_> = state
                 .users
                 .iter()
@@ -293,7 +298,7 @@ impl Issuer<'_> {
             let mut target = None;
             if group_lane {
                 let Some(id) = group else {
-                    return Ok(());
+                    return Ok(DirectoryState::Present);
                 };
                 if state.scheduler.group_after != Some(id) {
                     state.scheduler.target_after = None;
@@ -322,7 +327,7 @@ impl Issuer<'_> {
             } else if let Some(id) = user {
                 state.scheduler.user_after = Some(id);
             } else {
-                return Ok(());
+                return Ok(DirectoryState::Present);
             }
             // Advance discovery before effects, including a failed target. A
             // restart cannot let the first unavailable organization starve peers.
@@ -342,6 +347,6 @@ impl Issuer<'_> {
                 tracing::warn!(status = %error.0, "SCIM continuation remains pending");
             }
         }
-        Ok(())
+        Ok(DirectoryState::Present)
     }
 }

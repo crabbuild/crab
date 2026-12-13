@@ -250,6 +250,7 @@ impl Authentication {
         cells: &CellClient,
         scan: &mut Scan,
         maximum: usize,
+        prefixes: &accounts::audit::AuditPrefixes,
     ) -> Result<accounts::audit::ReconcileProgress, AuthError> {
         let mut progress = accounts::audit::ReconcileProgress::default();
         if self.flow_preparation().await? != accounts::audit::Preparation::Ready {
@@ -257,9 +258,10 @@ impl Authentication {
             return Ok(progress);
         }
         let stream = scan.objects.get_or_insert_with(|| {
-            self.state
-                .store
-                .list_stream(&ObjectPath::from(format!("{}/flows", self.state.prefix)))
+            prefixes.stream(
+                &self.state,
+                &ObjectPath::from(format!("{}/flows", self.state.prefix)),
+            )
         });
         for _ in 0..maximum {
             let Some(meta) = stream.next().await else {

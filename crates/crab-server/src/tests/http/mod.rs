@@ -216,7 +216,10 @@ impl Harness {
         let mut acknowledged_in_sweep = 0;
         let mut observed_boundary = false;
         for _ in 0..100 {
-            let progress = auth.reconcile_account_audit(cells.as_ref()).await.unwrap();
+            let progress = auth
+                .reconcile_account_audit(cells.as_ref(), true)
+                .await
+                .unwrap();
             assert_eq!(progress.failed, 0);
             acknowledged_in_sweep += progress.acknowledged;
             if progress.sweep_complete {

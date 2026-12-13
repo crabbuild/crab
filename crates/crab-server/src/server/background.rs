@@ -1,8 +1,9 @@
 //! Catalog refresh and bounded, fair projection scheduling.
 
-use super::Server;
+use super::{Server, security_audit};
 use crate::{
     Result, app,
+    auth::ReconcileProgress,
     cells::{
         Address,
         directory::notifications::{FilingSweep, SweepFiling},
@@ -17,12 +18,15 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(super) const CATALOG_INTERVAL: Duration = Duration::from_secs(5);
 const PROJECTION_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 /// Longest a swept repository's verified snapshot is reused while it stays idle.
 const PROJECTION_PROBE_MAX: Duration = Duration::from_secs(60);
 const PROJECTION_SWEEP_BATCH: usize = 16;
 const PROJECTION_RETRY_BASE: Duration = Duration::from_secs(10);
 const PROJECTION_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
+const AUDIT_INTERVAL: Duration = Duration::from_secs(1);
+const AUDIT_IDLE_MAX: Duration = Duration::from_secs(10);
 
 pub(super) async fn sweep_git_publications(server: Arc<Server>) -> Result<()> {
     let Some(catalog) = server.catalog() else {
@@ -115,10 +119,11 @@ pub(super) async fn refresh_catalog(server: Arc<Server>) {
     loop {
         tokio::select! {
             () = server.cancellation.cancelled() => return,
-            () = tokio::time::sleep(Duration::from_secs(5)) => {}
+            () = tokio::time::sleep(CATALOG_INTERVAL) => {}
         }
         let active_version = server.repositories.version();
-        let (document, _) = match catalog.load().await {
+        let started = Instant::now();
+        let (document, _) = match catalog.load_snapshot().await {
             Ok(value) => value,
             Err(error) => {
                 server.catalog_healthy.store(false, Ordering::Release);
@@ -127,7 +132,11 @@ pub(super) async fn refresh_catalog(server: Arc<Server>) {
                 continue;
             }
         };
-        if let Err(error) = catalog.flush_membership_audit().await {
+        // A later event stays in the durable outbox until its writer or the
+        // next refresh flushes it. Only re-read for a pending event's CAS.
+        if document.pending_membership_audit.is_some()
+            && let Err(error) = catalog.flush_membership_audit().await
+        {
             tracing::warn!(error = ?error, "membership audit flush failed");
         }
         for &organization in document.pending_membership_changes.keys() {
@@ -146,41 +155,78 @@ pub(super) async fn refresh_catalog(server: Arc<Server>) {
             );
             continue;
         }
-        match server.install_catalog(document).await {
-            Ok(()) => {
-                server.catalog_healthy.store(true, Ordering::Release);
-            }
-            Err(error) => {
-                server.catalog_healthy.store(false, Ordering::Release);
-                server.metrics.record_catalog_refresh_failure();
-                tracing::warn!(error = ?error, "repository catalog installation failed");
-            }
+        if document.version > active_version
+            && let Err(error) = server.install_catalog((*document).clone()).await
+        {
+            server.catalog_healthy.store(false, Ordering::Release);
+            server.metrics.record_catalog_refresh_failure();
+            tracing::warn!(error = ?error, "repository catalog installation failed");
+            continue;
+        }
+        server.catalog_healthy.store(true, Ordering::Release);
+        // A busy audit worker can read its own snapshot. Never queue refresh behind it.
+        if let Ok(mut scan) = server.security_audit_scan.try_lock() {
+            scan.offer_refresh(started, document);
         }
     }
 }
 
 pub(super) async fn sweep_provisioning(server: Arc<Server>) -> Result<()> {
+    let mut delay = Duration::from_secs(1);
     loop {
         tokio::select! {
             () = server.cancellation.cancelled() => return Ok(()),
-            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            () = tokio::time::sleep(delay) => {}
         }
-        crate::auth::scim::reconcile_pending(&server).await;
+        delay = crate::auth::scim::reconcile_pending(&server).await;
+    }
+}
+
+#[derive(Default)]
+struct AuditSchedule {
+    idle_delay: Duration,
+    busy: bool,
+}
+
+impl AuditSchedule {
+    fn next_delay(&mut self, result: app::Result<ReconcileProgress>) -> Duration {
+        let progress = match result {
+            Ok(progress) => progress,
+            Err(error) => {
+                tracing::warn!(error = ?error, "account security audit sweep will retry");
+                self.busy = true;
+                return AUDIT_INTERVAL;
+            }
+        };
+        // Visits include records with empty outboxes. Only back off after
+        // every source has finished a sweep without delivery or failure.
+        self.busy |= progress.acknowledged != 0 || progress.failed != 0;
+        if !progress.sweep_complete {
+            return AUDIT_INTERVAL;
+        }
+        self.idle_delay = if std::mem::take(&mut self.busy) {
+            AUDIT_INTERVAL
+        } else {
+            (self.idle_delay.max(AUDIT_INTERVAL) * 2).min(AUDIT_IDLE_MAX)
+        };
+        self.idle_delay
     }
 }
 
 pub(super) async fn sweep_account_audit(server: Arc<Server>) -> Result<()> {
+    let mut schedule = AuditSchedule::default();
+    let mut delay = AUDIT_INTERVAL;
     loop {
         tokio::select! {
             () = server.cancellation.cancelled() => return Ok(()),
-            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            () = tokio::time::sleep(delay) => {}
         }
         // Audit delivery must progress even while an unrelated provisioning
         // target is unavailable. Its own provider stream advances after failures.
         tokio::select! {
             () = server.cancellation.cancelled() => return Ok(()),
-            result = super::security_audit::reconcile(&server) => if let Err(error) = result {
-                tracing::warn!(error = ?error, "account security audit sweep will retry");
+            result = security_audit::reconcile(&server, security_audit::Trigger::Background) => {
+                delay = schedule.next_delay(result);
             }
         }
     }
@@ -348,6 +394,49 @@ pub(super) async fn sweep_projections(server: Arc<Server>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn quiet_frame(complete: bool) -> app::Result<ReconcileProgress> {
+        Ok(ReconcileProgress {
+            attempted: 3,
+            sweep_complete: complete,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn idle_backoff_only_delays_the_start_of_a_new_sweep() {
+        let mut schedule = AuditSchedule::default();
+        let delays = [false, true, false, true, true, true, true, false]
+            .map(|complete| schedule.next_delay(quiet_frame(complete)).as_secs());
+        assert_eq!(delays, [1, 2, 1, 4, 8, 10, 10, 1]);
+    }
+
+    #[test]
+    fn delivery_or_failure_anywhere_in_a_sweep_resets_backoff() {
+        for result in [
+            Ok(ReconcileProgress {
+                attempted: 1,
+                acknowledged: 1,
+                ..Default::default()
+            }),
+            Ok(ReconcileProgress {
+                attempted: 1,
+                failed: 1,
+                ..Default::default()
+            }),
+            Err(app::Error::CellUnavailable),
+        ] {
+            let mut schedule = AuditSchedule::default();
+            let delays = [
+                quiet_frame(true),
+                result,
+                quiet_frame(true),
+                quiet_frame(true),
+            ]
+            .map(|frame| schedule.next_delay(frame).as_secs());
+            assert_eq!(delays, [2, 1, 1, 2]);
+        }
+    }
 
     #[test]
     fn projection_sweep_rotates_when_one_batch_covers_every_repository() {

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -504,15 +504,19 @@ async fn delete(
 #[cfg(test)]
 mod tests;
 
-pub(crate) async fn reconcile_pending(server: &Arc<Server>) {
-    if server.auth.is_none() {
-        return;
+pub(crate) async fn reconcile_pending(server: &Arc<Server>) -> Duration {
+    if let Ok(issuer) = Issuer::new(server) {
+        match issuer.sweep().await {
+            Ok(issuer::DirectoryState::Absent) if issuer.auth.scim_key.is_none() => {
+                return Duration::from_secs(10);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(status = %error.0, "SCIM issuer continuation will retry");
+            }
+        }
     }
-    if let Ok(issuer) = Issuer::new(server)
-        && let Err(error) = issuer.sweep().await
-    {
-        tracing::warn!(status = %error.0, "SCIM issuer continuation will retry");
-    }
+    Duration::from_secs(1)
 }
 
 pub(crate) use issuer::preparation::{Prepare as PrepareIssuer, Status as IssuerPreparationStatus};

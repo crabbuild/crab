@@ -2,6 +2,95 @@ use super::*;
 use crate::auth::tests::{drain_account_audit, unprepared_auth};
 use std::sync::Arc;
 
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_audit_probes_empty_directories_only_after_a_quiet_single_frame() {
+    use crab_storage::{StorageObservation, StorageObserver, StorageOperation, Store};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Lists(AtomicUsize);
+    impl StorageObserver for Lists {
+        fn started(&self, operation: StorageOperation) {
+            if operation == StorageOperation::List {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        fn finished(&self, _: StorageObservation) {}
+    }
+
+    let lists = Arc::new(Lists::default());
+    let reads = Arc::new(crab_storage::test_support::CountingObjectStore::new(
+        Arc::new(object_store::memory::InMemory::new()),
+    ));
+    let store = Store::new(reads.clone()).with_storage_observer(lists.clone());
+    let h = crate::tests::http::Harness::with_ci_key_store("audit-budget", store).await;
+    let auth = h.server.auth.as_ref().unwrap();
+    let cells = h.server.cells().unwrap();
+    for (repositories_complete, complete, expected) in [
+        (true, true, 6),
+        (true, true, 2),
+        (true, true, 2),
+        (false, false, 5),
+        (true, true, 5),
+        (true, true, 6),
+    ] {
+        reads.reset();
+        lists.0.store(0, Ordering::Relaxed);
+        let progress = auth
+            .reconcile_account_audit(&cells, repositories_complete)
+            .await
+            .unwrap();
+        assert_eq!(progress.failed, 0);
+        assert_eq!(progress.sweep_complete, complete);
+        assert_eq!(lists.0.load(Ordering::Relaxed), expected);
+        assert_eq!(
+            reads
+                .requests()
+                .iter()
+                .filter(|read| read
+                    .location
+                    .ends_with("/security-audit/account-credentials-v2"))
+                .count(),
+            1
+        );
+    }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_audit_does_not_hide_arrivals_in_any_source_directory() {
+    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let h = crate::tests::http::Harness::with_ci_key_store("audit-arrivals", store).await;
+    let auth = h.server.auth.as_ref().unwrap();
+    let cells = h.server.cells().unwrap();
+    assert!(
+        auth.reconcile_account_audit(&cells, true)
+            .await
+            .unwrap()
+            .sweep_complete
+    );
+    // Malformed records must surface as failures on the very next sweep.
+    let sources = [
+        "identity-sessions",
+        "git-tokens",
+        "credential-authorities/personal-tokens",
+        "credential-authorities/s3-keys",
+        "flows",
+    ];
+    for source in sources {
+        let path = ObjectPath::from(format!("{}/{source}/broken", auth.state.prefix));
+        auth.state
+            .store
+            .create_strict(&path, Bytes::from_static(b"invalid"))
+            .await
+            .unwrap();
+    }
+    let progress = auth.reconcile_account_audit(&cells, true).await.unwrap();
+    assert_eq!(progress.failed as usize, sources.len());
+    h.close().await;
+}
+
 #[tokio::test]
 async fn two_negative_authorities_fit_while_sink_is_unavailable_and_reopen_preserves_events() {
     let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
@@ -215,7 +304,7 @@ async fn lost_append_ack_reopens_once_and_stale_ack_cannot_clear_changed_digest(
         .output;
     let restarted = unprepared_auth(store);
     let progress = restarted
-        .reconcile_account_audit(&node.client)
+        .reconcile_account_audit(&node.client, true)
         .await
         .unwrap();
     let recovered_pending = restarted.account_audit_pending("outsider").await.unwrap();
@@ -230,7 +319,7 @@ async fn lost_append_ack_reopens_once_and_stale_ack_cannot_clear_changed_digest(
         .await
         .unwrap();
     restarted
-        .reconcile_account_audit(&node.client)
+        .reconcile_account_audit(&node.client, true)
         .await
         .unwrap();
     restarted
@@ -315,7 +404,10 @@ async fn exhaustive_discovery_advances_past_failed_objects_to_unregistered_subje
     let mut failed = 0;
     let mut frames = 0;
     loop {
-        let progress = auth.reconcile_account_audit(&node.client).await.unwrap();
+        let progress = auth
+            .reconcile_account_audit(&node.client, true)
+            .await
+            .unwrap();
         acknowledged += progress.acknowledged;
         failed += progress.failed;
         frames += 1;
@@ -596,7 +688,10 @@ async fn late_session_event_is_delivered_while_the_account_stream_is_unfinished(
                 .await
                 .unwrap();
             for _ in 0..2 {
-                let progress = auth.reconcile_account_audit(&node.client).await.unwrap();
+                let progress = auth
+                    .reconcile_account_audit(&node.client, true)
+                    .await
+                    .unwrap();
                 assert_eq!(progress.acknowledged, 0);
                 assert!(!progress.sweep_complete);
             }
@@ -607,7 +702,10 @@ async fn late_session_event_is_delivered_while_the_account_stream_is_unfinished(
             }
             let session = active_session(key("late-during-account-scan"));
             auth.store_session(session.clone()).await.unwrap();
-            let progress = auth.reconcile_account_audit(&node.client).await.unwrap();
+            let progress = auth
+                .reconcile_account_audit(&node.client, true)
+                .await
+                .unwrap();
             assert_eq!(progress.acknowledged, 1);
             assert_eq!(progress.failed, 0);
             assert!(!progress.sweep_complete);

@@ -564,7 +564,7 @@ pub(in crate::auth) async fn drain_account_audit(auth: &Authentication) {
         let mut observed_boundary = false;
         for _ in 0..100 {
             let progress = auth
-                .reconcile_account_audit(&node.client)
+                .reconcile_account_audit(&node.client, true)
                 .await
                 .map_err(crate::cells::Error::sdk)?;
             if progress.failed != 0 {

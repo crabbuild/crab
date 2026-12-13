@@ -84,7 +84,7 @@ async fn an_expiry_cas_fences_a_delayed_claim_without_inventing_rejection() {
     let temp = tempfile::tempdir().unwrap();
     let node =
         crate::cells::runtime::test_node(temp.path(), "127.0.0.1:8788".parse().unwrap()).await;
-    auth.reconcile_flows(&node.client, &mut Scan::default(), 3)
+    auth.reconcile_flows(&node.client, &mut Scan::default(), 3, &Default::default())
         .await
         .unwrap();
     assert!(claim.admit(&auth).await.is_err());
@@ -190,7 +190,7 @@ async fn rejection_survives_sink_outage_restart_and_lost_ack_without_an_identity
         crate::cells::runtime::test_node(temp.path(), "127.0.0.1:8788".parse().unwrap()).await;
     node.client.initialize(Address::Directory).await.unwrap();
     let failed = auth
-        .reconcile_flows(&node.client, &mut Scan::default(), 3)
+        .reconcile_flows(&node.client, &mut Scan::default(), 3, &Default::default())
         .await
         .unwrap();
     assert_eq!((failed.acknowledged, failed.failed), (0, 1));
@@ -226,7 +226,7 @@ async fn rejection_survives_sink_outage_restart_and_lost_ack_without_an_identity
     let reopened = unprepared_auth(store);
     assert_eq!(
         reopened
-            .reconcile_flows(&node.client, &mut Scan::default(), 3)
+            .reconcile_flows(&node.client, &mut Scan::default(), 3, &Default::default())
             .await
             .unwrap()
             .acknowledged,

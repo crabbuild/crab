@@ -8,6 +8,46 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
 #[tokio::test(flavor = "multi_thread")]
+async fn only_one_background_sweep_can_reuse_a_recent_catalog_refresh() {
+    use crab_storage::{Store, test_support::CountingObjectStore};
+    let reads = Arc::new(CountingObjectStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let h = Harness::new_with_store(false, false, Store::new(reads.clone())).await;
+    let catalog = h.server.catalog().unwrap();
+    let path = catalog.fixture_path().to_string();
+    let (document, _) = catalog.load_snapshot().await.unwrap();
+    let interval = super::super::background::CATALOG_INTERVAL;
+    for (trigger, age, expected) in [
+        (Trigger::Background, Some(std::time::Duration::ZERO), 0),
+        (Trigger::Background, None, 1),
+        (Trigger::Background, Some(interval), 1),
+        (Trigger::Manual, Some(std::time::Duration::ZERO), 1),
+    ] {
+        if let Some(age) = age {
+            h.server
+                .security_audit_scan
+                .lock()
+                .await
+                .offer_refresh(Instant::now() - age, document.clone());
+        }
+        reads.reset();
+        let progress = reconcile(&h.server, trigger).await.unwrap();
+        assert!(progress.sweep_complete);
+        assert_eq!(progress.failed, 0);
+        assert_eq!(
+            reads
+                .requests()
+                .iter()
+                .filter(|r| r.location == path)
+                .count(),
+            expected
+        );
+    }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn deleted_repository_delivery_survives_disabled_auth_and_no_auth_worker_stays_alive() {
     let h = Harness::new(false).await;
     let (organization, _, _) = organizations::bootstrap(&h).await;
@@ -117,7 +157,7 @@ async fn deleted_repository_delivery_survives_disabled_auth_and_no_auth_worker_s
     let mut failed = 0;
     let mut acknowledged = 0;
     for visit in 1..=visits {
-        let progress = reconcile(&service).await.unwrap();
+        let progress = reconcile(&service, Trigger::Manual).await.unwrap();
         assert_eq!(progress.attempted, 1);
         assert_eq!(progress.sweep_complete, visit == visits);
         failed += progress.failed;

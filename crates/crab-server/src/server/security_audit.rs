@@ -1,22 +1,36 @@
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc, time::Instant};
 use uuid::Uuid;
 
 use super::Server;
 use crate::{
     app::{self, Error, Result},
     auth::ReconcileProgress,
-    catalog::RepositoryApplicationState,
+    catalog::{CatalogDocument, RepositoryApplicationState},
     cells::{Address, CellClient, directory::security_audit as sink, repository::deploy_tokens},
 };
 
 #[derive(Default)]
 pub(crate) struct Scan {
     repositories: VecDeque<Uuid>,
+    refresh: Option<(Instant, Arc<CatalogDocument>)>,
     auth_complete: bool,
     repositories_complete: bool,
 }
 
-pub(crate) async fn reconcile(server: &Server) -> Result<ReconcileProgress> {
+impl Scan {
+    pub(super) fn offer_refresh(&mut self, started: Instant, document: Arc<CatalogDocument>) {
+        if self.repositories.is_empty() {
+            self.refresh = Some((started, document));
+        }
+    }
+}
+
+pub(super) enum Trigger {
+    Background,
+    Manual,
+}
+
+pub(super) async fn reconcile(server: &Server, trigger: Trigger) -> Result<ReconcileProgress> {
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let mut scan = server
         .security_audit_scan
@@ -25,29 +39,27 @@ pub(crate) async fn reconcile(server: &Server) -> Result<ReconcileProgress> {
     let mut progress = ReconcileProgress::default();
     // Six authentication lanes share fifteen bounded visits; one repository
     // visit keeps the total at sixteen. Source failures never block negatives.
-    if let Some(auth) = &server.auth {
-        match auth.reconcile_account_audit(cells.as_ref()).await {
-            Ok(p) => {
-                scan.auth_complete |= p.sweep_complete;
-                progress.attempted += p.attempted;
-                progress.acknowledged += p.acknowledged;
-                progress.failed += p.failed;
-            }
-            Err(error) => {
-                progress.failed += 1;
-                tracing::warn!(error = %error, "authentication security audit delivery will retry");
-            }
-        }
-    } else {
-        scan.auth_complete = true;
-    }
     let result = async {
         if scan.repositories.is_empty() {
             let catalog = server.catalog().ok_or(Error::NotFound)?;
-            let (document, _) = catalog
-                .load_snapshot()
-                .await
-                .map_err(app::repository_access_error)?;
+            // Reuse a refresh once for discovery only. A stalled refresher cannot
+            // hide a new outbox, and manual sweeps still start with a fresh read.
+            let document = match scan.refresh.take() {
+                Some((started, document))
+                    if matches!(trigger, Trigger::Background)
+                        && started.elapsed() < super::background::CATALOG_INTERVAL
+                        && document.version >= server.repositories.version() =>
+                {
+                    document
+                }
+                _ => {
+                    catalog
+                        .load_snapshot()
+                        .await
+                        .map_err(app::repository_access_error)?
+                        .0
+                }
+            };
             // The bounded catalog owns identity, including hidden personal-fork
             // tombstones. Expired restore windows do not prove native data purge.
             scan.repositories = document
@@ -94,6 +106,25 @@ pub(crate) async fn reconcile(server: &Server) -> Result<ReconcileProgress> {
     if let Err(error) = result {
         progress.failed += 1;
         tracing::warn!(error = %error, "repository security audit delivery will retry");
+    }
+    if let Some(auth) = &server.auth {
+        match auth
+            .reconcile_account_audit(cells.as_ref(), scan.repositories_complete)
+            .await
+        {
+            Ok(p) => {
+                scan.auth_complete |= p.sweep_complete;
+                progress.attempted += p.attempted;
+                progress.acknowledged += p.acknowledged;
+                progress.failed += p.failed;
+            }
+            Err(error) => {
+                progress.failed += 1;
+                tracing::warn!(error = %error, "authentication security audit delivery will retry");
+            }
+        }
+    } else {
+        scan.auth_complete = true;
     }
     progress.sweep_complete = scan.auth_complete && scan.repositories_complete;
     if progress.sweep_complete {

@@ -2,6 +2,34 @@ use super::*;
 use crate::auth::tests::{active_session, drain_account_audit, shared_auth, unprepared_auth};
 use crate::tests::auth_state::{DelayedAuth, PausedPut};
 
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_visits_share_the_session_budget_across_prefixes_and_resume_at_the_next_child() {
+    let h = crate::tests::http::Harness::new(false).await;
+    let auth = h.server.auth.as_ref().unwrap();
+    let cells = h.server.cells().unwrap();
+    for (prefix, count) in [("identity-sessions", 1), ("git-tokens", 3)] {
+        for i in 0..count {
+            let path = ObjectPath::from(format!("{}/{prefix}/{i}", auth.state.prefix));
+            auth.state
+                .store
+                .create_strict(&path, Bytes::from_static(b"invalid"))
+                .await
+                .unwrap();
+        }
+    }
+    let mut scan = audit::Scan::default();
+    for (visits, complete) in [(3, false), (1, true)] {
+        let progress = auth
+            .reconcile_session_audit(&cells, &mut scan, 3, true, &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(progress.attempted, visits);
+        assert_eq!(progress.failed, visits);
+        assert_eq!(progress.sweep_complete, complete);
+    }
+    h.close().await;
+}
+
 fn child(session: Arc<Session>) -> Arc<GitToken> {
     Arc::new(GitToken {
         repository_id: Uuid::new_v4(),
@@ -365,7 +393,10 @@ async fn background_cleanup_preserves_pending_migration_inputs_until_parent_cas_
                 assert!(before.preparation.is_some());
                 assert!(before.outbox.is_empty());
                 let before_bytes = before.bytes().unwrap();
-                let progress = auth.reconcile_account_audit(&node.client).await.unwrap();
+                let progress = auth
+                    .reconcile_account_audit(&node.client, true)
+                    .await
+                    .unwrap();
                 assert_eq!(progress.failed, 0);
                 assert_eq!(progress.acknowledged, 0);
                 assert_eq!(

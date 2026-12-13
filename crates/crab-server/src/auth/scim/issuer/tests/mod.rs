@@ -11,6 +11,32 @@ use axum::http::header;
 use reqwest::Method;
 use serde_json::{Value, json};
 
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_disabled_endpoint_with_no_directory_or_legacy_state_polls_slowly() {
+    use crate::auth::scim::reconcile_pending;
+    use std::time::Duration;
+
+    let h = Harness::new(false).await;
+    let auth = h.server.auth.as_ref().unwrap();
+    let retry = Duration::from_secs(1);
+    assert_eq!(reconcile_pending(&h.server).await, Duration::from_secs(10));
+    let (mut state, token) = auth.scim_snapshot().await.unwrap();
+    let legacy = auth.scim_path("groups");
+    auth.state
+        .store
+        .create_strict(&legacy, Bytes::from_static(b"{}"))
+        .await
+        .unwrap();
+    assert_eq!(reconcile_pending(&h.server).await, retry);
+    assert!(auth.save_scim_snapshot(&mut state, token).await.unwrap());
+    assert_eq!(reconcile_pending(&h.server).await, retry);
+    h.close().await;
+
+    let h = Harness::scim().await;
+    assert_eq!(reconcile_pending(&h.server).await, retry);
+    h.close().await;
+}
+
 async fn scim(h: &Harness, method: Method, path: &str, value: Value) -> reqwest::Response {
     h.http
         .request(method, format!("{}{ROOT}{path}", h.origin))

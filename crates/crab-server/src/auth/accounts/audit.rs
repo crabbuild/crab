@@ -23,6 +23,7 @@ pub(crate) struct ReconcileProgress {
 
 #[derive(Default)]
 pub(crate) struct AccountAuditScan {
+    discovery: Discovery,
     objects: Option<crab_storage::StorageObjectStream>,
     accounts_complete: bool,
     sessions_complete: bool,
@@ -33,6 +34,44 @@ pub(crate) struct AccountAuditScan {
     flows_complete: bool,
     scim: super::super::scim::issuer::audit::Scan,
     scim_complete: bool,
+}
+
+#[derive(Default, PartialEq)]
+enum Discovery {
+    #[default]
+    Direct,
+    Probe,
+    Continuing,
+}
+
+#[derive(Default)]
+pub(in crate::auth) struct AuditPrefixes(Option<Vec<ObjectPath>>);
+
+impl AuditPrefixes {
+    async fn discover(state: &AuthState) -> Self {
+        // Only fixed source directories live directly under auth. Never list
+        // their contents recursively to decide which streams need opening.
+        let root = ObjectPath::from(state.prefix.clone());
+        match state.store.inner().list_with_delimiter(Some(&root)).await {
+            Ok(list) => Self(Some(list.common_prefixes)),
+            // A provider may allow individual prefixes but deny the parent.
+            // In that case each lane must still do its own discovery.
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub(in crate::auth) fn stream(
+        &self,
+        state: &AuthState,
+        prefix: &ObjectPath,
+    ) -> crab_storage::StorageObjectStream {
+        if let Some(dirs) = &self.0
+            && !dirs.iter().any(|dir| prefix.prefix_matches(dir))
+        {
+            return Box::pin(futures_util::stream::empty());
+        }
+        state.store.list_stream(prefix)
+    }
 }
 
 #[derive(Deserialize)]
@@ -234,6 +273,7 @@ impl Authentication {
     pub(crate) async fn reconcile_account_audit(
         &self,
         cells: &crate::cells::CellClient,
+        repositories_complete: bool,
     ) -> Result<ReconcileProgress, AuthError> {
         let mut scan = self
             .state
@@ -313,45 +353,50 @@ impl Authentication {
             progress.failed += 1;
             tracing::warn!(error = %error, "account source discovery will retry");
         }
-        match self
-            .reconcile_session_audit(cells, &mut scan.sessions, 3)
-            .await
+        // Only the decision to probe survives between frames. A newly written
+        // outbox must be visible to the next sweep, including after an empty one.
+        let prefixes = if scan.discovery == Discovery::Probe
+            && repositories_complete
+            && scan.accounts_complete
         {
-            Ok(sessions) => {
-                progress.attempted += sessions.attempted;
-                progress.acknowledged += sessions.acknowledged;
-                progress.failed += sessions.failed;
-                scan.sessions_complete |= sessions.sweep_complete;
-            }
-            Err(error) => {
-                progress.failed += 1;
-                tracing::warn!(error = %error, "session source discovery will retry");
-            }
-        }
-        for (position, family) in [
-            super::super::account_credentials::Family::PersonalToken,
-            super::super::account_credentials::Family::S3Key,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            match self
-                .reconcile_credentials(cells, family, &mut scan.credentials[position], 2)
-                .await
-            {
-                Ok(result) => {
+            AuditPrefixes::discover(&self.state).await
+        } else {
+            AuditPrefixes::default()
+        };
+        // Both credential families share one preparation record, but their
+        // provider cursors and visit limits must stay independent.
+        match self.audit_credentials_ready().await {
+            Ok(true) => {
+                use crate::auth::account_credentials::Family;
+                for (position, family) in [Family::PersonalToken, Family::S3Key]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let result = self
+                        .reconcile_credentials(
+                            cells,
+                            family,
+                            &mut scan.credentials[position],
+                            2,
+                            &prefixes,
+                        )
+                        .await;
                     progress.attempted += result.attempted;
                     progress.acknowledged += result.acknowledged;
                     progress.failed += result.failed;
                     scan.credentials_complete[position] |= result.sweep_complete;
                 }
-                Err(error) => {
-                    progress.failed += 1;
-                    tracing::warn!(error = %error, "credential source discovery will retry");
-                }
+            }
+            Ok(false) => scan.credentials_complete.fill(true),
+            Err(error) => {
+                progress.failed += 2;
+                tracing::warn!(error = %error, "credential source discovery will retry");
             }
         }
-        match self.reconcile_flows(cells, &mut scan.flows, 2).await {
+        match self
+            .reconcile_flows(cells, &mut scan.flows, 2, &prefixes)
+            .await
+        {
             Ok(result) => {
                 progress.attempted += result.attempted;
                 progress.acknowledged += result.acknowledged;
@@ -378,15 +423,45 @@ impl Authentication {
                 tracing::warn!(error=%error,"SCIM deletion discovery will retry");
             }
         }
-        progress.sweep_complete = scan.accounts_complete
-            && scan.sessions_complete
+        // Spend spare session visits on the second prefix only when this can
+        // finish the sweep. Long scans keep their original LIST budget.
+        let other_sources_complete = scan.accounts_complete
             && scan.credentials_complete.iter().all(|complete| *complete)
             && scan.flows_complete
             && scan.scim_complete;
+        let finish_sessions =
+            repositories_complete && other_sources_complete && !scan.sessions_complete;
+        match self
+            .reconcile_session_audit(cells, &mut scan.sessions, 3, finish_sessions, &prefixes)
+            .await
+        {
+            Ok(sessions) => {
+                progress.attempted += sessions.attempted;
+                progress.acknowledged += sessions.acknowledged;
+                progress.failed += sessions.failed;
+                scan.sessions_complete |= sessions.sweep_complete;
+            }
+            Err(error) => {
+                progress.failed += 1;
+                tracing::warn!(error = %error, "session source discovery will retry");
+            }
+        }
+        progress.sweep_complete = other_sources_complete && scan.sessions_complete;
         if progress.sweep_complete {
             // Reset every cursor together so a subsequent idle sweep cannot
             // count a previous partial tail as complete source coverage.
+            // With at most two records, at most three streams need opening
+            // (the two credential families share a directory).
+            let sparse = scan.discovery != Discovery::Continuing
+                && progress.attempted <= 2
+                && progress.acknowledged == 0
+                && progress.failed == 0;
             *scan = AccountAuditScan::default();
+            if sparse {
+                scan.discovery = Discovery::Probe;
+            }
+        } else {
+            scan.discovery = Discovery::Continuing;
         }
         Ok(progress)
     }

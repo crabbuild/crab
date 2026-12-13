@@ -34,6 +34,11 @@ const MAX_RECORDS: usize = 4096;
 const MAX_TARGETS: usize = 32;
 const ATTEMPTS: usize = 8;
 
+pub(super) enum DirectoryState {
+    Absent,
+    Present,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
