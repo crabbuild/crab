@@ -580,6 +580,11 @@ UUID + canonical typed-body digest to a recorded sequence. Source removal requir
 an ETag CAS. Reply loss reuses the original sink sequence. Background reconciliation shares a 16-visit frame. Account, Session and SCIM
 receive up to three visits each, PAT, S3 and Flow up to two each, and one
 Repository Cell receives one pending-event attempt. Failures advance the cursor.
+The background worker waits one second between frames within a sweep. After
+each full sweep with no acknowledgements or failures, it doubles the wait
+before the next sweep, up to ten seconds. New events can wait through this
+idle interval before discovery. Delivery or failure restores the one-second
+interval. Events remain in their source outboxes until acknowledged.
 `POST /internal/accounts/security-audit/reconcile` attempts a bounded frame.
 One frame does not certify that all events have been delivered.
 
