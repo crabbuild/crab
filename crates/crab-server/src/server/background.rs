@@ -1,6 +1,6 @@
 //! Catalog refresh and bounded, fair projection scheduling.
 
-use super::Server;
+use super::{Server, security_audit};
 use crate::{
     Result, app,
     auth::ReconcileProgress,
@@ -18,6 +18,7 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(super) const CATALOG_INTERVAL: Duration = Duration::from_secs(5);
 const PROJECTION_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 /// Longest a swept repository's verified snapshot is reused while it stays idle.
 const PROJECTION_PROBE_MAX: Duration = Duration::from_secs(60);
@@ -118,10 +119,11 @@ pub(super) async fn refresh_catalog(server: Arc<Server>) {
     loop {
         tokio::select! {
             () = server.cancellation.cancelled() => return,
-            () = tokio::time::sleep(Duration::from_secs(5)) => {}
+            () = tokio::time::sleep(CATALOG_INTERVAL) => {}
         }
         let active_version = server.repositories.version();
-        let (document, _) = match catalog.load().await {
+        let started = Instant::now();
+        let (document, _) = match catalog.load_snapshot().await {
             Ok(value) => value,
             Err(error) => {
                 server.catalog_healthy.store(false, Ordering::Release);
@@ -153,26 +155,30 @@ pub(super) async fn refresh_catalog(server: Arc<Server>) {
             );
             continue;
         }
-        match server.install_catalog(document).await {
-            Ok(()) => {
-                server.catalog_healthy.store(true, Ordering::Release);
-            }
-            Err(error) => {
-                server.catalog_healthy.store(false, Ordering::Release);
-                server.metrics.record_catalog_refresh_failure();
-                tracing::warn!(error = ?error, "repository catalog installation failed");
-            }
+        if document.version > active_version
+            && let Err(error) = server.install_catalog((*document).clone()).await
+        {
+            server.catalog_healthy.store(false, Ordering::Release);
+            server.metrics.record_catalog_refresh_failure();
+            tracing::warn!(error = ?error, "repository catalog installation failed");
+            continue;
+        }
+        server.catalog_healthy.store(true, Ordering::Release);
+        // A busy audit worker can read its own snapshot. Never queue refresh behind it.
+        if let Ok(mut scan) = server.security_audit_scan.try_lock() {
+            scan.offer_refresh(started, document);
         }
     }
 }
 
 pub(super) async fn sweep_provisioning(server: Arc<Server>) -> Result<()> {
+    let mut delay = Duration::from_secs(1);
     loop {
         tokio::select! {
             () = server.cancellation.cancelled() => return Ok(()),
-            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            () = tokio::time::sleep(delay) => {}
         }
-        crate::auth::scim::reconcile_pending(&server).await;
+        delay = crate::auth::scim::reconcile_pending(&server).await;
     }
 }
 
@@ -219,7 +225,9 @@ pub(super) async fn sweep_account_audit(server: Arc<Server>) -> Result<()> {
         // target is unavailable. Its own provider stream advances after failures.
         tokio::select! {
             () = server.cancellation.cancelled() => return Ok(()),
-            result = super::security_audit::reconcile(&server) => delay = schedule.next_delay(result),
+            result = security_audit::reconcile(&server, security_audit::Trigger::Background) => {
+                delay = schedule.next_delay(result);
+            }
         }
     }
 }

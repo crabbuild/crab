@@ -301,7 +301,8 @@ impl Issuer<'_> {
     ) -> Result<()> {
         self.capture_configuration(organization, request, consent)
             .await?;
-        self.sweep().await
+        self.sweep().await?;
+        Ok(())
     }
 
     pub(super) async fn capture_configuration(

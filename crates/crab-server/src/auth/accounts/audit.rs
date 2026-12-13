@@ -234,6 +234,7 @@ impl Authentication {
     pub(crate) async fn reconcile_account_audit(
         &self,
         cells: &crate::cells::CellClient,
+        repositories_complete: bool,
     ) -> Result<ReconcileProgress, AuthError> {
         let mut scan = self
             .state
@@ -313,21 +314,6 @@ impl Authentication {
             progress.failed += 1;
             tracing::warn!(error = %error, "account source discovery will retry");
         }
-        match self
-            .reconcile_session_audit(cells, &mut scan.sessions, 3)
-            .await
-        {
-            Ok(sessions) => {
-                progress.attempted += sessions.attempted;
-                progress.acknowledged += sessions.acknowledged;
-                progress.failed += sessions.failed;
-                scan.sessions_complete |= sessions.sweep_complete;
-            }
-            Err(error) => {
-                progress.failed += 1;
-                tracing::warn!(error = %error, "session source discovery will retry");
-            }
-        }
         for (position, family) in [
             super::super::account_credentials::Family::PersonalToken,
             super::super::account_credentials::Family::S3Key,
@@ -378,11 +364,30 @@ impl Authentication {
                 tracing::warn!(error=%error,"SCIM deletion discovery will retry");
             }
         }
-        progress.sweep_complete = scan.accounts_complete
-            && scan.sessions_complete
+        // Spend spare session visits on the second prefix only when this can
+        // finish the sweep. Long scans keep their original LIST budget.
+        let other_sources_complete = scan.accounts_complete
             && scan.credentials_complete.iter().all(|complete| *complete)
             && scan.flows_complete
             && scan.scim_complete;
+        let finish_sessions =
+            repositories_complete && other_sources_complete && !scan.sessions_complete;
+        match self
+            .reconcile_session_audit(cells, &mut scan.sessions, 3, finish_sessions)
+            .await
+        {
+            Ok(sessions) => {
+                progress.attempted += sessions.attempted;
+                progress.acknowledged += sessions.acknowledged;
+                progress.failed += sessions.failed;
+                scan.sessions_complete |= sessions.sweep_complete;
+            }
+            Err(error) => {
+                progress.failed += 1;
+                tracing::warn!(error = %error, "session source discovery will retry");
+            }
+        }
+        progress.sweep_complete = other_sources_complete && scan.sessions_complete;
         if progress.sweep_complete {
             // Reset every cursor together so a subsequent idle sweep cannot
             // count a previous partial tail as complete source coverage.

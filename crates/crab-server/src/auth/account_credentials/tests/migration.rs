@@ -230,7 +230,7 @@ async fn interrupted_migration_retains_selected_work_and_background_does_not_col
     assert!(primary.outbox.is_empty());
     for _ in 0..8 {
         let progress = auth
-            .reconcile_account_audit(h.server.cells().unwrap().as_ref())
+            .reconcile_account_audit(h.server.cells().unwrap().as_ref(), true)
             .await
             .unwrap();
         assert_eq!(progress.acknowledged, 0);

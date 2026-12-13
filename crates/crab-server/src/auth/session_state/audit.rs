@@ -8,6 +8,7 @@ use futures_util::StreamExt;
 #[derive(Default)]
 pub(in crate::auth) struct Scan {
     children: bool,
+    children_ready: bool,
     objects: Option<crab_storage::StorageObjectStream>,
 }
 
@@ -16,25 +17,30 @@ impl Authentication {
         &self,
         cells: &crate::cells::CellClient,
         scan: &mut Scan,
-        maximum: usize,
+        maximum: u32,
+        finish_sessions: bool,
     ) -> Result<accounts::audit::ReconcileProgress, AuthError> {
-        let children = scan.children;
-        let stream = scan.objects.get_or_insert_with(|| {
-            self.state.store.list_stream(&ObjectPath::from(format!(
-                "{}/{}",
-                self.state.prefix,
-                if children {
-                    "git-tokens"
-                } else {
-                    "identity-sessions"
-                }
-            )))
-        });
         let mut progress = accounts::audit::ReconcileProgress::default();
-        for _ in 0..maximum {
+        while progress.attempted < maximum {
+            let children = scan.children;
+            let stream = scan.objects.get_or_insert_with(|| {
+                self.state.store.list_stream(&ObjectPath::from(format!(
+                    "{}/{}",
+                    self.state.prefix,
+                    if children {
+                        "git-tokens"
+                    } else {
+                        "identity-sessions"
+                    }
+                )))
+            });
             let Some(item) = stream.next().await else {
                 scan.objects = None;
                 scan.children = !children;
+                scan.children_ready = false;
+                if !children && finish_sessions {
+                    continue;
+                }
                 progress.sweep_complete = children;
                 break;
             };
@@ -45,6 +51,18 @@ impl Authentication {
                     return Err(e.into());
                 }
             };
+            // Preparation owns legacy children until the parent and all its
+            // descriptors are converted. Probe once per nonempty child scan.
+            if children && !scan.children_ready {
+                if let Err(error) = self.require_session_prepared().await {
+                    *scan = Scan::default();
+                    if matches!(error, AuthError::AuditPending) {
+                        break;
+                    }
+                    return Err(error);
+                }
+                scan.children_ready = true;
+            }
             let result = async {
                 if children {
                     self.state.cleanup_orphan_child(&location).await?;

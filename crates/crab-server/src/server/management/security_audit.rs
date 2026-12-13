@@ -1,7 +1,7 @@
 use crate::{
     app,
     cells::{Address, directory::security_audit as audit},
-    server::Server,
+    server::{Server, security_audit},
 };
 use axum::{
     Json, Router,
@@ -146,7 +146,7 @@ async fn credentials_prepare(State(server): State<Arc<Server>>) -> app::Result<J
 async fn reconcile(State(server): State<Arc<Server>>) -> app::Result<Json<Value>> {
     let _permit = super::admit(&server)?;
     Ok(Json(
-        json!({"progress":crate::server::security_audit::reconcile(&server).await?}),
+        json!({"progress":security_audit::reconcile(&server, security_audit::Trigger::Manual).await?}),
     ))
 }
 

@@ -495,7 +495,7 @@ async fn a_long_account_scan_does_not_starve_late_credential_events() {
     *auth.state.account_audit_scan.lock().await = Default::default();
     assert!(
         !auth
-            .reconcile_account_audit(cells.as_ref())
+            .reconcile_account_audit(cells.as_ref(), true)
             .await
             .unwrap()
             .sweep_complete
@@ -507,7 +507,10 @@ async fn a_long_account_scan_does_not_starve_late_credential_events() {
     else {
         panic!("not issued");
     };
-    let next = auth.reconcile_account_audit(cells.as_ref()).await.unwrap();
+    let next = auth
+        .reconcile_account_audit(cells.as_ref(), true)
+        .await
+        .unwrap();
     assert!(!next.sweep_complete);
     assert_eq!(next.acknowledged, 1);
     assert!(

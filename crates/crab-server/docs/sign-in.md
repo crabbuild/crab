@@ -580,6 +580,13 @@ UUID + canonical typed-body digest to a recorded sequence. Source removal requir
 an ETag CAS. Reply loss reuses the original sink sequence. Background reconciliation shares a 16-visit frame. Account, Session and SCIM
 receive up to three visits each, PAT, S3 and Flow up to two each, and one
 Repository Cell receives one pending-event attempt. Failures advance the cursor.
+Session markers and Git tokens share three visits. When the other sources
+have finished, the worker can use remaining visits for Git tokens in the same
+frame. Background repository discovery can use a successful catalog refresh
+once, within five seconds of starting that refresh. This includes deleted
+repositories. A newly created repository may first appear in the next sweep.
+Manual discovery always reads the catalog when starting a repository scan.
+
 The background worker waits one second between frames within a sweep. After
 each full sweep with no acknowledgements or failures, it doubles the wait
 before the next sweep, up to ten seconds. New events can wait through this
@@ -817,6 +824,9 @@ SCIM success acknowledges completion of the captured work, not merely a desired
 Group ETag. Large or interrupted changes return pending/error until bounded
 native frames and catalog Finish complete. A fair persisted worker resumes work
 without another IdP request and continues even when the SCIM endpoint is disabled.
+If the endpoint is disabled and both the directory and legacy groups are
+absent, the worker waits ten seconds between probes. Configured endpoints,
+stored work and read failures keep the one-second retry interval.
 Deleting a group retires its exact linked generations; recreating a provider group
 does not revive earlier consent. Unlink managed teams before changing OIDC issuer.
 Global user deactivation immediately fences credentials; managed-source retirement
