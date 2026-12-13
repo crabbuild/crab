@@ -632,6 +632,31 @@ def equality_fixture(tables, name="equality"):
     assert missing.status_code == 400 and statistics_path in missing.text, missing.text
 
 
+def check_page_upgrade(tables, name, schema, data, corrupt_at=None):
+    identifier = f"qualification.{name}"
+    table = tables.create_table(identifier, schema=schema, properties={"format-version": "2"})
+    location = f"{table.location()}/data/values.parquet"
+    if corrupt_at is not None:
+        data = bytearray(data)
+        data[corrupt_at] ^= 1
+    with table.io.new_output(location).create() as file:
+        file.write(bytes(data))
+    table.add_files([location])
+    response = catalog_http(f"namespaces/qualification/tables/{name}", {
+        "requirements": [{"type": "assert-table-uuid", "uuid": str(table.metadata.table_uuid)}],
+        "updates": [{"action": "upgrade-format-version", "format-version": 3}],
+    })
+    current = tables.load_table(identifier)
+    if corrupt_at is not None:
+        assert response.status_code == 400 and "CRC" in response.text, response.text
+        assert current.metadata_location == table.metadata_location
+        tables.drop_table(identifier)
+        return
+    response.raise_for_status()
+    assert current.metadata.format_version == 3
+    return current
+
+
 def page_integrity_gate(tables):
     import pyarrow.parquet as pq
 
@@ -643,28 +668,29 @@ def page_integrity_gate(tables):
     # Change a non-extreme value in a plain page. Footer statistics, file
     # length and row counts still match, so only the page CRC detects it.
     offset = data.index(struct.pack("<q", values[1]))
-    for name in ("checksummed", "damaged"):
-        table = tables.create_table(f"qualification.{name}", schema=SCHEMA,
-                                    properties={"format-version": "2"})
-        location = f"{table.location()}/data/values.parquet"
-        if name == "damaged":
-            data[offset] ^= 1
-        with table.io.new_output(location).create() as file:
-            file.write(bytes(data))
-        table.add_files([location])
-        response = catalog_http(f"namespaces/qualification/tables/{name}", {
-            "requirements": [{"type": "assert-table-uuid", "uuid": str(table.metadata.table_uuid)}],
-            "updates": [{"action": "upgrade-format-version", "format-version": 3}],
-        })
-        current = tables.load_table(f"qualification.{name}")
-        if name == "damaged":
-            assert response.status_code == 400 and "CRC" in response.text, response.text
-            assert current.metadata_location == table.metadata_location
-            tables.drop_table(f"qualification.{name}")
-        else:
-            response.raise_for_status()
-            assert current.metadata.format_version == 3
-            assert_ids(current, sorted(values))
+    current = check_page_upgrade(tables, "checksummed", SCHEMA, data)
+    assert_ids(current, sorted(values))
+    check_page_upgrade(tables, "damaged", SCHEMA, data, offset)
+
+    # Exercise concurrent PyArrow parts and a repeated column beyond two
+    # 8 MiB validation windows. Change only the nested copy of the value.
+    count = 1_300_000
+    ids = pa.array(range(count), type=pa.int64())
+    details = pa.ListArray.from_arrays(pa.array(range(count + 1), type=pa.int32()), ids)
+    nested = pa.table({"id": ids, "details": details})
+    output = pa.BufferOutputStream()
+    pq.write_table(nested, output, compression="NONE", use_dictionary=False, data_page_version="2.0",
+                   write_page_checksum=True, row_group_size=count, data_page_size=65536)
+    data = output.getvalue().to_pybytes()
+    target = count - 80_000
+    offset = data.rindex(struct.pack("<qq", target, target + 1))
+    assert offset > 16 * 1024 * 1024
+    current = check_page_upgrade(tables, "nested_pages", nested.schema, data)
+    assert current.scan().count() == count
+    selected = current.scan(row_filter=f"id == {target}").to_arrow()
+    assert selected.to_pylist() == [{"id": target, "details": [target]}]
+    tables.drop_table("qualification.nested_pages")
+    check_page_upgrade(tables, "damaged_nested", nested.schema, data, offset)
     print("Parquet checksum validation during v2 to v3 upgrade passed", flush=True)
 
 
