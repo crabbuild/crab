@@ -455,8 +455,11 @@ Runtime outputs remain unknown during planning.
   Manual and push events provide `github.event_name`, `github.ref` and
   `github.ref_name`. Pull request previews supply `github.event_name` and
   `github.base_ref`. They do not have an authenticated merge ref.
-- Job conditions can use typed inputs and direct dependencies. Matrix
-  values become available after the job condition. The planner validates
+- Job conditions can use typed inputs and direct dependencies.
+  `!contains(needs.*.result, 'failure')` checks those dependencies as a
+  group. Their results stay unknown at admission. A job with no direct
+  dependencies has an empty result list. Matrix values become available
+  after the job condition. The planner validates
   step conditions and checks references against earlier step IDs. Actual
   dependency results, outputs and step outcomes require a running job.
 - Step timeouts, `continue-on-error` and the qualified setup-node input

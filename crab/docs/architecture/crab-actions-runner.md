@@ -555,8 +555,10 @@ namespace against receive, advertisement, GC and native read consumers.
 The server's shared ref mutation policy rejects writes to the event tree
 and its ancestors, including deletions. Sibling names such as
 `refs/crab/actions/events-other` remain available. The server does not yet
-publish these roots. Direct storage, SDK writes, read visibility and GC
-still need verification.
+publish these roots. Hosted Git filters the event tree from both upload
+and receive advertisements. Fetch uses the same filtered roots for native
+and planned object selection. Direct storage, SDK access, other read
+surfaces and GC still need verification.
 Internal root publication must not recursively trigger another workflow.
 
 For a server-mediated push, reserve capture intent before publication and include
@@ -1866,16 +1868,18 @@ still completes while Actions work is due.
 
 #### Manual admission evidence
 
-All 25 focused server tests passed with the published Cellar 0.2.2 SDK.
-This covers the manual admission
-exit scenario, with a bounded planning subset and execution disabled.
+The focused server suite uses the published Cellar 0.2.2 SDK. It covers
+the manual admission exit scenario with a bounded planning subset and
+execution disabled.
 
 - The [HTTP tests](../../../crates/crab-server/src/api/actions_tests.rs)
   pushed real Git commits, previewed an unchanged Node workflow and
   dispatched a workflow with two matrix legs and a local dependent job.
   The job used `contains(fromJSON(...), github.event_name)` to check a
   list of events, `join` to match the runner input and `startsWith` in its
-  concurrency policy.
+  concurrency policy. Its dependent workflow used
+  `!contains(needs.*.result, 'failure')`. That workflow remained blocked
+  because dependency results were unavailable.
   A second dispatch with a different workflow group displaced just the
   shared matrix job. The other leg stayed queued and its dependent stayed
   blocked. A later workflow cancellation preserved the job replacement ID.
@@ -1906,7 +1910,7 @@ Cargo target directory set.
 
 ```sh
 cargo nextest run --locked -p crab-server --lib -j 2 -E \
-  'test(candidate_refs_bind_the_comparison) | test(actions::plan::) | test(only_continuously_present_paths) | test(api::actions::tests::) | test(issue_transfer_alarm_publishes) | test(cells::native_tests::) | test(api::integrations::pipelines::github::tests::) | test(buildkite_runs_the_crab_head_and_reports_an_advisory_review)'
+  'test(git::tests::) | test(candidate_refs_bind_the_comparison) | test(actions::plan::) | test(only_continuously_present_paths) | test(api::actions::tests::) | test(issue_transfer_alarm_publishes) | test(cells::native_tests::) | test(api::integrations::pipelines::github::tests::) | test(buildkite_runs_the_crab_head_and_reports_an_advisory_review)'
 ```
 
 ### Phase 2 — one isolated job through the selected engine
@@ -1962,7 +1966,9 @@ survives an unread reply. No green check is published in this phase.
 The [Git push test](../../../crates/crab-server/src/api/pulls/tests/candidate.rs)
 verified that writers cannot create a source ref in the reserved event tree
 or block it by creating an ancestor. A neighboring ref succeeded. This
-only protects the shared server write path. No retained checkout exists yet.
+covers the shared server write path. A [protocol test](../../../crates/crab-server/src/git/mod.rs)
+checks the listing and fetch roots, including an explicit prefix and a
+symbolic HEAD pointing into the reserved tree. No retained checkout exists yet.
 
 - Implement source/definition retention roots through existing publication APIs.
   Close capture/GC races with the receipt-bound ref transaction. Cover hosted

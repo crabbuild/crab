@@ -916,11 +916,7 @@ impl RefMutation<'_> {
                 ));
             }
             // A ref at either ancestor would also block creation of every event root.
-            if matches!(
-                update.name.as_str(),
-                "refs/crab/actions" | "refs/crab/actions/events"
-            ) || update.name.starts_with("refs/crab/actions/events/")
-            {
+            if update.name == "refs/crab/actions" || crate::git::actions_event_ref(&update.name) {
                 return Err(ReceiveError::RefRule(
                     "Actions retention refs are managed by Crab",
                 ));
