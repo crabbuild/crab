@@ -100,7 +100,10 @@ pub(super) async fn inspect(
         .into());
     }
     if hasher.finalize().as_slice() == oid {
-        Ok(ExistingObject::Valid(meta))
+        Ok(ExistingObject::Valid(VerifiedObject {
+            meta,
+            freshly_hashed: true,
+        }))
     } else {
         Ok(ExistingObject::Corrupt(etag))
     }
@@ -144,7 +147,15 @@ mod tests {
         let meta = store.head(&path).await.unwrap();
         // A receipt with the current validator cannot substitute for hashing
         // during origin preflight, even if its content claims verification.
-        LfsObjectStore::record_verification_receipt_with_meta(&store, "origin", &oid, &meta).await;
+        LfsObjectStore::record_verification_receipt(
+            &store,
+            "origin",
+            &oid,
+            meta.size,
+            meta.e_tag.clone(),
+            meta.version.clone(),
+        )
+        .await;
         assert!(receipt_matches(&store, "origin", &path, &oid, &meta).await);
         let before = storage
             .list(None)

@@ -90,9 +90,11 @@ protected writes stay under their staging prefix and enter the verified object
 inventory only after successful completion. Empty payloads use an ordinary
 verified object write because S3 requires parts for multipart completion.
 
-Uploads and explicit `verify_size` record a validator-bound
-receipt when the provider exposes an ETag or version, allowing later presence
-checks to avoid re-reading the object body. `get_stream` never writes receipts.
+Uploads and explicit `verify_size` can record a receipt bound to the verified
+object and its provider validator. With a matching receipt, `verify_size` and
+repeat uploads use one object HEAD and one receipt GET per object, with no
+payload read or receipt PUT. A missing or stale receipt requires fresh SHA-256
+verification before backfill. `get_stream` never writes receipts.
 
 A configured primary fallback can serve reads when a selected replica is stale
 or unavailable; selected replicas are verified before exposing their stream so
