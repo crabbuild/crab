@@ -6,8 +6,8 @@ pub(super) struct Job {
     pub(super) organization: String,
     pub(super) project: String,
     pub(super) pipeline_id: u64,
-    branch: String,
-    commit: String,
+    pub(super) branch: String,
+    pub(super) commit: String,
 }
 
 pub(super) struct Azure {
@@ -17,14 +17,15 @@ pub(super) struct Azure {
     job: Job,
 }
 
+fn segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !matches!(s, "." | "..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
 fn project_url(organization: &str, project: &str) -> Result<String> {
-    let segment = |s: &str| {
-        !s.is_empty()
-            && s.len() <= 128
-            && !matches!(s, "." | "..")
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-    };
     if !segment(organization) || !segment(project) {
         return Err(Error::Invalid(
             "Enter an Azure DevOps organization and project slug or ID",
@@ -33,35 +34,142 @@ fn project_url(organization: &str, project: &str) -> Result<String> {
     Ok(format!("https://dev.azure.com/{organization}/{project}"))
 }
 
+async fn list<T: serde::de::DeserializeOwned>(
+    url: String,
+    token: &str,
+    query: &[(&str, &str)],
+    message: &'static str,
+) -> Result<Vec<T>> {
+    #[derive(Deserialize)]
+    struct Page<T> {
+        value: Vec<T>,
+    }
+    let client = http::client().map_err(|_| Error::CellContract("Azure client unavailable"))?;
+    let request = client
+        .get(url)
+        .basic_auth("", Some(token))
+        .query(&[("api-version", "7.1"), ("$top", "50")])
+        .query(query);
+    #[cfg(test)]
+    let request = deployments::tests::route(request);
+    let mut page: Page<T> = http::send(request)
+        .await
+        .map_err(|_| Error::Invalid(message))?;
+    page.value.truncate(50);
+    Ok(page.value)
+}
+
+#[derive(Deserialize)]
+pub(super) struct Project {
+    pub id: Uuid,
+    pub name: String,
+}
+
+pub(super) async fn projects(organization: &str, token: &str) -> Result<Vec<Project>> {
+    if !segment(organization) {
+        return Err(Error::Invalid("Enter an Azure DevOps organization name"));
+    }
+    let mut projects: Vec<Project> = list(
+        format!("https://dev.azure.com/{organization}/_apis/projects"),
+        token,
+        &[],
+        "Could not list Azure projects. Check the organization and Project and Team read access.",
+    )
+    .await?;
+    projects.retain(|p| !p.id.is_nil() && valid_name(&p.name));
+    Ok(projects)
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
+}
+
 pub(super) async fn resources(
     organization: &str,
     project: &str,
     token: &str,
 ) -> Result<Vec<managed::Resource>> {
-    #[derive(Deserialize)]
-    struct Page {
-        value: Vec<managed::Resource>,
-    }
     let project = project_url(organization, project)?;
-    let client = http::client().map_err(|_| Error::CellContract("Azure client unavailable"))?;
-    let page: Page = http::send(
-        client
-            .get(format!("{project}/_apis/pipelines"))
-            .basic_auth("", Some(token))
-            .query(&[("api-version", "7.1"), ("$top", "50")]),
+    let mut rows: Vec<managed::Resource> = list(
+        format!("{project}/_apis/pipelines"),
+        token,
+        &[],
+        "Could not list Azure pipelines. Check the project and token access.",
     )
-    .await
-    .map_err(|_| {
-        Error::Invalid("Could not list Azure pipelines. Check the project and token access.")
-    })?;
-    Ok(page.value)
+    .await?;
+    rows.retain(|p| valid_pipeline(p.id) && valid_name(&p.name));
+    Ok(rows)
+}
+
+fn valid_pipeline(id: u64) -> bool {
+    (1..=i32::MAX as u64).contains(&id)
+}
+
+pub(super) async fn revisions(
+    organization: &str,
+    project: Uuid,
+    pipeline_id: u64,
+    token: &str,
+) -> Result<Vec<(u64, Job)>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Build {
+        id: u64,
+        definition: Pipeline,
+        project: Project,
+        status: String,
+        result: Option<String>,
+        source_branch: Option<String>,
+        source_version: Option<String>,
+    }
+    let root = project_url(organization, &project.to_string())?;
+    let rows: Vec<Build> = list(
+        format!("{root}/_apis/build/builds"),
+        token,
+        &[
+            ("definitions", &pipeline_id.to_string()),
+            ("statusFilter", "completed"),
+            ("resultFilter", "succeeded"),
+        ],
+        "Could not list Azure builds. Check Build read access.",
+    )
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|build| {
+            // A pull request merge ref or a tag is not a control branch.
+            let branch = build
+                .source_branch
+                .as_deref()?
+                .strip_prefix("refs/heads/")?;
+            let commit = build.source_version?;
+            if build.project.id != project
+                || build.definition.id != pipeline_id
+                || build.status != "completed"
+                || build.result.as_deref() != Some("succeeded")
+                || app::number(build.id).is_err()
+                || !crate::config::pinned(branch, &commit)
+            {
+                return None;
+            }
+            Some((
+                build.id,
+                Job {
+                    organization: organization.into(),
+                    project: project.to_string(),
+                    pipeline_id,
+                    branch: branch.into(),
+                    commit,
+                },
+            ))
+        })
+        .collect())
 }
 
 impl Azure {
     pub(super) fn new(job: Job, token: String) -> Result<Self> {
         let project = project_url(&job.organization, &job.project)?;
-        if job.pipeline_id == 0
-            || job.pipeline_id > i32::MAX as u64
+        if !valid_pipeline(job.pipeline_id)
             || !crate::config::pinned(&job.branch, &job.commit)
             || !http::valid_token(&token)
         {

@@ -4,8 +4,8 @@ use super::*;
 #[serde(deny_unknown_fields)]
 pub(super) struct Job {
     pub(super) project_id: u64,
-    branch: String,
-    commit: String,
+    pub(super) branch: String,
+    pub(super) commit: String,
 }
 
 pub(super) struct GitLab {
@@ -15,34 +15,90 @@ pub(super) struct GitLab {
     job: Job,
 }
 
+async fn list<T: serde::de::DeserializeOwned>(
+    token: &str,
+    path: &str,
+    query: &[(&str, &str)],
+    message: &'static str,
+) -> Result<Vec<T>> {
+    let client = http::client().map_err(|_| Error::CellContract("GitLab client unavailable"))?;
+    let request = client
+        .get(format!("https://gitlab.com/api/v4/projects{path}"))
+        .header("PRIVATE-TOKEN", token)
+        .query(query)
+        .query(&[("per_page", "50")]);
+    #[cfg(test)]
+    let request = deployments::tests::route(request);
+    let mut rows: Vec<T> = http::send(request)
+        .await
+        .map_err(|_| Error::Invalid(message))?;
+    rows.truncate(50);
+    Ok(rows)
+}
+
 pub(super) async fn resources(token: &str) -> Result<Vec<managed::Resource>> {
     #[derive(Deserialize)]
     struct Project {
         id: u64,
         path_with_namespace: String,
     }
-    let client = http::client().map_err(|_| Error::CellContract("GitLab client unavailable"))?;
-    let projects: Vec<Project> = http::send(
-        client
-            .get("https://gitlab.com/api/v4/projects")
-            .header("PRIVATE-TOKEN", token)
-            .query(&[
-                ("membership", "true"),
-                ("simple", "true"),
-                ("per_page", "50"),
-            ]),
+    let projects: Vec<Project> = list(
+        token,
+        "",
+        &[("membership", "true"), ("simple", "true")],
+        "Could not list GitLab projects. Check the token and API access.",
     )
-    .await
-    .map_err(|_| {
-        Error::Invalid("Could not list GitLab projects. Check the token and API access.")
-    })?;
+    .await?;
     Ok(projects
         .into_iter()
+        .filter(|project| {
+            app::number(project.id).is_ok()
+                && !project.path_with_namespace.is_empty()
+                && project.path_with_namespace.len() <= 512
+                && !project.path_with_namespace.chars().any(char::is_control)
+        })
         .map(|project| managed::Resource {
             id: project.id,
             name: project.path_with_namespace,
         })
         .collect())
+}
+
+pub(super) async fn branches(
+    project_id: u64,
+    token: &str,
+    protected_only: bool,
+) -> Result<Vec<Job>> {
+    #[derive(Deserialize)]
+    struct Branch {
+        name: String,
+        protected: bool,
+        commit: Commit,
+    }
+    let path = format!("/{project_id}/repository/branches");
+    let branches: Vec<Branch> = list(
+        token,
+        &path,
+        &[],
+        "Could not list GitLab branches. Check repository access.",
+    )
+    .await?;
+    Ok(branches
+        .into_iter()
+        .filter(|row| {
+            (!protected_only || row.protected) && crate::config::pinned(&row.name, &row.commit.id)
+        })
+        .map(|row| Job {
+            project_id,
+            branch: row.name,
+            commit: row.commit.id,
+        })
+        .collect())
+}
+
+#[derive(Deserialize)]
+struct Commit {
+    id: String,
 }
 
 impl GitLab {
@@ -133,10 +189,6 @@ impl Adapter for GitLab {
     async fn start(&self, request: &Request) -> std::result::Result<Observed, ProviderError> {
         // GitLab queues by ref. Check it before dispatch and verify the actual
         // pipeline SHA again, since the protected branch can move in between.
-        #[derive(Deserialize)]
-        struct Commit {
-            id: String,
-        }
         let mut url = reqwest::Url::parse(&format!("{}/repository/commits", self.project))
             .map_err(|_| ProviderError::Rejected)?;
         url.path_segments_mut()

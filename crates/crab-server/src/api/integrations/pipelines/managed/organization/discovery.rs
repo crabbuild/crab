@@ -6,12 +6,23 @@ use deployments::Account;
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum Step {
-    Start { provider: Provider, secret: String },
-    Select { state: String },
+    Start {
+        provider: Provider,
+        secret: String,
+        organization: Option<String>,
+    },
+    Select {
+        state: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
 enum Scope {
+    GitlabControl(Resource),
+    GitlabMirror(u64),
+    GitlabCommit(u64, String),
+    AzureProject(String, Uuid),
+    AzurePipeline(String, Uuid, Resource),
     Team(String),
     Account(String),
     Organization(String),
@@ -31,142 +42,236 @@ pub(super) async fn setup(
 }
 
 async fn discover(server: &Server, org: Uuid, actor: Uuid, input: Step) -> Result<Value> {
-    let (secret, scope): (String, Scope) = match input {
-        Step::Start { provider, secret } => {
+    match input {
+        Step::Start {
+            provider,
+            secret,
+            organization,
+        } => {
             if !http::valid_token(&secret) {
                 return Err(Error::Invalid("Enter a provider API token"));
             }
-            let account = match provider {
-                Provider::Vercel => Account::VercelTeams,
-                Provider::CloudflarePages => Account::CloudflareAccounts,
-                Provider::Render => Account::Render,
-                Provider::Buildkite => {
-                    let mut items = Vec::new();
-                    for row in buildkite::organizations(&secret).await? {
-                        let label = format!("{} ({})", row.name, row.slug);
-                        let state = issue(
-                            server,
-                            org,
-                            actor,
-                            b"setup-scope",
-                            (&secret, Scope::Organization(row.slug)),
-                        )?;
-                        items.push(json!({"label":label,"state":state}));
-                    }
-                    return Ok(json!({"kind":"organization","items":items}));
-                }
-                _ => return Err(Error::Invalid("Choose a supported setup provider")),
+            let picker = Picker {
+                server,
+                org,
+                actor,
+                secret,
             };
-            return deployments(server, org, actor, &secret, account).await;
+            picker.start(provider, organization).await
         }
-        Step::Select { state } => read(server, org, actor, b"setup-scope", &state)?,
-    };
-    let mut items = Vec::new();
-    let kind = match scope {
-        Scope::Team(team) => {
-            return deployments(server, org, actor, &secret, Account::Vercel(team)).await;
-        }
-        Scope::Account(id) => {
-            return deployments(server, org, actor, &secret, Account::CloudflarePages(id)).await;
-        }
-        Scope::Organization(slug) => {
-            for pipeline in buildkite::pipelines(&slug, &secret).await? {
-                let label = format!("{} ({})", pipeline.name, pipeline.slug);
-                let state = issue(
-                    server,
-                    org,
-                    actor,
-                    b"setup-scope",
-                    (&secret, Scope::Pipeline(slug.clone(), pipeline)),
-                )?;
-                items.push(json!({"label":label,"state":state}));
+        Step::Select { state } => {
+            let (secret, scope) = read(server, org, actor, b"setup-scope", &state)?;
+            Picker {
+                server,
+                org,
+                actor,
+                secret,
             }
-            "pipeline"
+            .select(scope)
+            .await
         }
-        Scope::Pipeline(org_slug, pipeline) => {
-            for (number, job) in buildkite::revisions(&org_slug, &pipeline, &secret).await? {
-                let label = format!("#{number} · {} · {}", job.branch, job.commit);
-                let grant = choice(server, org, actor, &secret, Job::Buildkite(job))?;
-                items.push(json!({"label":label,"name":pipeline.name,"grant":grant}));
-            }
-            "revision"
-        }
-    };
-    Ok(json!({"kind":kind,"items":items}))
+    }
 }
 
-fn choice(server: &Server, org: Uuid, actor: Uuid, secret: &str, job: Job) -> Result<String> {
-    let config = Configuration {
-        job,
-        secret: secret.to_owned(),
-        policies: vec![],
-    };
-    issue(server, org, actor, b"setup-choice", config)
-}
-
-async fn deployments(
-    server: &Server,
+struct Picker<'a> {
+    server: &'a Server,
     org: Uuid,
     actor: Uuid,
-    secret: &str,
-    account: Account,
-) -> Result<Value> {
-    let kind = match account {
-        Account::VercelTeams => "team",
-        Account::CloudflareAccounts => "account",
-        Account::Render => "service",
-        _ => "project",
-    };
-    let mut items = Vec::new();
-    for deployments::Resource { id, name } in account.list(secret).await? {
-        let label = if name == id {
-            name.clone()
-        } else {
-            format!("{name} ({id})")
-        };
-        let next = |scope| -> Result<Value> {
-            let state = issue(server, org, actor, b"setup-scope", (secret, scope))?;
-            Ok(json!({"label":label,"state":state}))
-        };
-        let project = |job: &dyn Fn(String) -> Job| -> Result<Value> {
-            let grant =
-                |environment: &str| choice(server, org, actor, secret, job(environment.into()));
-            Ok(
-                json!({"label":label,"name":name,"grant":grant("preview")?,"production":grant("production")?}),
-            )
-        };
-        let item = match &account {
-            Account::VercelTeams => next(Scope::Team(id))?,
-            Account::CloudflareAccounts => next(Scope::Account(id))?,
-            Account::Render => {
-                let grant = choice(
-                    server,
-                    org,
-                    actor,
-                    secret,
-                    Job::Render(deployments::Render { service_id: id }),
-                )?;
-                json!({"label":label,"name":name,"grant":grant})
-            }
-            Account::Vercel(team) => project(&|environment| {
-                Job::Vercel(deployments::Vercel {
-                    team_id: team.clone(),
-                    project_id: id.clone(),
-                    environment,
-                })
-            })?,
-            Account::CloudflarePages(account) => project(&|environment| {
-                Job::CloudflarePages(deployments::CloudflarePages {
-                    account_id: account.clone(),
-                    project: id.clone(),
-                    environment,
-                })
-            })?,
-            Account::Netlify => return Err(Error::Invalid("Use Netlify authorization")),
-        };
-        items.push(item);
+    secret: String,
+}
+
+impl Picker<'_> {
+    fn next(&self, label: String, scope: Scope) -> Result<Value> {
+        let state = issue(
+            self.server,
+            self.org,
+            self.actor,
+            b"setup-scope",
+            (&self.secret, scope),
+        )?;
+        Ok(json!({"label":label,"state":state}))
     }
-    Ok(json!({"kind":kind,"items":items}))
+
+    fn grant(&self, job: Job) -> Result<String> {
+        let config = Configuration {
+            job,
+            secret: self.secret.clone(),
+            policies: vec![],
+        };
+        issue(self.server, self.org, self.actor, b"setup-choice", config)
+    }
+
+    fn target(&self, label: String, name: &str, job: Job) -> Result<Value> {
+        Ok(json!({"label":label,"name":name,"grant":self.grant(job)?}))
+    }
+
+    async fn start(&self, provider: Provider, organization: Option<String>) -> Result<Value> {
+        if organization.is_some() && provider != Provider::AzurePipelines {
+            return Err(Error::Invalid(
+                "Only Azure Pipelines accepts an organization name",
+            ));
+        }
+        let mut items = Vec::new();
+        let kind = match provider {
+            Provider::Vercel => return self.deployments(Account::VercelTeams).await,
+            Provider::CloudflarePages => {
+                return self.deployments(Account::CloudflareAccounts).await;
+            }
+            Provider::Render => return self.deployments(Account::Render).await,
+            Provider::Buildkite => {
+                for row in buildkite::organizations(&self.secret).await? {
+                    let label = format!("{} ({})", row.name, row.slug);
+                    items.push(self.next(label, Scope::Organization(row.slug))?);
+                }
+                "organization"
+            }
+            Provider::Gitlab | Provider::GitlabStatus => {
+                for project in gitlab::resources(&self.secret).await? {
+                    let label = format!("{} (#{})", project.name, project.id);
+                    let scope = if provider == Provider::Gitlab {
+                        Scope::GitlabControl(project)
+                    } else {
+                        Scope::GitlabMirror(project.id)
+                    };
+                    items.push(self.next(label, scope)?);
+                }
+                "project"
+            }
+            Provider::AzurePipelines => {
+                let organization = organization
+                    .ok_or(Error::Invalid("Enter an Azure DevOps organization name"))?;
+                for project in azure::projects(&organization, &self.secret).await? {
+                    items.push(self.next(
+                        project.name,
+                        Scope::AzureProject(organization.clone(), project.id),
+                    )?);
+                }
+                "project"
+            }
+            _ => return Err(Error::Invalid("Choose a supported setup provider")),
+        };
+        Ok(json!({"kind":kind,"items":items}))
+    }
+
+    async fn select(&self, scope: Scope) -> Result<Value> {
+        let mut items = Vec::new();
+        let kind = match scope {
+            Scope::Team(team) => return self.deployments(Account::Vercel(team)).await,
+            Scope::Account(id) => return self.deployments(Account::CloudflarePages(id)).await,
+            Scope::GitlabControl(project) => {
+                for job in gitlab::branches(project.id, &self.secret, true).await? {
+                    let label = format!("{} · {}", job.branch, job.commit);
+                    items.push(self.target(label, &project.name, Job::Gitlab(job))?);
+                }
+                "control_branch"
+            }
+            Scope::GitlabMirror(id) => {
+                for job in gitlab::branches(id, &self.secret, false).await? {
+                    let label = format!("{} · {}", job.branch, job.commit);
+                    items.push(self.next(label, Scope::GitlabCommit(id, job.commit))?);
+                }
+                "sample_branch"
+            }
+            Scope::GitlabCommit(project_id, sha) => {
+                // The sample identifies the publisher. Runs must read their own target SHA.
+                let mirror = results::Mirror::Gitlab(project_id);
+                for row in results::resources(mirror, &sha, &self.secret).await? {
+                    let label = format!("{} (author #{})", row.name, row.id);
+                    let job = results::GitlabStatus {
+                        project_id,
+                        author_id: row.id,
+                        status_name: row.name.clone(),
+                    };
+                    items.push(self.target(label, &row.name, Job::GitlabStatus(job))?);
+                }
+                "status"
+            }
+            Scope::AzureProject(org, project) => {
+                for pipeline in azure::resources(&org, &project.to_string(), &self.secret).await? {
+                    let label = format!("{} (#{})", pipeline.name, pipeline.id);
+                    items.push(
+                        self.next(label, Scope::AzurePipeline(org.clone(), project, pipeline))?,
+                    );
+                }
+                "pipeline"
+            }
+            Scope::AzurePipeline(org, project, pipeline) => {
+                for (number, job) in
+                    azure::revisions(&org, project, pipeline.id, &self.secret).await?
+                {
+                    let label = format!("#{number} · {} · {}", job.branch, job.commit);
+                    items.push(self.target(label, &pipeline.name, Job::AzurePipelines(job))?);
+                }
+                "revision"
+            }
+            Scope::Organization(slug) => {
+                for pipeline in buildkite::pipelines(&slug, &self.secret).await? {
+                    let label = format!("{} ({})", pipeline.name, pipeline.slug);
+                    items.push(self.next(label, Scope::Pipeline(slug.clone(), pipeline))?);
+                }
+                "pipeline"
+            }
+            Scope::Pipeline(org_slug, pipeline) => {
+                for (number, job) in
+                    buildkite::revisions(&org_slug, &pipeline, &self.secret).await?
+                {
+                    let label = format!("#{number} · {} · {}", job.branch, job.commit);
+                    items.push(self.target(label, &pipeline.name, Job::Buildkite(job))?);
+                }
+                "revision"
+            }
+        };
+        Ok(json!({"kind":kind,"items":items}))
+    }
+
+    async fn deployments(&self, account: Account) -> Result<Value> {
+        let kind = match account {
+            Account::VercelTeams => "team",
+            Account::CloudflareAccounts => "account",
+            Account::Render => "service",
+            _ => "project",
+        };
+        let mut items = Vec::new();
+        for deployments::Resource { id, name } in account.list(&self.secret).await? {
+            let label = if name == id {
+                name.clone()
+            } else {
+                format!("{name} ({id})")
+            };
+            let project = |job: &dyn Fn(String) -> Job| -> Result<Value> {
+                let grant = |environment: &str| self.grant(job(environment.into()));
+                Ok(
+                    json!({"label":label,"name":name,"grant":grant("preview")?,"production":grant("production")?}),
+                )
+            };
+            let item = match &account {
+                Account::VercelTeams => self.next(label, Scope::Team(id))?,
+                Account::CloudflareAccounts => self.next(label, Scope::Account(id))?,
+                Account::Render => self.target(
+                    label,
+                    &name,
+                    Job::Render(deployments::Render { service_id: id }),
+                )?,
+                Account::Vercel(team) => project(&|environment| {
+                    Job::Vercel(deployments::Vercel {
+                        team_id: team.clone(),
+                        project_id: id.clone(),
+                        environment,
+                    })
+                })?,
+                Account::CloudflarePages(account) => project(&|environment| {
+                    Job::CloudflarePages(deployments::CloudflarePages {
+                        account_id: account.clone(),
+                        project: id.clone(),
+                        environment,
+                    })
+                })?,
+                Account::Netlify => return Err(Error::Invalid("Use Netlify authorization")),
+            };
+            items.push(item);
+        }
+        Ok(json!({"kind":kind,"items":items}))
+    }
 }
 
 #[cfg(test)]
@@ -181,9 +286,58 @@ async fn guided_selection_binds_provider_targets_to_the_owner_and_saves_only_fin
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let pipeline = Uuid::now_v7();
+    let project = Uuid::now_v7();
     let handler = move |headers: HeaderMap, uri: axum::http::Uri| async move {
-        assert_eq!(headers["authorization"], "Bearer fixture-token");
+        if uri.path().starts_with("/gitlab.com/") {
+            assert_eq!(headers["private-token"], "fixture-token");
+        } else if uri.path().starts_with("/dev.azure.com/") {
+            assert_eq!(
+                headers["authorization"],
+                format!("Basic {}", STANDARD.encode(":fixture-token"))
+            );
+        } else {
+            assert_eq!(headers["authorization"], "Bearer fixture-token");
+        }
         Json(match uri.path() {
+            "/gitlab.com/api/v4/projects" => {
+                assert_eq!(uri.query(), Some("membership=true&simple=true&per_page=50"));
+                json!([{"id":17,"path_with_namespace":"group/ci","description":"private"}])
+            }
+            "/gitlab.com/api/v4/projects/17/repository/branches" => json!([
+                {"name":"main","protected":true,"commit":{"id":"a".repeat(40),"message":"private"}},
+                {"name":"invalid","protected":true,"commit":{"id":"HEAD"}},
+                {"name":"feature","protected":false,"commit":{"id":"b".repeat(40)}}
+            ]),
+            path if path
+                == format!(
+                    "/gitlab.com/api/v4/projects/17/repository/commits/{}/statuses",
+                    "a".repeat(40)
+                ) =>
+            {
+                let status = |sha: char| json!({"id":19,"name":"lint","author":{"id":42,"email":"private"},"sha":sha.to_string().repeat(40),"status":"success"});
+                json!([status('a'), status('a'), status('b')])
+            }
+            "/dev.azure.com/team/_apis/projects" => {
+                json!({"value":[{"name":"Product Team","id":project,"description":"private"}]})
+            }
+            path if path == format!("/dev.azure.com/team/{project}/_apis/pipelines") => {
+                json!({"value":[{"name":"Build","id":21},{"name":"Invalid","id":0}]})
+            }
+            path if path == format!("/dev.azure.com/team/{project}/_apis/build/builds") => {
+                assert!(
+                    uri.query()
+                        .unwrap()
+                        .contains("definitions=21&statusFilter=completed&resultFilter=succeeded")
+                );
+                let build = |id, definition, branch, result| json!({"id":5,"definition":{"id":definition},"project":{"id":id,"name":"Product Team"},"sourceBranch":branch,"sourceVersion":"c".repeat(40),"status":"completed","result":result});
+                json!({"value":[
+                    build(project,21,"refs/heads/main","succeeded"),
+                    build(project,22,"refs/heads/main","succeeded"),
+                    build(Uuid::now_v7(),21,"refs/heads/main","succeeded"),
+                    build(project,21,"refs/pull/1/merge","succeeded"),
+                    build(project,21,"refs/heads/main","failed")
+                ]})
+            }
             "/api.vercel.com/v2/teams" => {
                 json!({"teams":[{"id":"team_ci","name":"Team","billing":"private"},{"id":"invalid","name":"Other"}]})
             }
@@ -231,6 +385,21 @@ async fn guided_selection_binds_provider_targets_to_the_owner_and_saves_only_fin
     });
     let cases = [
         (
+            Provider::Gitlab,
+            "project control_branch",
+            json!({"provider":"gitlab","project_id":17,"branch":"main","commit":"a".repeat(40)}),
+        ),
+        (
+            Provider::GitlabStatus,
+            "project sample_branch status",
+            json!({"provider":"gitlab_status","project_id":17,"author_id":42,"status_name":"lint"}),
+        ),
+        (
+            Provider::AzurePipelines,
+            "project pipeline revision",
+            json!({"provider":"azure_pipelines","organization":"team","project":project,"pipeline_id":21,"branch":"main","commit":"c".repeat(40)}),
+        ),
+        (
             Provider::Vercel,
             "team project",
             json!({"provider":"vercel","team_id":"team_ci","project_id":"prj_docs","environment":"production"}),
@@ -251,6 +420,7 @@ async fn guided_selection_binds_provider_targets_to_the_owner_and_saves_only_fin
             json!({"provider":"buildkite","organization":"team","pipeline":"ci","pipeline_id":pipeline,"branch":"main","commit":"c".repeat(40)}),
         ),
     ];
+    let cases_len = cases.len();
     let verify = async {
         for (provider, kinds, expected) in cases {
             let mut page = discover(
@@ -259,6 +429,7 @@ async fn guided_selection_binds_provider_targets_to_the_owner_and_saves_only_fin
                 alice,
                 Step::Start {
                     provider,
+                    organization: (provider == Provider::AzurePipelines).then(|| "team".into()),
                     secret: "fixture-token".into(),
                 },
             )
@@ -270,7 +441,10 @@ async fn guided_selection_binds_provider_targets_to_the_owner_and_saves_only_fin
                     !page.to_string().contains("private")
                         && !page.to_string().contains("fixture-token")
                 );
-                assert_eq!(page["items"].as_array().unwrap().len(), 1);
+                assert_eq!(
+                    page["items"].as_array().unwrap().len(),
+                    if kind == "sample_branch" { 2 } else { 1 }
+                );
                 let item = &page["items"][0];
                 if let Some(state) = item["state"].as_str() {
                     let step = || Step::Select {
@@ -307,13 +481,16 @@ async fn guided_selection_binds_provider_targets_to_the_owner_and_saves_only_fin
                 let saved: Value = response.json().await.unwrap();
                 assert_eq!(
                     saved["ci_token"].is_string(),
-                    provider == Provider::Buildkite
+                    matches!(
+                        provider,
+                        Provider::Buildkite | Provider::Gitlab | Provider::AzurePipelines
+                    )
                 );
             }
         }
     };
     deployments::tests::FIXTURE.scope(origin, verify).await;
-    assert_eq!(entries(&h.server, org).await.unwrap().len(), 4);
+    assert_eq!(entries(&h.server, org).await.unwrap().len(), cases_len);
     task.abort();
     h.close().await;
 }
