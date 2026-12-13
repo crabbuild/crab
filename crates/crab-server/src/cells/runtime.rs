@@ -16,8 +16,8 @@ use cellar::{
 use tokio::net::TcpListener;
 
 use super::{
-    CellClient, Error, Result, application, catalog, directory, organization, package_registry,
-    package_registry_catalog, repository, tenant, xet_index,
+    CellClient, Error, Result, actions, application, catalog, directory, organization,
+    package_registry, package_registry_catalog, repository, tenant, xet_index,
 };
 use crate::{CellDurabilityMode, Config};
 
@@ -321,6 +321,21 @@ pub(crate) async fn start_with_buckets(
     })
 }
 
+pub(super) const CELL_BINDINGS: &[(&str, &str)] = &[
+    (repository::NAMESPACE, repository::CLASS),
+    (actions::NAMESPACE, actions::CLASS),
+    (directory::NAMESPACE, directory::CLASS),
+    (organization::NAMESPACE, organization::CLASS),
+    (tenant::NAMESPACE, tenant::CLASS),
+    (catalog::NAMESPACE, catalog::CLASS),
+    (xet_index::NAMESPACE, xet_index::CLASS),
+    (
+        package_registry_catalog::NAMESPACE,
+        package_registry_catalog::CLASS,
+    ),
+    (package_registry::NAMESPACE, package_registry::CLASS),
+];
+
 fn graph() -> DeploymentGraph {
     DeploymentGraph::single(LoadedDeployment {
         event_streams: Vec::new(),
@@ -332,32 +347,14 @@ fn graph() -> DeploymentGraph {
             stream_bindings: Vec::new(),
             src: String::new(),
             script_name: application::SCRIPT.into(),
-            do_classes: vec![
-                repository::CLASS.into(),
-                directory::CLASS.into(),
-                organization::CLASS.into(),
-                tenant::CLASS.into(),
-                catalog::CLASS.into(),
-                xet_index::CLASS.into(),
-                package_registry_catalog::CLASS.into(),
-                package_registry::CLASS.into(),
-            ],
-            bindings: vec![
-                (repository::NAMESPACE.into(), repository::CLASS.into()),
-                (directory::NAMESPACE.into(), directory::CLASS.into()),
-                (organization::NAMESPACE.into(), organization::CLASS.into()),
-                (tenant::NAMESPACE.into(), tenant::CLASS.into()),
-                (catalog::NAMESPACE.into(), catalog::CLASS.into()),
-                (xet_index::NAMESPACE.into(), xet_index::CLASS.into()),
-                (
-                    package_registry_catalog::NAMESPACE.into(),
-                    package_registry_catalog::CLASS.into(),
-                ),
-                (
-                    package_registry::NAMESPACE.into(),
-                    package_registry::CLASS.into(),
-                ),
-            ],
+            do_classes: CELL_BINDINGS
+                .iter()
+                .map(|&(_, class)| class.into())
+                .collect(),
+            bindings: CELL_BINDINGS
+                .iter()
+                .map(|&(namespace, class)| (namespace.into(), class.into()))
+                .collect(),
             sql_bindings: Vec::new(),
             kv_bindings: Vec::new(),
             blob_bindings: Vec::new(),

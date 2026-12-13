@@ -1,4 +1,5 @@
 use super::*;
+use crate::cells::repository::schedule;
 
 const PENDING: &str = "collaboration/v1/issue-transfers/pending/";
 const WAKE: &str = "collaboration/v1/issue-transfers/wake/";
@@ -33,8 +34,8 @@ fn next(context: &Transaction<'_>) -> Result<Option<(i64, Work)>> {
     Ok(rows.into_iter().next().map(|(_, wake)| wake))
 }
 
-fn schedule(context: &Transaction<'_>) -> Result<()> {
-    context.set_alarm(next(context)?.map(|(at, _)| at))
+pub(in crate::cells) fn deadline(context: &Transaction<'_>) -> Result<Option<i64>> {
+    Ok(next(context)?.map(|(at, _)| at))
 }
 
 pub(super) fn arm(context: &Transaction<'_>, work: Work, delay: i64) -> Result<()> {
@@ -62,11 +63,11 @@ pub(super) fn finish(context: &Transaction<'_>, work: Work) -> Result<()> {
 
 pub(super) fn due(context: &Transaction<'_>) -> Result<Option<Work>> {
     let Some((at, work)) = next(context)? else {
-        context.set_alarm(None)?;
+        schedule(context)?;
         return Ok(None);
     };
     if at > context.now_ms() {
-        context.set_alarm(Some(at))?;
+        schedule(context)?;
         return Ok(None);
     }
     if context.document::<i64>(&format!("{PENDING}{}", work.key()))? != Some(at) {

@@ -30,15 +30,7 @@ fn lose_responses(remaining: Arc<AtomicUsize>) -> Arc<dyn cellar::sdk::Applicati
             Ok(output)
         })
     });
-    for class in [
-        repository::CLASS,
-        directory::CLASS,
-        organization::CLASS,
-        catalog::CLASS,
-        xet_index::CLASS,
-        package_registry_catalog::CLASS,
-        package_registry::CLASS,
-    ] {
+    for &(_, class) in runtime::CELL_BINDINGS {
         let cells = cells.clone();
         registry = registry
             .cell(class, move |context, identity| {
@@ -283,4 +275,134 @@ async fn cloned_clients_share_native_admission_closure() {
         Err(Error::Unavailable)
     ));
     stop(started.node).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn action_submission_recovers_the_same_queued_attempt_after_lost_replies_and_restart() {
+    use crate::cells::actions::Inspect;
+    use crate::cells::repository::actions::{Admit, Binding, Decision, Intent, Lookup, Submission};
+    let local = tempfile::tempdir().unwrap();
+    let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = public.local_addr().unwrap();
+    let remaining = Arc::new(AtomicUsize::new(0));
+    let node = runtime::test_node_with_application(
+        local.path(),
+        address,
+        lose_responses(remaining.clone()),
+    )
+    .await;
+    let repository = Uuid::now_v7();
+    node.client.initialize(repository).await.unwrap();
+    let binding = Binding {
+        actor: directory::IdentityKey {
+            issuer: "urn:crab:test".into(),
+            subject: "alice".into(),
+        },
+        repository,
+        owner_epoch: 1,
+        submission: Uuid::now_v7(),
+        fingerprint: "a".repeat(64),
+    };
+    let source =
+        "on: workflow_dispatch\njobs: {build: {runs-on: ubuntu-latest, steps: [{run: echo hi}]}}";
+    let intent = || Intent {
+        binding: binding.clone(),
+        generation: 1,
+        paths: [".github/workflows/ci.yml".into()].into(),
+        reference: "refs/heads/main".into(),
+        path: ".github/workflows/ci.yml".into(),
+        commit: "a".repeat(40),
+        plan: crate::actions::plan::fixture(source).unwrap(),
+    };
+    remaining.store(2, Ordering::SeqCst);
+    assert!(matches!(
+        node.client
+            .command::<Admit>(repository, identity(), intent())
+            .await,
+        Err(Error::Pending { .. })
+    ));
+    let Some(Decision::Accepted(run)) = node
+        .client
+        .query::<Submission>(repository, None, binding.clone())
+        .await
+        .unwrap()
+        .output
+    else {
+        panic!("missing submission")
+    };
+    stop(node.node).await;
+    let restored = runtime::test_node(local.path(), address).await;
+    let Decision::Accepted(replayed) = restored
+        .client
+        .command::<Admit>(repository, identity(), intent())
+        .await
+        .unwrap()
+        .output
+    else {
+        panic!("missing replay")
+    };
+    assert_eq!(replayed, run);
+    let mut altered = intent();
+    altered.binding.actor.subject = "another".into();
+    assert!(matches!(
+        restored
+            .client
+            .command::<Admit>(repository, identity(), altered)
+            .await
+            .unwrap()
+            .output,
+        Decision::Conflict
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        loop {
+            let row = restored
+                .client
+                .query::<Lookup>(repository, None, run.key.run)
+                .await
+                .unwrap()
+                .output
+                .unwrap();
+            if !row.pending {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let view = restored
+        .client
+        .query::<Inspect>(Address::ActionRun(run.key), None, run.clone())
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(view.jobs[0].state, "queued");
+    // Wait for the Repository's terminal receipt, which commits with the
+    // quota release. Observing a timeout on the run alone would miss lost delivery.
+    tokio::time::timeout(std::time::Duration::from_secs(75), async {
+        loop {
+            let row = restored
+                .client
+                .query::<Lookup>(repository, None, run.key.run)
+                .await
+                .unwrap()
+                .output
+                .unwrap();
+            if row.finished {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let expired = restored
+        .client
+        .query::<Inspect>(Address::ActionRun(run.key), None, run)
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(expired.status, "timed_out");
+    assert_eq!(expired.jobs[0].state, "timed_out");
+    stop(restored.node).await;
 }

@@ -54,6 +54,7 @@ The compiled application binds these Cell classes:
 | Binding | Cell | Owns |
 |---|---|---|
 | `REPOSITORIES` | One native `Repository` Cell per catalog UUID | Repository collaboration records |
+| `ACTION_RUNS` | One native `ActionRun` per repository UUID, run UUID and attempt | Frozen manual plan, initial job states and queued timeout delivery |
 | `DIRECTORY` | One shared native `Directory` Cell | Private qualified account keys and chosen public actor profiles |
 | `ORGANIZATIONS` | Independent native `Organization` Cells | Explicit membership, invitation and team authority |
 | `CATALOG_PARTITIONS` | Name, UUID, prefix, decision, and audit partitions | Repository placement, lifecycle, grants and audit state |
@@ -61,6 +62,19 @@ The compiled application binds these Cell classes:
 
 Repository grants remain in the catalog. Team grants resolve against current
 Organization membership.
+
+The Repository stores each manual Actions submission and its pending
+delivery together. The single Repository alarm selects the earlier of the
+next issue-transfer and Actions deadlines. Each delivery writes a retry
+before contacting another Cell. An identical start can recover a lost
+reply without replacing the original plan or resetting its deadlines.
+The receiving ActionRun initializes its own schema only on a start command.
+On queue expiry it records the timeout and retries releasing the Repository
+queue slot until acknowledged. No execution class is registered.
+
+Prepare existing repositories through the private
+[`actions-state` route](docs/checks.md#queue-a-manual-run-for-planning).
+Deploy the class and namespace together on all peers before dispatch.
 
 `cells/schema.sql` owns the canonical repository domain tables.
 `cells/repository/search/index/schema.sql` owns the derived discussion index.

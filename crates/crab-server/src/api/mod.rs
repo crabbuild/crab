@@ -657,6 +657,20 @@ pub(crate) fn routes(server: Arc<Server>) -> axum::Router<Arc<Server>> {
         .merge(pulls::routes(Arc::clone(&server)))
         .merge(statuses::routes(Arc::clone(&server)))
         .route(
+            "/api/repos/{owner}/{name}/actions/workflows/{workflow}/plan",
+            axum::routing::post(actions::preview)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/actions/workflows/{workflow}/dispatch",
+            axum::routing::post(actions::dispatch)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/actions/runs/{run}",
+            axum::routing::get(actions::run),
+        )
+        .route(
             "/api/repos/{owner}/{name}/actions/workflows",
             axum::routing::get(actions::workflows),
         )

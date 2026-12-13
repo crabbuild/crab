@@ -22,6 +22,7 @@ pub(in crate::cells) fn initialize(
         labels::initialize(context)?;
         deploy_tokens::initialize(context)?;
         file_commands::initialize(context)?;
+        actions::initialize(context)?;
         releases::asset_state::initialize(context)?;
         projection::preparation::initialize(context)?;
         super::issues::lifecycle::initialize(context)?;
@@ -67,6 +68,9 @@ pub(in crate::cells) fn initialize(
             | (projects::preparation::Prepare::ID, true)
             | (projection::preparation::GetState::ID, false)
             | (projection::preparation::Prepare::ID, true)
+            | (actions::GetState::ID, false)
+            | (actions::Prepare::ID, true)
+            | (actions::Finish::ID, true)
             | (file_commands::GetState::ID, false)
             | (file_commands::Get::ID, false)
             | (file_commands::Prepare::ID, true)

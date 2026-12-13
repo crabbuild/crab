@@ -1,10 +1,10 @@
 # Crab Actions: Cellar sandbox runner design and implementation plan
 
-Status: Phase 0 in progress. A Linux Cellar child ran the unchanged Node
+Status: Phases 0 and 1 in progress. A Linux Cellar child ran the unchanged Node
 workflow with local checkout and setup-node actions under `runsc`.
 [Cellar 0.2.2](https://github.com/crabbuild/cellar/releases/tag/v0.2.2) includes
 the [late helper fix](https://github.com/crabbuild/cellar/pull/395). The server
-exposes read-only workflow discovery. Production execution remains disabled.
+exposes discovery, event previews and manual planning. Production execution remains disabled.
 
 The original design used `origin/crab-v2` at `395a4487745`. The 0.2.2
 qualification uses `origin/main` at `ec94a4feb8a` plus the local Actions changes.
@@ -50,7 +50,8 @@ registry or local mirror.
 Cellar allocates, fences and retires sandboxes. Crab owns workflow interpretation,
 admission, credentials, check provenance, retention and the browser experience.
 Keep one native execution path. No job receives an operator credential, host
-mount, Docker socket or privileged access. This document proposes changes only.
+mount, Docker socket or privileged access. Section 9 distinguishes implemented
+planning and qualification from proposed execution behavior.
 
 ## 2. Evidence and existing owner boundaries
 
@@ -1809,10 +1810,33 @@ released SDK with concurrent collectors before enabling execution.
 **Dependencies:** Phase 0's interface decisions. **Owners:** `actions/`,
 Repository actions, ActionRun, Cell address/application registration.
 
-The [read-only listing](../../../crates/crab-server/docs/checks.md#inspect-native-workflow-sources)
-uses the authorized default branch snapshot and enforces source budgets.
-It exposes the commit, paths, object IDs and source diagnostics. It has no
-workflow identity registry, compatibility decision or dispatch authority yet.
+The [planning API](../../../crates/crab-server/docs/checks.md#inspect-native-workflow-sources)
+can proceed independently of the execution driver. Discovery and event
+preview read an authorized default-branch snapshot. Manual admission binds
+the submission to the actor, repository, ownership epoch, filename, inputs,
+branch selection and expected commit. Each new admission reconciles the
+default branch's complete path set against the last admitted Git generation.
+Older generations cannot overwrite newer ones. A path absent from a capture
+loses its UUID, and a transfer resets all workflow identities. The Repository
+stores a retryable start alongside the queue slot. The ActionRun owns the job
+rows and queue expiry. These records grant no execution or check-publication
+authority.
+
+The planning subset covers typed manual inputs, branch and path previews,
+dependency ordering, static matrix expansion, selected planning expressions
+and local reusable jobs. Plans retain exact source text and the qualification
+catalog pins. Until verified external plan storage is available, refuse
+encoded plans over 96 KiB to stay within the 128 KiB Cell document limit.
+This is more restrictive than the proposed 256 KiB product budget.
+
+Remaining work includes observing changes between manual captures, full
+expression and concurrency behavior, trusted release catalog and image
+selection, execution leases and running-job permits. A deletion and re-add
+between captures is invisible to the registry. The unsigned planning catalog
+cannot authorize execution. Automatic capture and check selection remain
+Phase 4 work.
+
+The full phase requires the following capabilities.
 
 - Implement automatic discovery, section 4 parsing, event filters, expression
   phases, matrix and local workflow expansion. Verify the catalog and freeze
@@ -1828,6 +1852,38 @@ workflow identity registry, compatibility decision or dispatch authority yet.
 lost response/restart, expose its queued jobs, and refuse altered duplicate
 payloads, unsupported YAML and stale authority. Existing issue-transfer recovery
 still completes while Actions work is due.
+
+#### Manual admission evidence
+
+On the admission branch based on `6b6fca8d1a1`, 19 focused server tests
+passed with the published Cellar 0.2.2 SDK. This covers the manual admission
+exit scenario, with a bounded planning subset and execution disabled.
+
+- The [HTTP tests](../../../crates/crab-server/src/api/actions/tests.rs)
+  pushed real Git commits, previewed an unchanged Node workflow and
+  dispatched a workflow with two matrix legs and a local dependent job.
+  The original submission replayed after a branch move. A stale new
+  submission, changed duplicate, invalid choice and replay following a
+  write downgrade were refused.
+- The [native test](../../../crates/crab-server/src/cells/native_tests.rs)
+  dropped both replies after the durable mutation, restarted the node and
+  recovered the same queued attempt. A different actor could not reuse it.
+  With a 45-second test deadline the job timed out and the Repository
+  recorded the terminal receipt in the transaction releasing its slot.
+  The production queue deadline remains one hour.
+- The [issue-transfer test](../../../crates/crab-server/src/cells/repository/issues/transfer/tests.rs)
+  verified publication and Actions delivery during the same restart.
+  Planner tests rejected duplicate YAML keys, aliases, dependency and call
+  cycles, oversized matrices and unsupported runners. Registry tests covered
+  removal, re-addition, transfer and stale generations.
+
+Run the focused suite from a checkout with the UI built and the worktree's
+Cargo target directory set.
+
+```sh
+cargo nextest run --locked -p crab-server --lib -j 2 -E \
+  'test(actions::plan::) | test(only_continuously_present_paths) | test(api::actions::tests::) | test(issue_transfer_alarm_publishes) | test(cells::native_tests::) | test(api::integrations::pipelines::github::tests::) | test(buildkite_runs_the_crab_head_and_reports_an_advisory_review)'
+```
 
 ### Phase 2 — one isolated job through the selected engine
 
