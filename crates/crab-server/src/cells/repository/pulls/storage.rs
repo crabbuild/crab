@@ -263,6 +263,7 @@ pub(super) fn pull_child_digest(
     }
     hasher.finalize()
 }
+
 pub(super) fn next_version(value: u64) -> crate::cells::Result<u64> {
     value
         .checked_add(1)
@@ -271,6 +272,7 @@ pub(super) fn next_version(value: u64) -> crate::cells::Result<u64> {
             "repository pull version is exhausted",
         ))
 }
+
 pub(super) fn encode_record<T: StoredRecord>(value: &T) -> crate::cells::Result<Vec<u8>> {
     let mut encoder = RecordEncoder::new(128 * 1024)
         .map_err(|_| crate::cells::Error::Invalid("repository pull value is too large"))?;
@@ -279,6 +281,7 @@ pub(super) fn encode_record<T: StoredRecord>(value: &T) -> crate::cells::Result<
         .map_err(|_| crate::cells::Error::Invalid("repository pull value is too large"))?;
     Ok(encoder.finish())
 }
+
 pub(super) fn decode_record<T: StoredRecord>(bytes: &[u8]) -> crate::cells::Result<T> {
     let mut decoder = RecordDecoder::new(bytes, 128 * 1024)
         .map_err(|_| crate::cells::Error::Invalid("repository pull value is invalid"))?;
@@ -301,6 +304,7 @@ pub(super) fn load_comment(
         .map(|row| comment_from_row(row))
         .transpose()
 }
+
 pub(super) fn load_comment_query(
     context: &Transaction<'_>,
     key: PullChildKey,
@@ -314,6 +318,7 @@ pub(super) fn load_comment_query(
         .map(|row| comment_from_row(row))
         .transpose()
 }
+
 pub(super) fn comment_from_row(row: &[SqlValue]) -> crate::cells::Result<PullCommentRecord> {
     Ok(PullCommentRecord {
         pull: result_u64_from_row(row, 0)?,
@@ -325,6 +330,7 @@ pub(super) fn comment_from_row(row: &[SqlValue]) -> crate::cells::Result<PullCom
         updated_at_ms: result_u64_from_row(row, 8)?,
     })
 }
+
 pub(super) fn load_review(
     context: &Transaction<'_>,
     key: PullChildKey,
@@ -336,6 +342,7 @@ pub(super) fn load_review(
         .map(|row| review_from_row(row))
         .transpose()
 }
+
 pub(super) fn load_review_query(
     context: &Transaction<'_>,
     key: PullChildKey,
@@ -349,6 +356,7 @@ pub(super) fn load_review_query(
         .map(|row| review_from_row(row))
         .transpose()
 }
+
 pub(super) fn review_from_row(row: &[SqlValue]) -> crate::cells::Result<PullReviewRecord> {
     Ok(PullReviewRecord {
         pull: result_u64_from_row(row, 0)?,
@@ -362,6 +370,7 @@ pub(super) fn review_from_row(row: &[SqlValue]) -> crate::cells::Result<PullRevi
         updated_at_ms: result_u64_from_row(row, 10)?,
     })
 }
+
 pub(super) fn list_child_rows(
     context: &Transaction<'_>,
     table: &str,
@@ -386,6 +395,7 @@ pub(super) fn list_child_rows(
     })?;
     Ok(result[0].rows.clone())
 }
+
 pub(super) fn bounded_child_page<T: Serialize>(
     items: Vec<T>,
     requested: u8,

@@ -34,6 +34,7 @@ use crate::{
 };
 
 #[cfg(test)]
+#[path = "move_issue_reactions_tests.rs"]
 mod reactions_tests;
 
 #[derive(Default, Deserialize)]

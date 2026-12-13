@@ -251,7 +251,7 @@ push can acknowledge a fully readable generation.
 | --- | --- |
 | Renewed owner election and GC admission release after error/cancellation | [Generation tests](tests/generation.rs) |
 | Atomic batches, namespace conflicts, holder-safe cleanup, failed compaction and retry | [Journal tests](tests/journal.rs) |
-| Capsule initialization, publication and recovery | [Capsule protocol tests](src/capsule_protocol.rs) |
+| Capsule initialization, publication and recovery | [Capsule protocol tests](src/capsule_protocol/mod.rs) |
 | Original error retained when cleanup also fails | [Error precedence test](src/lib.rs) |
 
 Run these focused tests from the repository root. Replace `crab-write-dev` with

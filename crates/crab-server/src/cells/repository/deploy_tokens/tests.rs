@@ -7,11 +7,13 @@ use cellar::sdk::ShutdownMode;
 use serde_json::json;
 
 pub(crate) struct Seed;
+
 impl Mutation for Seed {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 59020;
     type Input = serde_json::Value;
     type Output = ();
+
     fn execute(
         context: &mut Transaction<'_>,
         value: Self::Input,
@@ -20,6 +22,7 @@ impl Mutation for Seed {
         Ok(MutationResult::Success(()))
     }
 }
+
 fn create(version: u64, id: Uuid) -> Input {
     Input {
         expected_version: version,
@@ -39,6 +42,7 @@ fn create(version: u64, id: Uuid) -> Input {
         },
     }
 }
+
 async fn write<M: Mutation>(
     cells: &CellClient,
     target: impl Into<Address>,
@@ -51,6 +55,7 @@ async fn write<M: Mutation>(
     )
     .unwrap()
 }
+
 async fn pending(cells: &CellClient, repository: Uuid) -> Option<audit::Pending> {
     cells
         .query::<PendingAudit>(repository, None, ())
@@ -58,6 +63,7 @@ async fn pending(cells: &CellClient, repository: Uuid) -> Option<audit::Pending>
         .unwrap()
         .output
 }
+
 async fn close(node: runtime::RunningCells) {
     runtime::finish_shutdown(node.node.shutdown(ShutdownMode::Preserve).await.unwrap()).unwrap();
 }

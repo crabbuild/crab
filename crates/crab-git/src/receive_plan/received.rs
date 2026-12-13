@@ -41,7 +41,9 @@ impl ReceivedObject {
 
 mod private {
     pub trait Sealed {}
+
     impl Sealed for crate::incoming_pack::IncomingPack {}
+
     impl Sealed for super::VerifiedObjects {}
 }
 

@@ -165,6 +165,7 @@ pub(crate) enum Outcome {
 }
 
 pub(crate) struct Undo;
+
 impl Mutation for Undo {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 317;

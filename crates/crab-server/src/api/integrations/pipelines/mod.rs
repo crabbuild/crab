@@ -41,13 +41,18 @@ const MAX_UNCONFIRMED: u8 = 6;
 #[async_trait::async_trait]
 trait Adapter: Send + Sync {
     fn provider(&self) -> Provider;
+
     /// Operator-facing pipeline name.
     fn label(&self) -> String;
+
     /// Fingerprint of the settings that a connection was authorized for.
     fn revision(&self) -> [u8; 32];
+
     async fn start(&self, request: &Request) -> std::result::Result<Observed, ProviderError>;
+
     /// Finds the build started for a dispatch whose reply was lost.
     async fn find(&self, dispatch: Uuid) -> std::result::Result<Option<Observed>, ProviderError>;
+
     async fn read(
         &self,
         dispatch: Uuid,

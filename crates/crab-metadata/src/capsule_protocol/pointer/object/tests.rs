@@ -5,8 +5,10 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct Observations(Mutex<Vec<StorageObservation>>);
+
 impl StorageObserver for Observations {
     fn started(&self, _: crab_storage::StorageOperation) {}
+
     fn finished(&self, observation: StorageObservation) {
         self.0.lock().unwrap().push(observation);
     }

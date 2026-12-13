@@ -679,4 +679,5 @@ fn current_unix_timestamp() -> Result<i64> {
 }
 
 #[cfg(test)]
+#[path = "add_remote_candidates_tests.rs"]
 mod tests;

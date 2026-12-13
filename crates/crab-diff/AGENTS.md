@@ -42,7 +42,7 @@ No declared Cargo features.
 
 ## Verification
 
-Inline `crates/crab-diff/src/chunk_sequence.rs` tests include repeated chunk order and replacement ranges; pairing tests are inline in `crates/crab-diff/src/pointer_pairs.rs`.
+Tests in `crates/crab-diff/src/chunk_sequence_tests.rs` include repeated chunk order and replacement ranges; pairing tests live in `crates/crab-diff/src/pointer_pairs_tests.rs`.
 
 Run from repository root; root `AGENTS.md` owns build directories and caching.
 

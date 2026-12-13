@@ -45,6 +45,7 @@ pub(crate) struct InboxVisibilityInput {
 }
 
 pub(crate) struct InboxVisibility;
+
 impl Read for InboxVisibility {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 424;
@@ -92,6 +93,7 @@ pub(crate) struct DismissSelection {
 }
 
 pub(crate) struct Dismiss;
+
 impl Mutation for Dismiss {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 424;

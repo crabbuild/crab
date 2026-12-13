@@ -176,6 +176,7 @@ pub(in crate::cells::repository) fn load_for_ref(
 }
 
 pub(crate) struct GetEffectiveMergeMethods;
+
 impl Read for GetEffectiveMergeMethods {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 423;
@@ -191,6 +192,7 @@ impl Read for GetEffectiveMergeMethods {
 }
 
 pub(crate) struct GetMergeMethods;
+
 impl Read for GetMergeMethods {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 408;
@@ -203,6 +205,7 @@ impl Read for GetMergeMethods {
 }
 
 pub(crate) struct ReplaceMergeMethods;
+
 impl Mutation for ReplaceMergeMethods {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 408;

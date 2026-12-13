@@ -125,4 +125,8 @@ fn address(key: &str) -> Result<(Uuid, Uuid)> {
 }
 
 #[cfg(test)]
-pub(in crate::cells::directory) mod tests;
+#[path = "retention_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+pub(in crate::cells::directory) use tests::{AgeFiled, InspectFiled};

@@ -15,21 +15,25 @@ pub enum OrganizationTeamState {
     },
     Ready,
 }
+
 fn state(context: &Transaction<'_>) -> Result<OrganizationTeamState> {
     Ok(context
         .document(STATE)?
         .unwrap_or(OrganizationTeamState::Missing))
 }
+
 pub(in crate::cells::organization) fn ensure_ready(context: &Transaction<'_>) -> Result<()> {
     if state(context)? != OrganizationTeamState::Ready {
         return Err(Error::SchemaUnavailable);
     }
     Ok(())
 }
+
 pub(in crate::cells::organization) fn initialize(context: &Transaction<'_>) -> Result<()> {
     context.install_schema(include_str!("schema.sql"))?;
     context.put_document(STATE, &OrganizationTeamState::Ready)
 }
+
 pub(in crate::cells::organization) fn membership_epoch(
     context: &Transaction<'_>,
     person: Uuid,
@@ -92,6 +96,7 @@ pub(in crate::cells::organization) fn restore_memberships(
     )?;
     Ok(())
 }
+
 pub(in crate::cells::organization) fn membership_changed(
     context: &Transaction<'_>,
     member: &super::super::Member,
@@ -106,34 +111,42 @@ pub(in crate::cells::organization) fn membership_changed(
     context.query("INSERT INTO organization_membership_epochs(actor,epoch) VALUES (?,?) ON CONFLICT(actor) DO UPDATE SET epoch=excluded.epoch",&[blob(member.actor),integer(member.version)?])?;
     Ok(())
 }
+
 pub(crate) struct GetPreparation;
+
 impl Read for GetPreparation {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 10;
     type Input = Caller;
     type Output = OrganizationTeamState;
+
     fn execute(context: &mut Transaction<'_>, _: Caller) -> Result<Self::Output> {
         state(context)
     }
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Step {
     Begin,
     Step { version: u64 },
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PrepareInput {
     pub actor: Uuid,
     pub step: Step,
 }
+
 pub(crate) struct Prepare;
+
 impl Mutation for Prepare {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 10;
     type Input = PrepareInput;
     type Output = OrganizationTeamState;
+
     fn execute(
         context: &mut Transaction<'_>,
         input: Self::Input,

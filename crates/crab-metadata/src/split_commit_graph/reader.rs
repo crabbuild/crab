@@ -393,6 +393,7 @@ impl CommitGraphReader {
         Ok(output)
     }
 }
+
 #[cfg(test)]
 #[path = "paged_tests.rs"]
 mod tests;

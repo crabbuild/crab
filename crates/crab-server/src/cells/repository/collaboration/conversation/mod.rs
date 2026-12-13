@@ -27,6 +27,7 @@ pub(crate) enum Source {
     Review,
     Activity,
 }
+
 impl Source {
     const fn code(self) -> i64 {
         match self {
@@ -35,6 +36,7 @@ impl Source {
             Self::Activity => 2,
         }
     }
+
     fn from_code(code: u64) -> Result<Self> {
         match code {
             0 => Ok(Self::Comment),
@@ -51,6 +53,7 @@ pub(crate) struct Key {
     pub source: Source,
     pub number: u64,
 }
+
 impl Key {
     fn validate(self, subject: Subject) -> Result<()> {
         validate_number(self.number)?;
@@ -85,6 +88,7 @@ pub(crate) enum Entry {
     Review(repository::review_dismissals::Detail),
     Activity(Event),
 }
+
 impl Entry {
     pub(crate) fn author(&self) -> &RepositoryAuthor {
         match self {
@@ -94,6 +98,7 @@ impl Entry {
             Self::Activity(e) => &e.actor,
         }
     }
+
     pub(crate) fn target(&self) -> Target {
         match self {
             Self::IssueComment(c) => Target::IssueComment {
@@ -111,6 +116,7 @@ impl Entry {
             Self::Activity(e) => e.target,
         }
     }
+
     fn key(&self) -> Key {
         match self {
             Self::IssueComment(c) => Key {
@@ -131,6 +137,7 @@ impl Entry {
             },
         }
     }
+
     fn created_at_ms(&self) -> u64 {
         match self {
             Self::IssueComment(c) => c.created_at_ms,
@@ -144,9 +151,11 @@ impl Entry {
 pub(in crate::cells::repository) fn install(context: &Transaction<'_>) -> Result<()> {
     context.install_schema(include_str!("schema.sql"))
 }
+
 fn kind(subject: Subject) -> i64 {
     i64::from(subject.kind == SubjectKind::Pull)
 }
+
 fn insert(context: &Transaction<'_>, subject: Subject, key: Key, created_at_ms: u64) -> Result<()> {
     validate_number(subject.number)?;
     key.validate(subject)?;

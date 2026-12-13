@@ -21,6 +21,7 @@ pub(super) fn routes() -> Router<Arc<Server>> {
         .route("/internal/directory/migrate", post(migrate))
         .route("/internal/directory/accounts", post(register))
 }
+
 async fn status(State(server): State<Arc<Server>>) -> app::Result<Json<Value>> {
     let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
     match cells
@@ -32,6 +33,7 @@ async fn status(State(server): State<Arc<Server>>) -> app::Result<Json<Value>> {
         Err(error) => Err(app::Error::Cell(error)),
     }
 }
+
 async fn initialize(State(server): State<Arc<Server>>) -> app::Result<impl IntoResponse> {
     let _permit = super::admit(&server)?;
     let cells = server.cells().ok_or(app::Error::CellUnavailable)?;

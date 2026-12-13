@@ -140,6 +140,7 @@ impl Header {
     pub fn name(&self) -> &str {
         self.name.trim()
     }
+
     pub fn about(&self) -> &str {
         let text = if self.description.is_empty() {
             &self.about
@@ -148,9 +149,11 @@ impl Header {
         };
         text.trim()
     }
+
     pub fn labels(&self) -> Vec<&str> {
         self.labels.values(20)
     }
+
     pub fn assignees(&self) -> Vec<&str> {
         self.assignees.values(10)
     }

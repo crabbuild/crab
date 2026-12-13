@@ -100,6 +100,7 @@ pub(crate) enum PutManifestOutcome {
 }
 
 pub(crate) struct PutManifest;
+
 impl Mutation for PutManifest {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 30;
@@ -227,6 +228,7 @@ pub(crate) struct ResolveManifestInput {
 }
 
 pub(crate) struct ResolveManifest;
+
 impl Read for ResolveManifest {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 31;
@@ -274,6 +276,7 @@ pub(crate) enum DeleteOutcome {
 }
 
 pub(crate) struct DeleteManifestOrTag;
+
 impl Mutation for DeleteManifestOrTag {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 32;
@@ -404,6 +407,7 @@ pub(crate) enum RestoreOutcome {
 }
 
 pub(crate) struct RestoreManifest;
+
 impl Mutation for RestoreManifest {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 33;
@@ -493,6 +497,7 @@ pub(crate) enum SetAliasOutcome {
 }
 
 pub(crate) struct SetTagAlias;
+
 impl Mutation for SetTagAlias {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 34;
@@ -571,6 +576,7 @@ pub(crate) struct ListTagsOutput {
 }
 
 pub(crate) struct ListTags;
+
 impl Read for ListTags {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 35;
@@ -638,6 +644,7 @@ pub(crate) struct ListReferrersInput {
 }
 
 pub(crate) struct ListReferrers;
+
 impl Read for ListReferrers {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 36;
@@ -685,6 +692,7 @@ impl Read for ListReferrers {
 }
 
 pub(crate) struct ListImages;
+
 impl Read for ListImages {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 37;
@@ -738,6 +746,7 @@ pub(crate) struct ListVersionsOutput {
 }
 
 pub(crate) struct ListVersions;
+
 impl Read for ListVersions {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 38;
@@ -844,6 +853,7 @@ pub(crate) struct ImageSummary {
 }
 
 pub(crate) struct ListImageSummaries;
+
 impl Read for ListImageSummaries {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 39;
@@ -1028,6 +1038,7 @@ pub(crate) struct ManifestInspectionMeta {
 }
 
 pub(crate) struct GetManifestInspectionMeta;
+
 impl Read for GetManifestInspectionMeta {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 40;

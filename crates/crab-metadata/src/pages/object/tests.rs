@@ -130,12 +130,15 @@ mod storage {
 
     #[derive(Default)]
     struct Observations(Mutex<Vec<StorageObservation>>);
+
     impl StorageObserver for Observations {
         fn started(&self, _: crab_storage::StorageOperation) {}
+
         fn finished(&self, observation: StorageObservation) {
             self.0.lock().unwrap().push(observation);
         }
     }
+
     fn fixture() -> (Store, ObjectPages, Arc<Observations>) {
         let observations = Arc::new(Observations::default());
         let store = Store::new(Arc::new(object_store::memory::InMemory::new()))

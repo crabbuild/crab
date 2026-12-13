@@ -67,6 +67,7 @@ pub(super) fn busy(context: &Transaction<'_>, actor: Uuid) -> Result<bool> {
 }
 
 pub(crate) struct GetAvailability;
+
 impl Read for GetAvailability {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 31;
@@ -100,6 +101,7 @@ pub(crate) struct Input {
 }
 
 pub(crate) struct SetAvailability;
+
 impl Mutation for SetAvailability {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 31;

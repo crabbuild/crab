@@ -100,6 +100,7 @@ pub(super) fn declaration(size: u64, sha256: &str, maximum: u64) -> Result<[u8; 
     }
     crate::cells::repository::releases::decode_asset_digest(sha256).map_err(Error::Declaration)
 }
+
 pub(super) fn verify(staged: &StagedUpload, size: u64, sha256: &[u8; 32]) -> Result<(), Error> {
     let actual = crate::cells::repository::releases::decode_asset_digest(&staged.digest)
         .map_err(Error::Declaration)?;

@@ -113,7 +113,7 @@ Not yet:
 - Full v3 engine qualification, encrypted manifest publication, OAuth2, and
   the S3 Tables control plane.
 
-`crates/crab-server/src/iceberg/tests.rs` covers the catalog through real
+`crates/crab-server/src/iceberg/tests/mod.rs` covers the catalog through real
 listeners. `crates/crab-server/tests/demo_iceberg.py` runs the workflow with
 PyIceberg against a running server. The architecture CI job runs the pinned
 Spark, PyIceberg, DuckDB, and Trino suite against two Crab processes backed by
@@ -397,9 +397,9 @@ Table files cannot use `s3://<owner>/<repository>/<ref>/...` addresses:
 
 The `--` suffix cannot collide with an account or organization: their
 handles never contain `--`
-(`crates/crab-server/src/cells/directory/profiles/mod.rs:47`,
+(`crates/crab-server/src/cells/directory/profiles.rs:47`,
 `crates/crab-server/src/catalog/mod.rs:643`). Operator-configured owners can
-(`crates/crab-server/src/config/mod.rs:699`), so configuration validation
+(`crates/crab-server/src/config.rs:699`), so configuration validation
 must reject the reserved shape. `ListBuckets` never lists table storage.
 
 | Operation | Behavior |
@@ -412,14 +412,14 @@ must reject the reserved shape. `ListBuckets` never lists table storage.
 | CopyObject, UploadPartCopy | `NotImplemented` in Milestone 1. No engine needs them to read or write a table. Milestone 4 revisits them for imports. |
 
 Writes reuse the storage layer's immutable primitives. Bodies held in memory
-use `Store::put_if_absent` (`crates/crab-storage/src/store.rs:707`), which
+use `Store::put_if_absent` (`crates/crab-storage/src/store/mod.rs:707`), which
 accepts identical bytes and refuses different ones. Larger bodies are staged,
 then moved into place with the create-only copy that
 `Store::promote_staged_content_addressed_object` uses
-(`crates/crab-storage/src/store.rs:1787`). On S3, both complete with a
+(`crates/crab-storage/src/store/mod.rs:1787`). On S3, both complete with a
 conditional request. If an operator turns conditional writes off, large
 creates fail instead of overwriting
-(`crates/crab-storage/src/provider_store.rs:742`).
+(`crates/crab-storage/src/provider_store/mod.rs:742`).
 
 Multipart uploads reuse the listener's upload store
 (`crates/crab-server/src/s3/multipart.rs`). PyArrow can stream concurrent
@@ -1042,9 +1042,9 @@ purge remain design work. Deleting a repository does not purge its storage.
   public listener must pass that header through unchanged.
 - Cookies and personal access tokens never authenticate catalog requests. The
   server refuses personal access tokens outside Git transport and the GitHub
-  API (`crates/crab-server/src/auth/git_tokens/mod.rs:66`). They also have no
+  API (`crates/crab-server/src/auth/git_tokens.rs:66`). They also have no
   read-only scope: `repo` allows up to Admin
-  (`crates/crab-server/src/auth/personal_tokens/mod.rs:112`). S3 keys have
+  (`crates/crab-server/src/auth/personal_tokens.rs:112`). S3 keys have
   read and write scopes (`crates/crab-server/src/auth/s3_keys/mod.rs:63`).
 - Every request runs `app::membership` and the organization's S3 policy: read
   for loads and write for changes, capped by the key's scope. A signed key can

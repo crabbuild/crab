@@ -3,7 +3,7 @@
 Captured before changing format source, using the compiled `crab-metadata` at
 `ea56146fd17864f0303d2829d71c2fc6fbd2b0ea`. All identities and content are synthetic.
 
-`root.rs`, `pointer.rs`, `pointer/paged.rs`, `pointer/object.rs`, and `layered.rs`
+`root.rs`, `pointer.rs`, `pointer/paged/mod.rs`, `pointer/object/mod.rs`, and `layered.rs`
 are byte-identical to release tag `v2.0.0-alpha.1`
 (`7e8aa458cc5356c1f9040e50b4feb075bbd33130`). Run catalog encoding has the same
 body; the only difference from that tag is its generic `CapsuleSource` argument.
@@ -24,8 +24,8 @@ Fixture source blob IDs at the release tag:
 | --- | --- |
 | root.rs | fe8d3f7927e61d4de0dceb04ca29809e0d4c6ef7 |
 | pointer.rs | 7d491f3d09058ac13625f318e2f93c2b94ca0cf2 |
-| pointer/paged.rs | 02533acdde2e45b1754f0fc90c1299feb563f379 |
-| pointer/object.rs | 34760ad7565296d03cfbc24ef67cc009fa8d5719 |
+| pointer/paged/mod.rs | 02533acdde2e45b1754f0fc90c1299feb563f379 |
+| pointer/object/mod.rs | 34760ad7565296d03cfbc24ef67cc009fa8d5719 |
 
 `repository/` is a complete small repository written by the same captured v1
 metadata and native publisher before replacing the binaries: one real Git

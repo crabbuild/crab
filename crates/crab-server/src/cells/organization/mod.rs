@@ -61,6 +61,7 @@ pub(crate) enum Role {
     Member,
     Owner,
 }
+
 impl Role {
     fn name(self) -> &'static str {
         match self {
@@ -68,6 +69,7 @@ impl Role {
             Self::Owner => "owner",
         }
     }
+
     fn parse(value: &str) -> Result<Self> {
         match value {
             "member" => Ok(Self::Member),
@@ -76,6 +78,7 @@ impl Role {
         }
     }
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -113,6 +116,7 @@ pub(super) struct OrganizationProfileExtras {
     #[serde(default)]
     pub avatar: Option<super::directory::avatar::AvatarConfig>,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Member {
@@ -121,21 +125,25 @@ pub(crate) struct Member {
     pub active: bool,
     pub version: u64,
 }
+
 fn actor(id: Uuid) -> Result<()> {
     if id.is_nil() {
         return Err(Error::Invalid("organization actor ID is invalid"));
     }
     Ok(())
 }
+
 fn integer(value: u64) -> Result<SqlValue> {
     if value > MAX_VERSION {
         return Err(Error::Invalid("organization version is invalid"));
     }
     Ok(SqlValue::Integer(value as i64))
 }
+
 fn blob(id: Uuid) -> SqlValue {
     SqlValue::Blob(id.as_bytes().to_vec())
 }
+
 fn uint(value: &SqlValue) -> Result<u64> {
     match value {
         SqlValue::Integer(value) => {
@@ -144,18 +152,21 @@ fn uint(value: &SqlValue) -> Result<u64> {
         _ => Err(Error::Invalid("organization integer is invalid")),
     }
 }
+
 fn uuid(value: &SqlValue) -> Result<Uuid> {
     match value {
         SqlValue::Blob(value) => Uuid::from_slice(value).map_err(Error::sdk),
         _ => Err(Error::Invalid("organization ID is invalid")),
     }
 }
+
 fn text(value: &SqlValue) -> Result<String> {
     match value {
         SqlValue::Text(value) => Ok(value.clone()),
         _ => Err(Error::Invalid("organization text is invalid")),
     }
 }
+
 fn member(context: &Transaction<'_>, id: Uuid) -> Result<Option<Member>> {
     actor(id)?;
     context
@@ -168,6 +179,7 @@ fn member(context: &Transaction<'_>, id: Uuid) -> Result<Option<Member>> {
         .map(|row| member_row(row))
         .transpose()
 }
+
 fn member_row(row: &[SqlValue]) -> Result<Member> {
     let [id, role, active, version] = row else {
         return Err(Error::Invalid("organization member record is invalid"));
@@ -179,6 +191,7 @@ fn member_row(row: &[SqlValue]) -> Result<Member> {
         version: uint(version)?,
     })
 }
+
 fn record(context: &Transaction<'_>) -> Result<Option<Organization>> {
     let rows = context.query("SELECT i.id, d.name, d.description, i.app_revision, d.created_at_ms, d.updated_at_ms FROM organization_identity i JOIN organization_details d ON d.singleton = i.singleton WHERE i.singleton = 1", &[])?;
     rows.rows
@@ -222,6 +235,7 @@ pub(in crate::cells) fn schedule_alarm(context: &Transaction<'_>) -> Result<()> 
     .min();
     context.set_alarm(deadline)
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Action {
@@ -325,6 +339,7 @@ pub(crate) enum Action {
         reinstates: bool,
     },
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Event {
@@ -333,10 +348,13 @@ pub(crate) struct Event {
     pub action: Action,
     pub created_at_ms: u64,
 }
+
 const EVENTS: &str = "organization/v1/events/";
+
 fn advance(context: &Transaction<'_>, actor: Uuid, action: Action) -> Result<()> {
     append_event(context, Some(actor), action)
 }
+
 fn append_event(context: &Transaction<'_>, actor: Option<Uuid>, action: Action) -> Result<()> {
     let result = context.query("UPDATE organization_identity SET app_revision = app_revision + 1 WHERE singleton = 1 AND app_revision < 9007199254740991 RETURNING app_revision", &[])?;
     let Some([value]) = result.rows.first().map(Vec::as_slice) else {
@@ -355,6 +373,7 @@ fn append_event(context: &Transaction<'_>, actor: Option<Uuid>, action: Action) 
         },
     )
 }
+
 pub(crate) fn validate_profile(
     handle: &str,
     name: &str,
@@ -415,6 +434,7 @@ pub(crate) fn validate_profile(
     }
     Ok(())
 }
+
 pub(in crate::cells) fn initialize(
     context: &Transaction<'_>,
     id: Uuid,
@@ -704,6 +724,7 @@ pub(in crate::cells) fn authorize(
     }
     Ok(())
 }
+
 pub(in crate::cells) fn dispatch_read(
     context: &mut Transaction<'_>,
     operation: u32,
@@ -819,6 +840,7 @@ pub(in crate::cells) fn dispatch_read(
         _ => Err(Error::Invalid("unknown organization query")),
     }
 }
+
 pub(in crate::cells) fn dispatch_mutation(
     context: &mut Transaction<'_>,
     operation: u32,

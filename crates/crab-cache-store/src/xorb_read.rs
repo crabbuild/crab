@@ -618,6 +618,7 @@ impl CachingStore {
             )),
         }
     }
+
     fn validate_xorb_size(path: &Path, object_len: u64) -> Result<()> {
         if !(FOOTER_SIZE as u64..=MAX_XORB_SIZE as u64).contains(&object_len) {
             return Err(CacheError::CorruptObject {
@@ -931,4 +932,5 @@ fn concatenate_decoded_ranges(decoded: Vec<(Bytes, Vec<u32>)>) -> Result<(Bytes,
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test assertions")]
+#[path = "xorb_read_tests.rs"]
 mod tests;

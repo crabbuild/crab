@@ -15,9 +15,11 @@ pub(crate) struct Binding {
 fn binding_key(team: Uuid) -> String {
     format!("organization/v1/team-groups/{team}")
 }
+
 pub(super) fn binding(context: &Transaction<'_>, team: Uuid) -> Result<Option<Binding>> {
     Ok(super::super::membership::binding(context, team)?.map(|row| row.binding))
 }
+
 // Only explicit preparation reads the former strict binding format. Serving
 // requires native source preparation and never infers enrollment consent.
 pub(in crate::cells::organization) fn legacy_binding(
@@ -42,6 +44,7 @@ pub(in crate::cells::organization) fn legacy_binding(
             enrollment: super::super::membership::Enrollment::ExistingMembers,
         }))
 }
+
 pub(in crate::cells::organization) fn clear_legacy_binding(
     context: &Transaction<'_>,
     team: Uuid,
@@ -62,6 +65,7 @@ pub(crate) struct Status {
 }
 
 pub(crate) struct GetSync;
+
 impl Read for GetSync {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 19;
@@ -135,11 +139,13 @@ pub(crate) enum SyncOutcome {
 }
 
 pub(crate) struct SyncGroup;
+
 impl Mutation for SyncGroup {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 19;
     type Input = SyncInput;
     type Output = super::super::membership::Progress;
+
     fn execute(
         context: &mut Transaction<'_>,
         input: SyncInput,

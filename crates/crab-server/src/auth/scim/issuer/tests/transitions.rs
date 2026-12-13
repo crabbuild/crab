@@ -20,10 +20,12 @@ pub(super) struct Fixture {
     pub(super) group: Uuid,
     pub(super) team: Uuid,
 }
+
 impl Fixture {
     pub(super) async fn new() -> Self {
         Self::with_harness(Harness::scim().await).await
     }
+
     pub(super) async fn with_harness(h: Harness) -> Self {
         let owner_user = user(&h, "alice-id").await;
         let outsider_user = user(&h, "outsider-id").await;

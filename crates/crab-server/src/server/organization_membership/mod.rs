@@ -42,6 +42,7 @@ pub(crate) async fn actor(server: &Server, principal: &Principal) -> Result<Uuid
     app::account(principal)?;
     actor.ok_or(Error::NotFound)
 }
+
 pub(crate) async fn record_candidate(
     cells: &CellClient,
     organization: Uuid,
@@ -112,6 +113,7 @@ where
         .await
         .map_err(|_| Error::MergeBusy)?
 }
+
 pub(crate) fn target(id: Uuid) -> Result<Address> {
     if id.is_nil() {
         return Err(Error::Invalid("Organization ID is invalid"));

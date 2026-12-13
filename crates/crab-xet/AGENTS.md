@@ -45,7 +45,7 @@ Empty default. `chunker` enables xet-data; `upload-concurrency` enables Tokio an
 
 ## Verification
 
-Inline reconstruction tests cover missing placements and duplicate occurrences; builder/parser tests cover overflow and corrupted payloads.
+Unit tests for reconstruction cover missing placements and duplicate occurrences; builder/parser tests cover overflow and corrupted payloads.
 
 Run from repository root; root `AGENTS.md` owns build directories and caching.
 

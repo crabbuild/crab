@@ -20,7 +20,9 @@ struct ExtraClaims {
     #[serde(flatten)]
     values: std::collections::BTreeMap<String, Value>,
 }
+
 impl openidconnect::AdditionalClaims for ExtraClaims {}
+
 type ProviderClaims = openidconnect::IdTokenClaims<ExtraClaims, CoreGenderClaim>;
 type ProviderToken = openidconnect::IdToken<
     ExtraClaims,

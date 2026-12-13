@@ -11,21 +11,21 @@ on:
       - "crab/Cargo.toml"
       - "crab/src/git/**"
       - "crab/src/engine/pointer.rs"
-      - "crab/src/cmd/hydrate.rs"
+      - "crab/src/cmd/hydrate/mod.rs"
       - "crab/src/cmd/hydrate/**"
       - "crab/src/cmd/lfs/**"
-      - "crab/src/cmd/mirror.rs"
+      - "crab/src/cmd/mirror/mod.rs"
       - "crab/src/cmd/mirror/**"
-      - "crab/src/cmd/pull.rs"
+      - "crab/src/cmd/pull/mod.rs"
       - "crab/src/cmd/pull/**"
       - "crab/src/cmd/cache.rs"
       - "crab/src/main.rs"
       - "crates/crab-cache/**"
       - "crab/src/lfs/**"
-      - "crab/src/core/error.rs"
+      - "crab/src/core/error/mod.rs"
       - "crab/src/core/config.rs"
       - "crab/src/cmd/fsck*.rs"
-      - "crab/src/cmd/history_recovery.rs"
+      - "crab/src/cmd/history_recovery/mod.rs"
       - "crab/src/cmd/metadb.rs"
       - "crab/src/cmd/push.rs"
       - "crab/src/cmd/repack.rs"
@@ -78,21 +78,21 @@ on:
       - "crab/Cargo.toml"
       - "crab/src/git/**"
       - "crab/src/engine/pointer.rs"
-      - "crab/src/cmd/hydrate.rs"
+      - "crab/src/cmd/hydrate/mod.rs"
       - "crab/src/cmd/hydrate/**"
       - "crab/src/cmd/lfs/**"
-      - "crab/src/cmd/mirror.rs"
+      - "crab/src/cmd/mirror/mod.rs"
       - "crab/src/cmd/mirror/**"
-      - "crab/src/cmd/pull.rs"
+      - "crab/src/cmd/pull/mod.rs"
       - "crab/src/cmd/pull/**"
       - "crab/src/cmd/cache.rs"
       - "crab/src/main.rs"
       - "crates/crab-cache/**"
       - "crab/src/lfs/**"
-      - "crab/src/core/error.rs"
+      - "crab/src/core/error/mod.rs"
       - "crab/src/core/config.rs"
       - "crab/src/cmd/fsck*.rs"
-      - "crab/src/cmd/history_recovery.rs"
+      - "crab/src/cmd/history_recovery/mod.rs"
       - "crab/src/cmd/metadb.rs"
       - "crab/src/cmd/push.rs"
       - "crab/src/cmd/repack.rs"
@@ -261,12 +261,12 @@ jobs:
           rustfmt --edition 2024 --check \
             crab/src/git/remote_helper.rs \
             crab/src/git/upload_pack_wire.rs \
-            crates/crab-git/src/walk.rs \
-            crates/crab-metadata/src/git_visibility.rs \
+            crates/crab-git/src/walk/mod.rs \
+            crates/crab-metadata/src/git_visibility/mod.rs \
             crates/crab-read/src/upload_pack.rs \
             crates/crab-remote-git/src/pack.rs \
-            crates/crab-remote-git/src/operation.rs \
-            crates/crab-remote-git/src/reader.rs \
+            crates/crab-remote-git/src/operation/mod.rs \
+            crates/crab-remote-git/src/reader/mod.rs \
             crates/crab-remote-git/src/repository.rs
 
   reader-and-storage:

@@ -78,6 +78,7 @@ pub(crate) struct View {
 }
 
 pub(crate) struct Inspect;
+
 impl Read for Inspect {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 450;
@@ -116,6 +117,7 @@ pub(crate) enum Resolution {
 }
 
 pub(crate) struct Resolve;
+
 impl Read for Resolve {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 451;
@@ -171,6 +173,7 @@ pub(crate) struct Batch {
 }
 
 pub(crate) struct Apply;
+
 impl Mutation for Apply {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 450;

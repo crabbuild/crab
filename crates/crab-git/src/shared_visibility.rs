@@ -25,6 +25,7 @@ pub struct Limits {
     pub max_memory_bytes: usize,
     pub max_output_bytes: usize,
 }
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -55,10 +56,13 @@ pub enum Error {
     #[error("shared Git visibility object lookup or parsing failed")]
     Source(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
+
 type Result<T> = std::result::Result<T, Error>;
+
 fn source(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
     Error::Source(error.into())
 }
+
 fn bound(value: usize, maximum: usize, kind: &'static str) -> Result<()> {
     if value > maximum {
         return Err(Error::Limit {
@@ -68,12 +72,14 @@ fn bound(value: usize, maximum: usize, kind: &'static str) -> Result<()> {
     }
     Ok(())
 }
+
 fn product(a: usize, b: usize) -> Result<usize> {
     a.checked_mul(b).ok_or(Error::Limit {
         kind: "allocation arithmetic",
         maximum: usize::MAX as u64,
     })
 }
+
 fn cancelled(check: &impl Fn() -> bool) -> Result<()> {
     if check() {
         Err(Error::Cancelled)
@@ -88,13 +94,16 @@ pub struct Closure {
     chunks: Vec<Arc<[u8; CHUNK_BYTES]>>,
     count: usize,
 }
+
 impl Closure {
     pub fn chunks(&self) -> &[Arc<[u8; CHUNK_BYTES]>] {
         &self.chunks
     }
+
     pub fn len(&self) -> usize {
         self.count
     }
+
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
@@ -109,19 +118,23 @@ pub struct SharedVisibility {
     pub parsed_links: usize,
     pub distinct_links: usize,
 }
+
 impl SharedVisibility {
     pub fn objects(&self) -> &[ObjectId] {
         &self.objects
     }
+
     pub fn closures(&self) -> &[Closure] {
         &self.closures
     }
 }
+
 struct Node {
     oid: ObjectId,
     kind: Option<Kind>,
     links: Box<[u32]>,
 }
+
 struct Graph {
     nodes: Vec<Node>,
     positions: HashMap<ObjectId, u32>,
@@ -129,6 +142,7 @@ struct Graph {
     distinct_links: usize,
     structural_bytes: u64,
 }
+
 impl Graph {
     fn memory(&self, limits: Limits, extra: usize) -> Result<()> {
         // Include growth slack for nodes/hash buckets, link buffers, traversal
@@ -144,6 +158,7 @@ impl Graph {
             })?;
         bound(bytes, limits.max_memory_bytes, "memory")
     }
+
     fn admit(&mut self, oid: ObjectId, kind: Option<Kind>, limits: Limits) -> Result<u32> {
         if let Some(&position) = self.positions.get(&oid) {
             let node = &mut self.nodes[position as usize];
@@ -172,6 +187,7 @@ impl Graph {
         });
         Ok(position)
     }
+
     fn link(
         &mut self,
         oid: ObjectId,
@@ -530,6 +546,7 @@ fn memberships(
         distinct_links: graph.distinct_links,
     })
 }
+
 fn propagate(
     nodes: &[Node],
     words: usize,
@@ -585,4 +602,5 @@ fn propagate(
 }
 
 #[cfg(test)]
+#[path = "shared_visibility_tests.rs"]
 mod tests;

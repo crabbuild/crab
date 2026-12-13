@@ -31,6 +31,7 @@ pub(super) fn ensure_ready(context: &Transaction<'_>) -> Result<()> {
 }
 
 pub(crate) struct GetState;
+
 impl GetState {
     fn execute_read(context: &Transaction<'_>) -> Result<LifecycleStatus> {
         Ok(match context.document::<u64>(KEY)? {
@@ -50,22 +51,26 @@ impl GetState {
         })
     }
 }
+
 impl Read for GetState {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 399;
     type Input = ();
     type Output = LifecycleStatus;
+
     fn execute(context: &mut Transaction<'_>, (): ()) -> Result<LifecycleStatus> {
         Self::execute_read(context)
     }
 }
 
 pub(crate) struct Prepare;
+
 impl Mutation for Prepare {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 399;
     type Input = PrepareLifecycleInput;
     type Output = PrepareLifecycleOutcome;
+
     fn execute(
         context: &mut Transaction<'_>,
         input: Self::Input,

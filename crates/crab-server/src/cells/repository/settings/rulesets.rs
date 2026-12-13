@@ -483,6 +483,7 @@ fn load(context: &Transaction<'_>) -> crate::cells::Result<Rulesets> {
 }
 
 pub(crate) struct GetRulesets;
+
 impl Read for GetRulesets {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 409;
@@ -495,6 +496,7 @@ impl Read for GetRulesets {
 }
 
 pub(crate) struct GetRefPolicy;
+
 impl Read for GetRefPolicy {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 410;
@@ -514,6 +516,7 @@ pub(crate) enum ReplaceRulesetsOutcome {
 }
 
 pub(crate) struct ReplaceRulesets;
+
 impl Mutation for ReplaceRulesets {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 409;

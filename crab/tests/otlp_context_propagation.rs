@@ -16,7 +16,7 @@
 #[test]
 #[ignore = "requires otlp feature and tracing subscriber setup"]
 fn tier_plan_creates_root_span_with_expected_fields() {
-    // When the `otlp` feature is on, `cmd/tier/mod.rs::run_tier`
+    // When the `otlp` feature is on, `cmd/tier.rs::run_tier`
     // creates a root span with fields: command, bucket_url,
     // price_table_version, dry_run.
     //
@@ -38,7 +38,7 @@ fn optimize_xorbs_creates_root_span_with_expected_fields() {
 #[test]
 #[ignore = "requires otlp feature and tracing subscriber setup"]
 fn doctor_cost_creates_root_span_with_expected_fields() {
-    // `cmd/doctor.rs::run_doctor_in` creates a root span with
+    // `cmd/doctor/mod.rs::run_doctor_in` creates a root span with
     // fields: command="doctor", bucket_url, price_table_version.
 }
 

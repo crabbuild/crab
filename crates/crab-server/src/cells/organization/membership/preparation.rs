@@ -16,6 +16,7 @@ pub enum OrganizationMembershipState {
     },
     Ready,
 }
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -23,49 +24,60 @@ pub enum Phase {
     Members,
     Bindings,
 }
+
 fn state(context: &Transaction<'_>) -> Result<OrganizationMembershipState> {
     Ok(context
         .document(STATE)?
         .unwrap_or(OrganizationMembershipState::Missing))
 }
+
 pub(in crate::cells::organization) fn ensure_ready(context: &Transaction<'_>) -> Result<()> {
     if state(context)? != OrganizationMembershipState::Ready {
         return Err(Error::SchemaUnavailable);
     }
     Ok(())
 }
+
 pub(in crate::cells::organization) fn initialize(context: &Transaction<'_>) -> Result<()> {
     context.install_schema(include_str!("schema.sql"))?;
     context.put_document(STATE, &OrganizationMembershipState::Ready)
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Step {
     Begin,
     Step { version: u64 },
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PrepareInput {
     pub actor: Uuid,
     pub step: Step,
 }
+
 pub(crate) struct GetPreparation;
+
 impl Read for GetPreparation {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 110;
     type Input = Caller;
     type Output = OrganizationMembershipState;
+
     fn execute(context: &mut Transaction<'_>, _: Caller) -> Result<OrganizationMembershipState> {
         state(context)
     }
 }
+
 pub(crate) struct Prepare;
+
 impl Mutation for Prepare {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 110;
     type Input = PrepareInput;
     type Output = OrganizationMembershipState;
+
     fn execute(
         context: &mut Transaction<'_>,
         input: PrepareInput,
@@ -174,11 +186,13 @@ impl Mutation for Prepare {
 }
 
 pub(crate) struct RequireReady;
+
 impl Read for RequireReady {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 114;
     type Input = ();
     type Output = ();
+
     fn execute(context: &mut Transaction<'_>, _: ()) -> Result<()> {
         ensure_ready(context)
     }

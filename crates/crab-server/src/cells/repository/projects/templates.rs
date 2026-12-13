@@ -1,4 +1,5 @@
 use super::*;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Template {
@@ -6,6 +7,7 @@ pub(crate) struct Template {
     pub description: String,
     pub definition: Definition,
 }
+
 pub(crate) fn templates() -> Vec<Template> {
     [
         (

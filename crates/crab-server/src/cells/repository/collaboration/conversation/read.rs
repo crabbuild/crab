@@ -14,6 +14,7 @@ pub(crate) enum Position {
     After(Cursor),
     Focus(Key),
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Query {
@@ -21,6 +22,7 @@ pub(crate) struct Query {
     pub position: Position,
     pub limit: u8,
 }
+
 impl Query {
     pub(crate) fn validate(&self) -> std::result::Result<(), &'static str> {
         if self.subject.number == 0 || self.subject.number > repository::MAX_NUMBER {
@@ -54,6 +56,7 @@ pub(crate) struct ReviewSource {
     pub head_repository: Option<Uuid>,
     pub merged_head: Option<String>,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Page {
@@ -87,6 +90,7 @@ fn indexed(
         })
         .transpose()
 }
+
 fn cursor(
     context: &Transaction<'_>,
     subject: Subject,
@@ -107,6 +111,7 @@ fn cursor(
     }
     Ok(())
 }
+
 fn parameters(subject: Subject, point: Option<&Cursor>) -> Result<Vec<SqlValue>> {
     let mut values = vec![SqlValue::Integer(kind(subject)), integer(subject.number)?];
     if let Some(point) = point {
@@ -118,6 +123,7 @@ fn parameters(subject: Subject, point: Option<&Cursor>) -> Result<Vec<SqlValue>>
     }
     Ok(values)
 }
+
 fn more(context: &Transaction<'_>, point: &Cursor, comparison: &str) -> Result<bool> {
     let sql = format!(
         "SELECT 1 FROM discussion_conversation WHERE kind = ? AND discussion = ? AND (created_at_ms, source, number) {comparison} (?, ?, ?) LIMIT 1"
@@ -129,11 +135,13 @@ fn more(context: &Transaction<'_>, point: &Cursor, comparison: &str) -> Result<b
 }
 
 pub(crate) struct ListConversation;
+
 impl Read for ListConversation {
     const CLASS: &'static str = repository::CLASS;
     const ID: u32 = 253;
     type Input = Query;
     type Output = Option<Page>;
+
     fn execute(context: &mut Transaction<'_>, input: Query) -> Result<Self::Output> {
         input.validate().map_err(Error::Invalid)?;
         let generation = search::index::ensure_ready(context)?;

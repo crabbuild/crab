@@ -20,6 +20,7 @@ struct ConcurrentReads {
     active: AtomicUsize,
     maximum: AtomicUsize,
 }
+
 impl StorageObserver for ConcurrentReads {
     fn started(&self, operation: StorageOperation) {
         if operation == StorageOperation::Get {
@@ -27,6 +28,7 @@ impl StorageObserver for ConcurrentReads {
             self.maximum.fetch_max(active, Ordering::Relaxed);
         }
     }
+
     fn finished(&self, observation: StorageObservation) {
         if observation.operation == StorageOperation::Get {
             self.active.fetch_sub(1, Ordering::Relaxed);
@@ -40,6 +42,7 @@ struct ConcurrentWrites {
     maximum: AtomicUsize,
     total: AtomicUsize,
 }
+
 impl StorageObserver for ConcurrentWrites {
     fn started(&self, operation: StorageOperation) {
         if operation == StorageOperation::Put {
@@ -48,6 +51,7 @@ impl StorageObserver for ConcurrentWrites {
             self.maximum.fetch_max(active, Ordering::Relaxed);
         }
     }
+
     fn finished(&self, observation: StorageObservation) {
         if observation.operation == StorageOperation::Put {
             self.active.fetch_sub(1, Ordering::Relaxed);

@@ -317,7 +317,7 @@ single push may produce multiple independently usable packs. The configured
 all generated packs enter one manifest generation and ref CAS. A single object
 that cannot fit in the limit remains a `pack-too-large` rejection.
 
-Source: `crab/src/git/pack.rs`
+Source: `crab/src/git/pack/mod.rs`
 
 ## Generation-bound Git Object Catalog
 
@@ -408,7 +408,7 @@ The `walk` module traverses commit and tree objects using gitoxide:
 The `incremental_walk` module optimizes this by using the commit graph
 summary to skip already-processed commits.
 
-Source: `crates/crab-git/src/walk.rs`, `crab/src/git/incremental_walk.rs`
+Source: `crates/crab-git/src/walk/mod.rs`, `crab/src/git/incremental_walk.rs`
 
 ## URL Parsing
 
@@ -435,7 +435,7 @@ generated response across processes. `sparse:oid` filters stay with the
 planner, which authorizes their specification blob.
 
 Source: `crab/src/git/shallow.rs`, `crates/crab-read/src/upload_pack.rs`,
-`crates/crab-git/src/repack.rs`
+`crates/crab-git/src/repack/mod.rs`
 
 ## Partial Clone Status
 

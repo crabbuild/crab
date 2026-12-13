@@ -19,6 +19,7 @@ enum Source {
     Thread,
     Reply,
 }
+
 impl Source {
     const fn code(self) -> i64 {
         match self {
@@ -29,6 +30,7 @@ impl Source {
             Self::Reply => 4,
         }
     }
+
     const fn table(self) -> &'static str {
         match self {
             Self::IssueComment => "repository_issue_comments",
@@ -38,6 +40,7 @@ impl Source {
             Self::Reply => "repository_pull_review_replies",
         }
     }
+
     const fn next(self) -> Option<Self> {
         match self {
             Self::IssueComment => Some(Self::PullComment),
@@ -62,8 +65,10 @@ struct Key {
     thread: u64,
     number: u64,
 }
+
 impl TryFrom<Target> for Key {
     type Error = Error;
+
     fn try_from(target: Target) -> Result<Self> {
         let (source, discussion, thread, number) = match target {
             Target::IssueComment { issue, number } => (Source::IssueComment, issue, 0, number),

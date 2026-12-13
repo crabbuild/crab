@@ -167,7 +167,9 @@ pub(crate) enum Plan {
 }
 
 pub(crate) struct Current;
+
 pub(crate) struct Begin;
+
 pub(crate) struct Publish;
 
 impl Read for Current {
@@ -322,6 +324,7 @@ pub(crate) struct PlacementQuery {
 }
 
 pub(crate) struct Chunk;
+
 pub(crate) struct Xorb;
 
 impl Read for Chunk {
@@ -372,7 +375,9 @@ pub(crate) struct FileIdentity {
 }
 
 pub(crate) struct RecordFileIdentities;
+
 pub(crate) struct FileIdentities;
+
 pub(crate) struct FilesBySha;
 
 impl Read for FilesBySha {
@@ -419,6 +424,7 @@ pub(crate) struct CopySource {
 }
 
 pub(crate) struct RecordCopies;
+
 pub(crate) struct StagedCopies;
 
 impl Mutation for RecordCopies {

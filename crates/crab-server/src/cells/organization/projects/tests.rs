@@ -26,6 +26,7 @@ async fn write<M: Mutation>(
         .await?
         .output)
 }
+
 async fn setup() -> (Arc<crate::server::Server>, Uuid, Uuid, Uuid) {
     let server = fixtures::fixture().await;
     let client = &server.cells().unwrap();
@@ -35,6 +36,7 @@ async fn setup() -> (Arc<crate::server::Server>, Uuid, Uuid, Uuid) {
     create_project(client, organization, owner, project).await;
     (server, organization, owner, project)
 }
+
 async fn create_project(client: &CellClient, organization: Uuid, owner: Uuid, project: Uuid) {
     client
         .initialize(Address::Organization(organization))
@@ -72,6 +74,7 @@ async fn create_project(client: &CellClient, organization: Uuid, owner: Uuid, pr
     .unwrap();
     assert!(matches!(result, Outcome::Applied { version: 1, .. }));
 }
+
 fn request(actor: Uuid, command: Command) -> Request {
     Request {
         actor: actor.into(),
@@ -84,6 +87,7 @@ fn request(actor: Uuid, command: Command) -> Request {
         eligible_outside: None,
     }
 }
+
 fn work(repository: Uuid) -> Item {
     Item {
         repository: Some(repository),
@@ -270,6 +274,7 @@ async fn recover_project_issue(convert_draft: bool) {
     };
     assert!(report.cells_drained && !report.drain_timed_out);
 }
+
 async fn link(
     client: &CellClient,
     organization: Uuid,
@@ -295,6 +300,7 @@ async fn link(
     .unwrap();
     assert!(matches!(result, Outcome::Applied { .. }));
 }
+
 async fn items(
     client: &CellClient,
     organization: Uuid,
@@ -424,6 +430,7 @@ async fn same_issue_number_in_two_repositories_is_distinct_work() {
     );
     fixtures::close(&server).await;
 }
+
 #[tokio::test]
 async fn cancellation_fences_a_late_original_submission() {
     let (server, organization, owner, project) = setup().await;
@@ -450,6 +457,7 @@ async fn cancellation_fences_a_late_original_submission() {
     );
     fixtures::close(&server).await;
 }
+
 #[tokio::test]
 async fn rejected_source_authority_cannot_execute_after_access_is_granted() {
     let (server, organization, owner, project) = setup().await;
@@ -474,6 +482,7 @@ async fn rejected_source_authority_cannot_execute_after_access_is_granted() {
     );
     fixtures::close(&server).await;
 }
+
 #[tokio::test]
 async fn unlinking_a_repository_cannot_erase_project_work() {
     let (server, organization, owner, project) = setup().await;
@@ -515,6 +524,7 @@ async fn unlinking_a_repository_cannot_erase_project_work() {
     assert_eq!(items(client, organization, owner, project).await.total, 1);
     fixtures::close(&server).await;
 }
+
 #[tokio::test]
 async fn stale_planning_edits_preserve_the_saved_project() {
     let (server, organization, owner, project) = setup().await;
@@ -643,6 +653,7 @@ async fn different_members_can_edit_distinct_items_from_the_same_collection() {
     }
     fixtures::close(&server).await;
 }
+
 #[tokio::test]
 async fn outsiders_cannot_read_projects_or_allocate_submissions() {
     let (server, organization, _, project) = setup().await;
@@ -705,6 +716,7 @@ async fn join(client: &CellClient, organization: Uuid, owner: Uuid, person: Uuid
     .unwrap();
     assert!(matches!(result, ChangeOutcome::Applied(_)));
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rejoining_does_not_restore_project_management_but_original_decisions_recover() {
     let (server, organization, owner, _) = setup().await;
@@ -759,12 +771,15 @@ async fn rejoining_does_not_restore_project_management_but_original_decisions_re
     assert!(!current.can_manage);
     fixtures::close(&server).await;
 }
+
 pub(in crate::cells::organization) struct WithoutProjects;
+
 impl Mutation for WithoutProjects {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 65502;
     type Input = Caller;
     type Output = bool;
+
     fn execute(context: &mut Transaction<'_>, _: Caller) -> Result<MutationResult<bool>> {
         context.delete_document(READY)?;
         context.delete_document("planning/v2/state")?;
@@ -780,6 +795,7 @@ impl Mutation for WithoutProjects {
         Ok(MutationResult::Success(true))
     }
 }
+
 #[tokio::test]
 async fn existing_organizations_require_explicit_idempotent_preparation() {
     let (server, organization, owner, project) = setup().await;

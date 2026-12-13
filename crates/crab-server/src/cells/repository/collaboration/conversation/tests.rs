@@ -14,9 +14,11 @@ fn actor(name: &str) -> RepositoryAuthor {
         name: name.into(),
     }
 }
+
 fn subject(kind: SubjectKind) -> Subject {
     Subject { kind, number: 1 }
 }
+
 async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output {
     cell.client
         .command::<M>(
@@ -28,6 +30,7 @@ async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output
         .unwrap()
         .output
 }
+
 async fn page(cell: &RepositoryCell, subject: Subject, position: Position, limit: u8) -> Page {
     cell.client
         .query::<ListConversation>(
@@ -44,6 +47,7 @@ async fn page(cell: &RepositoryCell, subject: Subject, position: Position, limit
         .output
         .unwrap()
 }
+
 async fn seed(cell: &RepositoryCell, count: usize) {
     write::<CreateIssue>(
         cell,
@@ -117,6 +121,7 @@ async fn seed(cell: &RepositoryCell, count: usize) {
         .await;
     }
 }
+
 fn cell(server: &crate::server::Server) -> RepositoryCell {
     server
         .cells()
@@ -328,12 +333,15 @@ pub(in crate::cells::repository) enum Fixture {
     Historical,
     Plan,
 }
+
 pub(in crate::cells::repository) struct Inspect;
+
 impl Mutation for Inspect {
     const CLASS: &'static str = repository::CLASS;
     const ID: u32 = 65_527;
     type Input = Fixture;
     type Output = Vec<String>;
+
     fn execute(
         context: &mut Transaction<'_>,
         input: Fixture,

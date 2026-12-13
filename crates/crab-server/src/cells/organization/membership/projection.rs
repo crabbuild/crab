@@ -7,6 +7,7 @@ pub(crate) struct Progress {
     pub outcome: SyncOutcome,
     pub next: Option<Uuid>,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PersonDecision {
@@ -16,6 +17,7 @@ pub(crate) struct PersonDecision {
     pub desired: bool,
     pub source_epoch: Option<u64>,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Decision {
@@ -26,6 +28,7 @@ pub(crate) struct Decision {
     pub people: Vec<PersonDecision>,
     pub next: Option<Uuid>,
 }
+
 impl Decision {
     pub(crate) fn departing(&self) -> impl Iterator<Item = &PersonDecision> {
         self.people.iter().filter(|person| {
@@ -33,6 +36,7 @@ impl Decision {
                 && person.after.as_ref().is_some_and(|value| !value.active)
         })
     }
+
     pub(crate) fn valid(&self) -> bool {
         let input = &self.input;
         let desired: BTreeSet<_> = input.members.iter().copied().collect();
@@ -120,6 +124,7 @@ impl Decision {
                 && self.next == self.people.last().map(|person| person.actor)
     }
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(
     tag = "state",
@@ -135,21 +140,26 @@ pub(crate) enum CheckOutcome {
 }
 
 pub(crate) struct Check;
+
 impl Read for Check {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 112;
     type Input = SyncInput;
     type Output = CheckOutcome;
+
     fn execute(context: &mut Transaction<'_>, input: SyncInput) -> Result<CheckOutcome> {
         check(context, input)
     }
 }
+
 pub(crate) struct Finalize;
+
 impl Mutation for Finalize {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 113;
     type Input = Decision;
     type Output = Progress;
+
     fn execute(context: &mut Transaction<'_>, input: Decision) -> Result<MutationResult<Progress>> {
         Ok(MutationResult::Success(finalize(context, input)?))
     }
@@ -163,6 +173,7 @@ pub(in crate::cells::organization) struct BindingRow {
     cursor: Option<Uuid>,
     previous: Option<Uuid>,
 }
+
 pub(super) fn current(context: &Transaction<'_>, team: Uuid) -> Result<Option<BindingRow>> {
     let rows = context.query("SELECT binding,applied_revision,pending_revision,pending_digest,cursor,previous_generation FROM organization_membership_bindings WHERE team=? AND active=1", &[blob(team)])?;
     rows.rows
@@ -194,18 +205,21 @@ pub(super) fn current(context: &Transaction<'_>, team: Uuid) -> Result<Option<Bi
         })
         .transpose()
 }
+
 fn optional_uint(value: &SqlValue) -> Result<Option<u64>> {
     match value {
         SqlValue::Null => Ok(None),
         value => Ok(Some(uint(value)?)),
     }
 }
+
 fn optional_uuid(value: &SqlValue) -> Result<Option<Uuid>> {
     match value {
         SqlValue::Null => Ok(None),
         value => Ok(Some(uuid(value)?)),
     }
 }
+
 pub(super) fn generation_team(context: &Transaction<'_>, generation: Uuid) -> Result<Uuid> {
     let rows = context.query(
         "SELECT team FROM organization_membership_bindings WHERE generation=?",
@@ -216,6 +230,7 @@ pub(super) fn generation_team(context: &Transaction<'_>, generation: Uuid) -> Re
     };
     uuid(team)
 }
+
 pub(super) fn prepare_binding(
     context: &Transaction<'_>,
     team: Uuid,
@@ -234,6 +249,7 @@ pub(super) fn prepare_binding(
     context.query("INSERT INTO organization_membership_bindings(generation,team,active,enrollment,binding,applied_revision) VALUES (?,?,?,0,?,?)", &[blob(binding.generation), blob(team), SqlValue::Integer(i64::from(active)), SqlValue::Blob(encode(binding)?), integer(binding.revision)?])?;
     Ok(())
 }
+
 fn receipt(
     context: &Transaction<'_>,
     input: &SyncInput,
@@ -259,11 +275,13 @@ fn receipt(
         decision_digest.clone(),
     )))
 }
+
 pub(crate) fn core_digest(input: &SyncInput) -> Result<blake3::Hash> {
     let mut value = input.clone();
     value.after = None;
     Ok(blake3::hash(&encode(&value)?))
 }
+
 pub(super) fn check(context: &Transaction<'_>, input: SyncInput) -> Result<CheckOutcome> {
     ensure_ready(context)?;
     let people: BTreeSet<_> = input.members.iter().copied().collect();
@@ -458,6 +476,7 @@ pub(super) fn check(context: &Transaction<'_>, input: SyncInput) -> Result<Check
     }
     Ok(CheckOutcome::Ready(Box::new(decision)))
 }
+
 fn next_version(version: u64) -> Result<u64> {
     version
         .checked_add(1)
@@ -634,6 +653,7 @@ pub(crate) struct ProjectionKey {
     pub team: Uuid,
     pub generation: Uuid,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectionState {
@@ -646,12 +666,15 @@ pub(crate) struct ProjectionState {
     pub pending_revision: Option<u64>,
     pub pending_core: Option<String>,
 }
+
 pub(crate) struct InspectProjection;
+
 impl Read for InspectProjection {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 117;
     type Input = ProjectionKey;
     type Output = ProjectionState;
+
     fn execute(context: &mut Transaction<'_>, input: ProjectionKey) -> Result<Self::Output> {
         ensure_ready(context)?;
         actor(input.team)?;

@@ -14,6 +14,7 @@ pub(crate) struct BulkSourceQuery {
 }
 
 pub(crate) struct BulkSources;
+
 impl Read for BulkSources {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 90;
@@ -49,6 +50,7 @@ pub(crate) struct AttachmentSources {
 }
 
 pub(crate) struct GetAttachmentSources;
+
 impl Read for GetAttachmentSources {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 36;
@@ -108,6 +110,7 @@ pub(crate) struct ListQuery {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub linkable: bool,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Listing {
     pub items: Vec<Project>,
@@ -115,12 +118,15 @@ pub(crate) struct Listing {
     pub revision: u64,
     pub can_create: bool,
 }
+
 pub(crate) struct List;
+
 impl Read for List {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 31;
     type Input = ListQuery;
     type Output = Listing;
+
     fn execute(context: &mut Transaction<'_>, input: ListQuery) -> Result<Listing> {
         let organization = record(context)?.ok_or(Error::NotInitialized)?;
         if input.search.chars().count() > 100 || input.search.chars().any(char::is_control) {
@@ -211,12 +217,14 @@ impl Read for List {
         })
     }
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectKey {
     pub actor: AccessActor,
     pub project: Uuid,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct View {
     pub project: Project,
@@ -225,12 +233,15 @@ pub(crate) struct View {
     #[serde(default)]
     pub can_admin: bool,
 }
+
 pub(crate) struct Get;
+
 impl Read for Get {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 32;
     type Input = ProjectKey;
     type Output = Option<View>;
+
     fn execute(context: &mut Transaction<'_>, input: ProjectKey) -> Result<Option<View>> {
         let Some(project) = load(context, input.project)? else {
             return Ok(None);
@@ -247,6 +258,7 @@ impl Read for Get {
         }))
     }
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ItemsQuery {
@@ -263,6 +275,7 @@ pub(crate) struct ItemsQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_by: Option<GroupBy>,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MatchedItems {
@@ -298,6 +311,7 @@ pub(crate) struct SourcePage {
 }
 
 pub(crate) struct Sources;
+
 impl Read for Sources {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 35;
@@ -370,6 +384,7 @@ pub(crate) struct Entry {
     pub record: Item,
     pub version: u64,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct ItemPage {
     pub view: View,
@@ -380,12 +395,15 @@ pub(crate) struct ItemPage {
     pub group_counts: Option<BTreeMap<String, u64>>,
     pub total: u64,
 }
+
 pub(crate) struct Items;
+
 impl Read for Items {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 33;
     type Input = ItemsQuery;
     type Output = Option<ItemPage>;
+
     fn execute(context: &mut Transaction<'_>, input: ItemsQuery) -> Result<Option<ItemPage>> {
         let Some(view) = Get::execute(
             context,

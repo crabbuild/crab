@@ -51,6 +51,7 @@ fn retained(context: &Transaction<'_>, key: &str) -> Result<Vec<Entry>> {
 }
 
 pub(crate) struct Record;
+
 impl Mutation for Record {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 452;
@@ -93,6 +94,7 @@ impl Mutation for Record {
 }
 
 pub(crate) struct List;
+
 impl Read for List {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 452;

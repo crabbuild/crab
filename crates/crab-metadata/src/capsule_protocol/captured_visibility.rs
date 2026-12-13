@@ -57,6 +57,7 @@ impl VisibilityReconciliation {
             Self::Paged(index) => index.ready(control, refs).await,
         }
     }
+
     /// Apply one authenticated control without widening to mutable ref state.
     pub async fn apply(&mut self, control: &CapsuleControl) -> Result<()> {
         match self {
@@ -558,4 +559,5 @@ fn corrupt_path(path: impl Into<String>, reason: impl Into<String>) -> MetadataE
 }
 
 #[cfg(test)]
+#[path = "captured_visibility_tests.rs"]
 mod tests;

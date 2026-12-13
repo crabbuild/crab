@@ -129,6 +129,7 @@ pub(crate) enum Outcome {
 }
 
 pub(crate) struct SetLink;
+
 impl Mutation for SetLink {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 230;
@@ -226,6 +227,7 @@ impl Mutation for SetLink {
 }
 
 pub(crate) struct GetLink;
+
 impl Read for GetLink {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 230;
@@ -265,6 +267,7 @@ pub(crate) struct LinkedWork {
 }
 
 pub(crate) struct ListLinks;
+
 impl Read for ListLinks {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 231;

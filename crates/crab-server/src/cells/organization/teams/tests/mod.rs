@@ -13,6 +13,7 @@ struct Fixture {
     owner: Uuid,
     bob: Uuid,
 }
+
 async fn write<M: Mutation>(client: &CellClient, id: Uuid, input: M::Input) -> M::Output {
     client
         .command::<M>(
@@ -24,6 +25,7 @@ async fn write<M: Mutation>(client: &CellClient, id: Uuid, input: M::Input) -> M
         .unwrap()
         .output
 }
+
 async fn read<R: Read>(client: &CellClient, id: Uuid, input: R::Input) -> R::Output {
     client
         .query::<R>(Address::Organization(id), None, input)
@@ -31,6 +33,7 @@ async fn read<R: Read>(client: &CellClient, id: Uuid, input: R::Input) -> R::Out
         .unwrap()
         .output
 }
+
 async fn join(client: &CellClient, id: Uuid, owner: Uuid, person: Uuid, version: u64) {
     let ChangeOutcome::Applied(offer) = write::<Invite>(
         client,
@@ -61,6 +64,7 @@ async fn join(client: &CellClient, id: Uuid, owner: Uuid, person: Uuid, version:
         ChangeOutcome::Applied(_)
     ));
 }
+
 async fn fixture() -> Fixture {
     let server = fixtures::fixture().await;
     let client = &server.cells().unwrap();
@@ -94,6 +98,7 @@ async fn fixture() -> Fixture {
         bob,
     }
 }
+
 fn request(actor: Uuid, command: Command) -> Request {
     Request {
         actor,
@@ -101,6 +106,7 @@ fn request(actor: Uuid, command: Command) -> Request {
         command,
     }
 }
+
 async fn create(f: &Fixture, person: Uuid, name: &str, visibility: Visibility) -> Uuid {
     let input = request(
         person,
@@ -118,6 +124,7 @@ async fn create(f: &Fixture, person: Uuid, name: &str, visibility: Visibility) -
     );
     id
 }
+
 async fn own(f: &Fixture, actor: Uuid, id: Uuid) -> View {
     read::<Get>(
         &f.server.cells().unwrap(),
@@ -127,6 +134,7 @@ async fn own(f: &Fixture, actor: Uuid, id: Uuid) -> View {
     .await
     .unwrap()
 }
+
 async fn change_member(
     f: &Fixture,
     who: Uuid,
@@ -150,6 +158,7 @@ async fn change_member(
     );
     input
 }
+
 async fn listed(f: &Fixture, actor: Uuid, search: &str) -> reads::Listing {
     read::<List>(
         &f.server.cells().unwrap(),

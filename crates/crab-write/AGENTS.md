@@ -12,11 +12,11 @@ Owns shared Capsule initialization/publication and captured browse-index mechani
 1. `crates/crab-write/src/lib.rs` — shared API and source-preserving errors.
 2. `crates/crab-write/src/journal.rs` — `commit_edits / compact_for_owner`: commit preconditions and uncertain outcomes.
 3. `crates/crab-write/src/namespace.rs` — `with_ref_namespace`: namespace lease around ref-set changes.
-4. `crates/crab-write/src/generation.rs` and `src/generation/browse.rs` — fenced ownership and caller-captured browse-index construction.
-5. `crates/crab-write/src/capsule_protocol.rs` — `initialize / prepare_publication / publish_prepared`: native Capsule authority.
+4. `crates/crab-write/src/generation/mod.rs` and `src/generation/browse.rs` — fenced ownership and caller-captured browse-index construction.
+5. `crates/crab-write/src/capsule_protocol/mod.rs` — `initialize / prepare_publication / publish_prepared`: native Capsule authority.
 
 Trace one path: `crates/crab-remote/src/publication.rs` → prepared Capsule
-publication in `crates/crab-write/src/capsule_protocol.rs` → conditional ref-head
+publication in `crates/crab-write/src/capsule_protocol/mod.rs` → conditional ref-head
 and transaction metadata in `crates/crab-metadata/src/capsule_protocol/`.
 
 ## Common changes
@@ -25,7 +25,7 @@ and transaction metadata in `crates/crab-metadata/src/capsule_protocol/`.
 | --- | --- | --- |
 | Ref publication | `crates/crab-write/src/journal.rs` | `crab/src/git/push.rs` |
 | Read readiness | `crates/crab-write/src/generation/browse.rs` | `crates/crab-remote/src/browse_indexes.rs` |
-| Repository initialization | `crates/crab-write/src/capsule_protocol.rs::initialize` | `crab/src/cmd/init.rs`, SDK, gateway and view-service callers |
+| Repository initialization | `crates/crab-write/src/capsule_protocol/mod.rs::initialize` | `crab/src/cmd/init.rs`, SDK, gateway and view-service callers |
 
 ## Invariants
 
@@ -34,7 +34,7 @@ and transaction metadata in `crates/crab-metadata/src/capsule_protocol/`.
 - Cancellation-sensitive capsule callers use `prepare_publication`, check their
   lease token, then await `publish_prepared` through commit resolution. Do not
   drop publication on renewal loss or reinterpret committed success as cleanup
-  failure. Source: `crates/crab-write/src/capsule_protocol.rs`.
+  failure. Source: `crates/crab-write/src/capsule_protocol/mod.rs`.
 - Foreground compaction preserves large historical runs, bounds ordinary input
   bytes, and respects the persisted 64-segment/512-capsule ceilings. Selected
   windows may precede the new leaf; load each selected source by identity.
@@ -44,7 +44,7 @@ and transaction metadata in `crates/crab-metadata/src/capsule_protocol/`.
 - Ref-head retries require readback of the exact original state and retain its
   conditional token. Matching candidate bytes prove commit; unreadable state
   stays uncertain. Bound readback for both original and candidate head sizes.
-  Source: `crates/crab-write/src/capsule_protocol.rs`.
+  Source: `crates/crab-write/src/capsule_protocol/mod.rs`.
 - Maintenance combines operation and cleanup errors through `finish_after_cleanup`
   in `crates/crab-write/src/lib.rs`. Namespace publication preserves a known
   committed result even after lease failure; keep that distinct outcome policy.
@@ -62,7 +62,7 @@ No declared Cargo features. Dependencies enable storage/index/lease capabilities
 
 ## Verification
 
-Integration tests `crates/crab-write/tests/journal.rs` and `crates/crab-write/tests/generation.rs` exercise retained journal and ownership boundaries. Inline Capsule protocol tests exercise native initialization, publication, checkpointing and recovery. The unused mutable inventory publisher and initial-manifest publisher are removed.
+Integration tests `crates/crab-write/tests/journal.rs` and `crates/crab-write/tests/generation.rs` exercise retained journal and ownership boundaries. Unit tests for the Capsule protocol exercise native initialization, publication, checkpointing and recovery. The unused mutable inventory publisher and initial-manifest publisher are removed.
 
 Run from repository root; root `AGENTS.md` owns build directories and caching.
 

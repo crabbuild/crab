@@ -57,6 +57,7 @@ fn schema(context: &Transaction<'_>) -> Result<Schema> {
 }
 
 pub(crate) struct Get;
+
 impl Read for Get {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 60;
@@ -69,6 +70,7 @@ impl Read for Get {
 }
 
 pub(crate) struct Active;
+
 impl Read for Active {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 61;
@@ -98,6 +100,7 @@ pub(crate) enum Outcome {
 }
 
 pub(crate) struct Replace;
+
 impl Mutation for Replace {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 60;

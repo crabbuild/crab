@@ -76,6 +76,7 @@ pub(super) fn routes() -> Router<Arc<Server>> {
         )
         .layer(axum::extract::DefaultBodyLimit::max(96 * 1024))
 }
+
 async fn default_access(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -95,6 +96,7 @@ async fn default_access(
     app::account(&principal)?;
     Ok(Json(preview))
 }
+
 async fn access(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -175,6 +177,7 @@ async fn access(
     app::account(&principal)?;
     Ok(Json(serde_json::to_value(current)?))
 }
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Collection {
@@ -186,11 +189,13 @@ struct Collection {
     repository: Option<Uuid>,
     linkable: bool,
 }
+
 fn public_project(project: &projects::Project) -> Value {
     // Creator membership incarnations protect writes inside the native Cell;
     // browser metadata must not become a second representation of grant state.
     json!({"id":project.id,"definition":project.definition,"properties":project.properties,"version":project.version,"archived":project.archived,"created_at":project.created_at,"updated_at":project.updated_at})
 }
+
 async fn list(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -235,6 +240,7 @@ async fn list(
         json!({"items":page.items.iter().map(public_project).collect::<Vec<_>>(),"next":page.next,"revision":page.revision,"can_create":page.can_create}),
     ))
 }
+
 async fn project(
     server: &Server,
     principal: &Principal,
@@ -256,6 +262,7 @@ async fn project(
         .output
         .ok_or(Error::NotFound)
 }
+
 async fn accessible(
     server: &Server,
     principal: &Principal,
@@ -272,6 +279,7 @@ async fn accessible(
         Err(error) => Err(error),
     }
 }
+
 async fn owned_repository(
     server: &Server,
     principal: &Principal,
@@ -302,9 +310,11 @@ async fn owned_repository(
         .then_some(repo)
         .ok_or(Error::NotFound)
 }
+
 fn repository(repo: &Repository) -> Value {
     json!({"id":repo.id,"owner":repo.config.owner,"name":repo.config.name})
 }
+
 async fn detail(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -388,6 +398,7 @@ async fn detail(
         json!({"project":public_project(&current.project),"can_manage":current.can_manage,"can_admin":current.can_admin,"repositories":repositories,"restricted_repositories":view.repositories.len()-repositories.len(),"lead":profiles.first().cloned().flatten(),"issue_types":types,"default_repository":default_repository,"default_repository_configured":configured.is_some()}),
     ))
 }
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Filter {
@@ -588,6 +599,7 @@ async fn items(
         json!({"page":{"project":public_project(&current.project),"items":rows,"next":page.next,"counts":page.counts,"total":page.total,"revision":page.view.project.version,"issue_types":sources.types.unwrap_or_default(),"type_cursor":type_scope.map(|filter| filter.cursor),"group_counts":issue_type_counts.or(group_counts)},"can_manage":current.can_manage}),
     ))
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CandidateFilter {
@@ -595,6 +607,7 @@ struct CandidateFilter {
     #[serde(default)]
     q: String,
 }
+
 async fn candidates(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -632,12 +645,14 @@ async fn candidates(
     }
     Ok(Json(json!({"items":items})))
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Submission {
     request_id: Uuid,
     command: Command,
 }
+
 async fn submit(
     server: Arc<Server>,
     principal: Principal,
@@ -883,6 +898,7 @@ async fn submit_change(
             .await,
     )
 }
+
 async fn change(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -896,6 +912,7 @@ async fn change(
         .await
         .map_err(|error| error.into_response().into())
 }
+
 async fn cancel(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,

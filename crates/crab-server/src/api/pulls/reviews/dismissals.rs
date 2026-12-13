@@ -12,6 +12,7 @@ pub(super) fn routes() -> Router<Arc<Server>> {
         put(dismiss),
     )
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
@@ -19,6 +20,7 @@ struct Input {
     version: u64,
     body: String,
 }
+
 async fn dismiss(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,

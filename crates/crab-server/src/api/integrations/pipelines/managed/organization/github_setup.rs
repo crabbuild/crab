@@ -361,4 +361,5 @@ async fn exchange(server: &Server, org: Uuid, actor: Uuid, input: Step) -> Resul
 }
 
 #[cfg(test)]
+#[path = "github_setup_tests.rs"]
 mod tests;

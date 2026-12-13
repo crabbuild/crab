@@ -74,4 +74,5 @@ async fn set(
 }
 
 #[cfg(test)]
+#[path = "stars_tests.rs"]
 mod tests;

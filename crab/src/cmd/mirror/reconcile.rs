@@ -1033,4 +1033,5 @@ fn render_check(check: &MirrorCheckSummary, mode: OutputMode) {
 }
 
 #[cfg(test)]
+#[path = "reconcile_tests.rs"]
 mod tests;

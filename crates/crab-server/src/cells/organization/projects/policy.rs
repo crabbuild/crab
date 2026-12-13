@@ -44,6 +44,7 @@ fn preview(context: &Transaction<'_>, policy: DefaultAccess) -> Result<Preview> 
 }
 
 pub(crate) struct GetDefaultAccess;
+
 impl Read for GetDefaultAccess {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 92;

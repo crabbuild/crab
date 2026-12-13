@@ -352,6 +352,7 @@ async fn active_reader_defers_push_retirement_until_its_bytes_are_consumed() {
 
 #[derive(Default)]
 struct Opens(AtomicU64);
+
 impl StagingMetrics for Opens {
     fn inc_prepared_source_xorb_open(&self) {
         self.0.fetch_add(1, Ordering::Relaxed);

@@ -30,11 +30,13 @@ struct Recorded {
     root_gets: AtomicUsize,
     census_hook: renewal::CensusHook,
 }
+
 impl std::fmt::Display for Recorded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("offline recovery test provider")
     }
 }
+
 #[async_trait]
 impl ObjectStore for Recorded {
     async fn put_opts(
@@ -76,6 +78,7 @@ impl ObjectStore for Recorded {
         }
         Ok(result)
     }
+
     async fn put_multipart_opts(
         &self,
         path: &Path,
@@ -84,6 +87,7 @@ impl ObjectStore for Recorded {
         self.writes.lock().unwrap().push(path.to_string());
         self.inner.put_multipart_opts(path, options).await
     }
+
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
         if path.as_ref().ends_with("/v2/root") {
             self.root_gets.fetch_add(1, Ordering::SeqCst);
@@ -125,6 +129,7 @@ impl ObjectStore for Recorded {
         }
         Ok(result)
     }
+
     fn delete_stream(
         &self,
         paths: BoxStream<'static, object_store::Result<Path>>,
@@ -138,6 +143,7 @@ impl ObjectStore for Recorded {
         });
         self.inner.delete_stream(paths.boxed())
     }
+
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         if let Some(change) = self.census_hook.before_list(prefix) {
             let inner = Arc::clone(&self.inner);
@@ -197,9 +203,11 @@ impl ObjectStore for Recorded {
             })
             .boxed()
     }
+
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
+
     async fn copy_opts(
         &self,
         from: &Path,
@@ -321,6 +329,7 @@ async fn inspection(
         .await
         .unwrap()
 }
+
 fn abandon(
     target: &ImportRecoveryTarget,
     observation: ImportRecoveryObservation,
@@ -336,6 +345,7 @@ fn abandon(
         confirmation: format!("{}/{}", target.owner, target.name),
     }
 }
+
 async fn bytes(catalog: &CatalogStore, path: &Path) -> bytes::Bytes {
     catalog
         .root

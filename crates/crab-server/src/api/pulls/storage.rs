@@ -152,6 +152,7 @@ pub(super) struct PullDetail {
     pub pull: PullRequest,
     pub lifecycle: crate::cells::repository::PullLifecycle,
 }
+
 pub(super) async fn detail(
     server: &Server,
     repo: &Repository,
@@ -650,6 +651,7 @@ pub(super) async fn begin_merge(
 ) -> Result<PullRequest> {
     transition_merge(server, repo, pull, record, PullMergeTransition::Begin).await
 }
+
 pub(super) async fn abort_merge(
     server: &Server,
     repo: &Repository,
@@ -660,6 +662,7 @@ pub(super) async fn abort_merge(
         .await
         .map(drop)
 }
+
 pub(super) async fn complete_merge(
     server: &Server,
     repo: &Repository,
@@ -747,6 +750,7 @@ pub(super) fn from_author(value: crate::cells::repository::RepositoryAuthor) -> 
         name: value.name,
     }
 }
+
 fn from_merge(value: crate::cells::repository::PullMerge) -> PullMerge {
     PullMerge {
         request_id: Uuid::from_bytes(value.request_id).to_string(),
@@ -763,6 +767,7 @@ fn from_merge(value: crate::cells::repository::PullMerge) -> PullMerge {
         tested_candidate: value.tested_candidate,
     }
 }
+
 fn cell_merge(value: &PullMerge) -> Result<crate::cells::repository::PullMerge> {
     Ok(crate::cells::repository::PullMerge {
         request_id: submission_id(&value.request_id)?,
@@ -779,6 +784,7 @@ fn cell_merge(value: &PullMerge) -> Result<crate::cells::repository::PullMerge> 
         tested_candidate: value.tested_candidate,
     })
 }
+
 fn to_merge(
     input: &NewPullMerge,
     commit_oid: String,
@@ -800,6 +806,7 @@ fn to_merge(
         tested_candidate: input.tested_candidate_oid.is_some(),
     })
 }
+
 pub(super) fn from_pull(value: PullRecord) -> PullRequest {
     PullRequest {
         draft: value.draft,
@@ -835,6 +842,7 @@ pub(super) fn from_pull(value: PullRecord) -> PullRequest {
         updated_at: value.updated_at_ms,
     }
 }
+
 pub(in crate::api) fn from_comment(
     value: crate::cells::repository::PullCommentRecord,
 ) -> PullComment {

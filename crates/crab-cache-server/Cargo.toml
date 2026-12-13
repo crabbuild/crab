@@ -11,7 +11,7 @@ path = "src/lib.rs"
 
 [[bin]]
 name = "crab-cache-server"
-path = "src/bin/crab_cache.rs"
+path = "src/bin/crab_cache/main.rs"
 
 [dependencies]
 axum = { version = "0.8", features = ["json", "matched-path"] }

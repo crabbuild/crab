@@ -73,6 +73,7 @@ pub(crate) struct CreateTokenInput {
 }
 
 pub(crate) struct CreateToken;
+
 impl Mutation for CreateToken {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 10;
@@ -147,6 +148,7 @@ pub(crate) struct RevokeTokenInput {
 }
 
 pub(crate) struct RevokeToken;
+
 impl Mutation for RevokeToken {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 11;
@@ -194,6 +196,7 @@ impl Mutation for RevokeToken {
 }
 
 pub(crate) struct ListTokens;
+
 impl Read for ListTokens {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 12;
@@ -255,6 +258,7 @@ pub(crate) struct VerifiedToken {
 }
 
 pub(crate) struct VerifyToken;
+
 impl Read for VerifyToken {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 13;

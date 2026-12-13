@@ -348,4 +348,5 @@ fn parse_timestamped_commit(line: &str) -> Result<(u64, &str, &str)> {
 }
 
 #[cfg(test)]
+#[path = "recent_tests.rs"]
 mod tests;

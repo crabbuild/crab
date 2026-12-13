@@ -223,6 +223,7 @@ struct ListParameters {
     state: Option<String>,
     q: Option<String>,
 }
+
 impl ListParameters {
     fn limit(&self) -> Result<usize> {
         let limit = self.limit.unwrap_or(30);

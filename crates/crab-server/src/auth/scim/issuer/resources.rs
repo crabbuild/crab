@@ -11,6 +11,7 @@ pub(in crate::auth::scim) struct User {
     pub(in crate::auth::scim) updated: String,
     pub(in crate::auth::scim) deleted: bool,
 }
+
 impl User {
     pub(in crate::auth::scim) fn tag(&self) -> String {
         format!("W/\"{}\"", self.version)
@@ -29,6 +30,7 @@ pub(in crate::auth::scim) struct Group {
     pub(in crate::auth::scim) updated: String,
     pub(in crate::auth::scim) deleted: bool,
 }
+
 impl Group {
     pub(in crate::auth::scim) fn tag(&self) -> String {
         format!("W/\"{}\"", self.revision)

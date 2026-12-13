@@ -669,6 +669,7 @@ where
 }
 
 #[cfg(test)]
+#[path = "publication_lease_tests.rs"]
 mod lease_tests;
 
 #[cfg(test)]

@@ -237,6 +237,7 @@ pub(crate) enum ReplaceOutcome {
 }
 
 pub(crate) struct Replace;
+
 impl Mutation for Replace {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 46;
@@ -358,6 +359,7 @@ pub(super) fn version(context: &Transaction<'_>) -> Result<u64> {
 }
 
 pub(crate) struct Get;
+
 impl Read for Get {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 46;
@@ -381,6 +383,7 @@ pub(crate) struct Repository {
 }
 
 pub(crate) struct Applicable;
+
 impl Read for Applicable {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 47;
@@ -423,6 +426,7 @@ impl Read for Applicable {
 }
 
 pub(crate) struct NameProtection;
+
 impl Read for NameProtection {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 59;

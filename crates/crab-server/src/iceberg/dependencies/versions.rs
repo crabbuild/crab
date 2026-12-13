@@ -97,9 +97,11 @@ impl ObjectStore for Provider {
         };
         Ok(result)
     }
+
     async fn put_opts(&self, path: &Path, body: PutPayload, opts: PutOptions) -> Result<PutResult> {
         self.inner.put_opts(path, body, opts).await
     }
+
     async fn put_multipart_opts(
         &self,
         path: &Path,
@@ -107,18 +109,22 @@ impl ObjectStore for Provider {
     ) -> Result<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(path, opts).await
     }
+
     fn delete_stream(
         &self,
         paths: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
         self.inner.delete_stream(paths)
     }
+
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
         self.inner.list(prefix)
     }
+
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
+
     async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> Result<()> {
         self.inner.copy_opts(from, to, opts).await
     }

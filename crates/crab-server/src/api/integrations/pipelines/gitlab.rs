@@ -28,7 +28,7 @@ async fn list<T: serde::de::DeserializeOwned>(
         .query(query)
         .query(&[("per_page", "50")]);
     #[cfg(test)]
-    let request = deployments::tests::route(request);
+    let request = deployments::route(request);
     let mut rows: Vec<T> = http::send(request)
         .await
         .map_err(|_| Error::Invalid(message))?;
@@ -179,9 +179,11 @@ impl Adapter for GitLab {
     fn provider(&self) -> Provider {
         Provider::Gitlab
     }
+
     fn label(&self) -> String {
         format!("Project {} · {}", self.job.project_id, self.job.branch)
     }
+
     fn revision(&self) -> [u8; 32] {
         *blake3::hash(format!("{}\0{}", self.label(), self.job.commit).as_bytes()).as_bytes()
     }

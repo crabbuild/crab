@@ -342,6 +342,7 @@ pub(crate) fn decode_cursor(
 pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
+
 pub(super) fn decode_hex(value: &str) -> std::result::Result<Vec<u8>, ApiError> {
     if !value.len().is_multiple_of(2)
         || !value.bytes().all(|byte| byte.is_ascii_hexdigit())

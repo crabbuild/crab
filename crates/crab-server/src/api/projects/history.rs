@@ -8,6 +8,7 @@ pub(super) struct Cursor {
     before: Option<u64>,
     after: Option<u64>,
 }
+
 pub(super) async fn read(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,

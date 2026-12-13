@@ -264,4 +264,5 @@ async fn replace(
 }
 
 #[cfg(test)]
+#[path = "rulesets_tests.rs"]
 mod tests;

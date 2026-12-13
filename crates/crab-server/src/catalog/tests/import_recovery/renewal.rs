@@ -18,11 +18,13 @@ pub(super) struct CensusHook {
     calls: AtomicUsize,
     fired: AtomicUsize,
 }
+
 impl std::fmt::Debug for CensusHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CensusHook").finish_non_exhaustive()
     }
 }
+
 impl CensusHook {
     fn arm(&self, lease: GcFenceLease, change: Change) {
         self.calls.store(0, Ordering::SeqCst);
@@ -52,6 +54,7 @@ pub(super) struct CensusChange {
     lease: GcFenceLease,
     change: Change,
 }
+
 impl CensusChange {
     pub(super) async fn apply(self, store: &Arc<dyn ObjectStore>) -> object_store::Result<()> {
         let domain = self.lease.domain();

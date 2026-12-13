@@ -98,8 +98,8 @@ pub(in crate::cells) fn initialize(
             | (search::index::GetSearchIndexStatus::ID, false)
     );
     #[cfg(test)]
-    let maintenance = maintenance
-        || (operation == assignments::migration::tests::InspectColumns::ID && !mutation);
+    let maintenance =
+        maintenance || (operation == assignments::migration::InspectColumns::ID && !mutation);
     if !maintenance {
         assignments::ensure_ready(context)?;
     }

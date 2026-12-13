@@ -20,6 +20,7 @@ mod people;
 pub(super) mod review_teams;
 mod reviews;
 mod team_mentions;
+
 pub(super) async fn resolve_people(
     server: &Server,
     principal: &Principal,
@@ -229,6 +230,7 @@ pub(super) struct ListParameters {
     pub sort: Option<crate::cells::repository::search::index::Sort>,
     pub direction: Option<crate::cells::repository::search::index::Direction>,
 }
+
 impl ListParameters {
     pub(super) fn input(
         &self,

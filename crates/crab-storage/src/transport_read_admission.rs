@@ -396,4 +396,5 @@ impl Body for AdmissionBody {
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test assertions")]
+#[path = "transport_read_admission_tests.rs"]
 mod tests;

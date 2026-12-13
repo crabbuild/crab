@@ -517,4 +517,5 @@ async fn page(
 }
 
 #[cfg(test)]
+#[path = "personal_work_tests.rs"]
 mod tests;

@@ -111,6 +111,7 @@ mod tests {
             assert_eq!(seen, vec![2]);
         }
     }
+
     use crate::hash::MerkleHash;
     use std::io::Cursor;
 

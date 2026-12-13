@@ -6,6 +6,7 @@ use futures_util::TryStreamExt;
 use object_store::ObjectStoreExt;
 use std::path::Path;
 use std::process::Command;
+
 pub fn git<S: AsRef<std::ffi::OsStr> + std::fmt::Debug>(directory: &Path, args: &[S]) -> String {
     let output = Command::new("git")
         .current_dir(directory)

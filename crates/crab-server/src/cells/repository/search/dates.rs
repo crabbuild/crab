@@ -141,4 +141,5 @@ fn period(value: &str) -> Result<(i64, i64), &'static str> {
 }
 
 #[cfg(test)]
+#[path = "dates_tests.rs"]
 mod tests;

@@ -911,6 +911,7 @@ impl CatalogRecord {
         let previous = self.metadata_updated_at_ms.or(self.created_at_ms);
         self.metadata_updated_at_ms = Some(now_ms.max(previous.unwrap_or_default()));
     }
+
     pub fn organization_id(&self) -> Option<Uuid> {
         self.organization.as_ref().map(|access| access.id)
     }

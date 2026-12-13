@@ -2,6 +2,7 @@ use super::*;
 use crate::tests::http::{Harness, organizations::bootstrap};
 use reqwest::{Method, Response};
 use serde_json::{Value, json};
+
 async fn join(h: &Harness, id: Uuid, alice: &str, bob: &str, person: Uuid, version: u64) {
     let offer: Value = h
         .write(
@@ -26,12 +27,14 @@ async fn join(h: &Harness, id: Uuid, alice: &str, bob: &str, person: Uuid, versi
     .error_for_status()
     .unwrap();
 }
+
 async fn login(h: &Harness) -> (String, String) {
     let alice = h.login().await;
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;
     (alice, bob)
 }
+
 async fn change(h: &Harness, id: Uuid, cookie: &str, command: Value) -> Response {
     h.write(
         Method::POST,
@@ -41,6 +44,7 @@ async fn change(h: &Harness, id: Uuid, cookie: &str, command: Value) -> Response
     )
     .await
 }
+
 #[tokio::test]
 async fn public_team_routes_preserve_secret_visibility_and_current_maintainer_authority() {
     let h = Harness::new(false).await;
@@ -161,6 +165,7 @@ async fn public_team_routes_preserve_secret_visibility_and_current_maintainer_au
     );
     h.close().await;
 }
+
 #[tokio::test]
 async fn minimal_acknowledgements_recover_after_org_removal_without_restoring_team_membership() {
     let h = Harness::new(false).await;
@@ -244,6 +249,7 @@ async fn minimal_acknowledgements_recover_after_org_removal_without_restoring_te
     h.json("/api/repos?owner=team&name=private", &bob).await;
     h.close().await;
 }
+
 #[tokio::test]
 async fn cancellation_fences_late_requests_and_role_denials_do_not_trap_an_unknown_submission() {
     let h = Harness::new(false).await;
@@ -299,6 +305,7 @@ async fn cancellation_fences_late_requests_and_role_denials_do_not_trap_an_unkno
     assert_eq!(h.json(&root, &alice).await["items"], json!([]));
     h.close().await;
 }
+
 #[tokio::test]
 async fn policy_and_page_cursors_are_organization_scoped_and_creation_is_not_repo_administration() {
     let h = Harness::new(false).await;

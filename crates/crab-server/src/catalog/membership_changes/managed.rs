@@ -10,6 +10,7 @@ pub(crate) struct ProvisioningInitiator {
     pub generation: Uuid,
     pub projection_revision: u64,
 }
+
 impl ProvisioningInitiator {
     pub(in crate::catalog) fn valid(&self) -> bool {
         !self.issuer.is_empty()
@@ -29,6 +30,7 @@ pub(crate) enum MembershipInitiator {
     Human(MembershipActor),
     Provisioning(ProvisioningInitiator),
 }
+
 impl MembershipInitiator {
     pub(in crate::catalog) fn valid(&self) -> bool {
         match self {
@@ -46,6 +48,7 @@ pub(crate) struct ManagedProjectionDecision {
     pub initiator: ProvisioningInitiator,
     pub identities: BTreeMap<Uuid, IdentityKey>,
 }
+
 impl ManagedProjectionDecision {
     pub(super) fn valid(&self, organization: Uuid) -> bool {
         let binding = &self.decision.input.binding;

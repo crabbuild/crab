@@ -375,4 +375,5 @@ impl FileSource {
 }
 
 #[cfg(test)]
+#[path = "materialize_tests.rs"]
 mod tests;

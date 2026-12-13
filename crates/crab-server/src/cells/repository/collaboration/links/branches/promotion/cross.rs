@@ -52,6 +52,7 @@ pub(in crate::cells::repository) fn record(
 }
 
 pub(crate) struct Get;
+
 impl Read for Get {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 472;
@@ -64,6 +65,7 @@ impl Read for Get {
 }
 
 pub(crate) struct Pending;
+
 impl Read for Pending {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 474;
@@ -80,6 +82,7 @@ impl Read for Pending {
 }
 
 pub(crate) struct Complete;
+
 impl Mutation for Complete {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 472;
@@ -111,6 +114,7 @@ pub(crate) struct Page {
 }
 
 pub(crate) struct Backfill;
+
 impl Read for Backfill {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 473;
@@ -156,6 +160,7 @@ fn backfill_position(context: &Transaction<'_>, organization: Uuid) -> Result<Po
 }
 
 pub(crate) struct Advance;
+
 impl Mutation for Advance {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 473;

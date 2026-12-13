@@ -14,43 +14,43 @@ neither status establishes passing tests or release qualification.
 | Remote commit/file edits / atomic refs | http | Outside 1.0 | excluded | — | — |
 | Open local, stage, commit, status, checkout | direct | Required | implemented | 5 | `crates/crab-sdk/tests/local_edit.rs::stage_commit_push_round_trip` |
 | Open local, stage, commit, status, checkout | managed | Required | implemented | 6 | `crates/crab-sdk/tests/managed.rs::managed_lifecycle_round_trip` |
-| Open local, stage, commit, status, checkout | http | Required | implemented | 6 | `crates/crab-sdk/tests/http_git.rs::local_edit_http_contract` |
+| Open local, stage, commit, status, checkout | http | Required | implemented | 6 | `crates/crab-sdk/tests/http_git/main.rs::local_edit_http_contract` |
 | Clone full / branch / lazy or hydrated | direct | Required | implemented | 4 | `crates/crab-sdk/tests/local_fetch.rs::clone_uses_explicit_tools_without_helper_path` |
 | Clone full / branch / lazy or hydrated | managed | Required | implemented | 6 | `crates/crab-sdk/tests/managed.rs::managed_lifecycle_round_trip` |
-| Clone full / branch / lazy or hydrated | http | Required | implemented | 6 | `crates/crab-sdk/tests/http_git.rs::native_http_round_trip` |
+| Clone full / branch / lazy or hydrated | http | Required | implemented | 6 | `crates/crab-sdk/tests/http_git/main.rs::native_http_round_trip` |
 | Fetch refs / tags / prune | direct | Required | implemented | 4 | `crates/crab-sdk/tests/local_fetch.rs::fetch_recovers_each_metadata_boundary` |
 | Fetch refs / tags / prune | managed | Required | implemented | 6 | `crates/crab-sdk/tests/managed.rs::managed_local_matrix_contract` |
-| Fetch refs / tags / prune | http | Required | implemented | 6 | `crates/crab-sdk/tests/http_git.rs::fetch_http_contract` |
+| Fetch refs / tags / prune | http | Required | implemented | 6 | `crates/crab-sdk/tests/http_git/main.rs::fetch_http_contract` |
 | Shallow clone, deepen, unshallow | direct | Required | implemented | 4 | `crates/crab-sdk/tests/local_fetch.rs::shallow_deepen_unshallow_round_trip` |
 | Shallow clone, deepen, unshallow | managed | Required when service advertises support | implemented | 6 | `crates/crab-sdk/tests/managed.rs::managed_local_matrix_contract` |
-| Shallow clone, deepen, unshallow | http | Required within server capabilities | implemented | 6 | `crates/crab-sdk/tests/http_git.rs::shallow_http_contract` |
+| Shallow clone, deepen, unshallow | http | Required within server capabilities | implemented | 6 | `crates/crab-sdk/tests/http_git/main.rs::shallow_http_contract` |
 | Pull FF / merge / rebase, continue / abort | direct | Required | implemented | 5 | `crates/crab-sdk/tests/local_pull.rs::merge_and_rebase_resume_conflicts` |
 | Pull FF / merge / rebase, continue / abort | managed | Required | implemented | 6 | `crates/crab-sdk/tests/managed.rs::managed_local_matrix_contract` |
-| Pull FF / merge / rebase, continue / abort | http | Required | implemented | 6 | `crates/crab-sdk/tests/http_git.rs::pull_http_contract` |
+| Pull FF / merge / rebase, continue / abort | http | Required | implemented | 6 | `crates/crab-sdk/tests/http_git/main.rs::pull_http_contract` |
 | Push branch/tag create/update/delete | direct | Required | implemented | 5 | `crates/crab-sdk/tests/local_edit.rs::stage_commit_push_round_trip` |
 | Push branch/tag create/update/delete | managed | Required under server policy | implemented | 6 | `crates/crab-sdk/tests/managed.rs::managed_local_matrix_contract` |
-| Push branch/tag create/update/delete | http | Required under server policy | implemented | 6 | `crates/crab-sdk/tests/http_git.rs::native_http_round_trip` |
+| Push branch/tag create/update/delete | http | Required under server policy | implemented | 6 | `crates/crab-sdk/tests/http_git/main.rs::native_http_round_trip` |
 | Atomic multi-ref push | direct | Required | implemented | 5 | `crates/crab-sdk/tests/remote_write.rs::stale_ref_batch_changes_no_refs` |
 | Atomic multi-ref push | managed | Required if advertised; otherwise rejected | implemented | 6 | `crates/crab-sdk/tests/managed.rs::managed_local_matrix_contract` |
-| Atomic multi-ref push | http | Required if advertised; otherwise rejected | implemented | 6 | `crates/crab-sdk/tests/http_git.rs::atomic_push_http_contract` |
+| Atomic multi-ref push | http | Required if advertised; otherwise rejected | implemented | 6 | `crates/crab-sdk/tests/http_git/main.rs::atomic_push_http_contract` |
 | Force-with-lease | direct | Required for direct authorized writes | implemented | 5 | `crates/crab-sdk/tests/remote_write.rs::stale_ref_batch_changes_no_refs` |
 | Force-with-lease | managed | Required if allowed; otherwise rejected | implemented | 6 | `crates/crab-sdk/tests/managed.rs::managed_local_matrix_contract` |
-| Force-with-lease | http | Rejected by current Crab HTTP server | implemented | 6 | `crates/crab-sdk/tests/http_git.rs::server_force_rejection_is_typed` |
+| Force-with-lease | http | Rejected by current Crab HTTP server | implemented | 6 | `crates/crab-sdk/tests/http_git/main.rs::server_force_rejection_is_typed` |
 | Push dry-run | direct | Validate plan; no remote writes/leases | implemented | 5 | `crates/crab-sdk/tests/local_edit.rs::dry_run_creates_no_remote_objects` |
 | Push dry-run | managed | Local validation only; report server validation unavailable | implemented | 6 | `crates/crab-sdk/tests/managed.rs::managed_local_matrix_contract` |
-| Push dry-run | http | Git/server advertised behavior; never claim admission reservation | implemented | 6 | `crates/crab-sdk/tests/http_git.rs::dry_run_http_contract` |
+| Push dry-run | http | Git/server advertised behavior; never claim admission reservation | implemented | 6 | `crates/crab-sdk/tests/http_git/main.rs::dry_run_http_contract` |
 | Partial clone filters / lazy Git object fetching | direct | Rejected | implemented | 4 | `crates/crab-sdk/tests/local_fetch.rs::partial_clone_rejected_before_mutation` |
 | Partial clone filters / lazy Git object fetching | managed | Rejected | implemented | 6 | `crates/crab-sdk/tests/managed.rs::managed_local_matrix_contract` |
-| Partial clone filters / lazy Git object fetching | http | Rejected by SDK 1.0 | implemented | 6 | `crates/crab-sdk/tests/http_git.rs::unsupported_http_extensions_remain_disabled` |
+| Partial clone filters / lazy Git object fetching | http | Rejected by SDK 1.0 | implemented | 6 | `crates/crab-sdk/tests/http_git/main.rs::unsupported_http_extensions_remain_disabled` |
 | Recursive submodules, sparse checkout, linked-worktree creation | direct | Rejected | implemented | 4 | `crates/crab-sdk/tests/local_fetch.rs::unsupported_worktree_mutation_preserves_bytes` |
 | Recursive submodules, sparse checkout, linked-worktree creation | managed | Rejected | implemented | 6 | `crates/crab-sdk/tests/managed.rs::managed_local_matrix_contract` |
-| Recursive submodules, sparse checkout, linked-worktree creation | http | Rejected | implemented | 6 | `crates/crab-sdk/tests/http_git.rs::unsupported_http_extensions_remain_disabled` |
+| Recursive submodules, sparse checkout, linked-worktree creation | http | Rejected | implemented | 6 | `crates/crab-sdk/tests/http_git/main.rs::unsupported_http_extensions_remain_disabled` |
 | Open existing linked worktree | direct | Required | implemented | 4 | `crates/crab-sdk/tests/local_fetch.rs::linked_worktree_preserves_sibling` |
 | Open existing linked worktree | managed | Required | implemented | 6 | `crates/crab-sdk/tests/managed.rs::managed_local_matrix_contract` |
-| Open existing linked worktree | http | Required | implemented | 6 | `crates/crab-sdk/tests/http_git.rs::linked_worktree_http_contract` |
+| Open existing linked worktree | http | Required | implemented | 6 | `crates/crab-sdk/tests/http_git/main.rs::linked_worktree_http_contract` |
 | SHA-256 repository format | direct | Rejected | implemented | 1 | `crates/crab-sdk/tests/remote_read.rs::sha256_rejected_before_mutation` |
 | SHA-256 repository format | managed | Rejected | implemented | 6 | `crates/crab-sdk/tests/managed.rs::managed_local_matrix_contract` |
-| SHA-256 repository format | http | Rejected | implemented | 6 | `crates/crab-sdk/tests/http_git.rs::sha256_http_contract` |
+| SHA-256 repository format | http | Rejected | implemented | 6 | `crates/crab-sdk/tests/http_git/main.rs::sha256_http_contract` |
 | Direct initialization / managed lifecycle | direct | Required initialization | implemented | 3 | `crates/crab-sdk/tests/remote_write.rs::initialization_preserves_foreign_content` |
 | Direct initialization / managed lifecycle | managed | Required list/create/rename/archive/restore | implemented | 6 | `crates/crab-sdk/tests/managed.rs::managed_lifecycle_round_trip` |
 | Direct initialization / managed lifecycle | http | Outside 1.0 | excluded | — | — |
@@ -88,6 +88,6 @@ neither status establishes passing tests or release qualification.
 - Phase 6: `crates/crab-sdk/tests/managed.rs::revoked_push_never_commits`
 - Phase 6: `crates/crab-sdk/tests/managed.rs::lost_finalize_reuses_push_id`
 - Phase 6: `crates/crab-sdk/tests/managed.rs::placement_change_invalidates_cached_access`
-- Phase 6: `crates/crab-sdk/tests/http_git.rs::native_http_round_trip`
-- Phase 6: `crates/crab-sdk/tests/http_git.rs::server_force_rejection_is_typed`
-- Phase 6: `crates/crab-sdk/tests/http_git.rs::lost_acknowledgement_is_indeterminate`
+- Phase 6: `crates/crab-sdk/tests/http_git/main.rs::native_http_round_trip`
+- Phase 6: `crates/crab-sdk/tests/http_git/main.rs::server_force_rejection_is_typed`
+- Phase 6: `crates/crab-sdk/tests/http_git/main.rs::lost_acknowledgement_is_indeterminate`

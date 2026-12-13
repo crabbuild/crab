@@ -130,22 +130,27 @@ impl Query {
         collect(&self.expression, select, &mut names);
         names
     }
+
     pub(super) fn needs_lifecycle(&self) -> bool {
         self.expression
             .has_term(|term| matches!(term, Term::Reason(_) | Term::Missing(Metadata::Reason)))
     }
+
     pub(super) fn has_dates(&self) -> bool {
         self.expression
             .has_term(|term| matches!(term, Term::Date(_)))
     }
+
     pub(super) fn needs_pull_lifecycle(&self) -> bool {
         self.expression
             .has_term(|term| matches!(term, Term::Date(filter) if filter.needs_pull_lifecycle()))
     }
+
     fn needs_lock_state(&self) -> bool {
         self.expression
             .has_term(|term| matches!(term, Term::Locked(_)))
     }
+
     pub(crate) fn parse(source: Option<&str>) -> Result<Self, &'static str> {
         let Some(source) = source else {
             return Ok(Self {
@@ -253,6 +258,7 @@ enum Parsed {
     And(Vec<Self>),
     Or(Vec<Self>),
 }
+
 impl Parsed {
     fn finish(self) -> Expression {
         match self {

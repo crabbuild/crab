@@ -310,6 +310,7 @@ impl ObjectStore for FaultStore {
         }
         self.inner.get_opts(location, options).await
     }
+
     async fn put_multipart_opts(
         &self,
         location: &Path,
@@ -317,18 +318,22 @@ impl ObjectStore for FaultStore {
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(location, options).await
     }
+
     fn delete_stream(
         &self,
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
         self.inner.delete_stream(locations)
     }
+
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         self.inner.list(prefix)
     }
+
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
+
     async fn copy_opts(
         &self,
         from: &Path,

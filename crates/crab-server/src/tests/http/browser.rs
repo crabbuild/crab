@@ -2,10 +2,12 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub(crate) struct Browser(String);
+
 impl Browser {
     pub(crate) fn new(name: &str) -> Self {
         Self(format!("crab-test-{name}-{}", Uuid::now_v7().simple()))
     }
+
     pub(crate) async fn sign_in(&self) {
         self.run(&["wait", "--text", "Continue to sign in"]).await;
         self.run(&[
@@ -85,6 +87,7 @@ impl Browser {
         String::from_utf8(output.stdout).unwrap()
     }
 }
+
 impl Drop for Browser {
     fn drop(&mut self) {
         // Failed qualification must close only its own browser, before fixture

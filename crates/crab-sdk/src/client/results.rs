@@ -16,6 +16,7 @@ impl RemoteRepository {
         })
         .await
     }
+
     async fn with_results<T, F, Fut>(
         &self,
         options: OperationOptions,
@@ -52,6 +53,7 @@ impl RemoteRepository {
             })
             .await
     }
+
     pub(crate) async fn results_blob(
         &self,
         hash: String,
@@ -65,6 +67,7 @@ impl RemoteRepository {
         .await
     }
 }
+
 fn json_size<T: serde::Serialize>(value: &T) -> Result<u64> {
     serde_json::to_vec(value)
         .map(|bytes| bytes.len() as u64)
@@ -72,6 +75,7 @@ fn json_size<T: serde::Serialize>(value: &T) -> Result<u64> {
             Error::with_source(ErrorKind::Corruption, "invalid Results response", error)
         })
 }
+
 fn result_error(error: crab_workflow::WorkflowError) -> Error {
     let kind = match &error {
         crab_workflow::WorkflowError::NotFound { .. } => ErrorKind::NotFound,

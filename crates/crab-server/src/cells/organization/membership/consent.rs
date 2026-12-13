@@ -113,6 +113,7 @@ pub(crate) struct OwnerIncarnation {
 }
 
 pub(crate) struct CaptureOwnerConsent;
+
 impl Read for CaptureOwnerConsent {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 116;
@@ -193,11 +194,13 @@ pub(crate) enum OwnerRequestState {
 }
 
 pub(crate) struct OwnerRequestStatus;
+
 impl Read for OwnerRequestStatus {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 115;
     type Input = OwnerRequest;
     type Output = OwnerRequestState;
+
     fn execute(context: &mut Transaction<'_>, input: OwnerRequest) -> Result<Self::Output> {
         ensure_ready(context)?;
         recover(context, &input)
@@ -351,11 +354,13 @@ pub(crate) enum NoEffect {
 }
 
 pub(crate) struct FinishOwnerNoEffect;
+
 impl Mutation for FinishOwnerNoEffect {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 115;
     type Input = NoEffect;
     type Output = OwnerRequestState;
+
     fn execute(
         context: &mut Transaction<'_>,
         input: NoEffect,

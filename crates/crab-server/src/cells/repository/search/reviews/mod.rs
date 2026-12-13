@@ -18,6 +18,7 @@ pub(crate) enum Kind {
     UserReviewRequested,
     TeamReviewRequestedUser,
 }
+
 impl Kind {
     pub(super) fn parse(value: &str) -> Result<Self, &'static str> {
         match value {
@@ -29,6 +30,7 @@ impl Kind {
             _ => Err("Unsupported reviewer qualifier"),
         }
     }
+
     pub(crate) const fn qualifier(self) -> &'static str {
         match self {
             Self::ReviewRequested => "review-requested",
@@ -38,6 +40,7 @@ impl Kind {
             Self::TeamReviewRequestedUser => "team-review-requested-user",
         }
     }
+
     pub(super) const fn direct_predicate(self) -> Option<&'static str> {
         match self {
             Self::ReviewRequested | Self::UserReviewRequested => Some("r.requested = 1"),

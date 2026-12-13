@@ -411,4 +411,8 @@ fn render(deploy: &Value) -> Option<CheckConclusion> {
 }
 
 #[cfg(test)]
-pub(super) mod tests;
+#[path = "deployments_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+pub(super) use tests::{FIXTURE, route};

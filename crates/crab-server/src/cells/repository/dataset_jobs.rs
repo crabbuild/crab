@@ -855,4 +855,8 @@ fn exhausted() -> Receipt {
 }
 
 #[cfg(test)]
-pub(super) mod tests;
+#[path = "dataset_jobs_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+pub(super) use tests::ExpireLease;

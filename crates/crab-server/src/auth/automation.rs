@@ -139,4 +139,5 @@ async fn verification(
 }
 
 #[cfg(test)]
+#[path = "automation_tests.rs"]
 mod tests;

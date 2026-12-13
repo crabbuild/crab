@@ -293,4 +293,5 @@ fn check(cancel: &CancellationToken) -> Result<()> {
 }
 
 #[cfg(test)]
+#[path = "pointer_proof_tests.rs"]
 mod tests;

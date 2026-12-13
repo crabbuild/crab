@@ -11,12 +11,12 @@ Owns provider construction, object paths, conditional writes, transport retries,
 
 1. `crates/crab-storage/src/lib.rs` — Store facade and exports.
 2. `crates/crab-storage/src/layout.rs` — `StoreLayout / canonical_global_content_path`: global versus repository key routing.
-3. `crates/crab-storage/src/store.rs` — `Store`: read/write operations and observers.
+3. `crates/crab-storage/src/store/mod.rs` — `Store`: read/write operations and observers.
 4. `crates/crab-storage/src/cas.rs` — `cas_update_bounded`: bounded load/mutate/conditional-write loop.
 5. `crates/crab-storage/src/error_map.rs` — `classify_auth_error / map_object_store_error`: dependency error classification.
 
 Trace one path: `crates/crab-auth-store/src/lib.rs` (credential conversion) → provider
-builders in `crates/crab-storage/src/provider_store.rs` → object_store builders.
+builders in `crates/crab-storage/src/provider_store/mod.rs` → object_store builders.
 For protocol changes, resolve their locked version from Cargo.lock and read the
 dependency source before asserting provider behavior.
 
@@ -25,7 +25,7 @@ dependency source before asserting provider behavior.
 | Task | Start here | Also inspect |
 | --- | --- | --- |
 | CAS behavior | `crates/crab-storage/src/cas.rs` | `crates/crab-metadata/src/manifest_store.rs` |
-| Provider or target identity | `crates/crab-storage/src/provider_store.rs` | `crates/crab-auth-store/src/lib.rs` |
+| Provider or target identity | `crates/crab-storage/src/provider_store/mod.rs` | `crates/crab-auth-store/src/lib.rs` |
 | Object key layout | `crates/crab-storage/src/layout.rs` | `crates/crab-cache/src/path_class.rs` |
 | Global capsule hint paths | `StoreLayout::capsule_chunk_index_path / capsule_chunk_pages_prefix` in `layout.rs` | `crab-metadata::capsule_protocol::CapsuleChunkIndex` and bucket GC |
 | Private local spills | `crates/crab-storage/src/scratch.rs` | `crates/crab-metadata/src/capsule_protocol/pointer/object/reader/inspection.rs` |
@@ -36,7 +36,7 @@ dependency source before asserting provider behavior.
   prove its declared length. File downloads share bounded validation and remove
   partial destinations on returned errors (best-effort). Callers own cancellation
   cleanup; transport errors retain their source.
-  Source: `crates/crab-storage/src/store.rs` (`get_stream`, `range_get_with_meta`, `download_to_path_bounded`).
+  Source: `crates/crab-storage/src/store/mod.rs` (`get_stream`, `range_get_with_meta`, `download_to_path_bounded`).
 
 - Non-resumable multipart completion uses `crab_storage::multipart::complete_upload`: abort on failure, preserve the completion error, and await cleanup before retry. Durable journal sessions retain their separate recovery protocol.
   Source: `crates/crab-storage/src/multipart.rs`.
@@ -48,20 +48,20 @@ dependency source before asserting provider behavior.
 - Preserve throttling's optional provider source through product conversions;
   local admission errors use no source. Retry classification uses the hint,
   while read diagnostics retain the original chain rather than cloning errors.
-  Sources: `crates/crab-storage/src/error_map.rs`, `crab/src/core/error.rs`.
+  Sources: `crates/crab-storage/src/error_map.rs`, `crab/src/core/error/mod.rs`.
 - Keep CAS conditional create/update and conflict handling distinct from transport retry. The mutation callback may be evaluated more than once.
   Source: `crates/crab-storage/src/cas.rs`.
 - S3 large create-only writes complete multipart with `If-None-Match: *`.
   Part retries reuse explicit indices; the scoped completion condition must
   never affect ordinary multipart overwrites or mutable CAS. Returned failures
   await abort; cancellation schedules abort. Source and regression tests:
-  `crates/crab-storage/src/s3_upload.rs` (inline `tests` module).
+  `crates/crab-storage/src/s3_upload.rs` and `s3_upload_tests.rs`.
 - Large immutable range streams use shared bounded request admission, pin the
   captured source identity and preserve ordered output for caller hash checks.
   Range retries must not expose partial bytes or bypass read admission.
   Complete-body consumers use `get_immutable_bounded` and retain full hash
   checks; materialized body memory is separate from transfer buffering.
-  Source and inline tests: `crates/crab-storage/src/store/parallel_read.rs`.
+  Source and sibling tests in `crates/crab-storage/src/store/parallel_read.rs` and `parallel_read_tests.rs`.
 - Check both loaded and newly serialized CAS object sizes; a successful write must remain within the same read ceiling.
   Source: `crates/crab-storage/src/cas.rs`.
 - Logical bucket identity and credential-free transport target identity serve different consumers; do not derive the latter from display text.
@@ -71,8 +71,8 @@ dependency source before asserting provider behavior.
   path and exact range; routed or staged prefixes, CDN routes and
   `without_cdn_route` stores never reuse it. Hits run the verifier again and a
   rejected hit is dropped. Pass only this store's origin bytes to
-  `verify_and_retain`. Source and inline tests:
-  `crates/crab-storage/src/store/verified_cache.rs`.
+  `verify_and_retain`. Source and sibling tests in
+  `crates/crab-storage/src/store/verified_cache.rs` and `verified_cache_tests.rs`.
 
 - Explicit CDN diagnostics use only admitted immutable read forms. They
   prove both edge reads against a bounded, verified native object before
@@ -104,7 +104,7 @@ needs dedicated credentials and CI.
 
 ## Verification
 
-Inline `crates/crab-storage/src/provider_store.rs` tests exercise construction; `crates/crab-storage/src/cas.rs` covers conditional updates and size ceilings.
+Tests in `crates/crab-storage/src/provider_store/tests.rs` exercise construction; `crates/crab-storage/src/cas_tests.rs` covers conditional updates and size ceilings.
 
 Run from repository root; root `AGENTS.md` owns build directories and caching.
 

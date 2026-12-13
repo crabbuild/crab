@@ -6,10 +6,15 @@ pub(super) trait Row: Sized {
     type Key: Ord + Clone;
     const TARGET_BYTES: usize;
     const MAX_BYTES: u64;
+
     fn key(&self) -> &Self::Key;
+
     fn bytes(&self) -> usize;
+
     fn merge(&mut self, other: Self) -> Result<()>;
+
     fn encode(rows: &[Self]) -> Result<Bytes>;
+
     fn decode(bytes: Bytes) -> Result<Vec<Self>>;
 }
 

@@ -19,6 +19,7 @@ struct Replacement {
     body: Bytes,
     retired_page: Path,
 }
+
 #[derive(Default)]
 struct Hooks {
     replacement: Mutex<Option<Replacement>>,
@@ -31,27 +32,32 @@ struct Hooks {
     tracked_run: Option<Path>,
     tracked_reads: AtomicUsize,
 }
+
 struct ScriptedStore {
     inner: Arc<dyn ObjectStore>,
     read_only: bool,
     hooks: Arc<Hooks>,
 }
+
 impl std::fmt::Debug for ScriptedStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ScriptedStore")
     }
 }
+
 impl std::fmt::Display for ScriptedStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("scripted hint store")
     }
 }
+
 fn denied(path: &Path) -> object_store::Error {
     object_store::Error::PermissionDenied {
         path: path.to_string(),
         source: Box::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
     }
 }
+
 #[async_trait::async_trait]
 impl ObjectStore for ScriptedStore {
     async fn put_opts(
@@ -74,6 +80,7 @@ impl ObjectStore for ScriptedStore {
         }
         self.inner.put_opts(path, body, options).await
     }
+
     async fn put_multipart_opts(
         &self,
         path: &Path,
@@ -85,6 +92,7 @@ impl ObjectStore for ScriptedStore {
         }
         self.inner.put_multipart_opts(path, options).await
     }
+
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
         if self.hooks.tracked_run.as_ref() == Some(path) {
             self.hooks.tracked_reads.fetch_add(1, Ordering::Relaxed);
@@ -119,6 +127,7 @@ impl ObjectStore for ScriptedStore {
         }
         result
     }
+
     fn delete_stream(
         &self,
         paths: BoxStream<'static, object_store::Result<Path>>,
@@ -134,12 +143,15 @@ impl ObjectStore for ScriptedStore {
             })
             .boxed()
     }
+
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         self.inner.list(prefix)
     }
+
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
+
     async fn copy_opts(
         &self,
         from: &Path,

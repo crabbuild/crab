@@ -135,7 +135,7 @@ replaces:
 
 | Existing primitive | Location | Role in Continuity |
 |---|---|---|
-| `Store::{put, create_strict, update, get_with_etag}` and `cas_update` | `crates/crab-storage/src/store.rs`, `crates/crab-storage/src/cas.rs` | Building blocks for immutable writes, genesis creation, and a dedicated commit-head compare/append operation; the existing generic closure API is not sufficient by itself |
+| `Store::{put, create_strict, update, get_with_etag}` and `cas_update` | `crates/crab-storage/src/store/mod.rs`, `crates/crab-storage/src/cas.rs` | Building blocks for immutable writes, genesis creation, and a dedicated commit-head compare/append operation; the existing generic closure API is not sufficient by itself |
 | `RefJournalTransaction` / `RefJournalHead` prepare–publish | `crates/crab-metadata/src/ref_journal.rs` | Existing serverless authority and useful audit vocabulary; its parent semantics are deliberately not reused for Continuity refs |
 | Provider-neutral `Store` + `StoreLayout` | `crates/crab-storage` | All object-store access, path routing, error classification |
 | Staging, chunking, dedup data plane | `crates/crab-staging`, `crates/crab-xet` | Unchanged; orthogonal to repository truth |
@@ -2467,7 +2467,7 @@ this document remains **Proposed**.
   [`GetOptions`](https://docs.rs/object_store/0.14.1/object_store/struct.GetOptions.html) —
   dependency support for `if_none_match`; Crab's typed wrapper remains to be
   implemented and live-qualified.
-- Current Crab contracts: `crates/crab-storage/src/store.rs`,
+- Current Crab contracts: `crates/crab-storage/src/store/mod.rs`,
   `crates/crab-storage/src/cas.rs`,
   `crates/crab-metadata/src/ref_journal.rs`,
   `crates/crab-coordination/src/write_coordinator.rs`,

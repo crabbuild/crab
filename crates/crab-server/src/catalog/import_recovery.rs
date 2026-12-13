@@ -113,11 +113,13 @@ pub struct RetiredImportReceipt {
 enum RetirementInitiator {
     OfflineOperator,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum UnpublishedKind {
     PristineOrigin,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct UnpublishedEvidence {
@@ -127,6 +129,7 @@ struct UnpublishedEvidence {
     inventory_blake3: String,
     inventory_keys: u64,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RetiredImport {
@@ -225,6 +228,7 @@ struct CountMetadata {
     remaining: usize,
     bytes: usize,
 }
+
 impl std::io::Write for CountMetadata {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if bytes.len() > self.remaining {
@@ -236,6 +240,7 @@ impl std::io::Write for CountMetadata {
         self.bytes += bytes.len();
         Ok(bytes.len())
     }
+
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
@@ -265,9 +270,11 @@ impl Capture {
         }
     }
 }
+
 fn ineligible(reason: IneligibleReason) -> Capture {
     Capture::Refused(ImportRecoveryInspection::Ineligible { reason })
 }
+
 fn unsupported(reason: UnsupportedReason) -> Capture {
     Capture::Refused(ImportRecoveryInspection::Unsupported { reason })
 }

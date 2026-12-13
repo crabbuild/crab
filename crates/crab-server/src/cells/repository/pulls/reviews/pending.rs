@@ -37,6 +37,7 @@ pub(crate) struct Draft {
 }
 
 pub(crate) struct Get;
+
 impl Read for Get {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 402;
@@ -84,6 +85,7 @@ pub(crate) enum Edited {
 }
 
 pub(crate) struct Change;
+
 impl Mutation for Change {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 402;
@@ -218,6 +220,7 @@ pub(crate) enum Submitted {
 }
 
 pub(crate) struct Submit;
+
 impl Mutation for Submit {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 403;

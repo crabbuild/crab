@@ -26,6 +26,7 @@ members = [
     "crates/crab-workflow",
     "crates/crab-write",
     "crates/crab-xet",
+    "crates/crab-xtask",
     "crab",
     "packages/desktop/agent",
 ]

@@ -58,6 +58,7 @@ fn key(id: Uuid) -> String {
 }
 
 pub(super) const ISSUES: &str = "collaboration/v1/development-branch-creation/issues/";
+
 fn issue_key(issue: u64) -> String {
     format!("{ISSUES}{issue:016x}")
 }
@@ -97,6 +98,7 @@ pub(crate) enum Decision {
 }
 
 pub(crate) struct Reserve;
+
 impl Mutation for Reserve {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 463;
@@ -156,6 +158,7 @@ fn save(context: &Transaction<'_>, job: &Job) -> Result<()> {
 }
 
 pub(crate) struct Get;
+
 impl Read for Get {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 463;
@@ -200,6 +203,7 @@ pub(super) fn record_pull(
 }
 
 pub(crate) struct PendingForPull;
+
 impl Read for PendingForPull {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 466;
@@ -226,7 +230,9 @@ pub(crate) struct DueJob {
     pub request: Request,
     pub expired: bool,
 }
+
 pub(crate) struct Due;
+
 impl Read for Due {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 464;
@@ -260,6 +266,7 @@ pub(crate) enum Resolution {
 }
 
 pub(crate) struct Settle;
+
 impl Mutation for Settle {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 464;

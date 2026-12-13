@@ -420,4 +420,5 @@ fn check_owners(connection: &rusqlite::Connection, path: &Path, relative: &str) 
 }
 
 #[cfg(all(test, unix))]
+#[path = "removal_tests.rs"]
 mod tests;

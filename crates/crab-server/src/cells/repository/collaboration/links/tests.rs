@@ -11,9 +11,11 @@ fn actor() -> RepositoryAuthor {
         name: "Alice".into(),
     }
 }
+
 fn identity() -> MutationIdentity {
     crate::app::mutation_identity().unwrap()
 }
+
 fn cell(server: &crate::server::Server) -> RepositoryCell {
     server
         .cells()
@@ -21,6 +23,7 @@ fn cell(server: &crate::server::Server) -> RepositoryCell {
         .repository(server.repositories.values()[0].id)
         .unwrap()
 }
+
 async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output {
     cell.client
         .command::<M>(&cell.target, identity(), input)
@@ -28,6 +31,7 @@ async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output
         .unwrap()
         .output
 }
+
 async fn seed(cell: &RepositoryCell, count: u64) {
     for number in 1..=count {
         write::<CreateIssue>(
@@ -61,6 +65,7 @@ async fn seed(cell: &RepositoryCell, count: u64) {
     )
     .await;
 }
+
 fn selection(issue: u64, active: bool, version: u64) -> Selection {
     Selection {
         pair: Pair { pull: 1, issue },
@@ -70,9 +75,11 @@ fn selection(issue: u64, active: bool, version: u64) -> Selection {
         closes_on_merge: None,
     }
 }
+
 fn subject(kind: SubjectKind, number: u64) -> Subject {
     Subject { kind, number }
 }
+
 async fn list(
     cell: &RepositoryCell,
     subject: Subject,
@@ -95,6 +102,7 @@ async fn list(
         .output
         .unwrap()
 }
+
 async fn activity(cell: &RepositoryCell, subject: Option<Subject>) -> Vec<activity::Event> {
     cell.client
         .query::<activity::ListActivity>(

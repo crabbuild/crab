@@ -12,15 +12,18 @@ struct HashWriter {
     hash: blake3::Hasher,
     result: Option<tokio::sync::oneshot::Sender<blake3::Hash>>,
 }
+
 impl Write for HashWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.hash.update(bytes);
         Ok(bytes.len())
     }
+
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
 }
+
 impl Drop for HashWriter {
     fn drop(&mut self) {
         if let Some(result) = self.result.take() {

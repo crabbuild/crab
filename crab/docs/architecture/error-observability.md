@@ -97,7 +97,7 @@ Each error variant maps to a specific exit code for scripting:
 | 8 | Internal error | Internal |
 | 9 | Cancelled | Cancelled |
 
-Source: `crab/src/core/error.rs`
+Source: `crab/src/core/error/mod.rs`
 
 ## Error Catalog
 

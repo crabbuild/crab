@@ -37,6 +37,7 @@ pub(crate) struct Matches {
 }
 
 pub(crate) struct MatchRepositories;
+
 impl Read for MatchRepositories {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 57;
@@ -104,6 +105,7 @@ fn compile<'a>(schema: &'a Schema, term: &Term) -> Option<(&'a Definition, Prope
 }
 
 pub(crate) struct Fields;
+
 impl Read for Fields {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 58;

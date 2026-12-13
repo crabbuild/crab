@@ -9,6 +9,7 @@ use futures_util::StreamExt;
 pub(in crate::auth) struct Scan {
     objects: Option<crab_storage::StorageObjectStream>,
 }
+
 impl Authentication {
     pub(in crate::auth) async fn reconcile_credentials(
         &self,
@@ -126,6 +127,7 @@ impl Authentication {
         Ok(progress)
     }
 }
+
 impl AuthState {
     pub(super) async fn ack_credential(
         &self,
@@ -164,6 +166,7 @@ impl AuthState {
         }
         Err(AuthError::CredentialConflict)
     }
+
     pub(super) async fn cleanup_credential(
         &self,
         family: Family,
@@ -211,6 +214,7 @@ impl AuthState {
         }
         Err(AuthError::CredentialConflict)
     }
+
     pub(super) async fn revoke_credential(
         &self,
         target: &IdentityKey,

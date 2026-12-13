@@ -10,6 +10,7 @@ pub(crate) struct QueryCursor {
     pub parent: Option<Uuid>,
     pub after: Uuid,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListInput {
@@ -20,6 +21,7 @@ pub(crate) struct ListInput {
     pub after: Option<QueryCursor>,
     pub limit: u8,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum Page<T, C> {
     Changed,
@@ -29,6 +31,7 @@ pub(crate) enum Page<T, C> {
         revision: u64,
     },
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -38,18 +41,22 @@ pub(crate) struct Summary {
     pub view: View,
     pub members: u64,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Listing {
     pub page: Page<Summary, QueryCursor>,
     pub can_create: bool,
 }
+
 pub(crate) struct List;
+
 impl Read for List {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 11;
     type Input = ListInput;
     type Output = Listing;
+
     fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
         limit(input.limit)?;
         if input.search.chars().count() > 100 || input.search.chars().any(char::is_control) {
@@ -149,12 +156,15 @@ impl Read for List {
         })
     }
 }
+
 pub(crate) struct Get;
+
 impl Read for Get {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 12;
     type Input = Key;
     type Output = Option<View>;
+
     fn execute(context: &mut Transaction<'_>, input: Key) -> Result<Self::Output> {
         let Some(mut team) = view(context, input.actor, input.team)? else {
             return Ok(None);
@@ -170,12 +180,14 @@ impl Read for Get {
         Ok(Some(team))
     }
 }
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Collection {
     Members,
     Candidates,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MemberCursor {
@@ -185,6 +197,7 @@ pub(crate) struct MemberCursor {
     pub collection: Collection,
     pub after: Uuid,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MemberInput {
@@ -193,12 +206,14 @@ pub(crate) struct MemberInput {
     pub after: Option<MemberCursor>,
     pub limit: u8,
 }
+
 fn limit(value: u8) -> Result<()> {
     if !(1..=50).contains(&value) {
         return Err(Error::Invalid("team pages require 1–50 entries"));
     }
     Ok(())
 }
+
 fn people(
     context: &Transaction<'_>,
     input: MemberInput,
@@ -275,36 +290,46 @@ fn people(
         revision: organization.version,
     })
 }
+
 pub(crate) struct Members;
+
 impl Read for Members {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 13;
     type Input = MemberInput;
     type Output = Page<Membership, MemberCursor>;
+
     fn execute(context: &mut Transaction<'_>, input: MemberInput) -> Result<Self::Output> {
         people(context, input, Collection::Members)
     }
 }
+
 pub(crate) struct GetMembership;
+
 impl Read for GetMembership {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 14;
     type Input = MemberKey;
     type Output = Membership;
+
     fn execute(context: &mut Transaction<'_>, input: MemberKey) -> Result<Self::Output> {
         membership(context, input.team, input.member)
     }
 }
+
 pub(crate) struct Candidates;
+
 impl Read for Candidates {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 15;
     type Input = MemberInput;
     type Output = Page<Membership, MemberCursor>;
+
     fn execute(context: &mut Transaction<'_>, input: MemberInput) -> Result<Self::Output> {
         people(context, input, Collection::Candidates)
     }
 }
+
 pub(crate) struct GetPolicy;
 
 #[derive(Deserialize, Serialize)]
@@ -323,6 +348,7 @@ pub(crate) enum MentionRoster {
 }
 
 pub(crate) struct MentionMembers;
+
 impl Read for MentionMembers {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 18;
@@ -384,11 +410,13 @@ impl Read for MentionMembers {
         })
     }
 }
+
 impl Read for GetPolicy {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 16;
     type Input = Caller;
     type Output = Policy;
+
     fn execute(context: &mut Transaction<'_>, _: Caller) -> Result<Policy> {
         ensure_ready(context)?;
         policy(context)

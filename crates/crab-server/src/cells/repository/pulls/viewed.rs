@@ -96,6 +96,7 @@ pub(crate) enum GetViewedOutcome {
 }
 
 pub(crate) struct GetViewedFiles;
+
 impl Read for GetViewedFiles {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 401;
@@ -178,6 +179,7 @@ pub(crate) enum SetViewedOutcome {
 }
 
 pub(crate) struct SetViewedFile;
+
 impl Mutation for SetViewedFile {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 401;

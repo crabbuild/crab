@@ -164,6 +164,7 @@ fn fitting_suffix(sizes: &[u64], members: &[usize], start: usize, budget: u64) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn scratch_cut_preserves_large_prefix_and_bounds_all_copies() {
         let mib = 1024 * 1024;

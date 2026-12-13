@@ -7,11 +7,13 @@ use crate::cells::{
 };
 
 pub(crate) struct WithoutMembershipSources;
+
 impl Mutation for WithoutMembershipSources {
     const CLASS: &'static str = <Bootstrap as Mutation>::CLASS;
     const ID: u32 = 65_506;
     type Input = Caller;
     type Output = ();
+
     fn execute(context: &mut Transaction<'_>, _: Caller) -> Result<MutationResult<()>> {
         let bindings = context.query(
             "SELECT 1 FROM organization_membership_bindings LIMIT 1",
@@ -36,11 +38,13 @@ pub(crate) struct InvitationDeadline {
 }
 
 pub(crate) struct SetInvitationDeadline;
+
 impl Mutation for SetInvitationDeadline {
     const CLASS: &'static str = <Bootstrap as Mutation>::CLASS;
     const ID: u32 = 65_490;
     type Input = InvitationDeadline;
     type Output = ();
+
     fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<MutationResult<()>> {
         context.query(
             "UPDATE organization_invitations SET created_at_ms = min(created_at_ms, ? - 1), expires_at_ms = ? WHERE recipient = ?",

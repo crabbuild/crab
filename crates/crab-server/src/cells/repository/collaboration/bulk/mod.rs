@@ -27,6 +27,7 @@ pub(crate) struct Versioned {
     pub subject: Subject,
     pub version: u64,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Selected {
@@ -35,6 +36,7 @@ pub(crate) struct Selected {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue_type_version: Option<u64>,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Action {
@@ -82,6 +84,7 @@ pub(crate) struct Input {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue_type_authority: Option<IssueTypeAuthority>,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum Failure {
     Invalid,
@@ -97,6 +100,7 @@ pub(crate) enum Failure {
     InvalidAssignees,
     InvalidIssueType,
 }
+
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) enum Outcome<T> {
     Applied(T),
@@ -115,12 +119,14 @@ fn valid_selection<'a>(items: impl Iterator<Item = &'a Versioned>) -> bool {
     }
     !keys.is_empty() && keys.len() <= MAX_ITEMS
 }
+
 fn valid_delta<T: Ord>(add: &[T], remove: &[T], limit: usize) -> bool {
     (!add.is_empty() || !remove.is_empty())
         && add.len() <= limit
         && remove.len() <= limit
         && add.iter().chain(remove).collect::<BTreeSet<_>>().len() == add.len() + remove.len()
 }
+
 fn valid_action(action: &Action, items: &[Selected]) -> bool {
     match action {
         Action::State { state, reason } => {
@@ -155,11 +161,13 @@ fn valid_action(action: &Action, items: &[Selected]) -> bool {
 }
 
 pub(crate) struct Select;
+
 impl Read for Select {
     const CLASS: &'static str = repository::CLASS;
     const ID: u32 = 310;
     type Input = Vec<Versioned>;
     type Output = Outcome<Vec<Selected>>;
+
     fn execute(context: &mut Transaction<'_>, items: Self::Input) -> Result<Self::Output> {
         if !valid_selection(items.iter()) {
             return Ok(Outcome::Rejected(Failure::Invalid));
@@ -190,11 +198,13 @@ impl Read for Select {
 }
 
 pub(crate) struct Edit;
+
 impl Mutation for Edit {
     const CLASS: &'static str = repository::CLASS;
     const ID: u32 = 310;
     type Input = Input;
     type Output = Outcome<u16>;
+
     fn execute(
         context: &mut Transaction<'_>,
         input: Input,
@@ -222,6 +232,7 @@ impl Mutation for Edit {
         )
     }
 }
+
 fn apply(context: &mut Transaction<'_>, input: Input) -> Result<MutationResult<Outcome<u16>>> {
     if !valid_selection(input.items.iter().map(|selected| &selected.item))
         || !valid_action(&input.action, &input.items)

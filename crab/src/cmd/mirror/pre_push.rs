@@ -211,4 +211,5 @@ fn admit_updates(
 }
 
 #[cfg(test)]
+#[path = "pre_push_tests.rs"]
 mod tests;

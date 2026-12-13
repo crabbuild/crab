@@ -1,10 +1,10 @@
 use crate::active_active::*;
 use crate::error::CoordinationError;
-use crate::write_coordinator::tests::{capsule_publication, capsule_run_key};
 use crate::write_coordinator::{
     CoordinatedRefUpdate, CoordinatorMaterializationGap, CoordinatorRepairSnapshot,
     ManagedCoordinatorProvider,
 };
+use crate::write_coordinator::{capsule_publication, capsule_run_key};
 
 fn active_active_replication() -> ActiveActiveReplicationConfig {
     ActiveActiveReplicationConfig {

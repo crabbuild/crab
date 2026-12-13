@@ -160,18 +160,23 @@ impl Row for Record {
     type Key = [u8; 33];
     const TARGET_BYTES: usize = BLOCK_ROWS * ROW_BYTES;
     const MAX_BYTES: u64 = MAX_BLOCK_BYTES;
+
     fn key(&self) -> &[u8; 33] {
         &self.key
     }
+
     fn bytes(&self) -> usize {
         ROW_BYTES
     }
+
     fn merge(&mut self, other: Self) -> Result<()> {
         Record::merge(self, other)
     }
+
     fn encode(rows: &[Self]) -> Result<Bytes> {
         encode(rows)
     }
+
     fn decode(bytes: Bytes) -> Result<Vec<Self>> {
         decode(&bytes)
     }

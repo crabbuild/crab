@@ -85,6 +85,7 @@ impl ChunkVerifier {
             cancel,
         }
     }
+
     pub(super) async fn revalidate(
         &self,
         planned: &HashMap<MerkleHash, crab_staging::push_plan::ExistingChunkCandidate>,
@@ -318,6 +319,7 @@ impl ChunkVerifier {
             xorbs: bindings,
         })
     }
+
     pub(super) async fn verify_origins(
         &self,
         refs: &HashMap<MerkleHash, XorbRef>,
@@ -446,6 +448,7 @@ pub(crate) struct VerifiedRemoteCandidates {
         ),
     >,
 }
+
 impl VerifiedRemoteCandidates {
     pub(super) fn into_refs(self) -> HashMap<MerkleHash, XorbRef> {
         self.candidates
@@ -560,6 +563,7 @@ impl AddRemoteChunkClassifier {
             self.verifier.router.global_prefix(),
         )
     }
+
     #[cfg(test)]
     pub(super) fn with_test_cache(
         store: Store,
@@ -581,6 +585,7 @@ impl AddRemoteChunkClassifier {
             candidate_cache_misses: std::sync::atomic::AtomicU64::new(0),
         }
     }
+
     #[cfg(test)]
     pub(super) fn verifier_for_test(&self) -> &ChunkVerifier {
         &self.verifier

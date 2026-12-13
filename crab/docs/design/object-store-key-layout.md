@@ -140,7 +140,7 @@ the existing join helper alone does not prove either.
 
 Sources: [`StoreLayout`](../../../crates/crab-storage/src/layout.rs),
 [`StorageScope`](../../../crates/crab-types/src/storage.rs), and
-[view materialization](../../../crates/crab-auth-server/src/view.rs).
+[view materialization](../../../crates/crab-auth-server/src/view/mod.rs).
 
 ## 3. Key grammar and identities
 
@@ -359,8 +359,8 @@ Sources: [manifest store](../../../crates/crab-metadata/src/manifest_store.rs),
 [ref journal](../../../crates/crab-metadata/src/ref_journal.rs),
 [descriptor](../../../crates/crab-metadata/src/layout_descriptor.rs),
 [segmented storage](../../../crates/crab-metadata/src/segmented_store.rs),
-[visibility](../../../crates/crab-metadata/src/git_visibility.rs),
-[split commit graph](../../../crates/crab-metadata/src/split_commit_graph.rs),
+[visibility](../../../crates/crab-metadata/src/git_visibility/mod.rs),
+[split commit graph](../../../crates/crab-metadata/src/split_commit_graph/mod.rs),
 [shallow closures](../../../crates/crab-metadata/src/shallow_closure.rs),
 [receipts](../../../crates/crab-metadata/src/receipts.rs), and
 [replica discovery](../../src/replication/discovery.rs).
@@ -567,7 +567,7 @@ including the associated clock objects.
 Sources: [push leases](../../../crates/crab-coordination/src/push_lock.rs),
 [read admission](../../../crates/crab-coordination/src/read_admission.rs),
 [push admission](../../../crates/crab-coordination/src/push_admission.rs),
-[GC fence](../../../crates/crab-coordination/src/gc_fence.rs), and
+[GC fence](../../../crates/crab-coordination/src/gc_fence/mod.rs), and
 [LFS locks](../../../crates/crab-lfs/src/lock.rs).
 
 ### 8.2 Durable GC runs
@@ -621,7 +621,7 @@ Receipt failure or mismatch makes the reader hash the object body. The LFS
 as a separate lifecycle gap rather than assuming receipts are removed with
 their bodies.
 
-Sources: [LFS objects](../../../crates/crab-lfs/src/object_store.rs) and
+Sources: [LFS objects](../../../crates/crab-lfs/src/object_store/mod.rs) and
 [LFS lifecycle](../../src/lfs/lifecycle.rs).
 
 ### 9.2 Workflow stage cache and experiments
@@ -704,9 +704,9 @@ View expiry and retirement need a defined owner and reader-lease/checkpoint
 contract. This proposal does not invent an existing automatic view collector.
 
 Sources: [receive/session lifecycle](../../../crates/crab-auth-server/src/receive/session.rs),
-[receive validation](../../../crates/crab-auth-server/src/receive.rs),
+[receive validation](../../../crates/crab-auth-server/src/receive/mod.rs),
 [helper cleanup calls](../../../crates/crab-auth-server/src/bin/crab_auth_receive.rs), and
-[view builder](../../../crates/crab-auth-server/src/view.rs).
+[view builder](../../../crates/crab-auth-server/src/view/mod.rs).
 
 ### 9.5 Explicitly outside this registry
 
@@ -1035,11 +1035,11 @@ as part of this documentation-only change.
 | CLI/service storage placement | `StoreLayout`, `StorageScope`, descriptor validation | [layout tests](../../../crates/crab-storage/src/layout.rs), [descriptor tests](../../../crates/crab-metadata/src/layout_descriptor.rs), [remote layout wiring](../../src/core/remote_layout.rs) |
 | Push and snapshot reads | Manifest store → ref journal → immutable metadata/storage CAS | [manifest tests](../../../crates/crab-metadata/src/manifest_store.rs), [atomic journal tests](../../../crates/crab-metadata/src/ref_journal.rs) |
 | Git helper and wire fetch | Shared generated-pack implementation → storage and Git pack verification | [remote repository integration tests](../../../crates/crab-remote-git/tests/remote_repository.rs) cover reuse, corruption, coalescing, and request/scope identity |
-| Catalog publication/read | Locator writer/reader → SlateDB checkpoint and immutable visibility | [writer tests](../../../crates/crab-metadata/src/git_object_locator/writer.rs), [visibility tests](../../../crates/crab-metadata/src/git_visibility.rs) |
-| Metadata generation coverage | CLI metadb and receive → receipt/segmented formats | [CLI metadata integration](../../src/cmd/metadb.rs), [receive owner](../../../crates/crab-auth-server/src/receive.rs), [segmented tests](../../../crates/crab-metadata/src/segmented_store.rs) |
+| Catalog publication/read | Locator writer/reader → SlateDB checkpoint and immutable visibility | [writer tests](../../../crates/crab-metadata/src/git_object_locator/writer.rs), [visibility tests](../../../crates/crab-metadata/src/git_visibility/mod.rs) |
+| Metadata generation coverage | CLI metadb and receive → receipt/segmented formats | [CLI metadata integration](../../src/cmd/metadb.rs), [receive owner](../../../crates/crab-auth-server/src/receive/mod.rs), [segmented tests](../../../crates/crab-metadata/src/segmented_store.rs) |
 | Repo and shared-scope maintenance | GC root visitors → journals/marks → conditional deletion | [GC tests](../../src/cmd/gc/mod.rs), [journal tests](../../src/cmd/gc/journal.rs), [registry tests](../../../crates/crab-metadata/src/ref_registry.rs) |
-| Coordination | Ref/internal leases, admission, fence → storage versions/backend time | [push-lock tests](../../../crates/crab-coordination/src/push_lock.rs), [fence tests](../../../crates/crab-coordination/src/gc_fence.rs) |
-| Feature publication | Workflow, artifact, LFS, receive/view owners → authorized stores | [artifact tests](../../../crates/crab-workflow/src/artifact.rs), [cache tests](../../../crates/crab-workflow/src/cache.rs), [LFS tests](../../../crates/crab-lfs/src/object_store.rs), [session tests](../../../crates/crab-auth-server/src/receive/session.rs) |
+| Coordination | Ref/internal leases, admission, fence → storage versions/backend time | [push-lock tests](../../../crates/crab-coordination/src/push_lock.rs), [fence tests](../../../crates/crab-coordination/src/gc_fence/mod.rs) |
+| Feature publication | Workflow, artifact, LFS, receive/view owners → authorized stores | [artifact tests](../../../crates/crab-workflow/src/artifact.rs), [cache tests](../../../crates/crab-workflow/src/cache.rs), [LFS tests](../../../crates/crab-lfs/src/object_store/mod.rs), [session tests](../../../crates/crab-auth-server/src/receive/session.rs) |
 
 For each accepted implementation change, require a user action through a real
 entry point, real object-store side effects, and a visible read/recovery

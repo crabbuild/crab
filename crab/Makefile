@@ -337,10 +337,11 @@ split-crate-test-check:
 	CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 $(CARGO) test $(SPLIT_CRATE_PACKAGES)
 
 fmt:
-	$(CARGO) fmt
+	$(CARGO) format
 
 fmt-check:
-	$(CARGO) fmt --check
+	$(CARGO) check-layout
+	$(CARGO) format --check
 
 check:
 	$(CARGO) check

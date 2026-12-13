@@ -121,6 +121,7 @@ pub(super) fn set(
 }
 
 pub(crate) struct GetSettings;
+
 impl Read for GetSettings {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 50;
@@ -146,6 +147,7 @@ pub(crate) struct TeamReviewRoster {
 }
 
 pub(crate) struct ReviewRoster;
+
 impl Read for ReviewRoster {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 51;

@@ -423,7 +423,7 @@ object-precondition evaluation at the serialized publication boundary. Ordinary
 unconditional S3 overwrites and expected-branch-OID changes need a bounded
 re-preparation policy that preserves unrelated file edits and conditions.
 
-**Source map.** `crates/crab-sdk/src/client.rs`, `crates/crab-remote/src/prepare.rs`,
+**Source map.** `crates/crab-sdk/src/client/mod.rs`, `crates/crab-remote/src/prepare/mod.rs`,
 `publication.rs`, `crates/crab-write/src/journal.rs`, metadata receipts,
 `crates/crab-server/src/git/receive/publish.rs` and repository settings.
 

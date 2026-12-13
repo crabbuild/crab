@@ -107,6 +107,7 @@ pub(super) fn load(context: &Transaction<'_>) -> Result<Policy> {
 }
 
 pub(crate) struct Get;
+
 impl Read for Get {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 82;
@@ -126,6 +127,7 @@ pub(crate) struct Update {
 }
 
 pub(crate) struct Set;
+
 impl Mutation for Set {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 82;

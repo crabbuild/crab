@@ -16,7 +16,7 @@ mod client;
 mod content;
 mod error;
 #[cfg(feature = "local")]
-#[path = "local.rs"]
+#[path = "local/mod.rs"]
 mod local_impl;
 #[cfg(feature = "service")]
 #[path = "managed.rs"]

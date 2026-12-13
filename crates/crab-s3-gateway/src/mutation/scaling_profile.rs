@@ -10,12 +10,14 @@ use std::{
 
 const WRITERS: usize = 16;
 const ROUNDS: usize = 7680;
+
 fn payload(writer: usize, round: usize) -> Vec<u8> {
     let mut bytes = vec![b'x'; 4096];
     bytes[..8].copy_from_slice(&(writer as u64).to_le_bytes());
     bytes[8..16].copy_from_slice(&(round as u64).to_le_bytes());
     bytes
 }
+
 async fn put_result(
     coordinator: &Coordinator,
     repository: &crate::gateway::Repository,
@@ -39,14 +41,17 @@ async fn put_result(
         )
         .await
 }
+
 fn key(writer: usize, round: usize) -> String {
     format!("qualification/small-write/profile/writer-{writer:02}/object-{round:08}")
 }
+
 fn summary(samples: &[f64]) -> serde_json::Value {
     let mut sorted = samples.to_vec();
     sorted.sort_by(f64::total_cmp);
     serde_json::json!({"batches":sorted.len(),"mean_ms":sorted.iter().sum::<f64>()/sorted.len() as f64,"p50_ms":sorted[sorted.len()/2],"p95_ms":sorted[(sorted.len()-1)*95/100],"max_ms":sorted.last()})
 }
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "explicit122880-write in-memory CPU scaling diagnostic; requires CRAB_S3_GATEWAY_PROFILE_ROOT"]
 async fn native_namespace_cpu_scaling_at_ci_object_count() {

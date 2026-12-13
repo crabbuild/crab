@@ -10,13 +10,13 @@ Owns JSON-speaking protected receive and path-scoped view helper binaries. It is
 ## Read first
 
 1. `crates/crab-auth-server/src/lib.rs` — helper modules and error boundary.
-2. `crates/crab-auth-server/src/receive.rs` — `ProtectedCapsulePushPlan / validate_protected_capsule_plan_shape`: native admission and payload checks.
+2. `crates/crab-auth-server/src/receive/mod.rs` — `ProtectedCapsulePushPlan / validate_protected_capsule_plan_shape`: native admission and payload checks.
 3. `crates/crab-auth-server/src/receive/git_workspace.rs` — `materialize_capsule_source_push / verify_capsule_git_candidate`: captured pack intake and Git validation.
-4. `crates/crab-auth-server/src/view.rs` — `materialize_view_with_store`: scoped source materialization.
+4. `crates/crab-auth-server/src/view/mod.rs` — `materialize_view_with_store`: scoped source materialization.
 5. `crates/crab-auth-server/src/doctor.rs` — `git_version`: native Git capability checks.
 
 Trace one path: `crates/crab-auth-server/src/bin/crab_auth_receive.rs` → receive
-functions in `crates/crab-auth-server/src/receive.rs` → pack/workspace
+functions in `crates/crab-auth-server/src/receive/mod.rs` → pack/workspace
 operations in `crates/crab-auth-server/src/receive/git_workspace.rs`.
 `crates/crab-auth-server/src/bin/crab_auth_view.rs` is the separate view entry.
 
@@ -24,8 +24,8 @@ operations in `crates/crab-auth-server/src/receive/git_workspace.rs`.
 
 | Task | Start here | Also inspect |
 | --- | --- | --- |
-| Receive command | `crates/crab-auth-server/src/bin/crab_auth_receive.rs` | `crates/crab-auth-server/src/receive.rs` |
-| Scoped view | `crates/crab-auth-server/src/bin/crab_auth_view.rs` | `crates/crab-auth-server/src/view.rs` |
+| Receive command | `crates/crab-auth-server/src/bin/crab_auth_receive.rs` | `crates/crab-auth-server/src/receive/mod.rs` |
+| Scoped view | `crates/crab-auth-server/src/bin/crab_auth_view.rs` | `crates/crab-auth-server/src/view/mod.rs` |
 | Scoped view retention | `crates/crab-auth-server/src/view/retention.rs` | `crates/crab-read/src/read_retention.rs`, `crates/crab-coordination/src/read_retention.rs` |
 | Git validation | `crates/crab-auth-server/src/receive/git_workspace.rs` | `crates/crab-git/src/pack.rs` |
 
@@ -36,9 +36,9 @@ operations in `crates/crab-auth-server/src/receive/git_workspace.rs`.
   schemas without selecting manifest authority. Keep current GC shard closures.
   Sources: `receive/session.rs`, `receive/workflow.rs`, `receive.rs`.
 - Keep prepare, verify, and commit boundaries explicit; commit must use verified state and expected ref changes rather than trusting uploaded bytes.
-  Source: `crates/crab-auth-server/src/receive.rs`.
+  Source: `crates/crab-auth-server/src/receive/mod.rs`.
 - Read-path authorization and denied paths must remain part of view construction; do not reuse an unscoped view merely because its source generation matches.
-  Source: `crates/crab-auth-server/src/view.rs`.
+  Source: `crates/crab-auth-server/src/view/mod.rs`.
 - View source admission and publication require Capsule authority. Install Git
   packs/refs and pointer recipes from the same capture, using the caller's store;
   never clone mutable latest history or require a legacy layout on cache hits.
@@ -56,7 +56,7 @@ No declared Cargo features. Binaries: `crab-auth-receive` and `crab-auth-view`. 
 
 ## Verification
 
-Receive/git_workspace and view contain inline tests for malformed packs/paths and unavailable workspaces; library test helpers isolate process-global temporary-directory overrides.
+`src/receive/git_workspace_tests.rs` and `src/view/tests.rs` contain tests for malformed packs/paths and unavailable workspaces; library test helpers isolate process-global temporary-directory overrides.
 
 Run from repository root; root `AGENTS.md` owns build directories and caching.
 

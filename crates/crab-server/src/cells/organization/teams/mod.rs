@@ -41,6 +41,7 @@ pub(crate) enum Visibility {
     Closed,
     Secret,
 }
+
 impl Visibility {
     fn name(self) -> &'static str {
         match self {
@@ -48,6 +49,7 @@ impl Visibility {
             Self::Secret => "secret",
         }
     }
+
     fn parse(value: &str) -> Result<Self> {
         match value {
             "closed" => Ok(Self::Closed),
@@ -56,6 +58,7 @@ impl Visibility {
         }
     }
 }
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -64,6 +67,7 @@ pub(crate) enum Role {
     Member,
     Maintainer,
 }
+
 impl Role {
     fn name(self) -> &'static str {
         match self {
@@ -71,6 +75,7 @@ impl Role {
             Self::Maintainer => "maintainer",
         }
     }
+
     fn parse(value: &str) -> Result<Self> {
         match value {
             "member" => Ok(Self::Member),
@@ -79,6 +84,7 @@ impl Role {
         }
     }
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -94,6 +100,7 @@ pub(crate) struct Team {
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -109,6 +116,7 @@ pub(crate) struct View {
     #[cfg_attr(test, ts(optional))]
     pub tree_version: Option<u64>,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -118,6 +126,7 @@ pub(crate) struct Membership {
     pub role: Option<Role>,
     pub version: u64,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -126,12 +135,14 @@ pub(crate) struct Policy {
     pub member_creation: bool,
     pub version: u64,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Key {
     pub actor: Uuid,
     pub team: Uuid,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MemberKey {
@@ -143,12 +154,14 @@ pub(crate) struct MemberKey {
 const COLUMNS: &str = "id,name,description,visibility,version,created_at_ms,updated_at_ms,parent";
 pub(super) const ACTIVE_MEMBERSHIP: &str =
     "m.role IS NOT NULL AND o.active=1 AND m.membership_epoch=e.epoch";
+
 pub(super) fn active_ids(context: &Transaction<'_>, person: Uuid) -> Result<Vec<Uuid>> {
     repository_access::active_team_rows(context, person, false)?
         .iter()
         .map(|row| uuid(&row[0]))
         .collect()
 }
+
 pub(super) fn team(context: &Transaction<'_>, id: Uuid) -> Result<Option<Team>> {
     actor(id)?;
     context
@@ -163,6 +176,7 @@ pub(super) fn team(context: &Transaction<'_>, id: Uuid) -> Result<Option<Team>> 
         .map(|row| team_row(row))
         .transpose()
 }
+
 fn team_row(row: &[SqlValue]) -> Result<Team> {
     let [
         id,
@@ -191,6 +205,7 @@ fn team_row(row: &[SqlValue]) -> Result<Team> {
         updated_at_ms: uint(updated)?,
     })
 }
+
 fn policy(context: &Transaction<'_>) -> Result<Policy> {
     let rows = context.query(
         "SELECT member_creation,version FROM organization_team_settings WHERE singleton=1",
@@ -204,6 +219,7 @@ fn policy(context: &Transaction<'_>) -> Result<Policy> {
         version: uint(version)?,
     })
 }
+
 fn membership(context: &Transaction<'_>, team: Uuid, person: Uuid) -> Result<Membership> {
     actor(person)?;
     let rows=context.query(&format!("SELECT CASE WHEN {ACTIVE_MEMBERSHIP} THEN m.role END,m.version FROM organization_team_members m JOIN organization_members o ON o.actor=m.actor JOIN organization_membership_epochs e ON e.actor=o.actor WHERE m.team=? AND m.actor=?"),&[blob(team),blob(person)])?;
@@ -224,6 +240,7 @@ fn membership(context: &Transaction<'_>, team: Uuid, person: Uuid) -> Result<Mem
         version: uint(version)?,
     })
 }
+
 pub(super) fn view(context: &Transaction<'_>, person: Uuid, id: Uuid) -> Result<Option<View>> {
     let Some(organization) = member(context, person)?.filter(|member| member.active) else {
         return Err(Error::AccessDenied);
@@ -244,6 +261,7 @@ pub(super) fn view(context: &Transaction<'_>, person: Uuid, id: Uuid) -> Result<
         tree_version: None,
     }))
 }
+
 fn next(value: u64) -> Result<u64> {
     value
         .checked_add(1)

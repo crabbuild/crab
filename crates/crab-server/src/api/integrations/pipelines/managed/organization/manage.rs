@@ -227,7 +227,7 @@ async fn only_the_owner_can_rotate_a_pinned_target_and_test_the_saved_credential
         .await
         .unwrap()
     });
-    let report = deployments::tests::FIXTURE
+    let report = deployments::FIXTURE
         .scope(origin, inspect(&h.server, config, None))
         .await
         .unwrap();

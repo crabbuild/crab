@@ -129,6 +129,7 @@ impl CatalogPages {
         result.validate()?;
         Ok(result)
     }
+
     async fn same_recipe(
         &self,
         store: &Store,
@@ -198,4 +199,5 @@ impl CatalogPages {
 }
 
 #[cfg(test)]
+#[path = "merge_tests.rs"]
 mod tests;

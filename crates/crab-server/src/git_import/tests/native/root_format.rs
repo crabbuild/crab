@@ -18,11 +18,13 @@ struct Writes {
     inner: object_store::memory::InMemory,
     paths: Arc<std::sync::Mutex<Vec<ObjectPath>>>,
 }
+
 impl std::fmt::Display for Writes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("import test writes")
     }
 }
+
 #[async_trait]
 impl ObjectStore for Writes {
     async fn put_opts(
@@ -34,6 +36,7 @@ impl ObjectStore for Writes {
         self.paths.lock().unwrap().push(path.clone());
         self.inner.put_opts(path, body, options).await
     }
+
     async fn put_multipart_opts(
         &self,
         path: &ObjectPath,
@@ -42,6 +45,7 @@ impl ObjectStore for Writes {
         self.paths.lock().unwrap().push(path.clone());
         self.inner.put_multipart_opts(path, options).await
     }
+
     async fn get_opts(
         &self,
         path: &ObjectPath,
@@ -49,6 +53,7 @@ impl ObjectStore for Writes {
     ) -> object_store::Result<GetResult> {
         self.inner.get_opts(path, options).await
     }
+
     fn delete_stream(
         &self,
         paths: BoxStream<'static, object_store::Result<ObjectPath>>,
@@ -65,18 +70,21 @@ impl ObjectStore for Writes {
                 .boxed(),
         )
     }
+
     fn list(
         &self,
         prefix: Option<&ObjectPath>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         self.inner.list(prefix)
     }
+
     async fn list_with_delimiter(
         &self,
         prefix: Option<&ObjectPath>,
     ) -> object_store::Result<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
+
     async fn copy_opts(
         &self,
         from: &ObjectPath,

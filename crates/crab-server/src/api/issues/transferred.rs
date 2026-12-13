@@ -16,6 +16,7 @@ use crate::{
 };
 
 #[cfg(test)]
+#[path = "transferred_tests.rs"]
 mod tests;
 
 enum Resolution {

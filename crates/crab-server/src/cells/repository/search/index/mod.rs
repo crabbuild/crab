@@ -135,11 +135,13 @@ pub(crate) fn initialize(context: &Transaction<'_>, generation: Uuid) -> crate::
 }
 
 pub(crate) struct GetSearchIndexStatus;
+
 impl Read for GetSearchIndexStatus {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 270;
     type Input = ();
     type Output = SearchIndexStatus;
+
     fn execute(context: &mut Transaction<'_>, _: ()) -> crate::cells::Result<SearchIndexStatus> {
         status(context)
     }
@@ -227,6 +229,7 @@ fn kind(kind: SubjectKind) -> i64 {
         SubjectKind::Pull => 1,
     }
 }
+
 fn subject(row: &[SqlValue]) -> crate::cells::Result<Subject> {
     let [SqlValue::Integer(kind), SqlValue::Integer(number)] = row else {
         return Err(crate::cells::Error::Invalid(

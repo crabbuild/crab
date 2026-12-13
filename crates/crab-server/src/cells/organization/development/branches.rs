@@ -19,6 +19,7 @@ pub(crate) struct TrackInput {
 }
 
 pub(crate) struct Track;
+
 impl Mutation for Track {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 88;
@@ -43,6 +44,7 @@ impl Mutation for Track {
 }
 
 pub(crate) struct Candidates;
+
 impl Read for Candidates {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 88;
@@ -67,6 +69,7 @@ impl Read for Candidates {
 }
 
 pub(crate) struct Promote;
+
 impl Mutation for Promote {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 89;

@@ -326,7 +326,7 @@ complete list:
 | FUSE chunk lookup on cache miss | `ChunkIndexStore::get(chunk_hash)` | `cmd/mount.rs` |
 | GC sweep of dead chunks | `ChunkIndexStore::delete(&mut txn, chunk_hash)` | `cmd/gc.rs` |
 | fsck spot-check | sample-based `ChunkIndexStore::get(chunk_hash)` | `cmd/fsck.rs` |
-| Resolve pointer during hydrate | `FileIndexStore::get_batch(file_hashes)` | `cmd/hydrate.rs` |
+| Resolve pointer during hydrate | `FileIndexStore::get_batch(file_hashes)` | `cmd/hydrate/mod.rs` |
 | Write file-index entries after shard upload | `FileIndexStore::save(&mut txn, file_hash, shard_hash)` | push step 9b |
 
 No code path iterates content keys in order. System keys (`0xFF "sys:…"`)

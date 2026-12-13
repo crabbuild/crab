@@ -22,7 +22,7 @@ layers the Cell does not already hold.
 
 ## Path-state recap
 
-Source: `crates/crab-metadata/src/path_state.rs`.
+Source: `crates/crab-metadata/src/path_state/mod.rs`.
 
 - A descriptor lists layers in order. Each `PathStateLayerRef` has a content
   hash, `base_ordinal`, `commit_count` and `node_count`. Layer `p` starts at
@@ -97,7 +97,7 @@ unused.
 `pending` reports whether retired rows remain, so the builder knows whether to
 send `COLLECT` without another state read.
 
-The builder (`crates/crab-server/src/repository/projection/mod.rs`):
+The builder (`crates/crab-server/src/repository/projection.rs`):
 
 1. Reads the projection state. When the ready source token already matches,
    it only resumes pending collection.
@@ -204,14 +204,14 @@ every push. That is the next candidate if measurements show it matters.
 
 ## Tests
 
-- `crates/crab-metadata/src/path_state/scan.rs`: scanning only the last layer
+- `crates/crab-metadata/src/path_state/reader/scan.rs`: scanning only the last layer
   reproduces that layer's rows with one read.
-- `crates/crab-server/src/cells/repository/projection/tests/mod.rs`: epochs
+- `crates/crab-server/src/cells/repository/projection/tests.rs`: epochs
   share layers; imports reject foreign references and incomplete seals;
   collection is bounded, resumes after restart and never revives a collecting
   layer.
 - `crates/crab-server/src/repository/tests/browse.rs`: a push through real
   maintenance sends exactly the rows of the layer it appended, and HTTP
   attribution resolves through the shared layer.
-- `crates/crab-server/src/repository/projection/tests/probes.rs`: unchanged
+- `crates/crab-server/src/repository/projection_probes_tests.rs`: unchanged
   reconciliation publishes no mutation.

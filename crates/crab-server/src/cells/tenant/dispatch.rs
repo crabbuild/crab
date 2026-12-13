@@ -31,7 +31,7 @@ pub(in crate::cells) fn authorize(
         )
     );
     #[cfg(test)]
-    let known = known || mutation && operation == availability::tests::SeedRetained::ID;
+    let known = known || mutation && operation == availability::SeedRetained::ID;
     if !known {
         return Err(Error::Invalid("unknown tenant operation"));
     }
@@ -100,8 +100,8 @@ pub(in crate::cells) fn dispatch_mutation(
 ) -> Result<MutationResult<Value>> {
     match operation {
         #[cfg(test)]
-        availability::tests::SeedRetained::ID => {
-            invoke_mutation::<availability::tests::SeedRetained>(context, input)
+        availability::SeedRetained::ID => {
+            invoke_mutation::<availability::SeedRetained>(context, input)
         }
         approvals::Set::ID => invoke_mutation::<approvals::Set>(context, input),
         sso::Update::ID => invoke_mutation::<sso::Update>(context, input),

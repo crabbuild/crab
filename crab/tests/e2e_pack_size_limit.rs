@@ -1,7 +1,7 @@
 //! Regression tests for the P0-4 pack-intake size cap.
 //!
 //! Exercise pack generation and installation limits. Current Capsule aggregate
-//! publication coverage lives in `capsule_push_data_tests.rs`.
+//! publication coverage lives in `crab/src/git/capsule_push/tests/policy/data.rs`.
 //!   * A pack that exceeds `receive.maxInputSize` is rejected quickly,
 //!     well under the 5-minute `INDEX_PACK_TIMEOUT`, and surfaces as
 //!     `RefPushOutcome::Rejected(PushRejectReason::PackTooLarge)`.

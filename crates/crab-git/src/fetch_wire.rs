@@ -421,4 +421,5 @@ fn object_id(hex: &str) -> Result<ObjectId> {
 }
 
 #[cfg(test)]
+#[path = "fetch_wire_tests.rs"]
 mod tests;

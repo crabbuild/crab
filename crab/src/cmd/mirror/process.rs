@@ -92,4 +92,5 @@ fn process_output(status: ExitStatus, stdout: Vec<u8>, stderr: Vec<u8>) -> Proce
 }
 
 #[cfg(test)]
+#[path = "process_tests.rs"]
 mod tests;

@@ -13,9 +13,11 @@ async fn stop(node: cellar::sdk::Node) {
             && !report.drain_timed_out
     );
 }
+
 fn identity() -> MutationIdentity {
     crate::app::mutation_identity().unwrap()
 }
+
 async fn write<C: Mutation>(client: &CellClient, id: Uuid, input: C::Input) -> C::Output {
     client
         .command::<C>(Address::Organization(id), identity(), input)
@@ -23,6 +25,7 @@ async fn write<C: Mutation>(client: &CellClient, id: Uuid, input: C::Input) -> C
         .unwrap()
         .output
 }
+
 async fn bootstrap(client: &CellClient, id: Uuid, owner: Uuid) -> Organization {
     client.initialize(Address::Organization(id)).await.unwrap();
     let ChangeOutcome::Applied(record) = write::<Bootstrap>(
@@ -260,6 +263,7 @@ async fn join(
         ChangeOutcome::Applied(_)
     ));
 }
+
 async fn list(client: &CellClient, id: Uuid, actor: Uuid) -> Vec<Member> {
     let Page::Page { items, .. } = client
         .query::<ListMembers>(
@@ -279,6 +283,7 @@ async fn list(client: &CellClient, id: Uuid, actor: Uuid) -> Vec<Member> {
     };
     items
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn native_class_and_receipts_cannot_be_retargeted_and_initialization_grants_nothing() {
     let local = tempfile::tempdir().unwrap();
@@ -329,6 +334,7 @@ async fn native_class_and_receipts_cannot_be_retargeted_and_initialization_grant
     assert!(Address::parse("/organizations/00000000-0000-0000-0000-000000000000").is_err());
     stop(started.node).await;
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn current_membership_fences_privileged_commands_reads_and_recorded_replays() {
     let local = tempfile::tempdir().unwrap();
@@ -443,6 +449,7 @@ async fn current_membership_fences_privileged_commands_reads_and_recorded_replay
     assert_eq!(list(client, id, alice).await.len(), 2);
     stop(started.node).await;
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_owner_demotion_cannot_remove_the_last_owner() {
     let local = tempfile::tempdir().unwrap();
@@ -493,6 +500,7 @@ async fn concurrent_owner_demotion_cannot_remove_the_last_owner() {
     );
     stop(started.node).await;
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn removed_membership_versions_cannot_overwrite_a_later_grant() {
     let local = tempfile::tempdir().unwrap();
@@ -550,6 +558,7 @@ async fn removed_membership_versions_cannot_overwrite_a_later_grant() {
     );
     stop(started.node).await;
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn member_pages_are_bounded_and_bound_to_the_organization_revision() {
     let local = tempfile::tempdir().unwrap();
@@ -612,6 +621,7 @@ async fn member_pages_are_bounded_and_bound_to_the_organization_revision() {
     );
     stop(started.node).await;
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn native_organization_grants_and_command_receipts_survive_restart() {
     let local = tempfile::tempdir().unwrap();

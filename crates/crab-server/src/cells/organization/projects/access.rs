@@ -255,6 +255,7 @@ pub(crate) struct AccessView {
 }
 
 pub(crate) struct GetAccess;
+
 impl Read for GetAccess {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 91;
@@ -340,6 +341,7 @@ pub(crate) struct WorkspaceAccess {
 }
 
 pub(crate) struct GetWorkspace;
+
 impl Read for GetWorkspace {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 94;
@@ -364,6 +366,7 @@ pub(crate) struct CollaboratorInspection {
 }
 
 pub(crate) struct InspectCollaborators;
+
 impl Read for InspectCollaborators {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 95;

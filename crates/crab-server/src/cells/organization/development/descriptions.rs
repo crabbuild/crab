@@ -13,6 +13,7 @@ pub(crate) struct Project {
 }
 
 pub(crate) struct Replace;
+
 impl Mutation for Replace {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 87;
@@ -50,6 +51,7 @@ impl Mutation for Replace {
 }
 
 pub(crate) struct Pulls;
+
 impl Read for Pulls {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 87;

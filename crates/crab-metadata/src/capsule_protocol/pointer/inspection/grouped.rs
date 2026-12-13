@@ -31,18 +31,23 @@ impl Row for Grouped {
     type Key = [u8; 66];
     const TARGET_BYTES: usize = Entry::TARGET_BYTES;
     const MAX_BYTES: u64 = Entry::MAX_BYTES;
+
     fn key(&self) -> &Self::Key {
         &self.key
     }
+
     fn bytes(&self) -> usize {
         self.entry.bytes().saturating_add(self.key.len())
     }
+
     fn merge(&mut self, _: Self) -> Result<()> {
         Err(corrupt("normalized catalog grouping repeated an entry"))
     }
+
     fn encode(rows: &[Self]) -> Result<Bytes> {
         Entry::encode_rows(rows.iter().map(|row| &row.entry))
     }
+
     fn decode(bytes: Bytes) -> Result<Vec<Self>> {
         Entry::decode(bytes)?.into_iter().map(Self::new).collect()
     }

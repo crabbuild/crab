@@ -68,6 +68,7 @@ pub(crate) struct Snapshot {
 }
 
 pub(crate) struct List;
+
 impl Read for List {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 435;
@@ -97,6 +98,7 @@ pub(crate) struct Proof {
 }
 
 pub(crate) struct Verify;
+
 impl Read for Verify {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 436;
@@ -145,6 +147,7 @@ pub(crate) enum Outcome {
 }
 
 pub(crate) struct Change;
+
 impl Mutation for Change {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 435;

@@ -171,6 +171,7 @@ fn rearm(context: &Transaction<'_>) -> Result<()> {
 }
 
 pub(crate) struct ReadView;
+
 impl Read for ReadView {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 10;
@@ -183,6 +184,7 @@ impl Read for ReadView {
 }
 
 pub(crate) struct ReadDecision;
+
 impl Read for ReadDecision {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 11;
@@ -195,6 +197,7 @@ impl Read for ReadDecision {
 }
 
 pub(crate) struct Decide;
+
 impl Mutation for Decide {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 10;
@@ -229,6 +232,7 @@ impl Mutation for Decide {
 }
 
 pub(crate) struct Save;
+
 impl Mutation for Save {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 11;
@@ -249,6 +253,7 @@ impl Mutation for Save {
 }
 
 pub(crate) struct Prepare;
+
 impl Mutation for Prepare {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 12;
@@ -302,6 +307,7 @@ pub(in crate::cells) fn settle(context: &Transaction<'_>, input: Resolution) -> 
 }
 
 pub(crate) struct Settle;
+
 impl Mutation for Settle {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 13;

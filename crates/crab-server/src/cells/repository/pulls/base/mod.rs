@@ -69,6 +69,7 @@ pub(crate) enum Outcome {
 }
 
 pub(crate) struct Retarget;
+
 impl Mutation for Retarget {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 412;

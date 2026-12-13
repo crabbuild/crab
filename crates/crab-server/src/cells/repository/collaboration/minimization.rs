@@ -74,6 +74,7 @@ pub(crate) enum Outcome {
 }
 
 pub(crate) struct Set;
+
 impl Mutation for Set {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 312;

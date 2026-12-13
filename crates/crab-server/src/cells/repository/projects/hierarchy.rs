@@ -9,6 +9,7 @@ pub(crate) struct Progress {
     pub total: u64,
     pub closed: u64,
 }
+
 pub(super) fn progress(context: &Transaction<'_>, number: u64) -> Result<Progress> {
     let rows=context.query("SELECT COUNT(*),COALESCE(SUM(i.state),0) FROM repository_issue_parents p JOIN repository_issues i ON i.number=p.child WHERE p.parent=?",&[integer(number)?])?;
     Ok(Progress {
@@ -16,6 +17,7 @@ pub(super) fn progress(context: &Transaction<'_>, number: u64) -> Result<Progres
         closed: result_u64_from_row(&rows.rows[0], 1)?,
     })
 }
+
 pub(super) fn parent(context: &Transaction<'_>, child: u64) -> Result<(Option<u64>, u64)> {
     let rows = context.query(
         "SELECT parent,version FROM repository_issue_parents WHERE child=?",
@@ -33,6 +35,7 @@ pub(super) fn parent(context: &Transaction<'_>, child: u64) -> Result<(Option<u6
         )),
     }
 }
+
 fn summary(context: &Transaction<'_>, number: u64) -> Result<Option<SubjectSummary>> {
     Subject {
         kind: SubjectKind::Issue,
@@ -253,6 +256,7 @@ pub(super) fn change(
         version,
     }))
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Query {
@@ -261,6 +265,7 @@ pub(crate) struct Query {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u8>,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Hierarchy {
@@ -272,12 +277,15 @@ pub(crate) struct Hierarchy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order_token: Option<String>,
 }
+
 pub(crate) struct GetHierarchy;
+
 impl Read for GetHierarchy {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 394;
     type Input = Query;
     type Output = Option<Hierarchy>;
+
     fn execute(context: &mut Transaction<'_>, input: Query) -> Result<Self::Output> {
         preparation::ensure_ready(context)?;
         if summary(context, input.issue)?.is_none() {

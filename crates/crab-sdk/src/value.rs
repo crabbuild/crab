@@ -27,10 +27,12 @@ impl ObjectId {
         })?;
         Ok(Self(bytes))
     }
+
     #[cfg(feature = "publish")]
     pub(crate) const fn owner(self) -> gix_hash::ObjectId {
         gix_hash::ObjectId::Sha1(self.0)
     }
+
     /// Parse a complete hexadecimal SHA-1 identity; SHA-256 is unsupported.
     pub fn from_hex(value: &str) -> Result<Self> {
         if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -155,6 +157,7 @@ impl Revision {
             }
         }
     }
+
     /// Select a branch by its short name, without tag-name ambiguity.
     pub fn branch(name: &str) -> Result<Self> {
         let reference = format!("refs/heads/{name}");

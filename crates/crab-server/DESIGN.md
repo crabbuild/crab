@@ -1087,12 +1087,12 @@ Read these sources in order before changing the design:
 1. `crates/crab-server/src/git/receive/mod.rs`: HTTP admission, body spool, worker ownership, and public error mapping
 2. `crates/crab-server/src/git/receive/publish.rs`: policy, leases, snapshot recheck, upload, commit, and readiness
 3. `crates/crab-server/src/git/receive/validate.rs`: server-selected graph and pack limits
-4. `crates/crab-remote/src/prepare.rs`: quarantine, graph validation, visibility, immutable upload, and artifact commitment
+4. `crates/crab-remote/src/prepare/mod.rs`: quarantine, graph validation, visibility, immutable upload, and artifact commitment
 5. `crates/crab-remote/src/publication.rs`: sorted leases, GC fences, renewal, uncertain outcomes, and readiness classification
 6. `crates/crab-write/src/journal.rs`: ref batch validation, namespace gate, prepared heads, marker commitment, and compaction
-7. `crates/crab-write/src/generation.rs`: catalog maintenance and read readiness
+7. `crates/crab-write/src/generation/mod.rs`: catalog maintenance and read readiness
 8. `crates/crab-read/src/dependency_proof.rs`: captured-snapshot Crab and LFS content proof
-9. `crates/crab-git/src/incoming_pack.rs`: untrusted pack and delta mechanics
-10. `crates/crab-git/src/receive_plan.rs`: exact ref and graph validation
+9. `crates/crab-git/src/incoming_pack/mod.rs`: untrusted pack and delta mechanics
+10. `crates/crab-git/src/receive_plan/mod.rs`: exact ref and graph validation
 
 Also inspect sibling protected-receive tests before moving shared code. A one-sided native fix needs proof that protected-view translation remains correct or an explicit follow-up boundary.

@@ -44,6 +44,7 @@ pub(super) enum Phase {
     Active,
     Revoked,
 }
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Child {
@@ -53,12 +54,14 @@ pub(super) struct Child {
     pub repository_id: Uuid,
     pub active: bool,
 }
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PendingEvent {
     delta: Delta,
     digest: [u8; 32],
 }
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct IdentitySessionMarker {
@@ -77,6 +80,7 @@ pub(super) struct IdentitySessionMarker {
     outbox: Vec<PendingEvent>,
     preparation: Option<Box<preparation::Admission>>,
 }
+
 impl IdentitySessionMarker {
     fn target(&self) -> IdentityKey {
         IdentityKey {
@@ -84,6 +88,7 @@ impl IdentitySessionMarker {
             subject: self.subject.clone(),
         }
     }
+
     fn event(&self, delta: Delta) -> Event {
         Event {
             format: 1,
@@ -92,6 +97,7 @@ impl IdentitySessionMarker {
             delta,
         }
     }
+
     fn validate(&self) -> Result<(), AuthError> {
         self.target().validate().map_err(|_| AuthError::Invalid)?;
         if self.schema_version != 2
@@ -174,10 +180,12 @@ impl IdentitySessionMarker {
         }
         Ok(())
     }
+
     fn bytes(&self) -> Result<Bytes, AuthError> {
         self.validate()?;
         encoded(self, MAX_MARKER_BYTES as usize)
     }
+
     fn push(&mut self, initiator: Initiator, change: Change) -> Result<(), AuthError> {
         let previous_revision = self.authority_revision;
         self.authority_revision = previous_revision.checked_add(1).ok_or(AuthError::Invalid)?;
@@ -197,6 +205,7 @@ impl IdentitySessionMarker {
         self.bytes()?;
         Ok(())
     }
+
     fn reserve_negatives(&self) -> Result<(), AuthError> {
         let mut reserved = self.clone();
         let changes = [
@@ -230,6 +239,7 @@ impl IdentitySessionMarker {
         encoded(&reserved, MAX_MARKER_BYTES as usize)?;
         Ok(())
     }
+
     pub(super) fn permits(&self, parent: &StoredSession, digest: [u8; 32], key: Key) -> bool {
         self.phase == Phase::Active
             && self.session_key == key
@@ -241,6 +251,7 @@ impl IdentitySessionMarker {
             && self.account_revision == parent.account_revision
             && self.session_generation == parent.session_generation
     }
+
     fn admits_positive(&self) -> Result<(), AuthError> {
         if self.phase != Phase::Active || self.expires_at <= now_epoch()? {
             return Err(AuthError::Invalid);
@@ -254,6 +265,7 @@ impl IdentitySessionMarker {
         Ok(())
     }
 }
+
 impl AuthState {
     pub(super) async fn marker(
         &self,
@@ -271,6 +283,7 @@ impl AuthState {
         }
         Ok((marker, etag))
     }
+
     pub(super) async fn revoke_marker(
         &self,
         path: &ObjectPath,
@@ -308,6 +321,7 @@ impl AuthState {
         Err(AuthError::Busy)
     }
 }
+
 impl Authentication {
     pub(in crate::auth) async fn require_session_prepared(&self) -> Result<(), AuthError> {
         let path = ObjectPath::from(format!("{}/security-audit/sessions-v2", self.state.prefix));
@@ -322,6 +336,7 @@ impl Authentication {
             Err(error) => Err(error.into()),
         }
     }
+
     pub(super) async fn store_session(&self, session: Arc<Session>) -> Result<(), AuthError> {
         self.require_session_prepared().await?;
         if session.sign_in_id.is_nil() || !session.active() {
@@ -405,6 +420,7 @@ impl Authentication {
         state.store.update(&path, marker.bytes()?, etag).await?;
         Ok(())
     }
+
     pub(super) async fn remove_session(&self, key: Key) -> Result<(), AuthError> {
         let path = self.state.path("sessions", &key);
         let (body, _) = match self
@@ -454,6 +470,7 @@ impl Authentication {
         });
         Ok(())
     }
+
     pub(super) async fn capture_git_attachment(
         &self,
         session: &Session,
@@ -475,6 +492,7 @@ impl Authentication {
         marker.reserve_negatives()?;
         Ok((marker, etag))
     }
+
     pub(super) async fn attach_git_child(
         &self,
         mut marker: IdentitySessionMarker,
@@ -520,6 +538,7 @@ impl Authentication {
             .await?;
         Ok(())
     }
+
     pub(super) async fn remove_git_tokens(&self, session: &Arc<Session>) -> Result<(), AuthError> {
         let cached = self.begin_git_fence(session).await;
         let path = self.state.identity_session_path(

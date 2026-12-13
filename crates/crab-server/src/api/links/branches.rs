@@ -18,6 +18,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 #[cfg(test)]
+#[path = "branches_tests.rs"]
 mod tests;
 
 #[derive(Serialize)]

@@ -84,7 +84,7 @@ No declared Cargo features. Requires writable local filesystem/SQLite and platfo
 
 ## Verification
 
-Inline recovery tests cover torn tails and sealed corruption. Property modules under `crates/crab-staging/tests/unit` are path-mounted by lib.rs; they are not standalone integration targets.
+Unit tests for recovery cover torn tails and sealed corruption. Property modules under `crates/crab-staging/tests/unit` are path-mounted by lib.rs; they are not standalone integration targets.
 
 Run from repository root; root `AGENTS.md` owns build directories and caching.
 

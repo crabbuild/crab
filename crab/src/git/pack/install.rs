@@ -190,4 +190,5 @@ fn run_indexer(
 }
 
 #[cfg(test)]
+#[path = "install_tests.rs"]
 mod tests;

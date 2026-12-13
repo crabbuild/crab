@@ -235,6 +235,7 @@ pub(crate) struct ResolveInput {
 }
 
 pub(crate) struct ResolveIssue;
+
 impl Mutation for ResolveIssue {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 32;

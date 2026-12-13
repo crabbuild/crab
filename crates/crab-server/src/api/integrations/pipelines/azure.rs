@@ -51,7 +51,7 @@ async fn list<T: serde::de::DeserializeOwned>(
         .query(&[("api-version", "7.1"), ("$top", "50")])
         .query(query);
     #[cfg(test)]
-    let request = deployments::tests::route(request);
+    let request = deployments::route(request);
     let mut page: Page<T> = http::send(request)
         .await
         .map_err(|_| Error::Invalid(message))?;
@@ -242,19 +242,23 @@ struct Run {
     state: String,
     result: Option<String>,
 }
+
 #[derive(Deserialize)]
 struct Pipeline {
     id: u64,
 }
+
 #[derive(Deserialize)]
 struct Resources {
     repositories: Repositories,
 }
+
 #[derive(Deserialize)]
 struct Repositories {
     #[serde(rename = "self")]
     source: Source,
 }
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Source {
@@ -267,12 +271,14 @@ impl Adapter for Azure {
     fn provider(&self) -> Provider {
         Provider::AzurePipelines
     }
+
     fn label(&self) -> String {
         format!(
             "{}/{} #{} · {}",
             self.job.organization, self.job.project, self.job.pipeline_id, self.job.branch
         )
     }
+
     fn revision(&self) -> [u8; 32] {
         *blake3::hash(format!("{}\0{}", self.label(), self.job.commit).as_bytes()).as_bytes()
     }

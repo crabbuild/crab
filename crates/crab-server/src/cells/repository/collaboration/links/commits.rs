@@ -78,6 +78,7 @@ fn is_oid(oid: &str) -> bool {
 }
 
 pub(crate) struct Reserve;
+
 impl Mutation for Reserve {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 441;
@@ -184,6 +185,7 @@ impl Mutation for Reserve {
 }
 
 pub(crate) struct Cross;
+
 impl Read for Cross {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 468;
@@ -203,6 +205,7 @@ impl Read for Cross {
 }
 
 pub(crate) struct OpenStateVersion;
+
 impl Read for OpenStateVersion {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 469;
@@ -231,6 +234,7 @@ pub(crate) struct DeliverCross {
 }
 
 pub(crate) struct CloseCross;
+
 impl Mutation for CloseCross {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 468;
@@ -266,6 +270,7 @@ impl Mutation for CloseCross {
 }
 
 pub(crate) struct Next;
+
 impl Read for Next {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 441;
@@ -296,6 +301,7 @@ pub(crate) enum Resolution {
 }
 
 pub(crate) struct Resolve;
+
 impl Mutation for Resolve {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 442;

@@ -176,6 +176,7 @@ pub(crate) enum Outcome {
 }
 
 pub(crate) struct SetReaction;
+
 impl Mutation for SetReaction {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 210;
@@ -245,6 +246,7 @@ impl Mutation for SetReaction {
 }
 
 pub(crate) struct GetReactions;
+
 impl Read for GetReactions {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 210;

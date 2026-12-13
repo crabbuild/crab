@@ -11,6 +11,7 @@ pub(crate) struct Reader<'a> {
     source: std::ops::Range<u64>,
     descriptor: &'a Descriptor,
 }
+
 impl<'a> Reader<'a> {
     pub(crate) fn new(
         store: &'a Store,
@@ -32,6 +33,7 @@ impl<'a> Reader<'a> {
             descriptor,
         })
     }
+
     async fn rows(
         &self,
         root: Option<&PageRef>,
@@ -57,6 +59,7 @@ impl<'a> Reader<'a> {
             None => Ok(vec![None; keys.len()]),
         }
     }
+
     async fn scan(
         &self,
         root: &PageRef,
@@ -75,6 +78,7 @@ impl<'a> Reader<'a> {
             )
             .await
     }
+
     pub(crate) async fn positions(
         &self,
         oids: &[[u8; 20]],
@@ -128,6 +132,7 @@ impl<'a> Reader<'a> {
         }
         Ok(positions)
     }
+
     async fn oids(&self, positions: &[u32], work: &mut PageWork) -> Result<Vec<[u8; 20]>> {
         let keys = positions
             .iter()
@@ -168,6 +173,7 @@ impl<'a> Reader<'a> {
         }
         Ok(oids)
     }
+
     async fn pool(
         &self,
         ids: BTreeSet<u32>,
@@ -198,6 +204,7 @@ impl<'a> Reader<'a> {
             })
             .collect()
     }
+
     pub(crate) async fn lookup(
         &self,
         root: Option<&SetRoot>,
@@ -289,6 +296,7 @@ impl<'a> Reader<'a> {
             }
         }
     }
+
     pub(crate) async fn objects(
         &self,
         root: Option<&SetRoot>,
@@ -356,6 +364,7 @@ impl<'a> Reader<'a> {
         self.oids(&positions, work).await
     }
 }
+
 fn validate_chunk(
     descriptor: &Descriptor,
     index: usize,
@@ -380,4 +389,5 @@ fn validate_chunk(
 }
 
 #[cfg(test)]
+#[path = "reader_tests.rs"]
 mod tests;

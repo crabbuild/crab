@@ -5,6 +5,7 @@ pub(super) struct Current {
     labels: Vec<u64>,
     assignees: Vec<Assignee>,
 }
+
 pub(super) fn current(context: &mut Transaction<'_>, subject: Subject) -> Result<Option<Current>> {
     Ok(match subject.kind {
         SubjectKind::Issue => GetIssue::execute(context, subject.number)?.map(|record| Current {
@@ -19,6 +20,7 @@ pub(super) fn current(context: &mut Transaction<'_>, subject: Subject) -> Result
         }),
     })
 }
+
 pub(super) fn apply(context: &mut Transaction<'_>, input: &Input) -> Result<Option<Failure>> {
     let active_labels = if matches!(input.action, Action::Labels { .. }) {
         ListLabels::execute(context, ())?
@@ -36,6 +38,7 @@ pub(super) fn apply(context: &mut Transaction<'_>, input: &Input) -> Result<Opti
     }
     Ok(None)
 }
+
 fn apply_item(
     context: &mut Transaction<'_>,
     input: &Input,

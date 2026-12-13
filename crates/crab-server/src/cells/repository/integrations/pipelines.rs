@@ -113,6 +113,7 @@ fn active(
 }
 
 pub(crate) struct Get;
+
 impl Read for Get {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6000;
@@ -138,6 +139,7 @@ pub(crate) struct TargetKey {
 }
 
 pub(crate) struct Due;
+
 impl Read for Due {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6001;
@@ -177,6 +179,7 @@ pub(crate) struct ClaimInput {
 }
 
 pub(crate) struct Claim;
+
 impl Mutation for Claim {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6000;
@@ -254,6 +257,7 @@ pub(crate) struct SaveInput {
 }
 
 pub(crate) struct Save;
+
 impl Mutation for Save {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6001;
@@ -343,6 +347,7 @@ pub(crate) struct RetryInput {
 }
 
 pub(crate) struct Retry;
+
 impl Mutation for Retry {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6003;
@@ -420,6 +425,7 @@ pub(crate) struct ConfirmInput {
 
 /// Records that the trusted CI step tested the run's exact commit.
 pub(crate) struct Confirm;
+
 impl Mutation for Confirm {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6004;
@@ -464,6 +470,7 @@ pub(crate) struct ReviewInput {
 }
 
 pub(crate) struct Review;
+
 impl Mutation for Review {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6002;

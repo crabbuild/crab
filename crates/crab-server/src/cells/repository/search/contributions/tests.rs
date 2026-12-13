@@ -19,6 +19,7 @@ fn actor(issuer: &str, subject: &str) -> RepositoryAuthor {
         name: "Recorded name".into(),
     }
 }
+
 async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output {
     cell.client
         .command::<M>(
@@ -30,6 +31,7 @@ async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output
         .unwrap()
         .output
 }
+
 async fn search(
     cell: &RepositoryCell,
     source: &str,
@@ -59,6 +61,7 @@ async fn search(
         .unwrap()
         .output
 }
+
 fn subjects(page: &index::Page<DiscussionSummary>) -> Vec<(u8, u64)> {
     let mut items = page
         .items
@@ -124,11 +127,13 @@ fn people_bindings_deduplicate_all_relationships_and_preserve_boolean_identity()
 // Exercise source-deletion triggers through the same native SQL transaction;
 // no public delete API or production test operation is introduced.
 pub(in crate::cells::repository) struct DeleteSource;
+
 impl Mutation for DeleteSource {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 65_529;
     type Input = Target;
     type Output = ();
+
     fn execute(context: &mut Transaction<'_>, target: Target) -> Result<MutationResult<()>> {
         match target {
             Target::IssueComment { issue, number } => {

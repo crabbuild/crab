@@ -614,4 +614,5 @@ fn saturating_u64(value: usize) -> u64 {
 
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "test assertions")]
+#[path = "observation_tests.rs"]
 mod tests;

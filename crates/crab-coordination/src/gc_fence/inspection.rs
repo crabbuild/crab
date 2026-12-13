@@ -437,4 +437,5 @@ fn canonical_push_lock(domain: &str, relative: &str) -> bool {
 }
 
 #[cfg(test)]
+#[path = "inspection_tests.rs"]
 mod tests;

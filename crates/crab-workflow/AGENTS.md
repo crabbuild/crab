@@ -33,7 +33,7 @@ execution. Parsing and graph construction are sequential caller-owned steps.
   requested ID and canonical hash checks. Storage prefixes remain caller-owned;
   `from_json` owns schema decoding and requested-ID checks. Listings own their
   warning/skip policy; live-set collection must fail on unknown metadata roots.
-  Source: `crates/crab-workflow/src/experiment.rs` and `crab/src/cmd/exp.rs`.
+  Source: `crates/crab-workflow/src/experiment.rs` and `crab/src/cmd/exp/mod.rs`.
 
 - Scheduler contention is fs4's `Ok(false)` outcome, not an I/O failure.
   The guard owns the advisory lock; PID files are only diagnostics.
@@ -91,7 +91,7 @@ Empty default. `watch` enables notify; `gix-facade` enables gix; `testing` expos
 
 ## Verification
 
-Inline yaml tests cover unknown fields and invalid paths; graph tests include cycle/output conflicts and property checks. Execution tests can spawn real local child processes and mutate temporary fixtures.
+Unit tests for yaml cover unknown fields and invalid paths; graph tests include cycle/output conflicts and property checks. Execution tests can spawn real local child processes and mutate temporary fixtures.
 
 Run from repository root; root `AGENTS.md` owns build directories and caching.
 
@@ -110,7 +110,7 @@ are in `crab/scripts/check-crate-interface-builds.py` and
 - `crates/crab-workflow/README.md` — usage and detailed contracts.
 - `crates/crab-workflow/Cargo.toml` — dependency and feature authority.
 
-Read `crates/crab-workflow/src/journal.rs`, `crates/crab-workflow/src/resume.rs`, and `crates/crab-workflow/src/lockfile.rs` together for persistence changes.
+Read `crates/crab-workflow/src/journal/mod.rs`, `crates/crab-workflow/src/resume.rs`, and `crates/crab-workflow/src/lockfile.rs` together for persistence changes.
 
 Update this guide when entry points, ownership, invariants, features, or test
 routes change. Keep detailed API preconditions in rustdoc rather than copying

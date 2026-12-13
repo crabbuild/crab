@@ -32,6 +32,7 @@ pub(crate) enum Owner {
     Repository,
     Organization,
 }
+
 impl Owner {
     fn table(self) -> &'static str {
         match self {
@@ -39,6 +40,7 @@ impl Owner {
             Self::Organization => "organization_project_items",
         }
     }
+
     fn id(self, id: Uuid) -> SqlValue {
         match self {
             Self::Repository => text(id),
@@ -46,14 +48,17 @@ impl Owner {
         }
     }
 }
+
 fn text(id: Uuid) -> SqlValue {
     SqlValue::Text(id.to_string())
 }
+
 fn integer(value: u64) -> Result<SqlValue> {
     i64::try_from(value)
         .map(SqlValue::Integer)
         .map_err(|_| Error::Invalid("planning revision exceeds its range"))
 }
+
 fn uint(value: &SqlValue) -> Result<u64> {
     match value {
         SqlValue::Integer(value) => {
@@ -62,6 +67,7 @@ fn uint(value: &SqlValue) -> Result<u64> {
         _ => Err(Error::Invalid("planning revision is invalid")),
     }
 }
+
 fn uuid(value: &SqlValue) -> Result<Uuid> {
     // Repository UUID columns are TEXT; Organization UUID columns are BLOB.
     let id = match value {
@@ -75,10 +81,12 @@ fn uuid(value: &SqlValue) -> Result<Uuid> {
     }
     Ok(id)
 }
+
 pub(crate) fn initialize(context: &Transaction<'_>) -> Result<()> {
     context.install_schema(include_str!("schema.sql"))?;
     context.put_document(KEY, &State::Ready)
 }
+
 pub(crate) fn status(context: &Transaction<'_>) -> Result<LifecycleStatus> {
     Ok(match context.document::<State>(KEY)? {
         None => LifecycleStatus::Outdated,
@@ -88,12 +96,14 @@ pub(crate) fn status(context: &Transaction<'_>) -> Result<LifecycleStatus> {
         Some(State::Ready) => LifecycleStatus::Ready,
     })
 }
+
 pub(crate) fn ensure_ready(context: &Transaction<'_>) -> Result<()> {
     if status(context)? != LifecycleStatus::Ready {
         return Err(Error::SchemaUnavailable);
     }
     Ok(())
 }
+
 pub(crate) fn prepare(
     context: &Transaction<'_>,
     owner: Owner,
@@ -144,6 +154,7 @@ pub(crate) fn prepare(
     context.put_document(KEY, &new)?;
     status(context)
 }
+
 pub(crate) fn item_version(context: &Transaction<'_>, project: Uuid, item: Uuid) -> Result<u64> {
     context
         .query(
@@ -156,6 +167,7 @@ pub(crate) fn item_version(context: &Transaction<'_>, project: Uuid, item: Uuid)
         .transpose()
         .map(|value| value.unwrap_or(0))
 }
+
 pub(crate) fn advance_item(context: &Transaction<'_>, project: Uuid, item: Uuid) -> Result<u64> {
     let version = item_version(context, project, item)?;
     if version >= MAX_VERSION {
@@ -174,12 +186,14 @@ pub(crate) enum Actor {
     Account { id: Uuid },
     Repository { author: RepositoryAuthor },
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Source {
     pub repository: Uuid,
     pub subject: Subject,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Target {
@@ -188,6 +202,7 @@ pub(crate) enum Target {
     Repository { id: Uuid },
     Item { id: Uuid, source: Option<Source> },
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FieldChange {
@@ -195,6 +210,7 @@ pub(crate) struct FieldChange {
     pub before: Option<Value>,
     pub after: Option<Value>,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Event {
@@ -205,6 +221,7 @@ pub(crate) struct Event {
     pub target: Target,
     pub changes: Vec<FieldChange>,
 }
+
 pub(crate) fn item_snapshot(item: &super::repository::projects::Item) -> Result<Value> {
     let mut value = serde_json::to_value(item)?;
     let fields = value
@@ -215,6 +232,7 @@ pub(crate) fn item_snapshot(item: &super::repository::projects::Item) -> Result<
     fields.remove("subject");
     Ok(value)
 }
+
 pub(crate) fn changes(before: Option<Value>, after: Option<Value>) -> Vec<FieldChange> {
     fn visit(
         path: &str,
@@ -254,6 +272,7 @@ pub(crate) fn changes(before: Option<Value>, after: Option<Value>) -> Vec<FieldC
     visit("", before.as_ref(), after.as_ref(), &mut changes);
     changes
 }
+
 pub(crate) fn append(context: &Transaction<'_>, event: Event) -> Result<()> {
     context.query(
         "INSERT INTO planning_history(project,version,data) VALUES(?,?,?)",
@@ -265,11 +284,13 @@ pub(crate) fn append(context: &Transaction<'_>, event: Event) -> Result<()> {
     )?;
     Ok(())
 }
+
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct History {
     pub items: Vec<Event>,
     pub next: Option<u64>,
 }
+
 pub(crate) fn history(
     context: &Transaction<'_>,
     project: Uuid,

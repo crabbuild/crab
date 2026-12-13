@@ -41,6 +41,7 @@ impl IndexFile {
         file.set_permissions(permissions)?;
         Ok(())
     }
+
     pub(super) async fn entry(
         root: &Path,
         path: &str,

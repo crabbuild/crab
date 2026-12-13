@@ -13,12 +13,15 @@ pub(super) async fn post(config: &Config, path: &str) -> Result<Vec<u8>> {
             .to_vec(),
     )
 }
+
 pub(super) async fn prepare_accounts(config: &Config) -> Result<()> {
     prepare_source(config, "/internal/accounts/security-audit").await
 }
+
 pub(super) async fn prepare_credentials(config: &Config) -> Result<()> {
     prepare_source(config, "/internal/accounts/credentials").await
 }
+
 async fn prepare_source(config: &Config, path: &str) -> Result<()> {
     loop {
         let bytes = post(config, path).await?;
@@ -43,6 +46,7 @@ async fn prepare_source(config: &Config, path: &str) -> Result<()> {
         }
     }
 }
+
 fn csv_cell(value: &str) -> String {
     // Quoting alone does not stop spreadsheet formula evaluation. This includes
     // identities beginning with whitespace before a formula sigil.
@@ -51,6 +55,7 @@ fn csv_cell(value: &str) -> String {
     let escaped = value.replace('"', "\"\"");
     format!("\"{}{escaped}\"", if formula { "'" } else { "" })
 }
+
 fn csv_entry(entry: &Value) -> Result<String> {
     let event = &entry["event"];
     let delta = &event["delta"];
@@ -188,6 +193,7 @@ pub(super) async fn export(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn anonymous_flow_csv_has_blank_identity_cells_and_preserves_formula_protection() {
         let entry = json!({"sequence":1,"recorded_at_ms":2,"event":{"source":"flow","target":null,"delta":{"id":"opaque-attempt-event","previous_revision":1,"revision":2,"initiator":{"kind":"sign_in"},"change":{"kind":"sign_in_rejected","issuer":"https://issuer.example"}}}});
@@ -206,6 +212,7 @@ mod tests {
                 .contains("\"'=cmd()\",\"'+1\"")
         );
     }
+
     #[test]
     fn repository_credentials_export_without_a_fabricated_account_target() {
         let entry = json!({"sequence":1,"recorded_at_ms":2,"event":{"source":"deploy_token","target":null,"delta":{"id":"opaque-event","previous_revision":0,"revision":1,"initiator":{"kind":"browser","sign_in_id":"opaque-sign-in"},"change":{"kind":"deploy_token_issued","repository_id":"repository-id","credential_id":"credential-id","expires_at":5000}}}});
@@ -214,6 +221,7 @@ mod tests {
         assert!(line.contains("repository-id"));
         assert!(line.contains("opaque-sign-in"));
     }
+
     #[test]
     fn csv_identities_cannot_be_spreadsheet_formulas() {
         for value in [

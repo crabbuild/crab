@@ -31,6 +31,7 @@ pub(crate) enum HandleClaimOutcome {
 }
 
 pub(crate) struct ClaimOrganizationHandle;
+
 impl Mutation for ClaimOrganizationHandle {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 83;
@@ -82,6 +83,7 @@ impl Mutation for ClaimOrganizationHandle {
 }
 
 pub(crate) struct ResolveOrganizationHandle;
+
 impl Read for ResolveOrganizationHandle {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 84;
@@ -98,6 +100,7 @@ impl Read for ResolveOrganizationHandle {
 }
 
 pub(crate) struct GetOrganizationHandle;
+
 impl Read for GetOrganizationHandle {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 85;
@@ -142,6 +145,7 @@ impl Candidate {
 }
 
 pub(crate) struct RecordCandidate;
+
 impl Mutation for RecordCandidate {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 80;
@@ -177,6 +181,7 @@ pub(crate) struct Page {
 }
 
 pub(crate) struct Candidates;
+
 impl Read for Candidates {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 80;

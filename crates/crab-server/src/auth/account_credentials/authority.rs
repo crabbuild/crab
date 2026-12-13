@@ -4,6 +4,7 @@ pub(in crate::auth) struct IssuedCredential {
     pub(in crate::auth) summary: Summary,
     pub(in crate::auth) secret: String,
 }
+
 pub(in crate::auth) enum Creation {
     Issued(IssuedCredential),
     Existing(AccountCredentialRequestStatus),
@@ -34,6 +35,7 @@ impl Authentication {
         bytes.copy_from_slice(&hash.finalize().as_bytes()[..16]);
         Ok(uuid::Builder::from_custom_bytes(bytes).into_uuid())
     }
+
     pub(in crate::auth) async fn credential_status(
         &self,
         identity: &Identity,
@@ -127,6 +129,7 @@ impl Authentication {
         }
         Err(AuthError::Busy)
     }
+
     pub(in crate::auth) async fn issue_credential(
         &self,
         identity: &Identity,
@@ -270,6 +273,7 @@ impl Authentication {
             secret,
         }))
     }
+
     pub(in crate::auth) async fn cancel_credential(
         &self,
         identity: &Identity,
@@ -353,6 +357,7 @@ impl Authentication {
         }
         Err(AuthError::CredentialConflict)
     }
+
     pub(in crate::auth) async fn delete_credential(
         &self,
         identity: &Identity,
@@ -378,6 +383,7 @@ impl Authentication {
             )
             .await
     }
+
     pub(in crate::auth) async fn credential_inventory(
         &self,
         identity: &Identity,
@@ -421,6 +427,7 @@ impl Authentication {
         Ok(Some(inventory))
     }
 }
+
 impl Primary {
     fn matches(&self, target: &IdentityKey, input: &Input) -> Result<(), AuthError> {
         if self.target != *target
@@ -431,6 +438,7 @@ impl Primary {
         }
         Ok(())
     }
+
     pub(super) fn issued_change(&self) -> Result<audit::Change, AuthError> {
         let facts = self.facts.as_ref().ok_or(AuthError::CredentialIntegrity)?;
         Ok(audit::Change::CredentialIssued {
@@ -441,6 +449,7 @@ impl Primary {
         })
     }
 }
+
 pub(super) fn identity_key(identity: &Identity) -> IdentityKey {
     IdentityKey {
         issuer: identity.issuer.clone(),
@@ -456,6 +465,7 @@ impl AuthState {
             family.records()
         ))
     }
+
     pub(super) fn primary_path(&self, family: Family, id: Uuid) -> ObjectPath {
         ObjectPath::from(format!(
             "{}/{}.json",
@@ -463,6 +473,7 @@ impl AuthState {
             id.simple()
         ))
     }
+
     pub(super) fn material_path(&self, family: Family, id: Uuid) -> ObjectPath {
         ObjectPath::from(format!(
             "{}/{}/{}.json",
@@ -471,6 +482,7 @@ impl AuthState {
             id.simple()
         ))
     }
+
     pub(super) fn index_prefix(&self, target: &IdentityKey, family: Family) -> ObjectPath {
         let (prefix, context) = family.index();
         let mut hash = blake3::Hasher::new_derive_key(context);
@@ -484,9 +496,11 @@ impl AuthState {
             hash.finalize().to_hex()
         ))
     }
+
     pub(super) fn index_path(&self, target: &IdentityKey, family: Family) -> ObjectPath {
         ObjectPath::from(format!("{}/index.json", self.index_prefix(target, family)))
     }
+
     pub(super) async fn primary(
         &self,
         family: Family,
@@ -510,6 +524,7 @@ impl AuthState {
             Err(error) => Err(error.into()),
         }
     }
+
     pub(super) async fn index(
         &self,
         target: &IdentityKey,
@@ -533,6 +548,7 @@ impl AuthState {
             Err(error) => Err(error.into()),
         }
     }
+
     pub(super) async fn reserve_index(
         &self,
         target: &IdentityKey,
@@ -586,6 +602,7 @@ impl AuthState {
         }
         Err(AuthError::CredentialConflict)
     }
+
     pub(super) async fn require_inventory(&self, primary: &Primary) -> Result<(), AuthError> {
         let (index, _) = self
             .index(&primary.target, primary.family)
@@ -596,6 +613,7 @@ impl AuthState {
         }
         Ok(())
     }
+
     pub(super) async fn credential_retirement_reason(
         &self,
         primary: &Primary,
@@ -612,6 +630,7 @@ impl AuthState {
         }
         Ok((facts.expires_at <= now_epoch()?).then_some(audit::CredentialRevocation::Expired))
     }
+
     pub(super) async fn bound_material(&self, primary: &Primary) -> Result<Material, AuthError> {
         let body = match self
             .store
@@ -636,6 +655,7 @@ impl AuthState {
         }
         Ok(material)
     }
+
     pub(in crate::auth) async fn live_credential(
         &self,
         issuer: &str,

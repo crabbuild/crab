@@ -16,6 +16,7 @@ pub(crate) enum Landing {
 }
 
 pub(crate) struct GetLanding;
+
 impl Read for GetLanding {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 80;

@@ -12,7 +12,7 @@ Owns mount preparation, snapshots/overlays, filesystem adapters, and mount lifec
 1. `crates/crab-vfs/src/lib.rs` — mount feature gates and common contracts.
 2. `crates/crab-vfs/src/repository.rs` — shared Git clone/ref preparation, tag identity, index ownership and failure cleanup.
 3. `crates/crab-vfs/src/pipeline.rs` — `MountPipelineBuilder::execute`: source through engine preparation.
-4. `crates/crab-vfs/src/engine.rs` — `VfsEngine`: filesystem operation semantics.
+4. `crates/crab-vfs/src/engine/mod.rs` — `VfsEngine`: filesystem operation semantics.
 5. `crates/crab-vfs/src/hydration.rs` — `HydrationService::spawn_workers / read_range`: queued reads and worker lifecycle.
 6. `crates/crab-vfs/src/mount_runtime.rs` — `refresh_mount_runtime / switch_mount_runtime`: refresh/switch/adopt operations.
 
@@ -29,8 +29,8 @@ mount/control owners consume the pipeline output separately.
 | Clone or select Git ref | `crates/crab-vfs/src/repository.rs` | `crates/crab-vfs/src/clone_cache.rs`, pipeline and daemon callers |
 | Prepare or refresh mount | `crates/crab-vfs/src/pipeline.rs` | `crates/crab-vfs/src/mount_runtime.rs` |
 | Snapshot lifetime and attributes | `crates/crab-vfs/src/resolver.rs` | `crates/crab-vfs/src/snapshot.rs`, engine and adapter attribute callers |
-| Read windows | `crates/crab-vfs/src/hydration.rs` | `crates/crab-read/src/hydrator.rs` |
-| Ordinary Git reads and promotion | `crates/crab-vfs/src/blob.rs` | `crates/crab-vfs/src/engine.rs`, `crates/crab-vfs/src/memory_cache.rs` |
+| Read windows | `crates/crab-vfs/src/hydration.rs` | `crates/crab-read/src/hydrator/mod.rs` |
+| Ordinary Git reads and promotion | `crates/crab-vfs/src/blob.rs` | `crates/crab-vfs/src/engine/mod.rs`, `crates/crab-vfs/src/memory_cache.rs` |
 | Open FUSE files | `crates/crab-vfs/src/engine/open_file.rs` | `crates/crab-vfs/src/fuse.rs`, overlay lineage and native mount tests |
 | Backend teardown | `crates/crab-vfs/src/nfs_mount.rs` | `crates/crab-vfs/src/mount.rs` |
 
@@ -196,7 +196,7 @@ Empty default. `fuse` enables fuser; `nfs` enables NFS dependencies; `gix-facade
 
 ## Verification
 
-Inline pipeline and hydration tests are feature-gated. Default crate tests do not compile those mount modules. Real mounted user-action proof belongs in `.github/workflows/nfs-mount.yml` or the appropriate FUSE environment.
+Unit tests for pipeline and hydration are feature-gated. Default crate tests do not compile those mount modules. Real mounted user-action proof belongs in `.github/workflows/nfs-mount.yml` or the appropriate FUSE environment.
 
 Ignored Linux `native_mount` tests perform real FUSE/NFS OS operations. Run only
 in a dedicated environment with FUSE, the native NFS client and mount privileges:

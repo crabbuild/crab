@@ -19,12 +19,14 @@ const MAX_FLOW: u64 = 64 * 1024;
 pub(in crate::auth) struct Scan {
     objects: Option<crab_storage::StorageObjectStream>,
 }
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Pending {
     delta: audit::Delta,
     digest: [u8; 32],
 }
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 enum Phase {
@@ -40,6 +42,7 @@ enum Phase {
     },
     Retired,
 }
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
@@ -51,6 +54,7 @@ struct Record {
     expires_at: u64,
     phase: Phase,
 }
+
 impl Record {
     fn event(&self, delta: audit::Delta) -> audit::Event {
         audit::Event {
@@ -60,6 +64,7 @@ impl Record {
             delta,
         }
     }
+
     fn rejection(
         &self,
         stage: audit::SignInStage,
@@ -85,6 +90,7 @@ impl Record {
             .map_err(|error| AuthError::Authority(Box::new(app::Error::Cell(error))))?;
         Ok(Pending { digest, delta })
     }
+
     fn bytes(&self) -> Result<bytes::Bytes, AuthError> {
         if self.format != 2
             || self.attempt_id.is_nil()
@@ -117,6 +123,7 @@ pub(super) struct Claim {
     record: Record,
     checkpoint: ETag,
 }
+
 impl Claim {
     pub(super) async fn reject(
         mut self,
@@ -148,6 +155,7 @@ impl Claim {
             .await?;
         Ok(())
     }
+
     pub(super) async fn admit(mut self, auth: &Authentication) -> Result<Flow, AuthError> {
         if self.record.expires_at <= now_epoch()? {
             return Err(AuthError::Invalid);
@@ -167,6 +175,7 @@ impl Claim {
         Ok(self.flow)
     }
 }
+
 impl Authentication {
     pub(super) async fn store_flow(&self, state_key: Key, flow: Flow) -> Result<(), AuthError> {
         self.require_flow_prepared().await?;
@@ -200,6 +209,7 @@ impl Authentication {
             .await?;
         Ok(())
     }
+
     pub(super) async fn take_flow(&self, key: Key) -> Result<Claim, AuthError> {
         let (mut record, checkpoint) = self.state.flow_record(key).await?;
         if record.expires_at <= now_epoch()? || record.issuer != self.issuer() {
@@ -234,6 +244,7 @@ impl Authentication {
             checkpoint,
         })
     }
+
     pub(in crate::auth) async fn reconcile_flows(
         &self,
         cells: &CellClient,
@@ -318,6 +329,7 @@ impl Authentication {
         Ok(progress)
     }
 }
+
 impl AuthState {
     async fn flow_record(&self, key: Key) -> Result<(Record, ETag), AuthError> {
         let (body, checkpoint) = self
@@ -336,6 +348,7 @@ impl AuthState {
         Ok((record, checkpoint))
     }
 }
+
 fn flow_key(path: &ObjectPath, state: &AuthState) -> Result<Key, AuthError> {
     let key = *blake3::Hash::from_hex(path.filename().ok_or(AuthError::Invalid)?)
         .map_err(|_| AuthError::Invalid)?

@@ -7,6 +7,7 @@ pub(crate) struct Request {
     pub request_id: Uuid,
     pub command: Command,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -73,6 +74,7 @@ pub(crate) enum Command {
         member_creation: bool,
     },
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Outcome {
@@ -92,6 +94,7 @@ pub(crate) enum Outcome {
     BoundGroup,
     VersionLimit,
 }
+
 fn invalid_fields(name: &str, description: &str) -> Option<Outcome> {
     if name.is_empty()
         || name.trim() != name
@@ -105,9 +108,11 @@ fn invalid_fields(name: &str, description: &str) -> Option<Outcome> {
     }
     None
 }
+
 fn digest(input: &Request) -> Result<blake3::Hash> {
     Ok(blake3::hash(&serde_json::to_vec(input)?))
 }
+
 pub(super) fn recover(context: &Transaction<'_>, input: &Request) -> Result<Option<Outcome>> {
     let rows = context.query(
         "SELECT actor,digest,outcome FROM organization_team_submissions WHERE request_id=?",
@@ -130,6 +135,7 @@ pub(super) fn recover(context: &Transaction<'_>, input: &Request) -> Result<Opti
     }
     Ok(Some(outcome))
 }
+
 fn remember(
     context: &Transaction<'_>,
     input: &Request,
@@ -143,11 +149,13 @@ fn remember(
 }
 
 pub(crate) struct Change;
+
 impl Mutation for Change {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 11;
     type Input = Request;
     type Output = Outcome;
+
     fn execute(context: &mut Transaction<'_>, input: Request) -> Result<MutationResult<Outcome>> {
         ensure_ready(context)?;
         actor(input.actor)?;
@@ -257,9 +265,11 @@ impl Mutation for Change {
         remember(context, &input, outcome)
     }
 }
+
 fn taken(context: &Transaction<'_>, name: &str, except: Uuid) -> Result<bool> {
     Ok(!context.query("SELECT 1 FROM organization_teams WHERE name_key=? AND deleted_at_ms IS NULL AND id<>? LIMIT 1",&[SqlValue::Text(name.to_lowercase()),blob(except)])?.rows.is_empty())
 }
+
 fn create(
     context: &Transaction<'_>,
     input: &Request,
@@ -298,6 +308,7 @@ fn create(
         id: input.request_id,
     })
 }
+
 fn edit(
     context: &Transaction<'_>,
     who: Uuid,
@@ -331,6 +342,7 @@ fn edit(
     advance(context, who, Action::TeamEdited { team: id })?;
     Ok(Outcome::Applied { id })
 }
+
 pub(super) fn reparent(
     context: &Transaction<'_>,
     who: Uuid,
@@ -408,6 +420,7 @@ fn delete(
     advance(context, who, Action::TeamDeleted { team: id })?;
     Ok(Outcome::Applied { id })
 }
+
 fn change_member(
     context: &Transaction<'_>,
     who: Uuid,
@@ -454,6 +467,7 @@ fn change_member(
     )?;
     Ok(Outcome::Applied { id })
 }
+
 fn set_policy(
     context: &Transaction<'_>,
     who: Uuid,
@@ -481,11 +495,13 @@ fn set_policy(
 }
 
 pub(crate) struct Cancel;
+
 impl Mutation for Cancel {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 12;
     type Input = Request;
     type Output = Outcome;
+
     fn execute(context: &mut Transaction<'_>, input: Request) -> Result<MutationResult<Outcome>> {
         if let Some(old) = recover(context, &input)? {
             return Ok(if matches!(old, Outcome::SubmissionConflict) {
@@ -565,12 +581,15 @@ impl Request {
         }
     }
 }
+
 pub(crate) struct CheckChange;
+
 impl Read for CheckChange {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 119;
     type Input = Request;
     type Output = ();
+
     fn execute(context: &mut Transaction<'_>, input: Request) -> Result<()> {
         ensure_ready(context)?;
         super::super::membership::ensure_ready(context)?;

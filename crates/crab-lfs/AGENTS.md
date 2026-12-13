@@ -15,21 +15,21 @@ migration and VFS pointer publication.
 
 1. `crates/crab-lfs/src/lib.rs` — payload and lock entry points.
 2. `crates/crab-lfs/src/read_cache.rs` and `read_session.rs` — bounded proof retention and independently drained verification jobs.
-3. `crates/crab-lfs/src/object_store.rs` — `LfsObjectStore`: upload/download integrity and receipts.
+3. `crates/crab-lfs/src/object_store/mod.rs` — `LfsObjectStore`: upload/download integrity and receipts.
 4. `crates/crab-lfs/src/object_store/origin.rs` — `inspect`: fresh bounded origin verification.
 5. `crates/crab-lfs/src/lock.rs` — `LfsLockManager::unlock_with_id`: holder identity and CAS tombstones.
 
 Trace one transfer path: `crab/src/lfs/transfer_agent.rs` →
 `LfsObjectStore::put_stream_with_size` in
-`crates/crab-lfs/src/object_store.rs` → `Store`/multipart transport from
-`crates/crab-storage/src/store.rs`. Trace lock protocol composition separately
+`crates/crab-lfs/src/object_store/mod.rs` → `Store`/multipart transport from
+`crates/crab-storage/src/store/mod.rs`. Trace lock protocol composition separately
 through `crates/crab-server/src/git/lfs/mod.rs`.
 
 ## Common changes
 
 | Task | Start here | Also inspect |
 | --- | --- | --- |
-| Transfer integrity | `crates/crab-lfs/src/object_store.rs` | `crab/src/lfs/transfer_agent.rs` |
+| Transfer integrity | `crates/crab-lfs/src/object_store/mod.rs` | `crab/src/lfs/transfer_agent.rs` |
 | Origin proof | `crates/crab-lfs/src/object_store/origin.rs` | `crates/crab-read/src/dependency_proof.rs` |
 | Lock/unlock races | `crates/crab-lfs/src/lock.rs` | `crab/src/lfs/lock.rs` and `crates/crab-server/src/git/lfs/locking.rs` |
 
@@ -42,14 +42,14 @@ use a separate `locks/files` namespace.
 - Bind a receipt to the canonical transport and metadata returned with verified
   bytes, never a later HEAD. Routed/unbound reads cannot reuse canonical receipts. Serving a second response requires matching strong ETag/version identity;
   old verifier receipts cannot establish that proof.
-  Source: `crates/crab-lfs/src/object_store.rs`.
+  Source: `crates/crab-lfs/src/object_store/mod.rs`.
 
 - Non-resumable multipart completion uses `crab_storage::multipart::complete_upload`: abort on failure, preserve the completion error, and await cleanup before retry. Durable journal sessions retain their separate recovery protocol.
   Source: `crates/crab-storage/src/multipart.rs`.
 
 - Route full and final partial upload parts through the same admission helper;
   the EOF tail must not exceed the four-part queue bound.
-  Source: `crates/crab-lfs/src/object_store.rs`.
+  Source: `crates/crab-lfs/src/object_store/mod.rs`.
 - Multipart uploads begin and complete through `crab_storage::Store`, which
   routes protected writes and records their verified size and Blake3 inventory.
   Calling the raw origin handle bypasses staging and can expose unpublished data.
@@ -75,7 +75,7 @@ use a separate `locks/files` namespace.
   Routed/unbound reads keep fresh verification. Full reads retain only verified
   response metadata at EOF, never a later HEAD. No read writes receipts.
 - Keep declared SHA-256 identity and size verification together; presence or a matching path alone does not prove object bytes.
-  Source: `crates/crab-lfs/src/object_store.rs`.
+  Source: `crates/crab-lfs/src/object_store/mod.rs`.
 - Fresh origin verification differs from receipt-aware reads and replica fallback; callers needing publication proof must retain the origin-only boundary.
   Source: `crates/crab-lfs/src/object_store/origin.rs`.
 - Retain the typed JSON cause and object key when decoding lock records. Do
@@ -91,7 +91,7 @@ No declared Cargo features. Local object-store tests do not prove provider multi
 
 ## Verification
 
-Inline object_store tests cover hash rejection and streamed round trips. Inline lock tests include force_unlock_id_mismatch_preserves_replacement_lock.
+Unit tests for object_store cover hash rejection and streamed round trips. Unit tests for lock include force_unlock_id_mismatch_preserves_replacement_lock.
 
 Run from repository root; root `AGENTS.md` owns build directories and caching.
 

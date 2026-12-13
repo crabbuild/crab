@@ -80,6 +80,7 @@ pub(crate) struct Source {
     pub enrollment: Enrollment,
     pub effective: bool,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -89,6 +90,7 @@ pub(crate) struct SourceCursor {
     pub revision: u64,
     pub after: Uuid,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SourceQuery {
@@ -96,6 +98,7 @@ pub(crate) struct SourceQuery {
     pub member: Uuid,
     pub after: Option<SourceCursor>,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -106,6 +109,7 @@ pub(crate) struct Sources {
     pub revision: u64,
     pub next: Option<SourceCursor>,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(
     tag = "state",
@@ -118,12 +122,15 @@ pub(crate) enum SourcePage {
     Page(Sources),
     Changed,
 }
+
 pub(crate) struct InspectSources;
+
 impl Read for InspectSources {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 111;
     type Input = SourceQuery;
     type Output = SourcePage;
+
     fn execute(context: &mut Transaction<'_>, input: SourceQuery) -> Result<SourcePage> {
         ensure_ready(context)?;
         let organization = record(context)?.ok_or(Error::Invalid("organization is missing"))?;
@@ -186,6 +193,7 @@ impl Read for InspectSources {
         }))
     }
 }
+
 fn hold(context: &Transaction<'_>, person: Uuid) -> Result<Option<u64>> {
     let rows = context.query(
         "SELECT removed_version FROM organization_membership_control WHERE actor=?",

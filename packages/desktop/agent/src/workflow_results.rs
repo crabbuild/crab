@@ -14,12 +14,14 @@ pub struct ReadParams {
     pub op_id: Option<String>,
     pub request: ResultsRead,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SaveParams {
     pub repo_id: String,
     pub draft: ReportDraft,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActionParams {

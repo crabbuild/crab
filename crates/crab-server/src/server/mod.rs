@@ -44,6 +44,7 @@ const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(110);
 // HTTP future need not recursively prove its concrete host services Send/Sync.
 trait NativeDomain: Send + Sync {
     fn is_closed(&self) -> bool;
+
     fn metrics(&self) -> String;
 }
 

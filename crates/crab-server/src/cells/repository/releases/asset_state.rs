@@ -13,6 +13,7 @@ pub(super) enum Terminal {
     Cancelled { digest: Option<[u8; 32]> },
     LegacyUnbound,
 }
+
 impl Terminal {
     pub(super) fn matches(&self, digest: &[u8; 32]) -> bool {
         match self {
@@ -24,12 +25,14 @@ impl Terminal {
         }
     }
 }
+
 fn terminal_key(release: u64, id: [u8; 16]) -> String {
     format!(
         "repository/releases/assets/v2/terminal/{release:020}/{}",
         uuid::Uuid::from_bytes(id)
     )
 }
+
 pub(super) fn terminal(
     context: &Transaction<'_>,
     release: u64,
@@ -37,6 +40,7 @@ pub(super) fn terminal(
 ) -> crate::cells::Result<Option<Terminal>> {
     context.document(&terminal_key(release, id))
 }
+
 pub(super) fn seal(
     context: &Transaction<'_>,
     release: u64,
@@ -52,6 +56,7 @@ enum Phase {
     Assets,
     Submissions,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 enum Preparation {
@@ -63,6 +68,7 @@ enum Preparation {
         copied: u64,
     },
 }
+
 fn stored(context: &Transaction<'_>) -> crate::cells::Result<Option<Preparation>> {
     let value = context.document::<Preparation>(KEY)?;
     if let Some(Preparation::Migrating {
@@ -83,20 +89,24 @@ fn stored(context: &Transaction<'_>) -> crate::cells::Result<Option<Preparation>
     }
     Ok(value)
 }
+
 pub(in crate::cells::repository) fn initialize(
     context: &Transaction<'_>,
 ) -> crate::cells::Result<()> {
     context.put_document(KEY, &Preparation::Ready)
 }
+
 pub(super) fn ready(context: &Transaction<'_>) -> crate::cells::Result<bool> {
     Ok(matches!(stored(context)?, Some(Preparation::Ready)))
 }
+
 pub(super) fn ensure_ready(context: &Transaction<'_>) -> crate::cells::Result<()> {
     if !ready(context)? {
         return Err(crate::cells::Error::SchemaUnavailable);
     }
     Ok(())
 }
+
 fn status(context: &Transaction<'_>) -> crate::cells::Result<LifecycleStatus> {
     Ok(match stored(context)? {
         None => LifecycleStatus::Outdated,
@@ -106,22 +116,28 @@ fn status(context: &Transaction<'_>) -> crate::cells::Result<LifecycleStatus> {
         }) => LifecycleStatus::Migrating { version, copied },
     })
 }
+
 pub(crate) struct GetState;
+
 impl Read for GetState {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 485;
     type Input = ();
     type Output = LifecycleStatus;
+
     fn execute(context: &mut Transaction<'_>, (): ()) -> crate::cells::Result<Self::Output> {
         status(context)
     }
 }
+
 pub(crate) struct Prepare;
+
 impl Mutation for Prepare {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 485;
     type Input = PrepareLifecycleInput;
     type Output = PrepareLifecycleOutcome;
+
     fn execute(
         context: &mut Transaction<'_>,
         input: Self::Input,
@@ -198,6 +214,7 @@ impl Mutation for Prepare {
         )))
     }
 }
+
 fn prepare_row(
     context: &Transaction<'_>,
     phase: Phase,
@@ -273,6 +290,7 @@ pub(crate) enum Selector {
     Number(u64),
     Tag(String),
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PendingAsset {
@@ -280,18 +298,22 @@ pub(crate) struct PendingAsset {
     pub name: String,
     pub expected_version: u64,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Workspace {
     pub release: ReleaseRecord,
     pub pending: Option<Vec<PendingAsset>>,
 }
+
 pub(crate) struct GetWorkspace;
+
 impl Read for GetWorkspace {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 486;
     type Input = Selector;
     type Output = Option<Workspace>;
+
     fn execute(
         context: &mut Transaction<'_>,
         selector: Selector,
@@ -339,12 +361,14 @@ impl Read for GetWorkspace {
 
 #[cfg(test)]
 pub(in crate::cells::repository) struct Historical;
+
 #[cfg(test)]
 impl Mutation for Historical {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 994;
     type Input = (Vec<ReleaseAssetReservation>, bool);
     type Output = ();
+
     fn execute(
         context: &mut Transaction<'_>,
         input: Self::Input,

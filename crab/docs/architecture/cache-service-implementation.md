@@ -8,7 +8,7 @@ should avoid source paths and implementation details.
 
 | Area | Source | Notes |
 |------|--------|-------|
-| Client HTTP API | `crates/crab-cache/src/cache_client.rs` | Calls `/v1/health`, `/v1/{path}`, and `/v1/dedup/query`. |
+| Client HTTP API | `crates/crab-cache/src/cache_client/mod.rs` | Calls `/v1/health`, `/v1/{path}`, and `/v1/dedup/query`. |
 | Client store wrapper | `crab/src/cache/caching_store.rs` | Routes immutable reads through local cache, remote cache service, then origin. |
 | Path classification | `crates/crab-cache/src/path_class.rs` | Shared immutable/mutable path contract for client and service. |
 | Active probe | `crates/crab-cache/src/active_probe.rs` | Shared cache-service readiness probe used by `crab doctor` and onboarding. |

@@ -19,6 +19,7 @@ pub(in crate::cells) use dispatch::{authorize, dispatch_mutation, dispatch_read}
 pub(crate) mod approvals;
 pub(crate) mod availability;
 pub(crate) mod sso;
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Tenant {
@@ -224,6 +225,7 @@ fn advance(context: &Transaction<'_>, actor: Uuid, action: Action) -> Result<()>
 }
 
 pub(crate) struct Bootstrap;
+
 impl Mutation for Bootstrap {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 1;
@@ -269,6 +271,7 @@ impl Mutation for Bootstrap {
 }
 
 pub(crate) struct SetAccount;
+
 impl Mutation for SetAccount {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 2;
@@ -334,6 +337,7 @@ impl Mutation for SetAccount {
 }
 
 pub(crate) struct Get;
+
 impl Read for Get {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 1;
@@ -346,6 +350,7 @@ impl Read for Get {
 }
 
 pub(crate) struct GetAccount;
+
 impl Read for GetAccount {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 2;
@@ -358,6 +363,7 @@ impl Read for GetAccount {
 }
 
 pub(crate) struct GetEligibility;
+
 impl Read for GetEligibility {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 5;
@@ -371,6 +377,7 @@ impl Read for GetEligibility {
 }
 
 pub(crate) struct ListAudit;
+
 impl Read for ListAudit {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 3;

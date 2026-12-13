@@ -276,4 +276,5 @@ fn invalid(message: &'static str) -> CrabError {
 }
 
 #[cfg(test)]
+#[path = "git_tests.rs"]
 mod tests;

@@ -8,6 +8,7 @@ fn canonical_assignments_preserve_actor_ids_and_names() {
     }];
     assert_eq!(decode(&encode(&assigned).unwrap()).unwrap(), assigned);
 }
+
 #[test]
 fn invalid_or_duplicate_actor_ids_are_rejected() {
     for ids in [
@@ -24,6 +25,7 @@ fn invalid_or_duplicate_actor_ids_are_rejected() {
         );
     }
 }
+
 #[test]
 fn serving_does_not_decode_retired_subject_bytes() {
     assert!(decode(&[0, 0, 0, 1, 0, 0, 0, 5, b'a', b'l', b'i', b'c', b'e']).is_err());

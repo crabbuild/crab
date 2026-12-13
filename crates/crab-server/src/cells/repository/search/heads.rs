@@ -116,11 +116,13 @@ impl Bound {
 }
 
 pub(crate) struct GetSourceState;
+
 impl Read for GetSourceState {
     const CLASS: &'static str = repository::CLASS;
     const ID: u32 = 327;
     type Input = ();
     type Output = Option<projection::ProjectionStateView>;
+
     fn execute(context: &mut Transaction<'_>, (): ()) -> Result<Self::Output> {
         super::index::ensure_ready(context)?;
         if context

@@ -88,12 +88,15 @@ impl ReadAdmission for ProgressAdmission {
     fn cancellation(&self) -> &tokio_util::sync::CancellationToken {
         &self.cancellation
     }
+
     async fn request(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Ok(())
     }
+
     async fn bytes(&self, _bytes: u64) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Ok(())
     }
+
     async fn received(&self, bytes: u64) {
         self.progress.record_received(bytes);
     }

@@ -28,7 +28,7 @@ mod storage_root;
 mod tests;
 mod transfer_admission;
 #[cfg(test)]
-#[path = "../build/ui_assets.rs"]
+#[path = "../ui_assets.rs"]
 mod ui_build_tests;
 
 pub use billing::BillingConfig;

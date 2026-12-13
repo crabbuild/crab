@@ -40,6 +40,7 @@ pub(crate) struct ActorTeams {
 }
 
 pub(crate) struct RepositoryTeamsForActor;
+
 impl Read for RepositoryTeamsForActor {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 42;
@@ -115,6 +116,7 @@ pub(crate) struct ReviewTeams {
 }
 
 pub(crate) struct ResolveReviewTeams;
+
 impl Read for ResolveReviewTeams {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 49;
@@ -378,6 +380,7 @@ pub(crate) struct VisibleRepositoryTeams {
 }
 
 pub(crate) struct RepositoryTeamNames;
+
 impl Read for RepositoryTeamNames {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 44;
@@ -421,6 +424,7 @@ pub(crate) struct CodeOwnerTeam {
 }
 
 pub(crate) struct CodeOwnerTeams;
+
 impl Read for CodeOwnerTeams {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 45;
@@ -512,6 +516,7 @@ pub(crate) struct RepositoryTeamAccess {
 }
 
 pub(crate) struct GetRepositoryTeamAccess;
+
 impl Read for GetRepositoryTeamAccess {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 17;

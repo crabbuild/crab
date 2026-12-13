@@ -59,6 +59,7 @@ enum Change {
     RequestTeam { team_id: uuid::Uuid },
     CancelTeam { team_id: uuid::Uuid },
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {

@@ -355,6 +355,7 @@ fn inspect(
 }
 
 #[cfg(all(test, unix))]
+#[path = "health_tests.rs"]
 mod tests;
 
 #[cfg(test)]

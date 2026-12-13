@@ -149,6 +149,7 @@ async fn hierarchy_requests(
     app::account(&principal)?;
     Ok(Json(result))
 }
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Parameters {
@@ -157,6 +158,7 @@ struct Parameters {
     search: String,
     parent: Option<Uuid>,
 }
+
 impl Parameters {
     fn limit(&self) -> Result<u8> {
         let limit = self.limit.unwrap_or(30);
@@ -166,6 +168,7 @@ impl Parameters {
         Ok(limit)
     }
 }
+
 fn decode<T: DeserializeOwned>(cursor: Option<&str>) -> Result<Option<T>> {
     cursor
         .map(|value| {
@@ -180,6 +183,7 @@ fn decode<T: DeserializeOwned>(cursor: Option<&str>) -> Result<Option<T>> {
         })
         .transpose()
 }
+
 fn encode<T: serde::Serialize>(cursor: Option<T>) -> Result<Option<String>> {
     cursor
         .map(|value| {
@@ -189,6 +193,7 @@ fn encode<T: serde::Serialize>(cursor: Option<T>) -> Result<Option<String>> {
         })
         .transpose()
 }
+
 async fn list(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -236,6 +241,7 @@ async fn list(
         can_create: result.can_create,
     }))
 }
+
 async fn own(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -286,6 +292,7 @@ async fn repositories(
     }
     Ok(page)
 }
+
 async fn policy(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -301,6 +308,7 @@ async fn policy(
     app::account(&principal)?;
     Ok(Json(policy))
 }
+
 async fn review_routing(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -325,6 +333,7 @@ enum People {
     Members,
     Candidates,
 }
+
 async fn people(
     server: &Server,
     principal: &Principal,
@@ -407,6 +416,7 @@ async fn people(
         can_manage: current_view.can_manage && current_view.binding.is_none(),
     }))
 }
+
 async fn members(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -415,6 +425,7 @@ async fn members(
 ) -> Result<Json<TeamRoster>> {
     people(&server, &principal, id, team, params, People::Members).await
 }
+
 async fn candidates(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -423,6 +434,7 @@ async fn candidates(
 ) -> Result<Json<TeamRoster>> {
     people(&server, &principal, id, team, params, People::Candidates).await
 }
+
 async fn membership(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -455,10 +467,12 @@ pub(in crate::api) struct ChangeRequest {
     request_id: String,
     command: native::Command,
 }
+
 enum Submission {
     Apply,
     Cancel,
 }
+
 async fn save(
     server: &Arc<Server>,
     principal: &Principal,
@@ -554,6 +568,7 @@ async fn save(
     };
     Ok(write::rejected(error))
 }
+
 async fn apply(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -562,6 +577,7 @@ async fn apply(
 ) -> Result<Response> {
     save(&server, &principal, id, input, Submission::Apply).await
 }
+
 async fn cancel(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,

@@ -9,25 +9,32 @@ use crate::cells::repository::collaboration::{
 pub(in crate::cells::repository) fn initialize(context: &Transaction<'_>) -> Result<()> {
     preparation::initialize(context, SubjectKind::Issue)
 }
+
 pub(in crate::cells::repository) fn ensure_ready(context: &Transaction<'_>) -> Result<()> {
     preparation::ensure_ready(context, SubjectKind::Issue)
 }
+
 pub(crate) struct GetIssueLifecycleStatus;
+
 impl Read for GetIssueLifecycleStatus {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 290;
     type Input = ();
     type Output = LifecycleStatus;
+
     fn execute(context: &mut Transaction<'_>, (): ()) -> Result<Self::Output> {
         preparation::state(context, SubjectKind::Issue)
     }
 }
+
 pub(crate) struct PrepareIssueLifecycle;
+
 impl Mutation for PrepareIssueLifecycle {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 290;
     type Input = preparation::PrepareLifecycleInput;
     type Output = preparation::PrepareLifecycleOutcome;
+
     fn execute(
         context: &mut Transaction<'_>,
         input: Self::Input,
@@ -35,6 +42,7 @@ impl Mutation for PrepareIssueLifecycle {
         preparation::prepare(context, SubjectKind::Issue, input.version, recover)
     }
 }
+
 fn recover(context: &Transaction<'_>, issue: u64, event: Option<&Event>) -> Result<()> {
     let rows = context.query(
         "SELECT state FROM repository_issues WHERE number=?",

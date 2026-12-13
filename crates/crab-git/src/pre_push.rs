@@ -101,4 +101,5 @@ fn is_zero(value: &str) -> bool {
 }
 
 #[cfg(test)]
+#[path = "pre_push_tests.rs"]
 mod tests;

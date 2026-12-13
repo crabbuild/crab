@@ -23,6 +23,7 @@ impl<'a> Results<'a> {
         let owner = self.owner;
         crate::Request::new(move |options| Box::pin(owner.results_read(request, options)))
     }
+
     /// Read and verify one retained attachment, bounded to the Results object limit.
     pub fn blob(&self, hash: String) -> crate::Request<'a, Vec<u8>, crate::OperationOptions> {
         let owner = self.owner;

@@ -285,6 +285,7 @@ fn ensure_clone_attempts_fresh_clone_when_no_head() {
     // The partial clone directory should have been cleaned up.
     // (It may not exist at all if git failed before creating it.)
 }
+
 #[test]
 fn parse_ls_remote_heads_extracts_advertised_default() {
     let output = "\

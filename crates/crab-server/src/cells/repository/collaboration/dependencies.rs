@@ -162,6 +162,7 @@ pub(crate) struct Query {
 }
 
 pub(crate) struct List;
+
 impl Read for List {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 315;
@@ -205,6 +206,7 @@ impl Read for List {
 }
 
 pub(crate) struct Get;
+
 impl Read for Get {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 316;
@@ -263,6 +265,7 @@ fn check_path(context: &Transaction<'_>, pair: Pair) -> Result<Option<Outcome>> 
 }
 
 pub(crate) struct Set;
+
 impl Mutation for Set {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 315;

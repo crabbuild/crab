@@ -524,6 +524,7 @@ impl Report {
         report.verify()?;
         Ok(report)
     }
+
     pub fn verify(&self) -> Result<()> {
         if self.title.trim().is_empty() || self.title.len() > 256 || self.created_at.len() > 64 {
             return Err(invalid("invalid report title or creation time"));

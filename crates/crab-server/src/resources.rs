@@ -213,6 +213,7 @@ fn parse_cgroup_limit(value: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn cgroup_probe_parsing_is_fail_closed_and_monotonic() {
         assert_eq!(parse_cgroup_limit(" 4096\n"), Some(4096));

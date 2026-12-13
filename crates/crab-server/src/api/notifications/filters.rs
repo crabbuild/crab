@@ -5,6 +5,7 @@ use crate::cells::directory::notifications::filters::{
 use axum::extract::rejection::JsonRejection;
 
 #[cfg(test)]
+#[path = "filters_tests.rs"]
 mod tests;
 
 pub(super) async fn get(

@@ -17,6 +17,7 @@ async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output
         .unwrap()
         .output
 }
+
 async fn read<R: Read>(cell: &RepositoryCell, input: R::Input) -> R::Output {
     cell.client
         .query::<R>(&cell.target, None, input)
@@ -24,6 +25,7 @@ async fn read<R: Read>(cell: &RepositoryCell, input: R::Input) -> R::Output {
         .unwrap()
         .output
 }
+
 fn author() -> RepositoryAuthor {
     RepositoryAuthor {
         issuer: "https://identity.test".into(),
@@ -31,6 +33,7 @@ fn author() -> RepositoryAuthor {
         name: "Alice".into(),
     }
 }
+
 async fn create(cell: &RepositoryCell, draft: bool) -> ReleaseRecord {
     match write::<CreateRelease>(
         cell,
@@ -52,6 +55,7 @@ async fn create(cell: &RepositoryCell, draft: bool) -> ReleaseRecord {
         other => panic!("{other:?}"),
     }
 }
+
 fn reservation(version: u64, name: &str) -> ReleaseAssetReservation {
     ReleaseAssetReservation {
         release: 1,
@@ -64,6 +68,7 @@ fn reservation(version: u64, name: &str) -> ReleaseAssetReservation {
         sha256: [7; 32],
     }
 }
+
 async fn reserve(
     cell: &RepositoryCell,
     input: &ReleaseAssetReservation,
@@ -76,6 +81,7 @@ async fn reserve(
     )
     .await
 }
+
 async fn attach(
     cell: &RepositoryCell,
     input: &ReleaseAssetReservation,
@@ -90,6 +96,7 @@ async fn attach(
     )
     .await
 }
+
 async fn cancel(
     cell: &RepositoryCell,
     input: &ReleaseAssetReservation,
@@ -109,11 +116,13 @@ async fn cancel(
         other => panic!("{other:?}"),
     }
 }
+
 async fn workspace(cell: &RepositoryCell) -> asset_state::Workspace {
     read::<asset_state::GetWorkspace>(cell, asset_state::Selector::Number(1))
         .await
         .unwrap()
 }
+
 async fn edit(cell: &RepositoryCell, version: u64, draft: bool) -> UpdateReleaseOutcome {
     write::<UpdateRelease>(
         cell,
@@ -128,6 +137,7 @@ async fn edit(cell: &RepositoryCell, version: u64, draft: bool) -> UpdateRelease
     )
     .await
 }
+
 async fn complete(cell: &RepositoryCell, expected_version: u64) -> ReleaseRecord {
     match write::<CompleteReleasePublication>(
         cell,

@@ -324,6 +324,7 @@ async fn readiness_rejects_a_server_that_is_draining() {
     );
     close(&server).await;
 }
+
 #[tokio::test]
 async fn readiness_rejects_a_draining_cell_runtime() {
     let mut server = fixture().await;

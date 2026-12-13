@@ -166,6 +166,7 @@ fn encode_bounded<T: Serialize>(value: &T, maximum: usize) -> Result<Vec<u8>, Im
 fn legacy_capture_format() -> u32 {
     1
 }
+
 fn is_legacy_capture(value: &u32) -> bool {
     *value == 1
 }
@@ -212,6 +213,7 @@ impl Document {
         }
         Ok(())
     }
+
     fn visible(mut self) -> Result<Status, ImportError> {
         if matches!(self.status.state, State::Queued | State::Running)
             && now_ms()? >= self.expires_at_ms

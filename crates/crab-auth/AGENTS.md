@@ -26,7 +26,7 @@ Store consumers compose those results in `crates/crab-auth-store/src/lib.rs`.
 | --- | --- | --- |
 | Credential response | `crates/crab-auth/src/credential_response.rs` | `crates/crab-auth-store/src/lib.rs` |
 | Token persistence | `crates/crab-auth/src/token_cache.rs` | `crab/src/cmd/login.rs` |
-| Managed API contract | `crates/crab-auth/src/managed` | `crates/crab-auth-store/src/managed_repository.rs` |
+| Managed API contract | `crates/crab-auth/src/managed` | `crates/crab-auth-store/src/managed_repository/mod.rs` |
 
 ## Invariants
 
@@ -62,7 +62,7 @@ token persistence tests. Mock OIDC tests do not qualify real identity providers;
 
 ## Verification
 
-Inline credential_response/protected_push tests validate payloads; token_cache tests exercise encrypted round trips. Managed protocol coverage is in `crates/crab-auth/tests/managed_contract.rs`.
+Unit tests for credential_response/protected_push validate payloads; token_cache tests exercise encrypted round trips. Managed protocol coverage is in `crates/crab-auth/tests/managed_contract.rs`.
 
 Run from repository root; root `AGENTS.md` owns build directories and caching.
 

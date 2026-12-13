@@ -1,5 +1,6 @@
 use super::*;
 use accounts::audit::Preparation;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Legacy {
@@ -14,10 +15,12 @@ struct Legacy {
     #[serde(rename = "consumed")]
     _consumed: bool,
 }
+
 impl Authentication {
     fn flow_preparation_path(&self) -> ObjectPath {
         ObjectPath::from(format!("{}/security-audit/flows-v2", self.state.prefix))
     }
+
     pub(in crate::auth) async fn flow_preparation(&self) -> Result<Preparation, AuthError> {
         match self
             .state
@@ -30,12 +33,14 @@ impl Authentication {
             Err(error) => Err(error.into()),
         }
     }
+
     pub(in crate::auth) async fn require_flow_prepared(&self) -> Result<(), AuthError> {
         if self.flow_preparation().await? != Preparation::Ready {
             return Err(AuthError::AuditPending);
         }
         Ok(())
     }
+
     pub(in crate::auth) async fn prepare_flows(&self) -> Result<Preparation, AuthError> {
         let path = self.flow_preparation_path();
         match self.state.store.get_with_etag_bounded(&path, 1024).await {

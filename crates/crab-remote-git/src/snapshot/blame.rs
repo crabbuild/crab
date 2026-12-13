@@ -21,6 +21,7 @@ impl AsRef<Blame> for SharedBlame {
 
 impl std::ops::Deref for SharedBlame {
     type Target = Blame;
+
     fn deref(&self) -> &Blame {
         self.as_ref()
     }

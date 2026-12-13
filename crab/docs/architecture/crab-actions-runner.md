@@ -63,7 +63,7 @@ fixtures; none were rerun for this design.
 | GitHub execution | `crates/crab-server/src/api/integrations/{dispatch,github,webhook}.rs` and `cells/repository/integrations.rs` | Retain its provider identity and signed-result contract |
 | Required checks | `crates/crab-server/src/cells/repository/checks/required.rs`: one Repository snapshot for head/candidate reports | Add native workflow provenance; preserve the final publication check |
 | Queue candidates | `crates/crab-server/src/api/pulls/candidate.rs`, `auto_merge/queue.rs` | Reuse the exact prepared candidate and its live prefix/order proof |
-| Machine identity | `crates/crab-server/src/auth/git_tokens/mod.rs`: deploy/automation credentials deliberately Git-only | Add narrow attempt grants; do not widen existing tokens |
+| Machine identity | `crates/crab-server/src/auth/git_tokens.rs`: deploy/automation credentials deliberately Git-only | Add narrow attempt grants; do not widen existing tokens |
 | UI | `packages/ui/src/features/settings/integrations.tsx`, `features/pull-requests/checks.tsx`, `lib/repository-route.ts` | Reuse check presentation; add native run navigation and controls |
 | Local pipelines | `crates/crab-workflow/src/{yaml,scheduler,executor}.rs`: `crab.yaml`, local DAG and stage execution | Leave its grammar and local scheduler contract with that product |
 
@@ -977,7 +977,7 @@ recovery, checkout authorization, GC roots and ordered shutdown. Starting points
 
 - `crates/crab-server/src/api/integrations/tests.rs`.
 - `crates/crab-server/src/api/integrations/tests/dispatch.rs`.
-- `crates/crab-server/src/api/integrations/outbound_tests.rs` and `outbound_tests/`.
+- `crates/crab-server/src/api/integrations/outbound_tests/mod.rs` and `outbound_tests/`.
 - `crates/crab-server/src/git/receive/tests/`.
 - `crates/crab-server/src/server/peer_e2e_tests/`.
 - `crates/crab-server/tests/qualify_cellar_process.py` and Kubernetes qualification.

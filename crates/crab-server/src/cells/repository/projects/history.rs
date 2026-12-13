@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 pub(super) fn project_snapshot(project: &Project) -> Value {
     json!({"definition":project.definition,"archived":project.archived})
 }
+
 pub(super) fn item_target(context: &Transaction<'_>, item: &Item) -> Result<ledger::Target> {
     let source = item
         .subject
@@ -30,6 +31,7 @@ pub(super) fn item_target(context: &Transaction<'_>, item: &Item) -> Result<ledg
         source,
     })
 }
+
 pub(super) fn append(
     context: &Transaction<'_>,
     actor: &RepositoryAuthor,
@@ -52,6 +54,7 @@ pub(super) fn append(
         },
     )
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HistoryQuery {
@@ -59,12 +62,15 @@ pub(crate) struct HistoryQuery {
     pub before: Option<u64>,
     pub after: Option<u64>,
 }
+
 pub(crate) struct GetHistory;
+
 impl Read for GetHistory {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 398;
     type Input = HistoryQuery;
     type Output = Option<ledger::History>;
+
     fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
         preparation::ensure_ready(context)?;
         if load(context, input.project)?.is_none() {

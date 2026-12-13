@@ -153,6 +153,7 @@ impl object_store::ObjectStore for DelayedCatalog {
         // The gate precedes the provider's conditional update, not its reply.
         self.inner.put_opts(path, body, options).await
     }
+
     async fn put_multipart_opts(
         &self,
         path: &object_store::path::Path,
@@ -160,6 +161,7 @@ impl object_store::ObjectStore for DelayedCatalog {
     ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
         self.inner.put_multipart_opts(path, options).await
     }
+
     async fn get_opts(
         &self,
         path: &object_store::path::Path,
@@ -167,6 +169,7 @@ impl object_store::ObjectStore for DelayedCatalog {
     ) -> object_store::Result<object_store::GetResult> {
         self.inner.get_opts(path, options).await
     }
+
     fn delete_stream(
         &self,
         paths: futures_util::stream::BoxStream<
@@ -177,6 +180,7 @@ impl object_store::ObjectStore for DelayedCatalog {
     {
         self.inner.delete_stream(paths)
     }
+
     fn list(
         &self,
         prefix: Option<&object_store::path::Path>,
@@ -184,12 +188,14 @@ impl object_store::ObjectStore for DelayedCatalog {
     {
         self.inner.list(prefix)
     }
+
     async fn list_with_delimiter(
         &self,
         prefix: Option<&object_store::path::Path>,
     ) -> object_store::Result<object_store::ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
+
     async fn copy_opts(
         &self,
         from: &object_store::path::Path,
