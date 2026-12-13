@@ -5,11 +5,11 @@ use super::collaboration::lifecycle::{
 use super::{CLASS, Mutation, MutationResult, Read, SqlValue, Transaction, schedule};
 use crate::cells::{
     Error, Result,
-    actions::{Cancellation, Capture, Key, Run, Scope},
+    actions::{Cancellation, Capture, Demand, Key, Run, Scope},
     directory::IdentityKey,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use uuid::Uuid;
 
 const STATE: &str = "actions/v1/state";
@@ -24,6 +24,8 @@ const QUEUE_MS: i64 = 45_000;
 struct State {
     format: u8,
     queued: u32,
+    occupied: usize,
+    waiters: VecDeque<Key>,
     registry: Option<Registry>,
 }
 
@@ -78,6 +80,8 @@ pub(super) fn initialize(ctx: &Transaction<'_>) -> Result<()> {
         &State {
             format: 1,
             queued: 0,
+            occupied: 0,
+            waiters: VecDeque::new(),
             registry: None,
         },
     )
@@ -179,6 +183,9 @@ pub(crate) struct Entry {
     pub pending: bool,
     pub finished: bool,
     groups: BTreeMap<String, Option<usize>>,
+    unclaimed: BTreeMap<usize, String>,
+    waiting: BTreeSet<usize>,
+    pub permitted: BTreeSet<usize>,
     cancellation: Option<Scope>,
     stop: Option<Stop>,
 }
@@ -388,6 +395,9 @@ impl Mutation for Admit {
             pending: true,
             finished: false,
             groups: BTreeMap::new(),
+            unclaimed: BTreeMap::new(),
+            waiting: BTreeSet::new(),
+            permitted: BTreeSet::new(),
             stop: None,
             cancellation: None,
         };
@@ -406,6 +416,8 @@ impl Mutation for Admit {
                 .ok_or(Error::Invalid("Invalid grouped job"))?;
             if job.state == "queued" {
                 entry.claim(ctx, &policy.group, Some(i))?;
+            } else if job.state == "blocked" {
+                entry.unclaimed.insert(i, policy.group.clone());
             }
         }
         ledger.queued += 1;
@@ -478,9 +490,80 @@ pub(in crate::cells) fn due(ctx: &Transaction<'_>) -> Result<Option<(Delivery, i
     Ok(Some((delivery, retry)))
 }
 
+impl State {
+    fn eligible(&self, row: &Entry, now: i64) -> bool {
+        !row.finished
+            && row.stop.is_none()
+            && row.cancellation.is_none()
+            && row.run.queue_deadline_ms > now
+            && self
+                .registry
+                .as_ref()
+                .is_some_and(|r| r.epoch == row.run.owner_epoch)
+    }
+
+    // No sandbox can be submitted yet. Only ActionRun's acknowledged removal
+    // of queued work or its terminal receipt can return these reservations.
+    fn reconcile(
+        &mut self,
+        ctx: &mut Transaction<'_>,
+        mut row: Entry,
+        mut ready: BTreeSet<usize>,
+    ) -> Result<()> {
+        let key = row.run.key;
+        if self.eligible(&row, ctx.now_ms()) {
+            for &i in &ready {
+                if let Some(group) = row.unclaimed.remove(&i) {
+                    row.claim(ctx, &group, Some(i))?;
+                }
+            }
+        }
+        let previous = row.permitted.len();
+        row.permitted.retain(|job| ready.remove(job));
+        self.occupied = self
+            .occupied
+            .checked_sub(previous - row.permitted.len())
+            .ok_or(Error::Invalid("Actions permit underflow"))?;
+        row.waiting = ready;
+        if row.waiting.is_empty() || !self.eligible(&row, ctx.now_ms()) {
+            self.waiters.retain(|k| *k != key);
+        } else if !self.waiters.contains(&key) {
+            self.waiters.push_back(key);
+        }
+        ctx.put_document(&index(key.run), &row)?;
+
+        // Rotate after one grant. A matrix cannot jump ahead of runs that
+        // were already waiting when another slot became available.
+        while self.occupied < 2 {
+            let Some(next) = self.waiters.pop_front() else {
+                break;
+            };
+            let mut candidate = Lookup::execute(ctx, next.run)?
+                .filter(|entry| entry.run.key == next)
+                .ok_or(Error::Invalid("Missing Actions waiter"))?;
+            if !self.eligible(&candidate, ctx.now_ms()) {
+                continue;
+            }
+            let job = candidate
+                .waiting
+                .pop_first()
+                .ok_or(Error::Invalid("Empty Actions waiter"))?;
+            if !candidate.permitted.insert(job) {
+                return Err(Error::Invalid("Duplicate Actions permit"));
+            }
+            self.occupied += 1;
+            if !candidate.waiting.is_empty() {
+                self.waiters.push_back(next);
+            }
+            ctx.put_document(&index(next.run), &candidate)?;
+        }
+        ctx.put_document(STATE, self)
+    }
+}
+
 pub(in crate::cells) fn acknowledged(
-    ctx: &Transaction<'_>,
-    key: Key,
+    ctx: &mut Transaction<'_>,
+    Demand { key, ready }: Demand,
     at: i64,
     delivered: Option<Scope>,
 ) -> Result<()> {
@@ -507,7 +590,14 @@ pub(in crate::cells) fn acknowledged(
             let now = ctx.now_ms();
             ctx.put_document(&wake(id, now), &(now, id))?;
         }
-        ctx.put_document(&index(id), &row)?;
+        if row.finished || row.cancellation.is_some() {
+            ctx.put_document(&index(id), &row)?;
+        } else {
+            state(ctx)?
+                .ok_or(Error::SchemaUnavailable)?
+                .reconcile(ctx, row, ready)?;
+        }
+        super::advance_revision(ctx)?;
         schedule(ctx)?;
     }
     Ok(())
@@ -583,8 +673,7 @@ impl Mutation for Finish {
             }
             entry.groups.clear();
             entry.finished = true;
-            ctx.put_document(STATE, &ledger)?;
-            ctx.put_document(&index(run.key.run), &entry)?;
+            ledger.reconcile(ctx, entry, BTreeSet::new())?;
             super::advance_revision(ctx)?;
         }
         Ok(MutationResult::Success(run.key))

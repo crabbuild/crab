@@ -507,6 +507,12 @@ skipped jobs with their dependencies. If every job is skipped, the run
 concludes as `invalid_workflow` and releases its queue slot through the
 terminal receipt. It cannot displace an existing concurrency group owner.
 
+The run detail lists expanded job IDs in `reserved_jobs` when job rows
+are available. Up to two queued jobs share the repository's capacity.
+When a slot returns, waiting attempts take turns, one job at a time.
+Reservations survive a restart. A reserved job stays `queued` and its
+reservation grants no credentials or permission to start a sandbox.
+
 **Execution remains disabled.** The queue deadline
 is one hour. No repository commands run and no merge check is issued.
 The preview only resolves the small offline qualification catalog. It has
@@ -546,7 +552,9 @@ can start yet.
 Job groups also accept matrix values, for example
 `concurrency: build-${{ matrix.variant }}`. Only queued jobs take a slot.
 A replacement cancels the displaced leg and records the replacing run in
-that job's `superseded_by`. Other legs keep their state. When all
+that job's `superseded_by`. In an otherwise ready matrix of ordinary
+jobs, the next blocked leg can now enter the `max-parallel` window.
+Only then does it claim its concurrency group. When all
 prerequisites have been cancelled or skipped, jobs that require implicit
 success are skipped, including dependent local workflow calls. If no work
 remains, the run concludes as `cancelled`. Explicit status checks such as

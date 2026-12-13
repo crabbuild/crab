@@ -26,6 +26,7 @@ pub(crate) struct Plan {
     pub job_groups: BTreeMap<usize, Concurrency>,
     contexts: BTreeMap<String, Fields>,
     success_gates: Vec<SuccessGate>,
+    ready_matrices: Vec<Range<usize>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -55,6 +56,18 @@ impl Plan {
         }
     }
 
+    pub(crate) fn refill(&self, unavailable: &BTreeSet<usize>) -> BTreeSet<usize> {
+        self.ready_matrices
+            .iter()
+            .flat_map(|group| {
+                group
+                    .clone()
+                    .filter(|i| !unavailable.contains(i))
+                    .take(self.jobs[group.start].max_parallel as usize)
+            })
+            .collect()
+    }
+
     pub(crate) fn digest(&self) -> crate::cells::Result<String> {
         Ok(blake3::hash(&serde_json::to_vec(self)?).to_string())
     }
@@ -62,7 +75,7 @@ impl Plan {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Job {
-    id: String,
+    pub id: String,
     workflow: String,
     runner: String,
     needs: Vec<String>,
@@ -444,6 +457,7 @@ fn build(
         job_groups: BTreeMap::new(),
         contexts: BTreeMap::new(),
         success_gates: Vec::new(),
+        ready_matrices: Vec::new(),
     };
     let mut builder = Builder {
         discovery,
@@ -780,6 +794,11 @@ impl Builder<'_> {
                     settled_skips.insert(name.as_str());
                 }
                 let group = group_start..self.plan.jobs.len();
+                // Only a ready, direct matrix can refill from a cancelled leg.
+                // Nested calls have their own dependency and matrix windows.
+                if ready && job.get("uses").is_none() && max_parallel < group.len() as u64 {
+                    self.plan.ready_matrices.push(group.clone());
+                }
                 if !dependencies_ready && condition.requires_success {
                     self.plan.success_gates.push(SuccessGate {
                         needs: prerequisites,

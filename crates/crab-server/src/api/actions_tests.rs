@@ -216,6 +216,7 @@ jobs:
     assert_eq!(view["execution_enabled"], false);
     assert_eq!(view["jobs"][0]["state"], "queued");
     assert_eq!(view["jobs"][2]["state"], "blocked");
+    assert_eq!(view["reserved_jobs"], json!(["build[0]", "build[1]"]));
     assert_eq!(view["jobs"][2]["needs"], json!(["build[0]", "build[1]"]));
     assert_eq!(view["run"]["commit"], commit);
     let submit = async |lane: &str| {
