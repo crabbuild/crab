@@ -176,7 +176,7 @@ impl Cell for Parent {
             // Only fixed fixtures can run. The live test never accepts a caller's command.
             let script = match name {
                 "workflow" => WORKFLOW,
-                "failure" => "echo started; sleep 3; exit 23",
+                "failure" | "sealed" => "echo started; sleep 3; exit 23",
                 "node" | "broken" => NODE,
                 "pressure" | "oom" => PRESSURE,
                 "tasks" => TASK_LIMIT,
@@ -318,9 +318,15 @@ impl Cell for Parent {
                         let storage = ctx.storage()?;
                         let key = format!("result/{}", child.execution_scope);
                         if storage.get_json(&key)?.is_none() {
-                            storage
-                                .put_json(&key, &json!({"outcome":outcome,"execution":observed}))?;
+                            let receipt = json!({"outcome":outcome,"execution":observed});
+                            storage.put_json(&key, &receipt)?;
                             storage.sync().await?;
+                            if name == "sealed" {
+                                // Lose the reply after the checkpoint, before even
+                                // requesting retirement of this generation.
+                                assert_eq!(fs::read_to_string("fault")?, "sealed");
+                                exit_owner(&receipt);
+                            }
                         }
                         json!(true)
                     } else {
@@ -631,7 +637,7 @@ async fn exercise(
             assert!(live);
             assert_eq!(status["cancel_requested"], false);
             assert_eq!(status["cursor"], status["position"]);
-            if name == "failure" {
+            if matches!(name, "failure" | "sealed") {
                 assert_eq!(status["exit_code"], 23);
                 break;
             }
@@ -726,7 +732,7 @@ async fn exercise(
     }
     let outcome = match name {
         "workflow" => Some("success"),
-        "failure" => Some("failure"),
+        "failure" | "sealed" => Some("failure"),
         "cancel" => Some("cancelled"),
         _ => None,
     };
@@ -861,6 +867,7 @@ async fn verify_lost(client: &reqwest::Client, address: &str, first: &Value) {
     assert_eq!(retry["state"], "unknown");
     assert_eq!(retry["target"], first["target"]);
     assert!(retry["exit_code"].is_null());
+    assert_eq!(call(client, address, "lost", "seal").await, false);
 }
 
 async fn retire(
@@ -940,7 +947,7 @@ async fn interrupted_owner() {
     let fault = fs::read_to_string("fault").unwrap();
     let state = Path::new("state").canonicalize().unwrap();
     let stalled = matches!(fault.as_str(), "created" | "deadline");
-    let (_node, address, _) = start(&state, stalled).await;
+    let (_node, address, image) = start(&state, stalled).await;
     let client = reqwest::Client::new();
     match fault.as_str() {
         "open" | "created" | "deadline" => {
@@ -953,13 +960,19 @@ async fn interrupted_owner() {
             panic!("unexpected allocation reply")
         }
         "unread" => exit_owner(&unread(&client, &address).await),
+        "sealed" => {
+            exercise(&client, &address, "sealed", &image, Path::new("."))
+                .await
+                .unwrap();
+            panic!("unexpected completion reply");
+        }
         _ => panic!("unknown fault"),
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn abrupt_owner_loss() {
-    for fault in ["created", "deadline", "open", "unread"] {
+    for fault in ["created", "deadline", "open", "unread", "sealed"] {
         println!("injecting owner loss at {fault}");
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
@@ -1010,6 +1023,26 @@ async fn abrupt_owner_loss() {
         });
         let (node, address, _) = start(&state, false).await;
         let client = reqwest::Client::new();
+        if fault == "sealed" {
+            let allocation = allocation.unwrap();
+            let request = async |action: &str| call(&client, &address, "sealed", action).await;
+            assert_eq!(observed["execution"]["target"]["container_id"], id);
+            assert_eq!(observed["execution"]["exit_code"], 23);
+            assert!(observed["execution"]["cursor"].as_u64().unwrap() > 0);
+            assert_eq!(
+                observed["execution"]["cursor"],
+                observed["execution"]["position"]
+            );
+            assert!(request("result").await.is_null());
+            assert_eq!(request("retire").await, true);
+            assert_absent(&id);
+            assert!(!allocation.group.try_exists().unwrap());
+            assert_eq!(request("result").await, observed);
+            assert!(jobs(&image).is_empty());
+            println!("lost checkpoint reply recovered after retirement of {id}");
+            handoff(node, &allocation.host).await;
+            continue;
+        }
         if fault != "unread" {
             let found = call(&client, &address, "lost", "allocation").await;
             for field in ["parent_incarnation", "generation", "execution_scope"] {

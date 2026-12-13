@@ -1555,6 +1555,17 @@ instrumentation passed in 73 and 63 seconds. Neither reproduced the
 stall, so its cause is still unknown. Keep burst PID
 stability and clean handoff as separate gates.
 
+The next ARM64 build (SHA-256
+`cdfbcc150ac4235b611d0276936363d118d6d22390d53d8d5435a945c910e703`)
+passed the three top-level tests in 349 seconds on the same released SDK.
+The fifth subprocess fault exited after the parent synced a failure receipt
+but before replying or retiring the child. On restart the receipt was hidden
+until the original allocation reached confirmed deletion. The recovered
+execution target, exit code 23 and acknowledged log position matched the
+checkpoint. The separate unread-output fault stayed unknown and could
+not seal a result. The paced PID trial reached 493 children and one new
+kernel refusal. No containers or custom networks remained.
+
 #### Remaining Cellar gates
 
 These recovery cases cover process loss with local state and a surviving
