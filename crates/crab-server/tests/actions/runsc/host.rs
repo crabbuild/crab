@@ -101,6 +101,14 @@ impl Profile {
         )
         .await
         .unwrap();
+        // Use Cellar's normal transport deadline on both single and fleet
+        // hosts. Only the stalled provider needs an RPC timeout inside the
+        // handler budget to observe the ambiguous delivery before owner loss.
+        host.config.actor.core.operation_deadline_ms = Some(if stall_start {
+            native::OPERATION_DEADLINE_MS
+        } else {
+            15_000
+        });
         host.config.runtime.handler_budget = Duration::from_secs(10);
         host
     }
@@ -142,8 +150,50 @@ pub(super) async fn start(path: &Path, stall_start: bool) -> (Node, String, Stri
     let profile = Profile::load();
     let mut host = profile.prepare(path, native::SCRIPT, stall_start).await;
     profile.attach_engine(&mut host);
+    if stall_start && fs::read_to_string("fault").unwrap() == "created" {
+        let engine = host.services.containers.as_mut().unwrap();
+        let socket = path.join("engine.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let upstream = std::mem::replace(&mut engine.socket, socket);
+        let image = profile.image.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                tokio::spawn(hold_sandbox_start(client, upstream.clone(), image.clone()));
+            }
+        });
+    }
     let (node, address) = launch(host).await;
     (node, address, profile.image)
+}
+
+// Cellar opens one Unix connection per Engine request. In the fault
+// subprocess only, withhold the exact sandbox start after Docker created it.
+// Startup of the host's fence helper must still complete normally.
+async fn hold_sandbox_start(
+    client: tokio::net::UnixStream,
+    upstream: std::path::PathBuf,
+    image: String,
+) -> std::io::Result<()> {
+    use tokio::io::{copy_bidirectional, AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let mut reader = BufReader::new(client);
+    let mut line = String::new();
+    if reader.read_line(&mut line).await? == 0 {
+        return Ok(());
+    }
+    if let Some(id) = line
+        .strip_prefix("POST /containers/")
+        .and_then(|s| s.strip_suffix("/start HTTP/1.1\r\n"))
+        .filter(|id| id.len() == 64 && *id == jobs(&image))
+    {
+        fs::File::create_new("created")?.write_all(id.as_bytes())?;
+        return std::future::pending().await;
+    }
+    let mut daemon = tokio::net::UnixStream::connect(upstream).await?;
+    daemon.write_all(line.as_bytes()).await?;
+    daemon.write_all(reader.buffer()).await?;
+    copy_bidirectional(&mut reader.into_inner(), &mut daemon).await?;
+    Ok(())
 }
 
 fn fleet(
@@ -156,7 +206,6 @@ fn fleet(
     } = host;
     config.actor.lease_ttl_ms = 5000;
     config.startup.recovery_retry_backoff = Duration::from_millis(config.actor.lease_ttl_ms);
-    config.actor.core.operation_deadline_ms = Some(15_000);
     config.maintenance.fleet_sample_period = Duration::from_millis(50);
     config.maintenance.wake_period = Duration::from_millis(100);
     config.startup.bootstrap_timeout = Duration::from_secs(20);
@@ -240,9 +289,11 @@ fn api_routes_to_runner_and_retires_at_capacity() {
         println!("API routed {id} to runner and retired it at capacity");
         let logs = tempfile::tempdir().unwrap();
         let result = exercise(&client, &address, "node", &profile.image, logs.path()).await;
-        shutdown(api, ShutdownMode::Preserve).await;
-        shutdown(runner, ShutdownMode::Preserve).await;
+        let api_stop = api.shutdown(ShutdownMode::Preserve).await;
+        let runner_stop = runner.shutdown(ShutdownMode::Preserve).await;
         finish_test_host(&allocation.host).await;
+        assert_stopped(api_stop.unwrap());
+        assert_stopped(runner_stop.unwrap());
         result.expect("node: expected output before exit");
     });
 }
