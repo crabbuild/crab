@@ -8,6 +8,7 @@ use crate::{
 };
 use hmac::Mac;
 
+mod discovery;
 mod github_setup;
 mod manage;
 mod netlify;
@@ -35,6 +36,10 @@ pub(in crate::api::integrations) fn routes() -> Router<Arc<Server>> {
         .route(
             "/api/organizations/{id}/integrations/{binding}/test",
             axum::routing::post(manage::test_connection).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/organizations/{id}/integrations/setup",
+            axum::routing::post(discovery::setup).layer(DefaultBodyLimit::max(8192)),
         )
         .route(
             "/api/organizations/{id}/integrations/github/setup",
@@ -300,10 +305,10 @@ async fn write(server: Arc<Server>, principal: Principal, id: Uuid, change: Chan
 #[serde(untagged, deny_unknown_fields)]
 enum Connection {
     Manual(Setup),
-    Github {
+    Guided {
         id: Uuid,
         name: String,
-        github_grant: String,
+        setup_grant: String,
         reviewer: Option<Reviewer>,
         #[serde(default)]
         policies: Vec<String>,
@@ -319,15 +324,15 @@ async fn save(
     let actor = owner(&server, &principal, id).await?;
     let mut input = match input {
         Connection::Manual(setup) => setup,
-        Connection::Github {
+        Connection::Guided {
             id: binding,
             name,
-            github_grant,
+            setup_grant,
             reviewer,
             policies,
         } => {
             let mut configuration: Configuration =
-                read(&server, id, actor, b"github-choice", &github_grant)?;
+                read(&server, id, actor, b"setup-choice", &setup_grant)?;
             configuration.policies = policies;
             Setup {
                 id: binding,

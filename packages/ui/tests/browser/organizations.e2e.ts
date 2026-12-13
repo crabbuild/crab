@@ -2291,6 +2291,8 @@ for (const example of [
     await catalog
       .getByRole("button", { name: `Connect ${name}`, exact: true })
       .click();
+    if (provider !== "netlify")
+      await page.getByRole("button", { name: "Set up manually" }).click();
     await page.getByLabel("Connection name").fill("Web deployment");
     if (account) await page.getByLabel(account[0]).fill(account[2]);
     if (environment)
@@ -2567,7 +2569,7 @@ for (const actions of [true, false]) {
           id: expect.any(String),
           name,
           reviewer: null,
-          github_grant: "sealed-selection",
+          setup_grant: "sealed-selection",
         });
         saved = true;
         return route.fulfill({
@@ -2608,4 +2610,146 @@ for (const actions of [true, false]) {
     await page.getByRole("button", { name: "Save integration" }).click();
     await expect(page.getByText(name, { exact: true })).toBeVisible();
   });
+}
+
+for (const { provider, name, fields } of [
+  {
+    provider: "buildkite",
+    name: "Buildkite",
+    fields: [
+      ["organization", "Buildkite organization"],
+      ["pipeline", "Control pipeline"],
+      ["revision", "Control build"],
+    ],
+  },
+  {
+    provider: "vercel",
+    name: "Vercel",
+    fields: [
+      ["team", "Vercel team"],
+      ["project", "Project"],
+    ],
+  },
+  {
+    provider: "cloudflare_pages",
+    name: "Cloudflare Pages",
+    fields: [
+      ["account", "Cloudflare account"],
+      ["project", "Project"],
+    ],
+  },
+  { provider: "render", name: "Render", fields: [["service", "Service"]] },
+]) {
+  test(
+    "guided setup saves a selected " +
+      name +
+      " target without resending the token",
+    async ({ page }) => {
+      await fixture(page);
+      const path = "/api/organizations/" + id + "/integrations";
+      const deploy = fields.length === 2;
+      const build = provider === "buildkite";
+      const secret = "fixture-access";
+      let saved = false;
+      await page.route(
+        (url) => url.pathname.startsWith(path),
+        (route) => {
+          const request = route.request();
+          if (request.method() === "GET")
+            return route.fulfill({
+              json: {
+                available: true,
+                items: saved
+                  ? [
+                      {
+                        id: "connection",
+                        name: "Docs",
+                        provider,
+                        label: "test",
+                      },
+                    ]
+                  : [],
+              },
+            });
+          const input = request.postDataJSON();
+          if (new URL(request.url()).pathname === path + "/setup") {
+            if (input.state === "empty")
+              return route.fulfill({ json: { kind: "project", items: [] } });
+            const level = input.state ? Number(input.state) : 0;
+            expect(input).toEqual(
+              level ? { state: String(level) } : { provider, secret },
+            );
+            const [kind] = fields[level];
+            const items =
+              level + 1 === fields.length
+                ? [
+                    {
+                      label: "Docs",
+                      name: "Docs",
+                      grant: "selected",
+                      ...(deploy ? { production: "production" } : {}),
+                    },
+                  ]
+                : [
+                    { label: "Team", state: String(level + 1) },
+                    { label: "Empty", state: "empty" },
+                  ];
+            return route.fulfill({ json: { kind, items } });
+          }
+          expect(input).toEqual({
+            id: expect.any(String),
+            name: "Docs",
+            setup_grant: deploy ? "production" : "selected",
+            reviewer: null,
+          });
+          saved = true;
+          return route.fulfill({
+            json: build ? { ci_token: "fixture-ci" } : { attached: true },
+          });
+        },
+      );
+      await page.goto(root + "?tab=integrations");
+      await page
+        .getByRole("button", { name: "Connect " + name, exact: true })
+        .click();
+      const form = page.getByRole("form", { name: "Add integration" });
+      const save = form.getByRole("button", { name: "Save integration" });
+      await expect(save).toBeDisabled();
+      await form.locator('input[type="password"]').fill(secret);
+      await form.getByRole("button", { name: "Continue with " + name }).click();
+      await expect(form.locator('input[type="password"]')).toHaveCount(0);
+      for (const [, label] of fields)
+        await chooseSelectOption(form.getByLabel(label, { exact: true }), "0");
+      await expect(form.getByLabel("Connection name")).toHaveValue("Docs");
+      if (deploy) {
+        await chooseSelectOption(
+          form.getByLabel(fields[0][1], { exact: true }),
+          "1",
+        );
+        await expect(form.getByText(/No matching resources/)).toBeVisible();
+        await expect(save).toBeDisabled();
+        await expect(form.getByLabel("Deployment environment")).toHaveCount(0);
+        for (const [, label] of fields)
+          await chooseSelectOption(
+            form.getByLabel(label, { exact: true }),
+            "0",
+          );
+        await chooseSelectOption(
+          form.getByLabel("Deployment environment"),
+          "production",
+        );
+      }
+      await save.click();
+      await expect(form).toHaveCount(0);
+      const connections = page.getByRole("region", {
+        name: "Shared connections",
+      });
+      await expect(
+        connections.getByText("Docs", { exact: true }),
+      ).toBeVisible();
+      await expect(page.getByLabel("Organization CI token")).toHaveCount(
+        build ? 1 : 0,
+      );
+    },
+  );
 }

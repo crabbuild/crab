@@ -3,7 +3,13 @@ import { useSubmission } from "@/components/discussion/hooks";
 import { Button } from "@/components/ui/button";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { GithubSetupForm, type Choice, type GithubSetup } from "./github-setup";
+import { GithubSetupForm, type GithubSetup } from "./github-setup";
+import {
+  ProviderSetup,
+  hasProviderSetup,
+  type Discover,
+  type Selection,
+} from "./provider-setup";
 import { IntegrationSelect } from "./integration-select";
 import { ProviderMark } from "./provider-mark";
 import { NetlifyAccess, type AuthorizeNetlify } from "./netlify-access";
@@ -174,6 +180,7 @@ export function ConfigureIntegration({
     close: () => void;
     authorizeNetlify: AuthorizeNetlify;
     githubSetup: GithubSetup;
+    discover: Discover;
   };
   lookup: (input: object) => Promise<Resource[] | undefined>;
   reviewers: IntegrationProvider[];
@@ -196,13 +203,15 @@ export function ConfigureIntegration({
     provider === "github_checks" || provider === "gitlab_status";
   const resourceField = resourceFields[provider];
   const [manual, setManual] = useState(false);
-  const [choice, setChoice] = useState<Choice>();
+  const [choice, setChoice] = useState<Selection>();
   const github =
     organization &&
     (provider === "github_actions" || provider === "github_checks")
       ? provider
       : undefined;
-  const guided = github && !manual;
+  const supported =
+    organization && hasProviderSetup(provider) ? provider : undefined;
+  const guided = (github || supported) && !manual;
   function resetSetup(manual: boolean) {
     setChoice(undefined);
     setResources(undefined);
@@ -260,7 +269,7 @@ export function ConfigureIntegration({
       name: String(data.get("name")).trim(),
       reviewer: data.get("reviewer") || null,
       ...(guided && choice
-        ? { github_grant: choice.grant, ...policies }
+        ? { setup_grant: choice.grant, ...policies }
         : {
             configuration: {
               job: readJob(provider, data, githubApp),
@@ -367,7 +376,7 @@ export function ConfigureIntegration({
           />
         </Field>
       )}
-      {github && (
+      {(github || supported) && (
         <Button
           type="button"
           size="sm"
@@ -404,7 +413,7 @@ export function ConfigureIntegration({
           connection never starts a job.
         </p>
       )}
-      {guided && organization && (
+      {guided && github && organization && (
         <GithubSetupForm
           key={github}
           provider={github}
@@ -414,6 +423,17 @@ export function ConfigureIntegration({
           select={setChoice}
         />
       )}
+      {guided && supported && organization && (
+        <ProviderSetup
+          key={supported}
+          provider={supported}
+          discover={organization.discover}
+          pending={pending}
+          select={setChoice}
+        >
+          {credential}
+        </ProviderSetup>
+      )}
       {(!guided || choice) && (
         <Field>
           <FieldLabel htmlFor="ci-check-name">
@@ -422,7 +442,7 @@ export function ConfigureIntegration({
           <Input
             id="ci-check-name"
             name="name"
-            key={choice?.grant}
+            key={choice?.targetKey ?? choice?.grant}
             defaultValue={preset?.name ?? choice?.name.slice(0, 100)}
             maxLength={100}
             required

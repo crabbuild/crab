@@ -11,9 +11,9 @@ const SERVICES: &str = "https://api.render.com/v1/services";
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Vercel {
-    team_id: String,
-    project_id: String,
-    environment: String,
+    pub(super) team_id: String,
+    pub(super) project_id: String,
+    pub(super) environment: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -26,15 +26,15 @@ pub(super) struct Netlify {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CloudflarePages {
-    account_id: String,
-    project: String,
-    environment: String,
+    pub(super) account_id: String,
+    pub(super) project: String,
+    pub(super) environment: String,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Render {
-    service_id: String,
+    pub(super) service_id: String,
 }
 
 pub(super) enum Target {
@@ -44,7 +44,15 @@ pub(super) enum Target {
     Render(Render),
 }
 
+#[derive(Serialize)]
+pub(super) struct Resource {
+    pub id: String,
+    pub name: String,
+}
+
 pub(super) enum Account {
+    VercelTeams,
+    CloudflareAccounts,
     Vercel(String),
     Netlify,
     CloudflarePages(String),
@@ -70,12 +78,20 @@ async fn fetch(
 
 impl Account {
     pub(super) async fn resources(&self, token: &str) -> Result<Value> {
+        Ok(json!(self.list(token).await?))
+    }
+
+    pub(super) async fn list(&self, token: &str) -> Result<Vec<Resource>> {
         if !http::valid_token(token) {
             return Err(Error::Invalid("Enter a provider API token"));
         }
         let client =
             http::client().map_err(|_| Error::CellContract("Deployment client unavailable"))?;
         let request = match self {
+            Self::VercelTeams => client
+                .get("https://api.vercel.com/v2/teams")
+                .query(&[("limit", "50")]),
+            Self::CloudflareAccounts => client.get(PAGES).query(&[("per_page", "50")]),
             Self::Vercel(id) if team(id) => client
                 .get("https://api.vercel.com/v10/projects")
                 .query(&[("teamId", id.as_str()), ("limit", "50")]),
@@ -91,20 +107,25 @@ impl Account {
             }
         };
         let page = fetch(request, token).await.map_err(|_| {
-            Error::Invalid(
-                "Could not list deployment resources. Check the account and token access.",
-            )
+            Error::Invalid(match self {
+                Self::CloudflareAccounts => "Could not list Cloudflare accounts. Check Account Settings Read access or set up manually.",
+                Self::VercelTeams => "Could not list Vercel teams. Check team access or set up manually.",
+                _ => "Could not list deployment resources. Check the account and token access.",
+            })
         })?;
         self.options(&page)
     }
 
-    fn options(&self, page: &Value) -> Result<Value> {
+    fn options(&self, page: &Value) -> Result<Vec<Resource>> {
         let rows = match self {
+            Self::VercelTeams => &page["teams"],
             Self::Vercel(_) if page.is_array() => page,
             Self::Vercel(_) => &page["projects"],
-            Self::CloudflarePages(_) if page["success"] == true => &page["result"],
-            Self::CloudflarePages(_) => {
-                return Err(Error::Invalid("Cloudflare could not list Pages projects"));
+            Self::CloudflareAccounts | Self::CloudflarePages(_) if page["success"] == true => {
+                &page["result"]
+            }
+            Self::CloudflareAccounts | Self::CloudflarePages(_) => {
+                return Err(Error::Invalid("Cloudflare could not list resources"));
             }
             Self::Netlify | Self::Render => page,
         }
@@ -132,14 +153,22 @@ impl Account {
                 } else {
                     resource["id"].as_str()?
                 };
-                (component(id)
+                let valid = match self {
+                    Self::VercelTeams => team(id),
+                    Self::CloudflareAccounts => pages_account(id),
+                    _ => component(id),
+                };
+                (valid
                     && !name.is_empty()
                     && name.len() <= 256
                     && !name.chars().any(char::is_control))
-                .then(|| json!({"id":id,"name":name}))
+                .then(|| Resource {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                })
             })
             .collect();
-        Ok(Value::Array(resources))
+        Ok(resources)
     }
 }
 

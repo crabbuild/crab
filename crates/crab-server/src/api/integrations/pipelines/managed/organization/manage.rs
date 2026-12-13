@@ -113,7 +113,11 @@ async fn inspect(server: &Server, config: Configuration, sha: Option<&str>) -> R
             Ok(json!({"items":items,"selected":job.pipeline_id}))
         }
         Job::Buildkite(job) => {
-            let items = buildkite::resources(&job.organization, token).await?;
+            let items: Vec<_> = buildkite::pipelines(&job.organization, token)
+                .await?
+                .into_iter()
+                .map(|p| json!({"id":p.id, "name":p.name}))
+                .collect();
             Ok(json!({"items":items,"selected":job.pipeline_id}))
         }
         Job::External(_) => Err(Error::Invalid(

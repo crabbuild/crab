@@ -1,36 +1,139 @@
 use serde::Deserialize;
 
 use super::*;
+use crate::config::BuildkiteJob;
 
 /// Buildkite REST adapter for one operator-pinned pipeline.
 pub(super) struct Buildkite {
-    config: crate::config::BuildkiteJob,
+    config: BuildkiteJob,
     client: reqwest::Client,
     token: String,
     builds: String,
 }
 
-pub(super) async fn resources(organization: &str, token: &str) -> Result<Vec<Value>> {
-    #[derive(Deserialize)]
-    struct Pipeline {
-        id: Uuid,
-        name: String,
-    }
+#[derive(Deserialize)]
+pub(super) struct Organization {
+    pub name: String,
+    pub slug: String,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+pub(super) struct Project {
+    pub id: Uuid,
+    pub name: String,
+    pub slug: String,
+    pub default_branch: String,
+}
+
+const ORGANIZATIONS: &str = "https://api.buildkite.com/v2/organizations";
+
+async fn list<T: serde::de::DeserializeOwned>(
+    url: &str,
+    query: &[(&str, &str)],
+    token: &str,
+    message: &'static str,
+) -> Result<Vec<T>> {
     let client = http::client().map_err(|_| Error::CellContract("Buildkite client unavailable"))?;
-    let url = format!("https://api.buildkite.com/v2/organizations/{organization}/pipelines");
-    let request = client
-        .get(url)
-        .query(&[("per_page", "50")])
-        .bearer_auth(token);
-    let rows: Vec<Pipeline> = http::send(request).await.map_err(|_| {
-        Error::Invalid(
-            "Could not list Buildkite pipelines. Check organization and pipeline read access.",
-        )
-    })?;
+    let request = client.get(url).query(query).bearer_auth(token);
+    #[cfg(test)]
+    let request = deployments::tests::route(request);
+    let mut rows: Vec<T> = http::send(request)
+        .await
+        .map_err(|_| Error::Invalid(message))?;
+    rows.truncate(50);
+    Ok(rows)
+}
+
+pub(super) async fn organizations(token: &str) -> Result<Vec<Organization>> {
+    let mut rows: Vec<Organization> = list(
+        ORGANIZATIONS,
+        &[("per_page", "50")],
+        token,
+        "Could not list Buildkite organizations. Check read_organizations access.",
+    )
+    .await?;
+    rows.retain(|row| {
+        BuildkiteJob::valid_slug(&row.slug)
+            && row.name.len() <= 256
+            && !row.name.chars().any(char::is_control)
+    });
+    Ok(rows)
+}
+
+pub(super) async fn pipelines(organization: &str, token: &str) -> Result<Vec<Project>> {
+    if !BuildkiteJob::valid_slug(organization) {
+        return Err(Error::Invalid("Invalid Buildkite organization"));
+    }
+    let mut rows: Vec<Project> = list(
+        &format!("{ORGANIZATIONS}/{organization}/pipelines"),
+        &[("per_page", "50")],
+        token,
+        "Could not list Buildkite pipelines. Check read_pipelines access.",
+    )
+    .await?;
+    rows.retain(|row| {
+        !row.id.is_nil()
+            && BuildkiteJob::valid_slug(&row.slug)
+            && row.name.len() <= 256
+            && !row.name.chars().any(char::is_control)
+            && row.default_branch.len() <= 255
+            && crate::config::valid_repository_branch(&row.default_branch)
+    });
+    Ok(rows)
+}
+
+pub(super) async fn revisions(
+    organization: &str,
+    pipeline: &Project,
+    token: &str,
+) -> Result<Vec<(u64, BuildkiteJob)>> {
+    #[derive(Deserialize)]
+    struct Revision {
+        number: u64,
+        pipeline: Pipeline,
+        state: String,
+        blocked: bool,
+        branch: String,
+        commit: String,
+    }
+    let url = format!(
+        "{ORGANIZATIONS}/{organization}/pipelines/{}/builds",
+        pipeline.slug
+    );
+    let rows: Vec<Revision> = list(
+        &url,
+        &[
+            ("branch", &pipeline.default_branch),
+            ("state", "passed"),
+            ("exclude_jobs", "true"),
+            ("per_page", "20"),
+        ],
+        token,
+        "Could not list Buildkite builds. Check read_builds access.",
+    )
+    .await?;
+    // Only offer completed builds from the selected pipeline's default branch.
+    // A blocked build can retain its previous passed state.
     Ok(rows
         .into_iter()
-        .take(50)
-        .map(|r| json!({"id":r.id,"name":r.name}))
+        .take(20)
+        .filter_map(|row| {
+            if row.pipeline.id != pipeline.id
+                || row.blocked
+                || row.state != "passed"
+                || row.branch != pipeline.default_branch
+            {
+                return None;
+            }
+            let job = BuildkiteJob {
+                organization: organization.to_owned(),
+                pipeline: pipeline.slug.clone(),
+                pipeline_id: pipeline.id,
+                branch: row.branch,
+                commit: row.commit,
+            };
+            job.valid().then_some((row.number, job))
+        })
         .collect())
 }
 
@@ -42,7 +145,7 @@ impl Buildkite {
         )
     }
 
-    pub(super) fn new(config: &crate::config::BuildkiteJob, token: String) -> crate::Result<Self> {
+    pub(super) fn new(config: &BuildkiteJob, token: String) -> crate::Result<Self> {
         Ok(Self {
             builds: format!(
                 "https://api.buildkite.com/v2/organizations/{}/pipelines/{}/builds",
@@ -55,7 +158,7 @@ impl Buildkite {
     }
 
     #[cfg(test)]
-    pub(super) fn fixture(config: crate::config::BuildkiteJob, builds: String) -> Self {
+    pub(super) fn fixture(config: BuildkiteJob, builds: String) -> Self {
         Self {
             config,
             client: reqwest::Client::new(),

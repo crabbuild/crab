@@ -184,17 +184,18 @@ pub struct BuildkiteJob {
 }
 
 impl BuildkiteJob {
+    pub(crate) fn valid_slug(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 100
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    }
+
     pub(crate) fn valid(&self) -> bool {
         !self.pipeline_id.is_nil()
-            && [&self.organization, &self.pipeline]
-                .into_iter()
-                .all(|name| {
-                    !name.is_empty()
-                        && name.len() <= 100
-                        && name
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                })
+            && Self::valid_slug(&self.organization)
+            && Self::valid_slug(&self.pipeline)
             && pinned(&self.branch, &self.commit)
     }
 }

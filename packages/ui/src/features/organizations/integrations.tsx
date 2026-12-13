@@ -133,6 +133,8 @@ export function OrganizationIntegrations({
                   pending={mutation.pending}
                   policies={policies}
                   organization={{
+                    discover: (input) =>
+                      mutation.run(path + "/setup", "POST", input),
                     githubSetup: (input) =>
                       mutation.run(path + "/github/setup", "POST", input),
                     authorizeNetlify: (input) =>

@@ -467,7 +467,9 @@ access.
 
 1. An organization owner opens **Organization settings → Integrations → Available**, searches
    the catalog and chooses a provider. For GitHub, use
-   [guided setup](#connect-through-github) or choose **Set up manually**.
+   [guided setup](#connect-through-github). For Buildkite, Vercel, Cloudflare
+   Pages and Render, [choose resources by name](#choose-resources-by-name).
+   Select **Set up manually** to enter a known target directly.
    For manual setup, enter a unique connection name, the trusted job
    settings above and a credential scoped to the control project.
    For GitLab, enter the token and choose **Find GitLab projects**. For Azure,
@@ -502,6 +504,32 @@ the job name, provider and label. Provider credentials stay encrypted in the
 Organization Cell. A transfer invalidates the attachment, even after transfer
 back. The limits are 32 shared jobs per organization and 16 connections of
 all kinds per repository.
+
+### Choose resources by name
+
+In **Organization settings → Integrations → Available**, choose a provider.
+Follow the provider link to create a scoped credential or use an existing one.
+Enter it once and choose **Continue**. Crab discovers resources using read-only
+requests. Complete each selection within ten minutes. **Change credential**
+clears the current selection. Changing accounts also clears the previous target.
+
+| Provider | Access | Choose |
+| --- | --- | --- |
+| [Buildkite](https://buildkite.com/docs/apis/managing-api-tokens) | `read_organizations`, `read_pipelines`, `read_builds` and `write_builds` for dispatch | Organization, control pipeline and a trusted passed build. Crab pins the pipeline UUID, branch and exact commit. |
+| [Vercel](https://vercel.com/account/tokens) | Access to the team's projects and deployments, plus team listing | Team, project and Preview or Production |
+| [Cloudflare Pages](https://developers.cloudflare.com/api/resources/accounts/methods/list/) | Account Settings Read and Pages Read on the intended account | Account, Pages project and Preview or Production |
+| [Render](https://render.com/docs/api) | API key with service and deploy access | A Git-backed service |
+
+Review the suggested name before saving. Deployment checks read results for the
+exact Git commit. Buildkite also needs the [trusted job and agent](#buildkite)
+and the Crab credentials displayed after saving. Confirm a real run under
+**Recent runs** before requiring a check.
+
+The picker reads the first page of up to 50 resources, 10 for Pages projects.
+Buildkite offers up to 20 passed builds from the default branch, excluding
+blocked builds and unresolved Git references. Use manual setup for a different
+trusted revision, a resource outside that page or a credential without account
+listing permission.
 
 ### Connect through GitHub
 

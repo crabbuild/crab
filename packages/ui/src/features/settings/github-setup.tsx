@@ -14,7 +14,7 @@ interface Repo {
   full_name: string;
   default_branch: string;
 }
-export interface Choice {
+interface Choice {
   id: number;
   name: string;
   grant: string;

@@ -249,7 +249,7 @@ async fn exchange(server: &Server, org: Uuid, actor: Uuid, input: Step) -> Resul
             job,
             secret: app.pem.clone(),
         };
-        let grant = issue(server, org, actor, b"github-choice", config)?;
+        let grant = issue(server, org, actor, b"setup-choice", config)?;
         choices.push(json!({"name":item.name,"id":item.id,"grant":grant}));
     }
     Ok(json!({"choices":choices,"branch":repo.default_branch,"sha":head.sha}))
@@ -366,20 +366,14 @@ async fn github_manifest_binds_discovery_and_saved_targets_to_the_authorizing_ow
                 assert!(!targets.to_string().contains("PRIVATE KEY"));
                 let grant = targets["choices"][0]["grant"].as_str().unwrap();
                 assert!(
-                    read::<Configuration>(&h.server, org, bob, b"github-choice", grant).is_err()
+                    read::<Configuration>(&h.server, org, bob, b"setup-choice", grant).is_err()
                 );
                 assert!(
-                    read::<Configuration>(
-                        &h.server,
-                        Uuid::now_v7(),
-                        alice,
-                        b"github-choice",
-                        grant
-                    )
-                    .is_err()
+                    read::<Configuration>(&h.server, Uuid::now_v7(), alice, b"setup-choice", grant)
+                        .is_err()
                 );
                 let config: Configuration =
-                    read(&h.server, org, alice, b"github-choice", grant).unwrap();
+                    read(&h.server, org, alice, b"setup-choice", grant).unwrap();
                 if let Job::GithubActions(job) = &config.job {
                     assert_eq!(
                         (
@@ -403,7 +397,7 @@ async fn github_manifest_binds_discovery_and_saved_targets_to_the_authorizing_ow
                         Method::POST,
                         &path,
                         &session,
-                        json!({"id":Uuid::now_v7(),"name":provider,"github_grant":grant}),
+                        json!({"id":Uuid::now_v7(),"name":provider,"setup_grant":grant}),
                     )
                     .await
                     .error_for_status()

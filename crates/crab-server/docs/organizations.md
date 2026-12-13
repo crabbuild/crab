@@ -176,11 +176,21 @@ with the one-time manifest `code` and `provider` (`github_actions` or
 `github_checks`). Use the returned `state` with `step: "repositories"` after
 installation, then `step: "choices"` with the same state, `repository_id` and
 the optional policy publisher slug `github_app`. The selected choice's
-opaque `grant` becomes `github_grant` on the organization integration POST
+opaque `grant` becomes `setup_grant` on the organization integration POST
 alongside `id`, `name` and optional job-only `policies` and `reviewer`.
 Crab binds the encrypted state and choices to the initiating owner,
 organization and setup step for ten minutes. A saved GitHub Checks entry's
 `reader_app_id` identifies the App used to read checks.
+
+For [guided resource selection](checks.md#choose-resources-by-name), owners
+send `provider` (`buildkite`, `vercel`, `cloudflare_pages` or `render`) and
+`secret` to `POST /api/organizations/{id}/integrations/setup`. Each response
+contains a `kind` and labeled `items`. To continue, send only the selected
+item's `state` to the same endpoint. A final item has a suggested `name` and
+a `grant`. For production deployments choose its `production` grant instead.
+Submit the chosen value as `setup_grant` using the same save request as GitHub.
+Each step is encrypted and valid for ten minutes for the initiating owner and
+organization. Discovery never returns the raw token or provider settings.
 
 For Netlify, `POST /api/organizations/{id}/integrations/netlify/oauth` with
 `client_id` starts a ticket. After approval submit the returned `state` to
