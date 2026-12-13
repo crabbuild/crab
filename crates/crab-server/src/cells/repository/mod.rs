@@ -26,6 +26,7 @@ pub(crate) use checks::{
     CreateCheckRunOutcome, GetCheckCreateSubmission, GetCheckRun, GetCheckUpdateSubmission,
     ListCheckRuns, ListCheckRunsInput, UpdateCheckRun, UpdateCheckRunInput, UpdateCheckRunOutcome,
 };
+pub(crate) mod actions;
 pub(crate) mod dataset_exports;
 pub(crate) mod dataset_jobs;
 pub(crate) mod dataset_sql;
@@ -234,6 +235,14 @@ fn integer(value: u64) -> crate::cells::Result<SqlValue> {
     Ok(SqlValue::Integer(i64::try_from(value).map_err(|_| {
         crate::cells::Error::Invalid("repository integer exceeds SQLite range")
     })?))
+}
+
+// The SDK has one alarm per Repository. A retry in either domain must
+// preserve the other domain's earlier deadline, including on an empty queue.
+fn schedule(context: &Transaction<'_>) -> crate::cells::Result<()> {
+    let transfers = issues::transfer::recovery::deadline(context)?;
+    let runs = actions::deadline(context)?;
+    context.set_alarm(transfers.into_iter().chain(runs).min())
 }
 
 fn advance_revision(context: &Transaction<'_>) -> crate::cells::Result<()> {

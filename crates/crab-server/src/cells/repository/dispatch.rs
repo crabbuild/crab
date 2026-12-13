@@ -36,6 +36,8 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == iceberg_compute::Set::ID
         || id == dataset_exports::Change::ID
         || id == dataset_sql::Change::ID || id == iceberg_query::Change::ID
+        || id == actions::Prepare::ID
+        || id == actions::Finish::ID
         || id == file_commands::Prepare::ID
         || id == file_commands::Reserve::ID
         || id == file_commands::Freeze::ID
@@ -348,6 +350,9 @@ pub(in crate::cells) fn dispatch_mutation(
         dataset_jobs::ExpireLease::ID => {
             invoke_mutation::<dataset_jobs::ExpireLease>(context, input)
         }
+        actions::Prepare::ID => invoke_mutation::<actions::Prepare>(context, input),
+        actions::Admit::ID => invoke_mutation::<actions::Admit>(context, input),
+        actions::Finish::ID => invoke_mutation::<actions::Finish>(context, input),
         file_commands::Prepare::ID => invoke_mutation::<file_commands::Prepare>(context, input),
         file_commands::Reserve::ID => invoke_mutation::<file_commands::Reserve>(context, input),
         file_commands::Freeze::ID => invoke_mutation::<file_commands::Freeze>(context, input),
@@ -716,6 +721,9 @@ pub(in crate::cells) fn dispatch_read(
         dataset_jobs::Due::ID => invoke_read::<dataset_jobs::Due>(context, input),
         dataset_jobs::Checkpoints::ID => invoke_read::<dataset_jobs::Checkpoints>(context, input),
         dataset_jobs::GetJob::ID => invoke_read::<dataset_jobs::GetJob>(context, input),
+        actions::GetState::ID => invoke_read::<actions::GetState>(context, input),
+        actions::Submission::ID => invoke_read::<actions::Submission>(context, input),
+        actions::Lookup::ID => invoke_read::<actions::Lookup>(context, input),
         file_commands::GetState::ID => invoke_read::<file_commands::GetState>(context, input),
         file_commands::Get::ID => invoke_read::<file_commands::Get>(context, input),
         deploy_tokens::GetAuditStatus::ID => {

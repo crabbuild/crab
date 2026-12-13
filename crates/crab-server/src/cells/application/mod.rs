@@ -8,10 +8,11 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use super::{
-    Address, Error, Result, catalog, directory, organization, package_registry,
+    Address, Error, Result, actions, catalog, directory, organization, package_registry,
     package_registry_catalog, repository, tenant, timing, xet_index,
 };
 
+mod action_recovery;
 mod catalog_recovery;
 mod dataset_recovery;
 mod issue_transfer_recovery;
@@ -435,7 +436,13 @@ impl Cell for ApplicationCell {
                     return Ok(Output::Done);
                 }
                 Invocation::Alarm { .. } if self.class == repository::CLASS => {
-                    issue_transfer_recovery::alarm(&context).await?;
+                    let transfers = issue_transfer_recovery::alarm(&context).await;
+                    action_recovery::repository(&context).await?;
+                    transfers?;
+                    return Ok(Output::Done);
+                }
+                Invocation::Alarm { .. } if self.class == actions::CLASS => {
+                    action_recovery::run(&context).await?;
                     return Ok(Output::Done);
                 }
                 Invocation::Alarm { .. } if self.class == catalog::CLASS => {
@@ -498,6 +505,11 @@ impl Cell for ApplicationCell {
                 };
                 let create = request.operation == INITIALIZE && request.mutation.is_none();
                 match request.target {
+                    Address::ActionRun(key) => actions::initialize(
+                        &transaction,
+                        key,
+                        request.operation == actions::Start::ID && request.mutation.is_some(),
+                    )?,
                     Address::Repository(id) => repository::initialize(
                         &transaction,
                         id,
@@ -644,6 +656,9 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
                 request.operation,
                 request.input.clone(),
             )?,
+            Address::ActionRun(key) => {
+                actions::read(context, key, request.operation, request.input.clone())?
+            }
             Address::PackageRegistry(_) => {
                 package_registry::dispatch_read(context, request.operation, request.input.clone())?
             }
@@ -662,6 +677,7 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
     }
     let receipts = match request.target {
         Address::Repository(_) => "repository_command_receipts",
+        Address::ActionRun(_) => "action_run_receipts",
         Address::Directory => "directory_command_receipts",
         Address::Organization(_) => "organization_command_receipts",
         Address::Tenant(_) => "tenant_command_receipts",
@@ -731,6 +747,9 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
             request.operation,
             request.input.clone(),
         ),
+        Address::ActionRun(key) => {
+            actions::write(application, key, request.operation, request.input.clone())
+        }
         Address::PackageRegistry(_) => package_registry::dispatch_mutation(
             application,
             request.operation,
@@ -762,6 +781,7 @@ fn revision(context: &Transaction<'_>, target: Address) -> Result<u64> {
         Address::Repository(_) => {
             "SELECT app_revision FROM repository_identity WHERE singleton = 1"
         }
+        Address::ActionRun(_) => "SELECT app_revision FROM action_run_identity WHERE singleton = 1",
         Address::Directory => "SELECT app_revision FROM directory_identity WHERE singleton = 1",
         Address::Organization(_) => {
             "SELECT app_revision FROM organization_identity WHERE singleton = 1"
@@ -874,6 +894,14 @@ pub(crate) fn compiled_with_xet_limit(
         .cell(package_registry_catalog::CLASS, |_, _| {
             Ok(Arc::new(ApplicationCell {
                 class: package_registry_catalog::CLASS,
+                owner: None,
+                database_budget: None,
+            }))
+        })
+        .map_err(Error::sdk)?
+        .cell(actions::CLASS, |_, _| {
+            Ok(Arc::new(ApplicationCell {
+                class: actions::CLASS,
                 owner: None,
                 database_budget: None,
             }))

@@ -63,6 +63,19 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
     let result = h.json(ROUTE, &alice).await;
     assert_eq!(result["commit"], commit);
     assert_eq!(result["execution_enabled"], false);
+    let preview = h
+        .write(
+            Method::POST,
+            &format!("{ROUTE}/node.yml/plan"),
+            &alice,
+            json!({"event":"push","branch":"main"}),
+        )
+        .await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let plan: Value = preview.json().await.unwrap();
+    assert_eq!(plan["matched"], true);
+    assert_eq!(plan["jobs"][0]["runner"], "ubuntu-latest");
+    assert_eq!(plan["commit"], commit);
     assert_eq!(result["workflows"].as_array().unwrap().len(), 2);
     assert_eq!(result["workflows"][0]["diagnostic"], "workflow_too_large");
     assert_eq!(
@@ -83,5 +96,139 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
     let changed = h.json(ROUTE, &alice).await;
     assert_ne!(changed["commit"], commit);
     assert_eq!(changed["workflows"].as_array().unwrap().len(), 1);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_dispatch_freezes_the_plan_and_replays_after_branch_movement() {
+    let h = Harness::new(false).await;
+    let alice = h.login().await;
+    h.write(
+        Method::PUT,
+        "/api/repos/team/private/settings/branch-protections",
+        &alice,
+        json!({"expected_version":0,"rules":[]}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    let token: Value = h
+        .write(
+            Method::POST,
+            "/api/git-token",
+            &alice,
+            json!({"owner":"team","repository":"private","access":"write"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let remote = format!("{}/git/team/private.git", h.origin);
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    git::success(
+        path,
+        &["init", "--initial-branch=main", "--object-format=sha1", "."],
+    )
+    .await;
+    let workflows = path.join(".github/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    let push = async || {
+        git::success(path, &["add", "."]).await;
+        git::success(path, &["commit", "-m", "capture"]).await;
+        assert!(
+            git::with_http_token(
+                path,
+                token["token"].as_str().unwrap(),
+                &["push", &remote, "main"]
+            )
+            .await
+        );
+        git::success(path, &["rev-parse", "HEAD"]).await
+    };
+    std::fs::write(
+        workflows.join("ci.yml"),
+        r#"on:
+  workflow_dispatch:
+    inputs:
+      linux:
+        type: choice
+        options: [ubuntu-24.04]
+        required: true
+jobs:
+  build:
+    runs-on: ${{ inputs.linux }}
+    strategy:
+      matrix: {variant: [a, b]}
+    steps: [{run: echo building}]
+  publish:
+    needs: build
+    uses: ./.github/workflows/report.yaml
+"#,
+    )
+    .unwrap();
+    std::fs::write(workflows.join("report.yaml"),"on: workflow_call\njobs:\n  report:\n    runs-on: ubuntu-latest\n    steps: [{run: echo report}]\n").unwrap();
+    let commit = push().await;
+    let dispatch = async |body: Value| {
+        h.write(
+            Method::POST,
+            &format!("{ROUTE}/ci.yml/dispatch"),
+            &alice,
+            body,
+        )
+        .await
+    };
+    let mut body = json!({"submission_id":uuid::Uuid::now_v7(),"expected_commit":commit,"inputs":{"linux":"windows-latest"}});
+    assert_eq!(
+        dispatch(body.clone()).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    body["inputs"]["linux"] = json!("ubuntu-24.04");
+    let first = dispatch(body.clone()).await;
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    let accepted: Value = first.json().await.unwrap();
+    let key = accepted["run"]["key"]["run"].as_str().unwrap();
+    let detail = format!("/api/repos/team/private/actions/runs/{key}");
+    let view = tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        loop {
+            let run = h.json(&detail, &alice).await;
+            if run["status"] != "pending" {
+                break run;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(view["status"], "queued");
+    assert_eq!(view["execution_enabled"], false);
+    assert_eq!(view["jobs"][0]["state"], "queued");
+    assert_eq!(view["jobs"][2]["state"], "blocked");
+    assert_eq!(view["jobs"][2]["needs"], json!(["build[0]", "build[1]"]));
+    assert_eq!(view["run"]["commit"], commit);
+    std::fs::write(workflows.join("ci.yml"), "on: push").unwrap();
+    let next = push().await;
+    assert_eq!(
+        dispatch(body.clone()).await.json::<Value>().await.unwrap(),
+        accepted
+    );
+    let mut stale = body.clone();
+    stale["submission_id"] = json!(uuid::Uuid::now_v7());
+    assert_eq!(dispatch(stale).await.status(), StatusCode::CONFLICT);
+    let mut changed = body.clone();
+    changed["expected_commit"] = json!(next);
+    assert_eq!(dispatch(changed).await.status(), StatusCode::CONFLICT);
+    let mut members = h.server.repositories.values()[0].config.members.clone();
+    members[0].access = crate::RepositoryAccess::Read;
+    members[1].access = crate::RepositoryAccess::Admin;
+    h.server
+        .catalog()
+        .unwrap()
+        .set_members("team", "private", members, true)
+        .await
+        .unwrap();
+    assert_eq!(dispatch(body).await.status(), StatusCode::FORBIDDEN);
     h.close().await;
 }

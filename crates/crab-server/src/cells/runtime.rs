@@ -16,8 +16,8 @@ use cellar::{
 use tokio::net::TcpListener;
 
 use super::{
-    CellClient, Error, Result, application, catalog, directory, organization, package_registry,
-    package_registry_catalog, repository, tenant, xet_index,
+    CellClient, Error, Result, actions, application, catalog, directory, organization,
+    package_registry, package_registry_catalog, repository, tenant, xet_index,
 };
 use crate::{CellDurabilityMode, Config};
 
@@ -324,6 +324,7 @@ pub(crate) async fn start_with_buckets(
 // The deployment and test applications that wrap its factories must expose the same cells.
 pub(super) const CELL_BINDINGS: &[(&str, &str)] = &[
     (repository::NAMESPACE, repository::CLASS),
+    (actions::NAMESPACE, actions::CLASS),
     (directory::NAMESPACE, directory::CLASS),
     (organization::NAMESPACE, organization::CLASS),
     (tenant::NAMESPACE, tenant::CLASS),

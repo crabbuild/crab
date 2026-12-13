@@ -413,6 +413,61 @@ This preview reports `execution_enabled: false`. A null source diagnostic
 does not certify workflow syntax or compatibility. Discovery starts no jobs,
 contacts no external workflow service and creates no required checks.
 
+### Preview a push or pull request
+
+POST to `/api/repos/{owner}/{name}/actions/workflows/{filename}/plan` with
+the usual browser mutation headers. The preview reads the default-branch
+definition. Supplied event facts have no authority to enqueue a run or set a
+check. For example, a pull request preview can send
+
+```json
+{"event":"pull_request","base":"main","activity":"opened","changed_paths":["src/lib.rs"]}
+```
+
+For a push use `"event":"push"` and `"branch":"main"` in place of the
+pull request event, base and activity. Supply the complete changed-path
+list when the workflow filters paths. The preview accepts up to 300 paths
+and supports literal names, `*`, `**` and ordered `!` exclusions.
+The response includes the definition commit, whether it matched and the
+planned jobs. A supported event with no match returns an empty job list.
+Unsupported patterns or a missing comparison return 422.
+
+### Queue a manual run for planning
+
+Writers can submit a workflow that declares `workflow_dispatch` to
+`POST /api/repos/{owner}/{name}/actions/workflows/{filename}/dispatch`.
+Use the direct filename including its extension. Supply the standard browser
+mutation headers and a JSON body of at most 16 KiB.
+
+```json
+{
+  "submission_id": "781afcb0-1432-4b16-8c1c-7243f813b777",
+  "expected_commit": "09a64d917fb1f534c3250fcf4e8f5105bd6a67e3",
+  "ref": "refs/heads/main",
+  "inputs": {}
+}
+```
+
+Use a new submission UUID and the full current commit of the selected branch.
+Omit `ref` for the default branch. The path must also exist on the default
+branch. A moved branch or a changed request under the same submission ID
+returns 409. Retry an uncertain submission with the original body to recover
+the captured attempt. A planning rejection returns 422 with the source path,
+reason and a line number when available. A full queue returns 429.
+
+HTTP 202 records the intent. Read `run.key.run` from the response and poll
+`GET /api/repos/{owner}/{name}/actions/runs/{run}`. During durable delivery
+the status is `pending`. Once stored, the run shows queued and blocked jobs
+and their dependencies. **Execution remains disabled.** The queue deadline
+is one hour. No repository commands run and no merge check is issued.
+The preview only resolves the small offline qualification catalog. It has
+no production runner or trusted release catalog.
+
+New repositories start prepared. For an existing repository use the
+management listener's `GET /internal/repositories/{owner}/{name}/actions-state`.
+If outdated, POST `{"version":0}` there before dispatch. Ordinary requests
+never install missing repository state.
+
 ## Connect a CI pipeline
 
 Crab can start a configured CI pipeline for each ready pull request,

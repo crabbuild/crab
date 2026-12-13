@@ -105,6 +105,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `src/cells/address.rs` | Identifies Repository, Directory and Organization targets. Commands and reads declare their native class. |
 | `src/cells/repository/schema.rs` | Repository initialization, using the canonical `src/cells/schema.sql`. |
 | `src/cells/repository/mod.rs` | Repository Cell facade that exposes typed operations. |
+| `cells/repository/actions/`, `cells/actions/`, `cells/application/action_recovery.rs` | Manual submission receipts, the Repository start queue, per-attempt ActionRun state and deadline delivery. Repository Actions and issue transfers share one alarm via `repository::schedule`. |
 | `cells/repository/deploy_tokens/` | Deploy-token ledger and atomic issue/revoke security outbox. |
 | `cells/repository/file_commands/` | Compact UUID-bound file reservations and frozen author, time, and ref metadata. `api/contents/` hashes bytes and builds Git. `git/receive/` owns publication proof. |
 
@@ -331,7 +332,7 @@ submissions before HTTP effects.
 
 | Owner path | Owns |
 | --- | --- |
-| `api/actions.rs`, `actions.rs` | Authorized, read-only discovery of native workflow files at one default-branch commit. Discovery never dispatches CI or creates check runs. |
+| `api/actions.rs`, `actions/` | Workflow discovery, event previews and authorized manual planning at a captured commit. Execution and check publication stay disabled. |
 | `cells/repository/integrations/mod.rs` | CI connections, separate repository target and credential documents, bounded run history and required connections. |
 | `cells/repository/integrations/pipelines.rs` | Crab-dispatched pipeline runs: target leases, claim attempts, provider build binding, exact-SHA confirmation, and check and advisory review reports. |
 | `api/integrations/` | CI connection settings, credentials, run history, and retry. `outbound.rs` owns outbound webhook settings. |

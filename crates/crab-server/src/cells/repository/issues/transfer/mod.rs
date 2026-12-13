@@ -23,7 +23,7 @@ const ACTIVITY_PAGE: u8 = 16;
 const PREFIX: &str = "collaboration/v1/issue-transfers/staged/";
 
 pub(crate) mod publication;
-mod recovery;
+pub(in crate::cells) mod recovery;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
