@@ -517,6 +517,8 @@ selections.
 
 | Provider | Access | Choose |
 | --- | --- | --- |
+| [CircleCI](https://circleci.com/docs/guides/toolkit/managing-api-tokens/) | Personal API token with Read access | A recent pipeline from a followed project, then the workflow. Crab saves the project slug and workflow name. |
+| [Bitrise](https://docs.bitrise.io/en/bitrise-ci/api/authenticating-with-the-bitrise-api) | Workspace or personal token that can read apps and builds | An app and workflow. Crab saves the app slug and workflow name. |
 | [GitLab CI/CD](https://docs.gitlab.com/user/project/settings/project_access_tokens/) | `api` and permission to run the control pipeline | Private project and [protected branch](https://docs.gitlab.com/api/branches/). Crab pins its current commit. Update the connection if the branch moves. |
 | [GitLab commit status](https://docs.gitlab.com/api/commits/#list-commit-statuses) | `read_api` on the mirror | Project, sample branch and published status. Crab saves the status name and author ID. Each check reads the corresponding pull request or merge commit. |
 | [Azure Pipelines](https://learn.microsoft.com/en-us/azure/devops/organizations/accounts/use-personal-access-tokens-to-authenticate) | Project and Team (Read) and Build (Read & execute) | Project, trusted YAML pipeline and [successful branch build](https://learn.microsoft.com/en-us/rest/api/azure/devops/build/builds/list?view=azure-devops-rest-7.1). Crab pins the project ID, pipeline ID, branch and commit. |
@@ -564,10 +566,16 @@ repository and an active workflow that accepts the [Crab inputs](#github-actions
 Crab pins the branch and commit. Configure the runner credentials as described
 above before using the job.
 
-Checks requests Checks read access. The default branch tip supplies a sample
-for discovery. Crab pins the publishing App ID and check name and verifies
-each subsequent commit independently. The reader App is separate from the
-publisher. When rotating its key under **Edit**, use the displayed reader App ID.
+Checks requests Checks read access. Crab starts with the default branch.
+Use **Sample branch** to find a check that ran on a feature branch. Crab offers
+the default branch and branches from the [first page of up to 50 branches](https://docs.github.com/en/rest/branches/branches#list-branches)
+in that repository. Changing branches clears the selected check. Use manual
+setup with a sample commit SHA for checks outside this list.
+
+Crab saves the publishing App ID and check name. Each run checks the pull head
+or merge candidate independently of the sample. The reader App is separate from
+the publisher. When rotating its key under **Edit**, use the displayed reader
+App ID.
 
 ### Manage shared connections
 
@@ -610,7 +618,9 @@ the vendor, start a scan, or authorize access to its API.
 | Policy area | IDs for trusted job reports |
 | --- | --- |
 | Code and secrets | `github_code_security`, `github_secret_protection`, `semgrep`, `snyk`, `gitguardian` |
-| Review and quality | `sonarqube`, `codacy`, `coderabbit`, `qodo` |
+| Review and quality | `sonarqube`, `codacy`, `coderabbit`, `qodo`, `deepsource`, `codefactor` |
+| CI, coverage and visual testing | `travis_ci`, `codecov_checks`, `chromatic` |
+| Package previews and merge protection | `pkg_pr_new`, `mergify` |
 | Dependencies | `socket`, `dependabot`, `renovate`, `rustsec`, `cargo_deny`, `black_duck`, `dependency_track` |
 | Containers and infrastructure | `trivy`, `docker_scout`, `grype`, `checkov`, `kics` |
 | Artifact integrity and provenance | `sigstore`, `cosign`, `slsa` |
@@ -688,25 +698,51 @@ in CLI upload metadata alone cannot satisfy the check.
 
 ### Import existing check results
 
-Choose a result connector in **Organization settings → Integrations → Security
-and quality results** or **Repository settings → Integrations → Add integration**.
+In **Organization settings → Integrations**, choose **Existing CI workflows**
+or **Security and quality results**. For a single repository, use
+**Repository settings → Integrations → Add integration**.
 An organization owner saves the source once. Repository admins attach it with
 **Use connection**. Saving a result source issues no checkout or review tokens.
 
 | Source | What to configure | Passing result |
 | --- | --- | --- |
+| [CircleCI](https://circleci.com/docs/api/v2/index.html#tag/Pipeline) | Project slug (`gh/owner/repo`, `bb/owner/repo` or `circleci/org-id/project-id`), exact workflow name and personal API token | One pipeline with the exact VCS revision and one matching workflow with status `success` |
+| [Bitrise](https://docs.bitrise.io/en/bitrise-ci/api/managing-an-app-s-builds) | App slug, exact workflow name and API token | One build for that app, workflow and commit hash with status `1`. Both aborted states are nonpassing. |
 | [GitHub Checks](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference) | GitHub.com owner/repository, exact check name and numeric publishing App ID. Use a token with Checks read access for private repositories. | One matching completed check with conclusion `success` |
 | [GitLab commit status](https://docs.gitlab.com/api/commits/#list-commit-statuses) | GitLab.com project ID, exact status name, numeric author ID and a token with `read_api` access | One matching status with state `success` |
 | [SonarQube Cloud or Server](https://sonarcloud.io/web_api/api/qualitygates/project_status) | Public HTTPS base URL, project key, branch and a token with Browse permission for private projects | Exactly one matching revision among the 100 most recent branch analyses and an `OK` quality gate for that analysis ID |
 | [Codecov](https://docs.codecov.com/reference/repos_commits_retrieve) | GitHub owner/repository and minimum whole percentage from 1 to 100. Supply a Codecov API token for private data. | Completed commit report whose total coverage meets the threshold |
 
+For CircleCI, the sample pipeline only supplies workflow choices. For each
+check Crab looks at the first page of project pipelines and requires a complete
+workflow list for the matching pipeline. Bitrise checks up to 50 recent builds
+of the selected workflow. If the commit falls outside these windows the check
+stays pending. Duplicate matches on the returned page require attention.
+Use **Test connection** with a known commit SHA to verify the saved target.
+Only require workflows whose definition and results you trust.
+
 For manual GitHub or GitLab setup in either settings page, enter a sample commit SHA
 and choose **Find published results**. Select the name and publisher together
 from the first 50 results. The sample SHA is used only for discovery.
-For GitHub Code Security, Snyk, Socket, GitGuardian, Dependabot, Renovate,
-SonarQube, Codacy, CodeRabbit and Docker Scout, the catalog preset also
-requires the selected GitHub App slug on every result. Use the generic
-GitHub Checks connector for a custom workflow under another App.
+
+Under **Policy results**, entries marked **GitHub Checks** also require the
+listed publisher's App slug on every GitHub result. Use the generic GitHub
+Checks connector for a custom workflow published by another App.
+
+| Provider | Choose a check from | What to look for |
+| --- | --- | --- |
+| Travis CI | [travis-ci](https://github.com/apps/travis-ci) | The required job or build |
+| Chromatic | [chromatic-com](https://github.com/apps/chromatic-com) | The visual test or review decision |
+| Codecov Checks | [codecov](https://github.com/apps/codecov) | A published patch check such as `codecov/patch`. For a numeric repository coverage threshold use the direct Codecov connector. |
+| CodeFactor | [codefactor-io](https://github.com/apps/codefactor-io) | A code quality result with [GitHub Checks enabled](https://docs.codefactor.io/common-tasks/github-checks/) |
+| DeepSource | [deepsource-io](https://github.com/apps/deepsource-io) | The required analysis result |
+| pkg.pr.new | [pkg-pr-new](https://github.com/apps/pkg-pr-new) | The package preview result |
+| Mergify | [mergify](https://github.com/apps/mergify) | A [merge protection](https://docs.mergify.com/merge-protections/setup/) reported as a check run |
+
+These presets read existing check runs. If the service only publishes a
+commit status, enable check runs in the service or have a trusted CI job
+report the policy. A PR-only result cannot satisfy a merge candidate check
+unless the provider also reports on the candidate commit.
 
 The direct SonarQube reader uses `api/project_analyses/search` and
 `api/qualitygates/project_status`. A missing revision stays pending. Multiple
@@ -720,8 +756,8 @@ can change the workflow and avoid duplicate check names. Crab imports the
 outcome and eligible links. It does not execute the job or import individual
 security findings.
 
-Crab sends the commit SHA to the selected provider. It never pushes source
-to a mirror. The configured project must already receive the **same Git
+Crab compares provider results with the requested commit SHA. It never pushes
+source to a mirror. The configured project must already receive the **same Git
 commit**. A check on a control repository's workflow commit cannot qualify
 the PR's source commit. A shared result source uses one fixed provider
 repository for every attachment. Attach it only where that mapping makes sense.

@@ -21,6 +21,7 @@ pub(super) mod managed;
 mod results;
 mod sonar;
 mod transport;
+mod workflows;
 pub(crate) use transport::machine_path;
 pub(super) use transport::{credentials, routes};
 

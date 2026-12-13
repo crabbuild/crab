@@ -9,6 +9,8 @@ export type IntegrationProvider =
   | "cloudflare_pages"
   | "render"
   | "sonarqube"
+  | "circleci"
+  | "bitrise"
   | "codecov"
   | "github_checks"
   | "gitlab_status"
@@ -28,6 +30,8 @@ const names: Record<IntegrationProvider, string> = {
   cloudflare_pages: "Cloudflare Pages",
   render: "Render",
   sonarqube: "SonarQube Cloud & Server",
+  circleci: "CircleCI",
+  bitrise: "Bitrise",
   codecov: "Codecov",
   github_checks: "GitHub Checks",
   gitlab_status: "GitLab commit status",
@@ -50,9 +54,14 @@ export function isDeployment(provider: IntegrationProvider) {
   return ["vercel", "netlify", "cloudflare_pages", "render"].includes(provider);
 }
 
+export function isWorkflowResult(provider: IntegrationProvider) {
+  return provider === "circleci" || provider === "bitrise";
+}
+
 export function readsResults(provider: IntegrationProvider) {
   return (
     isDeployment(provider) ||
+    isWorkflowResult(provider) ||
     provider === "sonarqube" ||
     provider === "codecov" ||
     provider === "github_checks" ||
