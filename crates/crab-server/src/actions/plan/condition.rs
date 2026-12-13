@@ -32,12 +32,77 @@ impl Context<'_> {
             rest,
             context: self,
             remaining: 256,
+            allow_status: true,
         };
         let result = parser.or(0)?;
         if !parser.rest.trim().is_empty() {
             return Err("unsupported condition syntax");
         }
         Ok(result.as_ref().map(truth))
+    }
+
+    pub(super) fn concurrency(&self, value: &Value) -> Check<super::Concurrency> {
+        let (group, cancel) = if value.is_object() {
+            let opts = super::fields(value, &["group", "cancel-in-progress", "queue"])?;
+            if opts.get("queue").is_some_and(|q| q != "single") {
+                return Err("only single pending workflow queues are supported");
+            }
+            (&value["group"], opts.get("cancel-in-progress"))
+        } else {
+            (value, None)
+        };
+        let mut rest = group
+            .as_str()
+            .ok_or("expected a workflow concurrency group")?;
+        if rest.len() > 16 * 1024 {
+            return Err("concurrency group exceeds 16 KiB");
+        }
+        let mut name = String::new();
+        let mut parser = Parser {
+            rest: "",
+            context: self,
+            remaining: 256,
+            allow_status: false,
+        };
+        while let Some((literal, expression)) = rest.split_once("${{") {
+            name.push_str(literal);
+            parser.rest = expression;
+            match parser.or(0)? {
+                Some(Value::String(s)) => name.push_str(&s),
+                Some(v @ (Value::Bool(_) | Value::Number(_))) => name.push_str(&v.to_string()),
+                _ => return Err("unknown concurrency group value"),
+            }
+            if name.len() > 256 || !parser.take("}}") {
+                return Err("invalid concurrency group expression or length");
+            }
+            rest = parser.rest;
+        }
+        name.push_str(rest);
+        if name.trim().is_empty()
+            || name.len() > 256
+            || !name.bytes().all(|c| matches!(c, b' '..=b'~'))
+        {
+            return Err("expected 1 to 256 printable ASCII characters in concurrency group");
+        }
+        let cancel_in_progress = match cancel {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(Value::String(s)) if s.trim().starts_with("${{") => {
+                parser.rest = &s.trim()[3..];
+                let result = parser.or(0)?;
+                if !parser.take("}}") || !parser.rest.trim().is_empty() {
+                    return Err("invalid cancel-in-progress expression");
+                }
+                result
+                    .and_then(|v| v.as_bool())
+                    .ok_or("expected boolean cancel-in-progress")?
+            }
+            _ => return Err("expected boolean cancel-in-progress"),
+        };
+        Ok(super::Concurrency {
+            group: name.to_ascii_lowercase(),
+            cancel_in_progress,
+        })
     }
 
     fn lookup(&self, token: &str) -> Check<Operand> {
@@ -100,6 +165,7 @@ struct Parser<'a> {
     rest: &'a str,
     context: &'a Context<'a>,
     remaining: usize,
+    allow_status: bool,
 }
 
 impl Parser<'_> {
@@ -188,7 +254,9 @@ impl Parser<'_> {
         self.rest = rest;
         match token {
             "true" | "false" => Ok(Some(Value::Bool(token == "true"))),
-            "success" | "failure" | "always" | "cancelled" if self.take("(") && self.take(")") => {
+            "success" | "failure" | "always" | "cancelled"
+                if self.allow_status && self.take("(") && self.take(")") =>
+            {
                 if token == "always" {
                     return Ok(Some(Value::Bool(true)));
                 }
@@ -204,5 +272,30 @@ impl Parser<'_> {
                 .map_err(|_| "invalid condition number"),
             _ => self.context.lookup(token),
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn workflow_groups_must_resolve_before_admission() {
+    let plan = |group: &str| {
+        super::fixture(&format!(
+            "name: CI\non: workflow_dispatch\nconcurrency: {group}\njobs: {{test: {{runs-on: ubuntu-latest, steps: [{{run: echo hi}}]}}}}"
+        ))
+    };
+    let group = plan("{group: '${{ github.workflow }}-${{ github.ref }}', queue: single, cancel-in-progress: \"${{ github.ref_name == 'main' }}\"}").unwrap().concurrency.unwrap();
+    assert_eq!(group.group, "ci-refs/heads/main");
+    assert!(group.cancel_in_progress);
+    for invalid in [
+        "''",
+        "{}",
+        "{group: CI, queue: max}",
+        "{group: CI, cancel-in-progress: yes}",
+        "'${{ matrix.os }}'",
+        "'${{ inputs.missing }}'",
+        "'${{ always() }}'",
+        "'${{ github.ref'",
+    ] {
+        assert!(plan(invalid).is_err(), "{invalid}");
     }
 }

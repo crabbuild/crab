@@ -153,10 +153,12 @@ async fn manual_dispatch_freezes_the_plan_and_replays_after_branch_movement() {
         r#"on:
   workflow_dispatch:
     inputs:
+      lane: {type: string, default: Blue}
       linux:
         type: choice
         options: [ubuntu-24.04]
         required: true
+concurrency: {group: 'ci-${{ inputs.lane }}', cancel-in-progress: false}
 jobs:
   build:
     if: github.ref == 'refs/heads/main' && inputs.linux == 'ubuntu-24.04'
@@ -209,6 +211,45 @@ jobs:
     assert_eq!(view["jobs"][2]["state"], "blocked");
     assert_eq!(view["jobs"][2]["needs"], json!(["build[0]", "build[1]"]));
     assert_eq!(view["run"]["commit"], commit);
+    let submit = async |lane: &str| {
+        let mut request = body.clone();
+        request["submission_id"] = json!(uuid::Uuid::now_v7());
+        request["inputs"]["lane"] = json!(lane);
+        let response = dispatch(request).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        response.json::<Value>().await.unwrap()["run"]["key"]["run"].clone()
+    };
+    let observe = async |id: &Value| {
+        let url = format!(
+            "/api/repos/team/private/actions/runs/{}",
+            id.as_str().unwrap()
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let view = h.json(&url, &alice).await;
+                if !matches!(view["status"].as_str(), Some("cancelling" | "pending")) {
+                    break view;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let other = submit("green").await;
+    let second = submit("BLUE").await;
+    let replaced = observe(&accepted["run"]["key"]["run"]).await;
+    assert_eq!(replaced["status"], "cancelled");
+    assert_eq!(replaced["superseded_by"], second);
+    assert_eq!(replaced["jobs"][0]["state"], "cancelled");
+    assert_eq!(replaced["jobs"][2]["state"], "cancelled");
+    // The first receipt must leave the replacement's group intact.
+    let third = submit("blue").await;
+    let previous = observe(&second).await;
+    assert_eq!(previous["status"], "cancelled");
+    assert_eq!(previous["superseded_by"], third);
+    assert_eq!(observe(&other).await["status"], "queued");
+    assert_eq!(observe(&third).await["status"], "queued");
     std::fs::write(workflows.join("ci.yml"), "on: push").unwrap();
     let next = push().await;
     assert_eq!(

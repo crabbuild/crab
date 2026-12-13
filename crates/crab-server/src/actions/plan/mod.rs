@@ -19,7 +19,14 @@ pub(crate) struct Plan {
     pins: BTreeMap<String, String>,
     catalog: String,
     pub jobs: Vec<Job>,
+    pub concurrency: Option<Concurrency>,
     contexts: BTreeMap<String, Fields>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Concurrency {
+    pub group: String,
+    cancel_in_progress: bool,
 }
 
 impl Plan {
@@ -387,6 +394,7 @@ fn build(
         pins: BTreeMap::new(),
         catalog: blake3::hash(CATALOG.as_bytes()).to_string(),
         jobs: vec![],
+        concurrency: None,
         contexts: BTreeMap::new(),
     };
     let mut builder = Builder {
@@ -486,6 +494,25 @@ impl Builder<'_> {
         } else {
             inputs(on, "workflow_dispatch", args)?
         };
+        if let Some(value) = doc.get("concurrency") {
+            if !prefix.is_empty() {
+                return Err("called workflow concurrency is unsupported");
+            }
+            let mut github = self.github.clone();
+            let name = doc
+                .get("name")
+                .map_or(Ok(path), |v| v.as_str().ok_or("invalid workflow name"))?;
+            github.insert("workflow".into(), Value::from(name));
+            self.plan.concurrency = Some(
+                condition::Context {
+                    inputs: &args,
+                    github: &github,
+                    needs: &[],
+                    step: None,
+                }
+                .concurrency(value)?,
+            );
+        }
         permissions(doc.get("permissions"))?;
         let globals = environment(doc)?;
         self.plan.sources.insert(path.into(), source.into());
@@ -525,7 +552,6 @@ impl Builder<'_> {
                         "defaults",
                         "outputs",
                         "permissions",
-                        "concurrency",
                     ],
                 )?;
                 let needs = names(job.get("needs"))?;
@@ -580,7 +606,6 @@ impl Builder<'_> {
                                 "needs",
                                 "if",
                                 "permissions",
-                                "concurrency",
                             ],
                         )?;
                         let target = call
