@@ -378,12 +378,7 @@ pub(crate) async fn test_node(
     directory: &std::path::Path,
     public_address: SocketAddr,
 ) -> RunningCells {
-    test_node_with_application(
-        directory,
-        public_address,
-        application::compiled(None).unwrap(),
-    )
-    .await
+    start_test_node(directory, public_address, None).await
 }
 
 #[cfg(test)]
@@ -391,6 +386,15 @@ pub(crate) async fn test_node_with_application(
     directory: &std::path::Path,
     public_address: SocketAddr,
     application: Arc<dyn cellar::sdk::Application>,
+) -> RunningCells {
+    start_test_node(directory, public_address, Some(application)).await
+}
+
+#[cfg(test)]
+async fn start_test_node(
+    directory: &std::path::Path,
+    public_address: SocketAddr,
+    application: Option<Arc<dyn cellar::sdk::Application>>,
 ) -> RunningCells {
     let internal = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = internal.local_addr().unwrap();
@@ -423,6 +427,7 @@ pub(crate) async fn test_node_with_application(
         s3_gateway: None,
         s3: None,
         huggingface: None,
+        billing: None,
     };
     let bucket = Bucket::open_dev(&directory.join("objects.sqlite")).unwrap();
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -440,7 +445,7 @@ pub(crate) async fn test_node_with_application(
         budget,
         // Local SQLite fixtures have no HTTP pool or provider queue to isolate.
         (bucket.clone(), bucket),
-        Some(application),
+        application,
     )
     .await
     .unwrap()

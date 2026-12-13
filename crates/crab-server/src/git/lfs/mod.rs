@@ -1,3 +1,4 @@
+mod admission;
 mod locking;
 
 use std::{ops::Range, sync::Arc, time::Duration};
@@ -25,6 +26,7 @@ const CONTENT_TYPE: &str = "application/vnd.git-lfs+json";
 const BUDGET: Duration = super::receive::REQUEST_BUDGET;
 type Result<T> = std::result::Result<T, Error>;
 
+pub(crate) use admission::LfsGcAdmission;
 pub(crate) use locking::{create_lock, list_locks, unlock_lock, verify_locks};
 
 #[derive(Debug, thiserror::Error)]
@@ -135,6 +137,12 @@ impl IntoResponse for Error {
                 StatusCode::FORBIDDEN,
                 "Repository is archived and read-only",
             ),
+            Self::Settings(ref error) if matches!(error.as_ref(), app::Error::RepositoryBilling(source) if matches!(source.as_ref(), crate::billing::Error::StorageLimit)) => {
+                (
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    "Organization storage limit exceeded",
+                )
+            }
             Self::TooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "LFS request exceeds the batch or storage-provider object limit",
@@ -143,7 +151,9 @@ impl IntoResponse for Error {
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "LFS staging exceeds the node disk capacity",
             ),
-            Self::Busy | Self::Staging(crate::local_disk::Error::Busy(_)) => (
+            Self::Busy
+            | Self::Staging(crate::local_disk::Error::Busy(_))
+            | Self::Coordination(crab_coordination::CoordinationError::GcFenceHeld { .. }) => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "LFS requests are busy; retry shortly",
             ),
@@ -353,6 +363,11 @@ pub(crate) async fn batch_for_repository(
         .map(|object| pointer(&object.oid, object.size, &entry.store))
         .collect::<Result<Vec<_>>>()?;
     if upload {
+        if let (Some(billing), Some(organization)) = (&server.billing, entry.owning_organization())
+            && let Err(error) = billing.require_writable(organization).await
+        {
+            return Ok(crate::billing::http::repository_rejection(error));
+        }
         ensure_active(server, principal, entry).await?;
     }
     if xet {
@@ -372,12 +387,19 @@ pub(crate) async fn batch_for_repository(
         action_headers.insert("Authorization".into(), json!(value));
     }
     let lfs = LfsObjectStore::new(entry.store.clone(), &entry.config.prefix);
+    let cancel = server.cancellation.child_token();
+    let _gc_admission = if upload {
+        LfsGcAdmission::acquire(server, entry, &cancel).await?
+    } else {
+        None
+    };
     let work = async {
         let mut results = Vec::with_capacity(objects.len());
+        let mut already_uploaded = Vec::new();
         for (object, pointer) in batch.objects.iter().zip(objects) {
             let mut result = json!({"oid":object.oid,"size":object.size,"authenticated":true});
             match lfs.verify_size(&pointer.oid, pointer.size).await {
-                Ok(()) if upload => {}
+                Ok(()) if upload => already_uploaded.push((pointer.oid, pointer.size)),
                 Ok(()) => {
                     result["actions"] = json!({"download":{"href":action_url(&pointer, false),"header":action_headers}});
                 }
@@ -395,10 +417,22 @@ pub(crate) async fn batch_for_repository(
             }
             results.push(result);
         }
+        if let Some(billing) = &server.billing
+            && entry.owning_organization().is_some()
+        {
+            // An upload response without an action promises that the client
+            // may publish this object without sending it again.
+            billing
+                .protect_lfs_uploads(entry, &already_uploaded)
+                .await
+                .map_err(|error| {
+                    Error::Settings(Box::new(app::Error::RepositoryBilling(Box::new(error))))
+                })?;
+        }
         Ok::<_, Error>(results)
     };
     let results = tokio::select! {
-        () = server.cancellation.cancelled() => return Err(Error::Cancelled),
+        () = cancel.cancelled() => return Err(Error::Cancelled),
         result = tokio::time::timeout(BUDGET, work) => result.map_err(|_| Error::Cancelled)??,
     };
     Ok(batch_response("basic", results))
@@ -471,6 +505,7 @@ pub(crate) async fn download_object(
     }
     let permit = server.acquire_transfer(&cancel).await?;
     let guard = cancel.clone().drop_guard();
+    let gc_admission = LfsGcAdmission::acquire(server, entry, &cancel).await?;
     let store = if method == Method::GET {
         let layout = entry.read_layout();
         if range.is_none() {
@@ -502,7 +537,7 @@ pub(crate) async fn download_object(
         tokio::select! { () = cancel.cancelled() => {}, () = tokio::time::sleep_until(deadline) => {} }
     }).map(move |chunk| {
         // The response owns transfer capacity through its last byte or disconnect.
-        let _ = (&permit, &guard);
+        let _ = (&permit, &guard, &gc_admission);
         chunk
     });
     let body = Body::from_stream(stream);
@@ -657,8 +692,7 @@ pub(crate) async fn upload_object(
         let _permit = permit;
         let work = async {
             let directory = worker_server
-                .local_staging
-                .create(pointer.size, &cancel)
+                .stage_upload(&entry, pointer.size, &cancel)
                 .await?;
             let path = directory.path().join("lfs");
             let mut file = tokio::fs::File::create(&path).await?;
@@ -715,6 +749,21 @@ pub(crate) async fn upload_object(
                     .verify(&worker_server)
                     .await
                     .map_err(|source| Error::Settings(Box::new(app::Error::Cell(source))))?;
+            }
+            let _gc_admission = LfsGcAdmission::acquire(&worker_server, &entry, &cancel).await?;
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            // Record the claim before writing so an interrupted upload can expire.
+            if let Some(billing) = &worker_server.billing
+                && entry.owning_organization().is_some()
+            {
+                billing
+                    .protect_lfs_uploads(&entry, &[(pointer.oid, pointer.size)])
+                    .await
+                    .map_err(|error| {
+                        Error::Settings(Box::new(app::Error::RepositoryBilling(Box::new(error))))
+                    })?;
             }
             let lfs = LfsObjectStore::new(entry.store.clone(), &entry.config.prefix);
             // Once multipart publication starts, drain it through completion/abort.

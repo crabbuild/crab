@@ -476,7 +476,8 @@ async fn prune_history(
         }
         // Finish fallible local preparation before acquiring the root fence;
         // all work after acquisition must flow through its release boundary.
-        let rebuilt = rebuild_retained_history(&chain, args.keep_last)?;
+        let rebuilt =
+            crab_write::capsule_protocol::rebuild_history_chain(&chain[..args.keep_last])?;
         let fence_id = blake3::hash(uuid::Uuid::now_v7().as_bytes())
             .to_hex()
             .to_string();
@@ -546,29 +547,6 @@ fn prune_payload(chain: &[HistorySegment], keep_last: usize, applied: bool) -> H
         }),
         pruned: pruned.into_iter().map(history_entry_payload).collect(),
     }
-}
-
-fn rebuild_retained_history(
-    chain: &[HistorySegment],
-    keep_last: usize,
-) -> Result<Vec<HistorySegment>> {
-    let retained = &chain[..chain.len().min(keep_last)];
-    let mut previous = None;
-    let mut rebuilt = Vec::with_capacity(retained.len());
-    for segment in retained.iter().rev() {
-        let state = crab_metadata::capsule_protocol::HistorySegmentState::new(
-            segment.refs().clone(),
-            segment.peeled_refs().clone(),
-            segment.head().to_owned(),
-            segment.compacted_ref_transactions().clone(),
-            segment.capsule_runs().to_vec(),
-        );
-        let replacement = HistorySegment::build(segment.checkpoint().clone(), previous, state)?;
-        previous = Some(replacement.pointer()?);
-        rebuilt.push(replacement);
-    }
-    rebuilt.reverse();
-    Ok(rebuilt)
 }
 
 async fn restore_preview(
@@ -904,7 +882,7 @@ mod tests {
         let newest = segment(3, Some(middle.pointer().unwrap()));
         let chain = vec![newest, middle, oldest];
 
-        let rebuilt = rebuild_retained_history(&chain, 2).unwrap();
+        let rebuilt = crab_write::capsule_protocol::rebuild_history_chain(&chain[..2]).unwrap();
 
         assert_eq!(rebuilt.len(), 2);
         assert_eq!(rebuilt[0].checkpoint(), chain[0].checkpoint());

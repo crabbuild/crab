@@ -99,6 +99,7 @@ pub(crate) struct Server {
     pub(crate) pipelines: crate::api::Pipelines,
     pub(crate) webhook_sender: Option<webhooks::Sender>,
     pub(crate) email: Option<email::Sender>,
+    pub(crate) billing: Option<Arc<crate::billing::Billing>>,
     pub(crate) git_import: Option<git_import::ImportContext>,
     pub(crate) catalog: Option<CatalogStore>,
     pub(crate) catalog_healthy: AtomicBool,
@@ -164,6 +165,7 @@ impl Server {
             pipelines: Default::default(),
             webhook_sender: None,
             email: None,
+            billing: None,
             git_import: None,
             catalog: None,
             catalog_healthy: AtomicBool::new(false),
@@ -184,6 +186,14 @@ impl Server {
             .is_some_and(|routing| routing.is_local(proof))
     }
 
+    #[cfg(test)]
+    pub(crate) fn route_test_repository_owners(
+        &mut self,
+        node: crate::cells::application::OwnerNode,
+    ) {
+        self.owner_routing = Some(http::owner::Routing::new(node, reqwest::Client::new()));
+    }
+
     pub(crate) fn catalog(&self) -> Option<CatalogStore> {
         self.catalog.clone()
     }
@@ -198,6 +208,14 @@ impl Server {
             .ok_or(crate::Error::Config("Repository setup requires a catalog"))?;
         self.prepare_catalog_repository(&catalog, id, pending)
             .await?;
+        if pending == crate::catalog::RepositoryApplicationState::EmptyCellPending
+            && let Some(billing) = &self.billing
+        {
+            billing
+                .record_repository_inception(self, &catalog, id)
+                .await
+                .map_err(|error| crate::Error::Billing(Box::new(error)))?;
+        }
         catalog.mark_cell_ready(id).await?;
         Ok(())
     }
@@ -438,6 +456,14 @@ pub async fn serve(config: Config) -> Result<()> {
             ..Default::default()
         },
     )?;
+    let billing = match &config.billing {
+        Some(config) => Some(Arc::new(
+            crate::billing::Billing::open(config)
+                .await
+                .map_err(|source| crate::Error::Billing(Box::new(source)))?,
+        )),
+        None => None,
+    };
     let metrics = crate::metrics::Metrics::new()?;
     let runtime = Arc::new(RemoteGitRuntime::new(
         capacity.read_runtime(),
@@ -519,10 +545,12 @@ pub async fn serve(config: Config) -> Result<()> {
         config.cells.data_dir.join("lfs-read-cache"),
         budget.lfs_cache_bytes(),
     );
-    let package_storage = Some(crate::packages::PackageStorageRoot::new(
-        catalog.root().store.clone(),
-        catalog.root().prefix.clone(),
-    ));
+    let package_storage = billing.is_none().then(|| {
+        crate::packages::PackageStorageRoot::new(
+            catalog.root().store.clone(),
+            catalog.root().prefix.clone(),
+        )
+    });
     let oci_token_key = auth
         .as_ref()
         .and_then(Authentication::credential_key)
@@ -580,6 +608,7 @@ pub async fn serve(config: Config) -> Result<()> {
         pipelines,
         webhook_sender,
         email,
+        billing,
         git_import: Some(git_import::ImportContext::new(&config, public_address)),
         catalog: Some(catalog),
         catalog_healthy: AtomicBool::new(true),
@@ -658,9 +687,33 @@ pub async fn serve(config: Config) -> Result<()> {
                   if let Err(error) = result { break Err(error); }
                   verified = true;
                   server.node_healthy.store(true, Ordering::Release);
+                  if let Some(billing) = server.billing.clone() {
+                      let service = server.clone();
+                      let capture = billing.clone();
+                      let capture_service = server.clone();
+                      let payloads = billing.clone();
+                      let payload_service = server.clone();
+                      let delivery = billing.clone();
+                      let delivery_cancel = server.cancellation.clone();
+                      let storage_coverage = billing.clone();
+                      let storage_cancel = server.cancellation.clone();
+                      let activation = billing.clone();
+                      let activation_service = server.clone();
+                      let monitoring = billing.clone();
+                      let monitoring_service = server.clone();
+                      background.spawn(async move { billing.run(&service).await; Ok(()) });
+                      background.spawn(async move { monitoring.run_monitoring(&monitoring_service).await; Ok(()) });
+                      background.spawn(async move { delivery.run_delivery_coverage(&delivery_cancel).await; Ok(()) });
+                      background.spawn(async move { storage_coverage.run_storage_coverage(&storage_cancel).await; Ok(()) });
+                      background.spawn(async move { activation.run_activation(&activation_service).await; Ok(()) });
+                      background.spawn(async move { capture.run_asset_capture(&capture_service).await; Ok(()) });
+                      background.spawn(async move { payloads.run_payload_capture(&payload_service).await; Ok(()) });
+                  }
                   if server.s3.is_some() {
                       background.spawn(crate::s3::multipart::sweep(server.clone()));
-                      background.spawn(crate::iceberg::maintenance::run(server.clone()));
+                      if server.billing.is_none() {
+                          background.spawn(crate::iceberg::maintenance::run(server.clone()));
+                      }
                   }
                   s3 = s3_listener.take().map(|listener| {
                       tokio_util::task::AbortOnDropHandle::new(tokio::spawn(crate::s3::serve(

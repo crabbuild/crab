@@ -231,6 +231,7 @@ impl LocalStaging {
         Ok(StagingDirectory {
             directory,
             _reservation: reservation,
+            upload: None,
         })
     }
 
@@ -327,6 +328,17 @@ impl crab_git::incoming_pack::ScratchAdmission for StagingAdmission {
             self.staging
                 .resize(&self.directory, desired)
                 .map_err(|source| ScratchError::Admission(Box::new(source)))?;
+            // Only the blocking pack worker grows scratch. Destructors can
+            // shrink it on async threads, so keep the payer's reservation
+            // until the next growth or directory cleanup.
+            if desired > previous
+                && let Some(upload) = &self.directory.upload
+                && let Err(source) =
+                    tokio::runtime::Handle::current().block_on(upload.resize(desired))
+            {
+                let _ = self.directory._reservation.resize(previous);
+                return Err(ScratchError::Admission(Box::new(source)));
+            }
         }
         // ScratchSpace serializes this policy. Retain admitted headroom between
         // bounded writes; release it when a private directory actually disappears.
@@ -423,9 +435,40 @@ fn invalid_inventory(message: &'static str) -> io::Error {
 pub(crate) struct StagingDirectory {
     directory: tempfile::TempDir,
     _reservation: DiskReservation,
+    // Keep admission until the last worker has dropped the staging directory.
+    upload: Option<crate::billing::uploads::Upload>,
+}
+
+impl crate::server::Server {
+    pub(crate) async fn stage_upload(
+        &self,
+        repository: &crate::repository::Repository,
+        bytes: u64,
+        cancel: &CancellationToken,
+    ) -> Result<StagingDirectory, Error> {
+        let upload = self.reserve_upload(repository, bytes.max(1)).await?;
+        let mut directory = self.local_staging.create(bytes, cancel).await?;
+        directory.upload = upload;
+        Ok(directory)
+    }
+
+    pub(crate) async fn resize_upload(
+        &self,
+        directory: &StagingDirectory,
+        bytes: u64,
+    ) -> Result<(), Error> {
+        if let Some(upload) = &directory.upload {
+            upload.resize(bytes.max(1)).await?;
+        }
+        self.local_staging.resize(directory, bytes)
+    }
 }
 
 impl StagingDirectory {
+    pub(crate) fn reserved_bytes(&self) -> u64 {
+        self._reservation.bytes()
+    }
+
     pub(crate) fn path(&self) -> &Path {
         self.directory.path()
     }

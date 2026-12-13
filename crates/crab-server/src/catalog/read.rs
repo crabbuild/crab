@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use crab_storage::ETag;
 
-use super::{CatalogBackend, CatalogDocument, CatalogError, CatalogStore, MembershipSnapshot};
+use super::{
+    CatalogBackend, CatalogDocument, CatalogError, CatalogRecord, CatalogStore, MembershipSnapshot,
+};
 
 #[cfg(test)]
 #[derive(serde::Deserialize)]
@@ -11,6 +13,12 @@ struct CatalogSchema {
 }
 
 impl CatalogStore {
+    #[cfg(test)]
+    pub(crate) fn fixture_path(&self) -> &object_store::path::Path {
+        assert!(matches!(self.backend, CatalogBackend::Fixture));
+        &self.path
+    }
+
     pub(crate) async fn named_binding(
         &self,
         owner: &str,
@@ -43,6 +51,27 @@ impl CatalogStore {
             CatalogBackend::Cellar(client) => self.load_cellar(client).await,
             #[cfg(test)]
             CatalogBackend::Fixture => self.load_fixture().await,
+        }
+    }
+
+    pub(crate) async fn current_repository(
+        &self,
+        repository: uuid::Uuid,
+    ) -> Result<CatalogRecord, CatalogError> {
+        match &self.backend {
+            CatalogBackend::Cellar(client) => {
+                self.cellar_current_repository(client, repository).await
+            }
+            #[cfg(test)]
+            CatalogBackend::Fixture => {
+                let (document, _) = self.load_snapshot().await?;
+                document
+                    .repositories
+                    .iter()
+                    .find(|record| record.id == repository)
+                    .cloned()
+                    .ok_or(CatalogError::NotFound)
+            }
         }
     }
 

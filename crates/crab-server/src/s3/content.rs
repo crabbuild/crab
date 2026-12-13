@@ -34,6 +34,7 @@ pub(super) struct Content {
     source: Source,
     /// Xet artifacts, once the key turns out to hold a Crab file.
     xet: Option<Xet>,
+    pub(super) upload: Option<crate::billing::uploads::Upload>,
 }
 
 /// Content chunked into native Crab artifacts in local staging, which must
@@ -84,6 +85,7 @@ impl Content {
     /// local staging once it outgrows a Git blob.
     pub(super) async fn receive(
         server: &Server,
+        repository: &Repository,
         body: Option<StreamingBlob>,
         declared: Option<i64>,
         limit: u64,
@@ -95,6 +97,11 @@ impl Content {
         if declared.is_some_and(|size| size > limit) {
             return Err(too_large(limit));
         }
+        let reserved = declared.unwrap_or(limit);
+        let upload = server
+            .reserve_upload(repository, reserved)
+            .await
+            .map_err(|error| staging_error(error, reserved))?;
         let mut digester = Digester::new();
         let mut memory = Vec::new();
         let mut spool: Option<Spool> = None;
@@ -108,7 +115,11 @@ impl Content {
                     Ok(error) => *error,
                     Err(_) => s3_error!(IncompleteBody),
                 })?;
-                if digester.size().saturating_add(chunk.len() as u64) > limit {
+                let next = digester.size().saturating_add(chunk.len() as u64);
+                if next > reserved && declared.is_some() {
+                    return Err(s3_error!(IncompleteBody));
+                }
+                if next > limit {
                     return Err(too_large(limit));
                 }
                 digester.update(&chunk);
@@ -117,7 +128,7 @@ impl Content {
                 } else if memory.len() + chunk.len() <= BLOB_MAX_BYTES {
                     memory.extend_from_slice(&chunk);
                 } else {
-                    let mut started = Spool::create(server, declared.unwrap_or(limit)).await?;
+                    let mut started = Spool::create(server, reserved).await?;
                     started.write(&memory).await?;
                     started.write(&chunk).await?;
                     memory = Vec::new();
@@ -138,6 +149,7 @@ impl Content {
             sha256: digests.sha256,
             source,
             xet: None,
+            upload,
         };
         Ok((content, digests))
     }
@@ -145,15 +157,24 @@ impl Content {
     /// Hashes completed multipart parts in order, keeping content within the
     /// Git blob limit in memory.
     pub(super) async fn parts(
+        server: &Server,
+        repository: &Repository,
         store: Store,
         paths: Vec<ObjectPath>,
         size: u64,
     ) -> S3Result<(Self, Digests)> {
         let mut digester = Digester::new();
+        let upload = server
+            .reserve_upload(repository, size)
+            .await
+            .map_err(|error| staging_error(error, size))?;
         let mut memory = (size <= BLOB_MAX_BYTES as u64).then(Vec::new);
         let mut stream = std::pin::pin!(part_stream(store.clone(), paths.clone()));
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|_| s3_error!(InternalError, "A part could not be read"))?;
+            if digester.size().saturating_add(chunk.len() as u64) > size {
+                return Err(s3_error!(InvalidPart));
+            }
             digester.update(&chunk);
             if let Some(memory) = &mut memory {
                 memory.extend_from_slice(&chunk);
@@ -175,6 +196,7 @@ impl Content {
             sha256: digests.sha256,
             source,
             xet: None,
+            upload,
         };
         Ok((content, digests))
     }
@@ -219,6 +241,18 @@ impl Content {
             .size
             .saturating_mul(2)
             .saturating_add(XET_OVERHEAD_BYTES);
+        if let Some(upload) = &self.upload {
+            // A spilled body retains its entire local reservation, even if
+            // an unknown-length stream finished below its upper bound.
+            let body = match &self.source {
+                Source::File { _staging, .. } => _staging.reserved_bytes(),
+                _ => self.size,
+            };
+            upload
+                .resize(body.saturating_add(bytes))
+                .await
+                .map_err(|error| staging_error(error, bytes))?;
+        }
         let staging = server
             .local_staging
             .create(bytes, &server.cancellation)
@@ -387,11 +421,45 @@ impl Content {
     }
 
     /// Uploads this content as the repository's Git LFS object. The object is
-    /// content-addressed and precedes its pointer's publication; Crab's GC
-    /// grace period protects it until then and collects it if none follows.
-    pub(super) async fn upload_lfs(&self, repository: &Repository) -> S3Result<()> {
+    /// content-addressed and precedes its pointer's publication.
+    pub(super) async fn upload_lfs(
+        &self,
+        server: &Server,
+        repository: &Repository,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> S3Result<()> {
         crate::git::lfs::validate_size(self.size, &repository.store)
             .map_err(|_| too_large(self.size))?;
+        let _gc_admission = crate::git::lfs::LfsGcAdmission::acquire(server, repository, cancel)
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "S3 LFS upload admission deferred");
+                s3_error!(
+                    ServiceUnavailable,
+                    "Repository LFS upload is temporarily unavailable"
+                )
+            })?;
+        if cancel.is_cancelled() {
+            return Err(s3_error!(RequestTimeout));
+        }
+        if let Some(billing) = &server.billing
+            && repository.owning_organization().is_some()
+        {
+            // The S3 representation publishes its ref after this upload.
+            billing
+                .protect_lfs_uploads(repository, &[(self.sha256, self.size)])
+                .await
+                .map_err(|error| {
+                    if matches!(error, crate::billing::Error::StorageLimit) {
+                        return s3_error!(AccessDenied, "Organization storage limit exceeded");
+                    }
+                    tracing::warn!(%error, "S3 LFS upload protection unavailable");
+                    s3_error!(
+                        ServiceUnavailable,
+                        "Repository LFS upload is temporarily unavailable"
+                    )
+                })?;
+        }
         let store =
             crab_lfs::LfsObjectStore::new(repository.store.clone(), &repository.config.prefix);
         let uploaded = match &self.source {
@@ -427,7 +495,8 @@ impl Content {
         uploaded.map_err(|error| {
             tracing::error!(error = ?error, "S3 LFS object upload failed");
             s3_error!(InternalError, "The object could not be stored")
-        })
+        })?;
+        Ok(())
     }
 
     /// Stores this content as one object, such as a multipart part.

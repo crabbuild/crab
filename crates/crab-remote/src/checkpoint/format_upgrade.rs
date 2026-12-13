@@ -75,6 +75,7 @@ pub async fn upgrade_repository_format(
                 cancel: &operation_cancel,
                 allow_footer_consolidation: true,
                 upgrade_epoch: Some(&epoch),
+                observer: None,
             },
         )
         .await?;

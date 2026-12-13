@@ -1100,7 +1100,8 @@ async fn capsule_repository_roots(
         .into_iter()
         .collect::<std::collections::BTreeSet<_>>();
     let readers = store.list_prefix(&router.read_retention_prefix()).await?;
-    for (owner, claim) in super::read_retention::claims(&router, &readers, None).await? {
+    for (owner, claim) in crab_remote::repository_gc::reader_claims(&router, &readers, None).await?
+    {
         let capture = crab_metadata::capsule_protocol::RetainedReadCapture::open(
             router.clone(),
             &owner,

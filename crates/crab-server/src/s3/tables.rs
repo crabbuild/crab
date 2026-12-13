@@ -409,6 +409,7 @@ impl Tenants {
         let mut checksums = RequestChecksums::from(&input);
         let (content, digests) = Content::receive(
             &self.server,
+            &repository,
             input.body,
             input.content_length,
             MAX_FILE_BYTES,
@@ -444,7 +445,8 @@ impl Tenants {
         let _write = Arc::clone(&self.server.iceberg.table_writes)
             .try_acquire_owned()
             .map_err(|_| busy())?;
-        let (content, digests) = Content::parts(store, parts, size).await?;
+        let (content, digests) =
+            Content::parts(&self.server, repository, store, parts, size).await?;
         checksums.verify(&digests)?;
         store_once(&self.server, repository, key, content, digests.blake3).await
     }

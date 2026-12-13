@@ -38,6 +38,7 @@ mod projects;
 mod pulls;
 mod reactions;
 mod releases;
+pub(crate) use releases::asset_path as release_asset_path;
 mod repository_deletion;
 mod repository_metadata;
 mod repository_name;
@@ -617,12 +618,11 @@ fn indexing() -> Response {
 }
 
 pub(crate) fn routes(server: Arc<Server>) -> axum::Router<Arc<Server>> {
-    axum::Router::new()
+    let core = axum::Router::new()
         .merge(profiles::routes(Arc::clone(&server)))
         .merge(notifications::routes(Arc::clone(&server)))
         .merge(stars::routes(Arc::clone(&server)))
         .merge(organizations::routes(Arc::clone(&server)))
-        .merge(packages::routes(Arc::clone(&server)))
         .merge(members::routes())
         .merge(milestones::routes(Arc::clone(&server)))
         .merge(activity::routes(Arc::clone(&server)))
@@ -630,8 +630,6 @@ pub(crate) fn routes(server: Arc<Server>) -> axum::Router<Arc<Server>> {
         .merge(crate::auth::deploy_tokens::routes(Arc::clone(&server)))
         .merge(conversation::routes(Arc::clone(&server)))
         .merge(datasets::routes())
-        .merge(crate::iceberg::browser::routes())
-        .merge(crate::iceberg::maintenance::routes())
         .merge(discussion_lock::routes(Arc::clone(&server)))
         .merge(edit_history::routes(Arc::clone(&server)))
         .merge(duplicates::routes(Arc::clone(&server)))
@@ -701,7 +699,13 @@ pub(crate) fn routes(server: Arc<Server>) -> axum::Router<Arc<Server>> {
         .route(
             "/api/repos/{owner}/{name}/{action}",
             axum::routing::get(read),
-        )
+        );
+    if server.billing.is_some() {
+        return core;
+    }
+    core.merge(packages::routes(server))
+        .merge(crate::iceberg::browser::routes())
+        .merge(crate::iceberg::maintenance::routes())
 }
 
 #[cfg(test)]

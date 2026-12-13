@@ -14,8 +14,11 @@ use http_body::{Body as _, Frame, SizeHint};
 use metrics::{Counter, Gauge, Histogram, Key, KeyName, Label, Level, Metadata, Recorder, Unit};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 
+mod billing;
 mod git;
 mod webhooks;
+
+pub(crate) use billing::{BillingMetrics, BillingSnapshot, CaptureSource};
 
 pub(crate) use webhooks::{WebhookAttemptStatus, WebhookHttpClass};
 
@@ -66,6 +69,7 @@ struct MetricsInner {
     handle: PrometheusHandle,
     git: git::GitReadMetrics,
     webhooks: webhooks::WebhookMetrics,
+    billing: BillingMetrics,
     methods: [MethodMetrics; METHOD_COUNT],
     admission: [AdmissionMetrics; ADMISSION_COUNT],
     repositories: Gauge,
@@ -125,6 +129,7 @@ impl Metrics {
                 handle: recorder.handle(),
                 git: git::GitReadMetrics::new(&recorder),
                 webhooks: webhooks::WebhookMetrics::new(&recorder),
+                billing: BillingMetrics::new(&recorder),
                 methods,
                 admission,
                 repositories: recorder.register_gauge(
@@ -224,6 +229,10 @@ impl Metrics {
                 }),
             }),
         })
+    }
+
+    pub(crate) fn billing(&self) -> &BillingMetrics {
+        &self.inner.billing
     }
 
     pub(crate) fn start_request(&self, method: &Method) -> RequestObservation {

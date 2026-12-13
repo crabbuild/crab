@@ -44,4 +44,8 @@ spec:
       interval: {{ .Values.metrics.podMonitor.interval | quote }}
       scrapeTimeout: {{ .Values.metrics.podMonitor.scrapeTimeout | quote }}
       honorLabels: false
+      relabelings:
+        - action: replace
+          targetLabel: crab_release
+          replacement: {{ .Release.Name | quote }}
 {{- end }}

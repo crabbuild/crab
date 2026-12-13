@@ -92,6 +92,7 @@ impl Host {
             s3_gateway: None,
             s3: None,
             huggingface: None,
+            billing: None,
         };
         let transport = crate::peer::PeerTransport::start(&tls).await.unwrap();
         let work = tokio_util::task::TaskTracker::new();

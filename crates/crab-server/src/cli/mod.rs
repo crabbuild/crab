@@ -92,6 +92,11 @@ enum Command {
         #[command(subcommand)]
         command: RepositoryCommand,
     },
+    /// Manage collection and audit billing coverage through private management.
+    Billing {
+        #[command(subcommand)]
+        command: BillingCommand,
+    },
     /// Inspect or administer the embedded Cell runtime.
     Cells {
         #[command(subcommand)]
@@ -102,6 +107,107 @@ enum Command {
         #[command(subcommand)]
         command: S3GatewayCommand,
     },
+}
+
+#[derive(Subcommand)]
+enum BillingCommand {
+    /// Inspect, pause, or resume Stripe draft collection.
+    Collection {
+        #[arg(value_enum, default_value = "status")]
+        action: CollectionAction,
+    },
+    /// Reconcile a Stripe invoice or draft while collection is paused.
+    RecoverInvoice {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long)]
+        period_start: i64,
+        #[arg(long)]
+        invoice: String,
+    },
+    /// Inspect or approve the metering deployment for enrollment.
+    Deployment {
+        #[arg(long, requires = "audit_digest")]
+        fingerprint: Option<String>,
+        #[arg(long, requires = "fingerprint")]
+        audit_digest: Option<String>,
+    },
+    /// Inspect reserved storage or set the organization's capacity in bytes.
+    Storage {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        max_bytes: Option<i64>,
+    },
+    /// Inspect shared upload capacity or set both organization limits.
+    Uploads {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long, requires = "staging_bytes", value_parser = clap::value_parser!(i32).range(1..))]
+        max_concurrent: Option<i32>,
+        #[arg(long, requires = "max_concurrent", value_parser = clap::value_parser!(i64).range(1..))]
+        staging_bytes: Option<i64>,
+    },
+    /// Inspect a worker's oldest active upload or recover one attempt after fencing the worker.
+    RecoverUpload {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long)]
+        worker: Option<uuid::Uuid>,
+        #[arg(long, requires_all = ["worker", "reserved_bytes", "audit_digest"])]
+        attempt: Option<uuid::Uuid>,
+        #[arg(long, requires = "attempt", value_parser = clap::value_parser!(i64).range(0..))]
+        reserved_bytes: Option<i64>,
+        #[arg(long, requires = "attempt")]
+        multipart: Option<uuid::Uuid>,
+        #[arg(long, requires = "attempt")]
+        audit_digest: Option<String>,
+    },
+    /// Inspect or set the organization's shared outgoing payload rate.
+    Egress {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        bytes_per_second: Option<i64>,
+    },
+    /// Inspect the oldest fenced download or waive its unconfirmed tail after review.
+    DeliveryWaiver {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long)]
+        period_start: i64,
+        #[arg(long, requires_all = ["confirmed_bytes", "audit_digest"])]
+        attempt: Option<uuid::Uuid>,
+        #[arg(long, requires = "attempt")]
+        confirmed_bytes: Option<u64>,
+        #[arg(long, requires = "attempt")]
+        audit_digest: Option<String>,
+    },
+    /// Inspect a delivery month, or approve its independently audited route coverage.
+    DeliveryCoverage {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long)]
+        period_start: i64,
+        #[arg(long)]
+        audit_digest: Option<String>,
+    },
+    /// Inspect a storage month, or apply its independently audited manifest.
+    StorageCoverage {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long)]
+        period_start: i64,
+        #[arg(long)]
+        audit_manifest: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum CollectionAction {
+    Status,
+    Pause,
+    Resume,
 }
 
 #[derive(Subcommand)]
@@ -369,6 +475,15 @@ enum RepositoryCommand {
         #[arg(long)]
         name: String,
     },
+    /// Inspect or queue a managed repository's retained-history cutover.
+    RetireHistory {
+        #[arg(long)]
+        repository: uuid::Uuid,
+        #[arg(long, requires = "keep_last")]
+        expect_root: Option<String>,
+        #[arg(long, requires = "expect_root")]
+        keep_last: Option<usize>,
+    },
     /// Inspect one failed import with every serving/direct/old writer stopped.
     InspectImportRecovery {
         #[arg(long)]
@@ -540,6 +655,217 @@ pub(super) async fn run() -> crab_server::Result<()> {
         Command::Accounts { command } => accounts(&config, command).await,
         Command::Provisioning { command } => provisioning::run(&config, command).await,
         Command::Repository { command } => repository(&config, command).await,
+        Command::Billing {
+            command: BillingCommand::Collection { action },
+        } => {
+            let path = "/internal/billing/collection";
+            let (method, paused) = match action {
+                CollectionAction::Status => (reqwest::Method::GET, None),
+                CollectionAction::Pause => (reqwest::Method::PUT, Some(true)),
+                CollectionAction::Resume => (reqwest::Method::PUT, Some(false)),
+            };
+            let input = paused.map(|paused| serde_json::json!({"paused": paused}));
+            let response = management_request(&config, method, path, input.as_ref()).await?;
+            println!(
+                "{}",
+                response
+                    .text()
+                    .await
+                    .map_err(|source| crab_server::Error::Healthcheck { source })?
+            );
+            Ok(())
+        }
+        Command::Billing {
+            command:
+                BillingCommand::RecoverInvoice {
+                    organization,
+                    period_start,
+                    invoice,
+                },
+        } => {
+            let path = format!(
+                "/internal/organizations/{organization}/billing/recover-invoice/{period_start}"
+            );
+            let input = serde_json::json!({"invoice": invoice});
+            management_request(&config, reqwest::Method::POST, &path, Some(&input)).await?;
+            Ok(())
+        }
+        Command::Billing {
+            command:
+                BillingCommand::Deployment {
+                    fingerprint,
+                    audit_digest,
+                },
+        } => {
+            let path = "/internal/billing/deployment";
+            let input = fingerprint.zip(audit_digest).map(|(fingerprint, audit_digest)| {
+                serde_json::json!({"fingerprint": fingerprint, "audit_digest": audit_digest})
+            });
+            let method = if input.is_some() {
+                reqwest::Method::PUT
+            } else {
+                reqwest::Method::GET
+            };
+            let response = management_request(&config, method, path, input.as_ref()).await?;
+            println!(
+                "{}",
+                response
+                    .text()
+                    .await
+                    .map_err(|source| crab_server::Error::Healthcheck { source })?
+            );
+            Ok(())
+        }
+        Command::Billing {
+            command:
+                BillingCommand::Storage {
+                    organization,
+                    max_bytes,
+                },
+        } => {
+            let input = max_bytes.map(|bytes| serde_json::json!({"max_bytes":bytes}));
+            billing_resource(&config, organization, "storage", input).await
+        }
+        Command::Billing {
+            command:
+                BillingCommand::Uploads {
+                    organization,
+                    max_concurrent,
+                    staging_bytes,
+                },
+        } => {
+            let input = max_concurrent.zip(staging_bytes).map(
+                |(count, bytes)| serde_json::json!({"max_concurrent":count,"staging_bytes":bytes}),
+            );
+            billing_resource(&config, organization, "uploads", input).await
+        }
+        Command::Billing {
+            command:
+                BillingCommand::RecoverUpload {
+                    organization,
+                    worker,
+                    attempt,
+                    reserved_bytes,
+                    multipart,
+                    audit_digest,
+                },
+        } => {
+            let resource = match (attempt, worker) {
+                (None, Some(id)) => format!("recover-upload?worker={id}"),
+                _ => "recover-upload".to_owned(),
+            };
+            let input = attempt.map(|attempt| {
+                serde_json::json!({
+                    "worker": worker, "attempt":attempt, "reserved_bytes":reserved_bytes,
+                    "multipart":multipart, "audit_digest":audit_digest
+                })
+            });
+            billing_resource(&config, organization, &resource, input).await
+        }
+        Command::Billing {
+            command:
+                BillingCommand::Egress {
+                    organization,
+                    bytes_per_second,
+                },
+        } => {
+            let input = bytes_per_second.map(|rate| serde_json::json!({"bytes_per_second":rate}));
+            billing_resource(&config, organization, "egress", input).await
+        }
+        Command::Billing {
+            command:
+                BillingCommand::DeliveryWaiver {
+                    organization,
+                    period_start,
+                    attempt,
+                    confirmed_bytes,
+                    audit_digest,
+                },
+        } => {
+            let path = format!(
+                "/internal/organizations/{organization}/billing/delivery-waiver/{period_start}"
+            );
+            let input = attempt.map(|attempt| serde_json::json!({
+                "attempt": attempt, "confirmed_bytes": confirmed_bytes, "audit_digest": audit_digest
+            }));
+            let method = if input.is_some() {
+                reqwest::Method::POST
+            } else {
+                reqwest::Method::GET
+            };
+            let response = management_request(&config, method, &path, input.as_ref()).await?;
+            println!(
+                "{}",
+                response
+                    .text()
+                    .await
+                    .map_err(|source| crab_server::Error::Healthcheck { source })?
+            );
+            Ok(())
+        }
+        Command::Billing {
+            command:
+                BillingCommand::DeliveryCoverage {
+                    organization,
+                    period_start,
+                    audit_digest,
+                },
+        } => {
+            let path = format!("/internal/organizations/{organization}/billing/delivery-coverage");
+            let output = if let Some(audit_digest) = audit_digest {
+                let input =
+                    serde_json::json!({"period_start": period_start, "audit_digest": audit_digest});
+                management_request(&config, reqwest::Method::POST, &path, Some(&input))
+                    .await?
+                    .bytes()
+                    .await
+                    .map_err(|source| crab_server::Error::Healthcheck { source })?
+                    .to_vec()
+            } else {
+                management_body(&config, &format!("{path}/{period_start}")).await?
+            };
+            let status: serde_json::Value = serde_json::from_slice(&output)?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+            Ok(())
+        }
+        Command::Billing {
+            command:
+                BillingCommand::StorageCoverage {
+                    organization,
+                    period_start,
+                    audit_manifest,
+                },
+        } => {
+            let path = format!("/internal/organizations/{organization}/billing/storage-coverage");
+            let output = if let Some(manifest) = audit_manifest {
+                let mut bytes = Vec::new();
+                std::fs::File::open(manifest)?
+                    .take(1_048_577)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() > 1_048_576 {
+                    return Err(crab_server::Error::Config(
+                        "Storage audit manifest exceeds 1 MiB",
+                    ));
+                }
+                let input: serde_json::Value = serde_json::from_slice(&bytes)?;
+                if input["period_start"].as_i64() != Some(period_start) {
+                    return Err(crab_server::Error::Config(
+                        "Storage audit manifest covers a different month",
+                    ));
+                }
+                management_request(&config, reqwest::Method::POST, &path, Some(&input))
+                    .await?
+                    .bytes()
+                    .await
+                    .map_err(|source| crab_server::Error::Healthcheck { source })?
+                    .to_vec()
+            } else {
+                management_body(&config, &format!("{path}/{period_start}")).await?
+            };
+            let status: serde_json::Value = serde_json::from_slice(&output)?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+            Ok(())
+        }
         Command::Cells { command } => cells(&config, command).await,
         Command::S3Gateway {
             command: S3GatewayCommand::Initialize,
@@ -915,6 +1241,29 @@ async fn management_body(config: &crab_server::Config, path: &str) -> crab_serve
         .to_vec())
 }
 
+async fn billing_resource(
+    config: &crab_server::Config,
+    organization: uuid::Uuid,
+    resource: &str,
+    input: Option<serde_json::Value>,
+) -> crab_server::Result<()> {
+    let path = format!("/internal/organizations/{organization}/billing/{resource}");
+    let method = if input.is_some() {
+        reqwest::Method::PUT
+    } else {
+        reqwest::Method::GET
+    };
+    let response = management_request(config, method, &path, input.as_ref()).await?;
+    println!(
+        "{}",
+        response
+            .text()
+            .await
+            .map_err(|source| crab_server::Error::Healthcheck { source })?
+    );
+    Ok(())
+}
+
 async fn management_request(
     config: &crab_server::Config,
     method: reqwest::Method,
@@ -1167,6 +1516,27 @@ async fn repository(
         }
         RepositoryCommand::UpgradeFormat { owner, name } => {
             repository_upgrade::run(config, &owner, &name).await?;
+        }
+        RepositoryCommand::RetireHistory {
+            repository,
+            expect_root,
+            keep_last,
+        } => {
+            let path = format!("/internal/repositories/{repository}/history-retirement");
+            let output = if let (Some(expected_root), Some(keep_last)) = (expect_root, keep_last) {
+                let input =
+                    serde_json::json!({"expected_root": expected_root, "keep_last": keep_last});
+                management_request(config, reqwest::Method::POST, &path, Some(&input))
+                    .await?
+                    .bytes()
+                    .await
+                    .map_err(|source| crab_server::Error::Healthcheck { source })?
+                    .to_vec()
+            } else {
+                management_body(config, &path).await?
+            };
+            let status: serde_json::Value = serde_json::from_slice(&output)?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
         }
         RepositoryCommand::SetOrganization {
             owner,

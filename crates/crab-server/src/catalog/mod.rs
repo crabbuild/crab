@@ -105,6 +105,10 @@ pub struct CatalogRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) metadata_updated_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) import_published_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) billing_transfer: Option<transfer::BillingTransfer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<Uuid>,
     #[serde(
         default,
@@ -266,6 +270,10 @@ pub struct MembershipSnapshot {
     #[serde(skip)]
     pub(crate) ownership_epoch: u32,
     #[serde(skip)]
+    pub(crate) placement_generation: u64,
+    #[serde(skip)]
+    pub(crate) storage_prefix: String,
+    #[serde(skip)]
     pub(crate) name: String,
     #[serde(skip)]
     pub(crate) visibility: visibility::Visibility,
@@ -351,6 +359,8 @@ pub struct MembershipAuditEvent {
     organizations: Vec<audit::Scope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     outside_grants: Option<audit::OutsideGrantChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lifecycle: Vec<audit::RepositoryEpoch>,
 }
 
 impl Default for CatalogDocument {
@@ -882,7 +892,14 @@ impl CatalogRecord {
     }
 
     fn timestamps_valid(&self) -> bool {
-        self.created_at_ms
+        self.billing_transfer.is_none_or(|transfer| {
+            !transfer.event.is_nil() && transfer.epoch > 0 && transfer.epoch <= self.ownership_epoch
+        }) && self.import_published_at_ms.is_none_or(|at| {
+            self.application == RepositoryApplicationState::CellReady
+                && at > 0
+                && at <= crate::app::MAX_NUMBER
+        }) && self
+            .created_at_ms
             .is_none_or(|time| time <= crate::app::MAX_NUMBER)
             && self.metadata_updated_at_ms.is_none_or(|time| {
                 time <= crate::app::MAX_NUMBER
@@ -896,6 +913,14 @@ impl CatalogRecord {
     }
     pub fn organization_id(&self) -> Option<Uuid> {
         self.organization.as_ref().map(|access| access.id)
+    }
+
+    pub(crate) fn is_fresh_browser_reservation(&self) -> bool {
+        self.application == RepositoryApplicationState::EmptyCellPending
+            && self.ownership_epoch == 0
+            && self.placement_generation == 1
+            && self.forked_from.is_none()
+            && self.prefix == browser_repository_prefix(self.id)
     }
 
     pub(crate) fn is_public_fork(&self) -> bool {
@@ -951,6 +976,8 @@ impl CatalogRecord {
             revision,
             renamed: self.name_version() > 0,
             ownership_epoch: self.ownership_epoch,
+            placement_generation: self.placement_generation,
+            storage_prefix: self.prefix.clone(),
             name: self.name.clone(),
             visibility: self.visibility.value,
             forked_from: self.forked_from,
@@ -1216,6 +1243,8 @@ impl CatalogStore {
             owner,
             created_at_ms: None,
             metadata_updated_at_ms: None,
+            import_published_at_ms: None,
+            billing_transfer: None,
             organization: None,
             forked_from: None,
             fork_baseline: RepositoryBaseline::Organization,
@@ -1314,6 +1343,8 @@ impl CatalogStore {
                 owner,
                 created_at_ms: None,
                 metadata_updated_at_ms: None,
+                import_published_at_ms: None,
+                billing_transfer: None,
                 organization,
                 forked_from: None,
                 fork_baseline: RepositoryBaseline::Organization,
@@ -1321,7 +1352,7 @@ impl CatalogStore {
                 personal_owner,
                 fork_creator: None,
                 name: input.name,
-                prefix: format!("browser-repositories/{id}"),
+                prefix: browser_repository_prefix(id),
                 placement_generation: 1,
                 ownership_epoch: 0,
                 property_seed: None,
@@ -1394,6 +1425,8 @@ impl CatalogStore {
                 owner,
                 created_at_ms: None,
                 metadata_updated_at_ms: None,
+                import_published_at_ms: None,
+                billing_transfer: None,
                 organization,
                 forked_from,
                 fork_baseline: RepositoryBaseline::Organization,
@@ -1466,6 +1499,8 @@ impl CatalogStore {
             owner,
             created_at_ms: None,
             metadata_updated_at_ms: None,
+            import_published_at_ms: None,
+            billing_transfer: None,
             organization: None,
             forked_from: None,
             fork_baseline: RepositoryBaseline::Organization,
@@ -1719,6 +1754,7 @@ impl CatalogStore {
         document.queue_membership_audit(MembershipAuditEvent {
             id: Uuid::now_v7(),
             outside_grants: None,
+            lifecycle: Vec::new(),
             repository_id: Some(updated.id),
             actor,
             previous_members_digest: previous_digest,
@@ -1842,7 +1878,7 @@ impl CatalogStore {
         &self,
         repository: Uuid,
     ) -> Result<CatalogRecord, CatalogError> {
-        self.publish_cell(repository, RepositoryBaseline::Organization)
+        self.publish_cell(repository, RepositoryBaseline::Organization, false)
             .await
     }
 
@@ -1850,6 +1886,7 @@ impl CatalogStore {
         &self,
         repository: Uuid,
         baseline: RepositoryBaseline,
+        capture_import_cutover: bool,
     ) -> Result<CatalogRecord, CatalogError> {
         for _ in 0..MAX_CAS_ATTEMPTS {
             let (mut document, etag) = self.load_for_mutation().await?;
@@ -1881,6 +1918,12 @@ impl CatalogStore {
                     .is_some_and(|id| document.pending_membership_changes.contains_key(&id))
             {
                 return Err(CatalogError::Conflict);
+            }
+            if capture_import_cutover {
+                if record.application != RepositoryApplicationState::GitImportPending {
+                    return Err(CatalogError::Conflict);
+                }
+                record.import_published_at_ms = Some(catalog_time_ms()?);
             }
             record.application = RepositoryApplicationState::CellReady;
             record.hub_reservation = None;
@@ -2032,6 +2075,7 @@ impl CatalogStore {
                 document.queue_membership_audit(MembershipAuditEvent {
                     id: Uuid::now_v7(),
                     outside_grants: None,
+                    lifecycle: Vec::new(),
                     repository_id: Some(record.id),
                     actor: match &mode {
                         InsertMode::Reserved(actor) => actor.clone(),
@@ -2107,6 +2151,10 @@ impl CatalogStore {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+fn browser_repository_prefix(repository: Uuid) -> String {
+    format!("browser-repositories/{repository}")
 }
 
 #[cfg(test)]

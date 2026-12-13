@@ -10,6 +10,8 @@ pub mod config;
 pub mod local;
 #[cfg(feature = "publication")]
 pub mod publication;
+#[cfg(feature = "publication")]
+pub mod repository_gc;
 #[cfg(feature = "local")]
 pub mod transfer;
 

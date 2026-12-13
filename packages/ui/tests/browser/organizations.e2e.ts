@@ -6,6 +6,8 @@ import {
 } from "./accessibility";
 import type {
   AuditEvent,
+  BillingInvoice,
+  BillingPendingPeriod,
   Invitation,
   MemberRepositoryAccess,
   OrganizationMembership,
@@ -127,6 +129,25 @@ async function fixture(page: Page) {
         });
     }
     const base = `/api/organizations/${id}`;
+    if (path === `${base}/billing`)
+      return route.fulfill({
+        json: {
+          status: "disabled",
+          plan: null,
+          usage: null,
+          invoices: [],
+          can_manage_payment: false,
+          can_set_up: false,
+          collection_paused: false,
+          pending_period: null,
+          cancellation_at: null,
+          export_ends_at: null,
+          accepted_plan_revision: null,
+          activated_at: null,
+          current_usage: null,
+          export_download_gib: null,
+        },
+      });
     if (path === `${base}/project-policy`)
       return route.fulfill({ json: state.projectPolicy });
     if (path === `${base}/projects/commands` && method === "POST") {
@@ -299,6 +320,420 @@ async function fixture(page: Page) {
   });
   return state;
 }
+
+test("owners can open Billing and estimate the proposed plan", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  await page.goto(`${root}?tab=settings`);
+  const settings = page.getByRole("navigation", {
+    name: "Organization settings",
+  });
+  await settings.getByRole("link", { name: "Billing overview" }).click();
+  await expect(
+    page.getByText("Managed billing is unavailable on this server"),
+  ).toBeVisible();
+  await page.getByRole("link", { name: "View plan preview" }).click();
+  await expect(
+    settings.getByRole("link", { name: "Plan", exact: true }),
+  ).toHaveAttribute("aria-current", "page");
+  await expect(page.getByText("Proposed pricing")).toBeVisible();
+  const storage = page.getByRole("textbox", {
+    name: "Retained storage (GiB-month)",
+  });
+  await storage.fill("2500");
+  await page.getByRole("textbox", { name: "Downloads (GiB)" }).fill("3000");
+  await expect(page.getByText("$371.50", { exact: true })).toBeVisible();
+  await storage.fill("1000");
+  await expect(page.getByText("$296.50", { exact: true })).toBeVisible();
+  await storage.fill("-1");
+  await expect(storage).toHaveAttribute("aria-invalid", "true");
+  await expect(page.getByText("Estimated total")).toHaveCount(0);
+  await storage.fill("250.1");
+  await page.getByRole("textbox", { name: "Downloads (GiB)" }).fill("250");
+  await expect(page.getByText("$39.01", { exact: true })).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await selectDarkTheme(page);
+  await expectNoAccessibilityViolations(page);
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+  await page
+    .getByRole("navigation", { name: "Billing settings" })
+    .getByRole("link", { name: "Billing overview" })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Billing overview" }),
+  ).toBeVisible();
+  expect(state.writes).toEqual([]);
+});
+
+test("members cannot open organization billing views", async ({ page }) => {
+  const state = await fixture(page);
+  state.role = "member";
+  for (const tab of ["billing", "billing-plan", "billing&view=invoices"]) {
+    await page.goto(`${root}?tab=${tab}`);
+    await expect(
+      page.getByText("This organization page is unavailable."),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("navigation", { name: "Organization settings" }),
+    ).toHaveCount(0);
+  }
+});
+
+test("invoice history recovers payments and keeps repository pages in the selected UTC month", async ({
+  page,
+}) => {
+  await fixture(page);
+  await page.clock.install();
+  await page.setViewportSize({ width: 390, height: 844 });
+  const invoice: BillingInvoice = {
+    period_start: 1793491200,
+    period_end: 1796083200,
+    status: "open",
+    total_cents: 3900,
+    credited_cents: 0,
+    standalone_refund_cents: 0,
+    dispute_status: null,
+    disputed_cents: null,
+    next_payment_at: 1796256000,
+    payment_issue: "action_required",
+  };
+  let denied = false;
+  await page.route(`**/api/organizations/${id}/billing/invoices*`, (route) => {
+    if (denied)
+      return route.fulfill({
+        status: 403,
+        json: { error: { message: "Access denied" } },
+      });
+    const after = new URL(route.request().url()).searchParams.get("after");
+    if (after === null)
+      return route.fulfill({ json: { items: [invoice], next: "older_1" } });
+    expect(after).toBe("older_1");
+    return route.fulfill({
+      json: {
+        items: [
+          {
+            ...invoice,
+            period_start: 1790812800,
+            period_end: 1793491200,
+            total_cents: 4400,
+          },
+        ],
+        next: null,
+      },
+    });
+  });
+  await page.route(`**/api/organizations/${id}/billing/usage*`, (route) => {
+    if (denied)
+      return route.fulfill({
+        status: 403,
+        json: { error: { message: "Access denied" } },
+      });
+    const params = new URL(route.request().url()).searchParams;
+    expect(params.get("period_start")).toBe("1790812800");
+    const after = params.get("after");
+    expect([null, "usage_1"]).toContain(after);
+    return route.fulfill({
+      json: {
+        period_start: 1790812800,
+        period_end: 1793491200,
+        items: [
+          {
+            repository: id,
+            name: after ? "older-assets" : "old-repo",
+            downloaded_gib: "1.000",
+            export_download_gib: null,
+            native_git_gib: null,
+            native_lfs_gib: null,
+            native_xet_gib: null,
+            storage_observed_at: null,
+          },
+        ],
+        next: after ? null : "usage_1",
+      },
+    });
+  });
+  await page.goto(`${root}?tab=billing&view=invoices`);
+  await expect(page.getByText("Payment requires action")).toBeVisible();
+  await expect(page.getByText(/Next payment/)).toBeVisible();
+  const resolve = page.getByRole("button", {
+    name: /Resolve payment for Nov 1/,
+  });
+  await page.route(
+    `**/api/organizations/${id}/billing/invoices/payment`,
+    (route) => {
+      expect(route.request().method()).toBe("POST");
+      expect(route.request().headers()["x-csrf-token"]).toBe("csrf");
+      expect(route.request().postDataJSON()).toEqual({
+        period_start: invoice.period_start,
+      });
+      return route.fulfill({
+        json: { url: "https://billing.stripe.com/not-an-invoice" },
+      });
+    },
+  );
+  await resolve.press("Enter");
+  await expect(
+    page.getByRole("alert").filter({ hasText: "Could not open this invoice" }),
+  ).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+  invoice.status = "paid";
+  invoice.payment_issue = null;
+  invoice.next_payment_at = null;
+  await page.clock.fastForward(30_000);
+  await expect(page.getByText("paid", { exact: true })).toBeVisible();
+  await expect(resolve).toHaveCount(0);
+  await expect(page.getByText(/Could not open this invoice/)).toHaveCount(0);
+  await expect(page.getByText("Payment requires action")).toHaveCount(0);
+  await expect(page.getByText(/Next payment/)).toHaveCount(0);
+  await page.getByRole("button", { name: "Older invoices" }).click();
+  await expect(page.getByText("$44.00")).toBeVisible();
+  await page
+    .getByRole("button", { name: /View repository usage/ })
+    .press("Enter");
+  await expect(page.getByText("old-repo")).toBeVisible();
+  await page.getByRole("button", { name: "Next page" }).click();
+  await expect(page.getByText("older-assets")).toBeVisible();
+  await page.getByRole("button", { name: "First page" }).click();
+  await expect(page.getByText("old-repo")).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+  await page.getByRole("button", { name: "Latest invoices" }).click();
+  await expect(page.getByText("$39.00")).toBeVisible();
+  await page.getByRole("button", { name: "Older invoices" }).click();
+  await page.getByRole("button", { name: /View repository usage/ }).click();
+  await expect(page.getByText("old-repo")).toBeVisible();
+  denied = true;
+  await page.getByRole("button", { name: "Next page" }).click();
+  await expect(page.getByText("Unable to load this view")).toBeVisible();
+  await expect(page.getByText("$44.00")).toHaveCount(0);
+  await expect(page.getByText("old-repo")).toHaveCount(0);
+});
+
+test("a payment settled on Stripe refreshes the stale invoice before navigation", async ({
+  page,
+}) => {
+  await fixture(page);
+  let status = "open";
+  const invoices = `**/api/organizations/${id}/billing/invoices`;
+  await page.route(invoices, (route) => {
+    const item: BillingInvoice = {
+      period_start: 1793491200,
+      period_end: 1796083200,
+      status,
+      total_cents: 3900,
+      credited_cents: 0,
+      standalone_refund_cents: 0,
+      dispute_status: null,
+      disputed_cents: null,
+      next_payment_at: null,
+      payment_issue: null,
+    };
+    return route.fulfill({ json: { items: [item], next: null } });
+  });
+  await page.route(`${invoices}/payment`, (route) => {
+    status = "paid";
+    return route.fulfill({ status: 409 });
+  });
+  await page.goto(`${root}?tab=billing&view=invoices`);
+  const payment = page.getByRole("button", { name: /View invoice on Stripe/ });
+  await payment.click();
+  await expect(page.getByText("paid", { exact: true })).toBeVisible();
+  await expect(payment).toHaveCount(0);
+  await expect(page.getByText(/Could not open this invoice/)).toHaveCount(0);
+});
+
+test("billing displays service usage and issued invoice amounts separately", async ({
+  page,
+}) => {
+  await fixture(page);
+  let cancellationAt: number | null = null;
+  let storageReady = true;
+  let collectionPaused = true;
+  let pending: BillingPendingPeriod | null = {
+    period_start: 1790812800,
+    period_end: 1793491200,
+    status: "usage_review",
+  };
+  let status: "active" | "export" | "canceled" = "active";
+  await page.route(`**/api/organizations/${id}/billing`, (route) =>
+    route.fulfill({
+      json: {
+        status,
+        plan: {
+          team_cents: 3900,
+          storage_cents_per_gib_month: 5,
+          download_cents_per_gib: 8,
+          included_storage_gib_months: 250,
+          included_download_gib: 250,
+          export_days: 30,
+        },
+        usage: {
+          period_start: 1793491200,
+          period_end: 1796083200,
+          measured_through: 1796083200,
+          storage_gib_months: "1000.000",
+          download_gib: "3000.000",
+          estimate_cents: 29650,
+        },
+        invoices: [
+          {
+            period_start: 1793491200,
+            period_end: 1796083200,
+            status: "paid",
+            total_cents: 37150,
+            credited_cents: 250,
+            standalone_refund_cents: 500,
+            dispute_status: "under_review",
+            disputed_cents: 1200,
+            next_payment_at: null,
+            payment_issue: null,
+          },
+        ],
+        can_manage_payment: true,
+        can_set_up: false,
+        collection_paused: collectionPaused,
+        pending_period: pending,
+        cancellation_at: cancellationAt,
+        export_ends_at:
+          cancellationAt === null ? null : cancellationAt + 30 * 86400,
+        accepted_plan_revision: 1,
+        activated_at: 1790812800,
+        current_usage:
+          status === "active"
+            ? {
+                period_start: 1796083200,
+                period_end: 1798761600,
+                observed_through: 1796256000,
+                download_observed_at: 1796255900,
+                download_gib: "12.000",
+                remaining_download_gib: "238.000",
+                storage_gib_months: storageReady ? "279.000" : null,
+                remaining_storage_gib_months: storageReady ? "0.000" : null,
+                estimate_cents: storageReady ? 4045 : null,
+              }
+            : null,
+        export_download_gib: "4.000",
+      },
+    }),
+  );
+  await page.clock.install();
+  await page.goto(`${root}?tab=billing`);
+  await expect(
+    page.getByRole("alert").filter({ hasText: "New invoices are on hold" }),
+  ).toBeVisible();
+  await expect(page.getByText("Latest verified month")).toBeVisible();
+  await expect(page.getByText("1000.000 GiB-month")).toBeVisible();
+  await expect(page.getByText("12.000 GiB", { exact: true })).toBeVisible();
+  await expect(page.getByText("238.000 GiB", { exact: true })).toBeVisible();
+  await expect(
+    page.getByText("279.000 GiB-month", { exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText("$40.45", { exact: true })).toBeVisible();
+  await expect(page.getByText("$296.50", { exact: true })).toBeVisible();
+  await expect(page.getByText("$371.50", { exact: true })).toBeVisible();
+  await expect(page.getByText("$2.50 credited")).toBeVisible();
+  await expect(page.getByText("$5.00 refunded")).toBeVisible();
+  await expect(page.getByText("$12.00 dispute · under review")).toBeVisible();
+  await expect(page.getByText("Free export downloads")).toBeVisible();
+  await expect(page.getByText("4.000 GiB", { exact: true })).toBeVisible();
+  await expect(page.getByText("paid", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Manage payment details" }),
+  ).toBeVisible();
+  await page.route(`**/api/organizations/${id}/billing/invoices`, (route) =>
+    route.fulfill({ json: { items: [], next: null } }),
+  );
+  await page.getByRole("link", { name: "View invoice history" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Invoice history" }),
+  ).toBeVisible();
+  await page.getByRole("link", { name: "Back to billing" }).click();
+  await expect(page.getByText("$371.50", { exact: true })).toBeVisible();
+  await page.route(`**/api/organizations/${id}/billing/usage`, (route) =>
+    route.fulfill({
+      json: {
+        period_start: 1796083200,
+        period_end: 1798761600,
+        next: null,
+        items: [
+          {
+            repository: id,
+            name: "artifacts",
+            downloaded_gib: "128.000",
+            export_download_gib: "4.000",
+            native_git_gib: "1.000",
+            native_xet_gib: "4.000",
+            native_lfs_gib: null,
+            storage_observed_at: 1797033600,
+          },
+        ],
+      },
+    }),
+  );
+  await page.getByText("Usage by repository").click();
+  const repository = page.getByRole("row", { name: /artifacts/ });
+  await expect(repository.getByText("128.000 GiB")).toBeVisible();
+  await expect(repository.getByText("4.000 GiB free export")).toBeVisible();
+  await expect(repository.getByText("Unavailable")).toBeVisible();
+  await page.route(`**/api/organizations/${id}/billing/cancel`, (route) => {
+    expect(route.request().method()).toBe("POST");
+    expect(route.request().headers()["x-csrf-token"]).toBe("csrf");
+    cancellationAt = 1798761600;
+    return route.fulfill({
+      json: {
+        cancellation_at: cancellationAt,
+        export_ends_at: cancellationAt + 30 * 86400,
+      },
+    });
+  });
+  await page.getByRole("button", { name: "Schedule cancellation" }).click();
+  await page.getByRole("button", { name: "Confirm cancellation" }).click();
+  await expect(page.getByText(/Cancellation effective/)).toBeVisible();
+  await expect(page.getByText(/Export access ends/)).toBeVisible();
+  await page.getByRole("link", { name: "View plan" }).click();
+  await expect(page.getByText("Test pricing")).toBeVisible();
+  storageReady = false;
+  await page.goto(`${root}?tab=billing`);
+  await expect(page.getByText("Awaiting usage", { exact: true })).toHaveCount(
+    3,
+  );
+  await expect(page.getByText("12.000 GiB", { exact: true })).toBeVisible();
+  await expect(page.getByText("$371.50", { exact: true })).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByText("New invoices are on hold")).toBeVisible();
+  await expect(
+    page.getByText(/Pending billing for Oct 1, 2026 to Oct 31, 2026 UTC/),
+  ).toBeVisible();
+  await expect(page.getByText(/review the usage records/)).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+  collectionPaused = false;
+  pending.status = "reconciling_invoice";
+  await page.clock.fastForward(30_000);
+  await expect(page.getByText("New invoices are on hold")).toHaveCount(0);
+  await expect(
+    page.getByText(/confirming the invoice with Stripe/),
+  ).toBeVisible();
+  pending = null;
+  await page.clock.fastForward(30_000);
+  await expect(page.getByText(/Pending billing for/)).toHaveCount(0);
+  await expect(page.getByText("$371.50", { exact: true })).toBeVisible();
+  status = "export";
+  await page.goto(`${root}?tab=billing`);
+  await expect(page.getByText("Read-only export")).toBeVisible();
+  status = "canceled";
+  await page.reload();
+  await expect(page.getByText(/Export access ended/)).toBeVisible();
+});
 
 test("organization owners save repository policy from settings", async ({
   page,

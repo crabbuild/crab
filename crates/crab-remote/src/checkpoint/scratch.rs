@@ -132,6 +132,7 @@ async fn repack_compacted_view_with_scratch_limit(
             cancel,
             allow_footer_consolidation: false,
             upgrade_epoch: None,
+            observer: None,
         },
     )
     .await?;

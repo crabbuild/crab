@@ -103,16 +103,46 @@ pub(crate) fn router(server: Arc<Server>) -> axum::Router {
             let server = server.clone();
             let repository = object_repository(&server, host.as_ref(), &request);
             async move {
-                let request = match owner::dispatch(&server, request, repository, Surface::S3).await
+                let delivery = if server.billing.is_some()
+                    && request.method() == axum::http::Method::GET
+                    && !owner::is_forwarded(&request)
                 {
-                    Dispatch::Local(request) => request,
-                    Dispatch::Response(response) => return Ok::<_, Infallible>(response),
+                    repository
+                        .and_then(|id| server.repositories.by_id(id))
+                        .and_then(|repo| crate::billing::delivery::Delivery::for_repository(&repo))
+                } else {
+                    None
                 };
-                let request = request.map(s3s::Body::http_body_unsync);
-                Ok(match service.call(request).await {
-                    Ok(response) => response.map(axum::body::Body::new),
-                    Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-                })
+                let response =
+                    match owner::dispatch(&server, request, repository, Surface::S3).await {
+                        Dispatch::Local(request) => {
+                            let request = request.map(s3s::Body::http_body_unsync);
+                            match service.call(request).await {
+                                Ok(response) => response.map(axum::body::Body::new),
+                                Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                            }
+                        }
+                        Dispatch::Response(response) => response,
+                    };
+                // A successful GetObject is the only S3 GET emitting this
+                // header. Peer HTTP preserves it and the outer listener meters once.
+                let response = match (&server.billing, delivery) {
+                    (Some(billing), Some(delivery))
+                        if response
+                            .headers()
+                            .contains_key(axum::http::header::ACCEPT_RANGES) =>
+                    {
+                        billing
+                            .observe(
+                                delivery,
+                                crate::billing::delivery::Surface::CatalogS3,
+                                response,
+                            )
+                            .await
+                    }
+                    _ => response,
+                };
+                Ok::<_, Infallible>(response)
             }
         },
     ))
@@ -248,6 +278,17 @@ impl S3Auth for SharedKeys {
 #[async_trait::async_trait]
 impl S3Access for SharedKeys {
     async fn check(&self, cx: &mut S3AccessContext<'_>) -> S3Result<()> {
+        // The parsed S3 path covers both addressing styles and every object
+        // operation, including vended credentials and peer-forwarded requests.
+        if self.0.billing.is_some()
+            && matches!(
+                cx.s3_path(),
+                s3s::path::S3Path::Bucket { bucket } | s3s::path::S3Path::Object { bucket, .. }
+                    if tables::repository(bucket).is_some()
+            )
+        {
+            return Err(s3_error!(NoSuchBucket));
+        }
         let Some(credentials) = cx.credentials() else {
             return Err(s3_error!(
                 AccessDenied,

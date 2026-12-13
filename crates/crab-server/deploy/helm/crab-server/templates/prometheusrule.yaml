@@ -9,6 +9,9 @@
 {{- end }}
 {{- $namespace := .Release.Namespace }}
 {{- $podPattern := printf "%s-.+" (include "crab-server.fullname" .) }}
+{{- $billingSelector := printf "namespace=%q,crab_release=%q" $namespace .Release.Name }}
+{{- $billingFresh := printf "(time() - crab_server_billing_sample_timestamp_seconds{%s} < 120)" $billingSelector }}
+{{- $billingEnabled := printf "max by (namespace) (crab_server_billing_enabled{%s})" $billingSelector }}
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -96,6 +99,64 @@ spec:
           annotations:
             summary: Crab HTTP server error rate is elevated
             description: More than five percent of at least twenty requests returned 5xx responses over ten minutes.
+            {{- with .Values.metrics.prometheusRule.runbookUrl }}
+            runbook_url: {{ . | quote }}
+            {{- end }}
+    - name: crab-server.billing
+      rules:
+      {{- $ages := list
+          (dict "alert" "CrabBillingDeliveryCoverageLate" "metric" "delivery_coverage_age_seconds" "threshold" 86400 "hold" "30m" "severity" "warning" "summary" "Crab billing delivery coverage is late" "description" "A completed service month has lacked verified delivery evidence for more than 24 hours.")
+          (dict "alert" "CrabBillingRetentionCoverageLate" "metric" "retention_coverage_age_seconds" "threshold" 86400 "hold" "30m" "severity" "warning" "summary" "Crab billing retention coverage is late" "description" "A completed service month has lacked verified retained-storage evidence for more than 24 hours.")
+          (dict "alert" "CrabBillingDeliveryStalled" "metric" "stalled_delivery_age_seconds" "threshold" 0 "hold" "5m" "severity" "warning" "summary" "A billable Crab download has stalled" "description" "A billable transfer has missed the checkpoint deadline. Check incomplete delivery evidence before closing its month.")
+          (dict "alert" "CrabBillingWebhookBacklog" "metric" "pending_webhook_age_seconds" "threshold" 900 "hold" "5m" "severity" "warning" "summary" "Crab billing has a Stripe webhook backlog" "description" "A pending Stripe webhook has been in the billing ledger for more than 15 minutes.")
+          (dict "alert" "CrabBillingInvoiceOperationUnresolved" "metric" "unresolved_invoice_age_seconds" "threshold" 3600 "hold" "5m" "severity" "critical" "summary" "A Crab Stripe invoice operation is unresolved" "description" "A period has been awaiting an issued Stripe invoice for more than an hour since its first Stripe mutation.") }}
+      {{- range $ages }}
+        - alert: {{ .alert }}
+          expr: max by (namespace) (crab_server_billing_{{ .metric }}{ {{- $billingSelector -}} } and {{ $billingFresh }}) > {{ .threshold }}
+          for: {{ .hold }}
+          labels:
+            severity: {{ .severity }}
+            release: {{ $.Release.Name | quote }}
+          annotations:
+            summary: {{ .summary | quote }}
+            description: {{ .description | quote }}
+            {{- with $.Values.metrics.prometheusRule.runbookUrl }}
+            runbook_url: {{ . | quote }}
+            {{- end }}
+      {{- end }}
+        - alert: CrabBillingInvoiceMismatch
+          expr: sum by (namespace) (increase(crab_server_billing_invoice_mismatches_total{ {{- $billingSelector -}} }[15m])) > 0
+          for: 2m
+          labels:
+            severity: critical
+            release: {{ .Release.Name | quote }}
+          annotations:
+            summary: Stripe invoice or adjustment evidence conflicts with the Crab ledger
+            description: Invoice reconciliation detected a mismatch. Inspect the billing worker logs and compare the original Stripe invoice with the sealed period.
+            {{- with .Values.metrics.prometheusRule.runbookUrl }}
+            runbook_url: {{ . | quote }}
+            {{- end }}
+        - alert: CrabBillingStorageCaptureFailing
+          expr: sum by (namespace, source) (increase(crab_server_billing_storage_capture_failures_total{ {{- $billingSelector -}} }[15m])) > 3
+          for: 5m
+          labels:
+            severity: warning
+            release: {{ .Release.Name | quote }}
+          annotations:
+            summary: Crab billing storage capture is repeatedly failing
+            description: Inspect the capture worker logs for source, repository, and placement evidence.
+            {{- with .Values.metrics.prometheusRule.runbookUrl }}
+            runbook_url: {{ . | quote }}
+            {{- end }}
+        - alert: CrabBillingLedgerSampleExpired
+          expr: (time() - (max by (namespace) (crab_server_billing_sample_timestamp_seconds{ {{- $billingSelector -}} }) or (0 * {{ $billingEnabled }})) > 120) and {{ $billingEnabled }} > 0
+          for: 5m
+          labels:
+            severity: critical
+            release: {{ .Release.Name | quote }}
+          annotations:
+            summary: Crab billing ledger samples are stale
+            description: No billing worker in this release has sampled the ledger within two minutes. Check PostgreSQL connectivity and query health.
             {{- with .Values.metrics.prometheusRule.runbookUrl }}
             runbook_url: {{ . | quote }}
             {{- end }}

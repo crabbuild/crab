@@ -39,6 +39,8 @@ pub(crate) enum Error {
     SessionRequired,
     #[error("Repository permissions are temporarily unavailable")]
     Membership(#[source] Box<crate::catalog::CatalogError>),
+    #[error("Managed repository access was rejected")]
+    RepositoryBilling(#[source] Box<crate::billing::Error>),
     #[error("Account authority is temporarily unavailable")]
     IdentityAuthority(#[source] Box<crate::auth::AuthError>),
     #[error("Provisioning is temporarily unavailable")]
@@ -317,6 +319,9 @@ pub(crate) fn repository_cell(
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
+        if let Self::RepositoryBilling(error) = self {
+            return crate::billing::http::repository_rejection(*error);
+        }
         if matches!(self, Self::Cell(crate::cells::Error::AttachmentUnavailable)) {
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -1284,6 +1289,7 @@ pub(crate) async fn membership(
             // A local credential must not bypass catalog removal on a stale peer.
             if snapshot.ownership_epoch != repo.ownership_epoch
                 || snapshot.forked_from != repo.forked_from
+                || !current_billing_origin(server, repo, &snapshot)
             {
                 return Err(Error::NotFound);
             }
@@ -1293,6 +1299,7 @@ pub(crate) async fn membership(
         } else {
             false
         };
+        managed_repository_read(server, repo).await?;
         return Ok(Membership {
             members: Vec::new(),
             groups: Vec::new(),
@@ -1337,7 +1344,18 @@ pub(crate) async fn catalog_membership(
     {
         return Err(Error::NotFound);
     }
+    managed_repository_read(server, repo).await?;
     Ok(current)
+}
+
+async fn managed_repository_read(server: &Server, repo: &Repository) -> Result<()> {
+    if let (Some(billing), Some(organization)) = (&server.billing, repo.owning_organization()) {
+        billing
+            .require_repository_access(organization, false)
+            .await
+            .map_err(|error| Error::RepositoryBilling(Box::new(error)))?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn membership_snapshot(
@@ -1353,10 +1371,30 @@ pub(crate) async fn membership_snapshot(
         || organization != repo.organization
         || snapshot.ownership_epoch != repo.ownership_epoch
         || snapshot.forked_from != repo.forked_from
+        || !current_billing_origin(server, repo, &snapshot)
     {
         return Err(Error::NotFound);
     }
     membership_for_config(server, principal, &repo.config, snapshot).await
+}
+
+fn current_billing_origin(
+    server: &Server,
+    repo: &Repository,
+    snapshot: &crate::catalog::MembershipSnapshot,
+) -> bool {
+    if server.billing.is_none() || repo.owning_organization().is_none() {
+        return true;
+    }
+    // Meter and authorize the physical copy described by the same catalog
+    // authority. An unchanged name and ownership epoch can outlive a move.
+    server.catalog().is_some_and(|catalog| {
+        repo.matches_catalog_origin(
+            catalog.root(),
+            snapshot.placement_generation,
+            &snapshot.storage_prefix,
+        )
+    })
 }
 
 pub(crate) async fn require_related_read(

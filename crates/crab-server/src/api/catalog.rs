@@ -356,6 +356,20 @@ pub(crate) async fn visible_matching(
     }
     let organization_grants =
         crate::repository::access::organization_grants(server, principal, organizations).await?;
+    let expired = if let Some(billing) = &server.billing {
+        let mut organizations: Vec<_> = selected
+            .iter()
+            .filter_map(|repository| repository.owning_organization())
+            .collect();
+        organizations.sort_unstable();
+        organizations.dedup();
+        billing
+            .expired_organizations(&organizations)
+            .await
+            .map_err(|error| app::Error::RepositoryBilling(Box::new(error)))?
+    } else {
+        Default::default()
+    };
     let mut visible = Vec::new();
     for repository in selected {
         let record = grants
@@ -422,6 +436,12 @@ pub(crate) async fn visible_matching(
             principal.clone()
         };
         if !current.can_read(repository.id) || (team.is_some() && team_access.is_none()) {
+            continue;
+        }
+        if repository
+            .owning_organization()
+            .is_some_and(|id| expired.contains(&id))
+        {
             continue;
         }
         let organization = repository
@@ -658,6 +678,13 @@ async fn create_organization(
         let cells = worker.cells().ok_or(app::Error::CellUnavailable)?;
         let address = Address::Organization(organization);
         let owner = organization_owner_name(&worker, organization, actor).await?;
+        if let Some(billing) = &worker.billing {
+            ensure_can_create(&worker, organization, actor).await?;
+            billing
+                .require_writable(organization)
+                .await
+                .map_err(|error| app::Error::RepositoryBilling(Box::new(error)))?;
+        }
         // Resume the original policy ticket before authorizing again. The
         // ticket fixes the branch and creator grant across owner handoffs.
         if hub

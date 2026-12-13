@@ -104,6 +104,15 @@ client_secret_file = "/run/secrets/crab/oidc-client-secret"
 scim_token_file = "/run/secrets/crab/scim-token"
 {{- end }}
 state_key_file = "/run/secrets/crab/state-key"
+{{- with .Values.billing.stripeAccount }}
+
+[billing]
+database_url_file = "/run/secrets/crab-billing/database-url"
+stripe_key_file = "/run/secrets/crab-billing/stripe-key"
+stripe_webhook_secret_file = "/run/secrets/crab-billing/webhook-secret"
+stripe_account = {{ . | toJson }}
+public_url = {{ $.Values.config.auth.publicUrl | toJson }}
+{{- end }}
 {{- end }}
 
 {{- define "crab-server.validateNetworkPeers" -}}

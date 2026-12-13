@@ -493,6 +493,7 @@ async fn checkpoint_bounds_ref_frontier_and_next_push_starts_fresh() {
         CancellationToken::new(),
         crate::repository::maintenance::Pass::BackgroundMaintenance,
         None,
+        None,
     )
     .await
     .unwrap();

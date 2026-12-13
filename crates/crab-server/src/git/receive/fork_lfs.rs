@@ -42,6 +42,8 @@ pub(super) async fn copy(
     if objects.is_empty() {
         return Ok(());
     }
+    let _source_admission =
+        crate::git::lfs::LfsGcAdmission::acquire(server, source, cancel).await?;
     let upstream = LfsObjectStore::new(source.store.clone(), &source.config.prefix);
     let fork = LfsObjectStore::new(destination.store.clone(), &destination.config.prefix);
     for (oid, (blob, size)) in objects {
@@ -57,6 +59,14 @@ pub(super) async fn copy(
         }
         if destination.forked_from == Some(source.id) && principal.import_grant().is_none() {
             app::require_related_read(server, principal, destination, source).await?;
+        }
+        if let Some(billing) = &server.billing
+            && destination.owning_organization().is_some()
+        {
+            billing
+                .protect_lfs_uploads(destination, &[(oid, size)])
+                .await
+                .map_err(|error| app::Error::RepositoryBilling(Box::new(error)))?;
         }
         // Use the same verified stream and SHA-256 publisher as native
         // transfers. An already verified destination skips the source read.

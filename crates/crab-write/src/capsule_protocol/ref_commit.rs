@@ -6,7 +6,7 @@ use crab_storage::{ETag, Store, StoreLayout};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 
 const CONCURRENCY: usize = 32;
-type WrittenHead = (RefHeadSnapshot, CapsuleRefHead, ETag);
+pub(super) type WrittenHead = (RefHeadSnapshot, CapsuleRefHead, ETag);
 
 pub(super) async fn write_heads(
     router: &StoreLayout<Store>,

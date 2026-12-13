@@ -303,6 +303,7 @@ pub(crate) async fn upload_pack_read(
                 .await?
         }
     };
+    let classify_billing_payload = server.billing.is_some() && scope.is_none();
     let scoped_refs = if let Some((name, target)) = scope {
         let reference = repository
             .refs()
@@ -488,11 +489,18 @@ pub(crate) async fn upload_pack_read(
                     stream.next().await.map(|chunk| (chunk, (stream, guard)))
                 },
             );
-            Ok((
+            let mut response = (
                 [("content-type", "application/x-git-upload-pack-result")],
                 Body::from_stream(stream),
             )
-                .into_response())
+                .into_response();
+            if classify_billing_payload {
+                response.headers_mut().insert(
+                    crate::billing::delivery::GIT_PACK_RESPONSE,
+                    axum::http::HeaderValue::from_static("1"),
+                );
+            }
+            Ok(response)
         }
         _ => Err(GitError::Request("Unsupported Git protocol-v2 command")),
     }

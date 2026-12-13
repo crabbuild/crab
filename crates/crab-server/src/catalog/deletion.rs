@@ -52,6 +52,7 @@ pub(crate) struct Delete {
     pub expected_version: u32,
     pub actor: MembershipActor,
     pub now: u64,
+    pub capture_lifecycle: bool,
 }
 
 pub(crate) struct Restore {
@@ -60,6 +61,7 @@ pub(crate) struct Restore {
     pub operation: Uuid,
     pub actor: MembershipActor,
     pub now: u64,
+    pub capture_lifecycle: bool,
 }
 
 impl CatalogDocument {
@@ -234,11 +236,14 @@ impl CatalogDocument {
         previous: String,
         action: audit::Action,
         now: u64,
+        mut lifecycle: Vec<audit::RepositoryEpoch>,
     ) -> Result<(), CatalogError> {
         self.version = self.version.checked_add(1).ok_or(CatalogError::Conflict)?;
+        lifecycle.sort_unstable_by_key(|entry| entry.0);
         self.queue_membership_audit(MembershipAuditEvent {
             id: Uuid::now_v7(),
             outside_grants: None,
+            lifecycle,
             repository_id: Some(record.id),
             actor,
             previous_members_digest: previous,
@@ -290,12 +295,22 @@ impl CatalogStore {
                 record.id == input.repository || record.forked_from == Some(input.repository)
             });
         document.repositories = retained;
+        let mut lifecycle = Vec::new();
         for mut repository in removed {
             if repository.application != RepositoryApplicationState::CellReady {
                 return Err(CatalogError::Conflict);
             }
             if let Some(access) = &mut repository.organization {
                 access.teams.clear();
+            }
+            if input.capture_lifecycle
+                && repository.organization_id() == Some(input.organization)
+                && repository.personal_namespace().is_none()
+            {
+                lifecycle.push(audit::RepositoryEpoch(
+                    repository.id,
+                    repository.ownership_epoch,
+                ));
             }
             repository.retire_address(input.operation)?;
             document.deleted_repositories.push(DeletedRepository {
@@ -318,6 +333,7 @@ impl CatalogStore {
             previous,
             audit::Action::Deleted,
             input.now,
+            lifecycle,
         )?;
         document.validate(&self.root)?;
         if !self.write_document(&document, etag).await? {
@@ -365,6 +381,7 @@ impl CatalogStore {
                     entry.root == input.repository && entry.operation == input.operation
                 });
         document.deleted_repositories = retired;
+        let mut lifecycle = Vec::new();
         for entry in restored {
             let record = entry.repository;
             if !names.insert((
@@ -375,6 +392,12 @@ impl CatalogStore {
                 return Err(CatalogError::NameUnavailable);
             }
             document.release_alias(&record.owner, &record.name);
+            if input.capture_lifecycle
+                && record.organization_id() == Some(input.organization)
+                && record.personal_namespace().is_none()
+            {
+                lifecycle.push(audit::RepositoryEpoch(record.id, record.ownership_epoch));
+            }
             document.repositories.push(record);
         }
         document.normalize();
@@ -389,6 +412,7 @@ impl CatalogStore {
             digest,
             audit::Action::Restored,
             input.now,
+            lifecycle,
         )?;
         document.validate(&self.root)?;
         if !self.write_document(&document, etag).await? {

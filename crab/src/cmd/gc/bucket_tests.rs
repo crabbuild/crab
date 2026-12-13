@@ -1551,7 +1551,6 @@ async fn repository_gc_retains_reader_metadata_until_release_then_reclaims_aged_
     let collect = || {
         super::super::sweep_capsule_objects(
             &args,
-            &fixture.store,
             &fixture.layout,
             fixture.current.record().root(),
             current.capsule_run_pointers(),
@@ -1618,7 +1617,6 @@ async fn missing_reader_capture_aborts_both_gc_marks_before_deleting_orphans() {
     let snapshot = current.git_snapshot().unwrap();
     let result = super::super::sweep_capsule_objects(
         &super::super::GcArgs::default(),
-        &fixture.store,
         &fixture.layout,
         fixture.current.record().root(),
         current.capsule_run_pointers(),

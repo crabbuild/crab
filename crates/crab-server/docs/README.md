@@ -33,5 +33,6 @@ limitations. Only native Cellar application storage is supported.
 | Report continuous integration (CI) results | [Commit statuses and required checks](checks.md) |
 | Use the GitHub CLI or GitHub API clients | [GitHub API and the GitHub CLI](github-api.md) |
 | Manage organizations, teams, and owners | [Organization authority foundation](organizations.md) |
+| Configure and verify test billing | [Stripe test billing](billing.md) |
 | Inspect limits and failure behavior | [Resource and lifecycle limits](limits.md) |
 | Run verification or assess release readiness | [Verification and completion status](status.md) |

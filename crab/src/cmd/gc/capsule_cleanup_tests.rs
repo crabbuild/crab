@@ -183,7 +183,6 @@ async fn captured_catalog_pages_survive_checkpoint_replacement_and_gc() {
     let snapshot = current.git_snapshot().unwrap();
     let outcome = sweep_capsule_objects(
         &GcArgs::default(),
-        &store,
         &layout,
         root.record().root(),
         current.capsule_run_pointers(),
@@ -426,7 +425,6 @@ async fn capsule_gc_does_not_report_revalidated_retained_objects_as_deleted() {
                 force,
                 ..GcArgs::default()
             },
-            &store,
             &layout,
             &root,
             &[],
@@ -671,7 +669,6 @@ async fn planned_receipt_survives_checkpoint_and_aged_gc_after_ref_advances() {
     let snapshot = view.git_snapshot().unwrap();
     let outcome = sweep_capsule_objects(
         &GcArgs::default(),
-        &store,
         &layout,
         root.record().root(),
         view.capsule_run_pointers(),

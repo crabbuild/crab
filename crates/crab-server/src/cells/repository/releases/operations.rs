@@ -310,6 +310,9 @@ impl Mutation for DeleteRelease {
         ] })?;
         advance_revision(context)?;
         webhooks::release(context, &release, webhooks::ReleaseAction::Deleted)?;
+        for asset in &release.assets {
+            asset.record_retention(context, release.number, false)?;
+        }
         Ok(MutationResult::Success(DeleteReleaseOutcome::Deleted))
     }
 }

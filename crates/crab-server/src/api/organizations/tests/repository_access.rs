@@ -469,6 +469,7 @@ async fn bulk_outside_removal_revokes_all_selected_sources_and_survives_restore(
                 operation,
                 expected_version: record.name_version(),
                 now,
+                capture_lifecycle: false,
             },
         )
         .await
@@ -608,6 +609,7 @@ async fn bulk_outside_removal_revokes_all_selected_sources_and_survives_restore(
             operation,
             actor,
             now: now + 1,
+            capture_lifecycle: false,
         })
         .await
         .unwrap();

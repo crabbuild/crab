@@ -4,6 +4,7 @@ mod api;
 mod app;
 mod assets;
 mod auth;
+mod billing;
 pub mod catalog;
 mod cells;
 mod config;
@@ -30,6 +31,7 @@ mod transfer_admission;
 #[path = "../build/ui_assets.rs"]
 mod ui_build_tests;
 
+pub use billing::BillingConfig;
 pub use cells::directory::DirectoryState;
 pub use cells::organization::membership::OrganizationMembershipState;
 pub use cells::organization::teams::OrganizationTeamState;
@@ -67,6 +69,8 @@ pub async fn initialize_repository_cell(config: &Config, repository: uuid::Uuid)
 pub enum Error {
     #[error("invalid server configuration: {0}")]
     Config(&'static str),
+    #[error("managed billing initialization failed")]
+    Billing(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("identity initialization failed")]
     Identity {
         #[source]

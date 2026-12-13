@@ -389,7 +389,28 @@ jobs:
           }
           assert config["auth"]["issuer"] == "https://identity.example.com/realms/team"
           assert config["auth"]["public_url"] == "https://git.example.com"
+          assert "billing" not in config
           ' "${config_file}"
+
+          billing_resource="${RUNNER_TEMP}/crab-server-billing.yaml"
+          docker run --rm --volume "${PWD}:/src:ro" --workdir /src \
+            "${helm_image}" template billing "${chart}" "${profile_values[@]}" \
+            --set billing.existingSecret=billing-credentials \
+            --set billing.stripeAccount=acct_qualification > "${billing_resource}"
+          grep -F 'stripe_account = "acct_qualification"' "${billing_resource}"
+          grep -F 'secretName: "billing-credentials"' "${billing_resource}"
+          test "$(grep -Fc 'mountPath: /run/secrets/crab-billing' "${billing_resource}")" -eq 1
+          for key in database-url stripe-key webhook-secret; do
+            grep -F "path: ${key}" "${billing_resource}"
+            grep -F "= \"/run/secrets/crab-billing/${key}\"" "${billing_resource}"
+          done
+          if docker run --rm --volume "${PWD}:/src:ro" --workdir /src \
+            "${helm_image}" template billing "${chart}" "${profile_values[@]}" \
+            --set billing.stripeAccount=acct_qualification \
+            --set billing.existingSecret=crab-server-peer >/dev/null 2>&1; then
+            echo "billing reused the peer identity Secret" >&2
+            exit 1
+          fi
 
           monitor_resource="${RUNNER_TEMP}/crab-server-pod-monitor.yaml"
           docker run --rm --volume "${PWD}:/src:ro" --workdir /src \
@@ -408,12 +429,14 @@ jobs:
           grep -F 'name: crab-server-metrics' "${monitor_resource}"
           grep -F 'serverName: "crab-server-peer"' "${monitor_resource}"
           grep -F 'prometheus: platform' "${monitor_resource}"
+          grep -F 'targetLabel: crab_release' "${monitor_resource}"
+          grep -F 'replacement: "qualification"' "${monitor_resource}"
 
           rules_resource="${RUNNER_TEMP}/crab-server-prometheus-rule.yaml"
-          rules_file="${RUNNER_TEMP}/crab-server-rules.yaml"
+          rules_file="${RUNNER_TEMP}/billing.rules.yaml"
           docker run --rm --volume "${PWD}:/src:ro" --workdir /src \
-            "${helm_image}" template qualification "${chart}" \
-              --namespace crab "${profile_values[@]}" \
+            "${helm_image}" template billing "${chart}" \
+              --namespace billing-test "${profile_values[@]}" \
               --show-only templates/prometheusrule.yaml \
               --set metrics.podMonitor.enabled=true \
               --set metrics.podMonitor.existingSecret=crab-server-metrics \
@@ -425,6 +448,10 @@ jobs:
           docker run --rm --entrypoint /bin/promtool \
             --volume "${rules_file}:/rules/crab-server.yaml:ro" \
             "${prometheus_image}" check rules /rules/crab-server.yaml
+          docker run --rm --entrypoint /bin/promtool --workdir /rules \
+            --volume "${rules_file}:/rules/billing.rules.yaml:ro" \
+            --volume "${PWD}/${chart}/qualification/billing-alerts.test.yaml:/rules/billing-alerts.test.yaml:ro" \
+            "${prometheus_image}" test rules billing-alerts.test.yaml
 
           default_rendered="${RUNNER_TEMP}/crab-server-default.yaml"
           docker run --rm --volume "${PWD}:/src:ro" --workdir /src \

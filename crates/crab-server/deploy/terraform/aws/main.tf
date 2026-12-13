@@ -178,6 +178,13 @@ data "aws_iam_policy_document" "storage" {
     actions   = local.object_actions
     resources = ["${aws_s3_bucket.repositories.arn}/${var.root_prefix}/*"]
   }
+
+  statement {
+    sid       = "ReadCommittedRepositoryRootVersions"
+    effect    = "Allow"
+    actions   = ["s3:GetObjectVersion"]
+    resources = ["${aws_s3_bucket.repositories.arn}/${var.root_prefix}/*/v2/root"]
+  }
 }
 
 resource "aws_iam_role_policy" "storage" {

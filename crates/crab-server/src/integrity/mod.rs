@@ -10,12 +10,22 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::{repository::Repository, server::Server};
+use crate::{
+    billing::{delivery::Delivery, storage::NativeStorage},
+    repository::Repository,
+    server::Server,
+};
 
 pub(crate) const SCRUB_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const REPORT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const SCRUB_BUDGET: Duration = Duration::from_secs(12 * 60);
-const MAX_CONTROL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const MAX_CONTROL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const POINTER_SCAN_LIMITS: crab_git::walk::PointerScanLimits =
+    crab_git::walk::PointerScanLimits {
+        objects: 2_000_000,
+        lookups: 8_000_000,
+        allocation_bytes: 64 * 1024 * 1024,
+    };
 // Adoption and scrubbing must accept the same Git intake as native receive and
 // import. Metadata/frontier admission stays separate from complete-source proof.
 pub(crate) const MAX_DEPENDENCY_GIT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -356,7 +366,10 @@ async fn prove(
     layout: &StoreLayout<Store>,
     admission: Arc<Semaphore>,
     cancellation: &CancellationToken,
-) -> Result<(String, crab_read::capsule_protocol::CapsuleDependencyProof)> {
+) -> Result<(
+    NativeStorage,
+    crab_read::capsule_protocol::CapsuleDependencyProof,
+)> {
     let _permit = tokio::select! {
         biased;
         () = cancellation.cancelled() => return Err(Error::Cancelled),
@@ -379,11 +392,7 @@ async fn prove(
         &view,
         crab_read::capsule_protocol::CapsuleDependencyLimits {
             max_git_bytes: MAX_DEPENDENCY_GIT_BYTES,
-            pointer_scan: crab_git::walk::PointerScanLimits {
-                objects: 2_000_000,
-                lookups: 8_000_000,
-                allocation_bytes: 64 * 1024 * 1024,
-            },
+            pointer_scan: POINTER_SCAN_LIMITS,
         },
         cancellation,
     )
@@ -405,7 +414,35 @@ async fn prove(
     if activity.state_digest() != state_digest {
         return Err(Error::Superseded);
     }
-    Ok((state_digest, proof))
+    let mut seen = HashSet::new();
+    let sources = view
+        .layered_checkpoint()
+        .into_iter()
+        .flat_map(|checkpoint| checkpoint.sources())
+        .chain(view.capsule_run_sources());
+    let mut git_bytes = 0_u64;
+    for source in sources {
+        // Each source was authenticated by the dependency proof. Count only
+        // compressed pack ranges, excluding its indexes and control records.
+        let run = source.kind() == crab_metadata::capsule_protocol::PackSourceKind::CapsuleRun;
+        if seen.insert((run, source.object_hash())) {
+            git_bytes = git_bytes
+                .checked_add(
+                    source
+                        .compressed_bytes()
+                        .map_err(crab_read::ReadError::from)?,
+                )
+                .ok_or(Error::InvalidReport("native Git byte count overflowed"))?;
+        }
+    }
+    let sample = NativeStorage {
+        state_digest,
+        observed_at: time::OffsetDateTime::now_utc().unix_timestamp(),
+        git_bytes,
+        xet_bytes: proof.catalog_payload_bytes,
+        lfs_bytes: proof.reachable_lfs_bytes,
+    };
+    Ok((sample, proof))
 }
 
 async fn scrub_target(
@@ -413,7 +450,7 @@ async fn scrub_target(
     status: &Status,
     admission: Arc<Semaphore>,
     parent: &CancellationToken,
-) -> Result<()> {
+) -> Result<NativeStorage> {
     status.start();
     let cancellation = parent.child_token();
     let operation = prove(layout, admission, &cancellation);
@@ -433,20 +470,23 @@ async fn scrub_target(
         }
     };
     match &result {
-        Ok((state_digest, proof)) => status.complete(state_digest.clone(), *proof),
+        Ok((sample, proof)) => status.complete(sample.state_digest.clone(), *proof),
         Err(Error::Superseded) => status.finish(State::Superseded, None),
         Err(Error::Cancelled) => status.finish(State::Cancelled, None),
         Err(error) => status.finish(State::Failed, Some(error.to_string())),
     }
-    result.map(|_| ())
+    result.map(|(sample, _)| sample)
 }
 
+#[cfg(test)]
 pub(crate) async fn scrub(
     repository: &Repository,
     admission: Arc<Semaphore>,
     parent: &CancellationToken,
 ) -> Result<()> {
-    scrub_target(&repository.layout, &repository.integrity, admission, parent).await
+    scrub_target(&repository.layout, &repository.integrity, admission, parent)
+        .await
+        .map(|_| ())
 }
 
 async fn scrub_cycle(
@@ -459,14 +499,31 @@ async fn scrub_cycle(
             let server = Arc::clone(server);
             let cancellation = cancellation.clone();
             async move {
-                match scrub(
-                    &repository,
+                match scrub_target(
+                    &repository.layout,
+                    &repository.integrity,
                     Arc::clone(&server.maintenance_admission),
                     &cancellation,
                 )
                 .await
                 {
-                    Ok(()) | Err(Error::Cancelled | Error::Superseded) => {}
+                    Ok(sample) => {
+                        if let (Some(billing), Some(target)) =
+                            (&server.billing, Delivery::for_repository(&repository))
+                            && server.repositories.by_id(repository.id).is_some_and(|current| {
+                                Arc::ptr_eq(&current, &repository)
+                            })
+                        {
+                            if let Err(error) = billing.observe_native_storage(
+                                &target,
+                                repository.identity.placement_generation(),
+                                &sample,
+                            ).await {
+                                tracing::warn!(repository_id = %repository.id, %error, "Native storage observation deferred");
+                            }
+                        }
+                    }
+                    Err(Error::Cancelled | Error::Superseded) => {}
                     Err(error) => tracing::warn!(
                         repository_id = %repository.id,
                         %error,

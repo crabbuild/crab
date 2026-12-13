@@ -1,0 +1,135 @@
+rule_files:
+  - billing.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: billing faults fire once for a release with two replicas
+    input_series:
+      - series: 'crab_server_billing_sample_timestamp_seconds{namespace="billing-test",crab_release="billing",pod="billing-crab-server-a"}'
+        values: '0+60x35'
+      - series: 'crab_server_billing_sample_timestamp_seconds{namespace="billing-test",crab_release="billing",pod="billing-crab-server-b"}'
+        values: '0+60x35'
+      - series: 'crab_server_billing_delivery_coverage_age_seconds{namespace="billing-test",crab_release="billing",pod="billing-crab-server-a"}'
+        values: '90000+60x35'
+      - series: 'crab_server_billing_delivery_coverage_age_seconds{namespace="billing-test",crab_release="billing",pod="billing-crab-server-b"}'
+        values: '90000+60x35'
+      - series: 'crab_server_billing_retention_coverage_age_seconds{namespace="billing-test",crab_release="billing",pod="billing-crab-server-a"}'
+        values: '90000+60x35'
+      - series: 'crab_server_billing_stalled_delivery_age_seconds{namespace="billing-test",crab_release="billing",pod="billing-crab-server-a"}'
+        values: '1000+60x35'
+      - series: 'crab_server_billing_pending_webhook_age_seconds{namespace="billing-test",crab_release="billing",pod="billing-crab-server-a"}'
+        values: '1000+60x35'
+      - series: 'crab_server_billing_unresolved_invoice_age_seconds{namespace="billing-test",crab_release="billing",pod="billing-crab-server-a"}'
+        values: '4000+60x35'
+      - series: 'crab_server_billing_invoice_mismatches_total{namespace="billing-test",crab_release="billing",pod="billing-crab-server-a"}'
+        values: '0+1x35'
+      - series: 'crab_server_billing_storage_capture_failures_total{namespace="billing-test",crab_release="billing",pod="billing-crab-server-a",source="asset"}'
+        values: '0+1x35'
+    alert_rule_test:
+      - alertname: CrabBillingDeliveryCoverageLate
+        eval_time: 20m
+        exp_alerts: []
+      - alertname: CrabBillingDeliveryCoverageLate
+        eval_time: 35m
+        exp_alerts:
+          - exp_labels: &warning {namespace: billing-test, release: billing, severity: warning}
+            exp_annotations:
+              summary: Crab billing delivery coverage is late
+              description: A completed service month has lacked verified delivery evidence for more than 24 hours.
+      - alertname: CrabBillingRetentionCoverageLate
+        eval_time: 35m
+        exp_alerts:
+          - exp_labels: *warning
+            exp_annotations:
+              summary: Crab billing retention coverage is late
+              description: A completed service month has lacked verified retained-storage evidence for more than 24 hours.
+      - alertname: CrabBillingDeliveryStalled
+        eval_time: 10m
+        exp_alerts:
+          - exp_labels: *warning
+            exp_annotations:
+              summary: A billable Crab download has stalled
+              description: A billable transfer has missed the checkpoint deadline. Check incomplete delivery evidence before closing its month.
+      - alertname: CrabBillingWebhookBacklog
+        eval_time: 10m
+        exp_alerts:
+          - exp_labels: *warning
+            exp_annotations:
+              summary: Crab billing has a Stripe webhook backlog
+              description: A pending Stripe webhook has been in the billing ledger for more than 15 minutes.
+      - alertname: CrabBillingInvoiceOperationUnresolved
+        eval_time: 10m
+        exp_alerts:
+          - exp_labels: &critical {namespace: billing-test, release: billing, severity: critical}
+            exp_annotations:
+              summary: A Crab Stripe invoice operation is unresolved
+              description: A period has been awaiting an issued Stripe invoice for more than an hour since its first Stripe mutation.
+      - alertname: CrabBillingInvoiceMismatch
+        eval_time: 10m
+        exp_alerts:
+          - exp_labels: *critical
+            exp_annotations:
+              summary: Stripe invoice or adjustment evidence conflicts with the Crab ledger
+              description: Invoice reconciliation detected a mismatch. Inspect the billing worker logs and compare the original Stripe invoice with the sealed period.
+      - alertname: CrabBillingStorageCaptureFailing
+        eval_time: 10m
+        exp_alerts:
+          - exp_labels: {namespace: billing-test, release: billing, severity: warning, source: asset}
+            exp_annotations:
+              summary: Crab billing storage capture is repeatedly failing
+              description: Inspect the capture worker logs for source, repository, and placement evidence.
+  - name: one fresh replica suppresses stale samples and stale backlog
+    input_series:
+      - series: 'crab_server_billing_enabled{namespace="billing-test",crab_release="billing",pod="billing-crab-server-a"}'
+        values: '1+0x16'
+      - series: 'crab_server_billing_sample_timestamp_seconds{namespace="billing-test",crab_release="billing",pod="billing-crab-server-a"}'
+        values: '0+0x16'
+      - series: 'crab_server_billing_sample_timestamp_seconds{namespace="billing-test",crab_release="billing",pod="billing-crab-server-b"}'
+        values: '0+60x6 360+0x10'
+      - series: 'crab_server_billing_unresolved_invoice_age_seconds{namespace="billing-test",crab_release="billing",pod="billing-crab-server-a"}'
+        values: '4000+0x16'
+      - series: 'crab_server_billing_unresolved_invoice_age_seconds{namespace="billing-test",crab_release="billing",pod="billing-crab-server-b"}'
+        values: '0+0x16'
+    alert_rule_test:
+      - alertname: CrabBillingInvoiceOperationUnresolved
+        eval_time: 7m
+        exp_alerts: []
+      - alertname: CrabBillingLedgerSampleExpired
+        eval_time: 7m
+        exp_alerts: []
+      - alertname: CrabBillingLedgerSampleExpired
+        eval_time: 15m
+        exp_alerts:
+          - exp_labels: *critical
+            exp_annotations: &sample_expired
+              summary: Crab billing ledger samples are stale
+              description: No billing worker in this release has sampled the ledger within two minutes. Check PostgreSQL connectivity and query health.
+  - name: enabled billing with no sample series still alerts
+    input_series:
+      - series: 'crab_server_billing_enabled{namespace="billing-test",crab_release="billing",pod="billing-crab-server-a"}'
+        values: '1+0x10'
+    alert_rule_test:
+      - alertname: CrabBillingLedgerSampleExpired
+        eval_time: 10m
+        exp_alerts:
+          - exp_labels: *critical
+            exp_annotations: *sample_expired
+  - name: disabled billing does not alert on missing samples
+    input_series:
+      - series: 'crab_server_billing_enabled{namespace="billing-test",crab_release="billing",pod="billing-crab-server-a"}'
+        values: '0+0x10'
+      - series: 'crab_server_billing_sample_timestamp_seconds{namespace="billing-test",crab_release="billing",pod="billing-crab-server-a"}'
+        values: '0+0x10'
+    alert_rule_test:
+      - alertname: CrabBillingLedgerSampleExpired
+        eval_time: 10m
+        exp_alerts: []
+  - name: other releases with overlapping pod prefixes do not page this release
+    input_series:
+      - series: 'crab_server_billing_sample_timestamp_seconds{namespace="billing-test",crab_release="billing-crab-server-canary",pod="billing-crab-server-canary-a"}'
+        values: '0+60x10'
+      - series: 'crab_server_billing_pending_webhook_age_seconds{namespace="billing-test",crab_release="billing-crab-server-canary",pod="billing-crab-server-canary-a"}'
+        values: '1800+60x10'
+    alert_rule_test:
+      - alertname: CrabBillingWebhookBacklog
+        eval_time: 10m
+        exp_alerts: []

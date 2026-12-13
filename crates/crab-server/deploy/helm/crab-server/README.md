@@ -603,7 +603,9 @@ management Service is created.
 Clusters with the Prometheus Operator can install Crab's optional
 `PrometheusRule`. Its metadata labels must match the Prometheus
 `ruleSelector`. The scrape configuration must retain the standard `namespace`
-and `pod` target labels used to isolate one Helm release:
+and `pod` target labels. Retain the `crab_release` label set by the
+`PodMonitor` so that billing alerts stay scoped to one release even when
+pod names share a prefix.
 
 ```yaml
 metrics:
@@ -636,6 +638,37 @@ resource must already exist. The chart rejects rules without metrics discovery
 or an explicit private scraper source. Route the included `critical` and
 `warning` severities through Alertmanager, then tune thresholds only from
 recorded workload evidence.
+
+The same rule bundle includes the [managed billing alerts](../../../docs/billing.md#monitor-the-billing-ledger).
+To test alert evaluation, render this chart with the example team values in
+the `billing-test` namespace under release name `billing`. Enable the
+`PodMonitor` and `PrometheusRule` as above and leave `runbookUrl` empty.
+Save the rendered `PrometheusRule.spec` as `billing.rules.yaml` beside a
+copy of `qualification/billing-alerts.test.yaml` in your evidence directory.
+Run `promtool test rules billing-alerts.test.yaml` there.
+
+### Configure managed billing in Stripe test mode
+
+Use a dedicated PostgreSQL database, a Stripe test account, and a Secret in
+the Crab release namespace, as described in [the billing setup](../../../docs/billing.md).
+The Secret needs three keys, `database-url`, `stripe-key`, and `webhook-secret`.
+Configure these values when the chart renders `server.toml`:
+
+```yaml
+billing:
+  existingSecret: crab-billing-test
+  stripeAccount: acct_REPLACE_ME
+```
+
+The chart uses `config.auth.publicUrl` for Stripe returns and mounts the
+credential files read-only in the server container at `/run/secrets/crab-billing`.
+With `config.existingConfigMap`, set `billing.existingSecret` and include the
+`[billing]` section, account, and mounted file paths in the supplied TOML.
+Use the public application URL for Stripe's `/api/billing/stripe/webhook`
+destination. Apply deployment approval only after qualifying the exact
+storage placement and enabled metering paths. After rotating the billing
+Secret, use the chart's `rolloutToken` to reload the PostgreSQL and Stripe
+clients in the server pods.
 
 ## Restrict network sources
 

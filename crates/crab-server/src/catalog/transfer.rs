@@ -52,6 +52,8 @@ pub(crate) struct Offer {
     pub version: u32,
     pub expires_at_ms: i64,
     pub state: State,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fenced_billing_event: Option<Uuid>,
 }
 
 pub(crate) struct Proposal {
@@ -64,11 +66,19 @@ pub(crate) struct Proposal {
     pub version: u32,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BillingTransfer {
+    pub(crate) event: Uuid,
+    pub(crate) epoch: u32,
+}
+
 pub(crate) enum Decision {
     Accept {
         actor: MembershipActor,
         display_name: String,
         property_seed: Option<Uuid>,
+        billing_event: Option<Uuid>,
     },
     Cancel,
     Decline,
@@ -230,6 +240,7 @@ impl CatalogStore {
             version: proposal.version,
             expires_at_ms: now_ms.saturating_add(LIFETIME_MS),
             state: State::Pending,
+            fenced_billing_event: None,
         };
         if !offer.valid() {
             return Err(CatalogError::Invalid(
@@ -249,6 +260,31 @@ impl CatalogStore {
         } else {
             Err(CatalogError::Conflict)
         }
+    }
+
+    // A timed-out acceptance can still commit at its original revision. A
+    // conditional write fences that decision without withdrawing the offer.
+    pub(crate) async fn fence_transfer(
+        &self,
+        revision: u64,
+        repository: Uuid,
+        event: Uuid,
+    ) -> Result<bool, CatalogError> {
+        let (mut document, etag) = self.load_for_mutation().await?;
+        if document.version != revision {
+            return Ok(false);
+        }
+        let offer = document
+            .repositories
+            .iter_mut()
+            .find(|record| record.id == repository)
+            .and_then(|record| record.transfer.as_mut())
+            .filter(|offer| offer.state == State::Pending)
+            .ok_or(CatalogError::Conflict)?;
+        offer.fenced_billing_event = Some(event);
+        document.advance_transfer()?;
+        document.validate(&self.root)?;
+        self.write_document(&document, etag).await
     }
 
     pub(crate) async fn decide_transfer(
@@ -284,12 +320,14 @@ impl CatalogStore {
             actor,
             display_name,
             property_seed,
+            billing_event,
         } = decision
         {
             document.allow_transfer(record)?;
             let outgoing =
                 super::audit::Scope::for_record(record, super::audit::Action::TransferredOut);
             let previous = record.membership_digest()?;
+            let outgoing_epoch = record.ownership_epoch;
             let offer = offer.clone();
             if let Recipient::Account { identity } = &offer.recipient
                 && identity != &actor
@@ -352,10 +390,27 @@ impl CatalogStore {
             let digest = new.membership_digest()?;
             let incoming =
                 super::audit::Scope::for_record(new, super::audit::Action::TransferredIn);
+            let lifecycle = if let Some(event) = billing_event {
+                if outgoing.is_none() || incoming.is_none() || event.is_nil() {
+                    return Err(CatalogError::Conflict);
+                }
+                new.billing_transfer = Some(BillingTransfer {
+                    event,
+                    epoch: new.ownership_epoch,
+                });
+                vec![
+                    super::audit::RepositoryEpoch(repository, outgoing_epoch),
+                    super::audit::RepositoryEpoch(repository, new.ownership_epoch),
+                ]
+            } else {
+                new.billing_transfer = None;
+                Vec::new()
+            };
             document.advance_transfer()?;
             document.queue_membership_audit(MembershipAuditEvent {
-                id: Uuid::now_v7(),
+                id: billing_event.unwrap_or_else(Uuid::now_v7),
                 outside_grants: None,
+                lifecycle,
                 repository_id: Some(repository),
                 actor,
                 previous_members_digest: previous,

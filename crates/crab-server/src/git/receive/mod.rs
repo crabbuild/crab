@@ -761,16 +761,13 @@ pub(crate) async fn receive(
     let worker = async move {
         let permit = permit;
         let work = async {
+            let mut reserved = if internal_import {
+                IMPORT_RECEIVE_INITIAL_RESERVATION
+            } else {
+                INITIAL_RECEIVE_RESERVATION
+            };
             let directory = worker_server
-                .local_staging
-                .create(
-                    if internal_import {
-                        IMPORT_RECEIVE_INITIAL_RESERVATION
-                    } else {
-                        INITIAL_RECEIVE_RESERVATION
-                    },
-                    &worker_cancel,
-                )
+                .stage_upload(&entry, reserved, &worker_cancel)
                 .await?;
             let path = directory.path().join("receive");
             let mut file = tokio::fs::File::create(&path).await?;
@@ -778,11 +775,6 @@ pub(crate) async fn receive(
             let mut body_hasher = blake3::Hasher::new_derive_key("crab http receive body v1");
             let started = Instant::now();
             let mut size = 0_u64;
-            let mut reserved = if internal_import {
-                IMPORT_RECEIVE_INITIAL_RESERVATION
-            } else {
-                INITIAL_RECEIVE_RESERVATION
-            };
             loop {
                 let chunk = tokio::select! {
                     () = worker_cancel.cancelled() => return Err(ReceiveError::Cancelled),
@@ -800,14 +792,14 @@ pub(crate) async fn receive(
                     reserved = size
                         .saturating_add(crate::local_disk::RESERVATION_GROWTH)
                         .min(MAX_BODY);
-                    worker_server.local_staging.resize(&directory, reserved)?;
+                    worker_server.resize_upload(&directory, reserved).await?;
                 }
                 body_hasher.update(&chunk);
                 file.write_all(&chunk).await?;
             }
             file.flush().await?;
             drop(file);
-            worker_server.local_staging.resize(&directory, size)?;
+            worker_server.resize_upload(&directory, size).await?;
             tracing::info!(
                 phase = "body",
                 bytes = size,

@@ -369,3 +369,36 @@ export type TeamIdentityGroupRequest = { request_id: string, version: number, ch
 
 // prettier-ignore
 export type TeamIdentityGroupOutcome = { "state": "applied" } | { "state": "no_effect" };
+
+// prettier-ignore
+export type BillingStatus = "disabled" | "available" | "setup_pending" | "metering_pending" | "active" | "export" | "canceled";
+
+// prettier-ignore
+export type BillingPlan = { team_cents: number, storage_cents_per_gib_month: number, download_cents_per_gib: number, included_storage_gib_months: number, included_download_gib: number, export_days: number, };
+
+// prettier-ignore
+export type BillingCurrentUsage = { period_start: number, period_end: number, observed_through: number, download_observed_at: number | null, download_gib: string | null, remaining_download_gib: string | null, storage_gib_months: string | null, remaining_storage_gib_months: string | null, estimate_cents: number | null, };
+
+// prettier-ignore
+export type BillingUsage = { period_start: number, period_end: number, measured_through: number, storage_gib_months: string, download_gib: string, estimate_cents: number, };
+
+// prettier-ignore
+export type BillingInvoice = { period_start: number, period_end: number, status: string, total_cents: number, credited_cents: number, standalone_refund_cents: number, dispute_status: string | null, disputed_cents: number | null, next_payment_at: number | null, payment_issue: string | null, };
+
+// prettier-ignore
+export type BillingCloseStatus = "verifying_usage" | "usage_review" | "awaiting_invoice" | "reconciling_invoice";
+
+// prettier-ignore
+export type BillingPendingPeriod = { period_start: number, period_end: number, status: BillingCloseStatus, };
+
+// prettier-ignore
+export type BillingOverview = { status: BillingStatus, plan: BillingPlan | null, usage: BillingUsage | null, invoices: Array<BillingInvoice>, can_manage_payment: boolean, can_set_up: boolean, collection_paused: boolean, pending_period: BillingPendingPeriod | null, cancellation_at: number | null, export_ends_at: number | null, accepted_plan_revision: number | null, activated_at: number | null, current_usage: BillingCurrentUsage | null, export_download_gib: string | null, };
+
+// prettier-ignore
+export type BillingRepositoryUsage = { repository: string, name: string | null, downloaded_gib: string | null, export_download_gib: string | null, native_git_gib: string | null, native_xet_gib: string | null, native_lfs_gib: string | null, storage_observed_at: number | null, };
+
+// prettier-ignore
+export type BillingRepositoryUsagePage = { period_start: number, period_end: number, items: Array<BillingRepositoryUsage>, next: string | null, };
+
+// prettier-ignore
+export type BillingInvoicePage = { items: Array<BillingInvoice>, next: string | null, };

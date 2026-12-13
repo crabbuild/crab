@@ -232,9 +232,7 @@ impl ImportAccount {
             source,
             organization,
             visibility,
-            external: self
-                .organization
-                .is_some_and(|owner| Some(owner.id) != organization),
+            destination: self.organization.map(|owner| owner.id),
             principal: self.principal.clone(),
         });
         access.current(server).await?;
@@ -275,7 +273,7 @@ pub(super) struct ForkSource {
     pub(super) source: Uuid,
     pub(super) organization: Option<Uuid>,
     pub(super) visibility: Visibility,
-    external: bool,
+    destination: Option<Uuid>,
     principal: Principal,
 }
 
@@ -311,6 +309,11 @@ impl ForkSource {
         let membership = app::catalog_membership(server, &principal, &repository)
             .await
             .map_err(ImportError::organization)?;
+        if server.billing.is_some() && self.organization != self.destination {
+            return Err(ImportError::Invalid(
+                "Managed repositories cannot fork across billing accounts",
+            ));
+        }
         if self.visibility.is_public() {
             return Ok((repository, membership.principal));
         }
@@ -318,7 +321,11 @@ impl ForkSource {
         if !policy.private_forks || !record.forking.allowed {
             return Err(ImportError::ForkingDisabled);
         }
-        if self.external && !policy.external_forks {
+        if self
+            .destination
+            .is_some_and(|id| Some(id) != self.organization)
+            && !policy.external_forks
+        {
             return Err(ImportError::ExternalForkingDisabled);
         }
         Ok((repository, membership.principal))
@@ -424,7 +431,18 @@ impl OrganizationDestination {
     }
 
     pub(super) async fn check(self, server: &Server) -> Result<bool, ImportError> {
-        Ok(self.grant(server, false).await?.owner)
+        let grant = self.grant(server, false).await?;
+        self.require_writable(server).await?;
+        Ok(grant.owner)
+    }
+
+    async fn require_writable(self, server: &Server) -> Result<(), ImportError> {
+        if let Some(billing) = &server.billing {
+            billing.require_writable(self.id).await.map_err(|error| {
+                ImportError::organization(app::Error::RepositoryBilling(Box::new(error)))
+            })?;
+        }
+        Ok(())
     }
 
     pub(super) async fn policy_grant(
@@ -482,6 +500,7 @@ impl OrganizationDestination {
         snapshot: &Snapshot,
         expected_policy: u64,
     ) -> Result<(), ImportError> {
+        self.require_writable(server).await?;
         let cells = server.cells().ok_or(ImportError::Unavailable)?;
         let submission = app::mutation_identity().map_err(ImportError::organization)?;
         let response = cells

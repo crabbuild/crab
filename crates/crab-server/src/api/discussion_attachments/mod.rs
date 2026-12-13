@@ -57,7 +57,7 @@ struct View {
     inline: bool,
 }
 
-fn object_path(repo: &Repository, id: Uuid) -> object_store::path::Path {
+pub(crate) fn object_path(repo: &Repository, id: Uuid) -> object_store::path::Path {
     repo.layout
         .repo_path(&format!("discussion-attachments/v1/{}/{id}", repo.id))
 }
@@ -91,9 +91,13 @@ pub(super) async fn copy_for_issue_transfer(
         }
         // Stage owns this private ID already. A lost storage reply must
         // recover against the same bytes without overwriting an occupied key.
+        let target = object_path(destination, id);
+        server
+            .reserve_asset_storage(destination, &target, upload.size)
+            .await?;
         destination
             .store
-            .put_if_absent_verified(&object_path(destination, id), bytes)
+            .put_if_absent_verified(&target, bytes)
             .await?;
         Ok(id)
     };
@@ -154,7 +158,7 @@ async fn upload(
     server.receives.spawn(async move {
         let _permit = permit;
         let work = async {
-            let staged = asset_transfer::stage(&worker, request, staging_bytes, &cancel)
+            let staged = asset_transfer::stage(&worker, &repo, request, staging_bytes, &cancel)
                 .await
                 .map_err(Error::AttachmentTransfer)?;
             asset_transfer::verify(&staged, input.size, &sha256)
@@ -181,9 +185,13 @@ async fn upload(
                 ReserveOutcome::Pending => {
                     // Replay of this UUID can only write the identical bytes.
                     // Expiry seals the native record before deleting this key.
+                    let path = object_path(&repo, upload.id);
+                    worker
+                        .reserve_asset_storage(&repo, &path, staged.size)
+                        .await?;
                     repo.store
                         .put_multipart_file_retry(
-                            &object_path(&repo, upload.id),
+                            &path,
                             &staged.path,
                             staged.size,
                             staged.hash,
@@ -336,6 +344,12 @@ async fn collect_repository(server: &Server, repo: &Repository) -> Result<()> {
                 tracing::warn!(repository_id = %repo.id, attachment_id = %id, %error, "attachment deletion will be retried");
                 continue;
             }
+        }
+        if let Some(billing) = &server.billing {
+            billing
+                .release_collected(repo, &[object_path(repo, id).to_string()])
+                .await
+                .map_err(|error| Error::RepositoryBilling(Box::new(error)))?;
         }
         app::command_output(
             cell.client

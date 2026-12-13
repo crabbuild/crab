@@ -15,6 +15,18 @@
     {{- fail "secrets.scimTokenKey must name a dedicated Secret key" }}
   {{- end }}
 {{- end }}
+{{- if .Values.config.existingConfigMap }}
+  {{- if .Values.billing.stripeAccount }}
+    {{- fail "set the Stripe account in the existing ConfigMap" }}
+  {{- end }}
+{{- else if ne (empty .Values.billing.existingSecret) (empty .Values.billing.stripeAccount) }}
+  {{- fail "billing.existingSecret and billing.stripeAccount are both required for managed billing" }}
+{{- end }}
+{{- with .Values.billing.existingSecret }}
+  {{- if has . (list $.Values.secrets.existingSecret $.Values.cells.existingSecret $.Values.metrics.podMonitor.existingSecret) }}
+    {{- fail "billing.existingSecret must name a dedicated Secret" }}
+  {{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -153,6 +165,11 @@ spec:
             - name: secrets
               mountPath: /run/secrets/crab
               readOnly: true
+            {{- if .Values.billing.existingSecret }}
+            - name: billing-secrets
+              mountPath: /run/secrets/crab-billing
+              readOnly: true
+            {{- end }}
             - name: scratch
               mountPath: /var/lib/crab
       topologySpreadConstraints:
@@ -205,6 +222,17 @@ spec:
                     - key: {{ .Values.secrets.stateKeyKey }}
                       path: state-key
               {{- include "crab-server.peerSecretProjection" . | nindent 14 }}
+        {{- with .Values.billing.existingSecret }}
+        - name: billing-secrets
+          secret:
+            secretName: {{ . | quote }}
+            defaultMode: 0400
+            items:
+              {{- range list "database-url" "stripe-key" "webhook-secret" }}
+              - key: {{ . }}
+                path: {{ . }}
+              {{- end }}
+        {{- end }}
         - name: scratch
           emptyDir:
             sizeLimit: {{ .Values.scratch.sizeBytes | int64 | quote }}

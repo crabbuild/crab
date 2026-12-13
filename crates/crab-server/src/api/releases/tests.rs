@@ -1,4 +1,4 @@
-use crate::tests::http::Harness;
+use crate::{cells::repository::asset_retention, tests::http::Harness};
 use axum::http::StatusCode;
 use axum::http::header;
 use serde_json::Value;
@@ -355,6 +355,22 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
         "attachment; filename=\"crab-linux.tar.gz\""
     );
     assert_eq!(&download.bytes().await.unwrap()[..], b"release asset bytes");
+    let routed = crate::app::repository_cell(&h.server, repo).unwrap();
+    let baseline = routed
+        .client
+        .query::<asset_retention::Baseline>(routed.target, None, None)
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let [reference] = baseline.references.as_slice() else {
+        panic!("expected the attached release asset in the baseline");
+    };
+    assert_eq!(
+        reference.sha256,
+        "b1fb5a929aa04a033823f4d88f3d5d046edb4cf775aaea7abff6970589c99f1a"
+    );
+    assert_eq!(reference.size, b"release asset bytes".len() as u64);
     let removed = h
         .http
         .delete(format!(
@@ -388,6 +404,71 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
         .await
         .unwrap();
     assert_eq!(missing_asset.status(), StatusCode::NOT_FOUND);
+    // Failed and replayed requests must leave the same two source transitions
+    // as one committed attachment and one committed deletion.
+    let outdated = asset_retention::Continuation {
+        head: baseline.head,
+        cursor: baseline.next.unwrap(),
+    };
+    assert!(
+        routed
+            .client
+            .query::<asset_retention::Baseline>(routed.target, None, Some(outdated))
+            .await
+            .unwrap()
+            .output
+            .is_none()
+    );
+    let fresh = routed
+        .client
+        .query::<asset_retention::Baseline>(routed.target, None, None)
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert!(fresh.references.is_empty());
+    let retained = routed
+        .client
+        .query::<asset_retention::List>(&routed.target, None, 0)
+        .await
+        .unwrap()
+        .output;
+    let asset_id = uuid::Uuid::parse_str("99999999-9999-4999-8999-999999999999").unwrap();
+    assert_eq!(retained.head, 2);
+    assert_eq!(
+        retained
+            .receipts
+            .iter()
+            .map(|receipt| &receipt.asset)
+            .collect::<Vec<_>>(),
+        [
+            &asset_retention::Asset::Release {
+                release: 1,
+                id: asset_id,
+                retained: true,
+            },
+            &asset_retention::Asset::Release {
+                release: 1,
+                id: asset_id,
+                retained: false,
+            }
+        ],
+    );
+    let first_receipt = &retained.receipts[0];
+    let second_page = routed
+        .client
+        .query::<asset_retention::List>(&routed.target, None, first_receipt.sequence)
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(second_page.anchor, Some(first_receipt.digest().unwrap()));
+    assert_eq!(second_page.receipts.len(), 1);
+    assert_eq!(second_page.receipts[0].previous, second_page.anchor);
+    assert_eq!(first_receipt.size, 19);
+    assert_eq!(
+        format!("sha256:{}", first_receipt.sha256),
+        asset["assets"][0]["digest"]
+    );
 
     crate::tests::git::success(
         source.path(),
@@ -989,9 +1070,39 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
         .await
         .unwrap();
     assert_eq!(wrong_release.status(), StatusCode::NOT_FOUND);
+    let attached = h.http
+        .post(format!(
+            "{}{RELEASES}/{slash_number}/assets?request_id={asset_id}&name=release.tar.gz&version=4&size=19&sha256={}",
+            h.origin, first_receipt.sha256,
+        ))
+        .header(header::COOKIE, &alice)
+        .header(header::ORIGIN, &h.origin)
+        .header("x-csrf-token", csrf)
+        .header("x-crab-repository-id", repo.id.to_string())
+        .header(header::CONTENT_TYPE, "application/gzip")
+        .body("release asset bytes")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(attached.status(), StatusCode::CREATED);
     assert_eq!(
-        delete_release(&h, &alice, csrf, slash_number, 4).await,
+        delete_release(&h, &alice, csrf, slash_number, 5).await,
         StatusCode::NO_CONTENT
+    );
+    let retired = routed
+        .client
+        .query::<asset_retention::List>(&routed.target, None, 2)
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(retired.head, 4);
+    assert_eq!(
+        retired.receipts.last().unwrap().asset,
+        asset_retention::Asset::Release {
+            release: slash_number,
+            id: asset_id,
+            retained: false,
+        },
     );
     assert_eq!(h.json(inbox, &bob).await, read_inbox);
     assert_eq!(

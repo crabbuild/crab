@@ -558,10 +558,10 @@ async fn import_source(
         .await?;
     let rules = ImportRules::load(server, &repository, organization, None).await?;
     native::publish(
+        server,
         job,
         &repository,
-        &staged,
-        &staging,
+        (&staged, &staging),
         &discovered,
         &rules,
         native::LfsSource {
@@ -643,9 +643,9 @@ pub(super) async fn finish_destination(
         .await
         .map_err(ImportError::Setup)?;
     job.verify().await?;
-    let mark_ready = |baseline| async move {
+    let mark_ready = |baseline, capture_import_cutover| async move {
         catalog
-            .publish_cell(id, baseline)
+            .publish_cell(id, baseline, capture_import_cutover)
             .await
             .map(|_| ())
             .map_err(ImportError::Catalog)
@@ -692,12 +692,22 @@ pub(super) async fn finish_destination(
                             .authorize_publication(server, id, snapshot, policy)
                             .await?;
                     }
+                    let capture_import_cutover = if let Some(billing) = &server.billing {
+                        billing
+                            .capture_import(server, catalog, id)
+                            .await
+                            .map_err(|error| {
+                                ImportError::Setup(crate::Error::Billing(Box::new(error)))
+                            })?
+                    } else {
+                        false
+                    };
                     // Publish the captured base permission while policy writers
                     // still wait on this lease.
                     if cancel.is_cancelled() {
                         return Err(ImportError::Cancelled);
                     }
-                    mark_ready(baseline).await
+                    mark_ready(baseline, capture_import_cutover).await
                 }
                 .await;
                 Ok(outcome)
@@ -706,7 +716,7 @@ pub(super) async fn finish_destination(
         .await;
         published.map_err(ImportError::organization)??;
     } else {
-        mark_ready(RepositoryBaseline::Organization).await?;
+        mark_ready(RepositoryBaseline::Organization, false).await?;
     }
     install_destination(server, catalog, id).await
 }

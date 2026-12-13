@@ -33,6 +33,7 @@ pub struct Config {
     pub s3_gateway: Option<PathBuf>,
     pub s3: Option<S3Config>,
     pub huggingface: Option<HuggingFaceConfig>,
+    pub billing: Option<crate::BillingConfig>,
 }
 
 /// Viewer origin for the CDN-fronted logical-file download service.
@@ -514,6 +515,13 @@ impl Config {
                 "public and management listeners must be different",
             ));
         }
+        if self.billing.is_some()
+            && (self.huggingface.is_some() || self.downloads.is_some() || self.s3_gateway.is_some())
+        {
+            return Err(Error::Config(
+                "Managed billing requires the Hugging Face, CDN download, and standalone S3 gateway listeners to be disabled",
+            ));
+        }
         if let Some(s3) = &self.s3 {
             validate_s3(s3, self)?;
         }
@@ -558,6 +566,11 @@ impl Config {
         }
         #[cfg(feature = "provider-cdn")]
         {
+            if self.billing.is_some() && !self.storage.cdn.is_empty() {
+                return Err(Error::Config(
+                    "Managed billing requires provider CDN routes to be disabled",
+                ));
+            }
             let selection = crate::storage_root::StorageRoot::selection(&self.storage)?;
             let parent = format!("{}/", selection.repo_prefix);
             let mut viewer_paths = HashSet::new();

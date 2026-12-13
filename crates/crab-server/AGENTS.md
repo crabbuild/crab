@@ -654,6 +654,68 @@ These are the cross-path rules. Read them before changing any owner above.
 ### Process, S3, Hugging Face, and GitHub
 
 - Repository operations and maintenance share long-lived runtime ownership. Preserve explicit shutdown/draining when changing listener lifecycle. Source: `crates/crab-server/src/server/mod.rs`.
+- `src/billing/` owns the managed test billing database, Stripe checkout,
+  and the owner-only billing APIs. HTTP responses, integrity snapshots, and
+  native asset commits provide shadow data. A billing period seals only from
+  matching certified retention and delivery records. Keep partial
+  measurements out of Stripe collection. Billing deployments exclude
+  unqualified data paths. See `crates/crab-server/docs/billing.md`.
+- `src/billing/collection.rs` owns Stripe invoice mutations and restore
+  reconciliation. Persist each mutation before dispatch. Recover a draft or
+  finalized invoice over private management during a collection hold after
+  checking its intent and lines against a sealed period. Preserve recovered
+  item IDs so a disappearing or replaced line holds collection.
+- `src/billing/observability.rs` samples the durable billing backlog for
+  private management metrics. Keep the sampler independent of close and
+  Stripe workers. Keep payer, repository, and payment identifiers out of labels.
+- `src/billing/history_retirement.rs` owns the private managed history job.
+  Hold the repository ownership lease while binding each root CAS. Complete
+  the job only after billing applies its fence-release receipt. Trim retired
+  capture records after replay under exclusive GC admission. The separate sweep
+  persists its fence before publication, observes provider grace and keeps
+  exclusive admission through admitted deletes and native fence release.
+  Mark claims before dispatch. Resolve interrupted batches under fresh
+  admission before clearing the job, even after native fence release.
+  Detach a retired Xet claim only after readers drain and the interval
+  proof excludes reuse. Never pass shared keys to repository-local deletion.
+- `src/billing/capacity.rs` owns per-payer physical payload reservations.
+  Reserve before a publication becomes irrevocable. Release only after
+  verified cleanup or custody transfer. Lock both payers in order before
+  copying claims. Check the sending epoch after locking the balance for
+  ordinary claims and cleanup. Customer charges use independently
+  projected intervals. See private `billing storage` in `docs/billing.md`.
+- `src/billing/transfer_capture.rs` owns the pending transfer reservation.
+  Require complete source audit replay and a superseded or fenced catalog
+  revision before discarding a preparation. An accepted transfer releases
+  source claims only after verified custody.
+- `src/billing/uploads.rs` owns per-organization active upload slots and
+  staging reservations. Keep tickets through worker cleanup. Its multipart
+  module keeps staged part bytes reserved across requests. Fence writes
+  before deleting parts and release only after provider cleanup. Read the
+  session fence before the provider record so a completed upload keeps its
+  retry ETag. Isolate per-upload failures in the hourly sweep. Never expire
+  a ticket by age or add its reserved bytes to usage. Private
+  `billing recover-upload` binds a fenced worker's exact reservation to an
+  audit receipt. Retain bound part bytes through cleanup. See `docs/billing.md`.
+- `src/billing/egress.rs` reserves outgoing capacity for the shared delivery
+  observer. Keep reservations distinct from confirmed bytes. Recheck the
+  segment cutoff after waiting, including when switching to free export.
+  `billing egress` is a private management command.
+- `src/billing/delivery_coverage.rs` owns the delivery-month audit binding,
+  admission freeze, and certificate. Freeze under the payer lock and compute
+  the certificate from immutable terminal attempts outside that lock.
+- `src/billing/activation.rs` owns the deployment enrollment approval and
+  first paid service timestamp. Recheck consent and native source heads, then
+  serialize the service start with delivery admission.
+- `src/billing/storage_coverage.rs` owns retained-storage certification. Bind
+  reviewed scope cutoffs to native replay and keep interval projection and the
+  source certificate in one database transaction.
+- `src/billing/storage_coverage/restoration.rs` verifies adjacent native
+  lifecycle events and the matching outbound and inbound physical inventories
+  before reopening storage charges for a restored epoch.
+- `src/billing/inception.rs` records the zero Git and asset baselines for a
+  fresh paid browser allocation. Commit both baselines before making the
+  catalog entry writable, so the first Git publication has a replay anchor.
 - Never route `s3_gateway` traffic through the server's boundary. Never add gateway policy here.
 - `src/s3/` admits through `app::membership` and writes only through `receive::publish_objects`. Keep S3 policy out of it.
 - `src/iceberg/` admits like `src/s3/` and publishes each catalog change as one commit through `receive::publish_objects`, so branch policy applies. Table file writes publish nothing; `iceberg::writable` is their only write check.
@@ -754,6 +816,7 @@ Dedicated and explicitly ignored qualifications:
 - `api::tests::large_downloads::browser_downloads_large_lfs_and_xet_without_cdn` is a local RustFS origin qualification. It drives directory downloads over 2 GiB for both formats and verifies saved hashes and range resume. `tests/qualify_browser_downloads.py` owns isolated storage setup and cleanup. Its external scratch and evidence command are in `README.md`.
 - `browser_downloads_large_lfs_and_xet_through_cloudfront` uses real S3 and the deployed edge. `tests/qualify_cloudfront_downloads.py` owns its AWS resources, HTTPS relay, deployment evidence, and cleanup. Local policy tests do not replace a successful native CloudFront run.
 - `tests/qualify_cellar_kubernetes.py` runs the Helm chart, container SIGKILL, large-file transfer, and complete-root restore on an explicitly selected three-node Kind cluster. Local setup and proof limits live in `deploy/operations.md`.
+- `tests/qualify_billing_alerts.py` checks a signed event across process death and PostgreSQL restore, then verifies private Prometheus scrapes and Alertmanager delivery. See `docs/billing.md` for the isolated fixture.
 
 ## Related documentation
 

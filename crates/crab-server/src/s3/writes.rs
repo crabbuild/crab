@@ -79,6 +79,25 @@ impl Tenants {
         if !writer.can_write(repository.id) {
             return Err(denied());
         }
+        if let (Some(billing), Some(organization)) =
+            (&self.server.billing, repository.owning_organization())
+            && let Err(error) = billing.require_writable(organization).await
+        {
+            return Err(
+                if matches!(
+                    error,
+                    crate::billing::Error::ReadOnly | crate::billing::Error::ExportExpired
+                ) {
+                    denied()
+                } else {
+                    tracing::warn!(%error, "S3 billing write admission unavailable");
+                    s3_error!(
+                        ServiceUnavailable,
+                        "Repository write admission is temporarily unavailable"
+                    )
+                },
+            );
+        }
         Ok((repository, writer))
     }
 
@@ -115,12 +134,13 @@ impl Tenants {
                 ..Default::default()
             }));
         }
-        let _write = Arc::clone(&self.writes)
+        let write = Arc::clone(&self.writes)
             .try_acquire_owned()
             .map_err(|_| busy())?;
         let mut checksums = RequestChecksums::from(&input);
         let (content, digests) = Content::receive(
             &self.server,
+            &repository,
             input.body,
             input.content_length,
             MAX_PUT_BYTES,
@@ -138,9 +158,8 @@ impl Tenants {
             },
         };
         let etag = self
-            .publish(&repository, writer, &branch, vec![edit], &message)
-            .await?
-            .ok_or_else(|| s3_error!(InternalError))?;
+            .publish_upload(repository, writer, branch, edit, message, write)
+            .await?;
         Ok(S3Response::new(PutObjectOutput {
             e_tag: Some(ETag::Strong(etag)),
             ..Default::default()
@@ -198,7 +217,7 @@ impl Tenants {
         let address = namespace::object_address(rest).map_err(protocol::namespace_error)?;
         let branch = address.branch.ok_or_else(read_only)?;
         let (repository, writer) = self.writer(&principal, &input.bucket, name).await?;
-        let _write = Arc::clone(&self.writes)
+        let write = Arc::clone(&self.writes)
             .try_acquire_owned()
             .map_err(|_| busy())?;
         let change = if repository.id == located.repository.id {
@@ -214,6 +233,7 @@ impl Tenants {
             let body = self.content_body(&located, None, None).await?;
             let (content, _) = Content::receive(
                 &self.server,
+                &repository,
                 Some(body),
                 i64::try_from(size).ok(),
                 MAX_PUT_BYTES,
@@ -231,9 +251,8 @@ impl Tenants {
             change,
         };
         let etag = self
-            .publish(&repository, writer, &branch, vec![edit], &message)
-            .await?
-            .ok_or_else(|| s3_error!(InternalError))?;
+            .publish_upload(repository, writer, branch, edit, message, write)
+            .await?;
         Ok(S3Response::new(CopyObjectOutput {
             copy_object_result: Some(CopyObjectResult {
                 e_tag: Some(ETag::Strong(etag)),
@@ -361,6 +380,31 @@ impl Tenants {
         }))
     }
 
+    // Once publication starts the Git worker can outlive the HTTP future.
+    // Keep the content, prepared Xet files and both permits alive with it.
+    pub(super) async fn publish_upload(
+        &self,
+        repository: Arc<Repository>,
+        writer: Principal,
+        branch: String,
+        edit: Edit,
+        message: String,
+        write: tokio::sync::OwnedSemaphorePermit,
+    ) -> S3Result<String> {
+        let tenants = self.clone();
+        self.server
+            .receives
+            .spawn(async move {
+                let _write = write;
+                tenants
+                    .publish(&repository, writer, &branch, vec![edit], &message)
+                    .await?
+                    .ok_or_else(|| s3_error!(InternalError))
+            })
+            .await
+            .map_err(|_| s3_error!(InternalError))?
+    }
+
     /// Publishes one commit applying `edits` to `branch`, rebuilt on the new
     /// head when another writer moves the branch first, and returns the ETag
     /// of the object a put or copy left. Edits that change nothing publish
@@ -418,7 +462,9 @@ impl Tenants {
             if built.lfs && !uploaded {
                 for edit in &edits {
                     if let Change::Put { content, .. } = &edit.change {
-                        content.upload_lfs(repository).await?;
+                        content
+                            .upload_lfs(&self.server, repository, &cancellation)
+                            .await?;
                     }
                 }
                 uploaded = true;

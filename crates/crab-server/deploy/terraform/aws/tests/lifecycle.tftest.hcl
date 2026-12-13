@@ -1,5 +1,13 @@
 mock_provider "aws" {}
 
+override_resource {
+  target          = aws_s3_bucket.repositories
+  override_during = plan
+  values = {
+    arn = "arn:aws:s3:::test-crab-server"
+  }
+}
+
 override_data {
   target = data.aws_iam_policy_document.pod_identity_trust
   values = {
@@ -112,6 +120,10 @@ run "preserves_the_scim_directory_during_auth_cleanup" {
 run "grants_only_runtime_storage_actions" {
   command = plan
 
+  variables {
+    root_prefix = "tenants/private"
+  }
+
   assert {
     condition = toset(local.bucket_list_actions) == toset([
       "s3:ListBucket",
@@ -127,6 +139,22 @@ run "grants_only_runtime_storage_actions" {
       "s3:PutObject",
     ])
     error_message = "The pod identity must grant exactly the object operations used by Crab and object_store multipart uploads."
+  }
+
+  assert {
+    condition = one([
+      for statement in data.aws_iam_policy_document.storage.statement : {
+        effect    = statement.effect
+        actions   = toset(statement.actions)
+        resources = toset(statement.resources)
+      }
+      if contains(statement.actions, "s3:GetObjectVersion")
+      ]) == {
+      effect    = "Allow"
+      actions   = toset(["s3:GetObjectVersion"])
+      resources = toset(["arn:aws:s3:::test-crab-server/tenants/private/*/v2/root"])
+    }
+    error_message = "The pod identity must read exact repository root versions without access to other object versions."
   }
 }
 

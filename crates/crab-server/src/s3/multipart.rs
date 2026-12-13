@@ -76,6 +76,7 @@ struct Part {
 
 /// Multipart state in the server's storage root.
 struct Uploads {
+    billing: Option<Arc<crate::billing::Billing>>,
     store: crab_storage::Store,
     prefix: String,
 }
@@ -85,6 +86,11 @@ fn now() -> S3Result<u64> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .map_err(|_| s3_error!(InternalError))
+}
+
+fn admission_error(error: crate::billing::Error) -> S3Error {
+    tracing::warn!(%error, "S3 multipart staging unavailable");
+    super::busy()
 }
 
 fn storage_error(error: crab_storage::StorageError) -> S3Error {
@@ -110,6 +116,7 @@ impl Uploads {
             .root()
             .clone();
         Ok(Self {
+            billing: server.billing.clone(),
             prefix: root.path(".crab/http-server/v1/s3-uploads").to_string(),
             store: root.store,
         })
@@ -207,6 +214,39 @@ impl Uploads {
         remove(&self.store, &self.record(&upload.bucket, upload.id)).await
     }
 
+    async fn publish_part(
+        self,
+        server: &Server,
+        id: Uuid,
+        number: i32,
+        mut content: Content,
+        digests: protocol::Digests,
+    ) -> S3Result<String> {
+        server
+            .receives
+            .spawn(async move {
+                let upload = content.upload.take();
+                let size = content.size;
+                if let Some(ticket) = &upload {
+                    let key = format!("{number}.{}.{}", hex(&digests.md5), size);
+                    ticket.bind_part(id, &key).await.map_err(admission_error)?;
+                }
+                let result = self.put_part(id, number, &content, &digests).await;
+                // Even a lost reply can leave bytes in the bucket. Hold their
+                // reservation until the session's cleanup has removed all keys.
+                drop(content);
+                if let Some(ticket) = upload {
+                    ticket
+                        .retain_part(id, size)
+                        .await
+                        .map_err(admission_error)?;
+                }
+                result
+            })
+            .await
+            .map_err(|_| s3_error!(InternalError))?
+    }
+
     /// Stores one part and its record, returning the part's ETag. A later
     /// upload of the same part number replaces the record, as on S3.
     async fn put_part(
@@ -240,20 +280,89 @@ impl Uploads {
     }
 
     async fn delete_parts(&self, id: Uuid) -> S3Result<()> {
+        if let Some(billing) = &self.billing {
+            billing.close_multipart(id).await.map_err(admission_error)?;
+        }
         let mut entries = self.store.list_stream(&self.parts_prefix(id));
         while let Some(entry) = entries.next().await {
             let entry = entry.map_err(storage_error)?;
             remove(&self.store, &entry.location).await?;
         }
+        if let Some(billing) = &self.billing {
+            billing
+                .release_multipart(id)
+                .await
+                .map_err(admission_error)?;
+        }
         Ok(())
     }
 
-    /// The uploads of one bucket, or of every bucket.
-    async fn list(&self, bucket: Option<&str>) -> S3Result<Vec<Upload>> {
-        let prefix = match bucket {
-            Some(bucket) => format!("{}/uploads/{bucket}", self.prefix),
-            None => format!("{}/uploads", self.prefix),
+    async fn sweep_records(&self, server: &Server, cutoff: u64) -> S3Result<()> {
+        let prefix = ObjectPath::from(format!("{}/uploads", self.prefix));
+        let mut pages = self.store.list_stream(&prefix).chunks(64);
+        while let Some(page) = pages.next().await {
+            let mut records = Vec::new();
+            for entry in page {
+                let path = entry.map_err(storage_error)?.location;
+                if let Some(id) = path
+                    .filename()
+                    .and_then(|name| name.strip_suffix(".json"))
+                    .and_then(|id| Uuid::try_parse(id).ok())
+                {
+                    records.push((id, path));
+                }
+            }
+            // Read the fence before loading the record. A completion publishes
+            // its ETag before closing, so it must never look like an abort.
+            let sessions = if let Some(billing) = &self.billing {
+                let ids = records.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+                billing
+                    .multipart_sessions(&ids)
+                    .await
+                    .map_err(admission_error)?
+            } else {
+                Default::default()
+            };
+            for (id, path) in records {
+                if server.cancellation.is_cancelled() {
+                    return Ok(());
+                }
+                let closing = sessions.get(&id).copied();
+                // A busy writer or damaged record must not starve later tenants.
+                if let Err(error) = self.sweep_record(&path, closing, cutoff).await {
+                    tracing::warn!(upload = %id, %error, "S3 multipart cleanup deferred");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn sweep_record(
+        &self,
+        path: &ObjectPath,
+        closing: Option<bool>,
+        cutoff: u64,
+    ) -> S3Result<()> {
+        let Some(upload) = self.load(path).await? else {
+            return Ok(());
         };
+        if self.record(&upload.bucket, upload.id) != *path {
+            return Err(s3_error!(
+                InternalError,
+                "The upload record does not match its location"
+            ));
+        }
+        if upload.initiated < cutoff || (closing == Some(true) && upload.completed.is_none()) {
+            self.delete(&upload).await?;
+        } else if closing.is_some() && upload.completed.is_some() {
+            // Keep the ETag for retries even if we stopped before close_multipart.
+            self.delete_parts(upload.id).await?;
+        }
+        Ok(())
+    }
+
+    async fn list(&self, bucket: &str) -> S3Result<Vec<Upload>> {
+        let prefix = format!("{}/uploads/{bucket}", self.prefix);
         let mut entries = self.store.list_stream(&ObjectPath::from(prefix));
         let mut uploads = Vec::new();
         while let Some(entry) = entries.next().await {
@@ -329,7 +438,14 @@ impl Tenants {
             initiated: now()?,
             completed: None,
         };
-        Uploads::open(&self.server)?.write(&upload).await?;
+        let uploads = Uploads::open(&self.server)?;
+        if let (Some(billing), Some(payer)) = (&uploads.billing, repository.owning_organization()) {
+            billing
+                .open_multipart(payer, repository.id, upload.id, upload.initiated)
+                .await
+                .map_err(admission_error)?;
+        }
+        uploads.write(&upload).await?;
         Ok(S3Response::new(CreateMultipartUploadOutput {
             bucket: Some(upload.bucket),
             key: Some(upload.key),
@@ -382,7 +498,7 @@ impl Tenants {
         let principal = principal(&req)?;
         let input = req.input;
         protocol::reject_upload_part_extensions(&input)?;
-        let (uploads, upload) = self
+        let (uploads, upload, repository) = self
             .part_target(
                 &principal,
                 &input.bucket,
@@ -394,6 +510,7 @@ impl Tenants {
         let mut checksums = protocol::RequestChecksums::from_upload_part(&input);
         let (content, digests) = Content::receive(
             &self.server,
+            &repository,
             input.body,
             input.content_length,
             MAX_PART_BYTES,
@@ -402,7 +519,7 @@ impl Tenants {
         checksums.merge_trailers(req.trailing_headers.as_ref())?;
         verify_digests(&digests, input.content_md5.as_deref(), &checksums)?;
         let etag = uploads
-            .put_part(upload.id, input.part_number, &content, &digests)
+            .publish_part(&self.server, upload.id, input.part_number, content, digests)
             .await?;
         Ok(S3Response::new(UploadPartOutput {
             e_tag: Some(ETag::Strong(etag)),
@@ -441,7 +558,7 @@ impl Tenants {
         else {
             return Err(s3_error!(NotImplemented));
         };
-        let (uploads, upload) = self
+        let (uploads, upload, repository) = self
             .part_target(
                 &principal,
                 &input.bucket,
@@ -478,13 +595,14 @@ impl Tenants {
         let body = self.content_body(&located, range.as_ref(), None).await?;
         let (content, digests) = Content::receive(
             &self.server,
+            &repository,
             Some(body),
             i64::try_from(length).ok(),
             MAX_PART_BYTES,
         )
         .await?;
         let etag = uploads
-            .put_part(upload.id, input.part_number, &content, &digests)
+            .publish_part(&self.server, upload.id, input.part_number, content, digests)
             .await?;
         Ok(S3Response::new(UploadPartCopyOutput {
             copy_part_result: Some(CopyPartResult {
@@ -506,7 +624,7 @@ impl Tenants {
         key: &str,
         upload_id: &str,
         number: i32,
-    ) -> S3Result<(Uploads, Upload)> {
+    ) -> S3Result<(Uploads, Upload, Arc<Repository>)> {
         if !(1..=MAX_PARTS).contains(&number) {
             return Err(s3_error!(InvalidArgument, "Part numbers are 1 to 10,000"));
         }
@@ -518,7 +636,7 @@ impl Tenants {
         if super::tables::repository(bucket).is_some() {
             super::tables::refresh_table_write(&repository, key).await?;
         }
-        Ok((uploads, upload))
+        Ok((uploads, upload, repository))
     }
 
     pub(super) async fn complete_multipart(
@@ -606,10 +724,17 @@ impl Tenants {
             let (_, rest) = split_key(&input.key).ok_or_else(|| s3_error!(InvalidArgument))?;
             let address = namespace::object_address(rest).map_err(protocol::namespace_error)?;
             let branch = address.branch.ok_or_else(read_only)?;
-            let _write = Arc::clone(&self.writes)
+            let write = Arc::clone(&self.writes)
                 .try_acquire_owned()
                 .map_err(|_| super::busy())?;
-            let (content, digests) = Content::parts(uploads.store.clone(), paths, size).await?;
+            let (content, digests) = Content::parts(
+                &self.server,
+                &repository,
+                uploads.store.clone(),
+                paths,
+                size,
+            )
+            .await?;
             checksums.verify(&digests)?;
             let message = format!("Put {}", display(&address.path));
             let edit = Edit {
@@ -620,9 +745,8 @@ impl Tenants {
                     if_none_match: input.if_none_match,
                 },
             };
-            self.publish(&repository, writer, &branch, vec![edit], &message)
+            self.publish_upload(repository, writer, branch, edit, message, write)
                 .await?
-                .ok_or_else(|| s3_error!(InternalError))?
         };
         upload.completed = Some(etag.clone());
         uploads.write(&upload).await?;
@@ -735,7 +859,7 @@ impl Tenants {
             input.upload_id_marker.clone().unwrap_or_default(),
         );
         let mut open: Vec<_> = Uploads::open(&self.server)?
-            .list(Some(&input.bucket))
+            .list(&input.bucket)
             .await?
             .into_iter()
             .filter(|upload| {
@@ -803,13 +927,15 @@ pub(crate) async fn sweep(server: Arc<Server>) -> crate::Result<()> {
     }
 }
 
-async fn sweep_once(server: &Server) -> S3Result<()> {
+pub(crate) async fn sweep_once(server: &Server) -> S3Result<()> {
     let uploads = Uploads::open(server)?;
     let cutoff = now()?.saturating_sub(LIFETIME_SECONDS);
-    for upload in uploads.list(None).await? {
-        if upload.initiated < cutoff {
-            uploads.delete(&upload).await?;
-        }
+    uploads.sweep_records(server, cutoff).await?;
+    if let Some(billing) = &server.billing {
+        return billing
+            .prune_empty_multipart(cutoff)
+            .await
+            .map_err(admission_error);
     }
     for repository in server.repositories.values() {
         let prefix = repository.layout.table_upload_prefix();

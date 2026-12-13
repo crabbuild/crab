@@ -636,7 +636,7 @@ impl CapsuleArtifacts {
         plan_id: Option<&str>,
         namespace_ttl: Duration,
         cancel: &CancellationToken,
-        authorize: Option<&PublicationDecision<'_>>,
+        authority: Option<crab_write::capsule_protocol::PublicationAuthority<'_>>,
     ) -> Result<CapsuleCommitOutcome> {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -683,7 +683,7 @@ impl CapsuleArtifacts {
                     crab_write::capsule_protocol::publish_prepared_authorized(
                         &commit_layout,
                         prepared,
-                        authorize,
+                        authority,
                     )
                     .await
                 },
@@ -703,7 +703,7 @@ impl CapsuleArtifacts {
                     crab_write::capsule_protocol::publish_prepared_authorized(
                         &self.layout,
                         prepared,
-                        authorize,
+                        authority,
                     )
                     .await
                 }

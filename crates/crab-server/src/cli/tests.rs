@@ -8,6 +8,187 @@ fn command_line_contract_is_valid() {
 }
 
 #[test]
+fn billing_collection_defaults_to_status() {
+    let arguments = Arguments::try_parse_from([
+        "crab-server",
+        "--config",
+        "server.toml",
+        "billing",
+        "collection",
+    ])
+    .unwrap();
+    assert!(matches!(
+        arguments.command,
+        Some(Command::Billing {
+            command: BillingCommand::Collection {
+                action: CollectionAction::Status
+            }
+        })
+    ));
+}
+
+#[test]
+fn billing_storage_limits_inspect_or_set_positive_bytes() {
+    let payer = uuid::Uuid::now_v7().to_string();
+    let base = [
+        "crab-server",
+        "--config",
+        "server.toml",
+        "billing",
+        "storage",
+        "--organization",
+        &payer,
+    ];
+    assert!(Arguments::try_parse_from(base).is_ok());
+    for (bytes, valid) in [("1", true), ("0", false), ("-1", false)] {
+        assert_eq!(
+            Arguments::try_parse_from(base.into_iter().chain(["--max-bytes", bytes])).is_ok(),
+            valid
+        );
+    }
+}
+
+#[test]
+fn billing_upload_limits_require_both_positive_values_or_neither() {
+    let payer = uuid::Uuid::now_v7().to_string();
+    let base = [
+        "crab-server",
+        "--config",
+        "server.toml",
+        "billing",
+        "uploads",
+        "--organization",
+        &payer,
+    ];
+    assert!(Arguments::try_parse_from(base).is_ok());
+    for (args, valid) in [
+        (vec!["--max-concurrent", "1"], false),
+        (vec!["--staging-bytes", "10"], false),
+        (
+            vec!["--max-concurrent", "0", "--staging-bytes", "10"],
+            false,
+        ),
+        (vec!["--max-concurrent", "2", "--staging-bytes", "0"], false),
+        (vec!["--max-concurrent", "2", "--staging-bytes", "10"], true),
+    ] {
+        assert_eq!(
+            Arguments::try_parse_from(base.into_iter().chain(args)).is_ok(),
+            valid
+        );
+    }
+}
+
+#[test]
+fn billing_egress_inspects_or_sets_a_positive_rate() {
+    let payer = uuid::Uuid::now_v7().to_string();
+    let base = [
+        "crab-server",
+        "--config",
+        "server.toml",
+        "billing",
+        "egress",
+        "--organization",
+        &payer,
+    ];
+    assert!(Arguments::try_parse_from(base).is_ok());
+    for (rate, valid) in [
+        ("1", true),
+        ("0", false),
+        ("-1", false),
+        ("9223372036854775808", false),
+    ] {
+        assert_eq!(
+            Arguments::try_parse_from(base.into_iter().chain(["--bytes-per-second", rate])).is_ok(),
+            valid
+        );
+    }
+}
+
+#[test]
+fn delivery_waiver_requires_a_complete_review_or_reads_the_oldest_gap() {
+    let organization = uuid::Uuid::now_v7().to_string();
+    let attempt = uuid::Uuid::now_v7().to_string();
+    let digest = "a".repeat(64);
+    let base = [
+        "crab-server",
+        "--config",
+        "server.toml",
+        "billing",
+        "delivery-waiver",
+        "--organization",
+        &organization,
+        "--period-start",
+        "1764547200",
+    ];
+    let review = [
+        "--attempt",
+        &attempt,
+        "--confirmed-bytes",
+        "8192",
+        "--audit-digest",
+        &digest,
+    ];
+    assert!(Arguments::try_parse_from(base).is_ok());
+    assert!(Arguments::try_parse_from(base.into_iter().chain(review)).is_ok());
+    for missing in 0..3 {
+        let mut partial = review.to_vec();
+        partial.drain(2 * missing..2 * missing + 2);
+        assert!(Arguments::try_parse_from(base.into_iter().chain(partial)).is_err());
+    }
+}
+
+#[test]
+fn storage_coverage_accepts_an_audit_manifest_file() {
+    let organization = uuid::Uuid::now_v7();
+    let id = organization.to_string();
+    let arguments = Arguments::try_parse_from([
+        "crab-server",
+        "--config",
+        "server.toml",
+        "billing",
+        "storage-coverage",
+        "--organization",
+        &id,
+        "--period-start",
+        "1764547200",
+        "--audit-manifest",
+        "audit.json",
+    ])
+    .unwrap();
+    assert!(matches!(arguments.command,
+        Some(Command::Billing { command: BillingCommand::StorageCoverage { organization: payer, period_start: 1764547200, audit_manifest: Some(path) } })
+        if payer == organization && path == std::path::Path::new("audit.json")
+    ));
+}
+
+#[test]
+fn history_retirement_requires_root_and_retention_count_together() {
+    let repository = uuid::Uuid::now_v7();
+    let id = repository.to_string();
+    let base = [
+        "crab-server",
+        "--config",
+        "server.toml",
+        "repository",
+        "retire-history",
+        "--repository",
+        &id,
+    ];
+    assert!(matches!(Arguments::try_parse_from(base).unwrap().command,
+        Some(Command::Repository { command: RepositoryCommand::RetireHistory { repository: candidate, expect_root: None, keep_last: None } })
+        if candidate == repository
+    ));
+    let digest = "a".repeat(64);
+    let queue = base
+        .into_iter()
+        .chain(["--expect-root", digest.as_str(), "--keep-last", "2"]);
+    assert!(matches!(Arguments::try_parse_from(queue).unwrap().command,
+        Some(Command::Repository { command: RepositoryCommand::RetireHistory { expect_root: Some(root), keep_last: Some(2), .. } }) if root == digest
+    ));
+    assert!(Arguments::try_parse_from(base.into_iter().chain(["--keep-last", "2"])).is_err());
+}
+
+#[test]
 fn repository_format_upgrade_requires_only_a_catalog_address() {
     let arguments = Arguments::try_parse_from([
         "crab-server",
@@ -210,6 +391,7 @@ fn healthcheck_uses_the_stable_tls_name_against_the_local_listener() {
         s3_gateway: None,
         s3: None,
         huggingface: None,
+        billing: None,
     };
 
     let (url, resolution) = management_target(&config, "/readyz").unwrap();

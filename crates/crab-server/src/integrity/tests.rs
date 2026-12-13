@@ -113,9 +113,10 @@ async fn scrub_reports_dependency_loss_without_erasing_the_last_complete_proof()
     let admission = Arc::new(Semaphore::new(1));
     let cancellation = CancellationToken::new();
 
-    scrub_target(&layout, &status, Arc::clone(&admission), &cancellation)
+    let observation = scrub_target(&layout, &status, Arc::clone(&admission), &cancellation)
         .await
         .unwrap();
+    assert_eq!(observation.lfs_bytes, pointer.size);
     let complete = status.snapshot();
     assert_eq!(complete.state, State::Complete);
     assert_eq!(

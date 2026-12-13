@@ -181,6 +181,7 @@ async fn multi_ref_commit_bounds_parallel_writes_and_preserves_every_ref() {
         &activation_id(&transaction_id),
         prepared.refs,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -225,9 +226,16 @@ async fn failed_multi_ref_commit_drains_writes_and_leaves_all_refs_old() {
     });
     observer.maximum.store(0, Ordering::Relaxed);
     observer.total.store(0, Ordering::Relaxed);
-    commit_multi_ref(&router, &transaction_id, &activation, prepared.refs, None)
-        .await
-        .expect_err("a failed head must prevent atomic activation");
+    commit_multi_ref(
+        &router,
+        &transaction_id,
+        &activation,
+        prepared.refs,
+        None,
+        None,
+    )
+    .await
+    .expect_err("a failed head must prevent atomic activation");
     assert_eq!(observer.active.load(Ordering::Relaxed), 0);
     assert!(observer.maximum.load(Ordering::Relaxed) > 1);
     assert!(observer.maximum.load(Ordering::Relaxed) <= 32);
@@ -257,6 +265,34 @@ async fn failed_multi_ref_commit_drains_writes_and_leaves_all_refs_old() {
             .await
             .unwrap();
         assert_eq!(head.visible.oid(), None);
+        assert_eq!(head.head.prepared_activation_id(), None);
+    }
+}
+
+#[tokio::test]
+async fn failed_activation_observation_leaves_all_refs_at_their_predecessors() {
+    let store = Store::new(Arc::new(InMemory::new()));
+    let router = StoreLayout::new(store, "repositories/activation-observer-failure".to_owned());
+    let prepared = prepared_refs(&router, 2).await;
+    let base = prepared.base.clone();
+    let transaction = prepared.transaction.clone();
+    let authority = PublicationAuthority {
+        decide: Box::new(|_| Box::pin(std::future::ready(Ok(true)))),
+        observe_activation: Some(Box::new(|frontier| {
+            assert_eq!(frontier.heads().len(), 2);
+            Box::pin(std::future::ready(Err(WriteError::Cancelled)))
+        })),
+    };
+    assert!(matches!(
+        publish_prepared_authorized(&router, prepared, Some(authority)).await,
+        Err(WriteError::PublicationAuthority(error))
+            if matches!(error.downcast_ref::<WriteError>(), Some(WriteError::Cancelled))
+    ));
+    for edit in transaction.edits() {
+        let head = read_ref_head(&router, base.record().root(), edit.ref_name())
+            .await
+            .unwrap();
+        assert_eq!(head.visible.oid(), edit.expected_old());
         assert_eq!(head.head.prepared_activation_id(), None);
     }
 }
