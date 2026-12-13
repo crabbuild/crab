@@ -135,6 +135,7 @@ fn compile(pattern: &str) -> Check<Regex> {
 mod tests {
     use super::*;
     use serde_json::json;
+
     #[test]
     fn ordered_exclusions_and_reinclusions_apply_to_each_changed_path() {
         let filters = json!({"push":{"branches":["release/**","!release/old/**"],"paths":["**/*.rs","!vendor/**","vendor/keep.rs"]}});
@@ -151,6 +152,7 @@ mod tests {
         assert!(push("release/v2", Some(vec!["vendor/keep.rs".into()])).unwrap());
         assert!(push("release/v2", Some(vec!["lib.rs".into()])).unwrap());
     }
+
     #[test]
     fn pull_filters_use_base_and_activity_and_require_a_nonignored_change() {
         let pr = Event::PullRequest {

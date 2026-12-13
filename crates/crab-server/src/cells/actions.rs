@@ -22,6 +22,7 @@ pub(crate) struct Key {
     pub run: Uuid,
     pub attempt: u32,
 }
+
 impl Key {
     pub(super) fn name(self) -> String {
         format!("{}:{}:{}", self.repository, self.run, self.attempt)
@@ -94,7 +95,7 @@ pub(super) fn initialize(ctx: &Transaction<'_>, key: Key, create: bool) -> Resul
         if !create {
             return Err(Error::NotInitialized);
         }
-        ctx.install_schema(include_str!("schema.sql"))?;
+        ctx.install_schema(include_str!("actions/schema.sql"))?;
         ctx.query(
             "INSERT INTO action_run_identity(singleton,name) VALUES(1,?)",
             &[SqlValue::Text(name.clone())],
@@ -114,11 +115,13 @@ pub(super) fn initialize(ctx: &Transaction<'_>, key: Key, create: bool) -> Resul
 }
 
 pub(super) struct Start;
+
 impl Mutation for Start {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 1;
     type Input = Capture;
     type Output = Key;
+
     fn execute(ctx: &mut Transaction<'_>, capture: Capture) -> Result<MutationResult<Key>> {
         let Capture { run, plan } = capture;
         if plan.digest()? != run.plan_digest || plan.jobs.is_empty() || plan.jobs.len() > 32 {
@@ -168,11 +171,13 @@ fn finish(ctx: &Transaction<'_>, status: &str) -> Result<()> {
 }
 
 pub(super) struct Cancel;
+
 impl Mutation for Cancel {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 2;
     type Input = Run;
     type Output = Key;
+
     fn execute(ctx: &mut Transaction<'_>, run: Run) -> Result<MutationResult<Key>> {
         if ctx.document::<Run>(STATE)?.as_ref() != Some(&run) {
             return Err(Error::RequestConflict);
@@ -201,11 +206,13 @@ pub(super) fn write(
 }
 
 pub(crate) struct Inspect;
+
 impl Read for Inspect {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 1;
     type Input = Run;
     type Output = View;
+
     fn execute(ctx: &mut Transaction<'_>, run: Run) -> Result<View> {
         if ctx.document::<Run>(STATE)?.as_ref() != Some(&run) {
             return Err(Error::Invalid("ActionRun receipt mismatch"));
@@ -221,6 +228,7 @@ impl Read for Inspect {
         Ok(View { run, jobs, status })
     }
 }
+
 pub(super) fn read(ctx: &mut Transaction<'_>, key: Key, id: u32, input: Value) -> Result<Value> {
     if id != Inspect::ID || input["key"] != serde_json::to_value(key)? {
         return Err(Error::Invalid("Invalid ActionRun read"));

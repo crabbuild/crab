@@ -92,11 +92,13 @@ fn state(ctx: &Transaction<'_>) -> Result<Option<State>> {
 }
 
 pub(crate) struct GetState;
+
 impl Read for GetState {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6100;
     type Input = ();
     type Output = LifecycleStatus;
+
     fn execute(ctx: &mut Transaction<'_>, _: ()) -> Result<LifecycleStatus> {
         Ok(if state(ctx)?.is_some() {
             LifecycleStatus::Ready
@@ -107,11 +109,13 @@ impl Read for GetState {
 }
 
 pub(crate) struct Prepare;
+
 impl Mutation for Prepare {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6100;
     type Input = PrepareLifecycleInput;
     type Output = PrepareLifecycleOutcome;
+
     fn execute(
         ctx: &mut Transaction<'_>,
         input: Self::Input,
@@ -138,6 +142,7 @@ pub(crate) struct Binding {
     pub submission: Uuid,
     pub fingerprint: String,
 }
+
 impl Binding {
     fn validate(&self, ctx: &Transaction<'_>) -> Result<()> {
         self.actor.validate()?;
@@ -156,6 +161,7 @@ impl Binding {
         }
         Ok(())
     }
+
     fn key(&self) -> String {
         format!("actions/v1/submissions/{}", self.submission)
     }
@@ -185,11 +191,13 @@ pub(crate) enum Decision {
 }
 
 pub(crate) struct Submission;
+
 impl Read for Submission {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6101;
     type Input = Binding;
     type Output = Option<Decision>;
+
     fn execute(ctx: &mut Transaction<'_>, binding: Binding) -> Result<Self::Output> {
         binding.validate(ctx)?;
         if state(ctx)?.is_none() {
@@ -208,19 +216,23 @@ impl Read for Submission {
 fn index(id: Uuid) -> String {
     format!("actions/v1/runs/{id}")
 }
+
 fn outbox(id: Uuid) -> String {
     format!("actions/v1/starts/{id}")
 }
+
 fn wake(id: Uuid, at: i64) -> String {
     format!("{WAKE}{at:016x}/{id}")
 }
 
 pub(crate) struct Lookup;
+
 impl Read for Lookup {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6102;
     type Input = Uuid;
     type Output = Option<Entry>;
+
     fn execute(ctx: &mut Transaction<'_>, id: Uuid) -> Result<Self::Output> {
         ctx.document(&index(id))
     }
@@ -236,12 +248,15 @@ pub(crate) struct Intent {
     pub commit: String,
     pub plan: crate::actions::plan::Plan,
 }
+
 pub(crate) struct Admit;
+
 impl Mutation for Admit {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6101;
     type Input = Intent;
     type Output = Decision;
+
     fn execute(ctx: &mut Transaction<'_>, intent: Intent) -> Result<MutationResult<Decision>> {
         let Intent {
             binding,
@@ -413,11 +428,13 @@ pub(in crate::cells) fn acknowledged(
 }
 
 pub(in crate::cells) struct Finish;
+
 impl Mutation for Finish {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6102;
     type Input = Run;
     type Output = Key;
+
     fn execute(ctx: &mut Transaction<'_>, run: Run) -> Result<MutationResult<Key>> {
         let mut entry =
             Lookup::execute(ctx, run.key.run)?.ok_or(Error::Invalid("Unknown terminal run"))?;
