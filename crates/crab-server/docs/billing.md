@@ -441,9 +441,21 @@ reserved while the part sits in storage. An identical retry needs temporary
 headroom, then shares the original reservation. A replacement with a new
 digest leaves both objects reserved. Allow room for both staged parts and
 the assembled upload. If the budget fills, abort abandoned sessions to
-recover capacity. Completion, abort and the seven-day sweep fence new part
-writers before cleanup. Failed writes with uncertain outcomes stay reserved
-until cleanup. Recheck the balance after cleanup retries.
+recover capacity. Completion, abort and expiry fence new part writers
+before cleanup. Failed writes with uncertain outcomes stay reserved until
+cleanup.
+
+The hourly S3 worker reads up to 64 upload records at a time. It retries
+interrupted managed aborts and completed uploads with outstanding claims
+as soon as writers drain. A busy upload or unreadable record defers that
+session while the worker continues with the others. A provider listing
+failure or ledger outage can still interrupt a pass. Recheck the balance
+after retries. The worker keeps the published ETag for completion retries
+until the upload expires seven days after creation.
+
+If creation stopped before the provider record was written, the worker
+also removes up to 64 expired empty ledger entries per pass. It locks each
+entry against incoming writers and rechecks for tickets before removal.
 
 The budget measures payload, excluding object metadata and noncurrent
 provider versions. Verify the bucket lifecycle for noncurrent versions and
@@ -475,7 +487,9 @@ so active uploads cannot outlive their reservations.
 
 On the disposable Stripe test fixture below, exercise independent pools,
 resizing under contention, an interrupted LFS request, signed catalog S3
-writes, multipart replacement and abort, and a browser attachment.
+writes, multipart replacement, interrupted abort and completion, and a
+browser attachment. The sweep fixture verifies the provider parts, staging
+balance, repeated completion ETag and published bytes after cleanup.
 
 ```sh
 cargo nextest run -p crab-server --lib --locked --run-ignored ignored-only \

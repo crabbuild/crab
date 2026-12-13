@@ -297,12 +297,72 @@ impl Uploads {
         Ok(())
     }
 
-    /// The uploads of one bucket, or of every bucket.
-    async fn list(&self, bucket: Option<&str>) -> S3Result<Vec<Upload>> {
-        let prefix = match bucket {
-            Some(bucket) => format!("{}/uploads/{bucket}", self.prefix),
-            None => format!("{}/uploads", self.prefix),
+    async fn sweep_records(&self, server: &Server, cutoff: u64) -> S3Result<()> {
+        let prefix = ObjectPath::from(format!("{}/uploads", self.prefix));
+        let mut pages = self.store.list_stream(&prefix).chunks(64);
+        while let Some(page) = pages.next().await {
+            let mut records = Vec::new();
+            for entry in page {
+                let path = entry.map_err(storage_error)?.location;
+                if let Some(id) = path
+                    .filename()
+                    .and_then(|name| name.strip_suffix(".json"))
+                    .and_then(|id| Uuid::try_parse(id).ok())
+                {
+                    records.push((id, path));
+                }
+            }
+            // Read the fence before loading the record. A completion publishes
+            // its ETag before closing, so it must never look like an abort.
+            let sessions = if let Some(billing) = &self.billing {
+                let ids = records.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+                billing
+                    .multipart_sessions(&ids)
+                    .await
+                    .map_err(admission_error)?
+            } else {
+                Default::default()
+            };
+            for (id, path) in records {
+                if server.cancellation.is_cancelled() {
+                    return Ok(());
+                }
+                let closing = sessions.get(&id).copied();
+                // A busy writer or damaged record must not starve later tenants.
+                if let Err(error) = self.sweep_record(&path, closing, cutoff).await {
+                    tracing::warn!(upload = %id, %error, "S3 multipart cleanup deferred");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn sweep_record(
+        &self,
+        path: &ObjectPath,
+        closing: Option<bool>,
+        cutoff: u64,
+    ) -> S3Result<()> {
+        let Some(upload) = self.load(path).await? else {
+            return Ok(());
         };
+        if self.record(&upload.bucket, upload.id) != *path {
+            return Err(s3_error!(
+                InternalError,
+                "The upload record does not match its location"
+            ));
+        }
+        if upload.initiated < cutoff || (closing == Some(true) && upload.completed.is_none()) {
+            self.delete(&upload).await?;
+        } else if closing.is_some() && upload.completed.is_some() {
+            // Keep the ETag for retries even if we stopped before close_multipart.
+            self.delete_parts(upload.id).await?;
+        }
+        Ok(())
+    }
+
+    async fn list(&self, bucket: &str) -> S3Result<Vec<Upload>> {
+        let prefix = format!("{}/uploads/{bucket}", self.prefix);
         let mut entries = self.store.list_stream(&ObjectPath::from(prefix));
         let mut uploads = Vec::new();
         while let Some(entry) = entries.next().await {
@@ -381,7 +441,7 @@ impl Tenants {
         let uploads = Uploads::open(&self.server)?;
         if let (Some(billing), Some(payer)) = (&uploads.billing, repository.owning_organization()) {
             billing
-                .open_multipart(payer, repository.id, upload.id)
+                .open_multipart(payer, repository.id, upload.id, upload.initiated)
                 .await
                 .map_err(admission_error)?;
         }
@@ -799,7 +859,7 @@ impl Tenants {
             input.upload_id_marker.clone().unwrap_or_default(),
         );
         let mut open: Vec<_> = Uploads::open(&self.server)?
-            .list(Some(&input.bucket))
+            .list(&input.bucket)
             .await?
             .into_iter()
             .filter(|upload| {
@@ -867,16 +927,15 @@ pub(crate) async fn sweep(server: Arc<Server>) -> crate::Result<()> {
     }
 }
 
-async fn sweep_once(server: &Server) -> S3Result<()> {
+pub(crate) async fn sweep_once(server: &Server) -> S3Result<()> {
     let uploads = Uploads::open(server)?;
     let cutoff = now()?.saturating_sub(LIFETIME_SECONDS);
-    for upload in uploads.list(None).await? {
-        if upload.initiated < cutoff {
-            uploads.delete(&upload).await?;
-        }
-    }
-    if server.billing.is_some() {
-        return Ok(());
+    uploads.sweep_records(server, cutoff).await?;
+    if let Some(billing) = &server.billing {
+        return billing
+            .prune_empty_multipart(cutoff)
+            .await
+            .map_err(admission_error);
     }
     for repository in server.repositories.values() {
         let prefix = repository.layout.table_upload_prefix();

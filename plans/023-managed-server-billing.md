@@ -131,9 +131,12 @@ rate remain unshaped. See [outgoing traffic limits](../crates/crab-server/docs/b
 bound active body reservations and concurrent uploads for Git receive,
 LFS, release assets, discussion attachments and catalog S3. Multipart
 parts retain their allocation between requests until provider cleanup.
-Reservations survive a worker crash until reviewed. Retained storage,
-generated publication scratch, provider lifecycle policies and deployed multi-replica
-qualification remain open.
+The hourly S3 sweep retries interrupted aborts and completed sessions
+independently after writers drain. It preserves completion ETags until
+expiry. An expired empty ledger entry can be removed after excluding
+concurrent writers. Active reservations survive a worker crash until
+reviewed. Generated publication scratch, provider lifecycle policies and
+deployed multi-replica qualification remain open.
 Delivery attempts carry the metered surface, version, and placement generation.
 Private management records the independent delivery-route audit for an exact
 payer and past service window. The worker freezes admission to that window

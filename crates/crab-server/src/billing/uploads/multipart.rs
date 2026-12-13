@@ -1,4 +1,6 @@
-use sqlx_core::{query::query, query_scalar::query_scalar};
+use std::collections::HashMap;
+
+use sqlx_core::{query::query, query_as::query_as, query_scalar::query_scalar};
 use uuid::Uuid;
 
 use super::{Billing, Error, Upload};
@@ -9,16 +11,57 @@ impl Billing {
         payer: Uuid,
         repository: Uuid,
         upload: Uuid,
+        initiated: u64,
     ) -> Result<(), Error> {
         query(
-            "INSERT INTO crab_billing_multipart(upload,organization,repository)
-               SELECT $1,organization,$3 FROM crab_billing_upload_limits WHERE organization=$2",
+            "INSERT INTO crab_billing_multipart(upload,organization,repository,initiated)
+               SELECT $1,organization,$3,$4 FROM crab_billing_upload_limits WHERE organization=$2",
         )
         .bind(upload)
         .bind(payer)
         .bind(repository)
+        .bind(i64::try_from(initiated).map_err(|_| Error::Reconcile)?)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn multipart_sessions(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, bool>, Error> {
+        let sessions: Vec<(Uuid, bool)> =
+            query_as("SELECT upload,closing FROM crab_billing_multipart WHERE upload=ANY($1)")
+                .bind(ids)
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(sessions.into_iter().collect())
+    }
+
+    // Creation can stop before the provider record exists. Lock the parent
+    // against bind_part and recheck with a fresh snapshot before its cascade.
+    // A session with even one ticket must go through provider cleanup.
+    pub(crate) async fn prune_empty_multipart(&self, cutoff: u64) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        let unused: Vec<Uuid> = query_scalar(
+            "SELECT upload FROM crab_billing_multipart
+             WHERE initiated<$1 AND NOT EXISTS (
+                 SELECT FROM crab_billing_uploads WHERE multipart=upload)
+             ORDER BY upload LIMIT 64 FOR UPDATE SKIP LOCKED",
+        )
+        .bind(i64::try_from(cutoff).map_err(|_| Error::Reconcile)?)
+        .fetch_all(&mut *tx)
+        .await?;
+        if !unused.is_empty() {
+            query(
+                "DELETE FROM crab_billing_multipart WHERE upload=ANY($1)
+                   AND NOT EXISTS (SELECT FROM crab_billing_uploads WHERE multipart=upload)",
+            )
+            .bind(&unused)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 

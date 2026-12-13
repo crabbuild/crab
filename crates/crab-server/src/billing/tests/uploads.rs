@@ -4,7 +4,11 @@ use tower::ServiceExt as _;
 
 use super::*;
 use crate::billing::{Billing, uploads::Limits};
-use crate::tests::{http::organizations, s3};
+use crate::repository::Repository;
+use crate::tests::{
+    http::{Harness, organizations},
+    s3,
+};
 
 async fn drained(billing: &Billing, payer: Uuid) {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -107,9 +111,7 @@ async fn upload_limits_serialize_growth_across_workers_and_isolate_payers() {
     h.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
-async fn lfs_disconnect_releases_capacity_for_signed_s3_and_browser_uploads() {
+async fn upload_fixture() -> (Harness, Uuid, String, Arc<Repository>) {
     let h = restoration::billing_harness().await;
     let billing = h.server.billing.as_ref().unwrap();
     let (payer, actor, _) = organizations::bootstrap(&h).await;
@@ -131,6 +133,14 @@ async fn lfs_disconnect_releases_capacity_for_signed_s3_and_browser_uploads() {
         .unwrap();
     let id = serde_json::from_value(created["id"].clone()).unwrap();
     let repo = h.server.repositories.by_id(id).unwrap();
+    (h, payer, owner, repo)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+async fn lfs_disconnect_releases_capacity_for_signed_s3_and_browser_uploads() {
+    let (h, payer, owner, repo) = upload_fixture().await;
+    let billing = h.server.billing.as_ref().unwrap();
     assert!(h.server.reserve_upload(&repo, 32).await.unwrap().is_none());
     let private = crate::server::management::router(h.server.clone(), axum::Router::new());
     let path = format!("/internal/organizations/{payer}/billing/uploads");
@@ -360,5 +370,179 @@ async fn lfs_disconnect_releases_capacity_for_signed_s3_and_browser_uploads() {
     drop(dir);
     drained(billing, payer).await;
     drop(repo);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+async fn multipart_sweep_retries_fenced_sessions_without_blocking_other_uploads() {
+    use crate::s3::multipart::sweep_once;
+    use reqwest::Method;
+    let (h, payer, owner, repo) = upload_fixture().await;
+    let billing = h.server.billing.as_ref().unwrap();
+    billing
+        .set_upload_limits(
+            payer,
+            &Limits {
+                max_concurrent: 4,
+                staging_bytes: 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap();
+    let key = s3::create_key(&h, &owner, "write").await;
+    let listener = s3::serve(&h).await;
+    let object = format!(
+        "{}/{}/{}/main/retry.txt",
+        listener.endpoint, repo.config.owner, repo.config.name
+    );
+    let start = || async {
+        let (status, body) = s3::text(s3::signed(
+            &h,
+            Method::POST,
+            &format!("{object}?uploads"),
+            b"",
+            &key,
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let upload = s3::xml_value(&body, "UploadId");
+        let url = format!("{object}?uploadId={upload}");
+        let response = s3::signed(
+            &h,
+            Method::PUT,
+            &format!("{url}&partNumber=1"),
+            b"payload",
+            &key,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+        let etag = response.headers()["etag"].to_str().unwrap().to_owned();
+        (Uuid::parse_str(&upload).unwrap(), url, etag)
+    };
+    let (aborted, abort_url, _) = start().await;
+    let (completed, complete_url, etag) = start().await;
+    let (open, open_url, _) = start().await;
+    let writer = async |upload| {
+        let ticket = h.server.reserve_upload(&repo, 1).await.unwrap().unwrap();
+        ticket.bind_part(upload, "draining").await.unwrap();
+        ticket
+    };
+    let active = writer(aborted).await;
+    let finishing = writer(completed).await;
+    let abort = || s3::signed(&h, Method::DELETE, &abort_url, b"", &key).send();
+    assert_eq!(
+        abort().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let xml = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    let complete = || {
+        s3::text(s3::signed(
+            &h,
+            Method::POST,
+            &complete_url,
+            xml.as_bytes(),
+            &key,
+        ))
+    };
+    let (status, body) = complete().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let published = s3::xml_value(&body, "ETag");
+    finishing.retain_part(completed, 1).await.unwrap();
+    drop(finishing);
+    let orphan = Uuid::now_v7();
+    billing
+        .open_multipart(payer, repo.id, orphan, 1)
+        .await
+        .unwrap();
+    let catalog = h.server.catalog().unwrap();
+    let root = catalog.root();
+    let parts = |id: Uuid| {
+        root.path(&format!(
+            ".crab/http-server/v1/s3-uploads/parts/{}",
+            id.simple()
+        ))
+    };
+    let sessions = [aborted, completed, open, orphan];
+    // Even an advanced expiry cutoff may never cascade an active or stored ticket.
+    billing
+        .prune_empty_multipart(u64::try_from(now() + 60).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        billing.multipart_sessions(&sessions).await.unwrap().len(),
+        3
+    );
+    sweep_once(&h.server).await.unwrap();
+    let saved = billing.multipart_sessions(&sessions).await.unwrap();
+    assert_eq!(saved.len(), 2);
+    assert!(saved[&aborted]);
+    assert!(!saved[&open]);
+    assert!(
+        root.store
+            .list_prefix(&parts(completed))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !root
+            .store
+            .list_prefix(&parts(aborted))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        billing
+            .upload_limits(payer)
+            .await
+            .unwrap()
+            .unwrap()
+            .reserved_bytes,
+        15
+    );
+    active.retain_part(aborted, 1).await.unwrap();
+    drop(active);
+    for _ in 0..2 {
+        sweep_once(&h.server).await.unwrap();
+        assert_eq!(
+            billing
+                .upload_limits(payer)
+                .await
+                .unwrap()
+                .unwrap()
+                .reserved_bytes,
+            7
+        );
+    }
+    assert_eq!(abort().await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert!(
+        root.store
+            .list_prefix(&parts(aborted))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (status, body) = complete().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(s3::xml_value(&body, "ETag"), published);
+    assert_eq!(
+        transfer::download(&h, &owner, &repo, "retry.txt").await,
+        &b"payload"[..]
+    );
+    s3::signed(&h, Method::DELETE, &open_url, b"", &key)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    drained(billing, payer).await;
+    drop(listener);
     h.close().await;
 }

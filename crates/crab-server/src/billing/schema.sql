@@ -849,6 +849,7 @@ CREATE TABLE crab_billing_multipart (
     organization uuid NOT NULL,
     repository uuid NOT NULL,
     closing boolean NOT NULL DEFAULT false,
+    initiated bigint NOT NULL CHECK (initiated >= 0),
     PRIMARY KEY (upload),
     FOREIGN KEY (organization) REFERENCES crab_billing_upload_limits(organization)
 );
