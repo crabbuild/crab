@@ -34,15 +34,16 @@ pub(super) async fn repository(context: &Context) -> Result<()> {
             )
         }
     };
-    if !matches!(result, Ok(saved) if saved==key) {
+    let Some(demand) = result.ok().filter(|saved| saved.key == key) else {
         tracing::warn!(run=%key.run,start=delivered.is_none(),"Actions delivery pending");
         return Ok(());
-    }
+    };
+    let now = unix_now_ms()?;
     storage
         .transaction_sync(|s| {
             Ok(queue::acknowledged(
-                &Transaction::alarm(s, now),
-                key,
+                &mut Transaction::alarm(s, now),
+                demand,
                 retry,
                 delivered,
             )?)

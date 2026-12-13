@@ -315,8 +315,15 @@ pub(super) async fn run(
     }
     let target = Address::ActionRun(entry.run.key);
     let view = app::query_output(cell.client.query::<Inspect>(target, None, entry.run).await)?;
+    let reserved_jobs: Vec<_> = view
+        .jobs
+        .iter()
+        .enumerate()
+        .filter(|(i, job)| job.state == "queued" && entry.permitted.contains(i))
+        .map(|(_, job)| &job.id)
+        .collect();
     Ok(Json(
-        json!({"run":view.run,"status":view.status,"superseded_by":superseded_by,"jobs":view.jobs,"execution_enabled":false}),
+        json!({"run":view.run,"status":view.status,"superseded_by":superseded_by,"jobs":view.jobs,"reserved_jobs":reserved_jobs,"execution_enabled":false}),
     ))
 }
 

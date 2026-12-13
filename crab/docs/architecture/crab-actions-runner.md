@@ -1836,6 +1836,18 @@ cancellation. Once all prerequisites are cancelled or skipped, the entire
 guarded range is skipped. A partial matrix or an explicit status check
 keeps its pending dependents. A run with no remaining work concludes as
 `cancelled` and delivers the normal terminal receipt.
+
+For an otherwise ready matrix of ordinary jobs, the next eligible leg
+fills the vacated `max-parallel` slot. Start and cancellation replies carry
+the current set of queued job indexes. The Repository applies that demand
+only for the matching delivery, claims newly eligible groups once and
+reserves up to two jobs across all attempts. Waiters rotate by attempt
+after each grant. Run detail reports `reserved_jobs`. A stale delivery
+cannot return another attempt's capacity. Cancellation acknowledgement
+can release queued work because no sandbox submission is possible yet.
+Once execution is enabled, a job must keep its permit until the executor
+confirms a pre-submission refusal or retirement of the allocation.
+
 A writer may cancel the whole attempt through the manual API. This shares
 the durable delivery queue with replacements, even while waiting for
 start acknowledgement. The attempt keeps its charge until its terminal
@@ -1856,8 +1868,9 @@ This is more restrictive than the proposed 256 KiB product budget.
 
 Remaining work includes observing changes between manual captures, full
 expression support, promotion after runtime results, running-job cancellation,
-trusted catalog and image selection, execution leases and running-job
-permits. A deletion and re-add between captures is invisible to the registry. The unsigned planning catalog
+trusted catalog and image selection, execution leases and the handoff
+from queued reservations to running-job permits. A deletion and re-add
+between captures is invisible to the registry. The unsigned planning catalog
 cannot authorize execution. Automatic capture and check selection remain
 Phase 4 work.
 

@@ -115,15 +115,33 @@ pub(super) fn initialize(ctx: &Transaction<'_>, key: Key, create: bool) -> Resul
     Ok(())
 }
 
+#[derive(Deserialize, Serialize)]
+pub(super) struct Demand {
+    pub key: Key,
+    pub ready: BTreeSet<usize>,
+}
+
+// A retry must report current demand, including any promotion that
+// committed before the original reply was lost.
+fn demand(ctx: &Transaction<'_>, key: Key) -> Result<MutationResult<Demand>> {
+    let ready = ctx
+        .documents_after::<Job>("actions/v1/jobs/", None, 32)?
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, job))| (job.state == "queued").then_some(i))
+        .collect();
+    Ok(MutationResult::Success(Demand { key, ready }))
+}
+
 pub(super) struct Start;
 
 impl Mutation for Start {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 1;
     type Input = Capture;
-    type Output = Key;
+    type Output = Demand;
 
-    fn execute(ctx: &mut Transaction<'_>, capture: Capture) -> Result<MutationResult<Key>> {
+    fn execute(ctx: &mut Transaction<'_>, capture: Capture) -> Result<MutationResult<Demand>> {
         let Capture { run, plan } = capture;
         if plan.digest()? != run.plan_digest || plan.jobs.is_empty() || plan.jobs.len() > 32 {
             return Err(Error::Invalid("Invalid ActionRun plan"));
@@ -132,7 +150,7 @@ impl Mutation for Start {
             if prior != run {
                 return Err(Error::RequestConflict);
             }
-            return Ok(MutationResult::Success(prior.key));
+            return demand(ctx, prior.key);
         }
         ctx.put_document(STATE, &run)?;
         ctx.put_document(PLAN, &plan)?;
@@ -145,7 +163,7 @@ impl Mutation for Start {
         } else {
             ctx.set_alarm(Some(run.queue_deadline_ms))?;
         }
-        Ok(MutationResult::Success(run.key))
+        demand(ctx, run.key)
     }
 }
 
@@ -198,16 +216,16 @@ impl Mutation for Cancel {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 2;
     type Input = Cancellation;
-    type Output = Key;
+    type Output = Demand;
 
-    fn execute(ctx: &mut Transaction<'_>, cancel: Cancellation) -> Result<MutationResult<Key>> {
+    fn execute(ctx: &mut Transaction<'_>, cancel: Cancellation) -> Result<MutationResult<Demand>> {
         let Cancellation { run, scope } = cancel;
         if ctx.document::<Run>(STATE)?.as_ref() != Some(&run) {
             return Err(Error::RequestConflict);
         }
         // A retried cancellation must preserve a committed timeout or receipt.
         if ctx.document::<Terminal>(RESULT)?.is_some() {
-            return Ok(MutationResult::Success(run.key));
+            return demand(ctx, run.key);
         }
         if let Scope::Jobs(targets) = scope {
             let mut jobs = ctx.documents_after::<Job>("actions/v1/jobs/", None, 32)?;
@@ -231,7 +249,7 @@ impl Mutation for Cancel {
                 }
             }
             if !changed {
-                return Ok(MutationResult::Success(run.key));
+                return demand(ctx, run.key);
             }
             // A replacement and the dependent skips it causes must commit
             // together. Otherwise a lost reply can strand a blocked-only run.
@@ -243,22 +261,28 @@ impl Mutation for Cancel {
                 .collect();
             let plan = ctx.document::<Plan>(PLAN)?.ok_or(Error::NotInitialized)?;
             plan.propagate_skips(&mut unsuccessful);
+            let eligible = plan.refill(&unsuccessful);
             let mut remaining = false;
             for (i, (key, job)) in jobs.iter_mut().enumerate() {
-                if job.state == "blocked" && unsuccessful.contains(&i) {
-                    job.state = "skipped".into();
+                if job.state == "blocked" && (unsuccessful.contains(&i) || eligible.contains(&i)) {
+                    job.state = if eligible.contains(&i) {
+                        "queued"
+                    } else {
+                        "skipped"
+                    }
+                    .into();
                     ctx.put_document(key, job)?;
                 }
                 remaining |= matches!(job.state.as_str(), "queued" | "blocked");
             }
             if remaining {
                 advance_revision(ctx)?;
-                return Ok(MutationResult::Success(run.key));
+                return demand(ctx, run.key);
             }
         }
         finish(ctx, "cancelled")?;
         ctx.set_alarm(Some(ctx.now_ms()))?;
-        Ok(MutationResult::Success(run.key))
+        demand(ctx, run.key)
     }
 }
 
