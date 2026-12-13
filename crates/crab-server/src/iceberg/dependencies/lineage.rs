@@ -189,6 +189,7 @@ pub(super) struct Verifier<'a> {
 }
 
 struct Verified {
+    partition: [u8; 32],
     binding: [u8; 32],
     predicate: Option<blake3::Hash>,
     claim: physical::Claim,
@@ -233,6 +234,20 @@ impl<'a> Verifier<'a> {
                 .files
                 .get(location)
                 .is_some_and(|f| f.claim.read_whole())
+    }
+
+    pub(super) fn rewrite_source(
+        &self,
+        location: &str,
+    ) -> Result<(Arc<Source>, physical::Claim, [u8; 32]), CatalogError> {
+        let missing = || invalid(location, "Unverified Iceberg rewrite input");
+        let file = self.files.get(location).ok_or_else(missing)?;
+        let source = self.sources.get(location).ok_or_else(missing)?;
+        Ok((source.clone(), file.claim, file.partition))
+    }
+
+    pub(super) fn index(&self) -> &Index {
+        &self.cache
     }
 
     pub(super) fn rows(&self, location: &str) -> Result<&Arc<Rows>, CatalogError> {
@@ -305,13 +320,15 @@ impl<'a> Verifier<'a> {
             let predicate = filter.signature();
             // File contents are immutable. Changing a retained file’s
             // declared scope could silently disable a previously valid delete.
+            let partition = manifest_cache::key(&[], &file.record.partition)
+                .map_err(|_| invalid(location, "Invalid Iceberg partition"))?;
             let binding = manifest_cache::key(
                 &[],
                 (
                     &file.record.equality_ids,
                     &file.record.target,
                     file.record.sequence,
-                    &file.record.partition,
+                    partition,
                 ),
             )
             .map_err(|_| invalid(location, "Invalid Iceberg file scope"))?;
@@ -341,6 +358,7 @@ impl<'a> Verifier<'a> {
                 filter,
                 predicate,
                 binding,
+                partition,
                 read_data,
             ));
         }
@@ -369,7 +387,8 @@ impl<'a> Verifier<'a> {
         };
         loop {
             while reads.len() < 4 {
-                let Some(((location, filter, predicate, binding, read_data), cell)) = groups.next()
+                let Some(((location, filter, predicate, binding, partition, read_data), cell)) =
+                    groups.next()
                 else {
                     break;
                 };
@@ -462,6 +481,7 @@ impl<'a> Verifier<'a> {
                     Ok((
                         location,
                         Verified {
+                            partition,
                             binding,
                             predicate,
                             claim,

@@ -5,7 +5,6 @@ use std::ops::Range;
 
 use bytes::Bytes;
 use crab_storage::{ETag, Store};
-use futures_util::TryStreamExt;
 use object_store::{ObjectMeta, path::Path};
 use tokio::sync::OnceCell;
 
@@ -91,35 +90,14 @@ impl Source {
                 .get_with_etag_bounded(&self.path, self.size)
                 .await
                 .map_err(|e| load_error(location, e))?
-        } else if self.target.is_some() {
-            // range_get discards response metadata. A HEAD before and after
-            // cannot prove the generation of the bytes between those calls.
-            let (meta, actual, mut stream) = store
-                .get_stream(&self.path, Some(range.clone()))
-                .await
-                .map_err(|e| load_error(location, e))?;
-            let identity = self.identity(location, meta)?;
-            if actual != range {
-                return Err(invalid(location, "Truncated Iceberg range"));
-            }
-            let mut bytes = Vec::with_capacity(len as usize);
-            while let Some(chunk) = stream
-                .try_next()
-                .await
-                .map_err(|e| load_error(location, e))?
-            {
-                bytes.extend_from_slice(&chunk);
-            }
-            (Bytes::from(bytes), identity)
         } else {
-            let bytes = store
-                .range_get(&self.path, range)
+            // A HEAD before and after cannot establish the generation
+            // that supplied the bytes between those calls.
+            let (bytes, meta) = store
+                .range_get_with_meta(&self.path, range)
                 .await
                 .map_err(|e| load_error(location, e))?;
-            if bytes.len() as u64 != len {
-                return Err(invalid(location, "Truncated Iceberg range"));
-            }
-            return Ok(bytes);
+            (bytes, self.identity(location, meta)?)
         };
         if bytes.len() as u64 != len {
             return Err(invalid(location, "Truncated Iceberg file"));

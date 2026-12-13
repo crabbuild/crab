@@ -672,8 +672,8 @@ supplies access to referenced tables.
   nonnegative and below the snapshot allocation ceiling. Update sequences
   must be nonnegative and no later than the file sequence. Missing and null
   values inherit as specified by [Iceberg](https://iceberg.apache.org/spec/#row-lineage).
-  The Parquet footer and each compressed or declared uncompressed projected
-  chunk have a 32 MiB limit. Avro files have 32 MiB stored and decoded
+  The Parquet footer and each compressed or declared uncompressed lineage
+  or delete projection chunk have a 32 MiB limit. Avro files have 32 MiB stored and decoded
   limits and a 100,000-record limit. Unsupported physical formats including
   ORC and unreadable encrypted files prevent v3 publication. Check existing
   files before upgrading. V2 tables keep the storage inventory checks.
@@ -689,9 +689,7 @@ supplies access to referenced tables.
   pairs lineage columns by physical row position. A missing or null update
   sequence inherits the manifest entry’s data sequence. Crab compares
   inherited ranges and sparse exceptions separately for each sequence, so
-  even exchanging two update sequences rejects publication. A pre-upgrade
-  parent has no assigned IDs, so only its live row count can be compared.
-  This check cannot detect moving intact lineage pairs onto different values.
+  even exchanging two update sequences rejects publication.
   Unchanged file, vector and predicate combinations reuse their results
   within a table walk. A changed vector requires a fresh mask and a rescan
   of stored IDs and update sequences.
@@ -699,6 +697,29 @@ supplies access to referenced tables.
   from Roaring containers with a 128 MiB budget for retained summaries,
   discards inactive summaries under pressure and rejects an oversized live
   set. Concurrent reads and the temporary union need additional memory.
+- **Data-preserving replacements.** Iceberg defines [replace](https://iceberg.apache.org/spec/#snapshots)
+  as preserving table data. On each retained edge into a v3 replacement,
+  Crab decodes changed data files, excludes positions deleted in the
+  respective snapshot and compares BLAKE3 row fingerprints with multiplicity.
+  Each fingerprint includes the partition spec and values, plus the effective
+  row ID when the parent has lineage. A pre-upgrade parent has no assigned IDs.
+  Reordering rows or splitting files is safe. Moving a value to another ID
+  rejects publication. Temporary SQLite storage can spill to disk and holds
+  digests and counts only.
+  The comparison requires a common physical data schema after removing
+  lineage fields and ordering top-level fields by ID. Parquet compares
+  fields by ID and normalizes required and optional encodings using the
+  depth of the first missing node on each path. This distinguishes a null
+  parent from a null child and preserves repeated elements. It reads one row group at
+  a time and decodes batches of 1,024 records. The group read span and the
+  sum of the larger stored or declared decoded size per projected column
+  are each limited to 128 MiB. Each repeated column permits two million
+  levels per group. Avro uses the file limits above and sorts map keys.
+  Cross-format rewrites, changed physical schemas, repartitioning and
+  equivalent encodings such as reordered Parquet map entries can be refused.
+  A replacement without a parent must start from an empty table. The
+  comparison cannot prove arbitrary overwrites or recover a named parent
+  that has already expired.
 - **Dependency index.** The receive observer reads each distinct manifest
   once per table validation. A disposable SQLite index in the server Cell
   data directory caches decoded summaries by source digest, parser version
@@ -714,8 +735,8 @@ supplies access to referenced tables.
   IDs, update sequences and deletion masks for Parquet and Avro data.
   On a hit, Crab confirms the current version and size of the data file
   and any referenced Puffin file. A table walk shares that observation
-  across snapshots and vectors. On a miss, each ranged response on a
-  bound target must agree on the object size, version and ETag. A change
+  across snapshots and vectors. On a miss, each ranged response
+  must agree on the object size and any available version and ETag. A change
   during the read rejects publication. Unversioned objects and mutable
   null versions cannot populate a reusable summary. The physical key
   includes the data declaration, partition, sequence and vector descriptor.
@@ -723,7 +744,11 @@ supplies access to referenced tables.
   of their typed keys, field IDs, schemas and partition specs. Position
   files are also read directly. Neither file contents nor equality key
   values are stored in the row summaries. Snapshot allocation bounds,
-  uniqueness, delete coverage and rewrite checks still run on hits.
+  uniqueness, delete coverage and lineage checks still run on hits.
+  A separate successful replacement comparison can be reused only with
+  fresh immutable versions for every changed input and matching storage
+  targets, paths, declarations, partitions, allocations and delete masks.
+  Unversioned storage requires fresh comparison reads.
   Browser reads always project the bytes they return.
 - **Object inventory.** Whole-file reads and verified versioned reads
   prove presence and size. For 32 or more remaining objects a table-prefix listing checks

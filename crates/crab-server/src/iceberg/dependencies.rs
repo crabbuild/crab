@@ -299,7 +299,9 @@ pub(super) async fn verify(
             verified
                 .check(repository, layout, &root, &live, upper)
                 .await?;
-            history.observe(snapshot, &live, &verified, &root).await?;
+            history
+                .observe(snapshot, &live, &verified, &root, layout.store())
+                .await?;
         }
     }
     drop(index);

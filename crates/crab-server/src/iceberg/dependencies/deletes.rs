@@ -1,6 +1,8 @@
 //! Verify the transition from position deletes to vectors on each retained
 //! parent edge. Snapshot order in the metadata array is not ancestry.
 
+mod rewrite;
+
 use std::{collections::BTreeMap, sync::Arc};
 
 use crab_metadata::iceberg_avro::ParseResult;
@@ -111,22 +113,31 @@ impl History {
         live: &BTreeMap<String, File<'_>>,
         verified: &Verifier<'_>,
         root: &str,
+        store: &crab_storage::Store,
     ) -> Result<(), CatalogError> {
         let current = State::new(snapshot, live, verified, root)?;
+        // A parentless snapshot starts from an empty table. A named,
+        // expired parent instead has unknown contents.
+        let empty = State::default();
+        let parent = match snapshot.parent_snapshot_id {
+            Some(id) => self.parents.get(&id),
+            None => Some(&empty),
+        };
         if current.lineage
             && snapshot.operation() == "replace"
-            && let Some(parent) = snapshot
-                .parent_snapshot_id
-                .and_then(|id| self.parents.get(&id))
+            && let Some(parent) = parent
         {
             let before = parent.changed(&current);
             let after = current.changed(parent);
             let compare_ids = parent.lineage;
-            tokio::task::spawn_blocking(move || verify_rewrite(before, after, compare_ids))
+            let old = before.iter().map(|(_, file)| (*file).clone()).collect();
+            let new = after.iter().map(|(_, file)| (*file).clone()).collect();
+            tokio::task::spawn_blocking(move || verify_rewrite(old, new, compare_ids))
                 .await
                 .map_err(|_| {
                     CatalogError::Internal("Iceberg rewrite verification failed".into())
                 })??;
+            rewrite::verify(store, verified, before, after, compare_ids).await?;
         }
         self.compare(snapshot, current)
     }
@@ -275,17 +286,17 @@ impl State {
             .collect()
     }
 
-    fn changed(&self, other: &State) -> Vec<Data> {
+    fn changed(&self, other: &State) -> Vec<(&str, &Data)> {
         self.files
             .iter()
             .filter(|(path, data)| {
                 !other.files.get(*path).is_some_and(|peer| {
-                    peer.first == data.first
+                    (peer.first == data.first || !self.lineage || !other.lineage)
                         && Arc::ptr_eq(&data.rows, &peer.rows)
                         && Arc::ptr_eq(&data.deleted, &peer.deleted)
                 })
             })
-            .map(|(_, data)| data.clone())
+            .map(|(path, data)| (path.as_str(), data))
             .collect()
     }
 }

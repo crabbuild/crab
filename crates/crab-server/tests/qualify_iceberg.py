@@ -185,7 +185,12 @@ def spark_partitioned_rewrite(spark, jobs):
     for start in (0, 8):
         spark.sql(f"""INSERT INTO {table}
             SELECT id, CAST(id % 2 AS INT), CAST(id + 0.25 AS DECIMAL(14,2)),
-            named_struct('name', concat('user', id), 'tags', array('sale')), map('weight', 2)
+            CASE WHEN id = 1 THEN NULL ELSE named_struct(
+                'name', concat('user', id),
+                'tags', CASE WHEN id = 5 THEN array()
+                             WHEN id = 7 THEN NULL
+                             ELSE array('sale', NULL, concat('item', id)) END) END,
+            map('weight', 2, 'department', CAST(id % 2 AS INT))
             FROM range({start}, {start+8})""")
     spark.sql(f"DELETE FROM {table} WHERE id = 3")
     assert spark.sql(f"SELECT count(*) FROM {table}.files WHERE content = 1").first()[0] > 0
@@ -197,6 +202,9 @@ def spark_partitioned_rewrite(spark, jobs):
 
     original = contents("")
     assert [row.id for row in original] == [i for i in range(16) if i != 3]
+    profiles = {row.id: row.profile for row in original}
+    assert profiles[1] is None and profiles[5].tags == [] and profiles[7].tags is None
+    assert profiles[2].tags == ["sale", None, "item2"]
     result = jobs.compact(spark, "qualification.v3_sales", 64, ["id"], rewrite_all=True)
     assert result.rewritten_data_files_count >= 4 and result.added_data_files_count >= 2
     assert contents("") == original == contents(f"VERSION AS OF {before}")

@@ -202,12 +202,18 @@ async fn conflicting_range_generations_and_suspended_versions_never_prove_reuse(
         b"efgh"[..]
     );
     let original = file.version().unwrap().to_owned();
+    // Routed objects without a reusable target still need range consistency.
+    let routed = Store::new(provider.clone());
+    let unbound = Source::new(&routed, path.clone(), 8);
+    unbound.read(&routed, path.as_ref(), 4..8).await.unwrap();
+    assert!(unbound.version().is_none());
     provider
         .inner
         .put(&path, PutPayload::from_static(b"ABCDEFGH"))
         .await
         .unwrap();
     assert!(file.read(&store, path.as_ref(), 0..4).await.is_err());
+    assert!(unbound.read(&routed, path.as_ref(), 0..4).await.is_err());
     let next = Source::new(&store, path.clone(), 8);
     assert!(
         !next

@@ -85,13 +85,13 @@ async fn verify_reuse(prefix: &str, provider: Provider, target: [u8; 32]) {
         "cold reads must include the Parquet header, tail and vector"
     );
     let update =
-        async |value: &str| {
+        async |id: i64, value: &str| {
             call(&h, &key, Method::POST, &endpoint, Some(json!({
-            "requirements": [{"type": "assert-ref-snapshot-id","ref":"main","snapshot-id":1}],
+            "requirements": [{"type": "assert-ref-snapshot-id","ref":"main","snapshot-id":id}],
             "updates":[{"action":"set-properties","updates":{"test":value}}]
         }))).await
         };
-    let (status, body) = update("cached").await;
+    let (status, body) = update(1, "cached").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["metadata"]["properties"]["test"], "cached");
     assert_eq!(provider.take_requests(), (0, 2));
@@ -117,7 +117,7 @@ async fn verify_reuse(prefix: &str, provider: Provider, target: [u8; 32]) {
             .put(&object(location), corrupt.into())
             .await
             .unwrap();
-        let (status, body) = update("invalid").await;
+        let (status, body) = update(1, "invalid").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(h.json(browse, &alice).await["commit"], before["commit"]);
         store
@@ -126,14 +126,79 @@ async fn verify_reuse(prefix: &str, provider: Provider, target: [u8; 32]) {
             .await
             .unwrap();
     }
-    let (status, body) = update("restored").await;
+    let (status, body) = update(1, "restored").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         preview_deletes(&h, &alice, &h.json(browse, &alice).await).await,
         vec![vec![0]]
     );
     store.delete(&object(&dv)).await.unwrap();
-    let (status, body) = update("missing").await;
+    let (status, body) = update(1, "missing").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // A successful sorted rewrite can reuse its comparison after the
+    // provider confirms all generations. Changing just the user values
+    // keeps both lineage columns valid but must invalidate that receipt.
+    store
+        .inner()
+        .put(&object(&dv), puffin.into())
+        .await
+        .unwrap();
+    let sorted: Vec<i64> = rows[1..].iter().rev().copied().collect();
+    let rewrite = |values: &[i64]| {
+        parquet_columns(
+            "message t { REQUIRED INT64 _row_id = 2147483540; REQUIRED INT64 id = 1; REQUIRED INT64 _last_updated_sequence_number = 2147483539; }",
+            &[&sorted, values, &vec![1; sorted.len()]],
+        )
+    };
+    let result = rewrite(&sorted);
+    let output = format!("{root}/data/sorted.parquet");
+    let manifest = format!("{root}/metadata/sorted.avro");
+    let files = manifest_records(&[(&output, 1, 0, result.len() as i64)], sorted.len() as i64);
+    let list = manifest_list_at(
+        &[(&manifest, files.len() as i64, 0)],
+        Some(rows.len() as i64),
+        2,
+        0,
+    );
+    let mut change = append(&table, 2, Some(1));
+    let snapshot = &mut change["updates"][0]["snapshot"];
+    snapshot["summary"]["operation"] = json!("replace");
+    snapshot["first-row-id"] = json!(rows.len());
+    snapshot["added-rows"] = json!(sorted.len());
+    for (location, bytes) in [
+        (output.as_str(), &result),
+        (&manifest, &files),
+        (snapshot["manifest-list"].as_str().unwrap(), &list),
+    ] {
+        let url = location.replacen("s3://", &format!("{}/", s3.endpoint), 1);
+        let (status, body) = text(signed(&h, Method::PUT, &url, bytes, &key)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, body) = call(&h, &key, Method::POST, &endpoint, Some(change)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    provider.take_requests();
+    let (status, body) = update(2, "reuse-rewrite").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(provider.take_requests(), (0, 3));
+    let before = h.json(browse, &alice).await;
+    let mut changed = sorted.clone();
+    changed.swap(1023, 1024);
+    let corrupt = rewrite(&changed);
+    assert_eq!(corrupt.len(), result.len());
+    store
+        .inner()
+        .put(&object(&output), corrupt.into())
+        .await
+        .unwrap();
+    let (status, body) = update(2, "changed-values").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("rewrite changed live row values"),
+        "{body}"
+    );
+    assert_eq!(h.json(browse, &alice).await["commit"], before["commit"]);
     h.close().await;
 }

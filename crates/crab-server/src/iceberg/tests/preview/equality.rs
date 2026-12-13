@@ -172,18 +172,28 @@ async fn upgrade_preserves_equality_matches_without_deleting_same_sequence_inser
             parent = Some(id);
         }
     }
-    // All replacements have the same visible values, count and unique IDs.
-    // Reject resurrection and swapped update sequences independently.
-    for (id, first, updates, valid) in [
-        (11, 0, [2, 1], false),
-        (13, 2, [1, 2], false),
-        (12, 2, [2, 1], true),
+    // Check lineage, reassigned values and altered values independently.
+    let lineage = "rewrite changed live row IDs";
+    let values = "rewrite changed live row values";
+    for (id, first, updates, payload, error) in [
+        (11, 0, [2, 1], [10, 11], Some(lineage)),
+        (13, 2, [1, 2], [10, 11], Some(lineage)),
+        (14, 2, [2, 1], [11, 10], Some(values)),
+        (15, 2, [2, 1], [10, 12], Some(values)),
+        (
+            16,
+            2,
+            [2, 1],
+            [10, 11],
+            Some("rewrite changed the live row count"),
+        ),
+        (12, 2, [2, 1], [10, 11], None),
     ] {
         let before = h.json(browse, &alice).await;
         let object = format!("{root}/data/rewrite-{id}.parquet");
         let bytes = parquet_columns(
             "message t { REQUIRED INT64 id = 1; REQUIRED INT64 _row_id = 2147483540; REQUIRED INT64 _last_updated_sequence_number = 2147483539; }",
-            &[&[10, 11], &[first, 1], &updates],
+            &[&payload, &[first, 1], &updates],
         );
         put(&object, &bytes).await;
         let manifest = format!("{root}/metadata/rewrite-{id}.avro");
@@ -194,6 +204,12 @@ async fn upgrade_preserves_equality_matches_without_deleting_same_sequence_inser
         let snapshot = &mut change["updates"][0]["snapshot"];
         put(snapshot["manifest-list"].as_str().unwrap(), &list).await;
         snapshot["summary"]["operation"] = json!("replace");
+        if id == 16 {
+            snapshot
+                .as_object_mut()
+                .unwrap()
+                .remove("parent-snapshot-id");
+        }
         snapshot["first-row-id"] = json!(3);
         snapshot["added-rows"] = json!(2);
         let (status, answer) = call(
@@ -205,13 +221,13 @@ async fn upgrade_preserves_equality_matches_without_deleting_same_sequence_inser
         )
         .await;
         let after = h.json(browse, &alice).await;
-        if !valid {
+        if let Some(message) = error {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
             assert!(
                 answer["error"]["message"]
                     .as_str()
                     .unwrap()
-                    .contains("rewrite changed live row IDs"),
+                    .contains(message),
                 "{answer}"
             );
             assert_eq!(after["commit"], before["commit"]);

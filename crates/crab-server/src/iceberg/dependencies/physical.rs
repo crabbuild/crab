@@ -1,5 +1,5 @@
 //! Project lineage, position deletes and equality keys by Iceberg field ID.
-//! Ordinary Parquet data outside the initial tail stays in storage.
+//! Only the separate rewrite comparison projects all ordinary data columns.
 
 use std::{ops::Range, sync::Arc};
 
@@ -22,8 +22,8 @@ use super::{CatalogError, equality::Plan, invalid, lineage::Rows, source::Source
 
 const FILE_PATH: i32 = 2147483546;
 const POSITION: i32 = 2147483545;
-const ROW_ID: i32 = 2147483540;
-const UPDATED: i32 = 2147483539;
+pub(super) const ROW_ID: i32 = 2147483540;
+pub(super) const UPDATED: i32 = 2147483539;
 const LIMIT: u64 = 32 << 20;
 pub(super) const TAIL: u64 = 64 << 10;
 
@@ -61,6 +61,57 @@ struct Group {
     columns: [Option<Chunk>; 2],
 }
 
+async fn read(
+    store: &Store,
+    object: &Source,
+    location: &str,
+    source: Option<&Bytes>,
+    range: Range<u64>,
+) -> Result<Bytes, CatalogError> {
+    match source {
+        Some(bytes) => Ok(bytes.slice(range.start as usize..range.end as usize)),
+        None => object.read(store, location, range).await,
+    }
+}
+
+pub(super) async fn footer(
+    store: &Store,
+    object: &Source,
+    location: &str,
+    source: Option<&Bytes>,
+) -> Result<(Bytes, u64, Bytes), CatalogError> {
+    let read = |range| read(store, object, location, source, range);
+    let bad_footer = || invalid(location, "Invalid or oversized Parquet footer");
+    if object.size < 12 {
+        return Err(bad_footer());
+    }
+    let start = object.size.saturating_sub(TAIL);
+    let tail = read(start..object.size).await?;
+    let header = if start == 0 {
+        tail.slice(..4)
+    } else {
+        read(0..4).await?
+    };
+    if header != b"PAR1"[..] || !tail.ends_with(b"PAR1") {
+        return Err(bad_footer());
+    }
+    let end = tail.len() - 8;
+    let len = u32::from_le_bytes(tail[end..end + 4].try_into().map_err(|_| bad_footer())?) as u64;
+    if len > LIMIT || len > object.size - 12 {
+        return Err(bad_footer());
+    }
+    let offset = object.size - 8 - len;
+    let footer = if offset < start {
+        let mut bytes = Vec::with_capacity(len as usize);
+        bytes.extend_from_slice(&read(offset..start).await?);
+        bytes.extend_from_slice(&tail[..end]);
+        Bytes::from(bytes)
+    } else {
+        tail.slice((offset - start) as usize..end)
+    };
+    Ok((footer, offset, tail))
+}
+
 pub(super) async fn verify(
     store: &Store,
     object: &Source,
@@ -71,15 +122,7 @@ pub(super) async fn verify(
     plan: Arc<Plan>,
 ) -> Result<Rows, CatalogError> {
     let source = lineage.source.clone();
-    let read = |range: Range<u64>| {
-        let source = source.as_ref();
-        async move {
-            match source {
-                Some(bytes) => Ok(bytes.slice(range.start as usize..range.end as usize)),
-                None => object.read(store, location, range).await,
-            }
-        }
-    };
+    let read = |range| read(store, object, location, source.as_ref(), range);
     if claim.format == Format::Avro {
         if claim.size == 0 || claim.size > LIMIT {
             return Err(invalid(location, "Invalid or oversized v3 Avro file"));
@@ -110,34 +153,8 @@ pub(super) async fn verify(
         })
         .await;
     }
-    let bad_footer = || invalid(location, "Invalid or oversized Parquet footer");
-    if claim.size < 12 {
-        return Err(bad_footer());
-    }
-    let start = claim.size.saturating_sub(TAIL);
-    let tail = read(start..claim.size).await?;
-    let header = if start == 0 {
-        tail.slice(..4)
-    } else {
-        read(0..4).await?
-    };
-    if header != b"PAR1"[..] || !tail.ends_with(b"PAR1") {
-        return Err(bad_footer());
-    }
-    let end = tail.len() - 8;
-    let len = u32::from_le_bytes(tail[end..end + 4].try_into().map_err(|_| bad_footer())?) as u64;
-    if len > LIMIT || len > claim.size - 12 {
-        return Err(bad_footer());
-    }
-    let offset = claim.size - 8 - len;
-    let footer = if offset < start {
-        let mut bytes = Vec::with_capacity(len as usize);
-        bytes.extend_from_slice(&read(offset..start).await?);
-        bytes.extend_from_slice(&tail[..end]);
-        Bytes::from(bytes)
-    } else {
-        tail.slice((offset - start) as usize..end)
-    };
+    let (footer, offset, tail) = footer(store, object, location, source.as_ref()).await?;
+    let start = claim.size - tail.len() as u64;
     let schema = plan.clone();
     let groups = decode(location, move || inspect(&footer, offset, claim, &schema)).await?;
     let chunk_bytes = |chunk: &Chunk| {
@@ -336,6 +353,50 @@ pub(super) async fn decode<T: Send + 'static>(
         .map_err(|error| invalid(location, &format!("Invalid Iceberg file: {error}")))
 }
 
+pub(super) fn column_range(
+    column: &ColumnChunkMetaData,
+    offset: u64,
+    rows: i64,
+) -> ParseResult<Range<u64>> {
+    // byte_range asserts on negative offsets, so validate untrusted
+    // footer values before constructing a page reader.
+    let dictionary = column.dictionary_page_offset();
+    let data = column.data_page_offset();
+    let start = u64::try_from(dictionary.unwrap_or(data))?;
+    let end = start
+        .checked_add(u64::try_from(column.compressed_size())?)
+        .ok_or("Parquet column offset overflow")?;
+    if column.file_path().is_some()
+        || start < 4
+        || end > offset
+        || !(start..=end).contains(&u64::try_from(data)?)
+    {
+        return Err("Invalid Parquet column range".into());
+    }
+    let desc = column.column_descr();
+    if column.num_values() < rows
+        || (desc.max_rep_level() == 0 && column.num_values() != rows)
+        || (rows > 0 && start == end)
+    {
+        return Err("Parquet column count or length disagrees with row group".into());
+    }
+    Ok(start..end)
+}
+
+pub(super) fn rebase(column: &ColumnChunkMetaData, start: u64) -> ParseResult<ColumnChunkMetaData> {
+    // The reader receives just this chunk, with its dictionary (if any)
+    // at byte zero. Preserve the relative offset of the first data page.
+
+    let dictionary = column.dictionary_page_offset();
+    let data = column.data_page_offset();
+    Ok(column
+        .clone()
+        .into_builder()
+        .set_dictionary_page_offset(dictionary.map(|_| 0))
+        .set_data_page_offset(data - start as i64)
+        .build()?)
+}
+
 fn inspect(footer: &[u8], offset: u64, claim: Claim, plan: &Plan) -> ParseResult<Vec<Group>> {
     let metadata = ParquetMetaDataReader::decode_metadata(footer)?;
     let file = metadata.file_metadata();
@@ -350,28 +411,8 @@ fn inspect(footer: &[u8], offset: u64, claim: Claim, plan: &Plan) -> ParseResult
         let mut equality = std::collections::BTreeMap::new();
         let mut budget = 64_u64 << 20;
         for column in group.columns() {
-            // byte_range asserts on negative offsets, so validate untrusted
-            // footer values before constructing a page reader.
-            let dictionary = column.dictionary_page_offset();
-            let data = column.data_page_offset();
-            let start = u64::try_from(dictionary.unwrap_or(data))?;
-            let end = start
-                .checked_add(u64::try_from(column.compressed_size())?)
-                .ok_or("Parquet column offset overflow")?;
-            if column.file_path().is_some()
-                || start < 4
-                || end > offset
-                || !(start..=end).contains(&u64::try_from(data)?)
-            {
-                return Err("Invalid Parquet column range".into());
-            }
+            let Range { start, end } = column_range(column, offset, group.num_rows())?;
             let desc = column.column_descr();
-            if column.num_values() < group.num_rows()
-                || (desc.max_rep_level() == 0 && column.num_values() != group.num_rows())
-                || (count > 0 && start == end)
-            {
-                return Err("Parquet column count or length disagrees with row group".into());
-            }
             let info = desc.self_type().get_basic_info();
             if !info.has_id() {
                 if plan.active() {
@@ -399,15 +440,8 @@ fn inspect(footer: &[u8], offset: u64, claim: Claim, plan: &Plan) -> ParseResult
             {
                 return Err("Invalid or oversized Parquet lineage or delete projection".into());
             }
-            // The reader receives just this chunk, with its dictionary (if any)
-            // at byte zero. Preserve the relative offset of the first data page.
             let id = info.id();
-            let column = column
-                .clone()
-                .into_builder()
-                .set_dictionary_page_offset(dictionary.map(|_| 0))
-                .set_data_page_offset(data - start as i64)
-                .build()?;
+            let column = rebase(column, start)?;
             let chunk = Chunk {
                 column,
                 range: start..end,
