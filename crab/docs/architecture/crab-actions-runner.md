@@ -1862,7 +1862,7 @@ On the admission branch based on `6b6fca8d1a1`, 22 focused server tests
 passed with the published Cellar 0.2.2 SDK. This covers the manual admission
 exit scenario, with a bounded planning subset and execution disabled.
 
-- The [HTTP tests](../../../crates/crab-server/src/api/actions/tests.rs)
+- The [HTTP tests](../../../crates/crab-server/src/api/actions_tests.rs)
   pushed real Git commits, previewed an unchanged Node workflow and
   dispatched a workflow with two matrix legs and a local dependent job.
   Two successive replacements cancelled older runs across case variants
