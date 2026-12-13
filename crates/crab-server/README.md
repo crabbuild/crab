@@ -28,7 +28,7 @@ deploy. Historical runtime receipts do not qualify this implementation.
 ## How it works
 
 Crab owns HTTP authorization, product policy, the repository catalog, and Git
-publication. The embedded [Cellar 0.1.2](https://github.com/crabbuild/cellar)
+publication. The embedded [Cellar 0.2.1](https://github.com/crabbuild/cellar)
 SDK runs one native Cell per repository, plus Cells for organizations and the
 account directory. Cellar owns Cell execution, leases, routing, SQLite/LTX
 persistence, and output durability.

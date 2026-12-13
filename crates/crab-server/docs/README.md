@@ -1,6 +1,6 @@
 # crab-server reference
 
-The server embeds Cellar 0.1.2. [CELLAR.md](../CELLAR.md) defines its native
+The server embeds Cellar 0.2.1. [CELLAR.md](../CELLAR.md) defines its native
 storage and lifecycle boundary, retired operator controls, and verification
 limitations. Only native Cellar application storage is supported.
 
