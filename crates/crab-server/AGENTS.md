@@ -405,8 +405,8 @@ submissions before HTTP effects.
 | `.crab/http-server/v1/s3-uploads` | Multipart upload state, in the storage root. |
 | `src/s3/tables.rs` | Iceberg table storage: bucket `<repository id>--tables`, keys `<table uuid>/<path>` at `StoreLayout::table_path`. Verified create-only writes of at most 5 GiB, ranged reads, and listing. |
 | `src/iceberg/` | Iceberg REST catalog at `/api/iceberg/v1`, served with `[s3]`. The native receive observer validates `.iceberg/` pointers and their files across Git and catalog publication. Keyed mutations use Repository Cell reservations and native receipts. Design and preview gaps: `crab/docs/architecture/iceberg-tables.md`. |
-| `src/iceberg/snapshot.rs` | One retained repository view and delete-aware row frames for previews and native queries. |
-| `src/iceberg/query.rs` | Opt-in SQL route. `src/cells/repository/iceberg_query.rs` owns leases and pinned retries. `src/bin/crab-iceberg-query/` runs one DataFusion statement. See `crab/docs/architecture/iceberg-query.md` for qualification commands. |
+| `src/iceberg/snapshot.rs` | One retained Git view for browser preview capture and native SQL. Keep the pin live throughout query execution. |
+| `src/iceberg/query.rs` | Opt-in SQL route. `src/cells/repository/iceberg_query.rs` owns leases and pinned retries. `src/bin/crab-iceberg-query/` plans and executes one DataFusion statement in the same child. Only the server chooses storage ranges when a cursor requests its next group. See `crab/docs/architecture/iceberg-query.md` for qualification commands. |
 | `src/iceberg/dependencies/scan/` | Native SQL manifest, partition and row-group pruning, byte budgets and file-relative delete offsets. Per-input hints from `src/bin/crab-iceberg-query/planner.rs` via `src/iceberg/scan_plan.rs` never replace the SQL filter. |
 | `src/iceberg/metadata/schema.rs` | Schema evolution, nested field identity and default consistency across retained schemas. |
 | `src/iceberg/primitive/` | Shared typed literals and promotions for metadata checks and physical projection. |

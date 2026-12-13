@@ -41,23 +41,47 @@ fn input(sql: &str, values: &[Option<i64>], deleted: &[u32]) -> Bytes {
         let footer_len = u32::from_le_bytes(parquet[end..end + 4].try_into().unwrap()) as usize;
         let mut sparse = (parquet.len() as u64).to_le_bytes().to_vec();
         push(&mut sparse, &parquet[end - footer_len..end]);
-        sparse.extend_from_slice(&1u32.to_le_bytes());
         sparse.extend_from_slice(&0u32.to_le_bytes());
+        sparse.extend_from_slice(&(deleted.len() as u32).to_le_bytes());
+        for offset in deleted {
+            sparse.extend_from_slice(&offset.to_le_bytes());
+        }
         sparse.extend_from_slice(&0u64.to_le_bytes());
         push(&mut sparse, &parquet);
-        table.extend_from_slice(&(sparse.len() as u32).to_le_bytes());
-        table.extend_from_slice(&(deleted.len() as u32).to_le_bytes());
-        for offset in deleted {
-            table.extend_from_slice(&offset.to_le_bytes());
-        }
         table.extend_from_slice(&sparse);
     }
     push(&mut input, &table);
     input.into()
 }
 
+async fn fixture(mut bytes: Bytes, planning: bool) -> Result<Vec<u8>> {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let (sql, aliases): (String, Vec<String>) = serde_json::from_slice(&frame(&mut bytes)?)?;
+    let mut schemas = Vec::new();
+    let mut groups = Vec::new();
+    for _ in &aliases {
+        let mut table = frame(&mut bytes)?;
+        schemas.push(frame(&mut table)?);
+        groups.push(table);
+    }
+    let seen = AtomicU8::new(0);
+    let fetch: Fetch = Arc::new(move |request| {
+        let bit = 1 << request;
+        Ok(if seen.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            groups[usize::from(request & 1)].clone()
+        } else {
+            Bytes::new()
+        })
+    });
+    let query = prepare(&sql, &aliases, &schemas, fetch).await?;
+    if planning {
+        return Ok(serde_json::to_vec(&query.plans)?);
+    }
+    execute(query).await
+}
+
 async fn first(bytes: Bytes) -> RecordBatch {
-    let output = execute(bytes, false).await.unwrap();
+    let output = fixture(bytes, false).await.unwrap();
     StreamReader::try_new(output.as_slice(), None)
         .unwrap()
         .next()
@@ -135,17 +159,17 @@ async fn rejects_unbound_relations_mutations_and_incomplete_results() {
         "select (select count(*) from t) from t",
     ] {
         assert!(
-            execute(input(sql, &[Some(1)], &[]), false).await.is_err(),
+            fixture(input(sql, &[Some(1)], &[]), false).await.is_err(),
             "{sql}"
         );
     }
     assert!(
-        execute(input("select * from t", &vec![Some(1); 10_001], &[]), false)
+        fixture(input("select * from t", &vec![Some(1); 10_001], &[]), false)
             .await
             .is_err()
     );
     assert!(
-        execute(input("select count(*) from t", &[Some(1)], &[1]), false)
+        fixture(input("select count(*) from t", &[Some(1)], &[1]), false)
             .await
             .is_err()
     );
@@ -153,7 +177,7 @@ async fn rejects_unbound_relations_mutations_and_incomplete_results() {
 
 #[tokio::test]
 async fn planning_keeps_residual_columns_and_only_pushes_necessary_comparisons() {
-    let plan = execute(
+    let plan = fixture(
         input(
             "select reused from t where 5 < renamed and (reused=2 or reused=3)",
             &[],
@@ -179,7 +203,7 @@ async fn planning_keeps_residual_columns_and_only_pushes_necessary_comparisons()
         "select * from t a join t b on a.renamed=b.reused where a.renamed=2",
         "select * from (select * from t limit 1) sub where renamed=2",
     ] {
-        let plan = execute(input(sql, &[], &[]), true).await.unwrap();
+        let plan = fixture(input(sql, &[], &[]), true).await.unwrap();
         let [plan]: [ScanPlan; 1] = serde_json::from_slice(&plan).unwrap();
         assert!(plan.filters.is_empty());
     }
@@ -219,7 +243,7 @@ async fn an_inner_join_infers_both_ranges_without_projecting_unrelated_fields() 
     push(&mut bytes, &serde_json::to_vec(&(sql, ["a", "b"])).unwrap());
     bytes.extend_from_slice(&one);
     bytes.extend_from_slice(&one);
-    let output = execute(bytes.into(), true).await.unwrap();
+    let output = fixture(bytes.into(), true).await.unwrap();
     let plans: Vec<ScanPlan> = serde_json::from_slice(&output).unwrap();
     assert_eq!(plans.len(), 2);
     for (i, p) in plans.iter().enumerate() {
@@ -234,7 +258,7 @@ async fn aggregate_pulls_batches_past_the_preview_row_limit() {
     let batch = first(input(
         "select count(*) from t",
         &vec![Some(1); 250_000],
-        &[1023, 1024, 249999],
+        &[8191, 8192, 249999],
     ))
     .await;
     assert_eq!(
@@ -257,7 +281,7 @@ async fn optimized_boolean_predicates_stay_typed() {
         let mut table = Vec::new();
         push(&mut table, br#"{"fields":[{"id":1,"name":"active","type":"boolean","required":false}],"identity-ids":[]}"#);
         push(&mut bytes, &table);
-        let output = execute(bytes.into(), true).await.unwrap();
+        let output = fixture(bytes.into(), true).await.unwrap();
         let [plan]: [ScanPlan; 1] = serde_json::from_slice(&output).unwrap();
         assert!(
             matches!(plan.filters.as_slice(), [(name, Predicate::Compare(Comparison::Eq, Literal::Boolean(v)))] if name == "active" && *v == active)
@@ -279,4 +303,61 @@ async fn shared_input_has_independent_cursors_for_a_self_join() {
         .downcast_ref::<Int64Array>()
         .unwrap();
     assert_eq!(ids.values(), &[3]);
+}
+
+#[tokio::test]
+async fn limit_ends_the_stream_before_a_second_group_is_requested() {
+    let mut raw = input("", &[Some(7), Some(8)], &[0]);
+    frame(&mut raw).unwrap();
+    let mut table = frame(&mut raw).unwrap();
+    let schema = frame(&mut table).unwrap();
+    let seen = std::sync::atomic::AtomicBool::new(false);
+    let fetch: Fetch = Arc::new(move |_| {
+        if seen.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return Err("unexpected group request".into());
+        }
+        Ok(table.clone())
+    });
+    let query = prepare(
+        "select renamed from t limit 1",
+        &["t".into()],
+        &[schema],
+        fetch,
+    )
+    .await
+    .unwrap();
+    let output = execute(query).await.unwrap();
+    let batch = StreamReader::try_new(output.as_slice(), None)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        8
+    );
+}
+
+#[tokio::test]
+async fn late_storage_failure_discards_partial_output() {
+    let mut raw = input("", &[Some(1)], &[]);
+    frame(&mut raw).unwrap();
+    let mut table = frame(&mut raw).unwrap();
+    let schema = frame(&mut table).unwrap();
+    let seen = std::sync::atomic::AtomicBool::new(false);
+    let fetch: Fetch = Arc::new(move |_| {
+        if seen.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return Err("storage unavailable".into());
+        }
+        Ok(table.clone())
+    });
+    let query = prepare("select renamed from t", &["t".into()], &[schema], fetch)
+        .await
+        .unwrap();
+    assert!(execute(query).await.is_err());
 }

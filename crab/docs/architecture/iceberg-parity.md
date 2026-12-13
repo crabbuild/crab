@@ -149,7 +149,8 @@ record the revision, actual engine versions, provider and skipped cases.
 
 The [native SQL preview](iceberg-query.md#native-worker-preview) binds up to
 two tables to one retained Git view. The Repository Cell records the commit
-for retries. Large and distributed queries still require an external engine.
+for retries. One DataFusion process plans the query and requests selected
+Parquet groups as needed. Large and distributed queries still require an external engine.
 
 | Deliverable | Current constraint | Acceptance test |
 | --- | --- | --- |

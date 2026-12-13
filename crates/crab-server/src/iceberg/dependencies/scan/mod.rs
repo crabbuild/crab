@@ -15,7 +15,6 @@ use bytes::Bytes;
 use crab_metadata::iceberg_avro::ParseResult;
 use crab_storage::{Store, StoreLayout};
 use parquet::file::metadata::ParquetMetaDataReader;
-use roaring::RoaringTreemap;
 use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
@@ -24,13 +23,14 @@ use super::{
     super::{
         metadata::Snapshot,
         preview::{MAX_ROWS, unsupported},
-        scan_plan::{MAX_SCAN_ROWS, ScanPlan},
+        scan_plan::{MAX_SCAN_ROWS, MAX_TRANSFER, ScanPlan},
     },
-    CatalogError, PreviewFile, TableMetadata, check_snapshot, deletes, key, lineage, physical,
-    scan_manifests, tree,
+    CatalogError, TableMetadata, check_snapshot, deletes, key, lineage, physical, scan_manifests,
+    source::Source,
+    tree,
 };
 
-const MAX_READ: u64 = 32 << 20;
+const MAX_READ: u64 = MAX_TRANSFER as u64;
 const MAX_REQUESTS: u64 = 2048;
 const MAX_ENTRIES: usize = 1024;
 
@@ -62,6 +62,7 @@ pub(in crate::iceberg) struct Metrics {
     groups: usize,
     selected_groups: usize,
     selected_rows: u64,
+    peak_group_bytes: usize,
     read_bytes: u64,
     reads: u64,
 }
@@ -168,15 +169,47 @@ fn inspect(
     })
 }
 
-pub(in crate::iceberg) async fn files(
+struct File {
+    path: String,
+    source: Arc<Source>,
+    rows: u64,
+    deleted: Vec<u64>,
+}
+
+struct Open {
+    groups: std::vec::IntoIter<Group>,
+    footer: Bytes,
+    tail: Bytes,
+}
+
+#[derive(Default)]
+struct Cursor {
+    index: usize,
+    open: Option<Open>,
+    rows: u64,
+    expanded: u64,
+}
+
+#[derive(Default)]
+pub(in crate::iceberg) struct Scan {
+    files: Vec<File>,
+    projection: Arc<Projection>,
+    budget: Arc<Budget>,
+    max_rows: u64,
+    cursors: [Cursor; 2],
+    transferred: usize,
+    metrics: Metrics,
+}
+
+pub(in crate::iceberg) async fn plan_scan(
     repository: Uuid,
     layout: &StoreLayout<Store>,
     metadata: &TableMetadata,
     snapshot: &Snapshot,
     schema: &Value,
     plan: &ScanPlan,
-    metrics: &mut Metrics,
-) -> Result<Vec<PreviewFile>, CatalogError> {
+) -> Result<Scan, CatalogError> {
+    let mut metrics = Metrics::default();
     let root = tree::table_location(repository, metadata.table_uuid);
     let projection = Arc::new(Projection::new(schema, plan)?);
     let (paths, index) = scan_manifests(
@@ -254,75 +287,126 @@ pub(in crate::iceberg) async fn files(
         .check(repository, layout, &root, &live, upper)
         .await?;
     let masks = deletes::State::new(snapshot, &live, &verified, &root)?.masks();
-    let store = layout.store();
     let mut files = Vec::new();
-    let mut expanded = 0u64;
-    let mut payload = 0usize;
     for (path, deleted) in masks {
         let (source, claim, _) = verified.data_source(&path)?;
-        let (footer, offset, tail) = physical::footer(store, &source, &path, None).await?;
-        let bytes = footer.clone();
-        let fields = projection.clone();
-        let selected =
-            physical::decode(&path, move || inspect(&bytes, offset, claim.rows, &fields)).await?;
-        metrics.groups += selected.total;
-        metrics.selected_groups += selected.groups.len();
-        if selected.groups.is_empty() {
-            continue;
-        }
-        metrics.selected_files += 1;
-        let mut bytes = claim.size.to_le_bytes().to_vec();
-        bytes.extend_from_slice(&(footer.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&footer);
-        bytes.extend_from_slice(&(selected.groups.len() as u32).to_le_bytes());
-        for group in &selected.groups {
-            bytes.extend_from_slice(&group.index.to_le_bytes())
-        }
-        let mut mask = RoaringTreemap::new();
-        let mut positions = deleted.iter().peekable();
-        let mut base = 0;
-        for group in selected.groups {
+        files.push(File {
+            path,
+            source,
+            rows: claim.rows,
+            deleted: deleted.into_iter().collect(),
+        });
+    }
+    Ok(Scan {
+        files,
+        projection,
+        budget,
+        max_rows,
+        metrics,
+        ..Default::default()
+    })
+}
+
+impl Scan {
+    pub(in crate::iceberg) fn metrics(mut self) -> Metrics {
+        self.metrics.read_bytes = self.budget.bytes.load(Ordering::Relaxed);
+        self.metrics.reads = self.budget.requests.load(Ordering::Relaxed);
+        self.metrics
+    }
+
+    // Requests identify an input and a forward-only cursor. Only the server
+    // chooses the path, physical ranges, and generation for each group.
+    pub(in crate::iceberg) async fn next(
+        &mut self,
+        store: &Store,
+        cursor: usize,
+    ) -> Result<Vec<u8>, CatalogError> {
+        let cursor = self
+            .cursors
+            .get_mut(cursor)
+            .ok_or_else(|| unsupported("Invalid scan cursor"))?;
+        while let Some(file) = self.files.get(cursor.index) {
+            if cursor.open.is_none() {
+                let (footer, offset, tail) =
+                    physical::footer(store, &file.source, &file.path, None).await?;
+                let bytes = footer.clone();
+                let fields = self.projection.clone();
+                let rows = file.rows;
+                let selected =
+                    physical::decode(&file.path, move || inspect(&bytes, offset, rows, &fields))
+                        .await?;
+                self.metrics.groups += selected.total;
+                if !selected.groups.is_empty() {
+                    self.metrics.selected_files += 1;
+                }
+                cursor.open = Some(Open {
+                    groups: selected.groups.into_iter(),
+                    footer,
+                    tail,
+                });
+            }
+            let Some(open) = &mut cursor.open else {
+                return Err(unsupported("Missing scan state"));
+            };
+            let Some(group) = open.groups.next() else {
+                cursor.index += 1;
+                cursor.open = None;
+                continue;
+            };
             let count = group.rows.end - group.rows.start;
-            metrics.selected_rows = metrics.selected_rows.saturating_add(count);
-            expanded = expanded.saturating_add(group.expanded);
-            if metrics.selected_rows > max_rows || expanded > 64 << 20 {
+            cursor.rows = cursor.rows.saturating_add(count);
+            cursor.expanded = cursor.expanded.saturating_add(group.expanded);
+            if cursor.rows > self.max_rows || cursor.expanded > 64 << 20 {
                 return Err(unsupported(
                     "Query exceeds the selected row or expanded column budget",
                 ));
             }
-            // File-absolute delete ordinals must survive skipped row groups.
-            while let Some(pos) = positions.next_if(|p| *p < group.rows.end) {
-                if pos >= group.rows.start {
-                    mask.insert(base + (pos - group.rows.start));
-                }
+            // Send the footer once per opened file. Each following group reuses
+            // the same parsed metadata but owns only its projected chunks.
+            let mut bytes = Vec::new();
+            if open.footer.is_empty() {
+                bytes.extend_from_slice(&0u64.to_le_bytes());
+            } else {
+                bytes.extend_from_slice(&file.source.size.to_le_bytes());
+                bytes.extend_from_slice(&(open.footer.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(&std::mem::take(&mut open.footer));
             }
-            base += count;
+            bytes.extend_from_slice(&group.index.to_le_bytes());
+            // Ordinals are physical positions in the original file, including
+            // groups that pruning skipped. The decoder sees one group at a time.
+            let start = file.deleted.partition_point(|i| *i < group.rows.start);
+            let end = file.deleted.partition_point(|i| *i < group.rows.end);
+            bytes.extend_from_slice(&((end - start) as u32).to_le_bytes());
+            for pos in &file.deleted[start..end] {
+                bytes.extend_from_slice(&((*pos - group.rows.start) as u32).to_le_bytes());
+            }
+            let limit = || unsupported("Query exceeds worker input budget");
             for range in group.columns {
                 let start = range.start;
-                let tail_start = source.size - tail.len() as u64;
-                let chunk = if start >= tail_start {
-                    tail.slice((start - tail_start) as usize..(range.end - tail_start) as usize)
-                } else {
-                    source.read(store, &path, range).await?
-                };
-                if payload + bytes.len() + chunk.len() + 12 > MAX_READ as usize {
-                    return Err(unsupported("Query exceeds worker input budget"));
+                let len = usize::try_from(range.end - start).map_err(|_| limit())?;
+                if len > MAX_TRANSFER || self.transferred + bytes.len() + len + 12 > MAX_TRANSFER {
+                    return Err(limit());
                 }
+                let tail_start = file.source.size - open.tail.len() as u64;
+                let chunk = if start >= tail_start {
+                    open.tail
+                        .slice((start - tail_start) as usize..(range.end - tail_start) as usize)
+                } else {
+                    file.source.read(store, &file.path, range).await?
+                };
                 bytes.extend_from_slice(&start.to_le_bytes());
                 bytes.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
                 bytes.extend_from_slice(&chunk);
             }
+            self.transferred += bytes.len() + 4;
+            if self.transferred > MAX_TRANSFER {
+                return Err(limit());
+            }
+            self.metrics.selected_groups += 1;
+            self.metrics.selected_rows += count;
+            self.metrics.peak_group_bytes = self.metrics.peak_group_bytes.max(bytes.len());
+            return Ok(bytes);
         }
-        payload += bytes.len() + 8 + 4 * mask.len() as usize;
-        if payload > MAX_READ as usize {
-            return Err(unsupported("Query exceeds worker input budget"));
-        }
-        files.push(PreviewFile {
-            bytes: Bytes::from(bytes),
-            deleted: mask,
-        });
+        Ok(Vec::new())
     }
-    metrics.read_bytes = budget.bytes.load(Ordering::Relaxed);
-    metrics.reads = budget.requests.load(Ordering::Relaxed);
-    Ok(files)
 }

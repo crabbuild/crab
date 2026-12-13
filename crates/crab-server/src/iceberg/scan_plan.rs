@@ -3,6 +3,10 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+// A worker asks for the next group of an input (low bit) and a cursor
+// (second bit for a self-join). Only DONE switches stdout to Arrow IPC.
+pub(crate) const DONE: u8 = 255;
+pub(crate) const MAX_TRANSFER: usize = 32 << 20;
 pub(crate) const MAX_SCAN_ROWS: usize = 1_000_000;
 
 #[derive(Default, Serialize, Deserialize)]

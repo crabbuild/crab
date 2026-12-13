@@ -1,4 +1,4 @@
-//! One isolated SQL execution over verified, in-memory Crab table frames.
+//! One isolated SQL execution over server-selected Parquet groups.
 mod planner;
 mod projection;
 mod ranges;
@@ -27,7 +27,10 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-const MAX_INPUT: u64 = 68 * 1024 * 1024;
+use scan_plan::{DONE, MAX_TRANSFER, ScanPlan};
+
+const BATCH_SIZE: usize = 8192;
+type Fetch = Arc<dyn Fn(u8) -> Result<Bytes> + Send + Sync>;
 const MAX_RESULT: usize = 4 * 1024 * 1024;
 
 fn main() -> ExitCode {
@@ -59,22 +62,56 @@ fn run() -> Result<()> {
         #[cfg(target_os = "linux")]
         limit(Resource::As, 1024 * 1024 * 1024)?;
     }
-    let mut input = Vec::new();
-    std::io::stdin()
-        .take(MAX_INPUT + 1)
-        .read_to_end(&mut input)?;
-    if input.len() as u64 > MAX_INPUT {
-        return Err("input too large".into());
-    }
     let output = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(execute(
-            input.into(),
-            std::env::args().nth(1).as_deref() == Some("--plan"),
-        ))?;
-    std::io::stdout().lock().write_all(&output)?;
+        .block_on(serve())?;
+    let mut out = std::io::stdout().lock();
+    out.write_all(&[DONE])?;
+    out.write_all(&output)?;
+    out.flush()?;
     Ok(())
+}
+
+fn receive(limit: usize) -> Result<Bytes> {
+    let mut stdin = std::io::stdin().lock();
+    let mut len = [0; 4];
+    stdin.read_exact(&mut len)?;
+    let len = u32::from_le_bytes(len) as usize;
+    if len > limit {
+        return Err("oversized frame".into());
+    }
+    let mut bytes = vec![0; len];
+    stdin.read_exact(&mut bytes)?;
+    Ok(bytes.into())
+}
+
+async fn serve() -> Result<Vec<u8>> {
+    let (sql, aliases): (String, Vec<String>) = serde_json::from_slice(&receive(64 << 10)?)?;
+    if !(1..=2).contains(&aliases.len()) {
+        return Err("invalid input count".into());
+    }
+    let schemas = aliases
+        .iter()
+        .map(|_| receive(512 << 10))
+        .collect::<Result<Vec<_>>>()?;
+    // The isolated worker has one execution thread. A synchronous request
+    // cannot interleave with the other side of a join on the same pipe.
+    let fetch: Fetch = Arc::new(|request| {
+        let mut out = std::io::stdout().lock();
+        out.write_all(&[request])?;
+        out.flush()?;
+        receive(MAX_TRANSFER)
+    });
+    let query = prepare(&sql, &aliases, &schemas, fetch).await?;
+    let hints = serde_json::to_vec(&query.plans)?;
+    {
+        let mut out = std::io::stdout().lock();
+        out.write_all(&(hints.len() as u32).to_le_bytes())?;
+        out.write_all(&hints)?;
+        out.flush()?;
+    }
+    execute(query).await
 }
 
 fn frame(input: &mut Bytes) -> Result<Bytes> {
@@ -89,8 +126,13 @@ fn frame(input: &mut Bytes) -> Result<Bytes> {
     Ok(input.split_to(len))
 }
 
-async fn execute(mut input: Bytes, planning: bool) -> Result<Vec<u8>> {
-    let (sql, aliases): (String, Vec<String>) = serde_json::from_slice(&frame(&mut input)?)?;
+struct Query {
+    ctx: SessionContext,
+    plan: LogicalPlan,
+    plans: Vec<ScanPlan>,
+}
+
+async fn prepare(sql: &str, aliases: &[String], schemas: &[Bytes], fetch: Fetch) -> Result<Query> {
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_limit(128 * 1024 * 1024, 1.0)
         .with_disk_manager_builder(
@@ -105,12 +147,12 @@ async fn execute(mut input: Bytes, planning: bool) -> Result<Vec<u8>> {
         .with_config(
             SessionConfig::new()
                 .with_target_partitions(1)
-                .with_batch_size(1024),
+                .with_batch_size(BATCH_SIZE),
         )
         .build();
     let ctx = SessionContext::new_with_state(state);
-    for alias in &aliases {
-        let provider = projection::table(frame(&mut input)?)?;
+    for (i, (alias, schema)) in aliases.iter().zip(schemas).enumerate() {
+        let provider = projection::table(schema, None, i as u8, fetch.clone())?;
         if ctx
             .register_table(alias.as_str(), Arc::new(provider))?
             .is_some()
@@ -118,21 +160,43 @@ async fn execute(mut input: Bytes, planning: bool) -> Result<Vec<u8>> {
             return Err("duplicate input".into());
         }
     }
-    if !input.is_empty() {
-        return Err("unexpected bytes".into());
+    let mut plan = logical(&ctx, sql, aliases).await?;
+    let optimized = ctx.state().optimize(&plan)?;
+    let plans = planner::plans(&plan, &optimized, aliases)?;
+    // Bind only the columns the server will send. A full-schema scan can
+    // reuse its validated plan, including widened aggregate inputs.
+    let mut rebind = false;
+    for (i, ((alias, schema), selection)) in aliases.iter().zip(schemas).zip(&plans).enumerate() {
+        let provider = projection::table(schema, Some(selection), i as u8, fetch.clone())?;
+        let previous = ctx
+            .deregister_table(alias.as_str())?
+            .ok_or("unbound table")?;
+        if previous.schema() == datafusion::catalog::TableProvider::schema(&provider) {
+            ctx.register_table(alias.as_str(), previous)?;
+        } else {
+            ctx.register_table(alias.as_str(), Arc::new(provider))?;
+            rebind = true;
+        }
     }
-    let plan = ctx.state().create_logical_plan(&sql).await?;
+    if rebind {
+        plan = logical(&ctx, sql, aliases).await?;
+    }
+    Ok(Query { ctx, plan, plans })
+}
+
+async fn logical(ctx: &SessionContext, sql: &str, aliases: &[String]) -> Result<LogicalPlan> {
+    let plan = ctx.state().create_logical_plan(sql).await?;
     SQLOptions::new()
         .with_allow_ddl(false)
         .with_allow_dml(false)
         .with_allow_statements(false)
         .verify_plan(&plan)?;
-    validate(&plan, &aliases)?;
-    if planning {
-        let optimized = ctx.state().optimize(&plan)?;
-        let plans = planner::plans(&plan, &optimized, &aliases)?;
-        return Ok(serde_json::to_vec(&plans)?);
-    }
+    validate(&plan, aliases)?;
+    Ok(plan)
+}
+
+async fn execute(query: Query) -> Result<Vec<u8>> {
+    let Query { ctx, plan, .. } = query;
     let plan = widen_sums(plan)?;
     let mut stream = ctx
         .execute_logical_plan(plan)

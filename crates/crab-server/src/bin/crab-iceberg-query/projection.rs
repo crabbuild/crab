@@ -1,6 +1,12 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+};
 
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use datafusion::{
     arrow::{
         array::BooleanArray,
@@ -20,7 +26,10 @@ use datafusion::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Result, frame, scan_plan::MAX_SCAN_ROWS};
+use super::{
+    BATCH_SIZE, Fetch, Result, ranges,
+    scan_plan::{MAX_SCAN_ROWS, ScanPlan},
+};
 
 #[derive(Deserialize)]
 struct Projection {
@@ -86,13 +95,14 @@ fn promotes(from: &DataType, to: &DataType) -> bool {
     }
 }
 
-// Retain only the bounded sparse input. Every execution (including a
-// self-join) gets its own cursor, decoder and file-local delete positions.
+// Self-joins need independent, forward-only cursors over one bound input.
 #[derive(Clone)]
 struct Partition {
     schema: SchemaRef,
     projection: Arc<Projection>,
-    files: Bytes,
+    input: u8,
+    cursors: Arc<AtomicU8>,
+    fetch: Fetch,
 }
 
 impl std::fmt::Debug for Partition {
@@ -101,8 +111,16 @@ impl std::fmt::Debug for Partition {
     }
 }
 
-pub(super) fn table(mut bytes: Bytes) -> Result<StreamingTable> {
-    let projection: Projection = serde_json::from_slice(&frame(&mut bytes)?)?;
+pub(super) fn table(
+    bytes: &[u8],
+    plan: Option<&ScanPlan>,
+    input: u8,
+    fetch: Fetch,
+) -> Result<StreamingTable> {
+    let mut projection: Projection = serde_json::from_slice(bytes)?;
+    if let Some(plan) = plan {
+        projection.fields.retain(|f| plan.columns.contains(&f.name));
+    }
     let fields = projection
         .fields
         .iter()
@@ -112,7 +130,9 @@ pub(super) fn table(mut bytes: Bytes) -> Result<StreamingTable> {
     let partition = Partition {
         schema: schema.clone(),
         projection: Arc::new(projection),
-        files: bytes,
+        input,
+        fetch,
+        cursors: Arc::new(AtomicU8::new(0)),
     };
     Ok(StreamingTable::try_new(schema, vec![Arc::new(partition)])?)
 }
@@ -125,6 +145,8 @@ impl PartitionStream for Partition {
     fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
         let mut cursor = Cursor {
             partition: self.clone(),
+            id: self.cursors.fetch_add(1, Ordering::Relaxed),
+            file: ranges::File::default(),
             current: None,
             physical_rows: 0,
         };
@@ -141,7 +163,7 @@ impl PartitionStream for Partition {
     }
 }
 
-struct File {
+struct Group {
     reader: datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReader,
     ids: HashMap<i32, usize>,
     deleted: Vec<usize>,
@@ -151,24 +173,20 @@ struct File {
 
 struct Cursor {
     partition: Partition,
-    current: Option<File>,
+    id: u8,
+    file: ranges::File,
+    current: Option<Group>,
     physical_rows: usize,
 }
 
 impl Cursor {
-    fn open(&mut self) -> Result<File> {
-        let bytes = &mut self.partition.files;
+    fn open(&mut self, bytes: Bytes) -> Result<Group> {
         let projection = &self.partition.projection;
-        if bytes.len() < 8 {
-            return Err("short file header".into());
-        }
-        let len = bytes.get_u32_le() as usize;
-        let count = bytes.get_u32_le() as usize;
-        if count > 100_000 || bytes.len() < count * 4 || bytes.len() - count * 4 < len {
-            return Err("short file frame".into());
-        }
-        let deleted: Vec<_> = (0..count).map(|_| bytes.get_u32_le() as usize).collect();
-        let (builder, expected) = super::ranges::Ranges::reader(bytes.split_to(len))?;
+        let ranges::Group {
+            builder,
+            rows: expected,
+            deleted,
+        } = self.file.group(bytes)?;
         if expected > MAX_SCAN_ROWS - self.physical_rows {
             return Err("input exceeds the row budget".into());
         }
@@ -191,16 +209,11 @@ impl Cursor {
             }
         }
         let mask = ProjectionMask::roots(builder.parquet_schema(), selected);
-        if deleted.windows(2).any(|w| w[0] >= w[1])
-            || deleted.last().is_some_and(|i| *i >= expected)
-        {
-            return Err("invalid delete positions".into());
-        }
         let reader = builder
             .with_projection(mask)
-            .with_batch_size(1024)
+            .with_batch_size(BATCH_SIZE)
             .build()?;
-        Ok(File {
+        Ok(Group {
             reader,
             ids,
             deleted,
@@ -212,10 +225,14 @@ impl Cursor {
     fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
         loop {
             let Some(file) = &mut self.current else {
-                if self.partition.files.is_empty() {
+                if self.id > 1 {
+                    return Err("too many scans".into());
+                }
+                let bytes = (self.partition.fetch)(self.partition.input | (self.id << 1))?;
+                if bytes.is_empty() {
                     return Ok(None);
                 }
-                self.current = Some(self.open()?);
+                self.current = Some(self.open(bytes)?);
                 continue;
             };
             let Some(raw) = file.reader.next() else {
@@ -239,6 +256,10 @@ impl Cursor {
                     if !promotes(source.data_type(), target) {
                         return Err("unsupported physical type".into());
                     }
+                    if source.data_type() == target {
+                        arrays.push(source.clone());
+                        continue;
+                    }
                     cast_with_options(
                         source,
                         target,
@@ -259,7 +280,8 @@ impl Cursor {
             let projected =
                 RecordBatch::try_new_with_options(Arc::clone(schema), arrays, &options)?;
             let end = offset + raw.num_rows();
-            let live = if deleted.is_empty() {
+            let first = deleted.partition_point(|i| *i < offset);
+            let live = if deleted.get(first).is_none_or(|i| *i >= end) {
                 projected
             } else {
                 let keep = BooleanArray::from_iter(

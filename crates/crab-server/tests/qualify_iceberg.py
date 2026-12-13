@@ -263,6 +263,13 @@ def compare_native_queries(spark):
     count = compare("SELECT count(*) AS n FROM t")
     ids = compare("SELECT count(*) AS n, sum(id) AS total FROM t")
     assert count["read_bytes"] < ids["read_bytes"] < 2 << 20, (count, ids)
+    assert 0 < ids["peak_group_bytes"] < ids["read_bytes"] // 4, ids
+    # One ordered physical file, with id=2 deleted in its first group.
+    # Reading every label would exceed the transfer budget before LIMIT.
+    limited = compare("SELECT id, label FROM t LIMIT 3")
+    assert limited["selected_groups"] == 1 < limited["groups"], limited
+    assert limited["reads"] <= 6 and limited["read_bytes"] < 2 << 20, limited
+    print("Native demand scan", limited, flush=True)
     stripe = compare("SELECT id, label FROM t WHERE id >= 40000 AND id < 40500 ORDER BY id")
     assert 0 < stripe["selected_groups"] < stripe["groups"] and stripe["read_bytes"] < 8 << 20, stripe
     assert stripe["selected_rows"] < 40960
@@ -318,6 +325,16 @@ def compare_native_queries(spark):
         assert scan["selected_groups"] == stripe["selected_groups"] < scan["groups"], scan
         assert scan["reads"] <= 5 and scan["read_bytes"] < ids["read_bytes"], scan
         assert scan["selected_manifests"] == scan["manifests"] == 2, scan
+
+    # A shared input needs independent cursors even when the optimizer
+    # drives the right side first. Only distinct bindings infer ranges.
+    shared = join.replace("FROM a JOIN b", "FROM t a JOIN t b")
+    metrics = {}
+    actual = query(shared, metrics=metrics, t=("v3_ranges", None))
+    assert actual == [row.asDict() for row in spark.sql(reference).collect()]
+    assert metrics["selected_groups"] == 2 * ids["selected_groups"], metrics
+    assert metrics["reads"] <= 2 * ids["reads"], metrics
+    print("Native shared scan", metrics, flush=True)
 
     reads = 0
     for name in ("v3_changes", "upgraded_deletes", "equality", "upgraded_equality"):

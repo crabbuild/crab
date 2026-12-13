@@ -10,15 +10,15 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
+    process::{Child, ChildStdin, ChildStdout, Command},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
     Catalog, CatalogError, Failure, Namespace, TableName,
-    scan_plan::ScanPlan,
-    snapshot::{Pinned, Scan},
+    scan_plan::{DONE, ScanPlan},
+    snapshot::{InputScan, Pinned},
 };
 use crate::{
     api::read_admission,
@@ -230,117 +230,155 @@ async fn run(
     };
     let commit = reader.commit();
     let result = tokio::select! {
+        biased;
         _ = &mut stop => Err(Failure::Catalog(busy())),
+        error = reader.expired() => Err(error.into()),
         result = async {
+            // Overlap process startup with binding, but send no table bytes
+            // until the lease, pinned metadata and access checks succeed.
+            let mut worker = Worker::spawn()?;
             change(catalog, lease, Action::Bind { commit: commit.clone() }).await?;
             let mut bindings = Vec::new();
-            let mut schemas = Vec::new();
             for (table, snapshot) in tables {
-                let bound = reader.bind(table, *snapshot).await?;
-                schemas.push(bound.frame()?);
-                bindings.push(bound);
+                bindings.push(reader.bind(table, *snapshot).await?);
             }
             authorize(catalog).await?;
-            let hints = worker(request, schemas, true).await?;
-            let plans: Vec<ScanPlan> = serde_json::from_slice(&hints).map_err(|_| busy())?;
+            let aliases = request.inputs.iter().map(|s| &s.alias).collect::<Vec<_>>();
+            worker.send(&super::tree::canonical(&(&request.sql, aliases))?).await?;
+            for bound in &bindings {
+                worker.send(&bound.schema_bytes()?).await?;
+            }
+            let plans = worker.plans().await?;
             if plans.len() != bindings.len() {
                 return Err(busy().into());
             }
-            let mut rows = Vec::new();
+            let mut inputs = Vec::new();
             for (bound, plan) in bindings.into_iter().zip(plans) {
-                rows.push(reader.capture(bound, &Scan::Query(plan)).await?);
+                inputs.push(reader.scan(bound, &plan).await?);
             }
-            Ok::<_, Failure>(rows)
+            authorize(catalog).await?;
+            let output = worker.execute(catalog, &mut inputs).await?;
+            Ok::<_, Failure>((inputs, output))
         } => result,
     };
-    // All file bytes and masks are private now. No further storage access
-    // is needed, so GC can resume while the worker computes.
-    let rows = reader.finish(result).await?;
+    // A decoder may pull another group until the worker finishes. End the
+    // retention claim only after the worker exits or is cancelled.
+    let (rows, bytes) = reader.finish(result).await?;
     let inputs = request
         .inputs
         .iter()
-        .zip(&rows)
+        .zip(rows)
         .map(|(source, rows)| {
             serde_json::json!({
-                "alias": source.alias,
-                "uuid": rows.table,
-                "schema": rows.schema,
-                "scan": rows.metrics,
-                "snapshot": rows.snapshot.map(|s| s.to_string())
+                "alias": source.alias, "uuid": rows.table, "schema": rows.schema,
+                "scan": rows.scan.metrics(), "snapshot": rows.snapshot.map(|s| s.to_string())
             })
         })
-        .collect::<Vec<_>>();
-    let bytes = tokio::select! {
-        biased;
-        _ = &mut stop => return Err(busy()),
-        output = async {
-            authorize(catalog).await?;
-            let frames = rows.into_iter().map(|row| row.payload).collect();
-            worker(request, frames, false).await
-        } => output?,
-    };
+        .collect();
     Ok((commit, serde_json::Value::Array(inputs).to_string(), bytes))
 }
 
-async fn worker(
-    request: &Request,
-    frames: Vec<Vec<u8>>,
-    planning: bool,
-) -> Result<Vec<u8>, CatalogError> {
-    let aliases = request.inputs.iter().map(|s| &s.alias).collect::<Vec<_>>();
-    let header = super::tree::canonical(&(&request.sql, aliases))?;
-    #[cfg(test)]
-    let exe =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/crab-server");
-    #[cfg(not(test))]
-    let exe = std::env::current_exe().map_err(|_| busy())?;
-    let path = exe.with_file_name(format!(
-        "crab-iceberg-query{}",
-        std::env::consts::EXE_SUFFIX
-    ));
-    let mut command = Command::new(path);
-    if planning {
-        command.arg("--plan");
+struct Worker {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+}
+
+const MAX_RESULT: u64 = 4 << 20;
+
+impl Worker {
+    fn spawn() -> Result<Self, CatalogError> {
+        #[cfg(test)]
+        let exe =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/crab-server");
+        #[cfg(not(test))]
+        let exe = std::env::current_exe().map_err(|_| busy())?;
+        let path = exe.with_file_name(format!(
+            "crab-iceberg-query{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        let mut child = Command::new(path)
+            .env_clear()
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| {
+                tracing::error!(%error,"could not start Iceberg query worker");
+                busy()
+            })?;
+        let stdin = child.stdin.take().ok_or_else(busy)?;
+        let stdout = child.stdout.take().ok_or_else(busy)?;
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+        })
     }
-    let mut child = command
-        .env_clear()
-        .kill_on_drop(true)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| {
-            tracing::error!(%error,"could not start Iceberg query worker");
-            busy()
-        })?;
-    let mut stdin = child.stdin.take().ok_or_else(busy)?;
-    for frame in std::iter::once(header).chain(frames) {
-        stdin
-            .write_u32_le(frame.len() as u32)
+
+    async fn send(&mut self, bytes: &[u8]) -> Result<(), CatalogError> {
+        self.stdin
+            .write_u32_le(bytes.len() as u32)
             .await
             .map_err(|_| busy())?;
-        stdin.write_all(&frame).await.map_err(|_| busy())?;
+        self.stdin.write_all(bytes).await.map_err(|_| busy())
     }
-    drop(stdin);
-    let mut output = Vec::new();
-    const MAX_RESULT: u64 = 4 * 1024 * 1024;
-    child
-        .stdout
-        .take()
-        .ok_or_else(busy)?
-        .take(MAX_RESULT + 1)
-        .read_to_end(&mut output)
-        .await
-        .map_err(|_| busy())?;
-    if output.len() as u64 > MAX_RESULT {
-        return Err(busy());
+
+    async fn exit(&mut self) -> Result<(), CatalogError> {
+        match self.child.wait().await.map_err(|_| busy())?.code() {
+            Some(0) => Ok(()),
+            Some(2) => Err(CatalogError::BadRequest(
+                "Unsupported SQL, table projection or query limit exceeded".into(),
+            )),
+            _ => Err(busy()),
+        }
     }
-    let status = child.wait().await.map_err(|_| busy())?;
-    match status.code() {
-        Some(0) if !output.is_empty() => Ok(output),
-        Some(2) => Err(CatalogError::BadRequest(
-            "Unsupported SQL, table projection or query limit exceeded".into(),
-        )),
-        _ => Err(busy()),
+
+    async fn plans(&mut self) -> Result<Vec<ScanPlan>, CatalogError> {
+        let Ok(len) = self.stdout.read_u32_le().await else {
+            self.exit().await?;
+            return Err(busy());
+        };
+        if u64::from(len) > MAX_RESULT {
+            return Err(busy());
+        }
+        let mut hints = vec![0; len as usize];
+        self.stdout
+            .read_exact(&mut hints)
+            .await
+            .map_err(|_| busy())?;
+        serde_json::from_slice(&hints).map_err(|_| busy())
+    }
+
+    async fn execute(
+        &mut self,
+        catalog: &Catalog,
+        inputs: &mut [InputScan],
+    ) -> Result<Vec<u8>, CatalogError> {
+        let store = catalog.repository.layout.store();
+        loop {
+            let Ok(request) = self.stdout.read_u8().await else {
+                self.exit().await?;
+                return Err(busy());
+            };
+            if request == DONE {
+                break;
+            }
+            let input = inputs.get_mut(usize::from(request & 1)).ok_or_else(busy)?;
+            let bytes = input.scan.next(store, usize::from(request >> 1)).await?;
+            self.send(&bytes).await?;
+        }
+        let mut output = Vec::new();
+        (&mut self.stdout)
+            .take(MAX_RESULT + 1)
+            .read_to_end(&mut output)
+            .await
+            .map_err(|_| busy())?;
+        if output.is_empty() || output.len() as u64 > MAX_RESULT {
+            return Err(busy());
+        }
+        self.exit().await?;
+        Ok(output)
     }
 }

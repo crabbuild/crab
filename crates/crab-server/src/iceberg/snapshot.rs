@@ -45,12 +45,6 @@ pub(super) struct Pinned<'a> {
     _owner: RetainedRead,
 }
 
-pub(super) enum Scan {
-    Preview,
-    #[cfg(feature = "iceberg-query")]
-    Query(ScanPlan),
-}
-
 pub(super) struct Bound {
     metadata: TableMetadata,
     requested: Option<i64>,
@@ -58,27 +52,34 @@ pub(super) struct Bound {
 }
 
 impl Bound {
-    pub(super) fn frame(&self) -> Result<Vec<u8>, CatalogError> {
+    fn frame(&self) -> Result<Vec<u8>, CatalogError> {
+        let schema = self.schema_bytes()?;
+        let mut frame = (schema.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(&schema);
+        Ok(frame)
+    }
+
+    pub(super) fn schema_bytes(&self) -> Result<Vec<u8>, CatalogError> {
         let error = || unsupported("The Iceberg schema is unavailable for table queries");
         let schema = serde_json::to_vec(&self.schema).map_err(|_| error())?;
         if schema.len() > MAX_SCHEMA_BYTES {
             return Err(error());
         }
-        let mut frame = (schema.len() as u32).to_le_bytes().to_vec();
-        frame.extend_from_slice(&schema);
-        Ok(frame)
+        Ok(schema)
     }
 }
 
 pub(super) struct Rows {
-    #[cfg(feature = "iceberg-query")]
-    pub metrics: scan::Metrics,
     pub table: Uuid,
-    #[cfg(feature = "iceberg-query")]
-    pub snapshot: Option<i64>,
-    #[cfg(feature = "iceberg-query")]
-    pub schema: i32,
     pub payload: Vec<u8>,
+}
+
+#[cfg(feature = "iceberg-query")]
+pub(super) struct InputScan {
+    pub table: Uuid,
+    pub snapshot: Option<i64>,
+    pub schema: i32,
+    pub scan: scan::Scan,
 }
 
 fn lost() -> CatalogError {
@@ -150,64 +151,73 @@ impl<'a> Pinned<'a> {
         requested: Option<i64>,
     ) -> Result<Rows, Failure> {
         let bound = self.bind(table, requested).await?;
-        self.capture(bound, &Scan::Preview).await
-    }
-
-    pub(super) async fn capture(&self, bound: Bound, scan: &Scan) -> Result<Rows, Failure> {
         tokio::select! {
             biased;
             _ = self.pin.cancellation().cancelled() => Err(lost().into()),
-            result = self.load(bound,scan) => result,
+            result = self.preview(bound) => result,
         }
     }
 
-    async fn load(&self, bound: Bound, scan: &Scan) -> Result<Rows, Failure> {
+    #[cfg(feature = "iceberg-query")]
+    pub(super) async fn expired(&self) -> CatalogError {
+        self.pin.cancellation().cancelled().await;
+        lost()
+    }
+
+    #[cfg(feature = "iceberg-query")]
+    pub(super) async fn scan(
+        &self,
+        mut bound: Bound,
+        plan: &ScanPlan,
+    ) -> Result<InputScan, CatalogError> {
         let repository = &self.catalog.repository;
-        #[cfg(feature = "iceberg-query")]
-        let mut bound = bound;
-        #[cfg(feature = "iceberg-query")]
-        if let Scan::Query(plan) = scan {
-            let fields = bound.schema["fields"]
-                .as_array_mut()
-                .ok_or_else(|| unsupported("Missing projection fields"))?;
-            fields.retain(|field| {
-                field["name"]
-                    .as_str()
-                    .is_some_and(|name| plan.columns.contains(name))
-            });
-        }
+        let metadata = &bound.metadata;
+        let (snapshot, schema) = metadata.select_snapshot(bound.requested)?;
+        let fields = bound.schema["fields"]
+            .as_array_mut()
+            .ok_or_else(|| unsupported("Missing projection fields"))?;
+        fields.retain(|field| {
+            field["name"]
+                .as_str()
+                .is_some_and(|name| plan.columns.contains(name))
+        });
+        let scan = match snapshot {
+            Some(snapshot) => {
+                scan::plan_scan(
+                    repository.id,
+                    &repository.layout,
+                    metadata,
+                    snapshot,
+                    &bound.schema,
+                    plan,
+                )
+                .await?
+            }
+            None => scan::Scan::default(),
+        };
+        Ok(InputScan {
+            table: metadata.table_uuid,
+            schema,
+            snapshot: snapshot.map(|s| s.snapshot_id),
+            scan,
+        })
+    }
+
+    async fn preview(&self, bound: Bound) -> Result<Rows, Failure> {
+        let repository = &self.catalog.repository;
         let mut payload = bound.frame()?;
         let metadata = &bound.metadata;
-        let (snapshot, _schema_id) = metadata.select_snapshot(bound.requested)?;
-        #[cfg(feature = "iceberg-query")]
-        let mut metrics = scan::Metrics::default();
+        let (snapshot, _) = metadata.select_snapshot(bound.requested)?;
         if let Some(snapshot) = snapshot {
-            let files = match scan {
-                Scan::Preview => {
-                    let root = tree::table_location(repository.id, metadata.table_uuid);
-                    dependencies::preview_files(
-                        repository.id,
-                        &repository.layout,
-                        &root,
-                        metadata,
-                        snapshot,
-                    )
-                    .await?
-                }
-                #[cfg(feature = "iceberg-query")]
-                Scan::Query(plan) => {
-                    scan::files(
-                        repository.id,
-                        &repository.layout,
-                        metadata,
-                        snapshot,
-                        &bound.schema,
-                        plan,
-                        &mut metrics,
-                    )
-                    .await?
-                }
-            };
+            let root = tree::table_location(repository.id, metadata.table_uuid);
+            let files = dependencies::preview_files(
+                repository.id,
+                &repository.layout,
+                &root,
+                metadata,
+                snapshot,
+            )
+            .await?;
             for file in files {
                 payload.extend_from_slice(&(file.bytes.len() as u32).to_le_bytes());
                 payload.extend_from_slice(&(file.deleted.len() as u32).to_le_bytes());
@@ -221,12 +231,6 @@ impl<'a> Pinned<'a> {
         }
         Ok(Rows {
             table: metadata.table_uuid,
-            #[cfg(feature = "iceberg-query")]
-            metrics,
-            #[cfg(feature = "iceberg-query")]
-            snapshot: snapshot.map(|s| s.snapshot_id),
-            #[cfg(feature = "iceberg-query")]
-            schema: _schema_id,
             payload,
         })
     }
