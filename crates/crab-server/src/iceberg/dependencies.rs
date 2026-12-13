@@ -1,4 +1,5 @@
 mod deletes;
+mod equality;
 mod lineage;
 mod physical;
 mod puffin;
@@ -157,6 +158,26 @@ fn applicable(file: &DataFile, delete: &DataFile, vector: &Vector) -> Result<(),
     Ok(())
 }
 
+fn check_partition(
+    path: &str,
+    descriptor: Manifest,
+    references: &References,
+    specs: &BTreeMap<i32, std::collections::BTreeSet<i32>>,
+) -> Result<(), CatalogError> {
+    let expected = specs
+        .get(&descriptor.spec_id)
+        .ok_or_else(|| invalid(path, "Unknown Iceberg partition spec ID"))?;
+    if let Some(fields) = &references.partition_fields
+        && (fields.len() != expected.len() || fields.values().any(|id| !expected.contains(id)))
+    {
+        return Err(invalid(
+            path,
+            "Partition field IDs disagree with Iceberg spec",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn verify(
     repository: Uuid,
     layout: &StoreLayout<Store>,
@@ -166,7 +187,7 @@ pub(super) async fn verify(
     let root = tree::table_location(repository, metadata.table_uuid);
     let mut cache = Index::open(cache).await;
     let mut index = BTreeMap::<String, VerifiedManifest>::new();
-    let mut verified = lineage::Verifier::default();
+    let mut verified = lineage::Verifier::new(&metadata.schemas, &metadata.partition_specs);
     let mut remaining = MAX_REFERENCES;
     let mut files = Files::new();
     let vectors = metadata.format_version == 3;
@@ -231,18 +252,7 @@ pub(super) async fn verify(
             // A cached manifest can be reused under different table metadata.
             // Resolve its field IDs against this table even on a cache hit.
             if let Some(specs) = &specs {
-                let expected = specs
-                    .get(&descriptor.spec_id)
-                    .ok_or_else(|| invalid(path, "Unknown Iceberg partition spec ID"))?;
-                if let Some(fields) = &references.partition_fields
-                    && (fields.len() != expected.len()
-                        || fields.values().any(|id| !expected.contains(id)))
-                {
-                    return Err(invalid(
-                        path,
-                        "Partition field IDs disagree with Iceberg spec",
-                    ));
-                }
+                check_partition(path, descriptor, &references, specs)?;
             }
             // Rewritten v2 manifests may carry old position deletes. Only
             // the file sequence identifies when the physical file was added.
@@ -287,7 +297,7 @@ pub(super) async fn verify(
             verified
                 .check(repository, layout, &root, &live, upper)
                 .await?;
-            history.observe(snapshot, &live, &verified, &root)?;
+            history.observe(snapshot, &live, &verified, &root).await?;
         }
     }
     drop(index);
@@ -446,6 +456,7 @@ enum Start {
 
 #[derive(Serialize, Deserialize)]
 struct DataFile {
+    equality_ids: Vec<i32>,
     target: Option<String>,
     start: Start,
     rows: u64,
@@ -455,8 +466,8 @@ struct DataFile {
 }
 
 pub(super) struct PreviewFile {
-    pub(super) size: u64,
-    pub(super) vector: Option<Vector>,
+    pub(super) bytes: Bytes,
+    pub(super) deleted: roaring::RoaringTreemap,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -498,9 +509,12 @@ pub(super) async fn preview_files(
     repository: Uuid,
     layout: &StoreLayout<Store>,
     root: &str,
-    manifest_list: &str,
-    format_version: u8,
-) -> Result<BTreeMap<String, PreviewFile>, CatalogError> {
+    metadata: &TableMetadata,
+    snapshot: &super::metadata::Snapshot,
+) -> Result<Vec<PreviewFile>, CatalogError> {
+    use super::preview::{MAX_DATA_BYTES, MAX_ROWS, MAX_VECTOR_BYTES, unsupported};
+    let manifest_list = &snapshot.manifest_list;
+    let format_version = metadata.format_version;
     let list = read(
         repository,
         layout,
@@ -523,9 +537,10 @@ pub(super) async fn preview_files(
     if manifests.files.len() > PREVIEW_FILE_LIMIT {
         return Err(limit());
     }
-    let mut files = BTreeMap::new();
-    let mut vectors = BTreeMap::new();
-    for (location, descriptor) in manifests.manifests {
+    let mut index = BTreeMap::new();
+    let specs = metadata.partition_ids()?;
+    let mut count = 0;
+    for (location, &descriptor) in &manifests.manifests {
         let size = descriptor.size;
         if size > PREVIEW_MANIFEST_BYTES || size > PREVIEW_STORED_MANIFEST_BYTES - stored_bytes {
             return Err(super::preview::unsupported(
@@ -537,7 +552,7 @@ pub(super) async fn preview_files(
             repository,
             layout,
             root,
-            &location,
+            location,
             Some(size),
             PREVIEW_MANIFEST_BYTES,
         )
@@ -552,51 +567,57 @@ pub(super) async fn preview_files(
         )
         .await?;
         if entries.preview_blocked {
-            return Err(super::preview::unsupported(
-                "The snapshot has legacy delete files or data outside the supported Parquet format",
+            return Err(unsupported(
+                "The snapshot uses encrypted files or data outside the supported Parquet format",
             ));
         }
-        for (path, data) in entries.records {
-            if files.insert(path, data).is_some() {
-                return Err(super::preview::unsupported(
-                    "The snapshot references a data file more than once",
-                ));
-            }
-        }
-        for (target, vector) in entries.vectors {
-            if vectors.insert(target, vector).is_some() {
-                return Err(super::preview::unsupported(
-                    "Multiple deletion vectors target one data file",
-                ));
-            }
-        }
-        if files.len() > PREVIEW_FILE_LIMIT || vectors.len() > PREVIEW_FILE_LIMIT {
+        check_partition(location, descriptor, &entries, &specs)?;
+        count += entries.claims.len() + entries.vectors.len();
+        if count > PREVIEW_FILE_LIMIT {
             return Err(limit());
         }
+        index.insert(
+            location.clone(),
+            VerifiedManifest {
+                descriptor,
+                references: entries,
+            },
+        );
     }
-    if vectors.keys().any(|target| !files.contains_key(target)) {
-        return Err(super::preview::unsupported(
-            "A deletion vector targets a file outside the selected snapshot",
-        ));
+    let upper = metadata.next_row_id.unwrap_or(i64::MAX);
+    let live = check_snapshot(snapshot, &manifests.manifests, &index, upper)?;
+    let mut bytes = 0;
+    let mut rows = [0, 0];
+    for file in live.values() {
+        let vector_bytes = file.vector.as_ref().map_or(0, Vector::size);
+        if file.claim.size == 0
+            || vector_bytes > MAX_VECTOR_BYTES
+            || file.claim.size.saturating_add(vector_bytes) > MAX_DATA_BYTES - bytes
+        {
+            return Err(unsupported(
+                "The snapshot exceeds the browser scan byte limit",
+            ));
+        }
+        bytes += file.claim.size + vector_bytes;
+        rows[usize::from(file.claim.content != 0)] += file.claim.rows;
+        rows[1] += file.vector.as_ref().map_or(0, |v| v.cardinality);
+        if rows.iter().any(|n| *n > u64::from(MAX_ROWS)) {
+            return Err(unsupported(
+                "The snapshot exceeds the browser data or delete row limit",
+            ));
+        }
     }
-    files
-        .into_iter()
-        .map(|(path, data)| {
-            let vector = if let Some((delete, vector)) = vectors.remove(&path) {
-                applicable(&data, &delete, &vector)?;
-                Some(vector)
-            } else {
-                None
-            };
-            Ok((
-                path,
-                PreviewFile {
-                    size: data.size,
-                    vector,
-                },
-            ))
-        })
-        .collect()
+    let mut verified = lineage::Verifier::preview(metadata);
+    verified
+        .check(repository, layout, root, &live, upper)
+        .await
+        .map_err(|e| match e {
+            CatalogError::BadRequest(reason) => {
+                unsupported(&format!("Invalid Iceberg data or delete file: {reason}"))
+            }
+            other => other,
+        })?;
+    deletes::State::new(snapshot, &live, &verified, root)?.preview()
 }
 
 fn insert(files: &mut Files, path: String, size: u64) -> Result<(), CatalogError> {
@@ -943,6 +964,9 @@ fn reference(
                 Some(Value::Long(count)) => u64::try_from(*count)?,
                 _ => return Err("Missing Iceberg record count".into()),
             };
+            if content == 2 && rows == 0 {
+                return Err("Empty equality delete file".into());
+            }
             let first = row_id(&file)?;
             if content != 0 && first.is_some() {
                 return Err("Delete files cannot assign row IDs".into());
@@ -973,7 +997,7 @@ fn reference(
             if sequence > file_sequence || file_sequence > manifest.sequence {
                 return Err("Invalid Iceberg data or file sequence number".into());
             }
-            if vectors && !preview && !is_vector {
+            if (vectors || preview) && !is_vector {
                 let format = match file.get("file_format") {
                     _ if is_parquet => physical::Format::Parquet,
                     Some(Value::String(name)) if name.eq_ignore_ascii_case("avro") => {
@@ -1014,7 +1038,9 @@ fn reference(
             } else {
                 None
             };
+            let equality_ids = equality::ids(content, optional(file.get("equality_ids")))?;
             let data = DataFile {
+                equality_ids,
                 target,
                 start,
                 size,
@@ -1044,7 +1070,7 @@ fn reference(
                     );
                 }
             } else {
-                references.preview_blocked |= content != 0 || !is_parquet;
+                references.preview_blocked |= content == 0 && !is_parquet;
                 if references.records.insert(path.clone(), data).is_some() {
                     return Err("Repeated Iceberg content file".into());
                 }
@@ -1165,6 +1191,7 @@ mod tests {
     #[test]
     fn vector_applicability_includes_spec_partition_sequence_and_cardinality() {
         let file = |spec_id, part, sequence, rows| DataFile {
+            equality_ids: Vec::new(),
             target: None,
             start: Start::Inherited(0),
             size: 1,

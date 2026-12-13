@@ -1,4 +1,4 @@
-//! Project lineage and position delete columns by Iceberg field ID.
+//! Project lineage, position deletes and equality keys by Iceberg field ID.
 //! Ordinary Parquet data outside the initial tail stays in storage.
 
 use std::{ops::Range, sync::Arc};
@@ -19,7 +19,7 @@ use parquet::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{CatalogError, invalid, lineage::Rows, load_error};
+use super::{CatalogError, equality::Plan, invalid, lineage::Rows, load_error};
 
 const FILE_PATH: i32 = 2147483546;
 const POSITION: i32 = 2147483545;
@@ -56,6 +56,8 @@ struct Chunk {
 }
 
 struct Group {
+    rows: usize,
+    equality: std::collections::BTreeMap<i32, Chunk>,
     offset: u64,
     columns: [Option<Chunk>; 2],
 }
@@ -90,8 +92,18 @@ pub(super) async fn verify(
     claim: Claim,
     upper: i64,
     mut lineage: Rows,
+    plan: Arc<Plan>,
 ) -> Result<Rows, CatalogError> {
-    let read = |range| read(store, path, location, claim.size, range);
+    let source = lineage.source.clone();
+    let read = |range: Range<u64>| {
+        let source = source.as_ref();
+        async move {
+            match source {
+                Some(bytes) => Ok(bytes.slice(range.start as usize..range.end as usize)),
+                None => read(store, path, location, claim.size, range).await,
+            }
+        }
+    };
     if claim.format == Format::Avro {
         if claim.size == 0 || claim.size > LIMIT {
             return Err(invalid(location, "Invalid or oversized v3 Avro file"));
@@ -100,6 +112,9 @@ pub(super) async fn verify(
         return decode(location, move || {
             let mut rows = 0;
             iceberg_avro::visit_with_schema(&bytes, LIMIT as usize, |schema, value| {
+                if plan.active() {
+                    plan.avro(schema, &value, rows, &mut lineage)?;
+                }
                 match claim.content {
                     0 => {
                         if let Some(id) =
@@ -149,7 +164,8 @@ pub(super) async fn verify(
     } else {
         tail.slice((offset - start) as usize..end)
     };
-    let groups = decode(location, move || inspect(&footer, offset, claim)).await?;
+    let schema = plan.clone();
+    let groups = decode(location, move || inspect(&footer, offset, claim, &schema)).await?;
     let chunk_bytes = |chunk: &Chunk| {
         let range = chunk.range.clone();
         let tail = &tail;
@@ -162,6 +178,21 @@ pub(super) async fn verify(
         }
     };
     for group in groups {
+        // Apply equality matches first. A deleted physical row must not
+        // contribute a stored ID to the snapshot uniqueness check.
+        if plan.active() {
+            let mut chunks = std::collections::BTreeMap::new();
+            for (id, chunk) in group.equality {
+                let bytes = chunk_bytes(&chunk).await?;
+                chunks.insert(id, (chunk.column, bytes));
+            }
+            let plan = plan.clone();
+            lineage = decode(location, move || {
+                plan.parquet(group.offset, group.rows, chunks, &mut lineage)?;
+                Ok(lineage)
+            })
+            .await?;
+        }
         if claim.content == 1 {
             let [Some(paths), Some(positions)] = group.columns else {
                 return Err(invalid(location, "Missing Parquet position delete columns"));
@@ -332,7 +363,7 @@ pub(super) async fn decode<T: Send + 'static>(
         .map_err(|error| invalid(location, &format!("Invalid Iceberg file: {error}")))
 }
 
-fn inspect(footer: &[u8], offset: u64, claim: Claim) -> ParseResult<Vec<Group>> {
+fn inspect(footer: &[u8], offset: u64, claim: Claim, plan: &Plan) -> ParseResult<Vec<Group>> {
     let metadata = ParquetMetaDataReader::decode_metadata(footer)?;
     let file = metadata.file_metadata();
     let mut rows = 0_u64;
@@ -343,6 +374,8 @@ fn inspect(footer: &[u8], offset: u64, claim: Claim) -> ParseResult<Vec<Group>> 
             .checked_add(count)
             .ok_or("Parquet row count overflow")?;
         let mut columns = [None, None];
+        let mut equality = std::collections::BTreeMap::new();
+        let mut budget = 64_u64 << 20;
         for column in group.columns() {
             // byte_range asserts on negative offsets, so validate untrusted
             // footer values before constructing a page reader.
@@ -368,43 +401,60 @@ fn inspect(footer: &[u8], offset: u64, claim: Claim) -> ParseResult<Vec<Group>> 
             }
             let info = desc.self_type().get_basic_info();
             if !info.has_id() {
+                if plan.active() {
+                    return Err("Missing Parquet field ID for equality projection".into());
+                }
                 continue;
             }
+            let projected = plan.wants(info.id());
             let (index, expected) = match (claim.content, info.id()) {
+                _ if projected => (0, desc.physical_type()),
                 (0, ROW_ID) => (0, Type::INT64),
                 (0, UPDATED) | (1, POSITION) => (1, Type::INT64),
                 (1, FILE_PATH) => (0, Type::BYTE_ARRAY),
                 _ => continue,
             };
-            if columns[index].is_some()
-                || desc.path().parts().len() != 1
+            if (!projected && (columns[index].is_some() || desc.path().parts().len() != 1))
                 || desc.max_rep_level() != 0
                 || desc.physical_type() != expected
                 || (claim.content == 1 && desc.max_def_level() != 0)
-                || (expected == Type::BYTE_ARRAY && desc.converted_type() != ConvertedType::UTF8)
+                || (!projected
+                    && expected == Type::BYTE_ARRAY
+                    && desc.converted_type() != ConvertedType::UTF8)
                 || end - start > LIMIT
                 || u64::try_from(column.uncompressed_size())? > LIMIT
             {
-                return Err(
-                    "Invalid or oversized Parquet lineage or position delete column".into(),
-                );
+                return Err("Invalid or oversized Parquet lineage or delete projection".into());
             }
             // The reader receives just this chunk, with its dictionary (if any)
             // at byte zero. Preserve the relative offset of the first data page.
+            let id = info.id();
             let column = column
                 .clone()
                 .into_builder()
                 .set_dictionary_page_offset(dictionary.map(|_| 0))
                 .set_data_page_offset(data - start as i64)
                 .build()?;
-            columns[index] = Some(Chunk {
+            let chunk = Chunk {
                 column,
                 range: start..end,
                 rows: usize::try_from(count)?,
-            });
+            };
+            if projected {
+                budget = budget
+                    .checked_sub((end - start).max(chunk.column.uncompressed_size() as u64))
+                    .ok_or("Iceberg equality column group exceeds memory budget")?;
+                if equality.insert(id, chunk).is_some() {
+                    return Err("Duplicate Parquet equality field ID".into());
+                }
+            } else {
+                columns[index] = Some(chunk);
+            }
         }
-        if claim.content == 1 || columns.iter().any(Option::is_some) {
+        if plan.active() || claim.content == 1 || columns.iter().any(Option::is_some) {
             groups.push(Group {
+                rows: usize::try_from(count)?,
+                equality,
                 offset: rows - count,
                 columns,
             });
@@ -510,7 +560,16 @@ mod tests {
                 file_sequence,
                 content: 0,
             };
-            let result = verify(&store, &path, path.as_ref(), claim, upper, Rows::default()).await;
+            let result = verify(
+                &store,
+                &path,
+                path.as_ref(),
+                claim,
+                upper,
+                Rows::default(),
+                Default::default(),
+            )
+            .await;
             assert_eq!(
                 result.is_ok(),
                 valid,
@@ -562,9 +621,17 @@ mod tests {
             assert!(matches!(kind, StorageReadKind::Range));
             counted.fetch_add(1, Ordering::Relaxed);
         }));
-        verify(&store, &path, path.as_ref(), claim, 20_000, Rows::default())
-            .await
-            .unwrap();
+        verify(
+            &store,
+            &path,
+            path.as_ref(),
+            claim,
+            20_000,
+            Rows::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(reads.load(Ordering::Relaxed), 3);
     }
 
@@ -605,7 +672,16 @@ mod tests {
                 content: 0,
             };
             store.put(&path, bytes.into()).await.unwrap();
-            let result = verify(&store, &path, path.as_ref(), claim, 2, Rows::default()).await;
+            let result = verify(
+                &store,
+                &path,
+                path.as_ref(),
+                claim,
+                2,
+                Rows::default(),
+                Default::default(),
+            )
+            .await;
             assert_eq!(result.is_ok(), valid, "{id} {sequence}: {result:?}");
         }
     }

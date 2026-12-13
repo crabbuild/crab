@@ -104,7 +104,42 @@ async fn browser_rows_follow_the_pinned_manifest_and_refuse_delete_files() {
     h.close().await;
 }
 
+mod equality;
 mod positions;
+
+async fn preview_deletes(h: &Harness, session: &str, view: &Value) -> Vec<Vec<u32>> {
+    let url = format!(
+        "{}/api/repos/team/private/tables/rows?rev={}&namespace=analytics&table=events",
+        h.origin,
+        view["commit"].as_str().unwrap()
+    );
+    let response = h
+        .http
+        .get(url)
+        .header("cookie", session)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.bytes().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let mut input = &body[..];
+    let word = |bytes: &mut &[u8]| {
+        let (first, rest) = bytes.split_at(4);
+        *bytes = rest;
+        u32::from_le_bytes(first.try_into().unwrap())
+    };
+    let schema = word(&mut input) as usize;
+    input = &input[schema..];
+    let mut masks = Vec::new();
+    while !input.is_empty() {
+        let len = word(&mut input) as usize;
+        let count = word(&mut input);
+        masks.push((0..count).map(|_| word(&mut input)).collect());
+        input = &input[len..];
+    }
+    masks
+}
 
 fn vector_bytes(target: &str, position: u32) -> Vec<u8> {
     let mut blob = vec![0xd1, 0xd3, 0x39, 0x64];
@@ -504,6 +539,15 @@ fn manifest_list(
     sequence: i64,
     spec_id: i32,
 ) -> Vec<u8> {
+    manifest_list_at(entries, lineage.then_some(0), sequence, spec_id)
+}
+
+fn manifest_list_at(
+    entries: &[(&str, i64, i32)],
+    first: Option<i64>,
+    sequence: i64,
+    spec_id: i32,
+) -> Vec<u8> {
     let schema = Schema::parse_str(
         r#"{
         "type":"record","name":"manifest_file","fields":[
@@ -528,8 +572,10 @@ fn manifest_list(
                 ("sequence_number", Avro::Long(sequence)),
                 (
                     "first_row_id",
-                    if lineage && content == 0 {
-                        Avro::Union(1, Box::new(Avro::Long(0)))
+                    if let Some(first) = first
+                        && content == 0
+                    {
+                        Avro::Union(1, Box::new(Avro::Long(first)))
                     } else {
                         Avro::Union(0, Box::new(Avro::Null))
                     },

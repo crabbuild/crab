@@ -9,7 +9,7 @@ use roaring::RoaringTreemap;
 use super::{
     super::metadata::Snapshot,
     CatalogError, MAX_REFERENCES, invalid,
-    lineage::{File, LIMIT, Verifier, bitmap_weight},
+    lineage::{File, LIMIT, Rows, Verifier, bitmap_weight},
 };
 
 type Mask = Arc<RoaringTreemap>;
@@ -58,13 +58,17 @@ impl Positions {
     }
 }
 
+#[derive(Clone)]
 struct Data {
+    rows: Arc<Rows>,
+    count: u64,
     first: Option<u64>,
     deleted: Mask,
 }
 
 #[derive(Default)]
-struct State {
+pub(super) struct State {
+    lineage: bool,
     files: BTreeMap<String, Data>,
     weight: u64,
 }
@@ -100,20 +104,107 @@ impl History {
         Ok(history)
     }
 
-    pub(super) fn observe(
+    pub(super) async fn observe(
         &mut self,
         snapshot: &Snapshot,
         live: &BTreeMap<String, File<'_>>,
-        verified: &Verifier,
+        verified: &Verifier<'_>,
         root: &str,
     ) -> Result<(), CatalogError> {
-        let mut current = State::default();
+        let current = State::new(snapshot, live, verified, root)?;
+        if current.lineage
+            && snapshot.operation() == "replace"
+            && let Some(parent) = snapshot
+                .parent_snapshot_id
+                .and_then(|id| self.parents.get(&id))
+        {
+            let before = parent.changed(&current);
+            let after = current.changed(parent);
+            let compare_ids = parent.lineage;
+            tokio::task::spawn_blocking(move || verify_rewrite(before, after, compare_ids))
+                .await
+                .map_err(|_| {
+                    CatalogError::Internal("Iceberg rewrite verification failed".into())
+                })??;
+        }
+        self.compare(snapshot, current)
+    }
+
+    fn compare(&mut self, snapshot: &Snapshot, mut current: State) -> Result<(), CatalogError> {
+        if snapshot.first_row_id.is_some()
+            && let Some(id) = snapshot.parent_snapshot_id
+            && let Some(remaining) = self.children.get_mut(&id)
+        {
+            let parent = self
+                .parents
+                .get(&id)
+                .ok_or_else(|| invalid(&snapshot.manifest_list, "Unverified Iceberg parent"))?;
+            for (path, old) in &parent.files {
+                // Rewrites can remove a data file entirely. A retained
+                // immutable file must not resurrect a deleted position.
+                if let Some(new) = current.files.get(path) {
+                    if old.first.is_some() && old.first != new.first {
+                        return Err(invalid(path, "Retained data file changed its first row ID"));
+                    }
+                    covers(path, &old.deleted, &new.deleted)?;
+                    // An equality predicate can be materialized into a DV.
+                    // The converse would violate the position delete rule.
+                    if !old.rows.matches.is_empty()
+                        && !Arc::ptr_eq(&old.rows.matches, &new.rows.matches)
+                        && !old.rows.matches.is_subset(&new.rows.matches)
+                    {
+                        let remaining = old.rows.matches.as_ref() - new.rows.matches.as_ref();
+                        covers(path, &remaining, &new.deleted)?;
+                    }
+                }
+            }
+            *remaining -= 1;
+            if *remaining == 0 {
+                self.weight -= parent.weight;
+                self.parents.remove(&id);
+            }
+        }
+        if self.children.contains_key(&snapshot.snapshot_id) {
+            current.weight = current
+                .files
+                .iter()
+                .map(|(path, data)| {
+                    path.len() as u64 + 96 + bitmap_weight(&data.deleted) + data.rows.weight()
+                        - bitmap_weight(&data.rows.deleted)
+                })
+                .sum();
+            self.weight += current.weight;
+            if self.weight > LIMIT {
+                return Err(invalid(
+                    &snapshot.manifest_list,
+                    "Iceberg parent evidence budget exceeded",
+                ));
+            }
+            self.parents.insert(snapshot.snapshot_id, current);
+        }
+        Ok(())
+    }
+}
+
+impl State {
+    pub(super) fn new(
+        snapshot: &Snapshot,
+        live: &BTreeMap<String, File<'_>>,
+        verified: &Verifier<'_>,
+        root: &str,
+    ) -> Result<Self, CatalogError> {
+        let mut current = State {
+            lineage: snapshot.first_row_id.is_some(),
+            ..Default::default()
+        };
         for (path, file) in live {
             if file.claim.content == 0 {
                 current.files.insert(
                     path.clone(),
                     Data {
                         first: file.first,
+                        count: file.claim.rows,
+                        rows: verified.rows(path)?.clone(),
                         deleted: verified.rows(path)?.deleted.clone(),
                     },
                 );
@@ -165,55 +256,100 @@ impl History {
             }
         }
 
-        self.compare(snapshot, current)
+        Ok(current)
     }
 
-    fn compare(&mut self, snapshot: &Snapshot, mut current: State) -> Result<(), CatalogError> {
-        if snapshot.first_row_id.is_some()
-            && let Some(id) = snapshot.parent_snapshot_id
-            && let Some(remaining) = self.children.get_mut(&id)
-        {
-            let parent = self
-                .parents
-                .get(&id)
-                .ok_or_else(|| invalid(&snapshot.manifest_list, "Unverified Iceberg parent"))?;
-            for (path, old) in &parent.files {
-                // Rewrites can remove a data file entirely. A retained
-                // immutable file must not resurrect a deleted position.
-                if let Some(new) = current.files.get(path) {
-                    if old.first.is_some() && old.first != new.first {
-                        return Err(invalid(path, "Retained data file changed its first row ID"));
-                    }
-                    covers(path, &old.deleted, &new.deleted)?;
-                }
-            }
-            *remaining -= 1;
-            if *remaining == 0 {
-                self.weight -= parent.weight;
-                self.parents.remove(&id);
-            }
-        }
-        if self.children.contains_key(&snapshot.snapshot_id) {
-            current.weight = current
-                .files
-                .iter()
-                .map(|(path, data)| path.len() as u64 + 96 + bitmap_weight(&data.deleted))
-                .sum();
-            self.weight += current.weight;
-            if self.weight > LIMIT {
-                return Err(invalid(
-                    &snapshot.manifest_list,
-                    "Iceberg parent evidence budget exceeded",
-                ));
-            }
-            self.parents.insert(snapshot.snapshot_id, current);
-        }
-        Ok(())
+    pub(super) fn preview(self) -> Result<Vec<super::PreviewFile>, CatalogError> {
+        self.files
+            .into_values()
+            .map(|file| {
+                let bytes =
+                    file.rows.source.clone().ok_or_else(|| {
+                        CatalogError::Internal("Missing browser data file".into())
+                    })?;
+                let deleted = file.deleted.as_ref() | file.rows.matches.as_ref();
+                Ok(super::PreviewFile { bytes, deleted })
+            })
+            .collect()
+    }
+
+    fn changed(&self, other: &State) -> Vec<Data> {
+        self.files
+            .iter()
+            .filter(|(path, data)| {
+                !other.files.get(*path).is_some_and(|peer| {
+                    peer.first == data.first
+                        && Arc::ptr_eq(&data.rows, &peer.rows)
+                        && Arc::ptr_eq(&data.deleted, &peer.deleted)
+                })
+            })
+            .map(|(_, data)| data.clone())
+            .collect()
     }
 }
 
-fn covers(target: &str, required: &Mask, actual: &Mask) -> Result<(), CatalogError> {
-    if !Arc::ptr_eq(required, actual) && !required.is_subset(actual) {
+fn verify_rewrite(
+    before: Vec<Data>,
+    after: Vec<Data>,
+    compare_ids: bool,
+) -> Result<(), CatalogError> {
+    if !compare_ids {
+        // The v2 parent has no assigned IDs. Its live count still has to
+        // survive a metadata-only rewrite or compaction during the upgrade.
+        let count = |files: &[Data]| {
+            files
+                .iter()
+                .map(|file| {
+                    u128::from(
+                        file.count - (file.deleted.as_ref() | file.rows.matches.as_ref()).len(),
+                    )
+                })
+                .sum::<u128>()
+        };
+        if count(&before) != count(&after) {
+            return Err(CatalogError::BadRequest(
+                "Iceberg rewrite changed the live row count".into(),
+            ));
+        }
+        return Ok(());
+    }
+
+    let mut points = Vec::new();
+    let mut flips = RoaringTreemap::new();
+    for file in before.into_iter().chain(after) {
+        if let Some(first) = file.first {
+            file.rows
+                .changes(first, file.count, &file.deleted, &mut points, &mut flips)?;
+        }
+    }
+    // Sorting the paired endpoints produces the symmetric difference of
+    // the two sets of inherited ranges. It must match the bitmap exactly,
+    // including the absence of any extra explicit ID outside those ranges.
+    points.sort_unstable();
+    let mut covered = 0;
+    for &[start, end] in points.as_chunks::<2>().0 {
+        let n = end - start;
+        if flips.range_cardinality(start..end) != n {
+            return Err(CatalogError::BadRequest(
+                "Iceberg rewrite changed live row IDs".into(),
+            ));
+        }
+        covered += n;
+    }
+    if covered != flips.len() {
+        return Err(CatalogError::BadRequest(
+            "Iceberg rewrite changed live row IDs".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn covers(
+    target: &str,
+    required: &RoaringTreemap,
+    actual: &RoaringTreemap,
+) -> Result<(), CatalogError> {
+    if !std::ptr::eq(required, actual) && !required.is_subset(actual) {
         return Err(invalid(
             target,
             "Iceberg snapshot would restore deleted positions",
@@ -238,9 +374,12 @@ mod tests {
     fn state(first: u64, positions: &[u64]) -> State {
         let data = Data {
             first: Some(first),
+            rows: Arc::default(),
+            count: 4,
             deleted: Arc::new(positions.iter().copied().collect()),
         };
         State {
+            lineage: true,
             files: BTreeMap::from([("data".to_owned(), data)]),
             weight: 0,
         }
@@ -269,6 +408,47 @@ mod tests {
         assert!(History::new(&[&root, &snapshot(3, Some(3))]).is_err());
         let mut expired = History::new(&[&child]).unwrap();
         expired.compare(&child, state(11, &[])).unwrap();
+    }
+
+    #[test]
+    fn rewrite_comparison_matches_explicit_sets_with_holes_and_overrides() {
+        let physical = |first: u64, positions: u64, stored: bool| {
+            let mut rows = Rows::default();
+            let mut ids = std::collections::BTreeSet::new();
+            for pos in 0..4 {
+                if positions & (1 << pos) != 0 {
+                    Arc::make_mut(&mut rows.matches).insert(pos);
+                } else if stored {
+                    let id = 3 - pos;
+                    rows.record(pos, id).unwrap();
+                    ids.insert(id);
+                } else {
+                    ids.insert(first + pos);
+                }
+            }
+            (
+                Data {
+                    rows: Arc::new(rows),
+                    first: Some(first),
+                    count: 4,
+                    deleted: Mask::default(),
+                },
+                ids,
+            )
+        };
+        for a in 0..16 {
+            for b in 0..16 {
+                for (base, stored) in [(0, false), (1, false), (4, true), (1 << 40, true)] {
+                    let (old, old_ids) = physical(0, a, false);
+                    let (new, new_ids) = physical(base, b, stored);
+                    assert_eq!(
+                        verify_rewrite(vec![old], vec![new], true).is_ok(),
+                        old_ids == new_ids,
+                        "mask {a} to {b}, base {base}, stored {stored}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -306,9 +486,17 @@ mod tests {
             content: 1,
         };
         store.put(&path, bytes.into()).await.unwrap();
-        let rows = physical::verify(&store, &path, path.as_ref(), claim, 0, Rows::default())
-            .await
-            .unwrap();
+        let rows = physical::verify(
+            &store,
+            &path,
+            path.as_ref(),
+            claim,
+            0,
+            Rows::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(rows.positions.files["a"].iter().collect::<Vec<_>>(), [1, 9]);
         assert_eq!(rows.positions.files["b"].iter().collect::<Vec<_>>(), [0]);
     }

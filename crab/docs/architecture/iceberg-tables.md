@@ -85,12 +85,17 @@ What runs:
   field missing from an older file uses its initial default. A stored null
   stays null. [Spark](https://github.com/apache/iceberg/blob/main/spark/v4.0/spark/src/main/java/org/apache/iceberg/spark/SparkTypeToType.java)
   can assign field ID zero. An absent Parquet field ID is never treated as zero.
-  V3 Puffin deletion vectors remove file-local row positions before SQL runs.
-  Snapshots with legacy position or equality delete files, encrypted manifests,
-  or incompatible schemas use an external Iceberg engine. The complete snapshot
-  must fit within 64 manifests, 64 data files, 16 MiB of stored data, 32 MiB of
-  uncompressed Parquet data, 128 columns, and 100,000 rows. The server also
-  bounds manifest decoding. SQL results are
+  The server resolves equality deletes, legacy position files and v3 vectors
+  to file-local positions against the pinned snapshot. DuckDB removes those
+  positions before running the query. The browser receives physical files,
+  including deleted rows. This feature requires repository read access and
+  does not enforce row-level permissions. Encrypted manifests, unsupported
+  projections or incompatible schemas need an external engine.
+  The complete snapshot must fit within 64 manifests, 64 live file entries,
+  16 MiB of stored data and deletes (counting the referenced ranges of Puffin
+  files), 32 MiB of uncompressed Parquet data, 128 columns, 100,000 physical
+  data rows and 100,000 delete records. Each vector is limited to 1 MiB.
+  The server also bounds manifest decoding. SQL results are
   capped at 1,000 rows.
 - **Maintenance.** Administrators can schedule daily snapshot expiration and
   bounded v2 Parquet compaction on a selected branch or the repository default.
@@ -636,8 +641,27 @@ supplies access to referenced tables.
   Verification follows retained parent links in sequence order, keeping
   up to 128 MiB of estimated parent evidence until the last child is
   checked. It cannot compare expired parents or prove that an entirely
-  rewritten file preserves logical rows. Equality deletes require separate
-  value matching.
+  rewritten file preserves logical values.
+- **[Equality deletes](https://iceberg.apache.org/spec/#equality-delete-files).**
+  V3 publication includes retained v2 snapshots. The browser uses the same
+  matcher for v2 and v3. A delete applies only to data with a strictly
+  lower data sequence and the same partition spec and tuple. Unpartitioned
+  deletes apply globally, still subject to the sequence check. Every key ID
+  must identify a distinct primitive field in retained schema history and
+  be present in the delete file. A composite key matches only when all
+  values agree, including nulls. Renames, integer and decimal widening,
+  dropped keys still present in schema history and null parent structs
+  use field IDs. Identity partition constants take precedence over defaults.
+  A conflicting physical key rejects the projection. Missing optional keys
+  with no default project as null. Supported non-null initial defaults on
+  missing fields are top-level booleans, integers and strings.
+  Unsupported types, unavailable defaults, empty equality files and
+  ambiguous projections fail closed. Projected Parquet chunks are limited
+  to 64 MiB combined per row group, with a 32 MiB decoded batch budget.
+  The verifier shares predicates within a partition and keeps the latest
+  sequence per key. It rechecks the data projection when applicable deletes
+  change. Removing or replacing a predicate cannot make a deleted row live
+  again in a retained data file. A vector can cover the prior matches.
 - **Physical file checks.** For v3, including retained v2 snapshots, Crab
   checks each live data and non-vector delete file against its declarations
   across retained snapshots. Parquet footer, row group totals and
@@ -657,13 +681,17 @@ supplies access to referenced tables.
   assigns inherited file IDs in manifest entry order. Missing or null IDs
   use the file base plus the physical row position, including across
   Parquet row groups. Each stored ID replaces the inherited ID at that
-  position. A deletion vector removes the position from both checks.
-  Duplicate live IDs within or across files reject publication. Older
-  position and equality deletes alone never authorize reusing an ID.
-  This proves uniqueness under the vector mask. Preserving the identity
-  of a specific logical row through a rewrite still needs engine evidence.
-  Unchanged file and vector pairs reuse their results within a table walk.
-  A changed vector requires a fresh mask and a rescan of any stored IDs.
+  position. Vectors and equality matches exclude deleted positions before
+  checking uniqueness. Duplicate live IDs within or across files reject
+  publication. Legacy position files alone cannot authorize reusing an ID.
+  A `replace` snapshot with a retained lineage parent must preserve the exact
+  set of live IDs. The comparison uses inherited ranges and sparse exceptions
+  for deletes and stored overrides. A pre-upgrade parent has no assigned IDs,
+  so only its live row count can be compared. Set equality cannot detect
+  swapping two IDs between logical rows or changing their update sequences.
+  Unchanged file, vector and predicate combinations reuse their results
+  within a table walk. A changed vector requires a fresh mask and a rescan
+  of any stored IDs.
   Inherited ranges stay compact. The verifier estimates bitmap storage
   from Roaring containers with a 128 MiB budget for retained summaries,
   discards inactive summaries under pressure and rejects an oversized live
@@ -1035,6 +1063,9 @@ metadata builder is adopted later. The server keeps its bounded Avro reader
 and managed-storage policy. Spark covers v3 publication, variant values,
 and historical reads. The gate verifies a v2 position delete carried into a
 v3 vector and checks replacement vectors and row identity after a merge.
+A second fixture upgrades a PyIceberg equality delete, reinserts the deleted
+key, adds a vector and verifies current and historical rows after a sorted
+Spark rewrite.
 DuckDB and Trino query Spark's v3 table with initial
 defaults and deletion vectors, and both engines round-trip a nanosecond
 timestamp. DuckDB applies the write default on insert. Spark 4.0.3 reads the

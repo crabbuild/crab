@@ -161,6 +161,7 @@ def spark_gate(root):
         assert spark.sql(f"SELECT count(*) FROM {compacted} VERSION AS OF {before}").first()[0] == 4
         assert_ids(catalog("dev").load_table("qualification.compacted"), range(4))
         print("Spark compacted four Iceberg data files and preserved the pre-compaction snapshot", flush=True)
+        spark_equality_upgrade(spark, iceberg_jobs)
         spark_v3(spark)
         spark_partitioned_rewrite(spark, iceberg_jobs)
         spark_scan_planning(spark)
@@ -443,7 +444,34 @@ def spark_v3(spark):
           flush=True)
 
 
-def equality_fixture(tables):
+def spark_equality_upgrade(spark, jobs):
+    tables = catalog("dev")
+    name = "upgraded_equality"
+    equality_fixture(tables, name)
+    identifier = f"qualification.{name}"
+    table = f"crab.{identifier}"
+    before = tables.load_table(identifier).current_snapshot().snapshot_id
+    spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES "
+              "('format-version'='3', 'write.delete.mode'='merge-on-read')")
+    # The v2 predicate deletes the old 1. A newer file with the same key
+    # must survive, even when a vector deletes a different row in the old file.
+    spark.sql(f"INSERT INTO {table} VALUES (1)")
+    spark.sql(f"DELETE FROM {table} WHERE id = 2")
+    assert {row.content for row in spark.sql(f"SELECT content FROM {table}.files").collect()} == {0, 1, 2}
+    query = f"SELECT id, _row_id, _last_updated_sequence_number FROM {table} ORDER BY id"
+    original = spark.sql(query).collect()
+    assert [row.id for row in original] == [0, 1, 3]
+    assert len({row[1] for row in original}) == 3
+    rewritten = jobs.compact(spark, identifier, 64, ["id"], rewrite_all=True)
+    assert rewritten.rewritten_data_files_count == 2
+    assert spark.sql(query).collect() == original
+    assert spark.sql(f"SELECT id FROM {table} VERSION AS OF {before} ORDER BY id").collect() == [
+        (0,), (2,), (3,),
+    ]
+    print("Spark equality upgrade, newer matching insert, vector, sorted rewrite and time travel passed", flush=True)
+
+
+def equality_fixture(tables, name="equality"):
     import pyarrow.parquet as pq
     from pyiceberg.manifest import (
         DataFile, DataFileContent, FileFormat, ManifestContent, ManifestEntry, ManifestEntryStatus,
@@ -472,7 +500,7 @@ def equality_fixture(tables):
             data_file = data.model_copy(update={"field_type": StructType(*fields)})
             return Schema(*(data_file if field == data else field for field in schema.fields))
 
-    table = tables.create_table("qualification.equality", schema=SCHEMA)
+    table = tables.create_table(f"qualification.{name}", schema=SCHEMA)
     table.append(rows(0, 1, 2, 3))
     previous = table.current_snapshot()
     sequence = previous.sequence_number + 1
@@ -498,7 +526,7 @@ def equality_fixture(tables):
     listing = f"{location}/metadata/equality-snapshot.avro"
     with write_manifest_list(2, table.io.new_output(listing), snapshot, previous.snapshot_id, sequence, "null") as manifest_list:
         manifest_list.add_manifests([*previous.manifests(table.io), writer.to_manifest_file()])
-    route = "namespaces/qualification/tables/equality"
+    route = f"namespaces/qualification/tables/{name}"
     commit = {
         "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": previous.snapshot_id}],
         "updates": [
@@ -512,7 +540,7 @@ def equality_fixture(tables):
     }
     missing = catalog_http(route, commit)
     assert missing.status_code == 400 and delete_path in missing.text, missing.text
-    assert tables.load_table("qualification.equality").current_snapshot().snapshot_id == previous.snapshot_id
+    assert tables.load_table(f"qualification.{name}").current_snapshot().snapshot_id == previous.snapshot_id
     with table.io.new_output(delete_path).create() as file:
         file.write(delete)
     catalog_http(route, commit).raise_for_status()

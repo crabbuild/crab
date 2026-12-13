@@ -16,9 +16,9 @@ use tokio::sync::OwnedSemaphorePermit;
 use super::{Catalog, CatalogError, dependencies, names::TableName, tree};
 use crate::{app, auth::Principal, server::Server};
 
-const MAX_DATA_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_VECTOR_BYTES: u64 = 1024 * 1024;
-const MAX_ROWS: u32 = 100_000;
+pub(super) const MAX_DATA_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_VECTOR_BYTES: u64 = 1024 * 1024;
+pub(super) const MAX_ROWS: u32 = 100_000;
 const MAX_SCHEMA_BYTES: usize = 512 * 1024;
 
 struct Payload {
@@ -91,62 +91,21 @@ pub(super) async fn fetch(
                     repository.id,
                     &repository.layout,
                     &root,
-                    &snapshot.manifest_list,
-                    metadata.format_version,
+                    &metadata,
+                    snapshot,
                 )
                 .await?;
-                let mut total = 0;
-                let mut positions_total = 0;
-                for file in files.values() {
-                    let vector_size = file.vector.as_ref().map_or(0, dependencies::Vector::size);
-                    if file.size == 0
-                        || vector_size > MAX_VECTOR_BYTES
-                        || file.size.saturating_add(vector_size) > MAX_DATA_BYTES - total
-                    {
-                        return Err(unsupported(
-                            "The snapshot exceeds the browser scan byte limit",
-                        )
-                        .into());
-                    }
-                    total += file.size + vector_size;
-                    if let Some(vector) = &file.vector {
-                        if vector.cardinality > u64::from(MAX_ROWS) - positions_total {
-                            return Err(unsupported(
-                                "The snapshot exceeds the browser deletion vector limit",
-                            )
-                            .into());
-                        }
-                        positions_total += vector.cardinality;
-                    }
-                }
-                // Each file carries the validated physical row positions to
-                // remove before the browser exposes the snapshot to SQL.
-                for (path, file) in files {
-                    let deleted = if let Some(vector) = file.vector {
-                        let bytes = vector
-                            .read(repository.id, &repository.layout, &root)
-                            .await?;
-                        positions(&bytes, vector.cardinality).ok_or_else(|| {
-                            unsupported("Invalid or oversized Iceberg deletion vector")
-                        })?
-                    } else {
-                        roaring::RoaringBitmap::new()
-                    };
-                    let bytes = dependencies::read(
-                        repository.id,
-                        &repository.layout,
-                        &root,
-                        &path,
-                        Some(file.size),
-                        file.size,
-                    )
-                    .await?;
-                    payload.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                    payload.extend_from_slice(&(deleted.len() as u32).to_le_bytes());
-                    for position in deleted {
+                // The browser removes these file-local positions before
+                // exposing rows to SQL, regardless of the delete encoding.
+                for file in files {
+                    payload.extend_from_slice(&(file.bytes.len() as u32).to_le_bytes());
+                    payload.extend_from_slice(&(file.deleted.len() as u32).to_le_bytes());
+                    for position in file.deleted {
+                        let position = u32::try_from(position)
+                            .map_err(|_| unsupported("Invalid Iceberg delete position"))?;
                         payload.extend_from_slice(&position.to_le_bytes());
                     }
-                    payload.extend_from_slice(&bytes);
+                    payload.extend_from_slice(&file.bytes);
                 }
             }
             Ok(payload)
@@ -228,14 +187,6 @@ fn projection(
     Ok(frame)
 }
 
-fn positions(bytes: &[u8], cardinality: u64) -> Option<roaring::RoaringBitmap> {
-    let mut positions = roaring::RoaringBitmap::new();
-    decode_vector(bytes, cardinality, u64::from(MAX_ROWS), |_, bitmap| {
-        positions = bitmap
-    })?;
-    Some(positions)
-}
-
 // Each 32-bit bitmap is independent. Validate one at a time so a sparse
 // vector on a large file never expands into a list of row numbers.
 pub(super) fn decode_vector(
@@ -283,7 +234,16 @@ pub(super) fn unsupported(reason: &str) -> CatalogError {
 
 #[cfg(test)]
 mod tests {
-    use super::positions;
+    fn positions(bytes: &[u8], cardinality: u64) -> Option<roaring::RoaringBitmap> {
+        let mut positions = roaring::RoaringBitmap::new();
+        super::decode_vector(
+            bytes,
+            cardinality,
+            u64::from(super::MAX_ROWS),
+            |_, bitmap| positions = bitmap,
+        )?;
+        Some(positions)
+    }
 
     #[test]
     fn validates_puffin_blob_and_reads_file_local_positions() {

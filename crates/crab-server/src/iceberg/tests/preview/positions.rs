@@ -139,6 +139,10 @@ async fn upgrade_and_vector_replacement_cannot_resurrect_deleted_positions() {
         if valid {
             assert_eq!(status, StatusCode::OK, "snapshot {id}: {answer}");
             assert_eq!(after["table"]["current_snapshot"], id.to_string());
+            assert_eq!(
+                preview_deletes(&h, &alice, &after).await,
+                vec![vec![1], vec![0]]
+            );
             parent = Some(id);
         } else {
             assert_eq!(status, StatusCode::BAD_REQUEST, "snapshot {id}: {answer}");
