@@ -117,11 +117,9 @@ pub(super) async fn verify(
                 }
                 match claim.content {
                     0 => {
-                        if let Some(id) =
-                            validate_avro_row(schema, value, upper, claim.file_sequence)?
-                        {
-                            lineage.record(rows, id)?;
-                        }
+                        let [id, updated] =
+                            validate_avro_row(schema, value, upper, claim.file_sequence)?;
+                        lineage.record(rows, id, updated)?;
                     }
                     1 => avro_delete(schema, value, &mut lineage)?,
                     _ => {}
@@ -203,23 +201,24 @@ pub(super) async fn verify(
                 parquet_deletes(paths, names, positions, offsets, lineage)
             })
             .await?;
-        } else {
-            for (index, column) in group.columns.into_iter().enumerate() {
-                let Some(chunk) = column else {
-                    continue;
-                };
-                let bytes = chunk_bytes(&chunk).await?;
-                let maximum = if index == 0 {
-                    upper - 1
-                } else {
-                    claim.file_sequence
-                };
-                let row_offset = (index == 0).then_some(group.offset);
-                lineage = decode(location, move || {
-                    validate_column(bytes, chunk, maximum, row_offset, lineage)
-                })
-                .await?;
+        } else if group.columns.iter().any(Option::is_some) {
+            let mut chunks = [None, None];
+            for (entry, column) in chunks.iter_mut().zip(group.columns) {
+                if let Some(chunk) = column {
+                    let bytes = chunk_bytes(&chunk).await?;
+                    *entry = Some((chunk, bytes));
+                }
             }
+            lineage = decode(location, move || {
+                parquet_lineage(
+                    chunks,
+                    group.offset,
+                    group.rows,
+                    [upper - 1, claim.file_sequence],
+                    lineage,
+                )
+            })
+            .await?;
         }
     }
     Ok(lineage)
@@ -311,8 +310,8 @@ fn validate_avro_row(
     row: Value,
     upper: i64,
     sequence: i64,
-) -> ParseResult<Option<u64>> {
-    let mut row_id = None;
+) -> ParseResult<[Option<u64>; 2]> {
+    let mut lineage = [None; 2];
     let (Schema::Record(record), Value::Record(values)) = (schema, row) else {
         return Err("Expected an Iceberg Avro record".into());
     };
@@ -340,14 +339,12 @@ fn validate_avro_row(
         match value {
             Value::Null => {}
             Value::Long(v) if (0..=maximum).contains(&v) => {
-                if index == 0 {
-                    row_id = Some(v as u64);
-                }
+                lineage[index] = Some(v as u64);
             }
             _ => return Err("Invalid Avro lineage value".into()),
         }
     }
-    Ok(row_id)
+    Ok(lineage)
 }
 
 pub(super) async fn decode<T: Send + 'static>(
@@ -466,57 +463,71 @@ fn inspect(footer: &[u8], offset: u64, claim: Claim, plan: &Plan) -> ParseResult
     Ok(groups)
 }
 
-fn validate_column(
-    bytes: Bytes,
-    chunk: Chunk,
-    maximum: i64,
-    row_offset: Option<u64>,
+fn parquet_lineage(
+    chunks: [Option<(Chunk, Bytes)>; 2],
+    offset: u64,
+    count: usize,
+    bounds: [i64; 2],
     mut lineage: Rows,
 ) -> ParseResult<Rows> {
-    let pages = SerializedPageReader::new(Arc::new(bytes), &chunk.column, chunk.rows, None)?;
-    let mut reader =
-        ColumnReaderImpl::<Int64Type>::new(chunk.column.column_descr_ptr(), Box::new(pages));
+    let mut readers = Vec::new();
+    for (index, chunk) in chunks.into_iter().enumerate() {
+        let Some((chunk, bytes)) = chunk else {
+            continue;
+        };
+        let pages = SerializedPageReader::new(Arc::new(bytes), &chunk.column, chunk.rows, None)?;
+        let reader =
+            ColumnReaderImpl::<Int64Type>::new(chunk.column.column_descr_ptr(), Box::new(pages));
+        readers.push((index, chunk.column.column_descr().max_def_level(), reader));
+    }
+    // Columns can have different page boundaries and independent nulls.
+    // Reconcile both by physical row before applying the snapshot mask.
     let mut levels = Vec::new();
     let mut values = Vec::new();
-    let mut remaining = chunk.rows;
+    let mut batch = Vec::new();
+    let mut start = 0;
     loop {
-        levels.clear();
-        values.clear();
-        let (rows, _, _) = reader.read_records(8192, Some(&mut levels), None, &mut values)?;
-        let offset = chunk.rows - remaining;
-        remaining = remaining
-            .checked_sub(rows)
-            .ok_or("Excess Parquet lineage rows")?;
-        // Nulls inherit from the manifest. Only explicit values are decoded.
-        if values.iter().any(|&value| value < 0 || value > maximum) {
-            return Err("Parquet lineage value exceeds row allocation or file sequence".into());
-        }
-        if let Some(first) = row_offset {
-            // Definition levels retain null positions. Dense values alone
-            // would shift a stored ID onto the wrong deletion-vector bit.
-            let mut ids = values.iter();
-            for index in 0..rows {
-                if chunk.column.column_descr().max_def_level() > 0 {
-                    match levels.get(index) {
-                        Some(0) => continue,
-                        Some(1) => {}
-                        _ => return Err("Invalid Parquet lineage definition level".into()),
+        let size = (count - start).min(8192);
+        batch.clear();
+        batch.resize(size, [None; 2]);
+        for (index, level, reader) in &mut readers {
+            levels.clear();
+            values.clear();
+            let (rows, _, _) =
+                reader.read_records(size.max(1), Some(&mut levels), None, &mut values)?;
+            if rows != size || (*level != 0 && levels.len() != size) {
+                return Err("Incorrect Parquet lineage row count".into());
+            }
+            if *level == 0 {
+                levels.resize(size, 0);
+            }
+            let mut dense = values.iter();
+            for (pair, &definition) in batch.iter_mut().zip(&levels) {
+                if definition != *level {
+                    if definition != 0 {
+                        return Err("Invalid Parquet lineage definition level".into());
                     }
+                    continue;
                 }
-                let id = *ids.next().ok_or("Missing Parquet row ID")?;
-                lineage.record(first + (offset + index) as u64, id as u64)?;
+                let value = *dense.next().ok_or("Missing Parquet lineage value")?;
+                if !(0..=bounds[*index]).contains(&value) {
+                    return Err(
+                        "Parquet lineage value exceeds row allocation or file sequence".into(),
+                    );
+                }
+                pair[*index] = Some(value as u64);
             }
-            if ids.next().is_some() {
-                return Err("Excess Parquet row IDs".into());
+            if dense.next().is_some() {
+                return Err("Excess Parquet lineage values".into());
             }
         }
-        if rows == 0 {
-            return if remaining == 0 {
-                Ok(lineage)
-            } else {
-                Err("Truncated Parquet lineage column".into())
-            };
+        if size == 0 {
+            return Ok(lineage);
         }
+        for (i, &[id, updated]) in batch.iter().enumerate() {
+            lineage.record(offset + (start + i) as u64, id, updated)?;
+        }
+        start += size;
     }
 }
 

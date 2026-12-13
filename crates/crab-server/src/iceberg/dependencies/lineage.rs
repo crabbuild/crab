@@ -12,8 +12,10 @@ use roaring::RoaringTreemap;
 use uuid::Uuid;
 
 use super::{
-    super::preview, CatalogError, MAX_AVRO_BYTES, Vector, deletes::Positions, equality, invalid,
-    key, physical, puffin,
+    super::preview,
+    CatalogError, MAX_AVRO_BYTES, Vector,
+    deletes::{Delta, Positions},
+    equality, invalid, key, physical, puffin,
 };
 
 pub(super) struct File<'a> {
@@ -21,6 +23,14 @@ pub(super) struct File<'a> {
     pub claim: physical::Claim,
     pub first: Option<u64>,
     pub vector: Option<Vector>,
+}
+
+// Store inherited IDs as positions because two branches can assign
+// different bases to the same pre-upgrade file.
+#[derive(Default, Debug)]
+struct Updated {
+    ids: RoaringTreemap,
+    positions: RoaringTreemap,
 }
 
 #[derive(Default, Debug)]
@@ -34,6 +44,7 @@ pub(super) struct Rows {
     pub(super) matches: Arc<RoaringTreemap>,
     masked: RoaringTreemap,
     stored: RoaringTreemap,
+    updates: BTreeMap<u64, Updated>,
     maximum: Option<u64>,
     recorded: u64,
 }
@@ -43,10 +54,30 @@ impl Rows {
         self.deleted.contains(position) || self.matches.contains(position)
     }
 
-    pub(super) fn record(&mut self, position: u64, id: u64) -> ParseResult<()> {
-        self.maximum = Some(self.maximum.map_or(id, |max| max.max(id)));
-        if !self.removed(position) && self.masked.insert(position) && !self.stored.insert(id) {
-            return Err("Duplicate live Iceberg row ID in one file".into());
+    pub(super) fn record(
+        &mut self,
+        position: u64,
+        id: Option<u64>,
+        updated: Option<u64>,
+    ) -> ParseResult<()> {
+        if id.is_none() && updated.is_none() {
+            return Ok(());
+        }
+        self.maximum = self.maximum.max(id);
+        if !self.removed(position) {
+            if let Some(id) = id
+                && (!self.masked.insert(position) || !self.stored.insert(id))
+            {
+                return Err("Duplicate live Iceberg row ID in one file".into());
+            }
+            if let Some(seq) = updated {
+                let group = self.updates.entry(seq).or_default();
+                if let Some(id) = id {
+                    group.ids.insert(id);
+                } else {
+                    group.positions.insert(position);
+                }
+            }
         }
         // Bound sparse inputs as well as dense columns. A different high
         // word for every value costs much more than a sequential rewrite.
@@ -65,22 +96,41 @@ impl Rows {
         first: u64,
         count: u64,
         deleted: &RoaringTreemap,
-        points: &mut Vec<u64>,
-        flips: &mut RoaringTreemap,
+        sequence: u64,
+        changes: &mut BTreeMap<u64, Delta>,
     ) -> Result<(), CatalogError> {
         if !self.masked.is_disjoint(deleted) {
             return Err(CatalogError::BadRequest(
                 "Cannot reconcile stored IDs under legacy position deletes".into(),
             ));
         }
-        *flips ^= &self.stored;
+        // Start with the manifest data sequence for every row, then
+        // move each explicit override into its own sequence's comparison.
+        let mut inherited = self.stored.clone();
+        for (&seq, group) in &self.updates {
+            if seq == sequence {
+                continue;
+            }
+            let mut ids = group.ids.clone();
+            if !group.positions.is_empty() {
+                let offsets = &group.positions - deleted;
+                ids |= RoaringTreemap::from_sorted_iter(offsets.iter().map(|pos| first + pos))
+                    .map_err(|_| {
+                        CatalogError::BadRequest("Invalid Iceberg row positions".into())
+                    })?;
+            }
+            inherited ^= &ids;
+            changes.entry(seq).or_default().flips ^= ids;
+        }
+        let delta = changes.entry(sequence).or_default();
+        delta.flips ^= inherited;
         let mut holes = deleted | self.matches.as_ref();
         holes |= &self.masked;
         if holes.len() != count {
-            points.extend([first, first + count]);
+            delta.points.extend([first, first + count]);
             let shifted = RoaringTreemap::from_sorted_iter(holes.iter().map(|pos| first + pos))
                 .map_err(|_| CatalogError::BadRequest("Invalid Iceberg row positions".into()))?;
-            *flips ^= shifted;
+            delta.flips ^= shifted;
         }
         Ok(())
     }
@@ -88,6 +138,11 @@ impl Rows {
     pub(super) fn weight(&self) -> u64 {
         bitmap_weight(&self.masked)
             + bitmap_weight(&self.stored)
+            + self
+                .updates
+                .values()
+                .map(|u| 128 + bitmap_weight(&u.ids) + bitmap_weight(&u.positions))
+                .sum::<u64>()
             + bitmap_weight(&self.deleted)
             + self.positions.weight()
             + self.keys.weight
@@ -247,7 +302,7 @@ impl<'a> Verifier<'a> {
                     if vector == &file.vector && previous.predicate == predicate {
                         continue;
                     }
-                    read_data = rows.maximum.is_some() || predicate.is_some();
+                    read_data = rows.recorded != 0 || predicate.is_some();
                 }
             }
             let group = file.vector.as_ref().map(|vector| vector.location.as_str());
@@ -453,7 +508,7 @@ mod tests {
                             expected &= ids.insert(id.unwrap_or(base + pos));
                         }
                         if let Some(id) = id {
-                            actual &= file.record(pos, id).is_ok();
+                            actual &= file.record(pos, Some(id), None).is_ok();
                         }
                     }
                     files.push((base, 2, Arc::new(file)));
@@ -527,7 +582,7 @@ mod tests {
         let old = Arc::new(old);
         for (id, valid) in [(high, true), (7, false)] {
             let mut replacement = Rows::default();
-            replacement.record(0, id).unwrap();
+            replacement.record(0, Some(id), None).unwrap();
             assert_eq!(
                 unique(vec![
                     (0, high + 1, old.clone()),

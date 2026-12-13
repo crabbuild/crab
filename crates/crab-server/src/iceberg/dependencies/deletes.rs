@@ -63,6 +63,7 @@ struct Data {
     rows: Arc<Rows>,
     count: u64,
     first: Option<u64>,
+    sequence: u64,
     deleted: Mask,
 }
 
@@ -203,6 +204,7 @@ impl State {
                     path.clone(),
                     Data {
                         first: file.first,
+                        sequence: file.record.sequence as u64,
                         count: file.claim.rows,
                         rows: verified.rows(path)?.clone(),
                         deleted: verified.rows(path)?.deleted.clone(),
@@ -288,6 +290,12 @@ impl State {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Delta {
+    pub(super) points: Vec<u64>,
+    pub(super) flips: RoaringTreemap,
+}
+
 fn verify_rewrite(
     before: Vec<Data>,
     after: Vec<Data>,
@@ -314,32 +322,40 @@ fn verify_rewrite(
         return Ok(());
     }
 
-    let mut points = Vec::new();
-    let mut flips = RoaringTreemap::new();
+    let mut changes = BTreeMap::new();
     for file in before.into_iter().chain(after) {
         if let Some(first) = file.first {
-            file.rows
-                .changes(first, file.count, &file.deleted, &mut points, &mut flips)?;
+            file.rows.changes(
+                first,
+                file.count,
+                &file.deleted,
+                file.sequence,
+                &mut changes,
+            )?;
         }
     }
-    // Sorting the paired endpoints produces the symmetric difference of
-    // the two sets of inherited ranges. It must match the bitmap exactly,
-    // including the absence of any extra explicit ID outside those ranges.
-    points.sort_unstable();
-    let mut covered = 0;
-    for &[start, end] in points.as_chunks::<2>().0 {
-        let n = end - start;
-        if flips.range_cardinality(start..end) != n {
+    // ID uniqueness per snapshot makes equality of these per-sequence
+    // sets equivalent to preserving every live (ID, last update) pair.
+    for Delta { mut points, flips } in changes.into_values() {
+        // Sorting the paired endpoints produces the symmetric difference of
+        // the two sets of inherited ranges. It must match the bitmap exactly,
+        // including the absence of any extra explicit ID outside those ranges.
+        points.sort_unstable();
+        let mut covered = 0;
+        for &[start, end] in points.as_chunks::<2>().0 {
+            let n = end - start;
+            if flips.range_cardinality(start..end) != n {
+                return Err(CatalogError::BadRequest(
+                    "Iceberg rewrite changed live row IDs or their update sequences".into(),
+                ));
+            }
+            covered += n;
+        }
+        if covered != flips.len() {
             return Err(CatalogError::BadRequest(
-                "Iceberg rewrite changed live row IDs".into(),
+                "Iceberg rewrite changed live row IDs or their update sequences".into(),
             ));
         }
-        covered += n;
-    }
-    if covered != flips.len() {
-        return Err(CatalogError::BadRequest(
-            "Iceberg rewrite changed live row IDs".into(),
-        ));
     }
     Ok(())
 }
@@ -374,6 +390,7 @@ mod tests {
     fn state(first: u64, positions: &[u64]) -> State {
         let data = Data {
             first: Some(first),
+            sequence: 1,
             rows: Arc::default(),
             count: 4,
             deleted: Arc::new(positions.iter().copied().collect()),
@@ -420,7 +437,7 @@ mod tests {
                     Arc::make_mut(&mut rows.matches).insert(pos);
                 } else if stored {
                     let id = 3 - pos;
-                    rows.record(pos, id).unwrap();
+                    rows.record(pos, Some(id), None).unwrap();
                     ids.insert(id);
                 } else {
                     ids.insert(first + pos);
@@ -430,6 +447,7 @@ mod tests {
                 Data {
                     rows: Arc::new(rows),
                     first: Some(first),
+                    sequence: 1,
                     count: 4,
                     deleted: Mask::default(),
                 },
@@ -447,6 +465,49 @@ mod tests {
                         "mask {a} to {b}, base {base}, stored {stored}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn rewrite_follows_sequences_across_masked_rows_and_independent_nulls() {
+        // The snapshot mask is already known when reading explicit IDs.
+        // IDs [10, 11, 8, 7] last updated at [5, 2, 5, 3].
+        for deleted in 0..4 {
+            let mut parent = Rows::default();
+            Arc::make_mut(&mut parent.deleted).insert(deleted);
+            parent.record(1, None, Some(2)).unwrap();
+            parent.record(2, Some(8), None).unwrap();
+            parent.record(3, Some(7), Some(3)).unwrap();
+            let old = Data {
+                deleted: parent.deleted.clone(),
+                rows: Arc::new(parent),
+                first: Some(10),
+                sequence: 5,
+                count: 4,
+            };
+            for changed in 0..4 {
+                let mut rewritten = Rows::default();
+                for (i, (id, seq)) in [(10, 5), (11, 2), (8, 5), (7, 3)].into_iter().enumerate() {
+                    let index = i as u64;
+                    if index != deleted {
+                        let pos = index - u64::from(index > deleted);
+                        rewritten
+                            .record(pos, Some(id), Some(if index == changed { 4 } else { seq }))
+                            .unwrap();
+                    }
+                }
+                let new = Data {
+                    rows: Arc::new(rewritten),
+                    first: Some(14),
+                    count: 3,
+                    sequence: 9,
+                    deleted: Mask::default(),
+                };
+                assert_eq!(
+                    verify_rewrite(vec![old.clone()], vec![new], true).is_ok(),
+                    deleted == changed
+                );
             }
         }
     }

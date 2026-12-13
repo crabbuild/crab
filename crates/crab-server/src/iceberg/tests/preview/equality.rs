@@ -172,14 +172,18 @@ async fn upgrade_preserves_equality_matches_without_deleting_same_sequence_inser
             parent = Some(id);
         }
     }
-    // Both replacement files have the same visible values, count and
-    // unique IDs. Only the second preserves the identity of the newer 10.
-    for (id, first) in [(11, 0), (12, 2)] {
+    // All replacements have the same visible values, count and unique IDs.
+    // Reject resurrection and swapped update sequences independently.
+    for (id, first, updates, valid) in [
+        (11, 0, [2, 1], false),
+        (13, 2, [1, 2], false),
+        (12, 2, [2, 1], true),
+    ] {
         let before = h.json(browse, &alice).await;
         let object = format!("{root}/data/rewrite-{id}.parquet");
         let bytes = parquet_columns(
             "message t { REQUIRED INT64 id = 1; REQUIRED INT64 _row_id = 2147483540; REQUIRED INT64 _last_updated_sequence_number = 2147483539; }",
-            &[&[10, 11], &[first, 1], &[2, 1]],
+            &[&[10, 11], &[first, 1], &updates],
         );
         put(&object, &bytes).await;
         let manifest = format!("{root}/metadata/rewrite-{id}.avro");
@@ -201,7 +205,7 @@ async fn upgrade_preserves_equality_matches_without_deleting_same_sequence_inser
         )
         .await;
         let after = h.json(browse, &alice).await;
-        if first == 0 {
+        if !valid {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
             assert!(
                 answer["error"]["message"]

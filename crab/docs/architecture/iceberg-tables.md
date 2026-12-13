@@ -685,13 +685,16 @@ supplies access to referenced tables.
   checking uniqueness. Duplicate live IDs within or across files reject
   publication. Legacy position files alone cannot authorize reusing an ID.
   A `replace` snapshot with a retained lineage parent must preserve the exact
-  set of live IDs. The comparison uses inherited ranges and sparse exceptions
-  for deletes and stored overrides. A pre-upgrade parent has no assigned IDs,
-  so only its live row count can be compared. Set equality cannot detect
-  swapping two IDs between logical rows or changing their update sequences.
+  set of live IDs and the last update sequence of each ID. The verifier
+  pairs lineage columns by physical row position. A missing or null update
+  sequence inherits the manifest entry’s data sequence. Crab compares
+  inherited ranges and sparse exceptions separately for each sequence, so
+  even exchanging two update sequences rejects publication. A pre-upgrade
+  parent has no assigned IDs, so only its live row count can be compared.
+  This check cannot detect moving intact lineage pairs onto different values.
   Unchanged file, vector and predicate combinations reuse their results
   within a table walk. A changed vector requires a fresh mask and a rescan
-  of any stored IDs.
+  of stored IDs and update sequences.
   Inherited ranges stay compact. The verifier estimates bitmap storage
   from Roaring containers with a 128 MiB budget for retained summaries,
   discards inactive summaries under pressure and rejects an oversized live
