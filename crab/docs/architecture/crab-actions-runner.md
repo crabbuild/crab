@@ -1132,6 +1132,12 @@ The scan found seven nested action references, including Azure and Google
 authentication actions absent from the top-level steps. Repeated calls
 share these inventory entries. Scheduling must preserve each invocation.
 
+A repeat at Crab `0800c98dc2b5ec26eb466701f6cad647cdc6a60f` found 21
+workflows. The 64 KiB cap still excludes `release.yml` (72,781 bytes)
+and `s3-gateway.yml` (101,621 bytes). The remaining files reference
+20 distinct step actions by name and revision, including an unbundled
+checkout SHA and both upload and download artifact actions.
+
 #### Cellar qualification
 
 Crab's lockfile resolves the same 0.2.2 SDK artifact as the published
@@ -1530,6 +1536,24 @@ drain flags were false even though the final sample showed zero pending
 events and dispatches. The process deadline had not expired. There were
 no remaining containers or custom bridges. Keep the drain assertion and
 investigate the handoff stall separately from resource retirement.
+The fixture now reports Cellar's numeric handoff counters when the SDK
+emits a stalled-drain event. It discards the actor snapshot.
+
+The ARM64 result-persistence build (SHA-256
+`dd14647ae752b8150e2652b14da6bb8d79390d75aef0ebaf6e64048e7920a084`)
+passed all three top-level tests on 0.2.2 in 196 seconds. The subprocess
+ran for all four owner-loss cases. At the paced PID limit the probe
+reported 493 children and one kernel refusal, then acknowledged the log
+and cancelled the job. No test containers or custom bridges remained.
+An isolated repeat reproduced the handoff timeout after unread-output
+recovery. After 25 seconds Cellar reported one occupied, quiescing cell,
+one settled handoff and zero activations, evictions, releases or adoptions
+in flight. The original sandbox, cgroup and custom bridges were gone.
+The fixture also extracts request, output-gate and socket counts from
+Cellar's drain pins. Two subsequent four-fault trials with this extra
+instrumentation passed in 73 and 63 seconds. Neither reproduced the
+stall, so its cause is still unknown. Keep burst PID
+stability and clean handoff as separate gates.
 
 #### Remaining Cellar gates
 
@@ -1596,6 +1620,18 @@ still completes while Actions work is due.
   fixture. Prove pre/post hooks, output files, trusted observation, cancellation,
   deadlines, bounded logs and confirmed destruction.
 - Keep step code in the sandbox and provider/check authority on trusted hosts.
+
+The [disposable Linux fixture](../../../crates/crab-server/tests/actions/runsc/main.rs)
+now checkpoints outcomes in the trusted parent Cell. It reads the managed
+execution directly and requires the acknowledged cursor to reach the
+observed position. A running workflow with unread output cannot seal a
+success. Results remain hidden until the same allocation generation has a
+confirmed deletion record. After a node restart the fixture read back
+identical receipts for the bundled workflow, a shell command exiting 23
+and a cancelled child process. The receipt includes the original target
+and cursor. The fixture uses synthetic logs and a fixed command list.
+The manual API, durable production log sink and runner role still need
+to be connected.
 
 Keep this phase's source-free fixture isolated. Public project execution remains
 closed until Phase 3 installs its machine-grant and checkout boundaries.
