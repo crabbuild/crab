@@ -3006,6 +3006,17 @@ test("Data Studio copies runnable private split examples at the selected commit"
 
   next = { page: 1, offset: 0 };
   await trigger.click();
+  await page
+    .getByRole("menuitem", { name: "Hugging Face Datasets", exact: true })
+    .click();
+  const streaming = page.getByRole("dialog", {
+    name: "Use with Hugging Face Datasets",
+  });
+  await expect(
+    streaming.locator('pre[aria-label="Python example"] code'),
+  ).toContainText("streaming=True");
+  await page.keyboard.press("Escape");
+  await trigger.click();
   await page.getByRole("menuitem", { name: "PyTorch", exact: true }).click();
   const large = page.getByRole("dialog", { name: "Use with PyTorch" });
   await expect(
@@ -8337,4 +8348,76 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
   await expect(
     studio.getByRole("cell", { name: "9007199254740993" }),
   ).toBeVisible();
+});
+
+test("Data Studio seeks by row and runs revision-pinned server counts on a columnar split", async ({
+  page,
+}) => {
+  const selection = { commit: oid, config: "default", split: "train" };
+  await page.route("**/api/repos/team/project/datasets/*?*", (route) => {
+    const { pathname, searchParams } = new URL(route.request().url());
+    expect(searchParams.get("rev")).toBe(oid);
+    const action = pathname.split("/").at(-1);
+    if (action === "splits")
+      return route.fulfill({
+        json: {
+          commit: oid,
+          card: null,
+          splits: [
+            {
+              config: "default",
+              split: "train",
+              files: ["trips.parquet"],
+              viewer: true,
+            },
+          ],
+        },
+      });
+    expect(searchParams.get("config")).toBe("default");
+    expect(searchParams.get("split")).toBe("train");
+    if (action === "index")
+      return route.fulfill({
+        json: {
+          state: "ready",
+          commit: oid,
+          rows: 432101963,
+          converted_parquet: false,
+          columnar: true,
+        },
+      });
+    if (action === "sql") {
+      expect(searchParams.get("query")).toBe(
+        "SELECT count(*) AS rows FROM data",
+      );
+      return route.fulfill({
+        json: {
+          ...selection,
+          source_rows: 432101963,
+          rows: [{ rows: 432101963 }],
+        },
+      });
+    }
+    if (action !== "rows") return route.fallback();
+    const offset = Number(searchParams.get("offset"));
+    return route.fulfill({
+      json: {
+        ...selection,
+        rows: [
+          {
+            row_idx: offset,
+            row: { label: offset === 432101962 ? "Last trip" : "First trip" },
+          },
+        ],
+        next_offset: offset === 432101962 ? null : 1,
+      },
+    });
+  });
+  await page.goto(`/team/project/datasets/${oid}`);
+  await expect(page.getByRole("cell", { name: "First trip" })).toBeVisible();
+  await page.getByRole("spinbutton", { name: "Row number" }).fill("432101963");
+  await page.getByRole("button", { name: "Go to row" }).click();
+  await expect(page.getByRole("cell", { name: "Last trip" })).toBeVisible();
+  await page.getByText("Server SQL · Whole-split counts").click();
+  await page.getByRole("button", { name: "Run on server" }).click();
+  await expect(page.getByRole("cell", { name: "432,101,963" })).toBeVisible();
 });

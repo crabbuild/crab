@@ -20,6 +20,9 @@ provider-cdn-qualification = ["provider-cdn", "crab-storage/provider-cdn-qualifi
 [dependencies]
 datafusion = { version = "=54.2.0", default-features = false, features = ["sql", "recursive_protection", "parquet"], optional = true }
 apache-avro = "0.21"
+arrow-array = "59.3.1"
+arrow-schema = "59.3.1"
+arrow-json = "59.3.1"
 async-trait = { workspace = true }
 crab-auth-store = { workspace = true, optional = true }
 crab-cache = { workspace = true, features = ["local-cache"], optional = true }
@@ -67,7 +70,7 @@ regex = "1.12.3"
 regex-syntax = "0.8.10"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 lz4_flex = "=0.14.2"
-parquet = { version = "=59.3.1", default-features = false, features = ["crc", "json", "snap", "lz4", "zstd", "brotli", "flate2-rust_backend"] }
+parquet = { version = "=59.3.1", default-features = false, features = ["arrow", "crc", "json", "snap", "lz4", "zstd", "brotli", "flate2-rust_backend"] }
 parquet-format-safe = "=0.2.4"
 openidconnect = { version = "4.0.1", default-features = false, features = ["reqwest", "rustls-tls"] }
 object_store = { workspace = true }

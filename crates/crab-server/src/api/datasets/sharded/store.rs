@@ -29,7 +29,7 @@ impl Cache {
         self.entries.lock().await.clear();
     }
 
-    pub(super) async fn read(
+    pub(in crate::api::datasets) async fn read(
         &self,
         repo: &Repository,
         artifact: &Artifact,
@@ -82,7 +82,7 @@ impl Cache {
         Ok(body)
     }
 
-    pub(super) async fn json<T: DeserializeOwned>(
+    pub(in crate::api::datasets) async fn json<T: DeserializeOwned>(
         &self,
         repo: &Repository,
         artifact: &Artifact,
@@ -105,7 +105,7 @@ fn verified_path(repo: &Repository, identity: blake3::Hash) -> object_store::pat
         .repo_path(&format!("{PREFIX}/{}/verified/{identity}.json", repo.id))
 }
 
-pub(super) async fn publish(
+pub(in crate::api::datasets) async fn publish(
     cache: &Cache,
     repo: &Repository,
     body: Bytes,
@@ -133,7 +133,7 @@ pub(super) async fn publish(
     Ok(artifact)
 }
 
-pub(super) async fn publish_json<T: Serialize + ?Sized>(
+pub(in crate::api::datasets) async fn publish_json<T: Serialize + ?Sized>(
     cache: &Cache,
     repo: &Repository,
     item: &T,
@@ -142,7 +142,7 @@ pub(super) async fn publish_json<T: Serialize + ?Sized>(
     publish(cache, repo, Bytes::from(serde_json::to_vec(item)?), maximum).await
 }
 
-pub(super) async fn lookup(
+pub(in crate::api::datasets) async fn lookup(
     repo: &Repository,
     identity: blake3::Hash,
 ) -> Result<Option<Artifact>, Error> {
@@ -154,7 +154,7 @@ pub(super) async fn lookup(
     }
 }
 
-pub(super) async fn record(
+pub(in crate::api::datasets) async fn record(
     repo: &Repository,
     identity: blake3::Hash,
     artifact: &Artifact,

@@ -1102,13 +1102,13 @@ every request. The endpoints use Crab's HTTP API and query parameters.
 `offset` is a zero-based source row ordinal. Each response contains `commit`,
 `config`, `split`, `rows` with `row_idx` and a JSON object in `row`, and
 `next_offset`. Use `next_offset` for the next request with the same query
-and commit. It points to the next matching source row if one exists. A null
+and commit. For SQLite indexes it points to the next matching source row if one exists. For columnar indexes it points to the next unexamined source row. A null
 continuation means the query reached the end. Pass the predicate value as JSON, for example
 `value=42`, `value=true`, or `value=%22Caf%C3%A9%22`. Missing columns and type
 mismatches match no rows. Null and boolean filters support equality operations.
 
 `length` accepts 1–100 rows and defaults to 100. Viewer queries return up to
-4 MiB of row data per page. Rows come from the published index. Text search
+4 MiB of row data per page. Rows come from the published index. For SQLite indexes, text search
 uses a trigram index and scalar predicates use an ordered index. The server
 verifies and caches the immutable index locally when it is first opened.
 
@@ -1161,10 +1161,83 @@ The worker indexes committed Parquet shards and converts single CSV, TSV, JSON
 array, and JSON Lines files to Parquet. CSV and TSV headers name string columns.
 JSON conversion preserves consistently typed scalars and uses Parquet's JSON
 logical type for nested or mixed columns. Row JSON retains the original shapes
-for indexing and pagination. The worker admits up to 384 MiB of source files
+for indexing and pagination. The SQLite worker admits up to 384 MiB of source files
 per split, 128 MiB of uncompressed Parquet data per row group, and a 512 MiB
 index. A converted Parquet file can be up to 384 MiB. A revision publishes its
 index, profile, and any conversion together after the artifacts are complete.
+
+### Large Parquet splits
+
+For version 1 manifests, the worker selects columnar preparation when Parquet
+sources exceed 16 MiB, 100,000 rows, 1,000,000 cells, or a row group exceeds
+128 MiB uncompressed. Each source must be a regular file up to 512 MiB, with
+at most 4,096 row groups, 512 MiB per uncompressed group and 2 GiB total
+declared uncompressed bytes. Supported columns are signed 32/64-bit integers,
+finite floats, booleans, strings, dates, timestamps and nulls. Keep field names
+unique and at most 256 bytes, with at most 128 distinct fields across the split.
+
+The worker stages one verified source at a time, including Git LFS content.
+It encodes immutable Snappy Parquet blocks of up to 65,536 rows and 16 MiB
+each. Each decoded batch is limited to 64 MiB. A file can have up to 4,096
+derived blocks. The server persists the file index, cumulative offsets and
+profile before advancing the checkpoint. A later commit can reuse the same
+source blob in this repository. A current lease holder publishes the root
+only after every file is checkpointed. All replicas must understand columnar
+receipts before enabling preparation. Retry a previously failed split using
+**Retry preparation** after upgrading.
+
+A ready response from `GET /index` includes `columnar: true`. The Rows panel
+accepts one-based row numbers. API offsets remain zero-based. On a cold cache,
+one direct seek within a block reads the split root, one file index and one
+block, in addition to repository and access checks. Filtering can skip blocks
+using integer bounds, then projects the predicate and decodes matching rows.
+A request examines at most eight file indexes and reads at most 16 blocks
+or 32 MiB of compressed block data. Even an empty page can have a non-null
+`next_offset`. Follow it until null. The counters
+`crab_dataset_blocks_read_total` and `crab_dataset_block_bytes_total` include
+cache hits. Measure physical requests separately at the storage provider.
+
+Columnar profiles cover every row. They report type, missing and null counts
+and numeric ranges. Histograms are available for integers in 0–511. Top text
+and boolean values are omitted. The **Server SQL** control in Rows sends
+`GET /datasets/sql` with the pinned `rev`, `config`, `split` and URL-encoded
+`query`. The server supports exact summary queries such as
+
+```sql
+SELECT count(*) AS rows FROM data
+SELECT payment_type, count(*) AS trips FROM data GROUP BY payment_type ORDER BY payment_type
+```
+
+Use an unquoted column name with its original case. Grouping requires all
+non-null values to be integers in 0–511. Missing and null values form one
+group. Unsupported statements return HTTP 422. The browser SQL workbench
+continues to query the original files. Browser Python receives a bounded
+sample. The Hugging Face example streams the original split.
+
+#### Local qualification
+
+With the original January 2016 NYC TLC yellow taxi Parquet file available,
+set `CRAB_TEST_TAXI_FILE` to its path. Run the focused qualification from
+the repository root.
+
+```sh
+RUST_MIN_STACK=8388608 cargo nextest run --locked -p crab-server --lib \
+  --run-ignored all -E 'test(taxi_month_roundtrips_every_block) | test(columnar_lfs_serves_boundaries)'
+```
+
+The January fixture verifies the input digest, all 10,905,067 payment codes,
+the column count and nulls. The private HTTP fixture checks cross-file paging,
+authorization, search, filtering and server counts with source reads blocked.
+Its cold boundary request allows four derived-object reads. Subsequent
+queries on those cached blocks must issue zero derived-object reads.
+
+In a local run using the encoder on all 48 original monthly files for
+2016–2019, 6,135,700,517 source bytes produced 6,620 blocks totaling
+6,843,325,016 bytes. The encoder processed 432,101,963 rows. Retaining both
+copies requires 12,979,025,533 bytes plus metadata. With all distinct new
+files, budget one create per block, two per source for the file index and its
+reuse record, and one for the root. These figures exclude retries, Cell
+operations, storage-provider overhead and network latency.
 
 ### Load a split with an external client
 

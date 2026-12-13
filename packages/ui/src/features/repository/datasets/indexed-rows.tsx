@@ -62,6 +62,7 @@ type Index =
       rows: number;
       converted_parquet: boolean;
       sharded?: boolean;
+      columnar?: boolean;
       equality_field?: number | null;
       columns?: { id: number; name: string }[];
     };
@@ -417,6 +418,94 @@ function RowsTable({
   );
 }
 
+function ServerCounts({ repo, rev, config, split }: Address) {
+  const [query, setQuery] = useState("");
+  const state = useRequest<{
+    commit: string;
+    source_rows: number;
+    rows: Record<string, number | null>[];
+  }>(
+    query
+      ? endpoint(repo, "datasets/sql", { rev, config, split, query })
+      : null,
+    repo.id,
+  );
+  const data = state.data?.commit === rev ? state.data : undefined;
+  const names = Object.keys(data?.rows[0] ?? {});
+  return (
+    <details className="border-b px-3 py-2 text-sm">
+      <summary className="cursor-pointer font-medium">
+        Server SQL · Whole-split counts
+      </summary>
+      <p className="mt-2 text-xs text-muted-foreground">
+        Count all rows or group by one integer column with values from 0 to 511.
+        For other queries, open the browser SQL workbench.
+      </p>
+      <form
+        className="mt-2 flex gap-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const next = String(
+            new FormData(event.currentTarget).get("query") ?? "",
+          ).trim();
+          if (next === query) state.retry();
+          else setQuery(next);
+        }}
+      >
+        <Input
+          name="query"
+          aria-label="Server SQL"
+          required
+          maxLength={2048}
+          className="font-mono"
+          defaultValue="SELECT count(*) AS rows FROM data"
+        />
+        <Button size="sm" type="submit">
+          Run on server
+        </Button>
+      </form>
+      {query && (
+        <Result state={state} timingLabel="Server SQL">
+          {() =>
+            data ? (
+              <div className="mt-2 max-h-64 overflow-auto">
+                <table className="w-full text-right tabular-nums">
+                  <caption className="py-1 text-left text-xs text-muted-foreground">
+                    {data.source_rows.toLocaleString()} source rows · Crab
+                    Server
+                  </caption>
+                  <thead>
+                    <tr>
+                      {names.map((name) => (
+                        <th className="p-1" key={name}>
+                          {name}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.rows.map((row, i) => (
+                      <tr key={i} className="border-t">
+                        {names.map((name) => (
+                          <td className="p-1" key={name}>
+                            {row[name]?.toLocaleString() ?? "null"}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <p role="alert">The index changed. Refresh the split.</p>
+            )
+          }
+        </Result>
+      )}
+    </details>
+  );
+}
+
 function RowBrowser({
   repo,
   rev,
@@ -640,6 +729,9 @@ function RowBrowser({
           )}
         </div>
       </header>
+      {index.columnar && (
+        <ServerCounts repo={repo} rev={rev} config={config} split={split} />
+      )}
       {searchError && (
         <p
           className="border-b bg-destructive/5 px-3 py-1.5 text-sm text-destructive"
@@ -719,7 +811,11 @@ function RowBrowser({
                 >
                   {selection.action === "rows"
                     ? "This split has no rows."
-                    : "No rows match. Try another search or filter."}
+                    : nextPage
+                      ? "No matches in this range. Continue to the next range."
+                      : offsets.length === 1
+                        ? "No rows match. Try another search or filter."
+                        : "No matches in the remaining rows."}
                 </p>
               )}
             </>
@@ -749,7 +845,34 @@ function RowBrowser({
             {columns.length > MAX_COLUMNS &&
               ` · First ${MAX_COLUMNS} columns shown.`}
           </p>
-          <nav aria-label="Dataset row pages" className="flex gap-2">
+          <nav aria-label="Dataset row pages" className="flex flex-wrap gap-2">
+            {selection.action === "rows" && index.columnar && (
+              <form
+                className="flex items-center gap-1"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  const row = Number(
+                    new FormData(event.currentTarget).get("row"),
+                  );
+                  if (Number.isSafeInteger(row) && row > 0 && row <= index.rows)
+                    setOffsets([{ offset: String(row - 1) }]);
+                }}
+              >
+                <Input
+                  aria-label="Row number"
+                  name="row"
+                  type="number"
+                  min={1}
+                  max={index.rows}
+                  required
+                  placeholder="Row"
+                  className="h-8 w-32"
+                />
+                <Button size="sm" variant="outline" type="submit">
+                  Go to row
+                </Button>
+              </form>
+            )}
             <Button
               variant="outline"
               size="sm"

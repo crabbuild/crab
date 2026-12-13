@@ -135,6 +135,10 @@ pub(crate) enum Receipt {
         profile: Artifact,
         parquet: Option<Artifact>,
     },
+    Columnar {
+        rows: u64,
+        root: Artifact,
+    },
     Sharded {
         rows: u64,
         root: Artifact,
@@ -733,6 +737,10 @@ pub(crate) enum Update {
         ordinal: u32,
         page: CheckpointPage,
     },
+    PublishColumnar {
+        progress: Progress,
+        root: Artifact,
+    },
     PublishSharded {
         progress: Progress,
         root: Artifact,
@@ -774,7 +782,7 @@ impl Mutation for Advance {
                 job.save(context, &key, State::Leased(expiry))?
             }
             Update::Publish(receipt) => {
-                if matches!(receipt, Receipt::Sharded { .. }) {
+                if matches!(receipt, Receipt::Sharded { .. } | Receipt::Columnar { .. }) {
                     return Err(Error::Invalid(
                         "Dataset shard publication requires checkpoints",
                     ));
@@ -802,9 +810,28 @@ impl Mutation for Advance {
                     return Ok(MutationResult::Rejected(true));
                 }
                 progress.append(&page)?;
+                // A worker can consume several work tickets on a large revision.
+                // Only advancing the durable cursor resets the consecutive failure count.
+                job.retry_floor = job.attempt.saturating_sub(1);
                 job.progress = Some(progress);
                 context.put_document(&document, &page)?;
                 context.put_document(&key, &job)?;
+            }
+            Update::PublishColumnar { progress, root } => {
+                if job.progress != Some(progress)
+                    || progress.shards != progress.total_shards
+                    || root.bytes == 0
+                {
+                    return Err(Error::Invalid("Dataset index has incomplete checkpoints"));
+                }
+                job.complete(
+                    context,
+                    &key,
+                    Receipt::Columnar {
+                        rows: progress.rows,
+                        root,
+                    },
+                )?;
             }
             Update::PublishSharded {
                 progress,

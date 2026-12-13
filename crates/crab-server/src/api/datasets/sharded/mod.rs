@@ -9,7 +9,7 @@ mod inventory;
 mod page;
 mod parquet;
 mod source;
-mod store;
+pub(super) mod store;
 
 use inventory::Schema;
 use parquet::{Bounds, Summary};

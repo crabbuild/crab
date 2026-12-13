@@ -51,6 +51,7 @@ type Ready = {
   split: string;
   rows: number;
   truncated: boolean;
+  columnar?: boolean;
   columns: Column[];
 };
 type Profile = PendingPreparation | Ready;
@@ -187,23 +188,25 @@ function ColumnDetails({
             <ValueCount label="Maximum" value={column.numeric.max} />
             <ValueCount label="Numeric values" value={column.types.number} />
           </dl>
-          <div className="min-w-0 rounded-md border">
-            <Suspense
-              fallback={
-                <Skeleton
-                  className="h-48"
-                  role="status"
-                  aria-label="Loading distribution"
+          {column.numeric.bins.length > 0 && (
+            <div className="min-w-0 rounded-md border">
+              <Suspense
+                fallback={
+                  <Skeleton
+                    className="h-48"
+                    role="status"
+                    aria-label="Loading distribution"
+                  />
+                }
+              >
+                <Histogram
+                  name={column.name || "Unnamed column"}
+                  distribution={column.numeric}
+                  count={column.types.number}
                 />
-              }
-            >
-              <Histogram
-                name={column.name || "Unnamed column"}
-                distribution={column.numeric}
-                count={column.types.number}
-              />
-            </Suspense>
-          </div>
+              </Suspense>
+            </div>
+          )}
         </section>
       )}
       <CategoryCounts column={column} rows={rows} />
@@ -233,6 +236,12 @@ function ProfileView({
           {data.rows.toLocaleString()} {data.rows === 1 ? "row" : "rows"} across
           the split · {data.columns.length.toLocaleString()} columns profiled
         </p>
+        {data.columnar && (
+          <p className="text-xs text-muted-foreground">
+            Counts and ranges cover all files. Histograms are available for
+            small integer domains. Top text values are omitted.
+          </p>
+        )}
         {data.truncated && (
           <p className="mt-1 text-xs text-muted-foreground">
             Some columns exceeded the profile limits.

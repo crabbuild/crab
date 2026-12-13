@@ -12,7 +12,7 @@ const ROW_BYTES: usize = 1024 * 1024;
 const RESULT_BYTES: usize = 4 * 1024 * 1024;
 const GROUP_BYTES: i64 = 128 * 1024 * 1024;
 
-fn scalar(value: &Value) -> Option<(i64, Vec<u8>)> {
+pub(super) fn scalar(value: &Value) -> Option<(i64, Vec<u8>)> {
     Some(match value {
         Value::Null => (0, Vec::new()),
         Value::Bool(value) => (1, vec![u8::from(*value)]),

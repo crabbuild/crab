@@ -330,6 +330,7 @@ pub(super) fn routes() -> Router<Arc<Server>> {
         .merge(external::routes())
         .route("/api/datasets", get(discover))
         .route("/api/repos/{owner}/{name}/datasets/splits", get(splits))
+        .route("/api/repos/{owner}/{name}/datasets/sql", get(index::sql))
         .route("/api/repos/{owner}/{name}/datasets/rows", get(rows::read))
         .route(
             "/api/repos/{owner}/{name}/datasets/profile",
