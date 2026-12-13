@@ -330,7 +330,7 @@ submissions before HTTP effects.
 
 | Owner path | Owns |
 | --- | --- |
-| `cells/repository/integrations.rs` | CI connections, their `Provider` and `Reviewer` identity, credential versions, bounded run history, and required connections. |
+| `cells/repository/integrations.rs` | CI connections, separate repository target and credential documents, bounded run history and required connections. |
 | `cells/repository/integrations/pipelines.rs` | Crab-dispatched pipeline runs: target leases, claim attempts, provider build binding, exact-SHA confirmation, and check and advisory review reports. |
 | `api/integrations/` | CI connection settings, credentials, run history, and retry. `outbound.rs` owns outbound webhook settings. |
 | `api/integrations/pipelines/` | Provider-neutral pipeline engine: repository-managed encrypted jobs and operator bindings, dispatch IDs, lost-reply recovery, the `CRAB_*` run contract, and `/ci/runs/` checkout, confirm, and review endpoints. `external.rs` dispatches to an operator-configured connector over the versioned HTTP contract. |
@@ -340,8 +340,8 @@ submissions before HTTP effects.
 | `webhooks/producers.rs` | Adapts committed native mutations into webhook events. |
 | `webhooks/sync.rs` | Expands committed branch updates into signed PR deliveries using bounded open-pull pages. |
 | `server/webhooks.rs` | Signs and sends webhook deliveries. |
-| `cells/organization/integrations.rs` | Shared integration metadata, GitHub App references, credential versions and atomic retirement of dependent jobs. |
-| `api/integrations/pipelines/managed/organization/vault.rs` | Owner-managed App credentials, authorized reuse, adoption and rotation. Linked jobs persist only a provider reference and pinned settings. |
+| `cells/organization/integrations.rs` | Shared job metadata, provider account references, credential versions and atomic retirement of dependent jobs. |
+| `api/integrations/pipelines/managed/organization/vault.rs` | Owner-managed provider credentials, endpoint and permission scoping, reuse and rotation. Jobs persist only an optional account reference and pinned settings. |
 | `api/integrations/outbound_tests/refs.rs` | Tests independent subscriptions, multi-ref Git pushes, and automatic browser delivery. |
 | `server/mentions.rs` | Expands current eligible recipients and delivers the durable mention outbox to the Directory inbox. |
 | `api/notifications/` | Inbox HTTP routes. |

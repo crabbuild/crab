@@ -90,7 +90,22 @@ async fn shared_job(policies: &[&str]) {
             .await
             .unwrap()
     };
-    assert_eq!(h.json(&settings, &alice).await["shared"], list["items"]);
+    let shared = h.json(&settings, &alice).await;
+    assert_eq!(shared["shared"][0]["id"], list["items"][0]["id"]);
+    assert!(shared["shared"][0].get("authorization").is_none());
+    let account = &list["accounts"][0];
+    assert_eq!(account["id"], list["items"][0]["authorization"]);
+    let mut different = setup.clone();
+    different["id"] = json!(Uuid::now_v7());
+    different["name"] = json!("Other");
+    different["configuration"]["secret"] = json!({"id":account["id"],"version":0});
+    different["configuration"]["job"]["endpoint"] = json!(format!("{endpoint}/other"));
+    assert_eq!(
+        h.write(Method::POST, &path, &alice, different)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
     let reply = write(Method::POST, &format!("{settings}/attach"), attach)
         .await
         .error_for_status()
@@ -182,10 +197,18 @@ async fn shared_job(policies: &[&str]) {
             .status()
             .is_client_error()
     );
-    h.write(Method::DELETE, &remove, &alice, json!({}))
-        .await
-        .error_for_status()
-        .unwrap();
+    if policies.is_empty() {
+        h.write(Method::DELETE, &remove, &alice, json!({}))
+            .await
+            .error_for_status()
+            .unwrap();
+    } else {
+        let revoke = json!({"action":"revoke","id":account["id"],"expected":0,"jobs":[binding]});
+        h.write(Method::POST, &format!("{path}/connections"), &alice, revoke)
+            .await
+            .error_for_status()
+            .unwrap();
+    }
     assert_ne!(check().await, "success");
     assert_eq!(save(&alice).await.status(), StatusCode::CONFLICT);
     let settings = h.json(&settings, &alice).await;

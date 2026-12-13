@@ -70,7 +70,7 @@ pub(super) fn organization_key(
 ) -> Result<Hmac<Sha256>> {
     let mut mac =
         Hmac::<Sha256>::new_from_slice(root).map_err(|_| Error::CellContract("Invalid CI key"))?;
-    mac.update(b"crab organization pipeline v1\0");
+    mac.update(b"crab organization pipeline v2\0");
     mac.update(organization.as_bytes());
     mac.update(binding.as_bytes());
     mac.update(scope);

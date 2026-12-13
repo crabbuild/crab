@@ -134,12 +134,14 @@ export type Discover = (input: object) => Promise<Level | undefined>;
 
 export function ProviderSetup({
   provider,
+  reference,
   discover,
   pending,
   select,
   children,
 }: {
   provider: Supported;
+  reference?: { id: string; version: number };
   discover: Discover;
   pending: boolean;
   select: (choice?: Selection) => void;
@@ -160,7 +162,12 @@ export function ProviderSetup({
   async function start(form: HTMLFormElement | null) {
     if (!form || pending) return;
     const input = form.elements.namedItem("secret");
-    if (!(input instanceof HTMLInputElement) || !input.reportValidity()) return;
+    const secret =
+      reference ??
+      (input instanceof HTMLInputElement && input.reportValidity()
+        ? input.value.trim()
+        : undefined);
+    if (!secret) return;
     const organization = form.elements.namedItem("organization");
     if (
       organization instanceof HTMLInputElement &&
@@ -169,7 +176,7 @@ export function ProviderSetup({
       return;
     const page = await discover({
       provider,
-      secret: input.value.trim(),
+      secret,
       ...(organization instanceof HTMLInputElement && {
         organization: organization.value.trim(),
       }),
@@ -201,15 +208,17 @@ export function ProviderSetup({
   if (!levels.length)
     return (
       <FieldGroup className="gap-3">
-        <FieldDescription>
-          <a href={info.href} target="_blank" rel="noreferrer">
-            {"link" in info
-              ? info.link
-              : "Create a token on " + providerName(provider)}{" "}
-            ↗
-          </a>{" "}
-          {info.help}
-        </FieldDescription>
+        {!reference && (
+          <FieldDescription>
+            <a href={info.href} target="_blank" rel="noreferrer">
+              {"link" in info
+                ? info.link
+                : "Create a token on " + providerName(provider)}{" "}
+              ↗
+            </a>{" "}
+            {info.help}
+          </FieldDescription>
+        )}
         <fieldset disabled={pending}>
           <FieldGroup className="gap-3">
             {provider === "azure_pipelines" && (

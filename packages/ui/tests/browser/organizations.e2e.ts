@@ -2763,6 +2763,14 @@ test("owners verify, browse and rotate shared credentials without changing the t
     version: 0,
     provider: "netlify",
     label: "site-1 · production",
+    authorization: "test-account",
+  };
+  const account = {
+    id: job.authorization,
+    kind: "token",
+    provider: "netlify",
+    name: "Docs",
+    version: 0,
   };
   let tests = 0;
   await page.route(
@@ -2770,13 +2778,25 @@ test("owners verify, browse and rotate shared credentials without changing the t
     (route) => {
       const request = route.request();
       if (request.method() === "GET")
-        return route.fulfill({ json: { available: true, items: [job] } });
+        return route.fulfill({
+          json: { available: true, accounts: [account], items: [job] },
+        });
+      if (request.url().endsWith("/connections")) {
+        expect(request.postDataJSON()).toEqual({
+          action: "rotate",
+          id: account.id,
+          expected: 0,
+          secret: "fixture-replacement",
+        });
+        account.version++;
+        job.version++;
+        return route.fulfill({ json: { rotated: true } });
+      }
       if (request.method() === "PUT") {
         expect(new URL(request.url()).pathname).toBe(path + "/" + job.id);
         expect(request.postDataJSON()).toEqual({
           expected: 0,
           name: "Docs production",
-          secret: "fixture-replacement",
         });
         job.version++;
         job.name = "Docs production";
@@ -2818,15 +2838,21 @@ test("owners verify, browse and rotate shared credentials without changing the t
   await page.getByRole("button", { name: "Close", exact: true }).click();
   await page.getByRole("button", { name: "Edit Docs" }).click();
   await page.getByLabel("Connection name").fill("Docs production");
-  await page
-    .getByLabel("Replacement provider token")
-    .fill("fixture-replacement");
+  await expect(page.getByLabel("Replacement provider token")).toHaveCount(0);
   await page.getByRole("button", { name: "Save changes" }).click();
   await expect(
     page.getByText("Docs production", { exact: true }),
   ).toBeVisible();
   await expect(page.getByText("Not tested", { exact: true })).toBeVisible();
   await expect(page.getByText(/site-1 · production/)).toBeVisible();
+  await page.getByRole("tab", { name: "Provider accounts" }).click();
+  await expect(page.getByText("Used by Docs production")).toBeVisible();
+  await page.getByRole("button", { name: "Rotate token" }).click();
+  await page
+    .getByLabel("Replacement provider token")
+    .fill("fixture-replacement");
+  await page.getByRole("button", { name: "Save replacement" }).click();
+  await expect(page.getByText(/Token version 2/)).toBeVisible();
   await expectNoAccessibilityViolations(page);
 });
 
@@ -2973,7 +2999,7 @@ for (const type of ["Actions", "policy", "Chromatic"]) {
             },
           });
         const data = req.postDataJSON();
-        if (req.url().endsWith("/github/connections")) {
+        if (req.url().endsWith("/connections")) {
           expect(data).toEqual({ action: "connect", state: "sealed" });
           return route.fulfill({
             json: { state: "reference", slug: "crab-demo" },
@@ -3391,6 +3417,7 @@ test("owners reuse the saved App and review all dependent jobs before disconnect
   const path = `/api/organizations/${id}/integrations`;
   const account = {
     id: "app",
+    kind: "github",
     app_id: 4,
     installation: 5,
     slug: "crab-test",
@@ -3423,13 +3450,13 @@ test("owners reuse the saved App and review all dependent jobs before disconnect
           },
         });
       const data = req.postDataJSON();
-      if (req.url().endsWith("/github/connections")) {
+      if (req.url().endsWith("/connections")) {
         if (data.action === "rotate") {
           expect(data).toEqual({
             action: "rotate",
             id: "app",
             expected: 0,
-            pem: "fixture",
+            secret: "fixture",
           });
           account.version++;
           return route.fulfill({ json: { rotated: true } });
@@ -3515,5 +3542,123 @@ test("owners reuse the saved App and review all dependent jobs before disconnect
   await button("Disconnect App").click();
   await expect(page.getByText(/all 2 listed integrations/)).toBeVisible();
   await button("Disconnect and remove integrations").click();
-  await expect(page.getByText("No GitHub Apps connected yet.")).toBeVisible();
+  await expect(page.getByText("No provider accounts yet.")).toBeVisible();
+});
+
+test("owners use a saved account for discovery and can switch to a new credential", async ({
+  page,
+}) => {
+  await fixture(page);
+  const path = "/api/organizations/" + id + "/integrations";
+  const account = {
+    id: "saved",
+    kind: "token",
+    name: "Team",
+    version: 3,
+    provider: "render",
+  };
+  let saved = false;
+  await page.route(
+    (url) => url.pathname.startsWith(path),
+    (route) => {
+      const req = route.request();
+      if (req.method() === "GET")
+        return route.fulfill({
+          json: {
+            available: true,
+            accounts: [account],
+            items: saved
+              ? [
+                  {
+                    id: "job",
+                    name: "Preview",
+                    label: "service",
+                    provider: "render",
+                    authorization: account.id,
+                    version: 0,
+                  },
+                ]
+              : [],
+          },
+        });
+      if (req.url().endsWith("/setup")) {
+        expect(req.postDataJSON()).toEqual({
+          provider: "render",
+          secret: { id: "saved", version: 3 },
+        });
+        return route.fulfill({
+          json: {
+            kind: "service",
+            items: [{ label: "Preview", name: "Preview", grant: "opaque" }],
+          },
+        });
+      }
+      expect(req.postDataJSON()).toEqual({
+        id: expect.any(String),
+        name: "Preview",
+        reviewer: null,
+        setup_grant: "opaque",
+      });
+      saved = true;
+      return route.fulfill({ json: { attached: true } });
+    },
+  );
+  await page.goto(root + "?tab=integrations");
+  await page.getByRole("tab", { name: "Provider accounts" }).click();
+  await page.getByRole("button", { name: "Add integration" }).click();
+  const form = page.getByRole("form", { name: "Add integration" });
+  const select = form.getByLabel("Provider account", { exact: true });
+  const proceed = form.getByRole("button", { name: "Continue with Render" });
+  await expect(form.locator('input[type="password"]')).toHaveCount(0);
+  await proceed.click();
+  await chooseSelectOption(form.getByLabel("Service", { exact: true }), "0");
+  await chooseSelectOption(select, "new");
+  await expect(form.getByLabel("Render API key")).toHaveValue("");
+  await expect(
+    form.getByRole("button", { name: "Save integration" }),
+  ).toBeDisabled();
+  await chooseSelectOption(select, "saved");
+  await proceed.click();
+  await chooseSelectOption(form.getByLabel("Service", { exact: true }), "0");
+  await form.getByRole("button", { name: "Save integration" }).click();
+  await expect(
+    page.getByRole("button", { name: "Test Preview" }),
+  ).toBeVisible();
+});
+
+test("a saved external connector keeps its authorized endpoint on the manual form", async ({
+  page,
+}) => {
+  await fixture(page);
+  const path = "/api/organizations/" + id + "/integrations";
+  const endpoint = "https://runner.example.com/ci";
+  const account = {
+    id: "runner",
+    kind: "token",
+    name: "Runner",
+    version: 1,
+    provider: "external",
+    endpoint,
+  };
+  await page.route(
+    (url) => url.pathname === path,
+    (route) =>
+      route.fulfill({
+        json: { available: true, accounts: [account], items: [] },
+      }),
+  );
+  await page.goto(root + "?tab=integrations");
+  await page.getByRole("tab", { name: "Provider accounts" }).click();
+  await page.getByRole("button", { name: "Add integration" }).click();
+  const url = page.getByLabel("Connector HTTPS endpoint");
+  await expect(url).toHaveValue(endpoint);
+  await expect(url).not.toBeEditable();
+  await expect(page.getByLabel("Connector bearer token")).toHaveCount(0);
+  await chooseSelectOption(
+    page.getByLabel("Provider account", { exact: true }),
+    "new",
+  );
+  await expect(url).toBeEditable();
+  await expect(url).toHaveValue("");
+  await expect(page.getByLabel("Connector bearer token")).toHaveValue("");
 });

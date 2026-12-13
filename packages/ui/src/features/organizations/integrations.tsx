@@ -3,7 +3,6 @@ import { ShieldCheckIcon, PlusIcon, SearchIcon } from "@primer/octicons-react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ProviderMark } from "@/features/settings/provider-mark";
 import { ProviderAccounts } from "./provider-accounts";
-import type { GithubAccount } from "@/features/settings/github-setup";
 import { SharedConnection, type SharedJob } from "./shared-connection";
 import { useMutation } from "@/components/discussion/mutations";
 import { Result } from "@/components/request/result";
@@ -12,6 +11,7 @@ import { Input } from "@/components/ui/input";
 import {
   ConfigureIntegration,
   type Provider,
+  type ProviderAccount,
   type Resource,
 } from "@/features/settings/configure-integration";
 import { useRequest } from "@/lib/api";
@@ -58,7 +58,7 @@ export function OrganizationIntegrations({
   const path = `/api/organizations/${organization}/integrations`;
   const state = useRequest<{
     items: SharedJob[];
-    accounts?: GithubAccount[];
+    accounts?: ProviderAccount[];
     available: boolean;
     reviewers: IntegrationProvider[];
     policies?: Policy[];
@@ -150,7 +150,7 @@ export function OrganizationIntegrations({
                     accounts,
                     account,
                     manage: (input) =>
-                      mutation.run(path + "/github/connections", "POST", input),
+                      mutation.run(path + "/connections", "POST", input),
                     githubSetup: (input) =>
                       mutation.run(path + "/github/setup", "POST", input),
                     authorizeNetlify: (input) =>

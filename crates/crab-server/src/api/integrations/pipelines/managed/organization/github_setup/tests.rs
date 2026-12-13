@@ -190,11 +190,11 @@ async fn github_manifest_binds_discovery_and_saved_targets_to_the_authorizing_ow
                     assert_eq!(visual["choices"].as_array().unwrap().len(), 1);
                     let choice = &visual["choices"][0];
                     assert_eq!(choice["id"], 22);
-                    let config: vault::Choice = read(
+                    let config: Configuration<vault::Access> = read(
                         &h.server,
                         org,
                         alice,
-                        b"setup-choice",
+                        b"setup-choice-v2",
                         choice["grant"].as_str().unwrap(),
                     )
                     .unwrap();
@@ -206,14 +206,27 @@ async fn github_manifest_binds_discovery_and_saved_targets_to_the_authorizing_ow
                 }
                 let grant = targets["choices"][0]["grant"].as_str().unwrap();
                 assert!(
-                    read::<vault::Choice>(&h.server, org, bob, b"setup-choice", grant).is_err()
+                    read::<Configuration<vault::Access>>(
+                        &h.server,
+                        org,
+                        bob,
+                        b"setup-choice-v2",
+                        grant
+                    )
+                    .is_err()
                 );
                 assert!(
-                    read::<vault::Choice>(&h.server, Uuid::now_v7(), alice, b"setup-choice", grant)
-                        .is_err()
+                    read::<Configuration<vault::Access>>(
+                        &h.server,
+                        Uuid::now_v7(),
+                        alice,
+                        b"setup-choice-v2",
+                        grant
+                    )
+                    .is_err()
                 );
-                let config: vault::Choice =
-                    read(&h.server, org, alice, b"setup-choice", grant).unwrap();
+                let config: Configuration<vault::Access> =
+                    read(&h.server, org, alice, b"setup-choice-v2", grant).unwrap();
                 if let Job::GithubActions(job) = &config.job {
                     assert_eq!(
                         (
@@ -226,9 +239,10 @@ async fn github_manifest_binds_discovery_and_saved_targets_to_the_authorizing_ow
                     );
                     assert_eq!(job.commit, "a".repeat(40));
                 } else {
-                    let (_, secret) = vault::resolve(&h.server, org, config.reference)
-                        .await
-                        .unwrap();
+                    let vault::Access::Saved(reference) = config.secret else {
+                        panic!()
+                    };
+                    let (_, secret) = vault::resolve(&h.server, org, reference).await.unwrap();
                     let config = Configuration {
                         job: config.job,
                         secret,
@@ -289,13 +303,13 @@ async fn github_manifest_binds_discovery_and_saved_targets_to_the_authorizing_ow
                 assert!(plain.get("secret").is_none());
             }
             assert!(!catalog.to_string().contains("PRIVATE KEY"));
-            let url = format!("{path}/github/connections");
+            let url = format!("{path}/connections");
             let bad = h
                 .write(
                     Method::POST,
                     &url,
                     &session,
-                    json!({"action":"rotate","id":id,"expected":0,"pem":"invalid"}),
+                    json!({"action":"rotate","id":id,"expected":0,"secret":"invalid"}),
                 )
                 .await;
             assert!(bad.status().is_client_error());
@@ -307,7 +321,7 @@ async fn github_manifest_binds_discovery_and_saved_targets_to_the_authorizing_ow
                 vault::Request::Rotate {
                     id,
                     expected: 0,
-                    pem: replacement.clone(),
+                    secret: replacement.clone(),
                 },
             )
             .await
@@ -365,25 +379,9 @@ async fn github_manifest_binds_discovery_and_saved_targets_to_the_authorizing_ow
 }
 
 #[tokio::test]
-async fn adopting_a_dedicated_key_preserves_the_job_but_disallows_individual_replacement() {
+async fn manually_supplied_app_key_requires_the_matching_installation() {
     let h = Harness::with_pipelines(|_| async { Pipelines::default() }).await;
     let (org, alice, _) = crate::tests::http::organizations::bootstrap(&h).await;
-    let session = h.login().await;
-    let path = format!("/api/organizations/{org}/integrations");
-    let binding = Uuid::now_v7();
-    let pem = private_key();
-    let job = json!({"provider":"github_actions","repository":"team/ci","repository_id":42,
-        "app_id":7,"installation":8,"workflow":13,"branch":"main","commit":"a".repeat(40)});
-    h.write(
-        Method::POST,
-        &path,
-        &session,
-        json!({"id":binding,"name":"Original","configuration":{"job":job,"secret":pem}}),
-    )
-    .await
-    .error_for_status()
-    .unwrap();
-    let before = manage::current(&h.server, org, binding, 0).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
@@ -392,53 +390,16 @@ async fn adopting_a_dedicated_key_preserves_the_job_but_disallows_individual_rep
         }));
         axum::serve(listener, app).await.unwrap();
     });
-    let (action, _) = deployments::tests::FIXTURE
-        .scope(
-            origin,
-            vault::prepare(
-                &h.server,
-                org,
-                alice,
-                vault::Request::Adopt {
-                    binding,
-                    expected: 0,
-                },
-            ),
-        )
-        .await
-        .unwrap();
-    commit(&h, org, alice, action.unwrap()).await;
-    let after = manage::current(&h.server, org, binding, 1).await.unwrap();
-    assert_eq!(before.revision, after.revision);
-    let app = after.authorization.unwrap();
-    assert!(
-        vault::prepare(
-            &h.server,
-            org,
-            alice,
-            vault::Request::Use {
-                id: app,
-                expected: 0,
-                provider: Purpose::GithubChecks
-            }
-        )
-        .await
-        .is_err()
-    );
-    let loaded = vault::configuration(&h.server, org, binding, &after.revision, Some(app))
-        .await
-        .unwrap();
-    assert!(loaded.secret == pem);
-    assert_eq!(serde_json::to_value(loaded.job).unwrap(), job);
-    let response = h
-        .write(
-            Method::PUT,
-            &format!("{path}/{binding}"),
-            &session,
-            json!({"expected":1,"name":"Original","secret":pem}),
-        )
-        .await;
-    assert!(response.status().is_client_error());
+    let pem = private_key();
+    deployments::tests::FIXTURE.scope(origin, async {
+        for installation in [9,8] {
+            let job=json!({"provider":"github_actions","repository":"team/ci","repository_id":42,
+                "app_id":7,"installation":installation,"workflow":13,"branch":"main","commit":"a".repeat(40)});
+            let input=serde_json::from_value(json!({"id":Uuid::now_v7(),"name":"Workflow","configuration":{"job":job,"secret":pem}})).unwrap();
+            let binding=vault::bind(&h.server,org,alice,&input).await;
+            assert_eq!(binding.is_ok(),installation==8);
+        }
+    }).await;
     task.abort();
     h.close().await;
 }

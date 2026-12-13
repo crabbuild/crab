@@ -103,9 +103,13 @@ fn active(
     if settings::archived(context)? {
         return Ok(None);
     }
-    Ok(connections(context)?
+    let Some(row) = connections(context)?
         .into_iter()
-        .find(|row| row.id == id && row.credential == credential))
+        .find(|row| row.id == id && row.credential == credential)
+    else {
+        return Ok(None);
+    };
+    Ok(row.configured(context)?.then_some(row))
 }
 
 pub(crate) struct Get;

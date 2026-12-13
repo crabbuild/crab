@@ -17,7 +17,6 @@ async fn configuration(server: &Server, org: Uuid, entry: &Entry) -> Result<Conf
 pub(super) struct Update {
     expected: u64,
     name: String,
-    secret: Option<String>,
 }
 
 pub(super) async fn update(
@@ -28,27 +27,6 @@ pub(super) async fn update(
 ) -> Result<Json<Value>> {
     let actor = owner(&server, &principal, org).await?;
     let expected = input.expected;
-    let entry = current(&server, org, id, expected).await?;
-    let sealed = if let Some(secret) = input.secret {
-        if entry.authorization.is_some() {
-            return Err(Error::Invalid("Rotate this key in Provider accounts"));
-        }
-        let mut config = configuration(&server, org, &entry).await?;
-        config.secret = if entry.provider == Provider::Netlify {
-            netlify::resolve(&server, org, actor, secret)?
-        } else {
-            secret
-        };
-        let bytes = serde_json::to_vec(&config)?;
-        config.adapter(&server)?;
-        Some(encrypt(
-            &key(&server)?,
-            &aad(org, id, &entry.revision),
-            &bytes,
-        )?)
-    } else {
-        None
-    };
     write(
         server,
         principal,
@@ -59,7 +37,6 @@ pub(super) async fn update(
                 id,
                 expected,
                 name: input.name,
-                sealed,
             },
         },
     )
@@ -144,11 +121,45 @@ async fn only_the_owner_can_rotate_a_pinned_target_and_test_the_saved_credential
         .unwrap();
     let before = current(&h.server, org, id, 0).await.unwrap();
     let url = format!("{path}/{id}");
-    let update = json!({"expected":0,"name":"Production","secret":"fixture-rotated"});
+    let account = before.authorization.unwrap();
+    let accounts = format!("{path}/connections");
+    let update = json!({"action":"rotate","id":account,"expected":0,"secret":"fixture-rotated"});
+    let reference = json!({"id":account,"version":0});
+    let second = Uuid::now_v7();
+    let reuse = json!({"id":second,"name":"Preview","configuration":{"job":{"provider":"netlify","site_id":"site","context":"deploy-preview"},"secret":reference}});
+    h.write(Method::POST, &path, &alice, reuse)
+        .await
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        current(&h.server, org, second, 0)
+            .await
+            .unwrap()
+            .authorization,
+        Some(account)
+    );
+    assert_eq!(vault::list(&h.server, org).await.unwrap().len(), 1);
+    let wrong = json!({"id":Uuid::now_v7(),"name":"Other","configuration":{"job":{"provider":"render","service_id":"srv-web"},"secret":reference}});
+    assert_eq!(
+        h.write(Method::POST, &path, &alice, wrong).await.status(),
+        StatusCode::CONFLICT
+    );
+    assert!(
+        h.write(
+            Method::PUT,
+            &url,
+            &alice,
+            json!({"name":"Site","expected":0,"secret":"fixture-bypass"})
+        )
+        .await
+        .status()
+        .is_client_error()
+    );
+
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;
     assert!(
-        h.write(Method::PUT, &url, &bob, update.clone())
+        h.write(Method::POST, &accounts, &bob, update.clone())
             .await
             .status()
             .is_client_error()
@@ -164,12 +175,14 @@ async fn only_the_owner_can_rotate_a_pinned_target_and_test_the_saved_credential
         .status()
         .is_client_error()
     );
-    h.write(Method::PUT, &url, &alice, update.clone())
+    h.write(Method::POST, &accounts, &alice, update.clone())
         .await
         .error_for_status()
         .unwrap();
     assert_eq!(
-        h.write(Method::PUT, &url, &alice, update).await.status(),
+        h.write(Method::POST, &accounts, &alice, update)
+            .await
+            .status(),
         StatusCode::CONFLICT
     );
     assert_eq!(
@@ -178,6 +191,24 @@ async fn only_the_owner_can_rotate_a_pinned_target_and_test_the_saved_credential
     );
     let after = current(&h.server, org, id, 1).await.unwrap();
     assert_eq!(before.revision, after.revision);
+    let other = current(&h.server, org, second, 1).await.unwrap();
+    assert!(configuration(&h.server, org, &other).await.unwrap().secret == "fixture-rotated");
+    let stale = json!({"provider":"netlify","secret":reference});
+    assert_eq!(
+        h.write(Method::POST, &format!("{path}/resources"), &alice, stale)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    h.write(
+        Method::PUT,
+        &url,
+        &alice,
+        json!({"name":"Production","expected":1}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
     let list = h.json(&path, &alice).await;
     assert_eq!(list["items"][0]["name"], "Production");
     assert!(!list.to_string().contains("fixture-"));
@@ -204,6 +235,13 @@ async fn only_the_owner_can_rotate_a_pinned_target_and_test_the_saved_credential
         report,
         json!({"items":[{"name":"Docs","id":"site"}],"selected":"site"})
     );
+    let revoke = json!({"action":"revoke","id":account,"expected":1,"jobs":[id,second]});
+    h.write(Method::POST, &accounts, &alice, revoke)
+        .await
+        .error_for_status()
+        .unwrap();
+    assert!(entries(&h.server, org).await.unwrap().is_empty());
+    assert!(configuration(&h.server, org, &other).await.is_err());
     task.abort();
     h.close().await;
 }

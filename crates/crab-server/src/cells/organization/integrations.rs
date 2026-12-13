@@ -1,7 +1,7 @@
 use super::*;
 use crate::cells::repository::integrations::{Provider, Reviewer};
 
-const KEY: &str = "organization/v1/integrations";
+const KEY: &str = "organization/v2/integrations";
 
 #[derive(Deserialize, Serialize, PartialEq)]
 pub(crate) struct Entry {
@@ -9,9 +9,6 @@ pub(crate) struct Entry {
     pub name: String,
     pub provider: Provider,
     pub label: String,
-    // The reader App authenticates Crab. The publishing App in the label identifies the check.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reader_app_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer: Option<Reviewer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -23,18 +20,46 @@ pub(crate) struct Entry {
     pub version: u64,
 }
 
-const PROVIDERS: &str = "organization/v1/providers";
+const PROVIDERS: &str = "organization/v2/providers";
+
+#[derive(Deserialize, Serialize, Clone, PartialEq)]
+pub(crate) struct Account {
+    pub id: Uuid,
+    pub version: u64,
+    #[serde(flatten)]
+    pub identity: Identity,
+}
+
+#[derive(Deserialize, Serialize, Clone, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Identity {
+    Github(GithubApp),
+    Token {
+        provider: Provider,
+        name: String,
+        endpoint: Option<String>,
+    },
+}
+
+impl Identity {
+    fn same_scope(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Github(a), Self::Github(b)) => {
+                a.app_id == b.app_id && a.installation == b.installation
+            }
+            _ => self == other,
+        }
+    }
+}
 
 #[derive(Deserialize, Serialize, Clone, PartialEq)]
 pub(crate) struct GithubApp {
-    pub id: Uuid,
     pub app_id: u64,
     pub installation: u64,
     pub account: String,
     pub slug: String,
     pub actions: bool,
     pub checks: bool,
-    pub version: u64,
 }
 
 pub(crate) struct Providers;
@@ -42,7 +67,7 @@ impl Read for Providers {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 803;
     type Input = ();
-    type Output = Vec<GithubApp>;
+    type Output = Vec<Account>;
 
     fn execute(context: &mut Transaction<'_>, (): ()) -> Result<Self::Output> {
         Ok(context.document(PROVIDERS)?.unwrap_or_default())
@@ -50,7 +75,7 @@ impl Read for Providers {
 }
 
 fn credential(id: Uuid) -> String {
-    format!("organization/v1/credentials/{id}")
+    format!("organization/v2/credentials/{id}")
 }
 
 pub(crate) struct Credential;
@@ -58,7 +83,7 @@ impl Read for Credential {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 804;
     type Input = Uuid;
-    type Output = Option<(GithubApp, String)>;
+    type Output = Option<(Account, String)>;
 
     fn execute(context: &mut Transaction<'_>, id: Uuid) -> Result<Self::Output> {
         let app = Providers::execute(context, ())?
@@ -99,14 +124,27 @@ pub(crate) struct Change {
 }
 
 #[derive(Deserialize, Serialize)]
+pub(crate) enum Authorization {
+    Public,
+    Existing { id: Uuid, version: u64 },
+    Create(Box<(Account, String)>),
+}
+
+impl Authorization {
+    pub(crate) fn id(&self) -> Option<Uuid> {
+        match self {
+            Self::Public => None,
+            Self::Existing { id, .. } => Some(*id),
+            Self::Create(pair) => Some(pair.0.id),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
 pub(crate) enum Action {
-    Add(Entry, String, Option<u64>),
-    Connect {
-        app: GithubApp,
-        sealed: String,
-        adopt: Option<(Uuid, u64, String)>,
-    },
-    Rotate(GithubApp, String),
+    Add(Entry, String, Authorization),
+    Connect(Account, String),
+    Rotate(Account, String),
     Revoke {
         id: Uuid,
         expected: u64,
@@ -117,7 +155,6 @@ pub(crate) enum Action {
         id: Uuid,
         expected: u64,
         name: String,
-        sealed: Option<String>,
     },
 }
 
@@ -126,6 +163,32 @@ pub(crate) enum Outcome {
     Saved,
     Conflict,
     Invalid,
+}
+
+fn insert_account(
+    context: &mut Transaction<'_>,
+    mut accounts: Vec<Account>,
+    account: Account,
+    sealed: &str,
+) -> Result<bool> {
+    if accounts.len() >= 32
+        || account.id.is_nil()
+        || account.version != 0
+        || accounts.iter().any(|a| {
+            a.id == account.id
+                || (matches!(a.identity, Identity::Github(_))
+                    && a.identity.same_scope(&account.identity))
+        })
+        || context
+            .document::<bool>(&format!("{PROVIDERS}/retired/{}", account.id))?
+            .is_some()
+    {
+        return Ok(false);
+    }
+    context.put_document(&credential(account.id), &sealed)?;
+    accounts.push(account);
+    context.put_document(PROVIDERS, &accounts)?;
+    Ok(true)
 }
 
 pub(crate) struct Edit;
@@ -146,48 +209,20 @@ impl Mutation for Edit {
                 || name.chars().any(char::is_control)
         };
         match input.action {
-            Action::Connect { app, sealed, adopt } => {
-                let mut apps = Providers::execute(context, ())?;
-                if apps.contains(&app) && adopt.is_none() {
+            Action::Connect(app, sealed) => {
+                let apps = Providers::execute(context, ())?;
+                if apps.contains(&app) {
                     return Ok(Success(Outcome::Saved));
                 }
-                if apps.len() >= 32 || app.id.is_nil() || app.version != 0 {
-                    return Ok(Rejected(Outcome::Invalid));
-                }
-                if apps
-                    .iter()
-                    .any(|a| a.id == app.id || a.installation == app.installation)
-                    || context
-                        .document::<bool>(&format!("{PROVIDERS}/retired/{}", app.id))?
-                        .is_some()
-                {
+                if !insert_account(context, apps, app, &sealed)? {
                     return Ok(Rejected(Outcome::Conflict));
                 }
-                if let Some((id, expected, job)) = adopt {
-                    let Some(entry) = entries
-                        .iter_mut()
-                        .find(|e| e.id == id && e.version == expected && e.authorization.is_none())
-                    else {
-                        return Ok(Rejected(Outcome::Conflict));
-                    };
-                    if expected >= MAX_VERSION {
-                        return Ok(Rejected(Outcome::Conflict));
-                    }
-                    // Preserve the approved revision so adoption never changes repository pins.
-                    entry.authorization = Some(app.id);
-                    entry.version += 1;
-                    context.put_document(&format!("{KEY}/{id}"), &job)?;
-                }
-                context.put_document(&credential(app.id), &sealed)?;
-                apps.push(app);
-                context.put_document(PROVIDERS, &apps)?;
             }
             Action::Rotate(app, sealed) => {
                 let mut apps = Providers::execute(context, ())?;
                 let Some(old) = apps.iter_mut().find(|a| {
                     a.id == app.id
-                        && a.installation == app.installation
-                        && a.app_id == app.app_id
+                        && a.identity.same_scope(&app.identity)
                         && a.version < MAX_VERSION
                         && a.version + 1 == app.version
                 }) else {
@@ -234,14 +269,7 @@ impl Mutation for Edit {
                 context.put_document(&format!("{PROVIDERS}/retired/{id}"), &true)?;
                 context.delete_document(&credential(id))?;
             }
-            Action::Add(entry, sealed, expected) => {
-                if let Some(id) = entry.authorization
-                    && !Providers::execute(context, ())?
-                        .iter()
-                        .any(|app| app.id == id && Some(app.version) == expected)
-                {
-                    return Ok(Rejected(Outcome::Conflict));
-                }
+            Action::Add(entry, sealed, authorization) => {
                 let id = entry.id;
                 if entries.contains(&entry) {
                     return Ok(Success(Outcome::Saved));
@@ -260,15 +288,29 @@ impl Mutation for Edit {
                 {
                     return Ok(Rejected(Outcome::Invalid));
                 }
+                // Commit the first job and credential together. Failed or replayed
+                // setup requests must never leave a second account behind.
+                if entry.authorization != authorization.id() {
+                    return Ok(Rejected(Outcome::Invalid));
+                }
+                let valid = match authorization {
+                    Authorization::Public => true,
+                    Authorization::Existing { id, version } => Providers::execute(context, ())?
+                        .iter()
+                        .any(|a| a.id == id && a.version == version),
+                    Authorization::Create(pair) => {
+                        let (account, secret) = *pair;
+                        let accounts = Providers::execute(context, ())?;
+                        insert_account(context, accounts, account, &secret)?
+                    }
+                };
+                if !valid {
+                    return Ok(Rejected(Outcome::Conflict));
+                }
                 context.put_document(&format!("{KEY}/{id}"), &sealed)?;
                 entries.push(entry);
             }
-            Action::Update {
-                id,
-                expected,
-                name,
-                sealed,
-            } => {
+            Action::Update { id, expected, name } => {
                 if invalid_name(&name) {
                     return Ok(Rejected(Outcome::Invalid));
                 }
@@ -286,14 +328,6 @@ impl Mutation for Edit {
                 };
                 if expected >= MAX_VERSION {
                     return Ok(Rejected(Outcome::Conflict));
-                }
-                // Provider credential rotation cannot change the pinned job. Preserve
-                // the attachment revision so repositories keep their approved target.
-                if let Some(sealed) = sealed {
-                    if entry.authorization.is_some() {
-                        return Ok(Rejected(Outcome::Conflict));
-                    }
-                    context.put_document(&format!("{KEY}/{id}"), &sealed)?;
                 }
                 entry.version = expected + 1;
                 entry.name = name;

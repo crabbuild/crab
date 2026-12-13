@@ -226,6 +226,17 @@ pub(crate) struct Connection {
     pub organization: Option<Uuid>,
 }
 
+impl Connection {
+    // The connection index also holds operator bindings and shared attachments.
+    // A managed label alone cannot keep an obsolete local target eligible.
+    fn configured(&self, context: &Transaction<'_>) -> crate::cells::Result<bool> {
+        Ok(self.managed_label.is_none()
+            || context
+                .document::<serde::de::IgnoredAny>(&configuration_key(self.id))?
+                .is_some())
+    }
+}
+
 fn connections(context: &Transaction<'_>) -> crate::cells::Result<Vec<Connection>> {
     Ok(context.document(ACTIVE)?.unwrap_or_default())
 }
@@ -238,7 +249,13 @@ impl Read for List {
     type Output = Vec<Connection>;
 
     fn execute(context: &mut Transaction<'_>, _: ()) -> crate::cells::Result<Self::Output> {
-        connections(context)
+        let mut rows = connections(context)?;
+        for row in &mut rows {
+            if !row.configured(context)? {
+                row.managed_label = None;
+            }
+        }
+        Ok(rows)
     }
 }
 
@@ -341,6 +358,7 @@ impl Mutation for Edit {
                 context.delete_document(&history_key(id))?;
                 if rows[index].managed_label.is_some() {
                     context.delete_document(&configuration_key(id))?;
+                    context.delete_document(&credential_key(id))?;
                 }
                 rows.remove(index);
                 Changed::Disconnected
@@ -356,7 +374,7 @@ fn connect(
     context: &mut Transaction<'_>,
     mut rows: Vec<Connection>,
     row: Connection,
-    sealed: Option<&str>,
+    sealed: Option<&Sealed>,
 ) -> crate::cells::Result<MutationResult<Changed>> {
     use MutationResult::{Rejected, Success};
     let id = row.id;
@@ -385,7 +403,10 @@ fn connect(
     // Publish the configuration and its connection in the same Cell transaction.
     // Keep each encrypted job separate so listing 16 connections stays bounded.
     if let Some(sealed) = sealed {
-        context.put_document(&configuration_key(id), &sealed)?;
+        context.put_document(&configuration_key(id), &sealed.job)?;
+        if let Some(secret) = &sealed.credential {
+            context.put_document(&credential_key(id), secret)?;
+        }
     }
     rows.push(row.clone());
     context.put_document(ACTIVE, &rows)?;
@@ -393,14 +414,24 @@ fn connect(
 }
 
 fn configuration_key(id: Uuid) -> String {
-    format!("ci/v1/configurations/{id}")
+    format!("ci/v2/configurations/{id}")
+}
+
+fn credential_key(id: Uuid) -> String {
+    format!("ci/v2/credentials/{id}")
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Sealed {
+    pub job: String,
+    pub credential: Option<String>,
 }
 
 pub(crate) struct Configure;
 impl Mutation for Configure {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 760;
-    type Input = (Connection, Option<String>);
+    type Input = (Connection, Option<Sealed>);
     type Output = Changed;
 
     fn execute(
@@ -408,7 +439,7 @@ impl Mutation for Configure {
         (row, sealed): Self::Input,
     ) -> crate::cells::Result<MutationResult<Changed>> {
         let rows = connections(context)?;
-        connect(context, rows, row, sealed.as_deref())
+        connect(context, rows, row, sealed.as_ref())
     }
 }
 
@@ -417,10 +448,16 @@ impl Read for Configuration {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 760;
     type Input = Uuid;
-    type Output = Option<String>;
+    type Output = Option<Sealed>;
 
     fn execute(context: &mut Transaction<'_>, id: Uuid) -> crate::cells::Result<Self::Output> {
-        context.document(&configuration_key(id))
+        let Some(job) = context.document(&configuration_key(id))? else {
+            return Ok(None);
+        };
+        Ok(Some(Sealed {
+            job,
+            credential: context.document(&credential_key(id))?,
+        }))
     }
 }
 
@@ -503,11 +540,14 @@ pub(super) fn required_connections(
             let pipeline = &row.pipeline;
             // A pipeline whose operator binding changed or was removed cannot
             // satisfy the rule with results it reported earlier.
-            let run = if row.managed_label.is_some()
-                || input
+            let eligible = if row.managed_label.is_some() {
+                row.configured(context)?
+            } else {
+                input
                     .pipelines
                     .contains(&(pipeline.binding, pipeline.revision))
-            {
+            };
+            let run = if eligible {
                 pipelines::required_result(
                     context,
                     &row,
