@@ -30,7 +30,10 @@ release assets, attachments and catalog S3 delivery observations complement
 point-in-time Git/Xet/LFS observations from native integrity scans. The
 delivery meter records successful payloads and excludes preparation responses.
 Private management binds an independent enrollment audit to a deployment
-fingerprint. Checkout completion and activation both require the authorizing
+fingerprint. A hosted deployment must report a known source revision. The
+binding includes the build target, profile, features and embedded UI manifest
+reported by `cells runtime`. The independent audit records the exact image.
+Checkout completion and activation both require the authorizing
 owner to remain eligible in the bound tenant with an unsuspended account.
 After Stripe confirms a payment method, the activation worker
 revalidates the consenting owner's authority, private catalog placement,

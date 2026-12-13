@@ -46,14 +46,24 @@ struct Scope {
     asset_digest: Option<String>,
 }
 
+// The build script maps absent and malformed revisions to the same
+// sentinel. An approval for it would carry over to unrelated binaries.
+fn eligible_origin(
+    provider: crab_storage::StorageProviderKind,
+    namespace: &str,
+    source: &str,
+) -> bool {
+    (provider == crab_storage::StorageProviderKind::S3 && source != "unknown")
+        || (cfg!(test) && namespace == "memory:test")
+}
+
 impl Billing {
     fn deployment_fingerprint(&self, server: &Server) -> Result<String, Error> {
         let catalog = server.catalog().ok_or(Error::Conflict)?;
         let root = catalog.root();
+        let source = env!("CRAB_SERVICE_SOURCE_SHA");
         let provider = root.store.bucket_identity().cloud;
-        let qualified_provider = provider == crab_storage::StorageProviderKind::S3
-            || cfg!(test) && root.provider_namespace == "memory:test";
-        if !qualified_provider
+        if !eligible_origin(provider, &root.provider_namespace, source)
             || server.huggingface.is_some()
             || server.download_url.is_some()
             || server.auth.is_none()
@@ -65,8 +75,11 @@ impl Billing {
             return Err(Error::Conflict);
         }
         let binding = serde_json::to_vec(&(
-            env!("CRAB_SERVICE_SOURCE_SHA"),
+            source,
+            env!("CRAB_SERVICE_TARGET"),
+            env!("CRAB_SERVICE_PROFILE"),
             env!("CRAB_SERVICE_FEATURES"),
+            env!("CRAB_UI_MANIFEST_SHA256"),
             METER_REVISION,
             self.public_url.as_str(),
             &root.provider_namespace,
@@ -329,5 +342,19 @@ pub(super) async fn setup_owner(
     match check.await {
         Err(app::Error::NotFound) => Ok(false),
         result => result.map_err(|error| Error::ActivationAuthority(Box::new(error))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::eligible_origin;
+    use crab_storage::StorageProviderKind::{Local, S3};
+
+    #[test]
+    fn deployment_approval_requires_a_versioned_server_on_s3() {
+        let source = "a".repeat(40);
+        assert!(eligible_origin(S3, "s3:managed", &source));
+        assert!(!eligible_origin(S3, "s3:managed", "unknown"));
+        assert!(!eligible_origin(Local, "local:managed", &source));
     }
 }

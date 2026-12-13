@@ -80,8 +80,13 @@ crab-server --config server.toml billing deployment \
   --fingerprint "$fingerprint" --audit-digest "$audit_digest"
 ```
 
-The fingerprint binds the build revision and features, meter revision,
-public origin, storage root, and catalog S3 listener. A changed fingerprint
+Build from a clean checkout with `GIT_SHA` set to the full commit ID.
+Compare `crab-server --config server.toml cells runtime` on each replica
+with the audited build. A missing or malformed revision yields `unknown`
+and prevents hosted enrollment approval. The fingerprint binds the source
+revision, target, profile, features, embedded UI manifest digest, meter
+revision, public origin, storage root and catalog S3 listener. Keep the exact
+image digest with the independent audit. A changed fingerprint
 requires fresh approval before new enrollments can activate. Before setting
 the Stripe customer's default payment method and again before activation,
 the worker checks the original owner's role, account suspension and active
