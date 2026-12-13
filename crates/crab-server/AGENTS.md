@@ -331,7 +331,7 @@ submissions before HTTP effects.
 
 | Owner path | Owns |
 | --- | --- |
-| `api/actions.rs`, `actions/` | Authorized, read-only discovery of native workflow files at one default-branch commit. Discovery never dispatches CI or creates check runs. |
+| `api/actions.rs`, `actions.rs` | Authorized, read-only discovery of native workflow files at one default-branch commit. Discovery never dispatches CI or creates check runs. |
 | `cells/repository/integrations/mod.rs` | CI connections, separate repository target and credential documents, bounded run history and required connections. |
 | `cells/repository/integrations/pipelines.rs` | Crab-dispatched pipeline runs: target leases, claim attempts, provider build binding, exact-SHA confirmation, and check and advisory review reports. |
 | `api/integrations/` | CI connection settings, credentials, run history, and retry. `outbound.rs` owns outbound webhook settings. |

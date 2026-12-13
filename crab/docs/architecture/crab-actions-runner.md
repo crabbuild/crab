@@ -1192,7 +1192,7 @@ With an empty directory a 129 MiB write there succeeded despite a 128 MiB
 root quota. With the job directory present the same write stopped at
 134,217,728 bytes. This addresses the root overlay and job workspace only.
 
-Build the [test](../../../crates/crab-server/tests/actions/runsc.rs) from the
+Build the [test](../../../crates/crab-server/tests/actions/runsc/main.rs) from the
 repository root with the same scratch and Cellar checkout as above. Set
 `target` to the VM's Rust target, for example `aarch64-unknown-linux-gnu`.
 Cross-compiling needs a matching C/C++ toolchain and Cargo linker. The
@@ -1267,7 +1267,7 @@ open reply as an unresolved allocation.
 The expanded test ran against Cellar `163f730768d7`. Its container, adapter,
 node and sandbox lifecycle sources match the [merge of #395](https://github.com/crabbuild/cellar/commit/cbdfff2fda8b229e913b91aad1d4251ee7e98598).
 At the time of that source build both published crates were at 0.2.1.
-For source qualification only, stage `runsc.rs` and `runsc/host.rs` under `crates/cellar-container/tests/`
+For source qualification only, stage `runsc/main.rs` and `runsc/host.rs` under `crates/cellar-container/tests/`
 in an isolated Cellar checkout. Build with
 `cargo test -p cellar-container --locked --no-run --target "$target" --test runsc`.
 Run that executable in the disposable VM. Use the published build procedure
@@ -1413,7 +1413,7 @@ the probe. It does not establish the guest process count at Cellar's limit.
 
 #### Managed pressure and host lifetime
 
-The [managed fixture](../../../crates/crab-server/tests/actions/runsc.rs)
+The [managed fixture](../../../crates/crab-server/tests/actions/runsc/main.rs)
 now holds 576 MiB of touched buffers and twelve sleeping children, reports
 the live cgroup charge and task count, and cancels the exact execution.
 A separate allocation repeats that load before crossing the memory ceiling.

@@ -10,13 +10,13 @@ use std::{
     sync::OnceLock,
 };
 
-#[path = "runsc/host.rs"]
 mod host;
-#[path = "../../cellar-javascript/tests/support/native.rs"]
+#[path = "../../../cellar-javascript/tests/support/native.rs"]
 mod native;
 use host::start;
 
 struct App(Arc<dyn SandboxExecutor>);
+
 struct Parent;
 
 // Withhold the real provider's reply while the child still has durable
