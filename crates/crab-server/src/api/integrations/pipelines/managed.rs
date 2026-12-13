@@ -44,6 +44,8 @@ enum Job {
 
     Sonarqube(sonar::Job),
     Codecov(results::Codecov),
+    Circleci(workflows::Circle),
+    Bitrise(workflows::Bitrise),
     GithubChecks(results::GithubChecks),
     GitlabStatus(results::GitlabStatus),
     GithubActions(GitHubActionsJob),
@@ -93,6 +95,8 @@ impl Configuration {
             }
             Job::Render(job) => return deployment(deployments::Target::Render(job), self.secret),
             Job::Sonarqube(job) => return read(results::Source::Sonar(job), self.secret),
+            Job::Circleci(job) => return read(results::Source::Circle(job), self.secret),
+            Job::Bitrise(job) => return read(results::Source::Bitrise(job), self.secret),
             Job::Codecov(job) => return read(results::Source::Codecov(job), self.secret),
             Job::GithubChecks(job) => return read(results::Source::Github(job), self.secret),
             Job::GitlabStatus(job) => return read(results::Source::Gitlab(job), self.secret),

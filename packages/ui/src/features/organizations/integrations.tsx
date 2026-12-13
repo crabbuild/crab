@@ -17,6 +17,7 @@ import {
   providerName,
   readsResults,
   isDeployment,
+  isWorkflowResult,
   type IntegrationProvider,
   type Policy,
 } from "@/lib/integrations";
@@ -31,6 +32,8 @@ const providers = {
   codecov: "Require a minimum coverage percentage by commit",
   github_checks: "Read security, quality and coverage checks",
   gitlab_status: "Read security, test and deployment statuses",
+  circleci: "Check a CircleCI workflow for the exact Git commit",
+  bitrise: "Check a mobile app workflow by Git commit",
   github_actions: "Run a workflow with a GitHub App",
   gitlab: "Start a GitLab.com project pipeline",
   buildkite: "Queue builds on your Buildkite agents",
@@ -253,6 +256,11 @@ export function OrganizationIntegrations({
                       items: choices.filter((key) => !readsResults(key)),
                     },
                     {
+                      name: "Workflow result connectors",
+                      title: "Existing CI workflows",
+                      items: choices.filter(isWorkflowResult),
+                    },
+                    {
                       name: "Deployment connectors",
                       title: "Deployments and previews",
                       items: choices.filter(isDeployment),
@@ -261,7 +269,10 @@ export function OrganizationIntegrations({
                       name: "Result connectors",
                       title: "Security and quality results",
                       items: choices.filter(
-                        (key) => readsResults(key) && !isDeployment(key),
+                        (key) =>
+                          readsResults(key) &&
+                          !isDeployment(key) &&
+                          !isWorkflowResult(key),
                       ),
                     },
                   ].map(({ name, title, items: group }) => {
