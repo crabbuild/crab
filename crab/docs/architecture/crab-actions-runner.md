@@ -1829,6 +1829,12 @@ stores a retryable start alongside the queue slot. The ActionRun owns the job
 rows, queue expiry and cancellation. Workflow and queued job concurrency
 replace pending group owners in the admission transaction. A job replacement
 cancels only the displaced matrix leg and records the replacing run.
+The planner freezes the expanded ranges guarded by implicit success checks.
+ActionRun walks them in dependency order in the same transaction as the
+cancellation. Once all prerequisites are cancelled or skipped, the entire
+guarded range is skipped. A partial matrix or an explicit status check
+keeps its pending dependents. A run with no remaining work concludes as
+`cancelled` and delivers the normal terminal receipt.
 A writer may cancel the whole attempt through the manual API. This shares
 the durable delivery queue with replacements, even while waiting for
 start acknowledgement. The attempt keeps its charge until its terminal
@@ -1837,13 +1843,18 @@ authority.
 
 The planning subset covers typed manual inputs, branch and path previews,
 dependency ordering, static matrix expansion, [bounded conditions](../../../crates/crab-server/docs/checks.md#planning-conditions)
-and local reusable jobs. Plans retain exact source text and the qualification
-catalog pins. Until verified external plan storage is available, refuse
-encoded plans over 96 KiB to stay within the 128 KiB Cell document limit.
+and local reusable jobs. A fully skipped prerequisite propagates through
+implicit success conditions. Explicit status checks can queue work when
+all prerequisites have settled. A skipped matrix or local call contributes
+one result. A dispatch with only skipped jobs records `invalid_workflow`
+and sends a terminal receipt without claiming concurrency groups. Plans
+retain exact source text and the qualification catalog pins. Until verified
+external plan storage is available, refuse encoded plans over 96 KiB to
+stay within the 128 KiB Cell document limit.
 This is more restrictive than the proposed 256 KiB product budget.
 
 Remaining work includes observing changes between manual captures, full
-expression support, promotion of blocked jobs, running-job cancellation,
+expression support, promotion after runtime results, running-job cancellation,
 trusted catalog and image selection, execution leases and running-job
 permits. A deletion and re-add between captures is invisible to the registry. The unsigned planning catalog
 cannot authorize execution. Automatic capture and check selection remain
@@ -1886,7 +1897,12 @@ execution disabled.
   Two successive replacements cancelled older runs across case variants
   of one input-derived group while an unrelated group stayed queued.
   A writer cancelled the unrelated run, including its blocked job. The
-  replacement run stayed queued. The API returned 404 for an unknown run,
+  replacement run stayed queued. A dispatch in the same group with a
+  disabled job, a dependent local call and a final dependent job kept
+  all three jobs skipped. Two dispatches sharing only a build job group
+  cancelled the first build and skipped its called workflow and dependent
+  release. The first run released its queue charge while the replacement
+  stayed queued. The API returned 404 for an unknown run,
   202 on cancellation and 204 after the terminal receipt. The original
   submission replayed after a branch move. A stale new submission, changed
   duplicate and invalid choice were refused. Both replay and cancellation
@@ -1962,6 +1978,12 @@ survives an unread reply. No green check is published in this phase.
 ### Phase 3 — native checkout, job services and retention
 
 **Dependencies:** Phase 2. **Owners:** auth, receive/publication, storage and read.
+
+The [offline checkout probe](#unchanged-node-workflow) exercises the
+pinned v4 action's workspace path and credential persistence options.
+The planner checks the path after input and matrix expansion and rejects
+source and token overrides. The native checkout still needs to enforce
+filesystem containment at execution time and revoke read grants.
 
 The [Git push test](../../../crates/crab-server/src/api/pulls/tests/candidate.rs)
 verified that writers cannot create a source ref in the reserved event tree

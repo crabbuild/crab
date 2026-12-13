@@ -8,7 +8,7 @@ use super::{
 use crate::actions::plan::{Job, Plan};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 pub(in crate::cells) const CLASS: &str = "ActionRun";
@@ -139,7 +139,12 @@ impl Mutation for Start {
         for (i, job) in plan.jobs.iter().enumerate() {
             ctx.put_document(&format!("actions/v1/jobs/{i:02}"), job)?;
         }
-        ctx.set_alarm(Some(run.queue_deadline_ms))?;
+        if plan.all_skipped() {
+            finish(ctx, "invalid_workflow")?;
+            ctx.set_alarm(Some(ctx.now_ms()))?;
+        } else {
+            ctx.set_alarm(Some(run.queue_deadline_ms))?;
+        }
         Ok(MutationResult::Success(run.key))
     }
 }
@@ -205,32 +210,49 @@ impl Mutation for Cancel {
             return Ok(MutationResult::Success(run.key));
         }
         if let Scope::Jobs(targets) = scope {
-            let jobs = ctx.documents_after::<Job>("actions/v1/jobs/", None, 32)?;
-            if targets.is_empty() || targets.keys().any(|i| *i >= jobs.len()) {
+            let mut jobs = ctx.documents_after::<Job>("actions/v1/jobs/", None, 32)?;
+            if targets.is_empty() {
                 return Err(Error::Invalid("Invalid cancellation target"));
             }
             let mut changed = false;
-            let mut remaining = false;
-            for (i, (key, mut job)) in jobs.into_iter().enumerate() {
-                if let Some(&by) = targets.get(&i) {
-                    match job.state.as_str() {
-                        "queued" => {
-                            job.state = "cancelled".into();
-                            job.superseded_by = Some(by);
-                            ctx.put_document(&key, &job)?;
-                            changed = true;
-                        }
-                        "cancelled" if job.superseded_by == Some(by) => {}
-                        _ => return Err(Error::RequestConflict),
+            for (i, by) in targets {
+                let (key, job) = jobs
+                    .get_mut(i)
+                    .ok_or(Error::Invalid("Invalid cancellation target"))?;
+                match job.state.as_str() {
+                    "queued" => {
+                        job.state = "cancelled".into();
+                        job.superseded_by = Some(by);
+                        ctx.put_document(key, job)?;
+                        changed = true;
                     }
-                } else {
-                    remaining |= matches!(job.state.as_str(), "queued" | "blocked");
+                    "cancelled" if job.superseded_by == Some(by) => {}
+                    _ => return Err(Error::RequestConflict),
                 }
             }
-            if remaining {
-                if changed {
-                    advance_revision(ctx)?;
+            if !changed {
+                return Ok(MutationResult::Success(run.key));
+            }
+            // A replacement and the dependent skips it causes must commit
+            // together. Otherwise a lost reply can strand a blocked-only run.
+            let mut unsuccessful: BTreeSet<_> = jobs
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, job))| matches!(job.state.as_str(), "skipped" | "cancelled"))
+                .map(|(i, _)| i)
+                .collect();
+            let plan = ctx.document::<Plan>(PLAN)?.ok_or(Error::NotInitialized)?;
+            plan.propagate_skips(&mut unsuccessful);
+            let mut remaining = false;
+            for (i, (key, job)) in jobs.iter_mut().enumerate() {
+                if job.state == "blocked" && unsuccessful.contains(&i) {
+                    job.state = "skipped".into();
+                    ctx.put_document(key, job)?;
                 }
+                remaining |= matches!(job.state.as_str(), "queued" | "blocked");
+            }
+            if remaining {
+                advance_revision(ctx)?;
                 return Ok(MutationResult::Success(run.key));
             }
         }
@@ -285,7 +307,7 @@ pub(super) fn read(ctx: &mut Transaction<'_>, key: Key, id: u32, input: Value) -
     invoke_read::<Inspect>(ctx, input)
 }
 
-// Both outcomes retain their retry until the Repository releases the slot.
+// All outcomes retain their retry until the Repository releases the slot.
 pub(super) fn due(ctx: &Transaction<'_>) -> Result<Option<Run>> {
     let run = ctx.document::<Run>(STATE)?.ok_or(Error::NotInitialized)?;
     match ctx.document::<Terminal>(RESULT)? {

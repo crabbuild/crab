@@ -78,13 +78,19 @@ run's `superseded_by`. If a batch changes during delivery,
 the acknowledgement re-arms the merged scope. The Repository defers
 cancellation until the old start is acknowledged, so
 a lost start reply cannot send cancellation to an uninitialized ActionRun.
-The first committed cancellation or timeout fixes the terminal state. The
-run retries its receipt until the Repository releases its queue charge.
+The captured plan records which job ranges require successful prerequisites.
+ActionRun commits a job replacement and any dependent skips in one transaction.
+A fully skipped dispatch never takes a concurrency group and concludes as
+`invalid_workflow`. The first committed terminal state survives retries.
+The run retries its receipt until the Repository releases its queue charge.
 Only the current owner can clear the group. No execution class is registered.
 
 Prepare existing repositories through the private
 [`actions-state` route](docs/checks.md#queue-a-manual-run-for-planning).
 Deploy the class and namespace together on all peers before dispatch.
+Drain pending submissions and attempts before upgrading from an earlier
+development build. The frozen plan includes the dependency ranges and
+its digest changes with that representation.
 
 `cells/schema.sql` owns the canonical repository domain tables.
 `cells/repository/search/index/schema.sql` owns the derived discussion index.

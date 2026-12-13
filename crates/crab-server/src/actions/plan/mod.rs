@@ -7,7 +7,10 @@ pub(crate) use event::Event;
 use super::Discovery;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 type Fields = Map<String, Value>;
 type Check<T> = Result<T, &'static str>;
@@ -22,6 +25,13 @@ pub(crate) struct Plan {
     pub concurrency: Option<Concurrency>,
     pub job_groups: BTreeMap<usize, Concurrency>,
     contexts: BTreeMap<String, Fields>,
+    success_gates: Vec<SuccessGate>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SuccessGate {
+    needs: Vec<usize>,
+    jobs: Range<usize>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -31,6 +41,20 @@ pub(crate) struct Concurrency {
 }
 
 impl Plan {
+    pub(crate) fn all_skipped(&self) -> bool {
+        !self.jobs.is_empty() && self.jobs.iter().all(|job| job.state == "skipped")
+    }
+
+    // Gates follow dependency order. A failed caller condition skips the
+    // entire expanded call, including any inner cleanup jobs.
+    pub(crate) fn propagate_skips(&self, unsuccessful: &mut BTreeSet<usize>) {
+        for gate in &self.success_gates {
+            if gate.needs.iter().all(|i| unsuccessful.contains(i)) {
+                unsuccessful.extend(gate.jobs.clone());
+            }
+        }
+    }
+
     pub(crate) fn digest(&self) -> crate::cells::Result<String> {
         Ok(blake3::hash(&serde_json::to_vec(self)?).to_string())
     }
@@ -225,6 +249,19 @@ fn environment(fields: &Fields) -> Check<usize> {
     Ok(total)
 }
 
+// Checkout resolves paths against GITHUB_WORKSPACE on Linux. Validate the
+// expanded input here. Filesystem containment still belongs to the runner.
+fn checkout_path(path: &str) -> bool {
+    !path.is_empty()
+        && path == path.trim()
+        && !path.contains(['\\', ':'])
+        && !path.chars().any(char::is_control)
+        && !path.contains("${{")
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != ".." && !part.eq_ignore_ascii_case(".git"))
+}
+
 // The planning catalog only describes the inputs exercised offline. A pin is
 // evidence of a required artifact, never authority to run an unsigned bundle.
 fn steps(
@@ -268,7 +305,7 @@ fn steps(
             step: Some((matrix, &ids)),
             ..*context
         };
-        scope.enabled(step.get("if"))?;
+        scope.condition(step.get("if"))?;
         if let Some(v) = step.get("timeout-minutes")
             && !matches!(resolve(v, matrix, context.inputs)?.as_u64(), Some(1..=60))
         {
@@ -313,7 +350,13 @@ fn steps(
                     *value = resolve(value, matrix, context.inputs)?;
                 }
                 if !match name {
-                    "checkout" => args.is_empty(),
+                    "checkout" => args.iter().all(|(key, value)| match key.as_str() {
+                        "persist-credentials" => {
+                            value.is_boolean() || value == "true" || value == "false"
+                        }
+                        "path" => value.as_str().is_some_and(checkout_path),
+                        _ => false,
+                    }),
                     "setup-node" => {
                         args.len() == 1
                             && args
@@ -400,6 +443,7 @@ fn build(
         concurrency: None,
         job_groups: BTreeMap::new(),
         contexts: BTreeMap::new(),
+        success_gates: Vec::new(),
     };
     let mut builder = Builder {
         discovery,
@@ -411,14 +455,16 @@ fn build(
         calls: 0,
         line: None,
     };
-    if let Err(reason) = builder.visit(path, "", arguments, &[]) {
+    if let Err(reason) = builder.visit(path, "", arguments, &[], true) {
         return Err(Diagnostic {
             path: builder.stack.pop().unwrap_or_else(|| path.into()),
             line: builder.line,
             reason,
         });
     }
-    if !builder.plan.jobs.is_empty() && !builder.plan.jobs.iter().any(|job| job.state == "queued") {
+    if builder.plan.jobs.iter().any(|job| job.state == "blocked")
+        && !builder.plan.jobs.iter().any(|job| job.state == "queued")
+    {
         return Err(Diagnostic {
             path: path.into(),
             line: None,
@@ -442,7 +488,8 @@ impl Builder<'_> {
         prefix: &str,
         args: Fields,
         parents: &[String],
-    ) -> Check<Vec<String>> {
+        caller_ready: bool,
+    ) -> Check<()> {
         self.calls += 1;
         if self.calls > 33 || self.stack.len() > 4 || self.stack.iter().any(|p| p == path) {
             return Err("recursive or excessive workflow calls");
@@ -492,7 +539,7 @@ impl Builder<'_> {
         } else if let Some(event) = self.preview {
             if !event.matches(on)? {
                 self.stack.pop();
-                return Ok(Vec::new());
+                return Ok(());
             }
             Fields::new()
         } else {
@@ -514,6 +561,7 @@ impl Builder<'_> {
                     inputs: &args,
                     github: &github,
                     needs: &[],
+                    skipped: &[],
                     step: None,
                 }
                 .concurrency(value)?,
@@ -530,7 +578,8 @@ impl Builder<'_> {
         if !(1..=32).contains(&jobs.len()) || !jobs.keys().all(|s| identifier(s)) {
             return Err("invalid workflow jobs");
         }
-        let mut completed = BTreeMap::<String, Vec<String>>::new();
+        let mut settled_skips = BTreeSet::new();
+        let mut completed = BTreeMap::<String, Range<usize>>::new();
         while completed.len() < jobs.len() {
             let before = completed.len();
             for (name, raw) in jobs {
@@ -571,24 +620,37 @@ impl Builder<'_> {
                 if needs.iter().any(|n| !completed.contains_key(*n)) {
                     continue;
                 }
-                let mut dependencies = BTreeSet::new();
-                for &need in &needs {
-                    if let Some(legs) = completed.get(need) {
-                        dependencies.extend(legs.iter().cloned());
-                    }
-                }
-                if dependencies.is_empty() {
-                    dependencies.extend(parents.iter().cloned())
-                }
-                let dependencies: Vec<_> = dependencies.into_iter().collect();
+                let prerequisites: Vec<_> = needs
+                    .iter()
+                    .filter_map(|name| completed.get(*name).cloned())
+                    .flatten()
+                    .collect();
+                let mut dependencies = if needs.is_empty() {
+                    parents.to_vec()
+                } else {
+                    prerequisites
+                        .iter()
+                        .map(|&i| self.plan.jobs[i].id.clone())
+                        .collect()
+                };
+                dependencies.sort();
                 permissions(job.get("permissions"))?;
+                let skipped: Vec<_> = needs
+                    .iter()
+                    .copied()
+                    .filter(|n| settled_skips.contains(n))
+                    .collect();
+                let dependencies_ready = skipped.len() == needs.len();
                 let context = condition::Context {
                     inputs: &args,
                     github: &github,
                     needs: &needs,
+                    skipped: &skipped,
                     step: None,
                 };
-                let enabled = context.enabled(job.get("if"))? != Some(false);
+                let condition = context.condition(job.get("if"))?;
+                let enabled = condition.enabled;
+                let ready = caller_ready && dependencies_ready && enabled == Some(true);
                 let strategy = job.get("strategy");
                 let legs = matrix::expand(strategy)?;
                 let max_parallel = strategy
@@ -599,8 +661,9 @@ impl Builder<'_> {
                     .and_then(|s| s.get("fail-fast"))
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                let mut group = Vec::new();
+                let group_start = self.plan.jobs.len();
                 for (index, matrix) in legs.into_iter().enumerate() {
+                    let leg_ready = ready && (index as u64) < max_parallel;
                     let id = format!("{prefix}{name}[{index}]");
                     if let Some(call) = job.get("uses") {
                         fields(
@@ -624,13 +687,14 @@ impl Builder<'_> {
                             *value = resolve(value, &matrix, &args)?
                         }
                         let start = self.plan.jobs.len();
-                        group.extend(self.visit(
+                        self.visit(
                             target,
                             &format!("{id}/"),
                             parameters,
                             &dependencies,
-                        )?);
-                        if !enabled {
+                            leg_ready,
+                        )?;
+                        if enabled == Some(false) {
                             for job in &mut self.plan.jobs[start..] {
                                 job.state = "skipped".into()
                             }
@@ -669,9 +733,9 @@ impl Builder<'_> {
                         &context,
                         &matrix,
                     )?;
-                    let state = if !enabled {
+                    let state = if enabled == Some(false) {
                         "skipped"
-                    } else if dependencies.is_empty() && (index as u64) < max_parallel {
+                    } else if leg_ready {
                         "queued"
                     } else {
                         "blocked"
@@ -693,7 +757,6 @@ impl Builder<'_> {
                         }
                         self.plan.job_groups.insert(self.plan.jobs.len(), policy);
                     }
-                    group.push(id.clone());
                     self.plan.jobs.push(Job {
                         id,
                         workflow: path.into(),
@@ -707,6 +770,22 @@ impl Builder<'_> {
                         superseded_by: None,
                     });
                 }
+                // A nested workflow or matrix has one result in the caller.
+                // Defer status checks while any ancestor can still fail.
+                if dependencies_ready
+                    && self.plan.jobs[group_start..]
+                        .iter()
+                        .all(|j| j.state == "skipped")
+                {
+                    settled_skips.insert(name.as_str());
+                }
+                let group = group_start..self.plan.jobs.len();
+                if !dependencies_ready && condition.requires_success {
+                    self.plan.success_gates.push(SuccessGate {
+                        needs: prerequisites,
+                        jobs: group.clone(),
+                    });
+                }
                 completed.insert(name.clone(), group);
             }
             if completed.len() == before {
@@ -714,7 +793,7 @@ impl Builder<'_> {
             }
         }
         self.stack.pop();
-        Ok(completed.into_values().flatten().collect())
+        Ok(())
     }
 }
 
@@ -764,6 +843,138 @@ jobs:
         assert_eq!(plan.pins.len(), 2);
         assert!(fixture(&yaml.replace("exclude: [{os: windows-latest}]", "exclude: []")).is_err());
         assert!(fixture(&yaml.replace("checkout@v4", "checkout@v9")).is_err());
+    }
+
+    #[test]
+    fn checkout_rejects_unknown_inputs_and_invalid_persistence_values() {
+        for value in [
+            "false",
+            "'false'",
+            "true",
+            "'true'",
+            "maybe",
+            "false, ref: main",
+        ] {
+            let yaml = format!(
+                "on: workflow_dispatch\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with: {{persist-credentials: {value}}}"
+            );
+            assert_eq!(
+                fixture(&yaml).is_ok(),
+                !matches!(value, "maybe" | "false, ref: main"),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn checkout_validates_the_path_in_every_leg() {
+        let source = r#"on: workflow_dispatch
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy: {matrix: {dir: [src, 'packages/web']}}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ${{ matrix.dir }}
+          persist-credentials: false
+"#;
+        assert_eq!(fixture(source).unwrap().jobs.len(), 2);
+        for path in [
+            "",
+            "/tmp",
+            "../dir",
+            "dir/../src",
+            " .git",
+            "src/.GIT/objects",
+            r"C:\src",
+            "src//dir",
+        ] {
+            assert!(
+                fixture(&source.replace("packages/web", path)).is_err(),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_partial_matrix_replacement_does_not_skip_cleanup() {
+        let plan = fixture(
+            r#"on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy: {matrix: {variant: [a, b]}}
+    steps: [{run: echo build}]
+  publish:
+    needs: build
+    if: contains('always()', 'always')
+    runs-on: ubuntu-latest
+    steps: [{run: echo publish}]
+  cleanup:
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    steps: [{run: echo cleanup}]
+"#,
+        )
+        .unwrap();
+        let mut unavailable = BTreeSet::from([0]);
+        plan.propagate_skips(&mut unavailable);
+        assert_eq!(unavailable, BTreeSet::from([0]));
+        unavailable.insert(1);
+        plan.propagate_skips(&mut unavailable);
+        let names: Vec<_> = unavailable
+            .into_iter()
+            .map(|i| plan.jobs[i].id.as_str())
+            .collect();
+        assert_eq!(names, ["build[0]", "build[1]", "publish[0]"]);
+    }
+
+    #[test]
+    fn skipped_matrix_releases_only_explicit_status_checks_with_settled_needs() {
+        let source = r#"on: workflow_dispatch
+jobs:
+  build:
+    if: false
+    strategy: {matrix: {target: [a, b]}}
+    runs-on: ubuntu-latest
+    steps: [{run: echo build}]
+  report:
+    needs: build
+    if: always() && needs.build.result == 'skipped' && join(needs.*.result, ',') == 'skipped'
+    runs-on: ubuntu-latest
+    steps: [{run: echo report}]
+  mixed:
+    needs: [build, report]
+    if: always()
+    runs-on: ubuntu-latest
+    steps: [{run: echo mixed}]
+  implicit:
+    needs: build
+    if: contains('always()', 'always')
+    runs-on: ubuntu-latest
+    steps: [{run: echo implicit}]
+  after:
+    needs: implicit
+    if: success()
+    runs-on: ubuntu-latest
+    steps: [{run: echo after}]
+"#;
+        let plan = fixture(source).unwrap();
+        let states: BTreeMap<_, _> = plan
+            .jobs
+            .iter()
+            .map(|job| (job.id.as_str(), job.state.as_str()))
+            .collect();
+        assert_eq!(states["report[0]"], "queued");
+        assert_eq!(states["mixed[0]"], "blocked");
+        assert_eq!(states["implicit[0]"], "skipped");
+        assert_eq!(states["after[0]"], "skipped");
+        assert!(
+            fixture(&source.replace("contains('always()', 'always')", "needs.unknown.result"))
+                .is_err()
+        );
     }
 
     #[test]

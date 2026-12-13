@@ -457,14 +457,25 @@ Runtime outputs remain unknown during planning.
   `github.base_ref`. They do not have an authenticated merge ref.
 - Job conditions can use typed inputs and direct dependencies.
   `!contains(needs.*.result, 'failure')` checks those dependencies as a
-  group. Their results stay unknown at admission. A job with no direct
-  dependencies has an empty result list. Matrix values become available
-  after the job condition. The planner validates
-  step conditions and checks references against earlier step IDs. Actual
-  dependency results, outputs and step outcomes require a running job.
+  group. A root job has an empty result list. A fully skipped matrix or
+  local workflow contributes one `skipped` result. Results that depend on
+  running a job stay unknown. Matrix values become available after the
+  job condition. The planner checks step references against earlier step IDs.
+- A skipped prerequisite skips its dependents by default, even with
+  `if: true`. An explicit status call overrides the implicit `success()`.
+  For example, `always() && needs.build.result == 'skipped'` queues a
+  report when its only prerequisite was skipped. A pending dependency
+  still blocks the report.
 - Step timeouts, `continue-on-error` and the qualified setup-node input
   can reference a single input or matrix value. Every leg must resolve
   to a supported value. Node 22 is the only qualified tool version.
+- `actions/checkout@v4` accepts `persist-credentials` and `path`. For
+  `persist-credentials` use a boolean or the string `true` or `false`.
+  The action defaults to `true`. For `path` use a relative Linux workspace
+  path such as `packages/web`. Planning rejects parent traversal, empty
+  path components, `.git`, backslashes, colons, control characters and
+  surrounding whitespace. One invalid matrix value rejects the workflow.
+  Source, ref and token overrides remain unsupported.
 
 ### Queue a manual run for planning
 
@@ -491,8 +502,12 @@ reason and a line number when available. A full queue returns 429.
 
 HTTP 202 records the intent. Read `run.key.run` from the response and poll
 `GET /api/repos/{owner}/{name}/actions/runs/{run}`. During durable delivery
-the status is `pending`. Once stored, the run shows queued and blocked jobs
-and their dependencies. **Execution remains disabled.** The queue deadline
+the status is `pending`. Once stored, the run shows queued, blocked and
+skipped jobs with their dependencies. If every job is skipped, the run
+concludes as `invalid_workflow` and releases its queue slot through the
+terminal receipt. It cannot displace an existing concurrency group owner.
+
+**Execution remains disabled.** The queue deadline
 is one hour. No repository commands run and no merge check is issued.
 The preview only resolves the small offline qualification catalog. It has
 no production runner or trusted release catalog.
@@ -531,8 +546,12 @@ can start yet.
 Job groups also accept matrix values, for example
 `concurrency: build-${{ matrix.variant }}`. Only queued jobs take a slot.
 A replacement cancels the displaced leg and records the replacing run in
-that job's `superseded_by`. Other legs keep their state. If multiple queued
-legs claim the same group, the last one in expansion order stays queued.
+that job's `superseded_by`. Other legs keep their state. When all
+prerequisites have been cancelled or skipped, jobs that require implicit
+success are skipped, including dependent local workflow calls. If no work
+remains, the run concludes as `cancelled`. Explicit status checks such as
+`always()` still await runtime evaluation after a replacement. If multiple
+queued legs claim the same group, the last one in expansion order stays queued.
 Use different groups for a workflow and its jobs. A collision within that
 run, concurrency on a reusable workflow call or called workflow root, and
 `queue: max` are rejected.
