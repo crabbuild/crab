@@ -1,0 +1,741 @@
+# Server-side SQL for Crab Tables
+
+**Crab v2 preview, 13 December 2026.** The opt-in synchronous worker
+below implements the first bounded read path. The asynchronous service,
+distributed planning and workbench remain proposals. The existing
+[Tables preview](iceberg-tables.md#preview-status) still runs SQL locally.
+
+## Native worker preview
+
+Build both binaries together. Deploy the matching `crab-iceberg-query`
+executable beside `crab-server`. Default builds omit the SQL route and worker.
+Use a dedicated qualification deployment with authentication and S3 enabled.
+An authenticated repository administrator needs the current table read grant.
+Local unauthenticated mode and public visibility do not grant compute access.
+
+```sh
+npm run build --prefix packages/ui
+cargo build -p crab-server --features iceberg-query --locked --bins
+cargo test -p crab-server --features iceberg-query --locked --bin crab-iceberg-query
+cargo test -p crab-server --features iceberg-query --locked --lib iceberg::tests::preview::query -- --include-ignored
+cargo test -p crab-server --locked --lib cells::repository::iceberg_query
+```
+
+Send the [request body below](#proposed-http-contract) with a fresh UUIDv7
+to **POST** `/api/repos/{owner}/{name}/tables/query` (singular). Use the
+same session, origin, CSRF and repository UUID headers as a table change.
+Pass optional snapshot IDs as decimal strings to preserve all 64 bits.
+The synchronous response is an Arrow IPC stream with `Cache-Control: no-store`.
+`X-Crab-Commit` gives the full Git commit. `X-Crab-Table-Inputs` contains
+a JSON array with each alias, table UUID, schema ID and snapshot ID as a
+string or null. Read the Arrow schema before decoding numeric results.
+
+- The [shared reader](../../../crates/crab-server/src/iceberg/snapshot.rs)
+  creates a native GC claim for the same view it uses for Git lookups.
+  Browser row previews also use this path and require the server to write
+  retention records. Previews release the claim after capturing files and
+  masks. SQL retains the view throughout execution because the worker can
+  request more groups. Losing the pin cancels the query and discards output.
+- The [Repository Cell](../../../crates/crab-server/src/cells/repository/iceberg_query.rs)
+  serializes one attempt per repository. It records a digest of the actor,
+  repository placement, ownership and request, then binds the selected commit
+  before the first table lookup. The ledger holds at most 128 bindings. The
+  retry window ends 15 minutes after UUIDv7 issuance. Clock skew into the
+  future is limited to 30 seconds. A lost attempt expires after 90 seconds.
+  A retry after binding reopens the original commit or fails if unavailable.
+  The worker recomputes results. Use ORDER BY with a unique key for stable
+  ordering. There is no saved result or exactly-once execution guarantee.
+- The [server](../../../crates/crab-server/src/iceberg/query.rs) accepts one
+  or two lowercase aliases, 8 KiB of SQL and one active query per process.
+  It shares bulk read admission and gives planning and execution a 45-second
+  deadline. It rechecks current access before dispatch and delivery.
+  Disconnect and shutdown cancel the attempt. A stale lease cannot release
+  a successor or deliver output. A retry with changed inputs returns 409.
+- The [worker](../../../crates/crab-server/src/bin/crab-iceberg-query/main.rs)
+  accepts one read-only SELECT with comparisons, IN, BETWEEN, null tests,
+  inner joins, grouping, count, sum, min, max, ordering and limit. No table functions,
+  external scans, writes or scalar subqueries. It applies delete masks
+  before SQL. It binds flat columns by Parquet field ID, preserves stored
+  nulls and supplies initial defaults for absent fields. Integer sums use
+  decimal accumulators. Decimal sums accept up to 28 input digits.
+- Each input can span more than 16 MiB of data. Admission now charges
+  [selected ranges](#range-planning) and rows. DataFusion receives a
+  128 MiB operator pool with spill disabled. The Unix CPU limit is 15 seconds.
+  Linux also sets a 1 GiB address-space ceiling. Other systems need external memory isolation.
+  More than 10,000 output rows or 4 MiB of Arrow IPC fails the entire query.
+  Unsupported inputs include encrypted files, Avro, nested fields, lineage
+  projections and omitted identity partition fields.
+
+### Range planning
+
+One isolated process handles planning and execution for each statement.
+Process startup overlaps the Cell binding and table lookups. Only after
+authorization does the server send the SQL and pinned schemas. The process
+reuses its DataFusion session and can reuse the validated logical plan
+when the projected schemas are unchanged. No state crosses requests.
+
+The [worker planner](../../../crates/crab-server/src/bin/crab-iceberg-query/planner.rs)
+collects columns needed to resolve the original statement and filters
+DataFusion places directly above a single use of each input. An equality
+join can propagate a range on one key to both scans. Each input binds names
+to its own field IDs. A shared input used twice keeps both sets of columns
+and skips predicate pushdown. A limit never authorizes earlier truncation.
+DataFusion evaluates the complete original SQL over the selected rows.
+
+The [server planner](../../../crates/crab-server/src/iceberg/dependencies/scan/mod.rs)
+checks all manifest locations, specs and sequences before selecting reads.
+For data-only snapshots it compares identity partition summaries in historical
+spec order before fetching manifests. With delete manifests it reads the
+complete set to validate vector targets. Both paths filter identity partition
+tuples before opening files and use exact Parquet statistics for row groups.
+[Inclusive tests](../../../crates/crab-server/src/iceberg/dependencies/scan/predicates.rs)
+cover integers, strings, booleans, nulls, ranges and same-column equality
+lists. Unknown bounds, unsupported transforms and mixed disjunctions retain
+candidates. This assumes valid writer declarations. A query cannot detect
+incorrect partition tuples or statistics in objects it skips.
+
+Crab reads the Parquet header, footer and selected column chunks under a
+single observed generation or ETag per object. It reuses chunks already
+in the footer window. Equality keys, position deletes and deletion vectors
+use the same source tracking and read budget. The server resolves delete
+masks up front, including any required equality-key reads.
+
+DataFusion drives the [worker stream](../../../crates/crab-server/src/bin/crab-iceberg-query/projection.rs)
+through a bidirectional pipe. The worker identifies an input and a forward-only
+cursor. Only the server selects objects, ranges and generations. On demand
+it opens a file, inspects its footer and sends one projected group with
+group-relative delete positions. The [sparse reader](../../../crates/crab-server/src/bin/crab-iceberg-query/ranges.rs)
+reuses the parsed footer for later groups in that file. A count without data
+columns still applies deletes. A limit can stop later reads after DataFusion
+has applied deletes and filters. Sorting may still require the entire scan.
+
+A cursor decodes batches of up to 8,192 rows. Identical physical and logical
+types reuse the Arrow array. Each side of a self-join gets its own cursor.
+Scans sharing an input also share its read and transfer budgets. A second
+cursor can reread the same groups. The worker buffers the final IPC result
+so a late read or decode failure cannot deliver partial rows.
+
+Per input, the planner admits up to 1,024 manifest descriptors and 1,024
+live entries in the manifests it opens, 4 MiB per manifest and 16 MiB of
+stored manifest bytes including the list. The data and delete budget covers
+2,048 logical reads and 32 MiB. Group frames have a separate cumulative
+32 MiB transfer limit. Selected groups must fit 64 MiB of expanded projected columns and
+1,000,000 physical rows for one scan or 100,000 per cursor for a join. The
+join bound limits the maximum cardinality for decimal sums. Deletes have
+a separate 100,000-row limit. A statement exceeding a budget fails in full.
+
+Each input in `X-Crab-Table-Inputs` includes a `scan` object. `manifests`
+counts descriptors and `selected_manifests` counts fetched manifests.
+`manifest_bytes` includes the list and those manifests. `files` counts
+live data files in those manifests before partition pruning. `groups` counts
+row groups in files whose footers were inspected. `selected_files`,
+`selected_groups` and `selected_rows` count physical work requested across
+cursors before applying deletes and SQL filters. `peak_group_bytes` is the
+largest individual group payload sent over the pipe, including any footer
+and delete offsets. It excludes the length prefix and decoder allocations.
+`reads` and `read_bytes` measure data and delete object reads, including
+footer probes. They exclude manifests, Git, retries inside the storage
+client and result delivery.
+
+### Reproducing the integrated check
+
+Use the Python 3.12 packages, Java 17 and `CRAB_ICEBERG_JARS` from the
+[engine qualification job](../../../.github/workflows/architecture.yml).
+After building the worker, start a fresh disposable server with the
+[demo setup](../../../crates/crab-server/tests/demo_iceberg.py). Include
+`--features iceberg-query` on the server test command. In a second shell,
+export the same `CRAB_ICEBERG_DEMO_DIR` and the demo's `server.env` settings.
+Run the following from the repository root.
+
+```sh
+CRAB_ICEBERG_SERVER="$SERVER" CRAB_ICEBERG_S3="$S3" \
+  python3 crates/crab-server/tests/qualify_iceberg.py native-query
+```
+
+The [native-query phase](../../../crates/crab-server/tests/qualify_iceberg.py)
+seeds `dev` once. Spark reads each current and historical snapshot in the
+[four delete fixtures](#deletes-and-pruning). All **108 checks** matched on
+one in-memory server with Cellar 0.2.2. For each of 18 reads, the worker
+returned the expected IDs and counts for the full scan, `id > 1` and `id = 1`.
+Joining `v3_changes` to `upgraded_deletes` returned two matches with a sum
+of three. Multi-replica recovery and provider qualification remain separate
+gates.
+
+#### Measured data and delete requests
+
+The same local run used Spark 4.0.3 and Iceberg Java 1.11.0 to write a
+42,599,328-byte Parquet file with 40,960 rows in 38 groups. It deleted one
+row near the start and one in the requested range. The selective query
+returned the same 499 live IDs as Spark and the unpruned ID scan.
+
+| One input on dev | GETs including ranges | Bytes read | Selected groups |
+| --- | ---: | ---: | ---: |
+| Historical identity partition, one of 34 files | 1 | 655 | 1 |
+| After dropping the partition field, two of 35 files | 2 | 1,310 | 2 |
+| Count live rows in the large file | 4 | 86,534 | 38 |
+| Count and sum IDs | 42 | 415,273 | 38 |
+| First three live IDs and labels | 6 | 1,223,439 | 1 |
+| IDs and labels for `40000 <= id AND id < 40500` | 6 | 1,221,366 | 1 |
+| Count and sum 250,000 IDs in a second table | 3 | 2,065,916 | 1 |
+| Join on ID with the range on the left, per input | 5 | 95,322 | 1 |
+
+The first three rows included IDs 0, 1 and 3 after deleting ID 2. The
+worker stopped after the first group. Capturing all labels would exceed
+the 32 MiB transfer budget. For 1,000 of these limited queries budget
+6,000 data and delete GETs and about 1.22 GB, plus 3,000 metadata GETs
+and about 21 MB for the manifest lists and manifests. The full ID scan
+sent 38 group frames with a largest payload of 94,863 bytes.
+
+The join bound the same large file to two independent aliases. It returned
+499 matches, skipping 37 groups per side. Relative to two projected ID scans
+without a filter, data and delete reads fell from 84 to 10 and bytes from
+830,546 to 190,644. For 1,000 such joins budget 10,000 data and delete GETs
+plus 6,000 manifest and list GETs, about 233 MB combined before retries.
+Using one shared alias for that self-join disabled range inference and
+scanned all 38 groups twice, with 83 data and delete reads totaling 830,047
+bytes. Both forms returned identical counts and sums.
+
+On a separate four-manifest table, `dept IS NULL` with a string equality
+opened one manifest plus the list (about 13 KiB total) and read one small
+data file. A disjoint range retained the all-null manifest with missing
+bounds, then skipped all data reads. An IN list with a boolean and a null
+test opened three manifests and read two files.
+
+The data and delete stage issues no HEAD,
+LIST, PUT or DELETE operations, persists no additional objects and does no
+idle polling. A two-input query pays for each scan separately. Budget one GET per
+manifest list and per selected manifest. The estimates exclude Git resolution,
+retention claims, Cell commands and result delivery. Price requests
+and transfer at the deployment's provider and region rates.
+
+#### Local latency comparison
+
+Two fresh runs each used one warm-up and three timed executions per engine
+per workload, alternating engine order and checking the returned values
+each time. These are median milliseconds per run on a shared development
+machine with concurrent builds. Crab includes HTTP, process startup and
+Arrow decoding on a debug build. Spark includes SQL planning and collection
+in the existing local JVM. These timings are diagnostic. The gate enforces
+results and read budgets, with no latency threshold.
+
+| Workload | Crab run 1 | Spark run 1 | Crab run 2 | Spark run 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Count and sum 250,000 IDs | 112.96 | 38.97 | 131.34 | 47.76 |
+| Two-input selective join with deletes | 97.56 | 202.22 | 94.99 | 210.13 |
+
+The join was faster in Crab in both runs. The aggregate remained slower.
+A separate process-level comparison used the previous two-worker build
+and the new single-worker build with identical local Parquet data. Across
+ten timed empty counts after warm-up, median planning and execution fell
+from 22.39 ms to 12.18 ms. Across seven alternating timed trials on
+250,000 uncompressed Int64 values, count and sum fell from 68.05 ms to
+55.81 ms and min and max from 44.64 ms to 32.44 ms. These measurements
+include IPC and exclude HTTP, Git, Cellar and storage. They do not isolate
+the effect of batch size from process startup.
+
+## Decision
+
+Crab Server owns the public query API, identity, Git resolution, table storage
+and result delivery. Use the existing Repository Cell for durable query
+identity, state and completion. Run Apache DataFusion in a bounded worker
+managed by Crab Server. Evaluate Iceberg Rust as the scan implementation
+behind a read-only provider bound to Crab's chosen schema and snapshot.
+Require the [reader tests](#reader-qualification) before allowing each format
+combination. Keep the Spark job for trusted operator workloads.
+
+**First acceptance test.** A join must return the same rows if a writer
+moves the branch between table lookups. A retry on another replica must
+use the original commit. Qualify this on one worker before distributing scans.
+
+| Existing path | Preserve | Change for server queries |
+| --- | --- | --- |
+| [Table routes](../../../crates/crab-server/src/iceberg/browser.rs) and [catalog](../../../crates/crab-server/src/iceberg/mod.rs) | Repository lookup, current grants, S3 policy, Git pointer and managed-location validation | Resolve the requested revision once, then bind all aliases through the same reader. |
+| [Row preview](../../../crates/crab-server/src/iceberg/preview.rs) and [browser projection](../../../packages/ui/src/features/repository/files/previews/data/iceberg.ts) | Explicit local preview, field IDs, initial defaults and historical schema rules | Return only the final query result. The preview transfers physical Parquet files and delete masks to DuckDB-WASM. |
+| [Publication verification](../../../crates/crab-server/src/iceberg/dependencies/mod.rs) | Typed partitions, sequence inheritance, delete applicability, file identity | Plan the requested snapshot. Revalidating every retained snapshot and decoding every data page for every SELECT would defeat pruning. |
+| [Operator SQL](../../../crates/crab-server/deploy/iceberg_jobs.py) | Spark reference results, large jobs and maintenance | User SQL runs under the caller's repository grant. The operator process can mutate data with its own identity. |
+| [Data Studio jobs](../../../crates/crab-server/src/cells/repository/dataset_jobs.rs) and [maintenance](../../../crates/crab-server/src/cells/repository/iceberg_maintenance.rs) | Claim, lease, cancellation, receipt and reconciliation patterns | A query binds a principal and potentially several table UUIDs. It cannot share a dataset preparation key or a daily maintenance run. |
+
+Today's preview needs the **entire** snapshot to fit 64 manifests, 64 live
+file entries, 16 MiB of stored data and deletes, 32 MiB expanded Parquet,
+128 columns and 100,000 physical rows. Increasing those limits transfers more
+bytes, including deleted rows. Server SQL uses independent scan limits and
+returns Arrow results.
+
+## Reader qualification
+
+The original reader experiment used main `e0471ee0487`. The local demo server used
+`c327a7f7b67` with Cellar 0.2.2 and ephemeral storage. Its Iceberg source,
+qualification script, Cell client, runtime and dependency lockfile matched
+main. The SQL runner and Rust scanner ran as separate research processes.
+The experiment did not exercise an integrated server SQL endpoint.
+
+### A join can invent a row
+
+Using PyIceberg 0.12.0, write two tables and move the same branch as follows.
+Run the SQL against the indicated inputs. The intermediate commit matters.
+
+| Git commit | Left IDs | Right IDs | Joined IDs |
+| --- | --- | --- | --- |
+| A | 0, 1 | 0 | 0 |
+| B, overwrite left | 0 | 0 | 0 |
+| C, append to right | 0 | 0, 1 | 0 |
+| Left from A and right from C | 0, 1 | 0, 1 | **0, 1** |
+
+```sql
+SELECT count(*) AS n, sum(a.id) AS total
+FROM a JOIN b ON a.id = b.id
+WHERE b.id >= 0
+```
+
+The probe used the real repository browser endpoints. It fetched each
+`tables/rows` response at a full commit, decoded the field by ID, removed the
+file-local deleted positions and registered the Arrow batches in DataFusion
+Python 54.1.0. Resolving the branch independently returned `(2, 1)`.
+Using A for both inputs and using C for both returned `(1, 0)` each time.
+This demonstrates a risk of composing separate reads. The native worker avoids this
+race by binding both inputs through one retained view.
+
+### A snapshot ID alone loses schema changes
+
+Write `id BIGINT` values 41 and 42. Rename the column to `event_id` without
+appending data. The captured Crab metadata still names the same snapshot.
+An ordinary read exposed `event_id`. Explicit time travel to that snapshot
+exposed `id`. Both returned 41 and 42.
+
+With the same table metadata and file bytes, Iceberg Rust 0.11.0
+`table.scan().select(["event_id"]).build()` failed with
+`Column event_id not found`. Selecting `id` read both rows. The
+[scan builder][scan] binds names against the snapshot schema. The
+[static DataFusion provider][static] advertises the current schema for an
+ordinary read, and its [physical scan][physical] passes projected names to the
+builder. A static provider solves catalog refresh but still needs a projection
+test at this boundary.
+
+Use [Crab's schema selection](../../../crates/crab-server/src/iceberg/metadata/mod.rs)
+for every binding. Resolve output names to field IDs, map them to the selected
+scan schema, read the required IDs, then reconstruct the requested schema.
+Apply promotions and initial defaults before evaluating SQL. A missing field,
+a stored null and a dropped name reused with a new ID are distinct. When a
+predicate cannot be translated safely, evaluate it after projection. A rename
+adapter that substitutes strings in SQL cannot handle these cases.
+
+### Deletes and pruning
+
+The [engine fixture](../../../crates/crab-server/tests/qualify_iceberg.py)
+ran with Spark 4.0.3, Iceberg Java 1.11.0 and PyIceberg 0.12.0. For each
+test table the probe copied metadata JSON, Avro manifests, data and
+delete objects from the local Crab S3 listener into Iceberg Rust's
+`FileIO::new_with_memory()`, keeping the original locations. The reference
+rows came from applying Crab's authenticated preview masks to the same
+Parquet files. Sorting the IDs preserved duplicates.
+
+| Fixture | Retained snapshots | What the comparison exercises |
+| --- | ---: | --- |
+| `equality` | 2 | V2 equality delete |
+| `upgraded_deletes` | 3 | V2 position delete, conversion to a v3 vector and time travel |
+| `v3_changes` | 4 | Replacement vectors and MERGE with an updated row |
+| `upgraded_equality` | 5 | Equality delete, a newer row with the same key, a vector and a sorted rewrite |
+
+**90 of 90 comparisons matched.** The four current reads and 14 explicit
+snapshot reads each used five projections. These were full IDs, a zero-column
+row count, IDs greater than one, IDs equal to one, and a zero-column count
+filtered to one. Filtered and zero-column scans used two-row batches.
+The mixed-delete snapshot and its rewrite both returned IDs 0, 1, 3.
+The equality delete removed the earlier 1 and preserved the newer 1.
+
+For `v3_partitions`, Rust `plan_files()` returned 34 tasks unfiltered and one
+for `dept = 17` while projecting only `id`. The latter returned ID 17,
+matching Spark. These are task counts. The test did not measure physical
+network bytes. For `v3_evolution`, the current Parquet scan returned IDs
+1 and 2. Both earlier Avro snapshots failed in the Rust reader with a
+Parquet footer error. Spark had read those Avro files. Preflight historical
+files before choosing the reader.
+
+### Native SQL on the same fixtures
+
+A separate Rust binary registered `IcebergStaticTableProvider` per table
+or explicit snapshot in one DataFusion session.
+Of 22 native SQL queries, 17 returned the expected results. Five failed
+across three cases. The two rename queries, one historical Avro query and
+two lineage projections are detailed below. The working dependency set
+was `iceberg` and `iceberg-datafusion` 0.11.0, DataFusion 54.2.0, Arrow
+58.4.2 and Parquet 58.4.2. Mixing a pinned 54.0.0 top-level crate with
+54.2.0 physical-plan crates failed to compile at the recursive query
+constructor. Resolve the DataFusion family together and test the lockfile.
+
+| SQL case | Observed result |
+| --- | --- |
+| Join `v3_changes` with `upgraded_deletes` on ID and return count and sum | Current inputs gave `(2, 3)`. The second snapshot by sequence of each gave `(3, 5)`. |
+| Count the newer 1 in the mixed equality and vector snapshot | One row. Joining the same snapshot to current changes returned `(0, original)` and `(3, updated)`. |
+| Group `v3_sales` by department before and after the rewrite | Both gave department 0 with 8 rows and 58.00, and department 1 with 7 rows and 62.75. |
+| Join sales to IDs 0–3, filter on a nested tag, multiply decimal amount by map weight and sum | Department 0 gave 5.00, matching the Spark fixture. DataFusion used index 1 for the first list element where Spark used 0. |
+| Filter `upgraded_deletes` to IDs at least 1, order by ID and take one | 3. Deleted IDs 1 and 2 did not consume the limit. |
+| Project the renamed column directly or with `SELECT *` ordered by the new name | Both failed. The old snapshot projected by the original name with an output alias and a filter on the new name returned 42. A count alone returned 2 and missed the projection problem. |
+| Read current `v3_evolution` and its first snapshot | Current rows retained the historic default, decimal and nulls. The earlier Avro snapshot failed with a Parquet footer error. |
+| Select `_row_id` or `_last_updated_sequence_number` on `v3_changes` | Both failed name resolution on the static provider. Verify stored values and inheritance against Java before exposing these fields. |
+
+To repeat the comparison, run the demo server and use
+`equality_fixture` and `spark_gate` from
+[the qualification script](../../../crates/crab-server/tests/qualify_iceberg.py)
+after seeding `qualification.events` with 0–3. Capture each table's
+metadata location and all objects under that test table's UUID. Preserve
+the full locations as keys when loading into memory. Build a read-only
+`iceberg::table::Table` per metadata file. Register
+`try_new_from_table` for current reads and
+`try_new_from_table_snapshot` for each snapshot in sequence order.
+Compare sorted rows, then compare zero-column batch lengths with the same
+filtered row counts. The server integration must repeat these tests against
+the actual range reader with cancellation and GC enabled.
+
+### Engine selection
+
+The reason to start with DataFusion is the combination of a replaceable
+table provider, typed Arrow batches and the measured Iceberg scan results.
+DuckDB remains a useful comparison. Crab already runs it in the browser
+and bundles a native library in the [desktop agent](../../../packages/desktop/agent/Cargo.toml).
+The existing [DuckDB test](../../../crates/crab-server/tests/qualify_iceberg.py)
+uses an external engine with a catalog attachment and S3 credentials. That
+test leaves per-query storage routing and cancellation inside Crab unproven.
+Reconsider the choice if the Rust provider cannot pass the projection and
+delete tests without a second Iceberg implementation.
+
+## Where Cellar 0.2.2 fits
+
+[Crab's host](../../../crates/crab-server/src/cells/runtime.rs) starts
+`Node::start_external`, installs a deployment graph with Repository and
+Organization Cells, and uses the owner-routed `CellClient`. The
+[application boundary](../../../crates/crab-server/src/cells/application/mod.rs)
+runs registered synchronous `Read` and `Mutation` operations in the Cell
+storage transaction. SQL and document updates can commit together. Crab
+limits a request to 4 MiB, a result to 2 MiB and a document to 128 KiB.
+The usual [client call](../../../crates/crab-server/src/cells/client.rs)
+has a 30-second budget. These are constraints on control messages.
+
+Cellar 0.2.2 adds [adaptive routing][routing] for registered queries on
+opt-in Raft Cell groups. Its default routing remains automatic. A consistency
+requirement and the choice of replica are separate decisions. Crab's current
+Cell client sends typed operations through ingress and exposes a revision
+receipt. It does not use the Raft group query client. A Cell revision orders
+Cell state. Only a Git commit identifies the repository snapshot.
+
+| Owner | Durable responsibility | Keep outside |
+| --- | --- | --- |
+| Repository Cell | Submission key, resolved input identities, principal binding, cancellation, attempt lease, result digest, expiry and terminal status | SQL execution, data pages, manifests, per-batch progress, Arrow results |
+| Organization Cell | Bounded query tickets, deadlines, release and reconciliation across replicas | Waiting on the Repository Cell inside a transaction |
+| Crab Server | Admission, Git capture, scan authority, storage reads, worker supervision, audit and delivery | Long-lived Cell transactions |
+| Query worker | Parse, plan, scan, filter, join, aggregate, sort and emit typed batches | Branch resolution, publication rights, catalog mutations |
+| Private query storage | Immutable request and result artifacts, expiry, verified lengths and checksums | Git tree, managed table prefix, publicly addressable results |
+
+Use the [dataset worker](../../../crates/crab-server/src/api/datasets/index/worker.rs)
+as a model for doing I/O between short Cell calls. The existing
+[organization ticket](../../../crates/crab-server/src/cells/organization/dataset_admission.rs)
+is specific to dataset preparation and has one active slot. Query admission
+needs its own accounting. Evaluate adaptive routing later only if measured
+status reads warrant migrating a namespace. It cannot distribute a Parquet
+join or a shuffle.
+
+### Concrete Cell operations
+
+Register typed mutations for submit, claim, renew, finish, cancel and
+expiry. Add bounded status and due-work reads. Review both
+[dispatch](../../../crates/crab-server/src/cells/repository/dispatch.rs) and
+[schema readiness](../../../crates/crab-server/src/cells/repository/schema.rs)
+when adding operations. Index active jobs by deadline so recovery work is
+bounded independently of history. A wake-up accelerates discovery. The
+durable due index must also recover work after a restart.
+
+Use the mutation receipt as the minimum revision for a subsequent
+`CellClient::query` of the same Cell. Keep the application submission key
+across distinct HTTP requests. The transport's single retry with an identical
+mutation identity only covers an ambiguous call inside its original deadline.
+A worker attempt ID fences late writes even when the Cell owner is unchanged.
+Validate the repository's ownership and placement on every transition.
+
+For organization tickets add expiry to the existing
+[earliest-alarm calculation](../../../crates/crab-server/src/cells/organization/mod.rs).
+Keep project and dataset recovery scheduled. Follow the
+[dataset reconciler](../../../crates/crab-server/src/cells/application/dataset_recovery.rs)
+when a ticket's holder disappears. A ticket reservation and a query claim
+can succeed independently. Reconcile both halves before admitting a
+replacement. Personal repositories still need node and principal limits.
+
+## One query from HTTP to results
+
+```mermaid
+sequenceDiagram
+    participant UI as Tables workbench
+    participant API as Crab Server
+    participant Cell as Repository Cell
+    participant Store as Git and table storage
+    participant SQL as Query worker
+    UI->>API: Submit SQL, aliases and one revision
+    API->>API: Check identity, repository, S3 policy and budget
+    API->>Cell: Look up request ID and input digest
+    API->>Store: Capture and retain one Git view on first submission
+    API->>Cell: Install immutable bindings or return the prior winner
+    API-->>UI: Query ID, Git commit and selected snapshots
+    API->>Cell: Claim with an expiring attempt ID
+    API->>SQL: Send statement and pinned descriptors
+    loop Bounded reads
+        SQL->>API: Request file handle and byte range
+        API->>Store: Read scoped bytes and check generation
+        API-->>SQL: Return validated bytes
+    end
+    SQL-->>API: Typed output batches and scan counters
+    API->>Store: Verify private result artifact
+    API->>Cell: Complete only the current live attempt
+    UI->>API: Request page by query ID and cursor
+    API->>API: Recheck grants and scope
+    API-->>UI: Schema, rows, revision and metrics
+```
+
+### Proposed HTTP contract
+
+Generate a new UUIDv7 for each submission. Replace the example ID.
+Use the repository API alongside `/tables/rows`. Keep the Apache Iceberg
+REST endpoint for catalog clients. A SQL job is a Crab operation. A future
+[Iceberg REST scan plan][rest] can consume the same validated tasks after
+qualifying its distinct negotiation, task encoding and paging contract.
+
+```http
+POST /api/repos/team/private/tables/queries
+Content-Type: application/json
+```
+
+```json
+{
+  "request_id": "019a4aad-1d00-70a0-99b9-955beb9d40e7",
+  "rev": "dev",
+  "inputs": [
+    {"alias": "a", "namespace": ["qualification"], "table": "v3_changes"},
+    {"alias": "b", "namespace": ["qualification"], "table": "upgraded_deletes"}
+  ],
+  "sql": "SELECT count(*) AS n, sum(a.id) AS total FROM a JOIN b ON a.id = b.id"
+}
+```
+
+The UI sends the full displayed commit for `rev`. A service client may name
+a branch or tag using the existing browser grammar. Each input can specify a
+decimal-string `snapshot` retained at that commit. Aliases let a self-join
+compare two snapshots and avoid ambiguities for nested namespaces. Reject
+duplicate aliases under the engine's identifier rules and unbound relations.
+
+| Proposed operation | Response and invariant |
+| --- | --- |
+| `POST /tables/queries` | Return 202 with query ID, resolved commit, per-input snapshot and schema IDs. Return the existing query for the same request. A changed payload under the same key returns 409. |
+| `GET /tables/queries/{id}` | Return state, revision, inputs, deadline, progress, typed failure or result summary. Include the expiry and a polling delay. |
+| `GET /tables/queries/{id}/results?cursor=…` | Only a completed, unexpired result can be paged. Bind the opaque cursor to the query, immutable result digest and page. Reading the same cursor repeats the same page. |
+| `DELETE /tables/queries/{id}` | Cancel queued or running work idempotently. A completion that already won stays terminal. A cancelled attempt cannot publish. |
+
+Use typed columns with stable ordinals and row arrays, including for duplicate
+output labels. Encode 64-bit integers, decimals, temporal values and snapshot
+IDs as lossless strings with logical type metadata. Distinguish null from an
+empty string. A time zone or unsupported value must never be silently coerced.
+Use JSON for bounded browser pages and Arrow IPC for the private result.
+Keep this API separate from authorization to read the underlying objects.
+
+Use stable codes for invalid SQL, unsupported format, missing snapshot, expired
+result, budget exhaustion, lost retention, cancellation and worker failure.
+Return 429 with retry guidance for admission pressure. Never report missing
+files as empty tables or return partial aggregates as successes. Treat an
+empty table with no snapshot as a typed zero-row relation. A user-specified
+unavailable snapshot is an error.
+
+### Pinning and recovery
+
+1. Admit through `app::repository` and `iceberg::admit`. Scope requests by
+   repository UUID, ownership epoch, placement generation and principal.
+   Require an authenticated identity for the initial compute service. Current
+   public repository visibility alone does not allocate compute. Recheck
+   before dispatch, on renewal and before every result delivery.
+2. Look up the request ID and digest **before** resolving a moving branch on
+   replay. Hash the original statement, ordered inputs, requested revision
+   and execution options. Separate that identity from the resolved plan
+   digest. Two first submissions can race. Atomically install one binding
+   record and return the winner to both. Release losing captures. Retain
+   request tombstones through the retry window after result expiry.
+3. On a new submission, capture one GC-protected view, open one Git reader
+   and resolve every table through it. Record the commit, pointer digest,
+   table UUID, metadata identity, snapshot ID, effective schema ID, relevant
+   spec IDs and storage binding. Persist the immutable request privately
+   before admitting the job so recovery can reconstruct its SQL. Keep only a
+   reference and digest in the Cell. Close the Git operation with
+   `Reader::finish` on success and failure.
+4. Acquire a time-bounded organization ticket and local capacity, then claim
+   the job. Validate the repository scope and query attempt on every mutation.
+   Use Cell time for deadlines. Renew before expiry. Release tickets on all
+   exit paths and reconcile a lost acknowledgement by ticket generation.
+   No cross-Cell transaction is assumed.
+5. Write each attempt to a distinct private result location. Seal page
+   offsets, schema, row count, length and checksum, verify readability, then
+   atomically publish the winning descriptor with the completion receipt.
+   Accept only an unexpired, uncancelled lease with the matching attempt and
+   scope. After a lost reply, read the receipt before scheduling more work.
+   Execution may repeat. Only one result can become visible.
+6. On owner loss, a successor may reclaim an expired job only after proving
+   access to the **same inputs**. It must never re-resolve the branch. If
+   that proof fails, surface a terminal input-expired error. Bound attempts
+   and total wall time across handoffs. Expire request artifacts, losing
+   outputs, pages and orphan attempts independently of Iceberg table GC.
+
+### A Git commit is insufficient for long reads
+
+A [catalog reader](../../../crates/crab-server/src/iceberg/mod.rs) pins Git
+resolution. Its lifetime alone does not establish a durable GC claim for a
+queued job. The existing [native retention path](../../../crates/crab-read/src/read_retention.rs)
+observes repository and global GC barriers, captures a view, creates a claim
+and checks the barriers again. Factor that capture so the query receives
+the same protected view it resolves. Opening a second current view after
+claiming the first can select a different commit.
+
+[Repository GC](../../../crates/crab-remote/src/repository_gc.rs) clears all
+additional deletion candidates while any live reader claim exists. This
+protects [table candidates](../../src/cmd/gc/iceberg.rs) conservatively.
+Keep waiting time short, bound concurrent claims and observe deferred cleanup.
+A query job document by itself is invisible to GC. During failover establish
+continuous retention or re-prove the exact reachable inputs under a fresh
+claim. If neither is possible, fail the query. Stop workers when their read
+pin is invalidated. Release only after the final source read drains. A
+sealed result page needs its own lifetime and must not pin table GC.
+
+## Scan and execution contract
+
+### Bind the scan before optimizing
+
+- Start with Parquet data from managed v2 and v3 tables. Inspect **every**
+  selected task's format and delete encodings before dispatch. A converted
+  table can still have historical Avro data. Encrypted files, unknown
+  transforms that affect correctness, unsupported types and unsupported
+  delete encodings require an explicit error. Keep SQL views disabled until
+  dialect selection, dependency resolution and caller grants are specified.
+- Assign one reader responsibility for delete application per scan. Start with
+  [Iceberg Rust][iceberg] behind a Crab-owned provider. Differentially test
+  against the existing [delete state](../../../crates/crab-server/src/iceberg/dependencies/deletes/mod.rs)
+  and Spark. Do not pass already filtered batches to a second delete reader.
+  Keep publication checks independent. A local [manifest index](../../../crates/crab-server/src/iceberg/manifest_cache.rs)
+  hit does not prove current authorization, current file existence or a
+  cached query result.
+- Give the worker a read-only [FileIO backend][storage] that resolves only
+  authorized handles through Crab. Validate the repository, table root,
+  declared object and range. Include file generation and routed storage
+  target in cache identity. Reuse the [range identity rules](../../../crates/crab-server/src/iceberg/dependencies/source.rs).
+  Reject mixed generations. An absent or `null` version cannot justify
+  cross-query reuse. Without a reliable way to bind ranges, perform a
+  bounded verified whole-object read or reject that scan.
+- Bind output, filter, join and equality-delete fields by ID. Preserve
+  file-absolute row ordinals through row-group skipping. Equality deletes
+  apply to older data sequences in scope. Position deletes and vectors can
+  apply at equal sequence. Follow the [Iceberg scan rules][spec] for global
+  and partition-scoped deletes. Respect vector precedence and reject
+  contradictory evidence. Count live rows even when no columns are projected.
+- Prune by each historical partition spec, then file metrics, then Parquet
+  row groups. Missing, truncated or ambiguous bounds retain the candidate.
+  Test nulls, NaNs and evolved transforms. Report approximate pushdown as
+  `Inexact` and keep the residual filter in DataFusion. Never apply a limit
+  before outstanding deletes or residuals. Compare with pruning disabled.
+  Do not assume that the current manifest cache contains column bounds.
+
+### Execution boundary
+
+Use one query-scoped session with only the bound tables. Start with a single
+read-only SELECT, projection, filters, inner joins, grouping, count, sum,
+ordering and limit. Reject multiple statements, DDL, DML, session changes,
+external scans and unregistered functions. Verify the resolved logical plan
+and every relation, including nested plans. [DataFusion SQL options][options]
+are one check. They do not establish which tables a caller may read.
+
+Run the worker under separate CPU, memory and scratch limits so a blocked
+decoder cannot occupy a Cell handler or starve Git publication. The server
+retains object-store credentials. A bounded, cancellable channel carries
+file reads and Arrow batches. Use one shared execution budget per node,
+query memory accounting, a hard worker limit, and a dedicated directory
+reserved through [local staging](../../../crates/crab-server/src/local_disk.rs).
+The [spill pool][spill] covers tracked operators. Also account for decoding,
+delete indexes, buffered output and result storage. A query deadline covers
+planning, I/O, execution and result sealing. Drain or terminate the worker
+before releasing its resources.
+
+Admit against organization, actor, repository and node capacity. Build on
+[bulk read admission](../../../crates/crab-server/src/api/read_admission.rs)
+with a smaller query allocation. Preserve capacity for Git, catalog commits
+and S3. An output LIMIT alone cannot bound an aggregate or sort. Enforce
+separate input bytes, file count, memory, spill, output and time budgets.
+Use measured defaults before adding operator settings.
+
+Start with one execution per worker process. On shutdown stop claiming
+jobs, cancel active scans, drain in-flight reads, release pins and return
+tickets. If a process cannot drain before the deadline, its attempt must
+expire and any private unsealed output must remain unreadable. Validate this
+through the server shutdown path and the two-replica recovery fixture.
+
+The [0.11.0 integration][integration] depends on DataFusion 54 and Parquet
+58.4. Crab Server currently pins Parquet 59.3.1 and uses object_store 0.14.2.
+DataFusion 54.2.0 declares object_store 0.13.2. Keep these Rust types on
+their own side of the worker boundary. Measure binary size, platform builds
+and peak memory before packaging. Do not downgrade Crab's publication
+decoder to make types align.
+
+## Workbench and operations
+
+Keep **Preview locally** and **Run on server** explicit in
+[TableRows](../../../packages/ui/src/features/repository/table-rows.tsx).
+The server action submits SQL and the selected inputs directly, without
+downloading `tables/rows`. Start with the selected table aliased to `data`.
+Offer a second input from the same commit and display its fully qualified
+name, schema and selected snapshot. A revision change must clear the old
+result and detach its poller. Never silently run a failed query on a
+different engine.
+
+Show queued, running, cancelling, cancelled, failed, completed and expired
+states. Distinguish a successful empty result from a cancelled job. Include
+the short commit, exact snapshot IDs, scanned bytes, file counts, elapsed
+time and a link back to the pinned revision. Only promise stable ordering
+for an ordered query. Page the sealed result instead of re-executing SQL
+with an offset. Generate browser types through the existing
+[API contracts](../../../crates/crab-server/src/api/contracts.rs).
+
+Use the existing Iceberg audit identity scope. Record submission, denial,
+claim, retry, cancellation, completion and result reads with query ID,
+policy decision, outcome and measurements. Avoid raw SQL, row data and
+object paths in routine logs. Separate queue time, plan time, execution,
+bytes requested and returned, files considered and read, spill, cache hits,
+lease losses, abandoned artifacts and GC deferral. Use bounded metric labels.
+Repository read access remains the data boundary while direct S3 reads and
+local previews expose whole files.
+
+## Delivery order and exit criteria
+
+| Order | Change | Required proof before proceeding |
+| --- | --- | --- |
+| 1. Reader contract | Factor snapshot and schema selection out of the browser implementation. Build one retained, multi-input binding at a single revision. Add the field-ID projection and a read-only storage adapter. | The A/B/C race returns only a valid result. Rename, reused names, promotions, nulls, initial defaults, empty tables and explicit time travel match Java. Detect a generation change between two ranges and reject a foreign table path. |
+| 2. Executable scan | Qualify the pinned provider with a bounded local worker and no public SQL endpoint. Compare Arrow results with Spark and the Crab masks. | Reproduce the fixture matrix above. Compare filter-on with filter-off results, including duplicate keys, nulls, wrong partition, evolved specs, same-sequence inserts, vectors across row groups and zero-column counts. Verify actual storage reads as well as planned tasks. |
+| 3. Durable service | Add typed Repository Cell commands, organization admission, worker lifecycle, immutable results and the repository API. | Lose the submit reply, kill a worker during a scan and after sealing output, move Cell ownership and race cancellation with finish. Two replicas must expose at most one result, preserve the pinned inputs and release all budgets. Run repository GC after deleting the source branch during an active scan. Revoke access between pages. |
+| 4. Workbench | Add server execution and job history with pinned links, cancellation and visible errors. | From a real browser, run a delete-aware join on dev, merge its PR, query a tag and reproduce the old rows after compaction. Verify no physical files reach the browser on the server path. |
+| 5. Scale out | Add distributed scan tasks and the standard REST planning surface only after measuring the local worker. | Bound task pages and bytes. Identify a task by plan digest, file generation, row-group range, row offset and delete bindings. Retry one lost task and accept its output once. Compare a merged result with the single-worker result. |
+
+Defer cross-repository joins, stored view expansion, arbitrary functions,
+writes, encrypted scans, remote shuffle and shared result caching. DataFusion's
+[Iceberg scan][physical] advertises one output partition. The underlying reader
+can process files concurrently. Distributed joins still need exchange,
+partitioning, backpressure, attempt fencing and cleanup. Keep Spark for those
+workloads until Crab can prove equivalent answers.
+
+### Shared reader boundary
+
+The browser and native worker share schema selection, managed location
+checks and delete verification. The browser receives bounded whole files.
+The native worker receives selected ranges from the same retained view.
+Qualify additional transforms and types against full scans and Spark before
+allowing them to exclude candidates.
+
+[spec]: https://iceberg.apache.org/spec/#scan-planning
+[rest]: https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml
+[iceberg]: https://docs.rs/iceberg/0.11.0/iceberg/
+[scan]: https://github.com/apache/iceberg-rust/blob/20eb0feddac8f40bb9e9108a0744b7f356d69480/crates/iceberg/src/scan/mod.rs#L269-L305
+[static]: https://github.com/apache/iceberg-rust/blob/20eb0feddac8f40bb9e9108a0744b7f356d69480/crates/integrations/datafusion/src/table/mod.rs#L255-L320
+[physical]: https://github.com/apache/iceberg-rust/blob/20eb0feddac8f40bb9e9108a0744b7f356d69480/crates/integrations/datafusion/src/physical_plan/scan.rs
+[storage]: https://github.com/apache/iceberg-rust/blob/20eb0feddac8f40bb9e9108a0744b7f356d69480/crates/iceberg/src/io/storage/mod.rs
+[integration]: https://docs.rs/iceberg-datafusion/0.11.0/iceberg_datafusion/
+[options]: https://docs.rs/datafusion/54.2.0/datafusion/execution/context/struct.SQLOptions.html
+[spill]: https://docs.rs/datafusion/54.2.0/datafusion/execution/memory_pool/struct.FairSpillPool.html
+[routing]: https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/durability/raft/cell_groups/README.md#adaptive-query-routing

@@ -33,6 +33,7 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == deploy_tokens::Acknowledge::ID
         || matches!(id, dataset_jobs::Admit::ID | dataset_jobs::Claim::ID | dataset_jobs::Advance::ID | dataset_jobs::Control::ID | dataset_jobs::FenceTicket::ID)
         || matches!(id, iceberg_maintenance::Configure::ID | iceberg_maintenance::Claim::ID | iceberg_maintenance::Finish::ID)
+        || id == iceberg_query::Change::ID
         || id == file_commands::Prepare::ID
         || id == file_commands::Reserve::ID
         || id == file_commands::Freeze::ID
@@ -321,6 +322,7 @@ pub(in crate::cells) fn dispatch_mutation(
         pending_reviews::Submit::ID => invoke_mutation::<pending_reviews::Submit>(context, input),
         #[cfg(test)]
         file_commands::Unprepare::ID => invoke_mutation::<file_commands::Unprepare>(context, input),
+        iceberg_query::Change::ID => invoke_mutation::<iceberg_query::Change>(context, input),
         iceberg_maintenance::Configure::ID => {
             invoke_mutation::<iceberg_maintenance::Configure>(context, input)
         }

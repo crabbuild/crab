@@ -75,7 +75,7 @@ pub(super) async fn verify(
     let mut inputs = Vec::new();
     for (before, files) in [(true, before), (false, after)] {
         for (path, data) in files {
-            let (source, claim, scope) = verified.rewrite_source(path)?;
+            let (source, claim, scope) = verified.data_source(path)?;
             let partition = manifest_cache::key(&[], &scope)
                 .map_err(|_| invalid(path, "Invalid Iceberg rewrite partition"))?;
             inputs.push(Input {

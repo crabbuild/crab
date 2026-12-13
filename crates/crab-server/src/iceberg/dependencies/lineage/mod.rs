@@ -180,6 +180,8 @@ pub(super) const LIMIT: u64 = 128 << 20;
 #[derive(Default)]
 pub(super) struct Verifier<'a> {
     preview: bool,
+    #[cfg(feature = "iceberg-query")]
+    pub(super) scan: Option<Arc<super::scan::Budget>>,
     schemas: &'a [serde_json::Value],
     specs: &'a [serde_json::Value],
     files: BTreeMap<String, Verified>,
@@ -252,11 +254,11 @@ impl<'a> Verifier<'a> {
         Ok((schema, self.specs))
     }
 
-    pub(super) fn rewrite_source(
+    pub(super) fn data_source(
         &self,
         location: &str,
     ) -> Result<(Arc<Source>, physical::Claim, Arc<super::Partition>), CatalogError> {
-        let missing = || invalid(location, "Unverified Iceberg rewrite input");
+        let missing = || invalid(location, "Unverified Iceberg data source");
         let file = self.files.get(location).ok_or_else(missing)?;
         let source = self.sources.get(location).ok_or_else(missing)?;
         Ok((source.clone(), file.claim, file.partition.clone()))
@@ -323,6 +325,12 @@ impl<'a> Verifier<'a> {
         let schemas = self.schemas;
         let specs = self.specs;
         let preview = self.preview;
+        #[cfg(feature = "iceberg-query")]
+        let scan = self.scan.clone();
+        #[cfg(feature = "iceberg-query")]
+        let query = scan.is_some();
+        #[cfg(not(feature = "iceberg-query"))]
+        let query = false;
         let deletes = preview
             && live
                 .values()
@@ -348,7 +356,9 @@ impl<'a> Verifier<'a> {
                 ),
             )
             .map_err(|_| invalid(location, "Invalid Iceberg file scope"))?;
-            let mut read_data = true;
+            // Query projection reads ordinary columns separately using this
+            // same Source. Only equality deletes require decoding data here.
+            let mut read_data = !query || file.claim.content != 0 || predicate.is_some();
             if let Some(previous) = self.files.get(location) {
                 if previous.claim != file.claim || previous.binding != binding {
                     return Err(invalid(location, "Conflicting physical file metadata"));
@@ -396,7 +406,14 @@ impl<'a> Verifier<'a> {
                 return Ok(prior.clone());
             }
             let path = key(repository, layout, root, location)?;
-            let object = Arc::new(Source::new(store, path, size));
+            let object = Source::new(store, path, size);
+            #[cfg(feature = "iceberg-query")]
+            let object = {
+                let mut object = object;
+                object.scan = scan.clone();
+                object
+            };
+            let object = Arc::new(object);
             self.sources.insert(location.to_owned(), object.clone());
             Ok(object)
         };

@@ -20,6 +20,8 @@ pub(super) struct Source {
     pub(super) size: u64,
     target: Option<[u8; 32]>,
     observed: OnceCell<ETag>,
+    #[cfg(feature = "iceberg-query")]
+    pub(super) scan: Option<std::sync::Arc<super::scan::Budget>>,
 }
 
 impl Source {
@@ -29,6 +31,8 @@ impl Source {
             path,
             size,
             observed: OnceCell::new(),
+            #[cfg(feature = "iceberg-query")]
+            scan: None,
         }
     }
 
@@ -85,6 +89,10 @@ impl Source {
         range: Range<u64>,
     ) -> Result<Bytes, CatalogError> {
         let len = range.end - range.start;
+        #[cfg(feature = "iceberg-query")]
+        if let Some(scan) = &self.scan {
+            scan.charge(len)?;
+        }
         let (bytes, identity) = if range == (0..self.size) {
             store
                 .get_with_etag_bounded(&self.path, self.size)
@@ -101,6 +109,22 @@ impl Source {
         };
         if bytes.len() as u64 != len {
             return Err(invalid(location, "Truncated Iceberg file"));
+        }
+        // A whole object has one observation. Combining independent ranges
+        // needs a generation or strong validator even on unversioned stores.
+        #[cfg(feature = "iceberg-query")]
+        if self.scan.is_some()
+            && len != self.size
+            && !identity.version.as_deref().is_some_and(immutable)
+            && !identity
+                .e_tag
+                .as_deref()
+                .is_some_and(|tag| !tag.is_empty() && !tag.starts_with("W/"))
+        {
+            return Err(invalid(
+                location,
+                "Cannot bind Iceberg ranges to one generation",
+            ));
         }
         let prior = self
             .observed

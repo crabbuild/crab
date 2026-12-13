@@ -272,6 +272,13 @@ impl State {
         Ok(current)
     }
 
+    #[cfg(feature = "iceberg-query")]
+    pub(super) fn masks(self) -> impl Iterator<Item = (String, RoaringTreemap)> {
+        self.files
+            .into_iter()
+            .map(|(path, file)| (path, file.deleted.as_ref() | file.rows.matches.as_ref()))
+    }
+
     pub(super) fn preview(self) -> Result<Vec<super::PreviewFile>, CatalogError> {
         self.files
             .into_values()

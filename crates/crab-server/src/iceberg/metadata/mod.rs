@@ -90,6 +90,30 @@ pub(super) struct TableMetadata {
     extra: Map<String, Value>,
 }
 
+impl TableMetadata {
+    pub(super) fn select_snapshot(
+        &self,
+        requested: Option<i64>,
+    ) -> Result<(Option<&Snapshot>, i32), CatalogError> {
+        let Some(id) = requested.or(self.current_snapshot_id) else {
+            return Ok((None, self.current_schema_id));
+        };
+        let snapshot = self
+            .snapshots
+            .iter()
+            .find(|snapshot| snapshot.snapshot_id == id)
+            .ok_or_else(|| {
+                CatalogError::NotFound(format!("Snapshot {id} is unavailable at this Git revision"))
+            })?;
+        // A schema-only commit does not advance the snapshot. Explicit time travel
+        // uses the recorded schema, while ordinary reads see the latest schema.
+        let schema_id = requested
+            .and(snapshot.schema_id)
+            .unwrap_or(self.current_schema_id);
+        Ok((Some(snapshot), schema_id))
+    }
+}
+
 /// Format version 2 writes `-1` for "no current snapshot", which every
 /// reader accepts; `null` reads the same.
 mod current_snapshot {
