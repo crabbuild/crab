@@ -1,4 +1,7 @@
 //! Per-input scan of a retained snapshot. Only Crab opens storage objects.
+mod predicates;
+use predicates::Filter;
+
 use std::{
     collections::BTreeSet,
     ops::Range,
@@ -11,13 +14,7 @@ use std::{
 use bytes::Bytes;
 use crab_metadata::iceberg_avro::ParseResult;
 use crab_storage::{Store, StoreLayout};
-use parquet::{
-    basic::ConvertedType,
-    file::{
-        metadata::{ColumnChunkMetaData, ParquetMetaDataReader},
-        statistics::Statistics,
-    },
-};
+use parquet::file::metadata::ParquetMetaDataReader;
 use roaring::RoaringTreemap;
 use serde::Serialize;
 use serde_json::Value;
@@ -27,10 +24,10 @@ use super::{
     super::{
         metadata::Snapshot,
         preview::{MAX_ROWS, unsupported},
-        scan_plan::{Comparison, ScanPlan},
+        scan_plan::{MAX_SCAN_ROWS, ScanPlan},
     },
-    CatalogError, Partition, PartitionValue, PreviewFile, TableMetadata, check_snapshot, deletes,
-    key, lineage, physical, scan_manifests, tree,
+    CatalogError, PreviewFile, TableMetadata, check_snapshot, deletes, key, lineage, physical,
+    scan_manifests, tree,
 };
 
 const MAX_READ: u64 = 32 << 20;
@@ -57,6 +54,9 @@ impl Budget {
 
 #[derive(Default, Serialize)]
 pub(in crate::iceberg) struct Metrics {
+    manifests: usize,
+    selected_manifests: usize,
+    manifest_bytes: u64,
     files: usize,
     selected_files: usize,
     groups: usize,
@@ -64,74 +64,6 @@ pub(in crate::iceberg) struct Metrics {
     selected_rows: u64,
     read_bytes: u64,
     reads: u64,
-}
-
-struct Filter {
-    id: i32,
-    op: Comparison,
-    value: i64,
-}
-
-impl Filter {
-    fn possible(&self, min: i64, max: i64) -> bool {
-        if min > max {
-            return true;
-        }
-        let v = self.value;
-        match self.op {
-            Comparison::Eq => (min..=max).contains(&v),
-            Comparison::Ne => min != v || max != v,
-            Comparison::Lt => min < v,
-            Comparison::Le => min <= v,
-            Comparison::Gt => max > v,
-            Comparison::Ge => max >= v,
-        }
-    }
-
-    fn partition(&self, specs: &[Value], partition: &Partition) -> bool {
-        let Some(fields) = specs
-            .iter()
-            .find(|s| s["spec-id"] == partition.spec_id)
-            .and_then(|spec| spec["fields"].as_array())
-        else {
-            return true;
-        };
-        fields.iter().all(|field| {
-            if field["source-id"] != self.id || field["transform"] != "identity" {
-                return true;
-            }
-            let Some(id) = field["field-id"]
-                .as_i64()
-                .and_then(|i| i32::try_from(i).ok())
-            else {
-                return true;
-            };
-            let v = match partition.values.get(&id) {
-                Some(PartitionValue::Int(v)) => i64::from(*v),
-                Some(PartitionValue::Long(v)) => *v,
-                Some(PartitionValue::Null) => return false,
-                _ => return true,
-            };
-            self.possible(v, v)
-        })
-    }
-}
-
-fn bounds(column: &ColumnChunkMetaData) -> Option<(i64, i64)> {
-    // Do not interpret temporal, decimal or unsigned physical integers as signed SQL values.
-    let desc = column.column_descr();
-    if desc.logical_type_ref().is_some() || desc.converted_type() != ConvertedType::NONE {
-        return None;
-    }
-    let stats = column.statistics()?;
-    if !stats.min_is_exact() || !stats.max_is_exact() {
-        return None;
-    }
-    match stats {
-        Statistics::Int32(s) => Some((i64::from(*s.min_opt()?), i64::from(*s.max_opt()?))),
-        Statistics::Int64(s) => Some((*s.min_opt()?, *s.max_opt()?)),
-        _ => None,
-    }
 }
 
 #[derive(Default)]
@@ -150,15 +82,11 @@ impl Projection {
                 .and_then(|n| i32::try_from(n).ok())
                 .ok_or_else(invalid)?;
             projection.ids.insert(id);
-            if matches!(field["type"].as_str(), Some("int" | "long")) {
-                for (name, op, value) in &plan.filters {
-                    if field["name"] == name.as_str() {
-                        projection.filters.push(Filter {
-                            id,
-                            op: *op,
-                            value: *value,
-                        });
-                    }
+            for (name, test) in &plan.filters {
+                if field["name"] == name.as_str()
+                    && let Some(filter) = Filter::bind(id, &field["type"], test)
+                {
+                    projection.filters.push(filter);
                 }
             }
         }
@@ -212,13 +140,10 @@ fn inspect(
             if !projection.ids.contains(&info.id()) {
                 continue;
             }
-            if let Some((min, max)) = bounds(column) {
-                keep &= projection
-                    .filters
-                    .iter()
-                    .filter(|f| f.id == info.id())
-                    .all(|f| f.possible(min, max));
-            }
+            keep &= projection
+                .filters
+                .iter()
+                .all(|f| f.column(info.id(), column));
             expanded = expanded
                 .checked_add(u64::try_from(column.uncompressed_size())?)
                 .ok_or("Column size overflow")?;
@@ -254,8 +179,41 @@ pub(in crate::iceberg) async fn files(
 ) -> Result<Vec<PreviewFile>, CatalogError> {
     let root = tree::table_location(repository, metadata.table_uuid);
     let projection = Arc::new(Projection::new(schema, plan)?);
-    let (paths, index) =
-        scan_manifests(repository, layout, &root, metadata, snapshot, MAX_ENTRIES).await?;
+    let (paths, index) = scan_manifests(
+        repository,
+        layout,
+        &root,
+        metadata,
+        snapshot,
+        MAX_ENTRIES,
+        |list, size| {
+            metrics.manifests = list.manifests.len();
+            // A deletion vector must resolve its target in check_snapshot.
+            // Keep the complete graph until that proof is available independently.
+            if list.manifests.values().all(|m| m.content == 0) {
+                list.manifests.retain(|path, m| {
+                    list.summaries.get(path).is_none_or(|fields| {
+                        projection
+                            .filters
+                            .iter()
+                            .all(|f| f.manifest(&metadata.partition_specs, m.spec_id, fields))
+                    })
+                });
+            }
+            metrics.selected_manifests = list.manifests.len();
+            metrics.manifest_bytes = list
+                .manifests
+                .values()
+                .fold(size, |n, m| n.saturating_add(m.size));
+        },
+    )
+    .await?;
+    // Keep the two-input bound used to prove decimal SUM cannot wrap.
+    let max_rows = if plan.join {
+        u64::from(MAX_ROWS)
+    } else {
+        MAX_SCAN_ROWS as u64
+    };
     let upper = metadata.next_row_id.unwrap_or(i64::MAX);
     let mut live = check_snapshot(snapshot, &paths, &index, upper)?;
     // Check ownership before removing even an impossible candidate. Delete
@@ -327,7 +285,7 @@ pub(in crate::iceberg) async fn files(
             let count = group.rows.end - group.rows.start;
             metrics.selected_rows = metrics.selected_rows.saturating_add(count);
             expanded = expanded.saturating_add(group.expanded);
-            if metrics.selected_rows > u64::from(MAX_ROWS) || expanded > 64 << 20 {
+            if metrics.selected_rows > max_rows || expanded > 64 << 20 {
                 return Err(unsupported(
                     "Query exceeds the selected row or expanded column budget",
                 ));
@@ -367,59 +325,4 @@ pub(in crate::iceberg) async fn files(
     metrics.read_bytes = budget.bytes.load(Ordering::Relaxed);
     metrics.reads = budget.requests.load(Ordering::Relaxed);
     Ok(files)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn identity_pruning_binds_spec_and_source_ids_and_retains_unknowns() {
-        let specs = [
-            json!({"spec-id":1,"fields":[{"source-id":3,"field-id":1000,"transform":"identity"}]}),
-            json!({"spec-id":2,"fields":[{"source-id":3,"field-id":1000,"transform":"bucket[8]"}]}),
-        ];
-        let filter = Filter {
-            id: 3,
-            op: Comparison::Eq,
-            value: 17,
-        };
-        for (spec_id, value, keep) in [
-            (1, PartitionValue::Int(16), false),
-            (1, PartitionValue::Long(17), true),
-            (1, PartitionValue::Null, false),
-            (2, PartitionValue::Int(1), true),
-            (0, PartitionValue::Long(0), true),
-        ] {
-            let partition = Partition {
-                spec_id,
-                values: [(1000, value)].into(),
-            };
-            assert_eq!(filter.partition(&specs, &partition), keep);
-        }
-    }
-
-    #[test]
-    fn comparisons_keep_boundary_values_and_unknown_bounds() {
-        for (op, below, equal, above) in [
-            (Comparison::Eq, false, true, false),
-            (Comparison::Ne, true, false, true),
-            (Comparison::Lt, true, false, false),
-            (Comparison::Le, true, true, false),
-            (Comparison::Gt, false, false, true),
-            (Comparison::Ge, false, true, true),
-        ] {
-            let filter = Filter {
-                id: 1,
-                op,
-                value: 0,
-            };
-            assert_eq!(filter.possible(i64::MIN, -1), below);
-            assert_eq!(filter.possible(0, 0), equal);
-            assert_eq!(filter.possible(1, i64::MAX), above);
-            assert!(filter.possible(-1, 1));
-            assert!(filter.possible(1, -1));
-        }
-    }
 }

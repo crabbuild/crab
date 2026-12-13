@@ -1,3 +1,4 @@
+use super::scan_plan::{Comparison, Literal, Predicate, ScanPlan};
 use super::*;
 use datafusion::{
     arrow::{
@@ -162,18 +163,24 @@ async fn planning_keeps_residual_columns_and_only_pushes_necessary_comparisons()
     )
     .await
     .unwrap();
-    let plan: ScanPlan = serde_json::from_slice(&plan).unwrap();
+    let [plan]: [ScanPlan; 1] = serde_json::from_slice(&plan).unwrap();
     assert_eq!(
-        plan.columns.unwrap(),
+        plan.columns,
         ["renamed".to_owned(), "reused".to_owned()].into()
     );
-    assert!(matches!(plan.filters.as_slice(), [(name,Comparison::Gt,5)] if name=="renamed"));
+    assert!(plan.filters.iter().any(|(name, p)| name == "renamed"
+        && matches!(p, Predicate::Compare(Comparison::Gt, Literal::Integer(5)))));
+    assert!(
+        plan.filters
+            .iter()
+            .any(|(name, p)| name == "reused" && matches!(p,Predicate::In(v) if v.len()==2))
+    );
     for sql in [
         "select * from t a join t b on a.renamed=b.reused where a.renamed=2",
         "select * from (select * from t limit 1) sub where renamed=2",
     ] {
         let plan = execute(input(sql, &[], &[]), true).await.unwrap();
-        let plan: ScanPlan = serde_json::from_slice(&plan).unwrap();
+        let [plan]: [ScanPlan; 1] = serde_json::from_slice(&plan).unwrap();
         assert!(plan.filters.is_empty());
     }
 }
@@ -200,4 +207,76 @@ async fn count_only_preserves_the_row_count_and_masks_without_column_reads() {
             .value(0),
         2
     );
+}
+
+#[tokio::test]
+async fn an_inner_join_infers_both_ranges_without_projecting_unrelated_fields() {
+    let mut one = input("", &[], &[]);
+    frame(&mut one).unwrap();
+    let mut bytes = Vec::new();
+    let sql =
+        "select a.reused from a join b on a.renamed=b.renamed where a.renamed between 10 and 30";
+    push(&mut bytes, &serde_json::to_vec(&(sql, ["a", "b"])).unwrap());
+    bytes.extend_from_slice(&one);
+    bytes.extend_from_slice(&one);
+    let output = execute(bytes.into(), true).await.unwrap();
+    let plans: Vec<ScanPlan> = serde_json::from_slice(&output).unwrap();
+    assert_eq!(plans.len(), 2);
+    for (i, p) in plans.iter().enumerate() {
+        assert_eq!(p.columns.contains("reused"), i == 0);
+        assert!(p.columns.contains("renamed"));
+        assert_eq!(p.filters.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn aggregate_pulls_batches_past_the_preview_row_limit() {
+    let batch = first(input(
+        "select count(*) from t",
+        &vec![Some(1); 250_000],
+        &[1023, 1024, 249999],
+    ))
+    .await;
+    assert_eq!(
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        249997
+    );
+}
+
+#[tokio::test]
+async fn optimized_boolean_predicates_stay_typed() {
+    for active in [false, true] {
+        let sql = format!("select active from t where active={active}");
+        let mut bytes = Vec::new();
+        push(&mut bytes, &serde_json::to_vec(&(sql, ["t"])).unwrap());
+        let mut table = Vec::new();
+        push(&mut table, br#"{"fields":[{"id":1,"name":"active","type":"boolean","required":false}],"identity-ids":[]}"#);
+        push(&mut bytes, &table);
+        let output = execute(bytes.into(), true).await.unwrap();
+        let [plan]: [ScanPlan; 1] = serde_json::from_slice(&output).unwrap();
+        assert!(
+            matches!(plan.filters.as_slice(), [(name, Predicate::Compare(Comparison::Eq, Literal::Boolean(v)))] if name == "active" && *v == active)
+        );
+    }
+}
+
+#[tokio::test]
+async fn shared_input_has_independent_cursors_for_a_self_join() {
+    let batch = first(input(
+        "select a.renamed from t a join t b on a.renamed=b.renamed where b.renamed>1",
+        &[Some(1), Some(2), Some(3)],
+        &[1],
+    ))
+    .await;
+    let ids = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(ids.values(), &[3]);
 }

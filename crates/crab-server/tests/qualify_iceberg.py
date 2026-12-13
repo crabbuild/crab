@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import socket
+import statistics
 import struct
 import subprocess
 import sys
@@ -196,6 +197,17 @@ def compare_native_queries(spark):
     sizes = spark.sql(f"SELECT file_size_in_bytes FROM {wide}.files WHERE content = 0").collect()
     assert len(sizes) == 1 and sizes[0][0] > 32 << 20, sizes
     spark.sql(f"DELETE FROM {wide} WHERE id IN (2, 40123)")
+    batches = "crab.qualification.v3_batches"
+    spark.sql(f"""CREATE TABLE {batches} USING iceberg TBLPROPERTIES (
+        'format-version'='3', 'write.parquet.compression-codec'='uncompressed')
+        AS SELECT /*+ COALESCE(1) */ id FROM range(250000)""")
+    manifests = "crab.qualification.v3_manifests"
+    spark.sql(f"""CREATE TABLE {manifests} (id BIGINT, dept INT, tag STRING, active BOOLEAN)
+        USING iceberg PARTITIONED BY (dept) TBLPROPERTIES (
+        'format-version'='3','commit.manifest-merge.enabled'='false')""")
+    for i, dept in enumerate(("1", "2", "3", "NULL")):
+        spark.sql(f"""INSERT INTO {manifests} VALUES
+            ({i}, {dept}, 'keep', true), ({i+4}, {dept}, NULL, false)""")
     endpoint = f"{SERVER}/api/repos/team/private/tables"
     location = tables.load_table("qualification.events").location()
     repo = uuid.UUID(urlsplit(location).netloc.split("--")[0])
@@ -207,7 +219,7 @@ def compare_native_queries(spark):
     }
     commit = session.get(endpoint, params={"rev": "dev"}).json()["commit"]
 
-    def query(sql, *, metrics=None, **sources):
+    def query(sql, *, metrics=None, scans=None, **sources):
         # Qualification uses Python 3.12, before uuid.uuid7 was added.
         bits = (time.time_ns() // 1_000_000) << 80 | 7 << 76 | 2 << 62
         request_id = uuid.UUID(int=bits | (uuid.uuid4().int & ((1 << 62) - 1)))
@@ -222,6 +234,8 @@ def compare_native_queries(spark):
         assert [item["alias"] for item in bound] == list(sources)
         if metrics is not None:
             metrics.update(bound[0]["scan"])
+        if scans is not None:
+            scans.extend(item["scan"] for item in bound)
         for item in bound:
             snapshot = sources[item["alias"]][1]
             if snapshot is not None:
@@ -252,10 +266,59 @@ def compare_native_queries(spark):
     stripe = compare("SELECT id, label FROM t WHERE id >= 40000 AND id < 40500 ORDER BY id")
     assert 0 < stripe["selected_groups"] < stripe["groups"] and stripe["read_bytes"] < 8 << 20, stripe
     assert stripe["selected_rows"] < 40960
-    # OR is residual only. Check the same selection through a full ID scan.
+    # A disjunction of unlike terms stays residual. Check the same selection through a full ID scan.
     full = compare("SELECT id FROM t WHERE (id >= 40000 AND id < 40500) OR id = 40123 ORDER BY id")
     assert full["selected_groups"] == full["groups"] == stripe["groups"], full
     print("Native range scan", sizes[0][0], stripe, "count", count, "IDs", ids, flush=True)
+    for predicate, selected in (
+        ("dept IN (1, 3) AND active = true AND tag IS NOT NULL", 3),
+        ("dept IS NULL AND tag = 'keep'", 1),
+        ("dept BETWEEN 5 AND 7", 1),
+    ):
+        sql = f"SELECT id FROM t WHERE {predicate} ORDER BY id"
+        reference = spark.sql(sql.replace("FROM t", f"FROM {manifests}")).collect()
+        metrics = {}
+        actual = query(sql, metrics=metrics, t=("v3_manifests", None))
+        assert actual == [row.asDict() for row in reference], predicate
+        # Missing bounds on the all-null partition are inconclusive until
+        # its file entries are loaded. The other summaries are conclusive.
+        assert metrics["manifests"] == 4 and metrics["selected_manifests"] == selected, metrics
+        assert metrics["selected_files"] == len(reference), metrics
+        assert metrics["reads"] == len(reference) and 0 < metrics["manifest_bytes"] < 32 << 10, metrics
+        print("Native manifest scan", predicate, metrics, flush=True)
+
+    def benchmark(case, sql, reference, **sources):
+        times = {"crab": [], "spark": []}
+        for run in range(4):
+            scans = []
+            results = {}
+            for engine in (("crab", "spark") if run % 2 else ("spark", "crab")):
+                start = time.perf_counter_ns()
+                if engine == "crab":
+                    results[engine] = query(sql, scans=scans, **sources)
+                else:
+                    results[engine] = [row.asDict() for row in spark.sql(reference).collect()]
+                if run:
+                    times[engine].append((time.perf_counter_ns() - start) / 1e6)
+            assert results["crab"] == results["spark"], (case, results)
+        medians = {k: round(statistics.median(v), 2) for k, v in times.items()}
+        print("Native benchmark", case, "median ms", medians, scans, flush=True)
+        return scans
+
+    aggregate = "SELECT count(*) AS n, sum(id) AS total FROM t"
+    scan, = benchmark("aggregate", aggregate, aggregate.replace("FROM t", f"FROM {batches}"),
+                      t=("v3_batches", None))
+    assert scan["selected_rows"] == 250000, scan
+    assert scan["reads"] <= 3 and scan["read_bytes"] < 2 << 20, scan
+    join = ("SELECT count(*) AS n, sum(b.id) AS total FROM a JOIN b ON a.id=b.id "
+            "WHERE a.id BETWEEN 40000 AND 40499")
+    reference = join.replace("FROM a JOIN b", f"FROM {wide} a JOIN {wide} b")
+    scans = benchmark("join", join, reference, a=("v3_ranges", None), b=("v3_ranges", None))
+    for scan in scans:
+        assert scan["selected_groups"] == stripe["selected_groups"] < scan["groups"], scan
+        assert scan["reads"] <= 5 and scan["read_bytes"] < ids["read_bytes"], scan
+        assert scan["selected_manifests"] == scan["manifests"] == 2, scan
+
     reads = 0
     for name in ("v3_changes", "upgraded_deletes", "equality", "upgraded_equality"):
         table = tables.load_table(f"qualification.{name}")

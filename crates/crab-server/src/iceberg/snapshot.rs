@@ -166,16 +166,14 @@ impl<'a> Pinned<'a> {
         #[cfg(feature = "iceberg-query")]
         let mut bound = bound;
         #[cfg(feature = "iceberg-query")]
-        if let Scan::Query(plan) = scan
-            && let Some(columns) = &plan.columns
-        {
+        if let Scan::Query(plan) = scan {
             let fields = bound.schema["fields"]
                 .as_array_mut()
                 .ok_or_else(|| unsupported("Missing projection fields"))?;
             fields.retain(|field| {
                 field["name"]
                     .as_str()
-                    .is_some_and(|name| columns.contains(name))
+                    .is_some_and(|name| plan.columns.contains(name))
             });
         }
         let mut payload = bound.frame()?;

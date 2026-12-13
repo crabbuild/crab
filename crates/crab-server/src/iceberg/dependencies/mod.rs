@@ -40,6 +40,10 @@ struct References {
     claims: BTreeMap<String, physical::Claim>,
     preview_blocked: bool,
     manifests: BTreeMap<String, Manifest>,
+    // Scan-only data. Publication cache records stay independent of SQL.
+    #[cfg(feature = "iceberg-query")]
+    #[serde(skip)]
+    summaries: BTreeMap<String, Vec<Value>>,
     records: BTreeMap<String, DataFile>,
     vectors: BTreeMap<String, (DataFile, Vector)>,
     inherited_rows: i64,
@@ -501,6 +505,7 @@ async fn scan_manifests(
     metadata: &TableMetadata,
     snapshot: &super::metadata::Snapshot,
     limit_files: usize,
+    select: impl FnOnce(&mut References, u64),
 ) -> Result<
     (
         BTreeMap<String, Manifest>,
@@ -521,7 +526,7 @@ async fn scan_manifests(
     )
     .await?;
     let mut stored_bytes = list.len() as u64;
-    let manifests = records(list, Record::Manifest { preview: true }).await?;
+    let mut manifests = records(list, Record::Manifest { preview: true }).await?;
     if manifests.preview_blocked {
         return Err(super::preview::unsupported(
             "The snapshot uses encrypted or unsupported manifests",
@@ -535,8 +540,17 @@ async fn scan_manifests(
     if manifests.files.len() > limit_files {
         return Err(limit());
     }
-    let mut index = BTreeMap::new();
     let specs = metadata.partition_ids()?;
+    // Reject a foreign path or inconsistent descriptor even if its summary
+    // would exclude the manifest from the physical read.
+    for (path, manifest) in &manifests.manifests {
+        key(repository, layout, root, path)?;
+        if manifest.sequence > snapshot.sequence_number || !specs.contains_key(&manifest.spec_id) {
+            return Err(invalid(path, "Invalid manifest sequence or partition spec"));
+        }
+    }
+    select(&mut manifests, stored_bytes);
+    let mut index = BTreeMap::new();
     let mut count = 0;
     for (location, &descriptor) in &manifests.manifests {
         let size = descriptor.size;
@@ -600,6 +614,7 @@ pub(super) async fn preview_files(
         metadata,
         snapshot,
         PREVIEW_FILE_LIMIT,
+        |_, _| {},
     )
     .await?;
     let upper = metadata.next_row_id.unwrap_or(i64::MAX);
@@ -933,6 +948,12 @@ fn reference(
             let (path, size) = path(&entry, "manifest_path", "manifest_length")?;
             let content = int(&entry, "content")?;
             references.preview_blocked |= content > 1 || encrypted(entry.get("key_metadata"));
+            #[cfg(feature = "iceberg-query")]
+            if matches!(record, Record::Manifest { preview: true })
+                && let Some(Value::Array(fields)) = optional(entry.get("partitions"))
+            {
+                references.summaries.insert(path.clone(), fields.clone());
+            }
             let manifest = Manifest {
                 first_row: row_id(&entry)?,
                 size,

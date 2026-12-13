@@ -8,13 +8,19 @@ use datafusion::{
         datatypes::{DataType, Field, Schema, SchemaRef},
         record_batch::{RecordBatch, RecordBatchOptions},
     },
+    catalog::streaming::StreamingTable,
     common::ScalarValue,
+    error::DataFusionError,
+    execution::TaskContext,
     parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask},
+    physical_plan::{
+        SendableRecordBatchStream, stream::RecordBatchStreamAdapter, streaming::PartitionStream,
+    },
 };
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Result, frame};
+use super::{Result, frame, scan_plan::MAX_SCAN_ROWS};
 
 #[derive(Deserialize)]
 struct Projection {
@@ -80,9 +86,22 @@ fn promotes(from: &DataType, to: &DataType) -> bool {
     }
 }
 
-// Decode the same little-endian schema, file and delete frames as tables/rows.
-// Position numbers include deleted rows and reset only at a file boundary.
-pub(super) fn decode(mut bytes: Bytes) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+// Retain only the bounded sparse input. Every execution (including a
+// self-join) gets its own cursor, decoder and file-local delete positions.
+#[derive(Clone)]
+struct Partition {
+    schema: SchemaRef,
+    projection: Arc<Projection>,
+    files: Bytes,
+}
+
+impl std::fmt::Debug for Partition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Crab Iceberg scan")
+    }
+}
+
+pub(super) fn table(mut bytes: Bytes) -> Result<StreamingTable> {
     let projection: Projection = serde_json::from_slice(&frame(&mut bytes)?)?;
     let fields = projection
         .fields
@@ -90,10 +109,56 @@ pub(super) fn decode(mut bytes: Bytes) -> Result<(SchemaRef, Vec<RecordBatch>)> 
         .map(Column::field)
         .collect::<Result<Vec<_>>>()?;
     let schema = Arc::new(Schema::new(fields));
-    let mut batches = Vec::new();
-    let mut allocated = 0;
-    let mut physical_rows = 0;
-    while !bytes.is_empty() {
+    let partition = Partition {
+        schema: schema.clone(),
+        projection: Arc::new(projection),
+        files: bytes,
+    };
+    Ok(StreamingTable::try_new(schema, vec![Arc::new(partition)])?)
+}
+
+impl PartitionStream for Partition {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let mut cursor = Cursor {
+            partition: self.clone(),
+            current: None,
+            physical_rows: 0,
+        };
+        let batches = std::iter::from_fn(move || {
+            cursor
+                .next_batch()
+                .transpose()
+                .map(|result| result.map_err(DataFusionError::External))
+        });
+        Box::pin(RecordBatchStreamAdapter::new(
+            self.schema.clone(),
+            futures_util::stream::iter(batches),
+        ))
+    }
+}
+
+struct File {
+    reader: datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReader,
+    ids: HashMap<i32, usize>,
+    deleted: Vec<usize>,
+    expected: usize,
+    offset: usize,
+}
+
+struct Cursor {
+    partition: Partition,
+    current: Option<File>,
+    physical_rows: usize,
+}
+
+impl Cursor {
+    fn open(&mut self) -> Result<File> {
+        let bytes = &mut self.partition.files;
+        let projection = &self.partition.projection;
         if bytes.len() < 8 {
             return Err("short file header".into());
         }
@@ -104,10 +169,10 @@ pub(super) fn decode(mut bytes: Bytes) -> Result<(SchemaRef, Vec<RecordBatch>)> 
         }
         let deleted: Vec<_> = (0..count).map(|_| bytes.get_u32_le() as usize).collect();
         let (builder, expected) = super::ranges::Ranges::reader(bytes.split_to(len))?;
-        if expected > 100_000 - physical_rows {
+        if expected > MAX_SCAN_ROWS - self.physical_rows {
             return Err("input exceeds the row budget".into());
         }
-        physical_rows += expected;
+        self.physical_rows += expected;
         let mut ids = HashMap::new();
         let mut seen = std::collections::HashSet::new();
         let mut selected = Vec::new();
@@ -126,13 +191,46 @@ pub(super) fn decode(mut bytes: Bytes) -> Result<(SchemaRef, Vec<RecordBatch>)> 
             }
         }
         let mask = ProjectionMask::roots(builder.parquet_schema(), selected);
-        let mut offset = 0;
-        for raw in builder
+        if deleted.windows(2).any(|w| w[0] >= w[1])
+            || deleted.last().is_some_and(|i| *i >= expected)
+        {
+            return Err("invalid delete positions".into());
+        }
+        let reader = builder
             .with_projection(mask)
             .with_batch_size(1024)
-            .build()?
-        {
+            .build()?;
+        Ok(File {
+            reader,
+            ids,
+            deleted,
+            expected,
+            offset: 0,
+        })
+    }
+
+    fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+        loop {
+            let Some(file) = &mut self.current else {
+                if self.partition.files.is_empty() {
+                    return Ok(None);
+                }
+                self.current = Some(self.open()?);
+                continue;
+            };
+            let Some(raw) = file.reader.next() else {
+                if file.offset != file.expected {
+                    return Err("incomplete physical scan".into());
+                }
+                self.current = None;
+                continue;
+            };
             let raw = raw?;
+            let schema = &self.partition.schema;
+            let projection = &self.partition.projection;
+            let ids = &file.ids;
+            let offset = file.offset;
+            let deleted = &file.deleted;
             let mut arrays = Vec::new();
             for (column, field) in projection.fields.iter().zip(schema.fields()) {
                 let target = field.data_type();
@@ -159,25 +257,21 @@ pub(super) fn decode(mut bytes: Bytes) -> Result<(SchemaRef, Vec<RecordBatch>)> 
             }
             let options = RecordBatchOptions::new().with_row_count(Some(raw.num_rows()));
             let projected =
-                RecordBatch::try_new_with_options(Arc::clone(&schema), arrays, &options)?;
+                RecordBatch::try_new_with_options(Arc::clone(schema), arrays, &options)?;
             let end = offset + raw.num_rows();
-            let keep =
-                BooleanArray::from_iter((offset..end).map(|i| deleted.binary_search(&i).is_err()));
-            let live = filter_record_batch(&projected, &keep)?;
-            allocated += live.get_array_memory_size();
-            if allocated > 64 * 1024 * 1024 {
-                return Err("decoded projection too large".into());
+            let live = if deleted.is_empty() {
+                projected
+            } else {
+                let keep = BooleanArray::from_iter(
+                    (offset..end).map(|i| deleted.binary_search(&i).is_err()),
+                );
+                filter_record_batch(&projected, &keep)?
+            };
+            if end > file.expected || live.get_array_memory_size() > 64 * 1024 * 1024 {
+                return Err("invalid or oversized Iceberg batch".into());
             }
-            batches.push(live);
-            offset = end;
-        }
-        if offset != expected {
-            return Err("incomplete physical scan".into());
-        }
-        if deleted.windows(2).any(|w| w[0] >= w[1]) || deleted.last().is_some_and(|i| *i >= offset)
-        {
-            return Err("invalid delete positions".into());
+            file.offset = end;
+            return Ok(Some(live));
         }
     }
-    Ok((schema, batches))
 }

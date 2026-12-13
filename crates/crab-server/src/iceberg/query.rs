@@ -242,11 +242,13 @@ async fn run(
             }
             authorize(catalog).await?;
             let hints = worker(request, schemas, true).await?;
-            let plan: ScanPlan = serde_json::from_slice(&hints).map_err(|_| busy())?;
-            let scan = Scan::Query(plan);
+            let plans: Vec<ScanPlan> = serde_json::from_slice(&hints).map_err(|_| busy())?;
+            if plans.len() != bindings.len() {
+                return Err(busy().into());
+            }
             let mut rows = Vec::new();
-            for bound in bindings {
-                rows.push(reader.capture(bound, &scan).await?);
+            for (bound, plan) in bindings.into_iter().zip(plans) {
+                rows.push(reader.capture(bound, &Scan::Query(plan)).await?);
             }
             Ok::<_, Failure>(rows)
         } => result,
