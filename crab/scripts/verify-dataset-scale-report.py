@@ -25,7 +25,7 @@ RESOURCE_FIELDS = {
 FIXTURE_BYTES = 120_618_826
 SOURCE_SHA256 = "b71b7874a14d2f006e63fcf95bbc77b5eb7789efa2167c9d5842b75b55ef4a56"
 EXPECTED_ROWS_SHA256 = "440924132034c219a6deb32b0e76d879d029c3fa9afbed2f36c7d6c884908b9e"
-TIERS = {"mb", "gb", "sharded-smoke"}
+TIERS = {"mb", "gb", "sharded-smoke", "taxi"}
 READERS = 32
 PEER_READERS = 4
 PILOT_OPERATIONS = ("first", "deep", "equality", "miss")
@@ -90,7 +90,14 @@ def verify(path: Path, tier: str) -> dict:
         "warm": "same server after first row request",
         "resource_sampling_interval_ms": 500,
     }
-    if tier != "mb":
+    if tier == "taxi":
+        measurement.update(
+            cold_first="dataset metadata and LFS ranges evicted before solo and eight-reader last-row reads",
+            warm="identical last-row read immediately after cold solo",
+            io_scope="derived objects and Git LFS, including verification receipts",
+            source_response_bytes="declared successful LFS object response ranges",
+        )
+    elif tier != "mb":
         measurement.update(
             cold_first="dataset metadata, retained projections, and verified range caches evicted before each cold solo request and wave; RustFS and Git caches retained",
             warm="same server after the preceding reads for the same operation",
@@ -115,9 +122,60 @@ def verify(path: Path, tier: str) -> dict:
 
     if tier == "mb":
         verify_baseline(report["observations"])
+    elif tier == "taxi":
+        verify_taxi(report["observations"])
+        require(derived["stored_bytes"] * 100 < report["observations"]["stored_source_bytes"],
+                "taxi index must stay below one percent of source bytes")
+        require(resources["test_peak_rss_bytes"] <= 1024**3, "taxi test process exceeded 1 GiB RSS")
     else:
         verify_pilot(report["observations"], tier)
     return report
+
+
+def verify_taxi(data: dict) -> None:
+    # Independent DuckDB counts and column chunk sizes for the pinned monthly files.
+    require(isinstance(data, dict) and set(data) == {
+        "fixture", "source_sha256", "stored_source_bytes", "rows", "shards", "ingest_ns",
+        "counts", "build", "reuse", "cold", "warm", "concurrent",
+    }, "missing taxi observations")
+    require(data["fixture"] == "nyc-yellow-2016-2019"
+            and data["source_sha256"] == "35d4194d49b94cc6a84eb0b006f5474753879c52649a38c3123863b3902009d3"
+            and integer(data["stored_source_bytes"], "stored_source_bytes") == 6_135_700_517
+            and integer(data["rows"], "rows") == 432_101_963
+            and integer(data["shards"], "shards") == 48, "taxi fixture mismatch")
+    integer(data["ingest_ns"], "ingest_ns", minimum=1)
+    expected = [502827, 294424268, 134348174, 2130878, 695766, 50]
+    require(data["counts"] == [{"payment_type": k, "n": n} for k, n in enumerate(expected)],
+            "taxi payment counts differ from DuckDB")
+    fields = SAMPLE_FIELDS | {"source_heads", "source_ranges", "source_bytes", "dataset_reads"}
+    for name in ("build", "reuse", "cold", "warm", "concurrent"):
+        sample = data[name]
+        build = name in ("build", "reuse")
+        require(isinstance(sample, dict) and set(sample) == fields | ({"commit"} if build else {"readers"}),
+                f"missing taxi evidence for {name}")
+        for field in fields:
+            integer(sample[field], f"{name}.{field}", minimum=1 if field == "duration_ns" else 0)
+        if build:
+            hex_digest(sample["commit"], 40, "commit")
+        else:
+            count = 8 if name == "concurrent" else 1
+            require(integer(sample["readers"], "readers") == count, f"incomplete {name} requests")
+            require(sample["dataset_reads"] == (0 if name == "warm" else 7),
+                    f"unexpected {name} read count")
+        if name == "build":
+            budget = (48, 144, 66_681_233 + 48 * (65_536 + 4))
+        elif name in ("warm", "reuse"):
+            budget = (0, 0, 0)
+        else:
+            budget = (1, 1, 1_151_941)
+        require((sample["source_heads"], sample["source_ranges"], sample["source_bytes"]) == budget,
+                f"unexpected taxi source reads for {name}")
+        require(sample["source_heads"] <= sample["metadata_requests"]
+                and sample["source_ranges"] <= sample["range_requests"] <= sample["body_requests"]
+                and sample["source_bytes"] <= sample["object_response_bytes"]
+                and sample["dataset_reads"] <= sample["metadata_requests"] + sample["body_requests"],
+                f"inconsistent taxi measurements for {name}")
+    require(data["build"]["commit"] != data["reuse"]["commit"], "reuse needs a different revision")
 
 
 def verify_baseline(data: dict) -> None:
@@ -335,7 +393,8 @@ def main() -> None:
             require(report["run_id"] != other["run_id"], "comparison requires two independent runs")
             for key in ("host", "provider", "measurement", "build"):
                 require(report[key] == other[key], f"comparison differs in {key}")
-            for key in ("fixture", "rows", "shards", "source_sha256", "ordered_expected_rows_sha256"):
+            answers = "counts" if args.require_tier == "taxi" else "ordered_expected_rows_sha256"
+            for key in ("fixture", "rows", "shards", "source_sha256", answers):
                 require(report["observations"][key] == other["observations"][key],
                         f"comparison differs in fixture {key}")
     except (OSError, ValueError) as error:

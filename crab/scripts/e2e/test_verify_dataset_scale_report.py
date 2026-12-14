@@ -1,4 +1,4 @@
-"""Regression coverage for mixed-traffic qualification."""
+"""Regression coverage for dataset qualification reports."""
 
 import importlib.util
 from pathlib import Path
@@ -67,6 +67,41 @@ class MixedTrafficTests(unittest.TestCase):
         del report["waves"]["warm"]
         with self.assertRaisesRegex(ValueError, "missing cold or warm mixed traffic"):
             VERIFY.verify_mixed(report)
+
+
+class TaxiTests(unittest.TestCase):
+    def setUp(self):
+        def sample(heads, ranges, size, reads, **extra):
+            return dict(duration_ns=1, metadata_requests=heads, body_requests=reads - heads,
+                        range_requests=ranges, object_response_bytes=size, source_heads=heads,
+                        source_ranges=ranges, source_bytes=size, dataset_reads=reads, **extra)
+
+        self.data = dict(
+            fixture="nyc-yellow-2016-2019", stored_source_bytes=6_135_700_517, shards=48,
+            rows=432_101_963, ingest_ns=1,
+            source_sha256="35d4194d49b94cc6a84eb0b006f5474753879c52649a38c3123863b3902009d3",
+            counts=[{"payment_type": k, "n": n}
+                    for k, n in enumerate([502827, 294424268, 134348174, 2130878, 695766, 50])],
+            build=sample(48, 144, 69_827_153, 288, commit="1" * 40),
+            reuse=sample(0, 0, 0, 96, commit="2" * 40),
+            cold=sample(1, 1, 1_151_941, 7, readers=1),
+            concurrent=sample(1, 1, 1_151_941, 7, readers=8),
+            warm=sample(0, 0, 0, 0, readers=1),
+        )
+
+    def test_verified_budget(self):
+        VERIFY.verify_taxi(self.data)
+
+    def test_rejects_extra_reads_and_incomplete_results(self):
+        for phase, field, value in [
+            ("warm", "dataset_reads", 1), ("reuse", "source_bytes", 1),
+            ("reuse", "commit", "1" * 40), ("concurrent", "readers", 7),
+            ("concurrent", "dataset_reads", 8), ("build", "source_ranges", 145),
+        ]:
+            with self.subTest(phase=phase, field=field):
+                altered = {**self.data, phase: {**self.data[phase], field: value}}
+                with self.assertRaises(ValueError):
+                    VERIFY.verify_taxi(altered)
 
 
 if __name__ == "__main__":

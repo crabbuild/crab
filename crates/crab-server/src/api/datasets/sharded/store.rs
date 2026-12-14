@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use crab_storage::StorageError;
 use serde::de::DeserializeOwned;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 use uuid::Uuid;
 
 use super::*;
@@ -20,7 +20,7 @@ struct CacheEntry {
     epoch: u32,
     placement: crab_remote_git::RepositoryIdentity,
     key: CacheKey,
-    body: Bytes,
+    body: Arc<OnceCell<Bytes>>,
 }
 
 #[derive(PartialEq)]
@@ -56,55 +56,73 @@ impl Cache {
             return Err(Error::Invalid);
         }
         let key = CacheKey::Derived(artifact.digest, artifact.bytes);
-        if let Some(body) = self.cached(repo, &key).await {
-            return Ok(body);
-        }
-        let path = object_path(repo, artifact);
-        let body = self
-            .store(repo)
-            .get_immutable_bounded(&path, artifact.bytes)
-            .await?;
-        if body.len() as u64 != artifact.bytes || blake3::hash(&body).as_bytes() != &artifact.digest
-        {
-            return Err(Error::Invalid);
-        }
-        self.retain(repo, key, body.clone()).await;
-        Ok(body)
+        self.load(repo, key, async {
+            let path = object_path(repo, artifact);
+            let body = self
+                .store(repo)
+                .get_immutable_bounded(&path, artifact.bytes)
+                .await?;
+            if body.len() as u64 != artifact.bytes
+                || blake3::hash(&body).as_bytes() != &artifact.digest
+            {
+                return Err(Error::Invalid);
+            }
+            Ok(body)
+        })
+        .await
     }
 
-    pub(super) async fn cached(&self, repo: &Repository, key: &CacheKey) -> Option<Bytes> {
+    pub(super) async fn load(
+        &self,
+        repo: &Repository,
+        key: CacheKey,
+        fetch: impl Future<Output = Result<Bytes, Error>>,
+    ) -> Result<Bytes, Error> {
         let mut entries = self.entries.lock().await;
-        let index = entries.iter().position(|entry| {
+        let body = if let Some(index) = entries.iter().position(|entry| {
             entry.repo == repo.id
                 && entry.epoch == repo.ownership_epoch
                 && entry.placement == repo.identity
-                && entry.key == *key
-        })?;
-        let entry = entries.remove(index)?;
-        let body = entry.body.clone();
-        entries.push_front(entry);
-        Some(body)
-    }
-
-    pub(super) async fn retain(&self, repo: &Repository, key: CacheKey, body: Bytes) {
-        let mut entries = self.entries.lock().await;
-        entries.push_front(CacheEntry {
-            repo: repo.id,
-            epoch: repo.ownership_epoch,
-            placement: repo.identity.clone(),
-            key,
-            body,
-        });
-        let mut total = 0u64;
-        let keep = entries
-            .iter()
-            .take(1024)
-            .take_while(|entry| {
-                total += entry.body.len() as u64;
-                total <= CACHE_BYTES
-            })
-            .count();
-        entries.truncate(keep);
+                && entry.key == key
+        }) {
+            let entry = entries.remove(index).ok_or(Error::Invalid)?;
+            let body = Arc::clone(&entry.body);
+            entries.push_front(entry);
+            body
+        } else {
+            let body = Arc::new(OnceCell::new());
+            entries.push_front(CacheEntry {
+                repo: repo.id,
+                epoch: repo.ownership_epoch,
+                placement: repo.identity.clone(),
+                key,
+                body: Arc::clone(&body),
+            });
+            // Charge the declared bytes before any I/O so concurrent misses
+            // cannot all fill the cache against the same available capacity.
+            let mut remaining = CACHE_BYTES;
+            let keep = entries
+                .iter()
+                .take(1024)
+                .take_while(|entry| {
+                    let bytes = match &entry.key {
+                        CacheKey::Derived(_, bytes) => *bytes,
+                        CacheKey::Lfs(_, _, range) => range.end - range.start,
+                    };
+                    if bytes > remaining {
+                        return false;
+                    }
+                    remaining -= bytes;
+                    true
+                })
+                .count();
+            entries.truncate(keep);
+            body
+        };
+        drop(entries);
+        // Only successful verified bodies are shared. If the reader fails or
+        // disconnects, a waiter can retry under its own authorization and deadline.
+        body.get_or_try_init(|| fetch).await.cloned()
     }
 
     pub(in crate::api::datasets) async fn json<T: DeserializeOwned>(
@@ -200,3 +218,7 @@ pub(in crate::api::datasets) async fn record(
         Err(error) => Err(error.into()),
     }
 }
+
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod tests;

@@ -150,41 +150,41 @@ impl Source {
         let cache = &context.server.dataset_indexes.sharded;
         let key = store::CacheKey::Lfs(oid, self.size, range.clone());
         let interactive = context.admission.is_some();
-        if interactive && let Some(bytes) = cache.cached(repo, &key).await {
-            return Ok(bytes);
-        }
-        if self.ranges.is_none() {
-            let metrics = context.server.metrics.datasets();
-            let source = if interactive {
-                &metrics.page
-            } else {
-                &metrics.prepare
-            };
-            let lfs =
-                crab_lfs::LfsObjectStore::new(source.observe(&repo.store), &repo.config.prefix);
-            let mut ranges = lfs
-                .verified_ranges(&oid, self.size)
-                .await
-                .map_err(Error::from)?;
-            // Only a background worker may perform a full hash to establish a missing
-            // proof. Interactive reads must never silently download the entire shard.
-            if ranges.is_none() && !interactive {
-                lfs.verify_size(&oid, self.size)
-                    .await
-                    .map_err(Error::from)?;
-                ranges = lfs
+        let fetch = async {
+            if self.ranges.is_none() {
+                let metrics = context.server.metrics.datasets();
+                let source = if interactive {
+                    &metrics.page
+                } else {
+                    &metrics.prepare
+                };
+                let lfs =
+                    crab_lfs::LfsObjectStore::new(source.observe(&repo.store), &repo.config.prefix);
+                let mut ranges = lfs
                     .verified_ranges(&oid, self.size)
                     .await
                     .map_err(Error::from)?;
+                // Only a background worker may perform a full hash to establish a missing
+                // proof. Interactive reads must never silently download the entire shard.
+                if ranges.is_none() && !interactive {
+                    lfs.verify_size(&oid, self.size)
+                        .await
+                        .map_err(Error::from)?;
+                    ranges = lfs
+                        .verified_ranges(&oid, self.size)
+                        .await
+                        .map_err(Error::from)?;
+                }
+                self.ranges = ranges;
             }
-            self.ranges = ranges;
-        }
-        let verified = self.ranges.as_ref().ok_or(Error::Invalid)?;
-        let bytes = verified.read(range).await.map_err(Error::from)?;
+            let verified = self.ranges.as_ref().ok_or(Error::Invalid)?;
+            verified.read(range).await.map_err(Error::from)
+        };
         if interactive {
-            cache.retain(repo, key, bytes.clone()).await;
+            Ok(cache.load(repo, key, fetch).await?)
+        } else {
+            Ok(fetch.await?)
         }
-        Ok(bytes)
     }
 }
 

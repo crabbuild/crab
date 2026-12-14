@@ -1340,8 +1340,13 @@ worker can hash the source once to establish one. A page never initiates that
 full read. A missing proof or changed object fails a cold read. Reverify the
 original LFS object before retrying. Ranges must match the proven version,
 size and requested length. The replica cache shares a 32 MiB budget across
-derived metadata, columnar blocks and verified LFS ranges. Access checks
-still run for cached responses.
+derived metadata, columnar blocks and verified LFS ranges. A replica reserves
+space for a pending read before starting it. Concurrent readers of the same
+cached artifact or exact LFS byte range share its verified result within one
+repository, ownership epoch and storage placement. A failed or cancelled
+fetch lets another waiter retry. Each request still checks access, including
+on a cache hit. Only the request performing the fetch reports the storage
+calls for that fetch.
 
 Native sharded browsing reads projected Parquet column ranges through verified
 chunk reads. Each page uses one pinned Git snapshot and checks current grants
@@ -1447,6 +1452,51 @@ ranges and passed through 16 worker claims. Its test process peaked at
 1.43 GiB RSS including fixture generation, the server and in-memory storage.
 Worker-only peak memory and throughput across independent objects still
 require separate qualification.
+
+#### Verify the original 48 monthly files
+
+The optional `taxi` tier exercises the private repository HTTP endpoints
+against a dedicated loopback RustFS process. Provide a local checkout with
+`inventory.json` and hydrated `data/yellow_tripdata_YYYY-MM.parquet` files
+for January 2016 through December 2019. The runner checks the ordered
+source hashes and streams each file to the isolated origin. The tier leaves
+the checkout and any deployed cluster untouched.
+
+Use the built server library test executable and a fresh report directory
+under the mounted workspace's `crabbuild-target` directory. Set
+`TAXI_DIR`, `SERVER_TEST_BINARY` and `REPORT_DIR` to the respective paths.
+
+```sh
+CARGO_TARGET_DIR="$REPORT_DIR" python3 -B crab/scripts/e2e/run_dataset_scale.py \
+  --tier taxi --taxi-dir "$TAXI_DIR" --binary "$SERVER_TEST_BINARY" \
+  --run-id taxi-a --report "$REPORT_DIR/taxi-a.json"
+python3 -B crab/scripts/verify-dataset-scale-report.py \
+  --require-tier taxi "$REPORT_DIR/taxi-a.json"
+```
+
+Use a new run ID and report name for each run. The verifier accepts
+`--compare` with a second report from the same build. It checks all six
+payment groups, the source byte budget, a cold and warm last-row lookup,
+and a cold wave of eight identical requests. It also requires zero source
+reads for a README-only revision, less than 1% derived storage and a
+sampled test-process peak RSS of at most 1 GiB. The runner samples the
+server test process and the RustFS process separately every 500 ms. The
+test process includes uploads and the HTTP client, so its measurements
+do not isolate a production worker.
+
+The 48-file local run covered 432,101,963 rows in 6,135,700,517 source
+bytes. With existing LFS receipts, preparing the payment index read
+69,827,153 source bytes in 144 ranges plus 48 source HEADs. It stored
+547,977 bytes in 147 derived objects. A single cold last-row lookup and
+eight simultaneous identical cold lookups each used seven dataset reads
+in total. The warm repeat used zero dataset reads. Other repository
+operations still reached the store.
+
+With the dataset cache evicted, the README-only revision used 99 derived
+reads and zero source reads. Each distinct shard needed a reuse record
+and verified metadata. The two checkpoint pages and root also needed
+verification on create conflicts. For 2,048 distinct unchanged shards
+packed 32 per page, budget 4,161 derived reads on this path before retries.
 
 ## Render repository content safely
 
