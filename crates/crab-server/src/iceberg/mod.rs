@@ -31,6 +31,8 @@ mod query;
 mod replay;
 #[cfg(feature = "iceberg-query")]
 mod scan_plan;
+#[cfg(feature = "iceberg-query")]
+pub(crate) mod scheduler;
 mod snapshot;
 pub(crate) mod tree;
 mod views;
@@ -99,30 +101,28 @@ pub(crate) struct State {
     previews: Arc<Semaphore>,
     #[cfg(feature = "iceberg-query")]
     queries: Arc<Semaphore>,
+    #[cfg(feature = "iceberg-query")]
+    pub(crate) fleet: Option<scheduler::Fleet>,
     pub(crate) table_reads: Arc<Semaphore>,
     pub(crate) table_writes: Arc<Semaphore>,
 }
 
-impl Default for State {
-    fn default() -> Self {
+impl State {
+    pub(crate) fn new(
+        root: &std::path::Path,
+        _capacity: &crate::server::capacity::CellCapacityReport,
+    ) -> Self {
         Self {
-            cache: None,
+            cache: Some(root.join("iceberg-manifests.sqlite")),
             turns: std::sync::Mutex::default(),
             requests: Arc::new(Semaphore::new(REQUEST_CAPACITY)),
             previews: Arc::new(Semaphore::new(4)),
             #[cfg(feature = "iceberg-query")]
-            queries: Arc::new(Semaphore::new(1)),
+            queries: Arc::new(Semaphore::new(_capacity.iceberg_slots())),
+            #[cfg(feature = "iceberg-query")]
+            fleet: None,
             table_reads: Arc::new(Semaphore::new(TABLE_READ_CAPACITY)),
             table_writes: Arc::new(Semaphore::new(TABLE_WRITE_CAPACITY)),
-        }
-    }
-}
-
-impl State {
-    pub(crate) fn new(root: &std::path::Path) -> Self {
-        Self {
-            cache: Some(root.join("iceberg-manifests.sqlite")),
-            ..Self::default()
         }
     }
 

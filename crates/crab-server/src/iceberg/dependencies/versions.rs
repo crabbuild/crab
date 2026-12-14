@@ -28,6 +28,8 @@ pub(in crate::iceberg) struct Provider {
     gets: AtomicUsize,
     heads: AtomicUsize,
     suspended: AtomicBool,
+    #[cfg(feature = "iceberg-query")]
+    pub(super) gate: Option<tokio::sync::Semaphore>,
 }
 
 impl Default for Provider {
@@ -38,11 +40,21 @@ impl Default for Provider {
             gets: AtomicUsize::new(0),
             heads: AtomicUsize::new(0),
             suspended: AtomicBool::new(false),
+            #[cfg(feature = "iceberg-query")]
+            gate: None,
         }
     }
 }
 
 impl Provider {
+    #[cfg(feature = "iceberg-query")]
+    pub(super) fn paused() -> Self {
+        Self {
+            gate: Some(tokio::sync::Semaphore::new(0)),
+            ..Default::default()
+        }
+    }
+
     pub(in crate::iceberg) fn tables(origin: Option<&Store>) -> Self {
         match origin {
             Some(store) => Self {
@@ -82,6 +94,10 @@ impl ObjectStore for Provider {
         }
         let counter = if opts.head { &self.heads } else { &self.gets };
         counter.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "iceberg-query")]
+        if let Some(gate) = &self.gate {
+            gate.acquire().await.unwrap().forget();
+        }
         let mut result = self.inner.get_opts(path, opts).await?;
         // In provider qualification the wrapper only counts requests.
         // Preserve the backend's own version, range metadata and payload.
@@ -233,4 +249,37 @@ async fn conflicting_range_generations_and_suspended_versions_never_prove_reuse(
     assert!(suspended.version().is_none());
     let wrong_size = Source::new(&store, path.clone(), 9);
     assert!(wrong_size.read(&store, path.as_ref(), 0..4).await.is_err());
+}
+
+#[cfg(feature = "iceberg-query")]
+#[tokio::test]
+async fn scan_index_reopens_without_downloading_an_unchanged_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("index");
+    let provider = Arc::new(Provider::default());
+    let store = Store::new(provider.clone()).with_target_identity([1; 32]);
+    let path = Path::from("data.avro");
+    let bytes = crate::iceberg::tests::preview::manifest_records(&[("part.parquet", 1, 0, 8)], 2);
+    let size = bytes.len() as u64;
+    let record = Record::File {
+        manifest: super::Manifest {
+            content: 0,
+            first_row: Some(0),
+            size,
+            spec_id: 0,
+            sequence: 1,
+        },
+        vectors: true,
+        preview: true,
+    };
+    store.put(&path, bytes.into()).await.unwrap();
+    for (requests, reuse) in [((1, 0), (0, 0)), ((0, 1), (1, size))] {
+        let cache = Index::open(Some(&file)).await;
+        let entries = indexed(&store, path.clone(), path.as_ref(), record, &cache)
+            .await
+            .unwrap();
+        assert!(entries.files.contains_key("part.parquet"));
+        assert_eq!(provider.take_requests(), requests);
+        assert_eq!(cache.reuse(), reuse);
+    }
 }

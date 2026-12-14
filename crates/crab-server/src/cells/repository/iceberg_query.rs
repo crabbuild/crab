@@ -1,24 +1,80 @@
-//! Bounded retry bindings and one active SQL attempt per repository.
+//! Bounded retry bindings and concurrent, independently fenced SQL attempts.
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{CLASS, Mutation, MutationResult, Transaction};
-use crate::cells::Result;
+use super::{CLASS, Mutation, MutationResult, Read, Transaction};
+use crate::{
+    auth::Identity,
+    cells::{Error, Result},
+};
 
 const RETRY_MS: i64 = 15 * 60_000;
 const LEASE_MS: i64 = 90_000;
 const CAPACITY: usize = 128;
+pub(crate) const MAX_ACTIVE: usize = 4;
+// Keep each encoded chunk below the 128 KiB Cell document ceiling.
+// Four 256 KiB base64 results and metadata fit one 2 MiB read reply.
+const CHUNK: usize = 96 * 1024;
+pub(crate) const MAX_PART: usize = 256 * 1024;
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Attempt {
     pub request: Uuid,
     pub lease: Uuid,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Job {
+    pub actor: Identity,
+    pub ownership: u32,
+    pub placement: u64,
+    pub request: String,
+    pub commit: String,
+    pub partitions: usize,
+    pub exchange: Option<String>,
+    pub fingerprint: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Part {
+    pub data: String,
+    pub bytes: usize,
+    pub metrics: String,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Payload {
+    Inline(Vec<String>),
+    Chunks(Vec<usize>),
+}
+
+#[derive(Serialize, Deserialize)]
+struct Receipt {
+    payload: Payload,
+    bytes: usize,
+    metrics: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Work {
+    job: Job,
+    slots: Vec<Option<Receipt>>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Action {
-    Claim { digest: String },
-    Bind { commit: String },
+    Claim {
+        digest: String,
+        commit: Option<String>,
+    },
+    Start(Job),
+    Complete {
+        slot: usize,
+        buckets: Vec<String>,
+        metrics: String,
+    },
+    Resume,
+    Seal,
     Release,
 }
 
@@ -31,13 +87,14 @@ pub(crate) struct Input {
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Outcome {
     Claimed(Option<String>),
+    Resumed(Job),
     Accepted,
     Conflict,
     Expired,
     Busy,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Binding {
     request: Uuid,
     digest: String,
@@ -47,15 +104,53 @@ struct Binding {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Ledger {
-    bindings: Vec<Binding>,
+    binding: Option<Binding>,
     active: Option<(Attempt, i64)>,
+    work: Option<Work>,
+    sealed: Option<Uuid>,
+}
+
+fn key(request: Uuid, slot: usize, bucket: usize, chunk: usize) -> String {
+    format!("iceberg-query/{request}/{slot}/{bucket}/{chunk}")
 }
 
 impl Ledger {
+    fn retained(&self, request: Uuid, now: i64) -> bool {
+        self.binding
+            .iter()
+            .any(|b| b.request == request && b.expires > now)
+    }
+
+    fn due(&self, now: i64) -> Option<Uuid> {
+        self.work.as_ref()?;
+        if let Some((attempt, until)) = self.active {
+            return (until <= now).then_some(attempt.request);
+        }
+        self.sealed.filter(|id| !self.retained(*id, now))
+    }
+
     fn apply(&mut self, now: i64, attempt: Attempt, action: Action) -> Outcome {
         let live = self.active.filter(|(_, until)| *until > now);
         let request = attempt.request;
-        if let Action::Claim { digest } = action {
+        if matches!(&action, Action::Resume) {
+            if self.due(now) != Some(request) {
+                return Outcome::Expired;
+            }
+            // Reclaim abandoned chunks even if no client requests this
+            // repository again. An expired ID must never start new reads.
+            if !self.retained(request, now) {
+                self.active = None;
+                self.sealed = None;
+                self.work = None;
+                return Outcome::Accepted;
+            }
+            let Some(work) = &self.work else {
+                return Outcome::Expired;
+            };
+            self.active = Some((attempt, now + LEASE_MS));
+            return Outcome::Resumed(work.job.clone());
+        }
+        if let Action::Claim { digest, commit } = action {
             // Time-bound IDs let us drop old bindings without letting a late
             // replay resolve the same branch again as a fresh request.
             let Some(timestamp) = request
@@ -72,47 +167,318 @@ impl Ledger {
             if live.is_some() {
                 return Outcome::Busy;
             }
-            self.bindings.retain(|b| b.expires > now);
-            let commit = if let Some(binding) = self.bindings.iter().find(|b| b.request == request)
-            {
-                if binding.digest != digest {
+            let commit = if let Some(binding) = self.binding.as_mut() {
+                if binding.request != request || binding.digest != digest {
                     return Outcome::Conflict;
+                }
+                // A retry may observe a moved or missing branch. The first
+                // successful resolution always wins, even after lease loss.
+                if binding.commit.is_none() {
+                    binding.commit = commit;
                 }
                 binding.commit.clone()
             } else {
-                if self.bindings.len() >= CAPACITY {
-                    return Outcome::Busy;
-                }
-                self.bindings.push(Binding {
+                self.binding = Some(Binding {
                     request,
                     digest,
-                    commit: None,
+                    commit: commit.clone(),
                     expires: issued + RETRY_MS,
                 });
-                None
+                commit
             };
+            let resume = self.due(now) == Some(request) || self.sealed == Some(request);
             self.active = Some((attempt, now + LEASE_MS));
+            self.sealed = None;
+            if resume && let Some(work) = &self.work {
+                return Outcome::Resumed(work.job.clone());
+            }
+            self.work = None;
             return Outcome::Claimed(commit);
         }
         if live.map(|(owner, _)| owner) != Some(attempt) {
             return Outcome::Expired;
         }
-        if let Action::Bind { commit } = action {
-            let Some(binding) = self.bindings.iter_mut().find(|b| b.request == request) else {
-                return Outcome::Expired;
-            };
-            if binding.commit.as_ref().is_some_and(|old| old != &commit) {
-                return Outcome::Conflict;
+        match action {
+            Action::Start(job)
+                if self.work.is_none()
+                    && (2..=4).contains(&job.partitions)
+                    && job.request.len() <= 24 * 1024
+                    && job.fingerprint.len() == 64
+                    && job.exchange.as_ref().is_none_or(|hash| hash.len() == 64)
+                    && self.binding.iter().any(|b| {
+                        b.request == request && b.commit.as_ref() == Some(&job.commit)
+                    }) =>
+            {
+                let count = job.partitions * if job.exchange.is_some() { 2 } else { 1 };
+                self.work = Some(Work {
+                    job,
+                    slots: (0..count).map(|_| None).collect(),
+                });
             }
-            binding.commit = Some(commit);
-        } else {
-            self.active = None;
+            Action::Seal
+                if self
+                    .work
+                    .as_ref()
+                    .is_some_and(|w| w.slots.iter().all(Option::is_some)) =>
+            {
+                // A recovered result stays available for the next authenticated
+                // retry. A new job may reclaim these bounded scratch slots.
+                self.sealed = Some(request);
+                self.active = None;
+            }
+            Action::Release => {
+                self.active = None;
+                self.work = None;
+            }
+            _ => return Outcome::Conflict,
         }
         Outcome::Accepted
+    }
+
+    fn complete(
+        &mut self,
+        cx: &Transaction<'_>,
+        attempt: Attempt,
+        slot: usize,
+        buckets: Vec<String>,
+        metrics: String,
+    ) -> Result<MutationResult<Outcome>> {
+        if !matches!(self.active,Some((owner,until)) if owner==attempt && until>cx.now_ms()) {
+            return Ok(MutationResult::Rejected(Outcome::Expired));
+        }
+        let Some(work) = self.work.as_mut() else {
+            return Ok(MutationResult::Rejected(Outcome::Conflict));
+        };
+        let n = work.job.partitions;
+        let width = if work.job.exchange.is_some() && slot < n {
+            n
+        } else {
+            1
+        };
+        if slot >= work.slots.len()
+            || metrics.len() > 4096
+            || buckets.len() != width
+            || buckets.iter().any(|b| {
+                b.len() < 4
+                    || !b.len().is_multiple_of(4)
+                    || !b.is_ascii()
+                    || b.len() > MAX_PART.div_ceil(3) * 4
+            })
+            || slot >= n && work.slots[..n].iter().any(Option::is_none)
+        {
+            return Ok(MutationResult::Rejected(Outcome::Conflict));
+        }
+        // First accepted result wins even on an ambiguous peer acknowledgement.
+        if work.slots[slot].is_some() {
+            return Ok(MutationResult::Success(Outcome::Accepted));
+        }
+        let mut bytes = 0;
+        for data in &buckets {
+            let size = data.len() / 4 * 3 - (data.len() - data.trim_end_matches('=').len()).min(2);
+            if size > MAX_PART {
+                return Ok(MutationResult::Rejected(Outcome::Conflict));
+            }
+            bytes += size;
+        }
+        // Bound inline payloads to 24 KiB across eight slots. Small Arrow
+        // results need no extra chunk documents on completion, read or release.
+        let payload = if buckets.iter().map(String::len).sum::<usize>() <= 3 * 1024 {
+            Payload::Inline(buckets)
+        } else {
+            let mut chunks = Vec::with_capacity(width);
+            for (bucket, data) in buckets.into_iter().enumerate() {
+                chunks.push(data.len().div_ceil(CHUNK));
+                for i in 0..data.len().div_ceil(CHUNK) {
+                    let range = i * CHUNK..((i + 1) * CHUNK).min(data.len());
+                    cx.put_document(
+                        &key(attempt.request, slot, bucket, i),
+                        &data[range].to_owned(),
+                    )?;
+                }
+            }
+            Payload::Chunks(chunks)
+        };
+        work.slots[slot] = Some(Receipt {
+            payload,
+            metrics,
+            bytes,
+        });
+        cx.put_document(&live(attempt.request), self)?;
+        Ok(MutationResult::Success(Outcome::Accepted))
+    }
+
+    fn clear_chunks(&self, cx: &Transaction<'_>) -> Result<()> {
+        let Some(work) = &self.work else {
+            return Ok(());
+        };
+        let request = self.binding.as_ref().ok_or(Error::Unavailable)?.request;
+        for (i, slot) in work.slots.iter().enumerate() {
+            if let Some(Receipt {
+                payload: Payload::Chunks(counts),
+                ..
+            }) = slot
+            {
+                for (b, count) in counts.iter().enumerate() {
+                    for c in 0..*count {
+                        cx.delete_document(&key(request, i, b, c))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn available(&self, now: i64) -> bool {
+        self.active.is_none_or(|(a, until)| {
+            until <= now && (self.work.is_none() || !self.retained(a.request, now))
+        })
+    }
+}
+
+// Only admission needs the repository-wide retry window. Task reads and
+// checkpoints address one live attempt, regardless of the number of old pins.
+const BINDINGS: &str = "iceberg-query/bindings";
+const LIVE: &str = "iceberg-query/live/";
+
+fn live(request: Uuid) -> String {
+    format!("{LIVE}{request}")
+}
+
+pub(crate) fn due(cx: &Transaction<'_>) -> Result<Option<Uuid>> {
+    let now = cx.now_ms();
+    Ok(cx
+        .documents_after::<Ledger>(LIVE, None, MAX_ACTIVE)?
+        .into_iter()
+        .find_map(|(_, ledger)| ledger.due(now)))
+}
+
+pub(crate) struct Inspect;
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Select {
+    Task(usize),
+    Stage(usize),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Stage {
+    pub job: Job,
+    pub parts: Vec<Option<Part>>,
+}
+
+impl Read for Inspect {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 523;
+    type Input = (Attempt, Select);
+    type Output = Option<Stage>;
+
+    fn execute(cx: &mut Transaction<'_>, (attempt, select): Self::Input) -> Result<Self::Output> {
+        let Some(work) = cx
+            .document::<Ledger>(&live(attempt.request))?
+            .filter(|l| matches!(l.active,Some((a,until)) if a==attempt && until>cx.now_ms()))
+            .and_then(|l| l.work)
+        else {
+            return Ok(None);
+        };
+        let n = work.job.partitions;
+        let (stage, bucket) = match select {
+            Select::Task(slot) if slot < n => {
+                return Ok(Some(Stage {
+                    job: work.job,
+                    parts: Vec::new(),
+                }));
+            }
+            Select::Task(slot) if slot < work.slots.len() => (0, slot - n),
+            Select::Stage(s) if s < work.slots.len() / n => (s, 0),
+            _ => return Ok(None),
+        };
+        // The coordinator owns bucket zero. Return it with the map barrier,
+        // just as peers get their own bucket with the task description.
+        let mut parts = Vec::with_capacity(n);
+        for (i, receipt) in work.slots.into_iter().enumerate().skip(stage * n).take(n) {
+            let Some(receipt) = receipt else {
+                parts.push(None);
+                continue;
+            };
+            let mut data = String::new();
+            match receipt.payload {
+                Payload::Inline(values) => {
+                    data = values.into_iter().nth(bucket).ok_or(Error::Unavailable)?
+                }
+                Payload::Chunks(counts) => {
+                    for c in 0..*counts.get(bucket).ok_or(Error::Unavailable)? {
+                        data.push_str(
+                            &cx.document::<String>(&key(attempt.request, i, bucket, c))?
+                                .ok_or(Error::Unavailable)?,
+                        );
+                    }
+                }
+            }
+            parts.push(Some(Part {
+                data,
+                bytes: receipt.bytes,
+                metrics: receipt.metrics,
+            }));
+        }
+        Ok(Some(Stage {
+            job: work.job,
+            parts,
+        }))
     }
 }
 
 pub(crate) struct Change;
+
+fn claim(
+    cx: &Transaction<'_>,
+    attempt: Attempt,
+    action: Action,
+) -> Result<MutationResult<Outcome>> {
+    let now = cx.now_ms();
+    let request = attempt.request;
+    let mut bindings = cx.document::<Vec<Binding>>(BINDINGS)?.unwrap_or_default();
+    bindings.retain(|b| b.expires > now);
+    let previous = bindings.iter().position(|b| b.request == request);
+    if previous.is_none() && bindings.len() >= CAPACITY {
+        return Ok(MutationResult::Rejected(Outcome::Busy));
+    }
+
+    let mut active = cx.documents_after::<Ledger>(LIVE, None, MAX_ACTIVE)?;
+    let id = live(request);
+    let mut ledger = if let Some(i) = active.iter().position(|(key, _)| *key == id) {
+        active.swap_remove(i).1
+    } else {
+        Ledger {
+            binding: previous.map(|i| bindings[i].clone()),
+            ..Ledger::default()
+        }
+    };
+    let outcome = ledger.apply(now, attempt, action);
+    if !matches!(outcome, Outcome::Claimed(_) | Outcome::Resumed(_)) {
+        return Ok(MutationResult::Rejected(outcome));
+    }
+    if active.len() == MAX_ACTIVE {
+        let Some((old, stale)) = active
+            .iter()
+            .filter(|(_, l)| l.available(now))
+            .min_by_key(|(_, l)| l.work.is_some())
+        else {
+            return Ok(MutationResult::Rejected(Outcome::Busy));
+        };
+        stale.clear_chunks(cx)?;
+        cx.delete_document(old)?;
+    }
+    let binding = ledger.binding.as_ref().ok_or(Error::Unavailable)?;
+    if previous.is_none_or(|i| bindings[i] != *binding) {
+        if let Some(i) = previous {
+            bindings.swap_remove(i);
+        }
+        bindings.push(binding.clone());
+        cx.put_document(BINDINGS, &bindings)?;
+    }
+    cx.put_document(&id, &ledger)?;
+    Ok(MutationResult::Success(outcome))
+}
 
 impl Mutation for Change {
     const CLASS: &'static str = CLASS;
@@ -121,23 +487,122 @@ impl Mutation for Change {
     type Output = Outcome;
 
     fn execute(cx: &mut Transaction<'_>, input: Input) -> Result<MutationResult<Outcome>> {
-        // A new placement must still see old request IDs. The request digest
-        // covers ownership and placement so moving a repository fences replays.
-        const KEY: &str = "iceberg-query";
-        let mut ledger: Ledger = cx.document(KEY)?.unwrap_or_default();
-        let outcome = ledger.apply(cx.now_ms(), input.attempt, input.action);
-        if matches!(outcome, Outcome::Claimed(_) | Outcome::Accepted) {
-            cx.put_document(KEY, &ledger)?;
-            Ok(MutationResult::Success(outcome))
-        } else {
-            Ok(MutationResult::Rejected(outcome))
+        let Input { attempt, action } = input;
+        if matches!(action, Action::Claim { .. }) {
+            return claim(cx, attempt, action);
         }
+        let id = live(attempt.request);
+        let Some(mut ledger) = cx.document::<Ledger>(&id)? else {
+            return Ok(MutationResult::Rejected(Outcome::Expired));
+        };
+        let now = cx.now_ms();
+        // Stage cleanup while the slot addresses still exist. Transaction::apply
+        // rolls these deletes back if the lease or recovery fence rejects it.
+        let cleanup = matches!(action, Action::Release)
+            || matches!(action, Action::Resume) && !ledger.retained(attempt.request, now);
+        if cleanup {
+            ledger.clear_chunks(cx)?;
+        }
+        if let Action::Complete {
+            slot,
+            buckets,
+            metrics,
+        } = action
+        {
+            return ledger.complete(cx, attempt, slot, buckets, metrics);
+        }
+        let outcome = ledger.apply(now, attempt, action);
+        if !matches!(outcome, Outcome::Resumed(_) | Outcome::Accepted) {
+            return Ok(MutationResult::Rejected(outcome));
+        }
+        if cleanup {
+            cx.delete_document(&id)?;
+        } else {
+            cx.put_document(&id, &ledger)?;
+        }
+        Ok(MutationResult::Success(outcome))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_fences_the_previous_owner_and_expires_sealed_outputs() {
+        let original = Attempt {
+            request: Uuid::now_v7(),
+            lease: Uuid::now_v7(),
+        };
+        let now = (original.request.as_u128() >> 80) as i64;
+        let successor = Attempt {
+            lease: Uuid::now_v7(),
+            ..original
+        };
+        let job = Job {
+            actor: Identity {
+                issuer: "test".into(),
+                subject: "actor".into(),
+                name: "Actor".into(),
+            },
+            ownership: 1,
+            placement: 1,
+            request: "{}".into(),
+            commit: "a".into(),
+            partitions: 2,
+            exchange: None,
+            fingerprint: "0".repeat(64),
+        };
+        let mut ledger = Ledger::default();
+        let claim = Action::Claim {
+            digest: "digest".into(),
+            commit: Some(job.commit.clone()),
+        };
+        assert_eq!(
+            ledger.apply(now, original, claim),
+            Outcome::Claimed(Some(job.commit.clone()))
+        );
+        assert_eq!(
+            ledger.apply(now, original, Action::Start(job.clone())),
+            Outcome::Accepted
+        );
+        assert_eq!(
+            ledger.apply(now, successor, Action::Resume),
+            Outcome::Expired
+        );
+        let later = now + LEASE_MS;
+        assert_eq!(
+            ledger.apply(later, successor, Action::Resume),
+            Outcome::Resumed(job)
+        );
+        assert_eq!(
+            ledger.apply(later, original, Action::Release),
+            Outcome::Expired
+        );
+        assert_eq!(
+            ledger.apply(later, successor, Action::Seal),
+            Outcome::Conflict
+        );
+        for slot in &mut ledger.work.as_mut().unwrap().slots {
+            *slot = Some(Receipt {
+                payload: Payload::Chunks(vec![1]),
+                bytes: 1,
+                metrics: String::new(),
+            });
+        }
+        assert_eq!(
+            ledger.apply(later, successor, Action::Seal),
+            Outcome::Accepted
+        );
+        assert_eq!(ledger.due(later), None);
+        let end = now + RETRY_MS;
+        assert_eq!(ledger.due(end), Some(original.request));
+        assert_eq!(
+            ledger.apply(end, original, Action::Resume),
+            Outcome::Accepted
+        );
+        assert!(ledger.work.is_none());
+    }
 
     #[test]
     fn takeover_preserves_commit_and_fences_displaced_attempts() {
@@ -151,38 +616,46 @@ mod tests {
         };
         let now = (first.request.as_u128() >> 80) as i64;
         let mut state = Ledger::default();
-        let claim = || Action::Claim {
+        let claim = |commit: &str| Action::Claim {
             digest: "same".into(),
+            commit: Some(commit.into()),
         };
-        assert_eq!(state.apply(now, first, claim()), Outcome::Claimed(None));
         assert_eq!(
-            state.apply(now, first, Action::Bind { commit: "a".into() }),
-            Outcome::Accepted
+            state.apply(now, first, claim("a")),
+            Outcome::Claimed(Some("a".into()))
         );
-        assert_eq!(state.apply(now, next, claim()), Outcome::Busy);
+        assert_eq!(state.apply(now, next, claim("b")), Outcome::Busy);
         let later = now + LEASE_MS;
         assert_eq!(
-            state.apply(later, next, claim()),
+            state.apply(later, next, claim("b")),
             Outcome::Claimed(Some("a".into()))
         );
         assert_eq!(state.apply(later, first, Action::Release), Outcome::Expired);
-        assert_eq!(
-            state.apply(later, next, Action::Bind { commit: "b".into() }),
-            Outcome::Conflict
-        );
         assert_eq!(state.apply(later, next, Action::Release), Outcome::Accepted);
         assert_eq!(
             state.apply(
                 later,
                 first,
                 Action::Claim {
-                    digest: "changed".into()
+                    digest: "changed".into(),
+                    commit: None
                 }
             ),
             Outcome::Conflict
         );
         assert_eq!(
-            state.apply(now + RETRY_MS, first, claim()),
+            state.apply(
+                later,
+                first,
+                Action::Claim {
+                    digest: "same".into(),
+                    commit: None
+                }
+            ),
+            Outcome::Claimed(Some("a".into()))
+        );
+        assert_eq!(
+            state.apply(now + RETRY_MS, first, claim("a")),
             Outcome::Expired
         );
     }

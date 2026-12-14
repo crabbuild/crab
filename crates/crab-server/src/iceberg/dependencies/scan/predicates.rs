@@ -54,6 +54,14 @@ pub(super) struct Filter {
 }
 
 impl Filter {
+    pub(super) fn range(id: i32, lower: i64, upper: i64) -> [Self; 2] {
+        [(Comparison::Ge, lower), (Comparison::Le, upper)].map(|(op, value)| Self {
+            id,
+            kind: Kind::Long,
+            test: Predicate::Compare(op, Literal::Integer(value)),
+        })
+    }
+
     pub(super) fn bind(id: i32, typ: &Value, test: &Predicate) -> Option<Self> {
         let kind = match typ.as_str()? {
             "int" => Kind::Int,

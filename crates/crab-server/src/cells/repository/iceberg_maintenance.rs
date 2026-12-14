@@ -126,10 +126,10 @@ impl Read for Status {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 520;
     type Input = Scope;
-    type Output = IcebergMaintenanceView;
+    type Output = (IcebergMaintenanceView, Option<Uuid>);
 
     fn execute(cx: &mut Transaction<'_>, scope: Scope) -> Result<Self::Output> {
-        Ok(scope.state(cx)?.view())
+        Ok((scope.state(cx)?.view(), super::iceberg_query::due(cx)?))
     }
 }
 

@@ -3,7 +3,7 @@ mod predicates;
 use predicates::Filter;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     ops::Range,
     sync::{
         Arc,
@@ -14,8 +14,9 @@ use std::{
 use bytes::Bytes;
 use crab_metadata::iceberg_avro::ParseResult;
 use crab_storage::{Store, StoreLayout};
+use futures_util::{StreamExt, stream::FuturesOrdered};
 use parquet::file::metadata::ParquetMetaDataReader;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -25,7 +26,9 @@ use super::{
         preview::{MAX_ROWS, unsupported},
         scan_plan::{MAX_SCAN_ROWS, MAX_TRANSFER, ScanPlan},
     },
-    CatalogError, TableMetadata, check_snapshot, deletes, key, lineage, physical, scan_manifests,
+    CatalogError, TableMetadata, check_snapshot, deletes, key, lineage,
+    manifest_cache::Index,
+    physical, scan_manifests,
     source::Source,
     tree,
 };
@@ -38,13 +41,16 @@ const MAX_ENTRIES: usize = 1024;
 pub(super) struct Budget {
     bytes: AtomicU64,
     requests: AtomicU64,
+    partitions: AtomicU64,
 }
 
 impl Budget {
     pub(super) fn charge(&self, len: u64) -> Result<(), CatalogError> {
-        if self.requests.fetch_add(1, Ordering::Relaxed) >= MAX_REQUESTS
-            || len > MAX_READ
-            || self.bytes.fetch_add(len, Ordering::Relaxed) > MAX_READ - len
+        let partitions = self.partitions.load(Ordering::Relaxed).max(1);
+        let limit = MAX_READ / partitions;
+        if self.requests.fetch_add(1, Ordering::Relaxed) >= MAX_REQUESTS / partitions
+            || len > limit
+            || self.bytes.fetch_add(len, Ordering::Relaxed) > limit - len
         {
             return Err(unsupported("Query exceeds the data and delete read budget"));
         }
@@ -52,11 +58,22 @@ impl Budget {
     }
 }
 
-#[derive(Default, Serialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub(in crate::iceberg) struct Metrics {
     manifests: usize,
     selected_manifests: usize,
     manifest_bytes: u64,
+    manifest_version_hits: u64,
+    prefetched_groups: usize,
+    peak_window_bytes: usize,
+    runtime_filter: bool,
+    remote_groups: usize,
+    remote_tasks: usize,
+    pub(in crate::iceberg) remote_reducers: usize,
+    reused_tasks: usize,
+    exchange_bytes: usize,
+    remote_bytes: usize,
+    task_replays: usize,
     files: usize,
     selected_files: usize,
     groups: usize,
@@ -67,10 +84,48 @@ pub(in crate::iceberg) struct Metrics {
     reads: u64,
 }
 
+impl Metrics {
+    pub(in crate::iceberg) fn include(
+        &mut self,
+        part: Self,
+        remote: bool,
+        replayed: bool,
+        reused: bool,
+        bytes: usize,
+        exchange: bool,
+    ) {
+        self.files += part.files;
+        self.manifests += part.manifests;
+        self.selected_manifests += part.selected_manifests;
+        self.manifest_bytes += part.manifest_bytes;
+        self.manifest_version_hits += part.manifest_version_hits;
+        self.prefetched_groups += part.prefetched_groups;
+        self.peak_window_bytes = self.peak_window_bytes.max(part.peak_window_bytes);
+        self.peak_group_bytes = self.peak_group_bytes.max(part.peak_group_bytes);
+        self.selected_files += part.selected_files;
+        self.groups += part.groups;
+        self.selected_groups += part.selected_groups;
+        self.selected_rows += part.selected_rows;
+        self.read_bytes += part.read_bytes;
+        self.reads += part.reads;
+        self.remote_tasks += usize::from(remote);
+        self.reused_tasks += usize::from(reused);
+        self.task_replays += usize::from(replayed);
+        if remote {
+            self.remote_groups += part.selected_groups;
+            self.remote_bytes += bytes;
+        }
+        if exchange {
+            self.exchange_bytes += bytes;
+        }
+    }
+}
+
 #[derive(Default)]
 struct Projection {
     ids: BTreeSet<i32>,
     filters: Vec<Filter>,
+    join_field: Option<i32>,
 }
 
 impl Projection {
@@ -83,6 +138,14 @@ impl Projection {
                 .and_then(|n| i32::try_from(n).ok())
                 .ok_or_else(invalid)?;
             projection.ids.insert(id);
+            if plan
+                .join_key
+                .as_deref()
+                .is_some_and(|key| field["name"] == key)
+                && matches!(field["type"].as_str(), Some("int" | "long"))
+            {
+                projection.join_field = Some(id);
+            }
             for (name, test) in &plan.filters {
                 if field["name"] == name.as_str()
                     && let Some(filter) = Filter::bind(id, &field["type"], test)
@@ -186,6 +249,7 @@ struct Open {
 struct Cursor {
     index: usize,
     open: Option<Open>,
+    ready: VecDeque<Vec<u8>>,
     rows: u64,
     expanded: u64,
 }
@@ -198,6 +262,8 @@ pub(in crate::iceberg) struct Scan {
     max_rows: u64,
     cursors: [Cursor; 2],
     transferred: usize,
+    partitions: usize,
+    prefetch: bool,
     metrics: Metrics,
 }
 
@@ -208,7 +274,9 @@ pub(in crate::iceberg) async fn plan_scan(
     snapshot: &Snapshot,
     schema: &Value,
     plan: &ScanPlan,
+    cache: Option<&std::path::Path>,
 ) -> Result<Scan, CatalogError> {
+    let cache = Index::open(cache).await;
     let mut metrics = Metrics::default();
     let root = tree::table_location(repository, metadata.table_uuid);
     let projection = Arc::new(Projection::new(schema, plan)?);
@@ -218,21 +286,31 @@ pub(in crate::iceberg) async fn plan_scan(
         &root,
         metadata,
         snapshot,
-        MAX_ENTRIES,
+        (MAX_ENTRIES, &cache),
         |list, size| {
             metrics.manifests = list.manifests.len();
-            // A deletion vector must resolve its target in check_snapshot.
-            // Keep the complete graph until that proof is available independently.
-            if list.manifests.values().all(|m| m.content == 0) {
-                list.manifests.retain(|path, m| {
-                    list.summaries.get(path).is_none_or(|fields| {
-                        projection
-                            .filters
-                            .iter()
-                            .all(|f| f.manifest(&metadata.partition_specs, m.spec_id, fields))
-                    })
-                });
-            }
+            let possible = |path: &String, spec| {
+                list.summaries.get(path).is_none_or(|fields| {
+                    projection
+                        .filters
+                        .iter()
+                        .all(|f| f.manifest(&metadata.partition_specs, spec, fields))
+                })
+            };
+            // An unpartitioned equality delete has no identity summary and
+            // stays global. Every surviving v3 delete manifest can name a
+            // vector target anywhere in its own spec, even in a mixed file.
+            let targets: BTreeSet<_> = list
+                .manifests
+                .iter()
+                .filter(|(path, m)| {
+                    metadata.format_version == 3 && m.content == 1 && possible(path, m.spec_id)
+                })
+                .map(|(_, m)| m.spec_id)
+                .collect();
+            list.manifests.retain(|path, m| {
+                (m.content == 0 && targets.contains(&m.spec_id)) || possible(path, m.spec_id)
+            });
             metrics.selected_manifests = list.manifests.len();
             metrics.manifest_bytes = list
                 .manifests
@@ -241,6 +319,9 @@ pub(in crate::iceberg) async fn plan_scan(
         },
     )
     .await?;
+    let (hits, avoided) = cache.reuse();
+    metrics.manifest_version_hits = hits;
+    metrics.manifest_bytes -= avoided;
     // Keep the two-input bound used to prove decimal SUM cannot wrap.
     let max_rows = if plan.join {
         u64::from(MAX_ROWS)
@@ -302,12 +383,74 @@ pub(in crate::iceberg) async fn plan_scan(
         projection,
         budget,
         max_rows,
+        prefetch: plan.prefetch,
         metrics,
         ..Default::default()
     })
 }
 
+// Parallel reads are reassembled in projection order. A cursor queues at
+// most four groups and two MiB of group data, or one larger demand group.
+const WINDOW: usize = 2 << 20;
+const PARALLEL: usize = 4;
+
 impl Scan {
+    pub(in crate::iceberg) fn restrict(
+        &mut self,
+        lower: i64,
+        upper: i64,
+    ) -> Result<(), CatalogError> {
+        // An empty table has no snapshot, hence no bound join field.
+        if self.files.is_empty() {
+            return Ok(());
+        }
+        let projection =
+            Arc::get_mut(&mut self.projection).ok_or_else(|| unsupported("Scan already active"))?;
+        let id = projection
+            .join_field
+            .ok_or_else(|| unsupported("Invalid join key"))?;
+        if lower > upper || self.metrics.runtime_filter || self.metrics.groups != 0 {
+            return Err(unsupported("Invalid join bounds"));
+        }
+        self.metrics.runtime_filter = true;
+        projection.filters.extend(Filter::range(id, lower, upper));
+        Ok(())
+    }
+
+    pub(in crate::iceberg) fn files(&self) -> usize {
+        self.files.len()
+    }
+
+    pub(in crate::iceberg) fn fingerprint(&self, hash: &mut blake3::Hasher) {
+        hash.update(&(self.files.len() as u64).to_le_bytes());
+        for file in &self.files {
+            hash.update(&(file.path.len() as u64).to_le_bytes());
+            hash.update(file.path.as_bytes());
+            hash.update(&file.source.size.to_le_bytes());
+            hash.update(&file.rows.to_le_bytes());
+            hash.update(&(file.deleted.len() as u64).to_le_bytes());
+            for pos in &file.deleted {
+                hash.update(&pos.to_le_bytes());
+            }
+        }
+    }
+
+    // Delete validation precedes the split. File order comes from the mask
+    // BTreeMap, so a new owner can derive identical disjoint assignments.
+    pub(in crate::iceberg) fn partition(&mut self, index: usize, count: usize) {
+        self.files = std::mem::take(&mut self.files)
+            .into_iter()
+            .skip(index)
+            .step_by(count)
+            .collect();
+        self.partitions = count;
+        self.budget
+            .partitions
+            .store(count as u64, Ordering::Relaxed);
+        self.max_rows /= count as u64;
+        self.metrics.files = self.files.len();
+    }
+
     pub(in crate::iceberg) fn metrics(mut self) -> Metrics {
         self.metrics.read_bytes = self.budget.bytes.load(Ordering::Relaxed);
         self.metrics.reads = self.budget.requests.load(Ordering::Relaxed);
@@ -321,10 +464,14 @@ impl Scan {
         store: &Store,
         cursor: usize,
     ) -> Result<Vec<u8>, CatalogError> {
+        let partitions = self.partitions.max(1);
         let cursor = self
             .cursors
             .get_mut(cursor)
             .ok_or_else(|| unsupported("Invalid scan cursor"))?;
+        if let Some(group) = cursor.ready.pop_front() {
+            return Ok(group);
+        }
         while let Some(file) = self.files.get(cursor.index) {
             if cursor.open.is_none() {
                 let (footer, offset, tail) =
@@ -348,65 +495,171 @@ impl Scan {
             let Some(open) = &mut cursor.open else {
                 return Err(unsupported("Missing scan state"));
             };
-            let Some(group) = open.groups.next() else {
+            if open.groups.len() == 0 {
                 cursor.index += 1;
                 cursor.open = None;
                 continue;
-            };
-            let count = group.rows.end - group.rows.start;
-            cursor.rows = cursor.rows.saturating_add(count);
-            cursor.expanded = cursor.expanded.saturating_add(group.expanded);
-            if cursor.rows > self.max_rows || cursor.expanded > 64 << 20 {
-                return Err(unsupported(
-                    "Query exceeds the selected row or expanded column budget",
-                ));
             }
-            // Send the footer once per opened file. Each following group reuses
-            // the same parsed metadata but owns only its projected chunks.
-            let mut bytes = Vec::new();
-            if open.footer.is_empty() {
-                bytes.extend_from_slice(&0u64.to_le_bytes());
-            } else {
-                bytes.extend_from_slice(&file.source.size.to_le_bytes());
-                bytes.extend_from_slice(&(open.footer.len() as u32).to_le_bytes());
-                bytes.extend_from_slice(&std::mem::take(&mut open.footer));
-            }
-            bytes.extend_from_slice(&group.index.to_le_bytes());
-            // Ordinals are physical positions in the original file, including
-            // groups that pruning skipped. The decoder sees one group at a time.
-            let start = file.deleted.partition_point(|i| *i < group.rows.start);
-            let end = file.deleted.partition_point(|i| *i < group.rows.end);
-            bytes.extend_from_slice(&((end - start) as u32).to_le_bytes());
-            for pos in &file.deleted[start..end] {
-                bytes.extend_from_slice(&((*pos - group.rows.start) as u32).to_le_bytes());
-            }
-            let limit = || unsupported("Query exceeds worker input budget");
-            for range in group.columns {
-                let start = range.start;
-                let len = usize::try_from(range.end - start).map_err(|_| limit())?;
-                if len > MAX_TRANSFER || self.transferred + bytes.len() + len + 12 > MAX_TRANSFER {
+            let mut window = Vec::new();
+            let mut size = 0;
+            while let Some(group) = open.groups.as_slice().first() {
+                let start = file.deleted.partition_point(|i| *i < group.rows.start);
+                let end = file.deleted.partition_point(|i| *i < group.rows.end);
+                let header = if open.footer.is_empty() {
+                    16
+                } else {
+                    20 + open.footer.len()
+                };
+                let limit = || unsupported("Query exceeds worker input budget");
+                let length = group
+                    .columns
+                    .iter()
+                    .try_fold(header + (end - start) * 4, |n, r| {
+                        n.checked_add(12)?
+                            .checked_add(usize::try_from(r.end - r.start).ok()?)
+                    })
+                    .ok_or_else(limit)?;
+                if !window.is_empty()
+                    && (!self.prefetch
+                        || window.len() == PARALLEL
+                        || length > WINDOW.saturating_sub(size))
+                {
+                    break;
+                }
+                if length > MAX_TRANSFER
+                    || self.transferred + length + 4 > MAX_TRANSFER / partitions
+                {
                     return Err(limit());
                 }
-                let tail_start = file.source.size - open.tail.len() as u64;
-                let chunk = if start >= tail_start {
-                    open.tail
-                        .slice((start - tail_start) as usize..(range.end - tail_start) as usize)
+                let group = open.groups.next().ok_or_else(limit)?;
+                self.transferred += length + 4;
+                size += length;
+                let count = group.rows.end - group.rows.start;
+                cursor.rows = cursor.rows.saturating_add(count);
+                cursor.expanded = cursor.expanded.saturating_add(group.expanded);
+                if cursor.rows > self.max_rows || cursor.expanded > (64 << 20) / partitions as u64 {
+                    return Err(unsupported(
+                        "Query exceeds the selected row or expanded column budget",
+                    ));
+                }
+                self.metrics.selected_groups += 1;
+                self.metrics.selected_rows += count;
+                self.metrics.peak_group_bytes = self.metrics.peak_group_bytes.max(length);
+                window.push((group, start..end, std::mem::take(&mut open.footer), length));
+            }
+            self.metrics.prefetched_groups += window.len() - 1;
+            self.metrics.peak_window_bytes = self.metrics.peak_window_bytes.max(size);
+            let tail = &open.tail;
+            // One bounded queue for both cross-group and cross-column reads.
+            // Futures live inside the request so cancellation drops all I/O.
+            let mut pending = FuturesOrdered::new();
+            let mut chunks = Vec::new();
+            for (group, ..) in &window {
+                for range in group.columns.iter().cloned() {
+                    pending.push_back(async move {
+                        let base = file.source.size - tail.len() as u64;
+                        if range.start >= base {
+                            Ok(tail
+                                .slice((range.start - base) as usize..(range.end - base) as usize))
+                        } else {
+                            file.source.read(store, &file.path, range).await
+                        }
+                    });
+                    if pending.len() == PARALLEL
+                        && let Some(chunk) = pending.next().await
+                    {
+                        chunks.push(chunk?);
+                    }
+                }
+            }
+            while let Some(chunk) = pending.next().await {
+                chunks.push(chunk?);
+            }
+            let mut chunks = chunks.into_iter();
+            for (group, deleted, footer, length) in window {
+                let mut bytes = Vec::with_capacity(length);
+                if footer.is_empty() {
+                    bytes.extend_from_slice(&0u64.to_le_bytes());
                 } else {
-                    file.source.read(store, &file.path, range).await?
-                };
-                bytes.extend_from_slice(&start.to_le_bytes());
-                bytes.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
-                bytes.extend_from_slice(&chunk);
+                    bytes.extend_from_slice(&file.source.size.to_le_bytes());
+                    bytes.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+                    bytes.extend_from_slice(&footer);
+                }
+                bytes.extend_from_slice(&group.index.to_le_bytes());
+                bytes.extend_from_slice(&(deleted.len() as u32).to_le_bytes());
+                // Positions in the source file include any skipped groups.
+                for pos in &file.deleted[deleted] {
+                    bytes.extend_from_slice(&((*pos - group.rows.start) as u32).to_le_bytes());
+                }
+                for range in group.columns {
+                    let chunk = chunks
+                        .next()
+                        .ok_or_else(|| unsupported("Missing column range"))?;
+                    bytes.extend_from_slice(&range.start.to_le_bytes());
+                    bytes.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+                    bytes.extend_from_slice(&chunk);
+                }
+                cursor.ready.push_back(bytes);
             }
-            self.transferred += bytes.len() + 4;
-            if self.transferred > MAX_TRANSFER {
-                return Err(limit());
-            }
-            self.metrics.selected_groups += 1;
-            self.metrics.selected_rows += count;
-            self.metrics.peak_group_bytes = self.metrics.peak_group_bytes.max(bytes.len());
-            return Ok(bytes);
+            return cursor
+                .ready
+                .pop_front()
+                .ok_or_else(|| unsupported("Empty scan window"));
         }
         Ok(Vec::new())
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn prefetch_overlaps_four_ranges_and_delivers_in_order() {
+    use super::versions::Provider;
+    let provider = Arc::new(Provider::paused());
+    let store = Store::new(provider.clone());
+    let path = object_store::path::Path::from("tables/t/data/part.parquet");
+    store
+        .put(&path, Bytes::from_static(b"abcde"))
+        .await
+        .unwrap();
+    let file = File {
+        path: path.to_string(),
+        source: Arc::new(Source::new(&store, path, 5)),
+        rows: 5,
+        deleted: Vec::new(),
+    };
+    let mut scan = Scan {
+        files: vec![file],
+        prefetch: true,
+        max_rows: 5,
+        ..Default::default()
+    };
+    scan.cursors[0].open = Some(Open {
+        groups: (0..5u64)
+            .map(|i| Group {
+                index: i as u32,
+                rows: i..i + 1,
+                columns: std::iter::once(i..i + 1).collect(),
+                expanded: 1,
+            })
+            .collect::<Vec<_>>()
+            .into_iter(),
+        footer: Bytes::from_static(b"footer"),
+        tail: Bytes::new(),
+    });
+    // Hold reads at the provider. All four must have started before
+    // the first completes, and the fifth must wait for the next window.
+    {
+        let first = scan.next(&store, 0);
+        tokio::pin!(first);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert_eq!(provider.take_requests(), (4, 0));
+        provider.gate.as_ref().unwrap().add_permits(5);
+        assert_eq!(first.await.unwrap().last(), Some(&b'a'));
+    }
+    for expected in b"bcd" {
+        assert_eq!(scan.next(&store, 0).await.unwrap().last(), Some(expected));
+    }
+    assert_eq!(provider.take_requests(), (0, 0));
+    assert_eq!(scan.next(&store, 0).await.unwrap().last(), Some(&b'e'));
+    assert_eq!(provider.take_requests(), (1, 0));
 }

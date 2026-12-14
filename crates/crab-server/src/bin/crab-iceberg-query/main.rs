@@ -1,9 +1,12 @@
 //! One isolated SQL execution over server-selected Parquet groups.
+mod exchange;
+mod partial;
 mod planner;
 mod projection;
 mod ranges;
 #[path = "../../iceberg/scan_plan.rs"]
 mod scan_plan;
+mod sum;
 
 use bytes::Bytes;
 use datafusion::{
@@ -27,10 +30,10 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-use scan_plan::{DONE, MAX_TRANSFER, ScanPlan};
+use scan_plan::{DONE, MAX_TRANSFER, Operation, ScanPlan};
 
 const BATCH_SIZE: usize = 8192;
-type Fetch = Arc<dyn Fn(u8) -> Result<Bytes> + Send + Sync>;
+type Fetch = Arc<dyn Fn(u8, Option<(i64, i64)>) -> Result<Bytes> + Send + Sync>;
 const MAX_RESULT: usize = 4 * 1024 * 1024;
 
 fn main() -> ExitCode {
@@ -97,9 +100,15 @@ async fn serve() -> Result<Vec<u8>> {
         .collect::<Result<Vec<_>>>()?;
     // The isolated worker has one execution thread. A synchronous request
     // cannot interleave with the other side of a join on the same pipe.
-    let fetch: Fetch = Arc::new(|request| {
+    let fetch: Fetch = Arc::new(move |request, bounds| {
         let mut out = std::io::stdout().lock();
-        out.write_all(&[request])?;
+        if let Some((min, max)) = bounds {
+            out.write_all(&[request | scan_plan::BOUNDS])?;
+            out.write_all(&min.to_le_bytes())?;
+            out.write_all(&max.to_le_bytes())?;
+        } else {
+            out.write_all(&[request])?;
+        }
         out.flush()?;
         receive(MAX_TRANSFER)
     });
@@ -111,7 +120,11 @@ async fn serve() -> Result<Vec<u8>> {
         out.write_all(&hints)?;
         out.flush()?;
     }
-    execute(query).await
+    let operation: Operation = serde_json::from_slice(&receive(1024)?)?;
+    if matches!(operation, Operation::Execute) {
+        return execute(query).await;
+    }
+    exchange::run(query, &sql, &aliases, operation, || receive(MAX_RESULT)).await
 }
 
 fn frame(input: &mut Bytes) -> Result<Bytes> {
@@ -151,8 +164,10 @@ async fn prepare(sql: &str, aliases: &[String], schemas: &[Bytes], fetch: Fetch)
         )
         .build();
     let ctx = SessionContext::new_with_state(state);
+    let bounds = Arc::new(Default::default());
     for (i, (alias, schema)) in aliases.iter().zip(schemas).enumerate() {
-        let provider = projection::table(schema, None, i as u8, fetch.clone())?;
+        let provider =
+            projection::table(schema, None, i as u8, fetch.clone(), Arc::clone(&bounds))?;
         if ctx
             .register_table(alias.as_str(), Arc::new(provider))?
             .is_some()
@@ -162,16 +177,28 @@ async fn prepare(sql: &str, aliases: &[String], schemas: &[Bytes], fetch: Fetch)
     }
     let mut plan = logical(&ctx, sql, aliases).await?;
     let optimized = ctx.state().optimize(&plan)?;
-    let plans = planner::plans(&plan, &optimized, aliases)?;
+    let mut plans = planner::plans(&plan, &optimized, aliases)?;
+    if let [scan] = plans.as_mut_slice() {
+        scan.additive = partial::eligible(&plan);
+    }
+    exchange::plan(&plan, &mut plans);
     // Bind only the columns the server will send. A full-schema scan can
     // reuse its validated plan, including widened aggregate inputs.
     let mut rebind = false;
     for (i, ((alias, schema), selection)) in aliases.iter().zip(schemas).zip(&plans).enumerate() {
-        let provider = projection::table(schema, Some(selection), i as u8, fetch.clone())?;
+        let provider = projection::table(
+            schema,
+            Some(selection),
+            i as u8,
+            fetch.clone(),
+            Arc::clone(&bounds),
+        )?;
         let previous = ctx
             .deregister_table(alias.as_str())?
             .ok_or("unbound table")?;
-        if previous.schema() == datafusion::catalog::TableProvider::schema(&provider) {
+        if selection.join_key.is_none()
+            && previous.schema() == datafusion::catalog::TableProvider::schema(&provider)
+        {
             ctx.register_table(alias.as_str(), previous)?;
         } else {
             ctx.register_table(alias.as_str(), Arc::new(provider))?;
@@ -298,6 +325,12 @@ fn widen_sums(plan: LogicalPlan) -> datafusion::error::Result<LogicalPlan> {
                     };
                     let schema = aggregate.input.schema().as_ref();
                     match arg.get_type(schema)? {
+                        kind @ (DataType::Int32 | DataType::Int64)
+                            if aggregate.group_expr.is_empty() && !function.params.distinct =>
+                        {
+                            function.func = sum::integer(kind);
+                            *expr = expr.clone().alias(name);
+                        }
                         DataType::Int32 | DataType::Int64 => {
                             *arg = arg.clone().cast_to(&DataType::Decimal128(28, 0), schema)?;
                             *expr = expr.clone().alias(name);

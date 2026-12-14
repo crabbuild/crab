@@ -504,7 +504,7 @@ async fn scan_manifests(
     root: &str,
     metadata: &TableMetadata,
     snapshot: &super::metadata::Snapshot,
-    limit_files: usize,
+    (limit_files, cache): (usize, &Index),
     select: impl FnOnce(&mut References, u64),
 ) -> Result<
     (
@@ -560,22 +560,16 @@ async fn scan_manifests(
             ));
         }
         stored_bytes += size;
-        let manifest = read(
-            repository,
-            layout,
-            root,
+        let entries = indexed(
+            layout.store(),
+            key(repository, layout, root, location)?,
             location,
-            Some(size),
-            PREVIEW_MANIFEST_BYTES,
-        )
-        .await?;
-        let entries = records(
-            manifest,
             Record::File {
                 vectors: format_version == 3,
                 manifest: descriptor,
                 preview: true,
             },
+            cache,
         )
         .await?;
         if entries.preview_blocked {
@@ -613,7 +607,7 @@ pub(super) async fn preview_files(
         root,
         metadata,
         snapshot,
-        PREVIEW_FILE_LIMIT,
+        (PREVIEW_FILE_LIMIT, &Index::default()),
         |_, _| {},
     )
     .await?;
@@ -794,11 +788,17 @@ async fn indexed(
             && current.size == hit.size
             && expected.is_none_or(|size| size == hit.size)
         {
+            cache.version_hit(hit.size);
             return Ok(hit.references);
         }
     }
+    let limit = if matches!(record, Record::File { preview: true, .. }) {
+        PREVIEW_MANIFEST_BYTES
+    } else {
+        MAX_AVRO_BYTES
+    };
     let (bytes, identity) = store
-        .get_with_etag_bounded(&path, MAX_AVRO_BYTES)
+        .get_with_etag_bounded(&path, limit)
         .await
         .map_err(|e| load_error(location, e))?;
     if expected.is_some_and(|size| size != bytes.len() as u64) {

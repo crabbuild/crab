@@ -698,6 +698,7 @@ pub(in crate::cells) fn dispatch_read(
         }
         viewed::GetViewedFiles::ID => invoke_read::<viewed::GetViewedFiles>(context, input),
         pending_reviews::Get::ID => invoke_read::<pending_reviews::Get>(context, input),
+        iceberg_query::Inspect::ID => invoke_read::<iceberg_query::Inspect>(context, input),
         iceberg_maintenance::Status::ID => {
             invoke_read::<iceberg_maintenance::Status>(context, input)
         }

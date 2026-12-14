@@ -18,27 +18,44 @@ pub(super) fn key(bytes: &[u8], context: impl Serialize) -> serde_json::Result<[
 // Concurrent projections share one connection. Only blocking workers
 // touch the mutex, and no lock or transaction spans a storage request.
 #[derive(Clone, Default)]
-pub(super) struct Index(Option<Arc<Mutex<Connection>>>);
+pub(super) struct Index {
+    connection: Option<Arc<Mutex<Connection>>>,
+    hits: Arc<std::sync::atomic::AtomicU64>,
+    avoided: Arc<std::sync::atomic::AtomicU64>,
+}
 
 impl Index {
     pub(super) async fn open(path: Option<&Path>) -> Self {
         let Some(path) = path.map(Path::to_owned) else {
             return Self::default();
         };
-        Self(
-            tokio::task::spawn_blocking(move || open(&path))
+        Self {
+            connection: tokio::task::spawn_blocking(move || open(&path))
                 .await
                 .ok()
                 .flatten()
                 .map(|db| Arc::new(Mutex::new(db))),
-        )
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn version_hit(&self, bytes: u64) {
+        self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.avoided
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "iceberg-query")]
+    pub(super) fn reuse(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.hits.load(Relaxed), self.avoided.load(Relaxed))
     }
 
     pub(super) async fn run<T: Send + 'static>(
         &self,
         work: impl FnOnce(Option<&mut Connection>) -> T + Send + 'static,
     ) -> Result<T, tokio::task::JoinError> {
-        let connection = self.0.clone();
+        let connection = self.connection.clone();
         tokio::task::spawn_blocking(move || {
             let mut db = connection.as_ref().and_then(|db| db.lock().ok());
             work(db.as_deref_mut())
@@ -47,7 +64,7 @@ impl Index {
     }
 
     pub(super) fn enabled(&self) -> bool {
-        self.0.is_some()
+        self.connection.is_some()
     }
 }
 
