@@ -78,6 +78,7 @@ pub(in crate::cells) fn initialize(
             | (iceberg_maintenance::Claim::ID, true)
             | (iceberg_maintenance::Finish::ID, true)
             | (iceberg_query::Change::ID, true)
+            | (iceberg_query::Inspect::ID, false)
             | (dataset_jobs::Get::ID, false)
             | (dataset_jobs::Due::ID, false)
             | (dataset_jobs::Checkpoints::ID, false)

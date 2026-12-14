@@ -105,7 +105,7 @@ def large_objects(location):
     print("Two concurrent 512 MiB multipart objects and peer range scans passed", flush=True)
 
 
-def spark_gate(root, *, native_query=False, distributed=False):
+def spark_gate(root, *, native_query=False, distributed=False, fleet=False):
     from pyspark.sql import SparkSession
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
@@ -134,6 +134,8 @@ def spark_gate(root, *, native_query=False, distributed=False):
     try:
         if distributed:
             return spark_distributed_scan(spark)
+        if fleet:
+            return native_fleet(spark)
         assert spark.sql("SELECT count(*) FROM crab.qualification.events").first()[0] == 4
         table = "crab.qualification.spark_rows"
         spark.sql(f"CREATE TABLE {table} USING iceberg TBLPROPERTIES "
@@ -221,6 +223,104 @@ def spark_distributed_scan(spark):
     raise AssertionError("Missing pinned scan stage")
 
 
+def new_request_id():
+    # Qualification uses Python 3.12, before uuid.uuid7 was added.
+    bits = (time.time_ns() // 1_000_000) << 80 | 7 << 76 | 2 << 62
+    return uuid.UUID(int=bits | (uuid.uuid4().int & ((1 << 62) - 1)))
+
+
+def native_fleet(spark):
+    """Require two remote scans, including after delete-aware hash exchange."""
+    names = ("fleet_events", "fleet_lookup")
+    for name, length in zip(names, (600, 24), strict=True):
+        spark.sql(f"""CREATE TABLE crab.qualification.{name} USING iceberg
+            PARTITIONED BY (dept) TBLPROPERTIES ('format-version'='3',
+            'write.delete.mode'='merge-on-read') AS SELECT /*+ COALESCE(1) */
+            id, CAST(id % 6 AS INT) AS dept FROM range({length})""")
+    spark.sql("DELETE FROM crab.qualification.fleet_events WHERE id < 12")
+    tables = catalog("dev")
+    table = tables.load_table("qualification.fleet_events")
+    repo = uuid.UUID(urlsplit(table.location()).netloc.split("--")[0])
+    endpoint = f"{SERVER}/api/repos/team/private/tables"
+    session = requests.Session()
+    session.get(f"{SERVER}/auth/login?return_to=%2Fteam%2Fprivate", timeout=20).raise_for_status()
+    headers = {
+        "origin": SERVER, "x-crab-repository-id": str(repo),
+        "x-csrf-token": session.get(f"{SERVER}/api/session", timeout=20).json()["csrf"],
+    }
+    commit = session.get(endpoint, params={"rev": "dev"}, timeout=20).json()["commit"]
+    sources = [dict(alias=alias, namespace=["qualification"], table=name)
+               for alias, name in zip(("a", "b"), names, strict=True)]
+    cases = [
+        "SELECT count(*) AS n, sum(id) AS total FROM a",
+        "SELECT dept AS k, count(*) AS n, sum(id) AS total FROM a GROUP BY dept",
+        "SELECT a.dept AS k, count(*) AS n, sum(a.id) AS total FROM a "
+        "JOIN b ON a.dept=b.dept GROUP BY a.dept",
+    ]
+    workloads = []
+    for index, sql in enumerate(cases):
+        reference = sql.replace("FROM a", "FROM crab.qualification.fleet_events a")
+        reference = reference.replace("JOIN b", "JOIN crab.qualification.fleet_lookup b")
+        expected = [row.asDict() for row in spark.sql(reference).collect()]
+        expected.sort(key=lambda row: row.get("k", 0))
+        workloads.append((dict(sql=sql, inputs=sources[:2 if index == 2 else 1], rev="dev"),
+                          expected))
+
+    def sample(job):
+        index, request_id = job
+        query, expected = workloads[index]
+        body = dict(query, request_id=request_id)
+        start = time.monotonic()
+        response = requests.post(f"{endpoint}/query", headers=headers, cookies=session.cookies,
+                                 timeout=60, json=body)
+        if response.status_code == 503:
+            return None
+        response.raise_for_status()
+        assert response.headers["x-crab-commit"] == commit
+        actual = pa.ipc.open_stream(response.content).read_all().to_pylist()
+        actual.sort(key=lambda row: row.get("k", 0))
+        assert actual == expected, (query["sql"], actual, expected)
+        scans = [item["scan"] for item in json.loads(response.headers["x-crab-table-inputs"])]
+        for scan in scans:
+            assert scan["remote_tasks"] >= 2 and not scan["task_replays"], scan
+            if index:
+                assert scan["exchange_bytes"] > 0 and scan["remote_reducers"] >= 2, scan
+        return (time.monotonic() - start) * 1000
+
+    for index in range(len(cases)):
+        job = (index, str(new_request_id()))
+        assert sample(job) is not None
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            times = []
+            for _ in range(10):
+                wave = list(pool.map(sample, [job] * 4))
+                assert any(value is not None for value in wave), "no forward progress"
+                times.extend(value for value in wave if value is not None)
+        print("Native fleet", index, "Spark matched", len(times), "admitted",
+              40 - len(times), "busy, median ms", round(statistics.median(times), 2),
+              "p95 ms", round(statistics.quantiles(times, n=20, method="inclusive")[18], 2), flush=True)
+
+    # Keep the working set within the 128 live request bindings. Each retry
+    # still executes SQL, since a normally released request only retains a pin.
+    jobs = [(i, str(new_request_id())) for _ in range(32) for i in range(len(cases))]
+    admitted = [0] * len(cases)
+    waves = 0
+    start = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        while time.monotonic() - start < 300:
+            batch = [jobs[(4 * waves + j) % len(jobs)] for j in range(4)]
+            wave = list(pool.map(sample, batch))
+            assert any(value is not None for value in wave), "mixed load stopped making progress"
+            for (index, _), value in zip(batch, wave, strict=True):
+                if value is not None:
+                    admitted[index] += 1
+            waves += 1
+    assert all(admitted), admitted
+    print("Native fleet mixed Spark matched", admitted, "admitted in", waves,
+          "waves,", 4 * waves - sum(admitted), "busy, elapsed seconds",
+          round(time.monotonic() - start, 2), flush=True)
+
+
 def compare_native_queries(spark):
     """Exercise the opt-in query worker on the authenticated demo server."""
     tables = catalog("dev")
@@ -267,11 +367,6 @@ def compare_native_queries(spark):
         "x-csrf-token": session.get(f"{SERVER}/api/session").json()["csrf"],
     }
     commit = session.get(endpoint, params={"rev": "dev"}).json()["commit"]
-
-    def new_request_id():
-        # Qualification uses Python 3.12, before uuid.uuid7 was added.
-        bits = (time.time_ns() // 1_000_000) << 80 | 7 << 76 | 2 << 62
-        return uuid.UUID(int=bits | (uuid.uuid4().int & ((1 << 62) - 1)))
 
     def query(sql, *, metrics=None, scans=None, request_id=None, **sources):
         request_id = request_id or new_request_id()
@@ -1150,7 +1245,7 @@ s3.aws-secret-key={SECRET}
 
 def main():
     phase = sys.argv[1]
-    if phase in ("native-query", "distributed-query"):
+    if phase in ("native-query", "distributed-query", "native-fleet"):
         # Only seed dev on the disposable demo server.
         settings = Path(os.environ["CRAB_ICEBERG_DEMO_DIR"]) / "server.env"
         demo = dict(line.split("=", 1) for line in settings.read_text().splitlines())
@@ -1162,9 +1257,19 @@ def main():
         tables.create_table("qualification.events", schema=SCHEMA).append(rows(0, 1, 2, 3))
         equality_fixture(tables)
         with tempfile.TemporaryDirectory(prefix="iceberg-query-") as directory:
-            spark_gate(Path(directory), native_query=True, distributed=phase == "distributed-query")
+            spark_gate(Path(directory), native_query=True, distributed=phase == "distributed-query",
+                       fleet=phase == "native-fleet")
         return
     tables = catalog("maintenance" if phase == "prepare-maintenance" else "dev")
+    if phase == "prepare-query":
+        # Durable writes through the fault-injection proxy can exceed the
+        # AWS SDK's three-second socket timeout on macOS and Windows.
+        tables.properties["s3.request-timeout"] = "60"
+        table = tables.create_table("recovery.query_rows", schema=SCHEMA)
+        table.append(rows(1, 2, 3))
+        table.append(rows(4, 5, 6))
+        assert len(list(table.scan().plan_files())) == 2
+        return
     if phase == "advance":
         tables.load_table("qualification.events").append(rows(4))
         return

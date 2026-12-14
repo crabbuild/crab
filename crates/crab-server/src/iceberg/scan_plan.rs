@@ -7,8 +7,6 @@ use serde::{Deserialize, Serialize};
 // (second bit for a self-join). BOUNDS prefixes the first fetch with two
 // little-endian i64s from the completed build scan. DONE switches to IPC.
 pub(crate) const BOUNDS: u8 = 4;
-// A file size of u64::MAX is reserved for a terminal aggregate IPC frame.
-pub(crate) const PARTIAL: [u8; 8] = u64::MAX.to_le_bytes();
 pub(crate) const DONE: u8 = 255;
 pub(crate) const MAX_TRANSFER: usize = 32 << 20;
 pub(crate) const MAX_SCAN_ROWS: usize = 1_000_000;
@@ -22,6 +20,7 @@ pub(crate) struct ScanPlan {
     pub join_key: Option<String>,
     pub prefetch: bool,
     pub additive: bool,
+    pub exchange: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -46,4 +45,12 @@ pub(crate) enum Comparison {
     Le,
     Gt,
     Ge,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) enum Operation {
+    Execute,
+    Map { partitions: usize },
+    Reduce { partitions: usize, bucket: usize },
+    Merge { partitions: usize },
 }

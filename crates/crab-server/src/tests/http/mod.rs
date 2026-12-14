@@ -434,6 +434,23 @@ impl Harness {
         Self::keyed(catalog_prefix, store, TestAuthFiles::default()).await
     }
 
+    #[cfg(unix)]
+    pub(crate) fn replica_auth(&self) -> Authentication {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), [42_u8; 32]).unwrap();
+        let config = crate::OidcConfig {
+            provider: crate::AuthProvider::Oidc,
+            issuer: openidconnect::IssuerUrl::new(self.provider.issuer.clone()).unwrap(),
+            public_url: Url::parse(&self.origin).unwrap(),
+            client_id: "crab-browser".into(),
+            client_secret_file: None,
+            state_key_file: Some(file.path().to_owned()),
+            scim_token_file: None,
+            github: None,
+        };
+        Authentication::new(config, self.server.catalog.as_ref().unwrap().root()).unwrap()
+    }
+
     #[cfg(feature = "iceberg-query")]
     pub(crate) async fn with_query_fleet(
         client: Arc<crate::cells::CellClient>,

@@ -17,15 +17,16 @@ use uuid::Uuid;
 
 use super::{
     Catalog, CatalogError, Failure, Namespace, TableName,
-    scan_plan::{BOUNDS, DONE, ScanPlan},
-    scheduler::Assignment,
+    scan_plan::{BOUNDS, DONE, Operation, ScanPlan},
+    scheduler,
     snapshot::{InputScan, Pinned},
 };
 use crate::{
     api::read_admission,
     app,
     auth::Principal,
-    cells::repository::iceberg_query::{Action, Attempt, Change, Input, Outcome},
+    cells::repository::iceberg_query::{Action, Attempt, Change, Input, Job, Outcome, Part},
+    repository::Repository,
     server::Server,
 };
 
@@ -45,6 +46,26 @@ struct Source {
     namespace: Vec<String>,
     table: String,
     snapshot: Option<String>,
+}
+
+impl Request {
+    fn tables(&self) -> Result<Vec<(TableName, Option<i64>)>, CatalogError> {
+        self.inputs
+            .iter()
+            .map(|input| {
+                let table = TableName::new(Namespace::new(input.namespace.clone())?, &input.table)?;
+                // Match the repository UI's decimal strings. Snapshot IDs need
+                // more precision than JavaScript numbers can represent.
+                let snapshot = input
+                    .snapshot
+                    .as_deref()
+                    .map(str::parse::<i64>)
+                    .transpose()
+                    .map_err(|_| CatalogError::BadRequest("Choose a retained snapshot".into()))?;
+                Ok((table, snapshot))
+            })
+            .collect::<Result<Vec<_>, CatalogError>>()
+    }
 }
 
 pub(super) fn busy() -> CatalogError {
@@ -84,22 +105,7 @@ pub(super) async fn execute(
             "Use one or two unique lowercase aliases and at most 8 KiB of SQL".into(),
         ));
     }
-    let tables = request
-        .inputs
-        .iter()
-        .map(|input| {
-            let table = TableName::new(Namespace::new(input.namespace.clone())?, &input.table)?;
-            // Match the repository UI's decimal strings. Snapshot IDs need
-            // more precision than JavaScript numbers can represent.
-            let snapshot = input
-                .snapshot
-                .as_deref()
-                .map(str::parse::<i64>)
-                .transpose()
-                .map_err(|_| CatalogError::BadRequest("Choose a retained snapshot".into()))?;
-            Ok((table, snapshot))
-        })
-        .collect::<Result<Vec<_>, CatalogError>>()?;
+    request.tables()?;
     let digest = blake3::hash(&super::tree::canonical(&(
         repository.ownership_epoch,
         repository.identity.placement_generation(),
@@ -140,9 +146,16 @@ pub(super) async fn execute(
             // Resolve first so admission and commit binding share one Cell
             // transaction. No table lookup can precede the winning binding.
             let commit = candidate.as_ref().ok().map(Pinned::commit);
-            let claimed = change(&catalog, lease, Action::Claim { digest, commit }).await;
-            let bound = match claimed {
-                Ok(Outcome::Claimed(commit)) => commit,
+            let claimed = change(
+                &catalog.server,
+                &catalog.repository,
+                lease,
+                Action::Claim { digest, commit },
+            )
+            .await;
+            let (bound, resume) = match claimed {
+                Ok(Outcome::Claimed(commit)) => (commit, None),
+                Ok(Outcome::Resumed(job)) => (Some(job.commit.clone()), Some(job)),
                 other => {
                     if let Ok(reader) = candidate {
                         reader.finish(Ok(())).await?;
@@ -166,14 +179,13 @@ pub(super) async fn execute(
                     }
                     _ => candidate?,
                 };
-                run(
-                    &catalog, reader, &request, &tables, &cancel, deadline, lease,
-                )
-                .await
+                run(&catalog, reader, &request, &cancel, deadline, lease, resume).await
             }
             .await;
             let result = async {
-                if change(&catalog, lease, Action::Release).await? != Outcome::Accepted {
+                if change(&catalog.server, &catalog.repository, lease, Action::Release).await?
+                    != Outcome::Accepted
+                {
                     return Err(busy());
                 }
                 let output = result?;
@@ -201,7 +213,7 @@ pub(super) async fn execute(
         .map_err(|_| busy())?
 }
 
-async fn authorize(catalog: &Catalog) -> Result<(), CatalogError> {
+pub(super) async fn authorize(catalog: &Catalog) -> Result<(), CatalogError> {
     let repo = &catalog.repository;
     let current = catalog
         .server
@@ -212,19 +224,27 @@ async fn authorize(catalog: &Catalog) -> Result<(), CatalogError> {
         return Err(super::missing_repository());
     }
     let principal = super::admit(&catalog.server, &catalog.principal, &current).await?;
-    if principal.identity().is_none() || !principal.can_admin(repo.id) {
+    // Persisted table actors have a write ceiling even when the current
+    // durable account role is Admin. Only the public caller needs full
+    // credential authority to submit and receive results.
+    let allowed = if principal.is_persisted_actor() {
+        principal.write_role(repo.id) == Some(crate::RepositoryAccess::Admin)
+    } else {
+        principal.can_admin(repo.id)
+    };
+    if principal.identity().is_none() || !allowed {
         return Err(CatalogError::Forbidden("Table query access changed".into()));
     }
     Ok(())
 }
 
-async fn change(
-    catalog: &Catalog,
+pub(super) async fn change(
+    server: &Server,
+    repo: &Repository,
     attempt: Attempt,
     action: Action,
 ) -> Result<Outcome, CatalogError> {
-    let repo = &catalog.repository;
-    let cell = app::repository_cell(&catalog.server, repo).map_err(super::app_failure)?;
+    let cell = app::repository_cell(server, repo).map_err(super::app_failure)?;
     let input = Input { attempt, action };
     let identity = app::mutation_identity().map_err(super::app_failure)?;
     match app::command_output(
@@ -249,10 +269,10 @@ async fn run(
     catalog: &Catalog,
     reader: Pinned<'_>,
     request: &Request,
-    tables: &[(TableName, Option<i64>)],
     cancel: &CancellationToken,
     deadline: tokio::time::Instant,
     lease: Attempt,
+    resume: Option<Job>,
 ) -> Result<(String, String, Vec<u8>), CatalogError> {
     let commit = reader.commit();
     let result = tokio::select! {
@@ -261,38 +281,11 @@ async fn run(
         _ = tokio::time::sleep_until(deadline) => Err(Failure::Catalog(busy())),
         error = reader.expired() => Err(error.into()),
         result = async {
-            let mut worker = Worker::spawn()?;
-            let mut bindings = Vec::new();
-            for (table, snapshot) in tables {
-                bindings.push(reader.bind(table, *snapshot).await?);
-            }
-            authorize(catalog).await?;
-            let aliases = request.inputs.iter().map(|s| &s.alias).collect::<Vec<_>>();
-            let statement = super::tree::canonical(&(&request.sql, aliases))?;
-            worker.send(&statement).await?;
-            for bound in &bindings {
-                worker.send(&bound.schema_bytes()?).await?;
-            }
-            let plans = worker.plans().await?;
-            if plans.len() != bindings.len() {
-                return Err(busy().into());
-            }
-            let schema = match (plans.as_slice(), bindings.as_slice()) {
-                ([plan], [binding]) if plan.additive && catalog.server.iceberg.fleet.is_some() => Some(binding.schema_bytes()?),
-                _ => None,
-            };
-            let mut inputs = Vec::new();
-            for (bound, plan) in bindings.into_iter().zip(plans) {
-                inputs.push(reader.scan(bound, &plan).await?);
-            }
-            authorize(catalog).await?;
-            let assignment = match (inputs.as_slice(), schema) {
-                ([input], Some(schema)) => Assignment::plan(catalog, input, lease, &commit, &statement, &schema).await,
-                _ => None,
-            };
-            let output = worker.execute(catalog, &mut inputs, assignment).await?;
-            Ok::<_, Failure>((inputs, output))
-        } => result,
+            let prepared=Prepared::open(catalog,&reader,request).await?;
+            let inputs=prepared.inputs.iter().map(|i|(i.table,i.schema,i.snapshot)).collect::<Vec<_>>();
+            let (metrics,bytes)=scheduler::execute(catalog, &reader, request, lease, resume, prepared).await?;
+            Ok::<_,Failure>((inputs.into_iter().zip(metrics).collect::<Vec<_>>(),bytes))
+        }=>result,
     };
     // A decoder may pull another group until the worker finishes. End the
     // retention claim only after the worker exits or is cancelled.
@@ -301,14 +294,145 @@ async fn run(
         .inputs
         .iter()
         .zip(rows)
-        .map(|(source, rows)| {
+        .map(|(source, ((table, schema, snapshot), metrics))| {
             serde_json::json!({
-                "alias": source.alias, "uuid": rows.table, "schema": rows.schema,
-                "scan": rows.scan.metrics(), "snapshot": rows.snapshot.map(|s| s.to_string())
+                "alias": source.alias, "uuid": table, "schema": schema,
+                "scan": metrics, "snapshot": snapshot.map(|s| s.to_string())
             })
         })
         .collect();
     Ok((commit, serde_json::Value::Array(inputs).to_string(), bytes))
+}
+
+pub(super) async fn persisted(
+    server: &Arc<Server>,
+    repo: &Arc<Repository>,
+    job: &Job,
+) -> Result<(Catalog, Request), CatalogError> {
+    if server.s3.is_none()
+        || repo.ownership_epoch != job.ownership
+        || repo.identity.placement_generation() != job.placement
+    {
+        return Err(busy());
+    }
+    // A task carries no session, object path or storage credential. Restore
+    // only the scheduling account and require its current administrator grant.
+    let actor = Principal::table_maintenance(repo.id, job.actor.clone());
+    let principal = super::admit(server, &actor, repo).await?;
+    if principal.write_role(repo.id) != Some(crate::RepositoryAccess::Admin) {
+        return Err(super::missing_repository());
+    }
+    let request = serde_json::from_str(&job.request).map_err(|_| busy())?;
+    Ok((
+        Catalog {
+            server: server.clone(),
+            repository: repo.clone(),
+            principal,
+            reference: job.commit.clone(),
+        },
+        request,
+    ))
+}
+
+pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, request: Uuid) {
+    if server.iceberg_task_bytes() == 0 || !server.accepts_new_cells() {
+        return;
+    }
+    let Ok(_permit) = server.iceberg.queries.clone().try_acquire_owned() else {
+        return;
+    };
+    let Ok(_bulk) = read_admission::acquire_bulk(server) else {
+        return;
+    };
+    let lease = Attempt {
+        request,
+        lease: Uuid::now_v7(),
+    };
+    let Ok(Outcome::Resumed(job)) = change(server, repo, lease, Action::Resume).await else {
+        return;
+    };
+    let result = async {
+        let (catalog, request) = persisted(server, repo, &job).await?;
+        let reader = Pinned::open(&catalog).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        run(
+            &catalog,
+            reader,
+            &request,
+            &server.cancellation,
+            deadline,
+            lease,
+            Some(job),
+        )
+        .await?;
+        authorize(&catalog).await
+    }
+    .await;
+    let action = match result {
+        Ok(()) => Action::Seal,
+        Err(CatalogError::Unavailable(_)) => return,
+        Err(_) => Action::Release,
+    };
+    let finished = change(server, repo, lease, action).await;
+    tracing::info!(repository=%repo.id,request=%request,success=result.is_ok() && finished.is_ok(),"Iceberg query recovery");
+}
+
+pub(super) struct Prepared {
+    pub worker: Worker,
+    pub inputs: Vec<InputScan>,
+    pub plans: Vec<ScanPlan>,
+    pub statement: Vec<u8>,
+    pub schemas: Vec<Vec<u8>>,
+}
+
+impl Prepared {
+    pub async fn open(
+        catalog: &Catalog,
+        reader: &Pinned<'_>,
+        request: &Request,
+    ) -> Result<Self, Failure> {
+        let mut worker = Worker::spawn()?;
+        let mut bindings = Vec::new();
+        for (table, snapshot) in request.tables()? {
+            bindings.push(reader.bind(&table, snapshot).await?);
+        }
+        authorize(catalog).await?;
+        let aliases = request.inputs.iter().map(|s| &s.alias).collect::<Vec<_>>();
+        let statement = super::tree::canonical(&(&request.sql, aliases))?;
+        let schemas = bindings
+            .iter()
+            .map(|b| b.schema_bytes())
+            .collect::<Result<Vec<_>, _>>()?;
+        let plans = worker.prepare(&statement, &schemas).await?;
+        let mut inputs = Vec::new();
+        for (bound, plan) in bindings.into_iter().zip(&plans) {
+            inputs.push(reader.scan(bound, plan).await?);
+        }
+        authorize(catalog).await?;
+        Ok(Self {
+            worker,
+            inputs,
+            plans,
+            statement,
+            schemas,
+        })
+    }
+
+    pub fn fingerprint(&self) -> Result<String, CatalogError> {
+        let mut hash = blake3::Hasher::new();
+        hash.update(&self.statement);
+        hash.update(&super::tree::canonical(&self.plans)?);
+        for (input, schema) in self.inputs.iter().zip(&self.schemas) {
+            hash.update(&super::tree::canonical(&(
+                input.table,
+                input.schema,
+                input.snapshot,
+            ))?);
+            hash.update(schema);
+            input.scan.fingerprint(&mut hash);
+        }
+        Ok(hash.finalize().to_hex().to_string())
+    }
 }
 
 pub(super) struct Worker {
@@ -384,12 +508,44 @@ impl Worker {
         serde_json::from_slice(&hints).map_err(|_| busy())
     }
 
-    async fn execute(
+    pub(super) async fn prepare(
+        &mut self,
+        statement: &[u8],
+        schemas: &[Vec<u8>],
+    ) -> Result<Vec<ScanPlan>, CatalogError> {
+        self.send(statement).await?;
+        for schema in schemas {
+            self.send(schema).await?;
+        }
+        let plans = self.plans().await?;
+        if plans.len() != schemas.len() {
+            return Err(busy());
+        }
+        Ok(plans)
+    }
+
+    pub(super) async fn combine(
+        &mut self,
+        operation: Operation,
+        parts: &[Part],
+    ) -> Result<Vec<u8>, CatalogError> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        self.send(&super::tree::canonical(&operation)?).await?;
+        for part in parts {
+            self.send(&STANDARD.decode(&part.data).map_err(|_| busy())?)
+                .await?;
+        }
+        self.control(DONE).await?;
+        self.output().await
+    }
+
+    pub(super) async fn execute(
         &mut self,
         catalog: &Catalog,
         inputs: &mut [InputScan],
-        mut assignment: Option<Assignment>,
+        operation: Operation,
     ) -> Result<Vec<u8>, CatalogError> {
+        self.send(&super::tree::canonical(&operation)?).await?;
         let store = catalog.repository.layout.store();
         loop {
             let Ok(request) = self.stdout.read_u8().await else {
@@ -399,18 +555,15 @@ impl Worker {
             if request == DONE {
                 break;
             }
-            if let Some(task) = assignment.take() {
-                if request != 0 {
-                    return Err(busy());
-                }
-                task.run(self, store, &mut inputs[0].scan).await?;
-                continue;
-            }
             let input = inputs.get_mut(usize::from(request & 1)).ok_or_else(busy)?;
             if request & BOUNDS != 0 {
                 let lower = self.stdout.read_i64_le().await.map_err(|_| busy())?;
                 let upper = self.stdout.read_i64_le().await.map_err(|_| busy())?;
-                input.scan.restrict(lower, upper)?;
+                // A mapper sees just one shard of the build side. Its bounds
+                // cannot exclude probe rows that will join after the exchange.
+                if !matches!(operation, Operation::Map { .. }) {
+                    input.scan.restrict(lower, upper)?;
+                }
             }
             let bytes = input
                 .scan

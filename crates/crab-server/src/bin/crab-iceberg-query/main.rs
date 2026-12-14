@@ -1,4 +1,5 @@
 //! One isolated SQL execution over server-selected Parquet groups.
+mod exchange;
 mod partial;
 mod planner;
 mod projection;
@@ -29,7 +30,7 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-use scan_plan::{DONE, MAX_TRANSFER, ScanPlan};
+use scan_plan::{DONE, MAX_TRANSFER, Operation, ScanPlan};
 
 const BATCH_SIZE: usize = 8192;
 type Fetch = Arc<dyn Fn(u8, Option<(i64, i64)>) -> Result<Bytes> + Send + Sync>;
@@ -99,8 +100,6 @@ async fn serve() -> Result<Vec<u8>> {
         .collect::<Result<Vec<_>>>()?;
     // The isolated worker has one execution thread. A synchronous request
     // cannot interleave with the other side of a join on the same pipe.
-    let partial = Arc::new(std::sync::OnceLock::new());
-    let incoming = partial.clone();
     let fetch: Fetch = Arc::new(move |request, bounds| {
         let mut out = std::io::stdout().lock();
         if let Some((min, max)) = bounds {
@@ -111,14 +110,7 @@ async fn serve() -> Result<Vec<u8>> {
             out.write_all(&[request])?;
         }
         out.flush()?;
-        let bytes = receive(MAX_TRANSFER)?;
-        if bytes.starts_with(&scan_plan::PARTIAL) {
-            incoming
-                .set(bytes.slice(8..))
-                .map_err(|_| "duplicate partial")?;
-            return Ok(Bytes::new());
-        }
-        Ok(bytes)
+        receive(MAX_TRANSFER)
     });
     let query = prepare(&sql, &aliases, &schemas, fetch).await?;
     let hints = serde_json::to_vec(&query.plans)?;
@@ -128,13 +120,11 @@ async fn serve() -> Result<Vec<u8>> {
         out.write_all(&hints)?;
         out.flush()?;
     }
-    let additive = matches!(query.plans.as_slice(), [plan] if plan.additive);
-    let output = execute(query).await?;
-    match partial.get() {
-        Some(bytes) if additive => partial::merge(&output, bytes),
-        Some(_) => Err("unexpected partial".into()),
-        None => Ok(output),
+    let operation: Operation = serde_json::from_slice(&receive(1024)?)?;
+    if matches!(operation, Operation::Execute) {
+        return execute(query).await;
     }
+    exchange::run(query, &sql, &aliases, operation, || receive(MAX_RESULT)).await
 }
 
 fn frame(input: &mut Bytes) -> Result<Bytes> {
@@ -191,6 +181,7 @@ async fn prepare(sql: &str, aliases: &[String], schemas: &[Bytes], fetch: Fetch)
     if let [scan] = plans.as_mut_slice() {
         scan.additive = partial::eligible(&plan);
     }
+    exchange::plan(&plan, &mut plans);
     // Bind only the columns the server will send. A full-schema scan can
     // reuse its validated plan, including widened aggregate inputs.
     let mut rebind = false;

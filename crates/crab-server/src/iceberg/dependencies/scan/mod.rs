@@ -16,7 +16,7 @@ use crab_metadata::iceberg_avro::ParseResult;
 use crab_storage::{Store, StoreLayout};
 use futures_util::{StreamExt, stream::FuturesOrdered};
 use parquet::file::metadata::ParquetMetaDataReader;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -41,13 +41,16 @@ const MAX_ENTRIES: usize = 1024;
 pub(super) struct Budget {
     bytes: AtomicU64,
     requests: AtomicU64,
+    partitions: AtomicU64,
 }
 
 impl Budget {
     pub(super) fn charge(&self, len: u64) -> Result<(), CatalogError> {
-        if self.requests.fetch_add(1, Ordering::Relaxed) >= MAX_REQUESTS
-            || len > MAX_READ
-            || self.bytes.fetch_add(len, Ordering::Relaxed) > MAX_READ - len
+        let partitions = self.partitions.load(Ordering::Relaxed).max(1);
+        let limit = MAX_READ / partitions;
+        if self.requests.fetch_add(1, Ordering::Relaxed) >= MAX_REQUESTS / partitions
+            || len > limit
+            || self.bytes.fetch_add(len, Ordering::Relaxed) > limit - len
         {
             return Err(unsupported("Query exceeds the data and delete read budget"));
         }
@@ -55,7 +58,7 @@ impl Budget {
     }
 }
 
-#[derive(Default, Serialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub(in crate::iceberg) struct Metrics {
     manifests: usize,
     selected_manifests: usize,
@@ -65,6 +68,10 @@ pub(in crate::iceberg) struct Metrics {
     peak_window_bytes: usize,
     runtime_filter: bool,
     remote_groups: usize,
+    remote_tasks: usize,
+    pub(in crate::iceberg) remote_reducers: usize,
+    reused_tasks: usize,
+    exchange_bytes: usize,
     remote_bytes: usize,
     task_replays: usize,
     files: usize,
@@ -75,6 +82,43 @@ pub(in crate::iceberg) struct Metrics {
     peak_group_bytes: usize,
     read_bytes: u64,
     reads: u64,
+}
+
+impl Metrics {
+    pub(in crate::iceberg) fn include(
+        &mut self,
+        part: Self,
+        remote: bool,
+        replayed: bool,
+        reused: bool,
+        bytes: usize,
+        exchange: bool,
+    ) {
+        self.files += part.files;
+        self.manifests += part.manifests;
+        self.selected_manifests += part.selected_manifests;
+        self.manifest_bytes += part.manifest_bytes;
+        self.manifest_version_hits += part.manifest_version_hits;
+        self.prefetched_groups += part.prefetched_groups;
+        self.peak_window_bytes = self.peak_window_bytes.max(part.peak_window_bytes);
+        self.peak_group_bytes = self.peak_group_bytes.max(part.peak_group_bytes);
+        self.selected_files += part.selected_files;
+        self.groups += part.groups;
+        self.selected_groups += part.selected_groups;
+        self.selected_rows += part.selected_rows;
+        self.read_bytes += part.read_bytes;
+        self.reads += part.reads;
+        self.remote_tasks += usize::from(remote);
+        self.reused_tasks += usize::from(reused);
+        self.task_replays += usize::from(replayed);
+        if remote {
+            self.remote_groups += part.selected_groups;
+            self.remote_bytes += bytes;
+        }
+        if exchange {
+            self.exchange_bytes += bytes;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -218,6 +262,7 @@ pub(in crate::iceberg) struct Scan {
     max_rows: u64,
     cursors: [Cursor; 2],
     transferred: usize,
+    partitions: usize,
     prefetch: bool,
     metrics: Metrics,
 }
@@ -372,33 +417,38 @@ impl Scan {
         Ok(())
     }
 
-    // Only cut between files. Each side starts with its own Parquet footer.
-    // Plan by rows, then charge actual framed bytes at the transport boundary.
-    pub(in crate::iceberg) fn split(&self) -> Option<usize> {
-        if self.files.len() < 2 {
-            return None;
-        }
-        let total = self
-            .files
-            .iter()
-            .fold(0u64, |n, f| n.saturating_add(f.rows));
-        let mut prefix = 0u64;
-        for (i, file) in self.files.iter().enumerate() {
-            prefix = prefix.saturating_add(file.rows);
-            if prefix >= total / 2 {
-                return Some((i + 1).min(self.files.len() - 1));
-            }
-        }
-        None
+    pub(in crate::iceberg) fn files(&self) -> usize {
+        self.files.len()
     }
 
-    pub(in crate::iceberg) fn completed(&mut self, groups: usize, bytes: usize, remote: bool) {
-        self.metrics.remote_bytes += bytes;
-        if remote {
-            self.metrics.remote_groups += groups;
-        } else {
-            self.metrics.task_replays += 1;
+    pub(in crate::iceberg) fn fingerprint(&self, hash: &mut blake3::Hasher) {
+        hash.update(&(self.files.len() as u64).to_le_bytes());
+        for file in &self.files {
+            hash.update(&(file.path.len() as u64).to_le_bytes());
+            hash.update(file.path.as_bytes());
+            hash.update(&file.source.size.to_le_bytes());
+            hash.update(&file.rows.to_le_bytes());
+            hash.update(&(file.deleted.len() as u64).to_le_bytes());
+            for pos in &file.deleted {
+                hash.update(&pos.to_le_bytes());
+            }
         }
+    }
+
+    // Delete validation precedes the split. File order comes from the mask
+    // BTreeMap, so a new owner can derive identical disjoint assignments.
+    pub(in crate::iceberg) fn partition(&mut self, index: usize, count: usize) {
+        self.files = std::mem::take(&mut self.files)
+            .into_iter()
+            .skip(index)
+            .step_by(count)
+            .collect();
+        self.partitions = count;
+        self.budget
+            .partitions
+            .store(count as u64, Ordering::Relaxed);
+        self.max_rows /= count as u64;
+        self.metrics.files = self.files.len();
     }
 
     pub(in crate::iceberg) fn metrics(mut self) -> Metrics {
@@ -414,15 +464,7 @@ impl Scan {
         store: &Store,
         cursor: usize,
     ) -> Result<Vec<u8>, CatalogError> {
-        self.next_until(store, cursor, self.files.len()).await
-    }
-
-    pub(in crate::iceberg) async fn next_until(
-        &mut self,
-        store: &Store,
-        cursor: usize,
-        end: usize,
-    ) -> Result<Vec<u8>, CatalogError> {
+        let partitions = self.partitions.max(1);
         let cursor = self
             .cursors
             .get_mut(cursor)
@@ -430,9 +472,7 @@ impl Scan {
         if let Some(group) = cursor.ready.pop_front() {
             return Ok(group);
         }
-        while cursor.index < end
-            && let Some(file) = self.files.get(cursor.index)
-        {
+        while let Some(file) = self.files.get(cursor.index) {
             if cursor.open.is_none() {
                 let (footer, offset, tail) =
                     physical::footer(store, &file.source, &file.path, None).await?;
@@ -486,7 +526,9 @@ impl Scan {
                 {
                     break;
                 }
-                if length > MAX_TRANSFER || self.transferred + length + 4 > MAX_TRANSFER {
+                if length > MAX_TRANSFER
+                    || self.transferred + length + 4 > MAX_TRANSFER / partitions
+                {
                     return Err(limit());
                 }
                 let group = open.groups.next().ok_or_else(limit)?;
@@ -495,7 +537,7 @@ impl Scan {
                 let count = group.rows.end - group.rows.start;
                 cursor.rows = cursor.rows.saturating_add(count);
                 cursor.expanded = cursor.expanded.saturating_add(group.expanded);
-                if cursor.rows > self.max_rows || cursor.expanded > 64 << 20 {
+                if cursor.rows > self.max_rows || cursor.expanded > (64 << 20) / partitions as u64 {
                     return Err(unsupported(
                         "Query exceeds the selected row or expanded column budget",
                     ));

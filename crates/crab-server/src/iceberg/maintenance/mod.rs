@@ -70,7 +70,7 @@ async fn status(
     let repository = app::repository(&server, &principal, &address).map_err(super::app_failure)?;
     super::admit(&server, &principal, &repository).await?;
     let cell = app::repository_cell(&server, &repository).map_err(super::app_failure)?;
-    let view = app::query_output(
+    let (view, _) = app::query_output(
         cell.client
             .query::<jobs::Status>(&cell.target, None, scope(&repository))
             .await,
@@ -180,11 +180,17 @@ pub(super) async fn run_repository(
 ) -> app::Result<()> {
     let cell = app::repository_cell(server, repository)?;
     let scope = scope(repository);
-    let state = app::query_output(
+    let (state, recovery) = app::query_output(
         cell.client
             .query::<jobs::Status>(&cell.target, None, scope)
             .await,
     )?;
+    #[cfg(feature = "iceberg-query")]
+    if let Some(request) = recovery {
+        super::query::recover(server, repository, request).await;
+    }
+    #[cfg(not(feature = "iceberg-query"))]
+    let _ = recovery;
     let now = crate::cells::unix_now_ms().map_err(app::Error::Cell)?;
     if state.due_ms.is_none_or(|due| now < due) {
         return Ok(());

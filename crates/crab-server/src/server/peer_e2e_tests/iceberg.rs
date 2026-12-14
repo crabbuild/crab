@@ -37,6 +37,7 @@ use crate::tests::{
 const REPOSITORY: &str = "/api/repos/team/private";
 const BEFORE_PUBLISH: u8 = 1;
 const AFTER_PUBLISH: u8 = 2;
+const DURING_SCAN: u8 = 3;
 
 struct StorageGate {
     upstream: String,
@@ -56,6 +57,16 @@ async fn proxy(State(gate): State<Arc<StorageGate>>, request: Request) -> Respon
     let visibility = parts.method == Method::PUT
         && parts.uri.path().contains("/v2/transactions/records/")
         && parts.headers.contains_key(header::IF_MATCH);
+    if parts.method == Method::GET
+        && parts.uri.path().ends_with(".parquet")
+        && gate
+            .pause
+            .compare_exchange(DURING_SCAN, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        gate.hit.notify_one();
+        return pending().await;
+    }
     let has_body = matches!(parts.method, Method::PUT | Method::POST);
     let needs_empty_length = has_body
         && body.size_hint().exact() == Some(0)
@@ -367,6 +378,17 @@ finally:
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a built Crab Server, isolated RustFS, and the pinned Iceberg engines"]
 async fn rustfs_iceberg_release_gate() {
+    iceberg_gate(false).await;
+}
+
+#[cfg(feature = "iceberg-query")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires an isolated RustFS, PyIceberg and the native query binaries"]
+async fn rustfs_iceberg_query_coordinator_loss() {
+    iceberg_gate(true).await;
+}
+
+async fn iceberg_gate(query: bool) {
     let gate = Arc::new(StorageGate {
         upstream: std::env::var("AWS_ENDPOINT_URL_S3").unwrap(),
         http: reqwest::Client::builder().no_proxy().build().unwrap(),
@@ -518,6 +540,106 @@ async fn rustfs_iceberg_release_gate() {
     .error_for_status()
     .unwrap();
     stop(first).await;
+    #[cfg(feature = "iceberg-query")]
+    if query {
+        let raw = std::fs::read_to_string(&fixture.second.config).unwrap();
+        std::fs::write(
+            &fixture.second.config,
+            raw.replace(
+                &format!("public_url = \"{b}\""),
+                &format!("public_url = \"{a}\""),
+            ),
+        )
+        .unwrap();
+        fixture.storage_endpoint = endpoint;
+        let mut owner = fixture.start(&fixture.first).await;
+        engine_phase(&fixture, &key, a, &s3_a, &s3_b, "prepare-query").await;
+        // Only the coordinator uses the storage gate. The worker goes
+        // directly to RustFS and remains up throughout the lease timeout.
+        fixture.storage_endpoint = gate.upstream.clone();
+        let peer = fixture.start(&fixture.second).await;
+        let submit = |origin: &str, id: Uuid| {
+            request(
+                &fixture.client,
+                a,
+                &cookie,
+                &session,
+                Method::POST,
+                &format!("{REPOSITORY}/tables/query"),
+            )
+            .header(header::HOST, a.strip_prefix("http://").unwrap())
+            .header("x-crab-repository-id", repository)
+            .json(
+                &json!({"request_id":id,"rev":"dev","sql":"SELECT count(*) AS n FROM t",
+                "inputs":[{"alias":"t","namespace":["recovery"],"table":"query_rows"}]}),
+            )
+            .build()
+            .map(|mut req| {
+                *req.url_mut() = format!("{origin}{REPOSITORY}/tables/query")
+                    .parse()
+                    .unwrap();
+                req
+            })
+            .unwrap()
+        };
+        let ready = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let reply = fixture
+                    .client
+                    .execute(submit(a, Uuid::now_v7()))
+                    .await
+                    .unwrap();
+                if reply.status().is_success() {
+                    let inputs: Value =
+                        serde_json::from_slice(reply.headers()["x-crab-table-inputs"].as_bytes())
+                            .unwrap();
+                    if inputs[0]["scan"]["remote_tasks"] == 1 {
+                        break reply.headers()["x-crab-commit"].clone();
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        })
+        .await
+        .expect("the live peer did not accept a query partition");
+        let id = Uuid::now_v7();
+        gate.pause.store(DURING_SCAN, Ordering::Release);
+        let http = fixture.client.clone();
+        let interrupted_request = submit(a, id);
+        let interrupted = tokio::spawn(async move { http.execute(interrupted_request).await });
+        tokio::time::timeout(Duration::from_secs(30), gate.hit.notified())
+            .await
+            .expect("missing coordinator read");
+        owner.kill().await.unwrap();
+        assert!(interrupted.await.unwrap().is_err());
+        // Do not send a client retry during recovery. Both completion slots
+        // must already exist when the first request reaches the surviving peer.
+        tokio::time::sleep(Duration::from_secs(115)).await;
+        let reply = fixture.client.execute(submit(b, id)).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(reply.headers()["x-crab-commit"], ready);
+        let inputs: Value =
+            serde_json::from_slice(reply.headers()["x-crab-table-inputs"].as_bytes()).unwrap();
+        assert_eq!(inputs[0]["scan"]["reused_tasks"], 2, "{inputs}");
+        let bytes = reply.bytes().await.unwrap();
+        let row = datafusion::arrow::ipc::reader::StreamReader::try_new(bytes.as_ref(), None)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .unwrap()
+                .value(0),
+            6
+        );
+        stop(peer).await;
+        return;
+    }
+    #[cfg(not(feature = "iceberg-query"))]
+    let _ = query;
     fixture.storage_endpoint = endpoint;
     let mut first = fixture.start(&fixture.first).await;
     let mut second = fixture.start(&fixture.second).await;

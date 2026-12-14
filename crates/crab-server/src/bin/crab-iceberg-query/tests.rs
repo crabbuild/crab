@@ -457,3 +457,105 @@ async fn distributed_reduction_only_accepts_independent_additive_rows() {
     assert_eq!(batch, expected);
     assert!(partial::merge(&left, &right[..20]).is_err());
 }
+
+#[tokio::test]
+async fn exchange_colocates_null_groups_and_matches_keys_from_other_mappers() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let parts = 3;
+    let rows = [
+        [Some(-2), None, Some(1)],
+        [Some(1), Some(1), None],
+        [Some(-2), Some(4), Some(5)],
+    ];
+    for (sql, n, expected) in [
+        (
+            "select renamed, count(*) from t group by renamed",
+            1,
+            vec![
+                (None, 2),
+                (Some(-2), 2),
+                (Some(1), 3),
+                (Some(4), 1),
+                (Some(5), 1),
+            ],
+        ),
+        (
+            "select t.renamed, count(*) from t join u on t.renamed=u.renamed group by t.renamed",
+            2,
+            vec![(Some(-2), 4), (Some(1), 9), (Some(4), 1), (Some(5), 1)],
+        ),
+    ] {
+        let names = vec!["t".to_owned(), "u".to_owned()];
+        let aliases = &names[..n];
+        let make = async |i: usize| {
+            let mut schemas = Vec::new();
+            let mut sources = Vec::new();
+            for j in 0..n {
+                let mut data = input(sql, &rows[(i + j) % parts], &[]);
+                frame(&mut data).unwrap();
+                let mut table = frame(&mut data).unwrap();
+                schemas.push(frame(&mut table).unwrap());
+                sources.push(table);
+            }
+            let seen = AtomicU8::new(0);
+            let fetch: Fetch = Arc::new(move |index, _| {
+                let flag = 1 << index;
+                Ok(if seen.fetch_or(flag, Ordering::Relaxed) & flag == 0 {
+                    sources[usize::from(index)].clone()
+                } else {
+                    Bytes::new()
+                })
+            });
+            prepare(sql, aliases, &schemas, fetch).await.unwrap()
+        };
+        let mut maps = Vec::new();
+        for i in 0..parts {
+            let query = make(i).await;
+            let bytes = exchange::run(
+                query,
+                sql,
+                aliases,
+                Operation::Map { partitions: parts },
+                || Err("unexpected read".into()),
+            )
+            .await
+            .unwrap();
+            maps.push(Bytes::from(bytes));
+        }
+        let mut out = Vec::new();
+        for bucket in 0..parts {
+            let mut queue = maps.iter().cloned();
+            let bytes = exchange::run(
+                make(0).await,
+                sql,
+                aliases,
+                Operation::Reduce {
+                    partitions: parts,
+                    bucket,
+                },
+                || Ok(queue.next().unwrap()),
+            )
+            .await
+            .unwrap();
+            out.push(Bytes::from(bytes));
+        }
+        let mut queue = out.into_iter();
+        let result = exchange::run(
+            make(0).await,
+            sql,
+            aliases,
+            Operation::Merge { partitions: parts },
+            || Ok(queue.next().unwrap()),
+        )
+        .await
+        .unwrap();
+        let mut actual = Vec::new();
+        for row in StreamReader::try_new(result.as_slice(), None).unwrap() {
+            let row = row.unwrap();
+            let values = |i| row.column(i).as_any().downcast_ref::<Int64Array>().unwrap();
+            actual.extend(values(0).iter().zip(values(1).iter().map(Option::unwrap)));
+        }
+        actual.sort();
+        assert_eq!(actual, expected);
+    }
+}

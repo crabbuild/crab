@@ -31,7 +31,7 @@ use cellar::{
     sdk::{NodeOutcome, ShutdownMode},
 };
 
-struct Host {
+pub(crate) struct Host {
     cells: crate::cells::runtime::RunningCells,
     transport: crate::peer::PeerTransport,
     stop: CancellationToken,
@@ -40,10 +40,10 @@ struct Host {
     public: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
     _reserved_public: Option<tokio::net::TcpListener>,
     origin: String,
-    server: Option<Arc<super::Server>>,
+    pub(crate) server: Option<Arc<super::Server>>,
     owner_requests: Arc<AtomicUsize>,
     #[cfg(feature = "iceberg-query")]
-    lose_partial: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) lose_partial: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Host {
@@ -64,6 +64,21 @@ impl Host {
         buckets: (Bucket, Bucket),
         durability: crate::CellDurabilityMode,
         root: Option<crate::storage_root::StorageRoot>,
+    ) -> Self {
+        let catalog = root.map(|root| (root, None));
+        Self::configured(directory, name, files, buckets, durability, catalog).await
+    }
+
+    async fn configured(
+        directory: &std::path::Path,
+        name: &str,
+        files: &crate::tests::tls::IdentityFiles,
+        buckets: (Bucket, Bucket),
+        durability: crate::CellDurabilityMode,
+        root: Option<(
+            crate::storage_root::StorageRoot,
+            Option<(&crate::tests::http::Harness, u64)>,
+        )>,
     ) -> Self {
         let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let management = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -125,8 +140,11 @@ impl Host {
         #[cfg(feature = "iceberg-query")]
         let lose_partial = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut peers = peers;
-        let (server, public, reserved) = if let Some(root) = root {
-            let catalog = crate::catalog::CatalogStore::with_cells(root, cells.client.clone());
+        let (server, public, reserved) = if let Some((root, fixture)) = root {
+            let catalog = match fixture {
+                Some((h, _)) => h.server.catalog.clone().unwrap(),
+                None => crate::catalog::CatalogStore::with_cells(root, cells.client.clone()),
+            };
             let (document, _) = catalog.load().await.unwrap();
             let repositories = crate::repository::catalog::materialize(&catalog, document)
                 .await
@@ -135,6 +153,16 @@ impl Host {
                 repositories.into(),
                 super::storage::transfer_admission(&catalog),
             );
+            if let Some((h, memory_bytes)) = fixture {
+                server.cell_capacity.resources.memory_bytes = memory_bytes;
+                server.cell_capacity.admission =
+                    super::capacity::CellRuntimeBudget::from_resources(
+                        server.cell_capacity.resources,
+                    )
+                    .unwrap();
+                server.auth = Some(h.replica_auth());
+                server.s3 = h.server.s3.clone();
+            }
             server.catalog = Some(catalog);
             server.cells = Some(cells.client.clone());
             server.catalog_healthy.store(true, Ordering::Release);
@@ -220,7 +248,7 @@ impl Host {
         }
     }
 
-    async fn stop(self, mode: ShutdownMode) {
+    pub(crate) async fn stop(self, mode: ShutdownMode) {
         let NodeOutcome::Stopped(report) = self.cells.node.shutdown(mode).await.unwrap() else {
             panic!("node was fenced");
         };
@@ -520,11 +548,8 @@ async fn qualify_handoff(
 
 #[cfg(feature = "iceberg-query")]
 pub(crate) async fn query_cluster(
-    run: impl AsyncFnOnce(
-        crate::tests::http::Harness,
-        Arc<super::Server>,
-        Arc<std::sync::atomic::AtomicBool>,
-    ),
+    peer_memory: &[u64],
+    run: impl AsyncFnOnce(crate::tests::http::Harness, &mut Vec<Host>),
 ) {
     let local = tempfile::tempdir().unwrap();
     let bucket = Bucket::open_dev(&local.path().join("objects.sqlite")).unwrap();
@@ -538,19 +563,6 @@ pub(crate) async fn query_cluster(
         mode,
     )
     .await;
-    let root = crate::storage_root::StorageRoot::memory(
-        crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new())),
-        "query-peer",
-    );
-    let second = Host::start_with_catalog(
-        local.path(),
-        "query-worker",
-        &files,
-        (bucket.clone(), bucket),
-        mode,
-        Some(root),
-    )
-    .await;
     let fleet = crate::iceberg::scheduler::Fleet::new(
         first.cells.fleet.clone(),
         first.cells.owner.clone(),
@@ -558,12 +570,26 @@ pub(crate) async fn query_cluster(
     );
     let harness =
         crate::tests::http::Harness::with_query_fleet(first.cells.client.clone(), fleet).await;
-    run(
-        harness,
-        second.server.as_ref().unwrap().clone(),
-        second.lose_partial.clone(),
-    )
-    .await;
-    second.stop(ShutdownMode::Preserve).await;
+    let mut hosts = Vec::new();
+    for (i, &memory) in peer_memory.iter().enumerate() {
+        hosts.push(
+            Host::configured(
+                local.path(),
+                &format!("query-worker-{i}"),
+                &files,
+                (bucket.clone(), bucket.clone()),
+                mode,
+                Some((
+                    harness.server.catalog.as_ref().unwrap().root().clone(),
+                    Some((&harness, memory)),
+                )),
+            )
+            .await,
+        );
+    }
+    run(harness, &mut hosts).await;
+    for peer in hosts {
+        peer.stop(ShutdownMode::Preserve).await;
+    }
     first.stop(ShutdownMode::Preserve).await;
 }

@@ -916,8 +916,18 @@ async fn table_storage_files_are_immutable() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "manual Iceberg demo server; never part of the production binary"]
 async fn demo_server() {
+    demo(Harness::with_ci_key("iceberg").await).await;
+}
+
+#[cfg(all(unix, feature = "iceberg-query"))]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "disposable three-replica Spark and DataFusion qualification"]
+async fn fleet_demo_server() {
+    crate::server::peer_e2e_tests::query_cluster(&[2 << 30; 2], async |h, _| demo(h).await).await;
+}
+
+async fn demo(h: Harness) {
     let dir = std::path::PathBuf::from(std::env::var("CRAB_ICEBERG_DEMO_DIR").unwrap());
-    let h = Harness::with_ci_key("iceberg").await;
     let alice = h.login().await;
     let key = create_key(&h, &alice, "write").await;
     let s3 = serve(&h).await;
