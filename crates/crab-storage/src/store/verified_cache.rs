@@ -1,4 +1,4 @@
-//! Process-local retention for small verified immutable reads.
+//! Process-local retention for small verified ranges and identity-bound bodies.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -11,37 +11,50 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use object_store::path::Path;
 
-use super::Store;
+use super::{ETag, Store};
 use crate::StorageError;
 
-/// Largest unit one entry retains: capsule controls and metadata pages.
+/// Largest unit one entry retains, including small versioned objects.
 const MAX_UNIT_BYTES: u64 = 64 * 1024;
 
-// Accounts for the key, map slots and recency index of one entry.
-const ENTRY_OVERHEAD_BYTES: usize = 256;
+// Two key copies, the value, recency ticks and map slots. Provider
+// token strings are charged separately from their inline headers.
+const ENTRY_OVERHEAD_BYTES: usize = 2 * size_of::<Key>() + size_of::<Body>() + 64;
 
-/// Bounded in-memory retention for immutable units that passed verification.
+/// Bounded in-memory retention for read units that passed verification.
 ///
 /// Attach one cache to a long-lived service store with
 /// [`super::Store::with_verified_read_cache`]; clones share it. Entries are bound
-/// to the store's transport identity and exact byte range, and every hit is
+/// to the store's transport identity and path. Every hit is
 /// verified again before use. Retention is disposable: reads never fail
 /// because an entry is missing or the cache is unavailable.
 #[derive(Clone)]
 pub struct VerifiedReadCache(Arc<Mutex<Entries>>);
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub(super) struct Key {
-    pub(super) transport: (u64, [u8; 32]),
-    pub(super) path: Path,
-    pub(super) range: Range<u64>,
+struct Key {
+    transport: (u64, [u8; 32]),
+    path: Path,
+    unit: Unit,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Unit {
+    Range(Range<u64>),
+    Listed([u8; 32]),
+}
+
+#[derive(Clone)]
+struct Body {
+    bytes: Bytes,
+    receipt: Option<ETag>,
 }
 
 struct Entries {
     capacity: usize,
     bytes: usize,
     tick: u64,
-    values: HashMap<Key, (u64, Bytes)>,
+    values: HashMap<Key, (u64, Body)>,
     recency: BTreeMap<u64, Key>,
 }
 
@@ -58,19 +71,19 @@ impl VerifiedReadCache {
         })))
     }
 
-    pub(super) fn get(&self, key: &Key) -> Option<Bytes> {
+    fn get(&self, key: &Key) -> Option<Body> {
         let mut entries = self.0.lock().ok()?;
         let entries = &mut *entries;
-        let (tick, bytes) = entries.values.get_mut(key)?;
+        let (tick, body) = entries.values.get_mut(key)?;
         entries.tick += 1;
         entries.recency.remove(tick);
         *tick = entries.tick;
         entries.recency.insert(*tick, key.clone());
-        Some(bytes.clone())
+        Some(body.clone())
     }
 
-    pub(super) fn insert(&self, key: Key, bytes: &Bytes) {
-        let cost = weight(&key, bytes.len());
+    fn insert(&self, key: Key, bytes: &Bytes, receipt: Option<ETag>) {
+        let cost = weight(&key, bytes.len(), receipt.as_ref());
         let Ok(mut entries) = self.0.lock() else {
             return;
         };
@@ -78,12 +91,12 @@ impl VerifiedReadCache {
             return;
         }
         entries.remove(&key);
-        while entries.bytes + cost > entries.capacity {
+        while entries.bytes > entries.capacity - cost {
             let Some((_, oldest)) = entries.recency.pop_first() else {
                 break;
             };
             if let Some((_, evicted)) = entries.values.remove(&oldest) {
-                entries.bytes -= weight(&oldest, evicted.len());
+                entries.bytes -= weight(&oldest, evicted.bytes.len(), evicted.receipt.as_ref());
             }
         }
         entries.tick += 1;
@@ -91,12 +104,19 @@ impl VerifiedReadCache {
         entries.bytes += cost;
         entries.recency.insert(tick, key.clone());
         // Copy so a retained slice cannot pin a larger response allocation.
-        entries
-            .values
-            .insert(key, (tick, Bytes::copy_from_slice(bytes)));
+        entries.values.insert(
+            key,
+            (
+                tick,
+                Body {
+                    bytes: Bytes::copy_from_slice(bytes),
+                    receipt,
+                },
+            ),
+        );
     }
 
-    pub(super) fn remove(&self, key: &Key) {
+    fn remove(&self, key: &Key) {
         if let Ok(mut entries) = self.0.lock() {
             entries.remove(key);
         }
@@ -104,7 +124,7 @@ impl VerifiedReadCache {
 }
 
 impl Store {
-    /// Retain small verified immutable reads from this store and its clones.
+    /// Retain small verified ranges and identity-bound bodies from this store and its clones.
     ///
     /// Only reads with a bound transport target are retained. CDN routes keep
     /// their own edge and local-cache contract, and [`Self::without_cdn_route`]
@@ -113,6 +133,51 @@ impl Store {
     pub fn with_verified_read_cache(mut self, cache: VerifiedReadCache) -> Self {
         self.verified_reads = Some(cache);
         self
+    }
+
+    /// Read a complete object, reusing a verified GET only under a fresh identity proof.
+    ///
+    /// Bind the scope to the current authority. `matches` must compare size and
+    /// every listed token, requiring a strong ETag or non-null version from
+    /// a fresh listing. `verify` must check the bytes and their path binding
+    /// without side effects. A racing GET returns its own
+    /// receipt for the caller's snapshot retry. Never use a hit as a write fence.
+    pub async fn read_retained_body<T, E>(
+        &self,
+        path: &Path,
+        scope: [u8; 32],
+        matches: impl Fn(u64, &ETag) -> bool,
+        verify: impl Fn(&[u8]) -> std::result::Result<T, E>,
+    ) -> std::result::Result<(T, ETag), E>
+    where
+        E: From<StorageError>,
+    {
+        let retention = self
+            .cache_key(path, Unit::Listed(scope))
+            .filter(|_| self.cdn.is_none());
+        if let Some((cache, key)) = &retention {
+            self.check_cached_read(path).await?;
+            if let Some(Body {
+                bytes,
+                receipt: Some(receipt),
+            }) = cache.get(key)
+                && matches(bytes.len() as u64, &receipt)
+            {
+                if let Ok(value) = verify(&bytes) {
+                    return Ok((value, receipt));
+                }
+                cache.remove(key);
+            }
+        }
+        let (bytes, receipt) = self.get_with_etag(path).await?;
+        let value = verify(&bytes)?;
+        if let Some((cache, key)) = retention
+            && bytes.len() as u64 <= MAX_UNIT_BYTES
+            && matches(bytes.len() as u64, &receipt)
+        {
+            cache.insert(key, &bytes, Some(receipt.clone()));
+        }
+        Ok((value, receipt))
     }
 
     /// Read and verify one immutable range from the origin, never a CDN edge.
@@ -163,7 +228,7 @@ impl Store {
             return Ok(None);
         };
         self.check_cached_read(path).await?;
-        let Some(bytes) = cache.get(&key) else {
+        let Some(Body { bytes, .. }) = cache.get(&key) else {
             return Ok(None);
         };
         if let Ok(value) = verify(bytes).await {
@@ -190,13 +255,14 @@ impl Store {
         F: Fn(Bytes) -> Fut,
         Fut: Future<Output = std::result::Result<T, E>>,
     {
+        let length = range.end.checked_sub(range.start);
         let retained = self
             .verified_read_key(path, range)
-            .filter(|(_, key)| key.range.end - key.range.start == bytes.len() as u64)
+            .filter(|_| length == Some(bytes.len() as u64))
             .map(|entry| (entry, bytes.clone()));
         let value = verify(bytes).await?;
         if let Some(((cache, key), bytes)) = retained {
-            cache.insert(key, &bytes);
+            cache.insert(key, &bytes, None);
         }
         Ok(value)
     }
@@ -206,35 +272,47 @@ impl Store {
         path: &Path,
         unit: Range<u64>,
     ) -> Option<(&VerifiedReadCache, Key)> {
-        let cache = self.verified_reads.as_ref()?;
-        // Routed and staged prefixes carry no transport proof; their reads
-        // must not reuse bytes captured through another physical store.
-        let target = self.read_prefix_target_identity(path)?;
         let length = unit.end.checked_sub(unit.start)?;
-        (length != 0 && length <= MAX_UNIT_BYTES).then(|| {
-            (
-                cache,
-                Key {
-                    transport: (self.immutable_cache_identity, *target),
-                    path: path.clone(),
-                    range: unit,
-                },
-            )
-        })
+        if !(1..=MAX_UNIT_BYTES).contains(&length) {
+            return None;
+        }
+        self.cache_key(path, Unit::Range(unit))
+    }
+
+    fn cache_key(&self, path: &Path, unit: Unit) -> Option<(&VerifiedReadCache, Key)> {
+        let cache = self.verified_reads.as_ref()?;
+        // Routed and staged prefixes carry no transport proof.
+        let target = self.read_prefix_target_identity(path)?;
+        Some((
+            cache,
+            Key {
+                transport: (self.immutable_cache_identity, *target),
+                path: path.clone(),
+                unit,
+            },
+        ))
     }
 }
 
 impl Entries {
     fn remove(&mut self, key: &Key) {
-        if let Some((tick, bytes)) = self.values.remove(key) {
+        if let Some((tick, body)) = self.values.remove(key) {
             self.recency.remove(&tick);
-            self.bytes -= weight(key, bytes.len());
+            self.bytes -= weight(key, body.bytes.len(), body.receipt.as_ref());
         }
     }
 }
 
-fn weight(key: &Key, bytes: usize) -> usize {
+fn weight(key: &Key, bytes: usize, receipt: Option<&ETag>) -> usize {
+    let tokens = receipt.map_or(0, |token| {
+        token
+            .e_tag
+            .as_ref()
+            .map_or(0, String::len)
+            .saturating_add(token.version.as_ref().map_or(0, String::len))
+    });
     bytes
+        .saturating_add(tokens)
         .saturating_add(key.path.as_ref().len())
         .saturating_add(ENTRY_OVERHEAD_BYTES)
 }

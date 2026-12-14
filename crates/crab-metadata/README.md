@@ -149,6 +149,15 @@ resolve fresh activation records; publication re-reads edited heads, validates
 expected old OIDs and uses conditional writes. Unrelated ref movement therefore
 does not restart push discovery. Fetch and other reads retain stable captures.
 
+A service store with verified read retention can reuse small ref-head bodies
+across captures, including before the first checkpoint. Each listed key must
+match the retained GET's size and all listed provider tokens, including a
+strong ETag or non-null version. Hits recheck read authority, canonical head
+encoding and the ref-name key. The scope binds the repository and restore
+epoch. A warm stable capture still lists twice and resolves activations each
+time. Push discovery keeps its single inventory. Bounded diagnostics and
+edited-head CAS reads always bypass this retention.
+
 Checkpoint format 1 (`CRBCKP01`) includes an optional authenticated ref-head cache
 inside the existing checkpoint body. `capture_ref_head_snapshot` retains the
 exact committed/prepared heads and provider tokens for complete-view owners;
@@ -183,6 +192,14 @@ point proofs in bounded concurrent waves for both leaves and selected compacted
 members. Ordered reconciliation still validates prior closures, removed objects
 and resulting tip membership. Unselected members and payloads remain cold.
 This changes neither catalog precedence nor GC authority.
+
+Git snapshot reconciliation groups tip reads for a shared visibility body
+on a publication leaf with at least 16 live refs. The body must fit both
+8 MiB and three 8 KiB leaves per ref. The first missing proof reads that
+range once for the scan. Each selected page still passes the usual hash,
+admission and membership checks. The scan releases its buffer before later
+point lookups. Sparse, compacted and catalog reads keep their own paging.
+Ref-head capture and publication are unchanged.
 
 Service stores with a `VerifiedReadCache` let later captures reuse run controls,
 trailers, catalog and visibility sections, checkpoint ref-head caches and pages

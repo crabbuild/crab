@@ -19,13 +19,16 @@ async fn discover_head(server: &Server, repo: &Repository) {
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
     let window = async {
-        // Follow snapshots that other probes verified. Probing every
-        // repository each pass costs origin LISTs even when idle.
-        let observed = repo.observed(server, &cancel).await?.source.source_token;
-        if repo.dataset_source.lock().await.as_ref() == Some(&observed) {
+        let previous = repo.dataset_source.lock().await.clone();
+        if previous.is_some() && repo.observed_source().await == previous {
             return Ok(());
         }
-        let data = match open(server, repo, None, &cancel).await {
+        let opened = repo.open(server, &cancel).await?;
+        let observed = opened.source.source_token.clone();
+        if previous.as_ref() == Some(&observed) {
+            return Ok(());
+        }
+        let data = match open_snapshot(opened, None, &cancel).await {
             Ok(data) => data,
             Err(problem) if without_manifest(&problem) => {
                 *repo.dataset_source.lock().await = Some(observed);
@@ -44,8 +47,6 @@ async fn discover_head(server: &Server, repo: &Repository) {
                 server.dataset_indexes.wake();
             }
         }
-        // `open` may have probed a newer snapshot; recording the older token
-        // only makes the next pass check that snapshot once more.
         *repo.dataset_source.lock().await = Some(observed);
         Ok::<_, Problem>(())
     };

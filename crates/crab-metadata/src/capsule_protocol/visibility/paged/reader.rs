@@ -19,6 +19,7 @@ pub struct CapsuleVisibilityReader {
     maximum: u64,
     length: u64,
     hash: String,
+    prefetch_tips: bool,
     complete: std::sync::OnceLock<std::sync::Arc<CapsuleVisibilityDelta>>,
     cache: std::sync::Arc<PageCache>,
 }
@@ -44,6 +45,7 @@ impl CapsuleVisibilityReader {
             maximum,
             length: range.length(),
             hash: range.blake3().to_owned(),
+            prefetch_tips: false,
             complete: std::sync::OnceLock::new(),
             cache,
         })
@@ -52,6 +54,36 @@ impl CapsuleVisibilityReader {
     /// Return the exact number of ref headers advertised by this captured descriptor.
     pub fn ref_count(&self) -> u32 {
         self.descriptor.refs.count
+    }
+
+    pub(crate) fn coalesce_tips(&mut self) {
+        // A shared tip can probe three 8 KiB leaves (dictionary, reverse
+        // ordinal and bitmap). Keep sparse histories on exact page reads.
+        let bytes = self.descriptor.body_bytes;
+        self.prefetch_tips = self.descriptor.shared.is_some()
+            && self.ref_count() >= 16
+            && bytes <= self.maximum.min(PageCache::MAX_SCAN_BYTES)
+            && bytes <= u64::from(self.ref_count()) * (3 * SHARED_LEAF_BYTES as u64);
+    }
+
+    pub(crate) fn tip_scan(self: &std::sync::Arc<Self>) -> std::sync::Arc<Self> {
+        if !self.prefetch_tips {
+            return self.clone();
+        }
+        // Construction checked this span. Never pin the scan buffer in
+        // retained per-ref layers or widen their later point lookups.
+        let region = self.offset..self.offset + self.descriptor.body_bytes;
+        std::sync::Arc::new(Self {
+            path: self.path.clone(),
+            offset: self.offset,
+            descriptor: self.descriptor.clone(),
+            maximum: self.maximum,
+            length: self.length,
+            hash: self.hash.clone(),
+            prefetch_tips: false,
+            complete: std::sync::OnceLock::new(),
+            cache: std::sync::Arc::new(PageCache::for_scan(region)),
+        })
     }
 
     pub(crate) fn coalesce_small_edit(&mut self, headroom: &std::sync::atomic::AtomicU64) {

@@ -495,3 +495,138 @@ async fn bounded_ref_capture_keeps_stability_validation_and_list_optional_tokens
             .is_err()
     );
 }
+
+fn service_layout(layout: &StoreLayout<Store>) -> StoreLayout<Store> {
+    StoreLayout::new(
+        layout
+            .store()
+            .clone()
+            .with_target_identity([1; 32])
+            .with_verified_read_cache(crab_storage::VerifiedReadCache::new(1 << 20)),
+        layout.repo_prefix().to_owned(),
+    )
+}
+
+#[tokio::test]
+async fn repeated_captures_and_push_discovery_require_fresh_strong_identities() {
+    for identity in [
+        Identity::ETag,
+        Identity::Version,
+        Identity::WeakETag,
+        Identity::NullVersion,
+        Identity::EmptyVersion,
+        Identity::Absent,
+    ] {
+        let (layout, root, store) = fixture(identity, false, false).await;
+        store.replacements.lock().unwrap().clear();
+        let layout = service_layout(&layout);
+        let cold = capture_ref_head_snapshot(&layout, &root).await.unwrap();
+        store.reads.lock().unwrap().clear();
+        store.lists.store(0, Ordering::SeqCst);
+        let warm = capture_ref_head_snapshot(&layout, &root).await.unwrap();
+        assert_eq!(warm.heads(), cold.heads());
+        assert_eq!(warm.identities, cold.identities);
+        assert_eq!(
+            load_ref_heads_for_push(&layout, &root).await.unwrap().len(),
+            2
+        );
+        let reads = store.reads.lock().unwrap().values().sum::<usize>();
+        let expected = if matches!(identity, Identity::ETag | Identity::Version) {
+            0
+        } else {
+            4
+        };
+        assert_eq!(
+            (reads, store.lists.load(Ordering::SeqCst)),
+            (expected, 3),
+            "{identity:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn warm_capture_observes_replacement_creation_and_deletion() {
+    let (layout, root, store) = fixture(Identity::ETag, false, false).await;
+    let layout = service_layout(&layout);
+    let name = "refs/heads/changed";
+    let path = layout.capsule_ref_head_path(&capsule_ref_name_key(name));
+    store.replacements.lock().unwrap().clear();
+    // Same encoded length, different provider identity and authority epoch.
+    let retired = CapsuleRefHead::from_root(name, "2".repeat(64), None, None)
+        .unwrap()
+        .encode()
+        .unwrap();
+    capture_ref_heads(&layout, &root).await.unwrap();
+    store.reads.lock().unwrap().clear();
+    layout.store().put_overwrite(&path, retired).await.unwrap();
+    let new = "refs/heads/new";
+    let new_path = layout.capsule_ref_head_path(&capsule_ref_name_key(new));
+    let head = CapsuleRefHead::from_root(new, root.ref_epoch().to_owned(), None, None).unwrap();
+    layout
+        .store()
+        .create_strict(&new_path, head.encode().unwrap())
+        .await
+        .unwrap();
+    let (heads, _) = capture_ref_heads(&layout, &root).await.unwrap();
+    assert_eq!(
+        heads
+            .iter()
+            .map(CapsuleRefHead::ref_name)
+            .collect::<Vec<_>>(),
+        [new, "refs/heads/unchanged"]
+    );
+    store.inner.delete(&new_path).await.unwrap();
+    let (heads, _) = capture_ref_heads(&layout, &root).await.unwrap();
+    assert_eq!(
+        heads
+            .iter()
+            .map(CapsuleRefHead::ref_name)
+            .collect::<Vec<_>>(),
+        ["refs/heads/unchanged"]
+    );
+    assert_eq!(
+        *store.reads.lock().unwrap(),
+        BTreeMap::from([(path.to_string(), 1), (new_path.to_string(), 1)])
+    );
+}
+
+#[tokio::test]
+async fn retained_prepared_heads_require_current_activation() {
+    let (layout, root, store, preparing, oid) = prepared_head_fixture().await;
+    store.replacements.lock().unwrap().clear();
+    let layout = service_layout(&layout);
+    let path = layout.capsule_transaction_path(preparing.activation_id());
+    let (_, active) = capture_ref_heads(&layout, &root).await.unwrap();
+    assert!(active.is_empty());
+    store.reads.lock().unwrap().clear();
+    layout
+        .store()
+        .put_overwrite(&path, preparing.commit().unwrap().encode().unwrap())
+        .await
+        .unwrap();
+    let (heads, active) = capture_ref_heads(&layout, &root).await.unwrap();
+    assert!(
+        heads
+            .iter()
+            .any(|head| head.visible(&active).oid() == Some(oid.as_str()))
+    );
+    assert_eq!(
+        *store.reads.lock().unwrap(),
+        BTreeMap::from([(path.to_string(), 1)])
+    );
+    store.inner.delete(&path).await.unwrap();
+    assert!(capture_ref_heads(&layout, &root).await.is_err());
+}
+
+#[tokio::test]
+async fn bounded_diagnostics_bypass_retained_ref_heads() {
+    let (layout, root, store) = fixture(Identity::ETag, false, false).await;
+    store.replacements.lock().unwrap().clear();
+    let layout = service_layout(&layout);
+    capture_ref_heads(&layout, &root).await.unwrap();
+    store.reads.lock().unwrap().clear();
+    capture_ref_heads_bounded(&layout, &root, 2, 16 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(store.reads.lock().unwrap().values().sum::<usize>(), 2);
+}

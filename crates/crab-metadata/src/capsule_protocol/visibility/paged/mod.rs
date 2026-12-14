@@ -6,6 +6,7 @@ use crate::git_visibility::{
 use crate::pages::{Kind, PageRef, Writer};
 use crate::shared_visibility as shared;
 
+const SHARED_LEAF_BYTES: usize = 8 * 1024;
 const INLINE_ROOT_BYTES: usize = 4 * 1024;
 
 #[cfg(feature = "storage")]
@@ -64,7 +65,7 @@ pub(super) fn encode(delta: &CapsuleVisibilityDelta) -> Result<Bytes> {
     let mut writer = if compact {
         Writer::with_targets(4 * 1024, 4 * 1024)
     } else {
-        Writer::with_targets(8 * 1024, 32 * 1024)
+        Writer::with_targets(SHARED_LEAF_BYTES, 32 * 1024)
     };
     if shared {
         return encode_shared(delta, writer);

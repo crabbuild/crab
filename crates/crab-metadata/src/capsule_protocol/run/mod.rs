@@ -766,8 +766,11 @@ impl CapsuleRunControl {
                     reader.map(|mut reader| {
                         // A publication leaf has one owner. Compacted members keep
                         // their shared pool and selected-member read boundaries.
-                        if let Some(headroom) = read_ahead.filter(|_| self.level == 0) {
-                            reader.coalesce_small_edit(headroom);
+                        if self.level == 0 {
+                            match read_ahead {
+                                Some(headroom) => reader.coalesce_small_edit(headroom),
+                                None => reader.coalesce_tips(),
+                            }
                         }
                         ControlVisibility::Paged(std::sync::Arc::new(reader))
                     })

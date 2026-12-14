@@ -224,7 +224,8 @@ not stop another release, a direct `crab://` writer or an external automation jo
 that can write the same storage root. Stop every writer before taking the
 recovery point. Do not run mixed application/Cellar versions against that root.
 
-1. Close public ingress and pause automation and direct-storage writers. Record
+1. Close public ingress (see [AWS maintenance rules](#show-maintenance-on-an-aws-application-load-balancer))
+   and pause automation and direct-storage writers. Record
    the exact source, image/chart digests, Cellar version, storage root and schema
    preparation state. Keep private management available while draining.
 2. Stop the existing servers normally and confirm successful shutdown. A handoff
@@ -300,6 +301,27 @@ Crab acknowledges an upload after verified object publication; that work can
 continue after the client finishes sending bytes. A shorter client timeout can
 start overlapping retries while the original publication still drains. The
 qualification receipt records the selected client timeout.
+
+### Show maintenance on an AWS Application Load Balancer
+
+For step 1, [maintenance.py](maintenance.py) builds temporary HTTPS listener
+rules for a single hostname. Check that priorities 1 and 2 are free and
+precede the normal host rule. With the deployment directory on the Python
+path, call `maintenance_rules(hostname)` and pass each result to
+`elbv2.create_rule(ListenerArn=listener, **rule)` in order. Record each
+returned rule ARN immediately, including on a partial install.
+
+Both rules return HTTP 503 without contacting the servers. Browser GETs that
+accept HTML get the [standalone page](maintenance.html), which retries the
+same URL every 30 seconds. Other requests get plain text. Verify both
+responses before stopping writers. If setup fails while the original
+servers are healthy, remove the rules created by this attempt. During
+recovery keep ingress closed until the replacement is ready. Remove the
+recorded rules in reverse order and verify normal ingress.
+
+Keep the page self-contained and within the
+[ALB fixed-response limit](https://docs.aws.amazon.com/elasticloadbalancing/latest/APIReference/API_FixedResponseActionConfig.html)
+of 1,024 characters. No server assets are available during replacement.
 
 ## Qualify changes
 

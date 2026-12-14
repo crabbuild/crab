@@ -68,8 +68,10 @@ dependency source before asserting provider behavior.
   Source: `crates/crab-storage/src/identity.rs`.
 
 - Verified read retention binds bytes to the store instance, transport target,
-  path and exact range; routed or staged prefixes, CDN routes and
-  `without_cdn_route` stores never reuse it. Hits run the verifier again and a
+  path and exact range or scoped whole body. `read_retained_body` requires
+  fresh listed size and provider identity proof on every reuse. A cached
+  receipt cannot authorize a write. Routed or staged prefixes, CDN routes
+  and `without_cdn_route` stores never reuse it. Hits run the verifier again and a
   rejected hit is dropped. Pass only this store's origin bytes to
   `verify_and_retain`. Source and sibling tests in
   `crates/crab-storage/src/store/verified_cache.rs` and `verified_cache_tests.rs`.

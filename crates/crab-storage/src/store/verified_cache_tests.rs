@@ -109,19 +109,19 @@ fn key(path: &str, range: Range<u64>) -> Key {
     Key {
         transport: (1, [7; 32]),
         path: Path::from(path),
-        range,
+        unit: Unit::Range(range),
     }
 }
 
 #[test]
 fn eviction_keeps_recently_used_entries_within_capacity() {
     let body = Bytes::from(vec![1; 1024]);
-    let cache = VerifiedReadCache::new(3 * weight(&key("a", 0..1024), body.len()));
-    cache.insert(key("a", 0..1024), &body);
-    cache.insert(key("b", 0..1024), &body);
-    cache.insert(key("c", 0..1024), &body);
+    let cache = VerifiedReadCache::new(3 * weight(&key("a", 0..1024), body.len(), None));
+    cache.insert(key("a", 0..1024), &body, None);
+    cache.insert(key("b", 0..1024), &body, None);
+    cache.insert(key("c", 0..1024), &body, None);
     assert!(cache.get(&key("a", 0..1024)).is_some());
-    cache.insert(key("d", 0..1024), &body);
+    cache.insert(key("d", 0..1024), &body, None);
 
     let retained = ["a", "b", "c", "d"].map(|path| cache.get(&key(path, 0..1024)).is_some());
     assert_eq!(retained, [true, false, true, true]);
@@ -130,7 +130,7 @@ fn eviction_keeps_recently_used_entries_within_capacity() {
 #[test]
 fn entries_bind_the_exact_range_and_transport() {
     let cache = VerifiedReadCache::new(1 << 20);
-    cache.insert(key("a", 0..4), &Bytes::from_static(b"body"));
+    cache.insert(key("a", 0..4), &Bytes::from_static(b"body"), None);
     let other_transport = Key {
         transport: (2, [7; 32]),
         ..key("a", 0..4)
@@ -143,6 +143,60 @@ fn entries_bind_the_exact_range_and_transport() {
 #[test]
 fn oversized_units_are_not_retained() {
     let cache = VerifiedReadCache::new(64);
-    cache.insert(key("a", 0..128), &Bytes::from(vec![0; 128]));
+    cache.insert(key("a", 0..128), &Bytes::from(vec![0; 128]), None);
     assert!(cache.get(&key("a", 0..128)).is_none());
+}
+
+#[tokio::test]
+async fn retained_bodies_bind_the_receipt_and_do_not_alias_ranges_or_other_scopes() {
+    let (store, path, reads) = counted(true, true).await;
+    let (bytes, receipt) = store.get_with_etag(&path).await.unwrap();
+    let matches = |size, token: &ETag| size == bytes.len() as u64 && token == &receipt;
+    let verify = |data: &[u8]| Ok::<_, StorageError>(Bytes::copy_from_slice(data));
+    store.read_retained(&path, 0..10, accept).await.unwrap();
+    for scope in [[1; 32], [1; 32], [2; 32]] {
+        let loaded = store
+            .read_retained_body(&path, scope, matches, verify)
+            .await
+            .unwrap();
+        assert_eq!(loaded, (bytes.clone(), receipt.clone()));
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 4);
+
+    let strict = store.without_cdn_route();
+    strict
+        .read_retained_body(&path, [1; 32], matches, verify)
+        .await
+        .unwrap();
+    assert_eq!(reads.load(Ordering::Relaxed), 5);
+}
+
+#[tokio::test]
+async fn retained_bodies_recheck_authority_before_reuse() {
+    struct Denied;
+    #[async_trait::async_trait]
+    impl crate::ReadAuthorization for Denied {
+        async fn check(&self) -> crate::Result<()> {
+            Err(StorageError::Forbidden {
+                path: "expired".into(),
+            })
+        }
+    }
+    let (store, path, reads) = counted(true, true).await;
+    let matches = |size, token: &ETag| size == 10 && token.e_tag.is_some();
+    let verify = |_: &[u8]| Ok::<_, StorageError>(());
+    store
+        .read_retained_body(&path, [1; 32], matches, verify)
+        .await
+        .unwrap();
+    let denied = store
+        .with_read_authorization(Arc::new(Denied), "repo")
+        .unwrap();
+    assert!(matches!(
+        denied
+            .read_retained_body(&path, [1; 32], matches, verify)
+            .await,
+        Err(StorageError::ReadRejected { .. })
+    ));
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
 }

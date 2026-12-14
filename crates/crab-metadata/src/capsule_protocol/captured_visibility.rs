@@ -290,7 +290,7 @@ impl CapturedVisibility {
 
     /// Apply one authenticated control without widening to mutable ref state.
     pub async fn apply(&mut self, control: &CapsuleControl) -> Result<()> {
-        let Some((reader, headers)) = control.paged_visibility_headers(&self.store).await? else {
+        let Some((retained, headers)) = control.paged_visibility_headers(&self.store).await? else {
             // No payload skips OID changes, not deletion of an entire ref.
             // Prior layers still anchor already captured descendant closures.
             for edit in control.transaction().edits() {
@@ -300,6 +300,7 @@ impl CapturedVisibility {
             }
             return Ok(());
         };
+        let reader = retained.tip_scan();
         let edits = control.transaction().edits();
         // A tip's own edit evidence does not depend on earlier closure layers.
         // Serial reads cost one storage round trip per page per ref, so read
@@ -393,7 +394,7 @@ impl CapturedVisibility {
             self.layers.push(Layer {
                 parent,
                 initial_ref: None,
-                edit: Some((reader.clone(), edit.ref_name().to_owned(), header)),
+                edit: Some((retained.clone(), edit.ref_name().to_owned(), header)),
             });
             self.refs.insert(edit.ref_name().to_owned(), index);
         }

@@ -508,7 +508,8 @@ pub async fn load_capsule_run_git_control(
 }
 
 // Catalog capture can coalesce small visibility bodies within admitted headroom.
-// Git views retain selected paging; both paths keep payloads cold and authenticate pages.
+// Git reconciliation may group dense tip proofs. Both paths keep Git
+// payloads cold and authenticate each selected page.
 pub(super) async fn load_run_git_control(
     router: &StoreLayout<Store>,
     pointer: &super::CapsulePointer,
@@ -679,7 +680,8 @@ pub async fn load_ref_heads_for_push(
         load_checkpoint_ref_heads(router, root, origin.as_deref()),
         list_ref_head_objects(router),
     )?;
-    Ok(load_ref_head_bodies(router, &objects, &cached, None)
+    let scope = origin.map(|_| ref_head_scope(root));
+    Ok(load_ref_head_bodies(router, &objects, &cached, scope, None)
         .await?
         .into_iter()
         .map(|(_, head, _)| head)
@@ -728,7 +730,7 @@ impl RefHeadSnapshot {
     }
 }
 
-/// Capture a stable inventory, reusing only checkpoint bodies with matching physical identities.
+/// Capture a stable inventory, reusing only bodies with matching physical identities.
 pub async fn capture_ref_head_snapshot(
     router: &StoreLayout<Store>,
     root: &super::RepositoryRoot,
@@ -781,8 +783,8 @@ async fn capture_ref_head_snapshot_inner(
     root: &super::RepositoryRoot,
     budget: Option<&RefCaptureBudget>,
 ) -> Result<RefHeadSnapshot> {
-    // Retain only the preceding attempt's bodies. A provider identity from the
-    // next listing must still match before a body can be reused. Empty tokens
+    // A checkpoint, retained GET or preceding attempt can supply a body. The
+    // fresh listing must still identify it before reuse. Empty tokens
     // and S3's mutable null version do not identify content; always GET those
     // bodies again unless an ETag identifies them. Activations are never cached.
     let origin = super::ref_head::cache::origin(router);
@@ -799,6 +801,10 @@ async fn capture_ref_head_snapshot_inner(
         },
         list_ref_head_objects_bounded(router, budget),
     )?;
+    let scope = origin
+        .as_ref()
+        .filter(|_| budget.is_none())
+        .map(|_| ref_head_scope(root));
     for attempt in 0_u32..32 {
         // Independent writers need not settle within eight short probes. Keep
         // a finite retry bound and reuse the preceding final inventory; success
@@ -807,7 +813,7 @@ async fn capture_ref_head_snapshot_inner(
             let delay = std::time::Duration::from_millis(10_u64 << (attempt - 1).min(4));
             tokio::time::sleep(delay).await;
         }
-        let loaded = load_ref_head_bodies(router, &before, &previous, budget).await?;
+        let loaded = load_ref_head_bodies(router, &before, &previous, scope, budget).await?;
         let matched = loaded
             .iter()
             .all(|(object, _, etag)| listed_version_matches(object, etag));
@@ -901,47 +907,65 @@ async fn load_checkpoint_ref_heads(
     Ok(cached)
 }
 
+// The transport and path are bound by Store. Separate the same physical
+// keys across repository replacement and restore, even with coincident tokens.
+fn ref_head_scope(root: &super::RepositoryRoot) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new_derive_key("crab ref head capture v1");
+    hash.update(root.repository_id().as_bytes());
+    hash.update(root.ref_epoch().as_bytes());
+    *hash.finalize().as_bytes()
+}
+
 async fn load_ref_head_bodies(
     router: &StoreLayout<Store>,
     objects: &[ObjectMeta],
     cached: &RefHeadBodies,
+    scope: Option<[u8; 32]>,
     budget: Option<&RefCaptureBudget>,
 ) -> Result<Vec<(ObjectMeta, CapsuleRefHead, ETag)>> {
     futures_util::stream::iter(objects.iter().cloned().map(|object| {
+        let identified = super::ref_head::cache::identifies_body(
+            object.e_tag.as_deref(),
+            object.version.as_deref(),
+        );
         let cached = cached
             .get(&object.location)
-            .filter(|(_, etag)| {
-                super::ref_head::cache::identifies_body(
-                    object.e_tag.as_deref(),
-                    object.version.as_deref(),
-                ) && listed_version_matches(&object, etag)
-            })
+            .filter(|(_, etag)| identified && listed_version_matches(&object, etag))
             .cloned();
         async move {
-            let (head, etag) = match cached {
-                Some(cached) => cached,
-                None => {
-                    let (bytes, etag) = match budget {
-                        Some(budget) => {
-                            budget.consume(object.size)?;
-                            router
-                                .store()
-                                .get_with_etag_bounded(&object.location, object.size)
-                                .await?
-                        }
-                        None => router.store().get_with_etag(&object.location).await?,
-                    };
-                    let head = CapsuleRefHead::decode(&bytes)?;
-                    if router.capsule_ref_head_path(&capsule_ref_name_key(head.ref_name()))
-                        != object.location
-                    {
-                        return Err(corrupt(
-                            &object.location,
-                            "capsule ref-head key does not match its ref name",
-                        ));
-                    }
-                    (head, etag)
+            let decode = |bytes: &[u8]| {
+                let head = CapsuleRefHead::decode(bytes)?;
+                if router.capsule_ref_head_path(&capsule_ref_name_key(head.ref_name()))
+                    != object.location
+                {
+                    return Err(corrupt(
+                        &object.location,
+                        "capsule ref-head key does not match its ref name",
+                    ));
                 }
+                Ok(head)
+            };
+            let store = router.store();
+            let (head, etag) = if let Some(cached) = cached {
+                cached
+            } else if let Some(budget) = budget {
+                budget.consume(object.size)?;
+                let (bytes, etag) = store
+                    .get_with_etag_bounded(&object.location, object.size)
+                    .await?;
+                (decode(&bytes)?, etag)
+            } else if let Some(scope) = scope.filter(|_| identified) {
+                store
+                    .read_retained_body(
+                        &object.location,
+                        scope,
+                        |size, etag| size == object.size && listed_version_matches(&object, etag),
+                        decode,
+                    )
+                    .await?
+            } else {
+                let (bytes, etag) = store.get_with_etag(&object.location).await?;
+                (decode(&bytes)?, etag)
             };
             Ok((object, head, etag))
         }

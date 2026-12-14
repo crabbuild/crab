@@ -371,6 +371,23 @@ enum FilterSource<'a> {
     Built(usize),
 }
 
+pub(super) async fn follow(
+    server: &Server,
+    repo: &Repository,
+    cancel: &CancellationToken,
+) -> Result<(), Error> {
+    if let Some(observed) = repo.observed_source().await
+        && repo.code_index_source.lock().await.as_ref() == Some(&observed)
+    {
+        return Ok(());
+    }
+    // Probe only after admission, since a push can race the wait.
+    if let Ok(_permit) = server.maintenance_admission.clone().acquire_owned().await {
+        *repo.code_index_source.lock().await = reconcile(server, repo, cancel).await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
     loop {
         tokio::select! {
@@ -379,23 +396,9 @@ pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
         }
         for repo in server.repositories.values() {
             let cancel = server.cancellation.child_token();
-            let work = async {
-                // Follow snapshots that other probes verified. Probing every
-                // repository each pass costs origin LISTs even when idle.
-                let observed = repo.observed(&server, &cancel).await?.source.source_token;
-                if repo.code_index_source.lock().await.as_ref() == Some(&observed) {
-                    return Ok(());
-                }
-                let permit = server.maintenance_admission.clone().acquire_owned().await;
-                if let Ok(_permit) = permit {
-                    *repo.code_index_source.lock().await =
-                        reconcile(&server, &repo, &cancel).await?;
-                }
-                Ok::<_, Error>(())
-            };
             tokio::select! {
                 () = server.cancellation.cancelled() => return Ok(()),
-                result = work => if let Err(error) = result {
+                result = follow(&server, &repo, &cancel) => if let Err(error) = result {
                     tracing::warn!(repository_id = %repo.id, ?error, "Code search index reconciliation was deferred");
                 }
             }

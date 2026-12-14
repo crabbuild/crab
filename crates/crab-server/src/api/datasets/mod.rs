@@ -277,7 +277,14 @@ async fn open(
 ) -> Result<Dataset, Problem> {
     // Dataset responses are no-store, so every page and discovery candidate
     // shares the browse probe window instead of probing origin per request.
-    let opened = repo.open(server, cancel).await?;
+    open_snapshot(repo.open(server, cancel).await?, rev, cancel).await
+}
+
+async fn open_snapshot(
+    opened: crate::repository::BrowseRepository,
+    rev: Option<Revision>,
+    cancel: &CancellationToken,
+) -> Result<Dataset, Problem> {
     let git = &opened.git;
     let revision = match rev {
         Some(revision) => revision,
