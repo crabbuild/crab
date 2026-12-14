@@ -23,7 +23,7 @@ const MANIFEST: &[u8] = br#"{
     ]}]
 }"#;
 
-const SHARDED_MANIFEST: &[u8] = br#"{"version":2,"configurations":[{"name":"default","splits":[{"name":"train","format":"parquet","schema":"schema.json","inventory":"inventory.json"}]}]}"#;
+pub(super) const SHARDED_MANIFEST: &[u8] = br#"{"version":2,"configurations":[{"name":"default","splits":[{"name":"train","format":"parquet","schema":"schema.json","inventory":"inventory.json"}]}]}"#;
 const SHARDED_SCHEMA: &[u8] = br#"{"version":1,"equality":1,"fields":[
     {"id":1,"name":"key","type":"int64","nullable":false,"source":["id"]},
     {"id":2,"name":"label","type":"utf8","nullable":false,"source":["text"]},
@@ -1803,6 +1803,11 @@ async fn exercise_lfs_inventory(body: Vec<u8>, fixture: LfsFixture) {
     );
     let warm: Value = serde_json::from_slice(&warm.bytes().await.unwrap()).unwrap();
     assert_eq!(warm, page);
+    eprintln!("warm store reads={:?}", counter.counts());
+    if fixture == LfsFixture::Small {
+        assert!(counter.counts().heads <= 3);
+        assert!(counter.counts().body_requests() <= 3);
+    }
     assert_eq!(data_reads(), 0);
     let metrics = h.server.metrics.render(Default::default());
     assert!(metrics.lines().any(
@@ -1865,6 +1870,39 @@ async fn exercise_lfs_inventory(body: Vec<u8>, fixture: LfsFixture) {
         assert!(reads().is_empty());
     }
     if fixture == LfsFixture::Small {
+        for (sql, expected) in [
+            (
+                "SELECT count(*) AS n FROM data WHERE key > 10",
+                json!(count),
+            ),
+            (
+                "SELECT SUM(key) AS n FROM data WHERE key <= 10",
+                json!(10 * count),
+            ),
+            ("SELECT MIN(key) AS n FROM data WHERE key != 10", json!(20)),
+            ("SELECT MAX(key) AS n FROM data WHERE key < 10", Value::Null),
+        ] {
+            let url = format!("{root}/sql?{query}&query={}", urlencoding::encode(sql));
+            assert_eq!(h.json(&url, &cookie).await["rows"], json!([{"n":expected}]));
+        }
+        for (op, value) in [("lt", 10), ("gt", 20)] {
+            let miss = format!("{root}/filter?{query}&column=key&op={op}&value={value}&columns=1");
+            assert_eq!(h.json(&miss, &cookie).await["rows"], json!([]));
+        }
+        assert!(reads().is_empty());
+        for (op, value, first) in [
+            ("lt", 20, 0),
+            ("le", 10, 0),
+            ("ge", 20, 1),
+            ("gt", 10, 1),
+            ("ne", 10, 1),
+        ] {
+            let url = format!(
+                "{root}/filter?{query}&column=key&op={op}&value={value}&columns=2&length=1"
+            );
+            let response = h.json(&url, &cookie).await;
+            assert_eq!(response["rows"][0]["row_idx"], first, "{op}");
+        }
         let filtered = format!("{root}/filter?{query}&column=key&op=eq&value=20&columns=1");
         let first = h.json(&filtered, &cookie).await;
         let last = first["rows"].as_array().unwrap().last().unwrap()["row_idx"]
@@ -1872,6 +1910,18 @@ async fn exercise_lfs_inventory(body: Vec<u8>, fixture: LfsFixture) {
             .unwrap();
         assert!(first["next_offset"].as_u64().unwrap() > last);
         let token = first["next_cursor"].as_str().unwrap();
+        let invalid = h
+            .http
+            .get(format!(
+                "{}{}&cursor={token}",
+                h.origin,
+                filtered.replace("op=eq", "op=ge")
+            ))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), reqwest::StatusCode::BAD_REQUEST);
         let second = h.json(&format!("{filtered}&cursor={token}"), &cookie).await;
         assert_eq!(second["rows"][0]["row_idx"], last + 2);
     }
@@ -1904,6 +1954,95 @@ async fn exercise_lfs_inventory(body: Vec<u8>, fixture: LfsFixture) {
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(reads(), [ObjectReadKind::Head]);
+    }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_revision_reuses_verified_pages_and_invalidates_only_changed_inputs() {
+    use crab_storage::{Store, test_support::CountingObjectStore};
+    let count = 48;
+    let counter = Arc::new(CountingObjectStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let h = Harness::new_with_store(false, false, Store::new(counter.clone())).await;
+    h.initialize_directory().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let cookie = h.login().await;
+    let mut files: Vec<_> = (0..count)
+        .map(|i| (format!("p-{i}.parquet"), parquet(&[(i, "row")])))
+        .collect();
+    let inventory=serde_json::to_vec(&json!({"version":1,"shards":files.iter().map(|(path,_)|json!({"path":path})).collect::<Vec<_>>()})).unwrap();
+    let root = "/api/repos/team/private/datasets";
+    for (stage, last) in [("main", 47), ("readme", 47), ("changed", 49)] {
+        if stage == "changed" {
+            files.last_mut().unwrap().1 = parquet(&[(last, "new")]);
+        }
+        let mut entries = vec![
+            (super::MANIFEST, 0o100644, SHARDED_MANIFEST),
+            ("schema.json", 0o100644, SHARDED_SCHEMA),
+            (
+                "inventory.json",
+                0o100644,
+                br#"{"version":1,"pages":["page.json"]}"#.as_slice(),
+            ),
+            ("page.json", 0o100644, inventory.as_slice()),
+            ("README.md", 0o100644, stage.as_bytes()),
+        ];
+        entries.extend(
+            files
+                .iter()
+                .map(|(name, body)| (name.as_str(), 0o100644, body.as_slice())),
+        );
+        let commit = publish_history(
+            &repo.layout,
+            &format!("refs/heads/{stage}"),
+            git::history_with_entries(&entries),
+            PointerCatalog::new(),
+        )
+        .await;
+        repo.invalidate().await;
+        let query = format!("rev={commit}&config=default&split=train");
+        request_preparation(&h, root, &query, &cookie)
+            .await
+            .error_for_status()
+            .unwrap();
+        h.server
+            .dataset_indexes
+            .sharded
+            .evict_for_qualification()
+            .await;
+        counter.reset();
+        assert!(super::index::prepare_due(&h.server, &repo).await.unwrap());
+        let reads = counter
+            .requests()
+            .into_iter()
+            .filter(|r| r.location.contains("dataset-shards-v1/"))
+            .count();
+        eprintln!("{stage} dataset reads={reads}");
+        if stage == "readme" {
+            assert_eq!(reads, 5);
+        } else if stage == "changed" {
+            assert!(reads <= 35);
+        }
+        let rows = h
+            .json(
+                &format!("{root}/rows?{query}&offset=47&length=1&columns=1"),
+                &cookie,
+            )
+            .await;
+        assert_eq!(rows["rows"][0]["row"]["key"], last.to_string());
+        let sql = h
+            .json(
+                &format!("{root}/sql?{query}&query=SELECT+MAX(key)+AS+n+FROM+data"),
+                &cookie,
+            )
+            .await;
+        assert_eq!(sql["rows"], json!([{"n":last}]));
     }
     h.close().await;
 }

@@ -1210,12 +1210,18 @@ and boolean values are omitted. The **Server SQL** control in Rows sends
 
 ```sql
 SELECT count(*) AS rows FROM data
+SELECT count(*) AS trips FROM data WHERE payment_type >= 2
+SELECT max(payment_type) AS highest FROM data WHERE payment_type <> 0
 SELECT payment_type, count(*) AS trips FROM data GROUP BY payment_type ORDER BY payment_type
 ```
 
-Use an unquoted column name with its original case. Grouping requires all
-non-null values to be integers in 0–511. Missing and null values form one
-group. Unsupported statements return HTTP 422. The browser SQL workbench
+Use an unquoted column name with its original case. The server can answer
+`count(*)` directly. Column aggregates (`count`, `min`, `max`, `sum`),
+grouped counts and filtered counts require a complete integer histogram in
+0–511. An optional `WHERE` compares that same column to one signed integer
+using `=`, `!=`, `<>`, `<`, `<=`, `>` or `>=`. Missing and null values form one
+group for unfiltered grouped counts. Comparisons and column aggregates
+exclude them. An empty sum, minimum or maximum returns null. Unsupported statements return HTTP 422. The browser SQL workbench
 continues to query the original files. Browser Python receives a bounded
 sample. The Hugging Face example streams the original split.
 
@@ -1316,10 +1322,12 @@ The schema has `version: 1` and `fields`. A field has a unique positive `id`,
 logical `name`, `type`, `nullable`, and `source`, a one-component array naming
 its physical Parquet column. Types are `int64`, `utf8`, `boolean`, and
 `float64`. A nullable field absent from a shard is omitted from its row JSON.
-An explicit null is returned as JSON null. `int64` values are decimal strings,
+An explicit null is returned as JSON null. Signed 32-bit and 64-bit
+Parquet integers can use matching logical types or legacy `INT_32` and
+`INT_64` converted types. `int64` values are decimal strings,
 including integers outside JavaScript's exact numeric range. Set the schema's
-optional `equality` to the ID of an `int64` field to enable exact equality
-filtering. The worker verifies row-group bounds for that field by reading its
+optional `equality` to the ID of an `int64` field to enable integer comparison
+filters. The worker verifies row-group bounds for that field by reading its
 values. The reader skips pages, shards and row groups outside these bounds.
 Partition hints are checked against the schema during preparation. Only
 bounds verified from values can exclude rows, so a bad partition hint or
@@ -1328,8 +1336,9 @@ inaccurate min/max in a producer footer cannot silently drop matches.
 Sharded splits set `sharded: true` on `/splits` and return declared `columns`
 and `equality_field` from the ready `/index` response. `/rows` and `/filter`
 accept `columns`, a comma-separated sequence of field IDs. `/filter` accepts
-`op=eq`, the indexed field's logical name as `column`, and a JSON integer or
-decimal string as `value`. Pass `next_cursor` as `cursor` with the same
+`op` values `eq`, `ne`, `lt`, `le`, `gt` or `ge`, the indexed field's
+logical name as `column`, and a JSON integer or decimal string as `value`.
+Pass `next_cursor` as `cursor` with the same
 revision, projection, and predicate. The token expires after 15 minutes.
 Use `offset` for a direct seek. Send only one of `offset` and `cursor`.
 
@@ -1377,12 +1386,20 @@ admission, retained catalog setup, pointer binding, range delivery, decoding,
 and Git operation cleanup. A stage that did not run reports zero. The header
 excludes transmission of the response body. Concurrent
 snapshot opens can share an origin probe that started after they began waiting.
-Preparation seals pages of up to 32 verified shards and records them in the
+Preparation processes up to two distinct shards concurrently within one
+lease. Only the lease holder advances the durable cursor, in inventory
+order. Worker tasks never publish partial results. Preparation seals
+pages of up to 32 verified shards and records them in the
 Repository Cell under the active job lease. A retry resumes from those pages
 without reopening completed source bodies. The revision becomes ready after
 every shard is checkpointed and the current worker publishes the verified root.
-A new revision can reuse shard definitions for identical verified sources and
-schema. A page can examine up to 16 groups and 32 MiB of source ranges.
+Each multi-shard page has a reuse record keyed by the ordered paths,
+Git blob IDs, logical sizes, schema and starting row. The worker checks
+the content digest, input commitment, paths and contiguous row offsets
+before reusing a page. Changed pages can still reuse individual shards.
+Changing a row count also changes subsequent page starting offsets.
+
+An interactive page can examine up to 16 groups and 32 MiB of source ranges.
 A signed continuation resumes at the first unexamined group when that
 budget interrupts a scan. Follow the cursor even after an empty page.
 A group that cannot fit on a fresh page returns HTTP 422 with
@@ -1391,9 +1408,10 @@ A group that cannot fit on a fresh page returns HTTP 422 with
 The profile reports the whole split row count. With an equality field, new
 shard indexes also accumulate that field's range, nulls, absent values and
 bounded integer histogram during the verification pass. The server runs
-`SELECT count(*) FROM data` from the published summary. Grouped counts require
-a complete histogram for the equality field with values in 0–511. Unsupported
-SQL and substring searches return HTTP 422.
+`SELECT count(*) FROM data` from the published summary. Other SQL
+aggregates and SQL predicates require a complete histogram for the
+indexed field in 0–511. Row filters accept the full signed 64-bit range.
+Unsupported SQL and substring searches return HTTP 422.
 
 #### Request budgets and local verification
 
@@ -1401,8 +1419,14 @@ For one distinct LFS shard with a valid receipt, budget a reuse lookup, a
 HEAD, a receipt GET and two range GETs. An oversized footer needs another
 range. An equality field adds one projected range per present row group.
 Store one footer, one verified index and one reuse record per new shard, one
-checkpoint page per 32 shards and one root. For 2,048 distinct 512 MiB shards
-(1 TiB), that gives 6,209 derived creates before retries. A single-block
+checkpoint page per 32 shards, a reuse record per multi-shard page and
+one root. For 2,048 distinct 512 MiB shards (1 TiB), that gives 6,273
+derived creates before retries and 64 extra lookup GETs on first build.
+An unchanged revision needs two derived GETs per multi-shard page plus
+a verification GET for a conflicting root create. At 64 full pages that
+is 129 reads and one conditional create attempt, down from 4,161 reads
+and 65 conditional create attempts. Git metadata resolution still visits
+each path. A single-block
 cold seek with one projected LFS range uses four derived reads, a HEAD, a
 receipt GET and a range GET. A repeated seek can use the cache for all seven.
 These budgets exclude Git, Cell operations, grants, recovery and retries.
@@ -1443,15 +1467,13 @@ counts only the dataset objects. Each last-row request projected one field.
 
 | Input | Rows | Derived bytes | Cold reads | Warm reads |
 | --- | ---: | ---: | ---: | ---: |
-| January 2016 yellow taxi, 151,251,087 bytes | 10,905,067 | 11,869 | 7 | 0 |
-| 16,384 references to the same Parquet object | 4,294,967,296 | 3,958,748 | 7 | 0 |
+| January 2016 yellow taxi, 151,251,087 bytes | 10,905,067 | 12,006 | 7 | 0 |
+| 16,384 references to the same Parquet object | 4,294,967,296 | 4,100,017 | 7 | 0 |
 
 The taxi index read the header, footer and one payment column. Its five
 payment counts matched DuckDB. The repeated-object test read two source
-ranges and passed through 16 worker claims. Its test process peaked at
-1.43 GiB RSS including fixture generation, the server and in-memory storage.
-Worker-only peak memory and throughput across independent objects still
-require separate qualification.
+ranges and passed through 16 worker claims. This test includes fixture
+generation, the HTTP server and in-memory storage in one process.
 
 #### Verify the original 48 monthly files
 
@@ -1484,19 +1506,54 @@ server test process and the RustFS process separately every 500 ms. The
 test process includes uploads and the HTTP client, so its measurements
 do not isolate a production worker.
 
-The 48-file local run covered 432,101,963 rows in 6,135,700,517 source
+Two local runs each covered 432,101,963 rows in 6,135,700,517 source
 bytes. With existing LFS receipts, preparing the payment index read
-69,827,153 source bytes in 144 ranges plus 48 source HEADs. It stored
-547,977 bytes in 147 derived objects. A single cold last-row lookup and
-eight simultaneous identical cold lookups each used seven dataset reads
-in total. The warm repeat used zero dataset reads. Other repository
-operations still reached the store.
+69,827,153 source bytes in 144 ranges plus 48 HEADs. All six payment
+group counts matched DuckDB. The extra two reuse records and page
+commitments added 565 bytes, bringing the total to 548,542 bytes.
 
-With the dataset cache evicted, the README-only revision used 99 derived
-reads and zero source reads. Each distinct shard needed a reuse record
-and verified metadata. The two checkpoint pages and root also needed
-verification on create conflicts. For 2,048 distinct unchanged shards
-packed 32 per page, budget 4,161 derived reads on this path before retries.
+| Action | Dataset reads before | Dataset reads after | All store reads before | All store reads after |
+| --- | ---: | ---: | ---: | ---: |
+| Build with receipts | 288 | 290 | 289 | 291 |
+| Reuse on a README-only revision | 99 | 5 | 100 | 6 |
+| Cold last row, one column | 7 | 7 | 14 | 14 |
+| Repeat with warm cache | 0 | 0 | 7 | 6 |
+| Eight identical cold requests combined | 7 | 7 | 60–63 | 53 |
+
+The warm request made three authentication GETs and three fixture catalog
+HEADs. It still checked access before and after the query. Only a reader
+opening a new LFS stream performed the additional grant check. Production
+catalog membership uses Cellar. These local counts cannot predict S3 bills.
+
+#### Qualify physically distinct shards
+
+Use a fresh directory on the mounted workspace with the DuckDB CLI
+installed. `--gib 1` is a two-file smoke test. The larger tiers use
+200 or 2,048 distinct uncompressed files. Each contains 131,072 rows
+in disjoint ID ranges. The generator checks space before writing.
+
+```sh
+python3 -B crab/scripts/e2e/generate_dataset_shards.py "$CRAB_TEST_PHYSICAL_DIR" --gib 100
+CRAB_TEST_PHYSICAL_DIR="$CRAB_TEST_PHYSICAL_DIR" RUST_MIN_STACK=8388608 \
+  "$SERVER_TEST_BINARY" distinct_physical_shards --ignored --nocapture
+```
+
+Use `--gib 1024` on a sufficiently large volume for the 1 TiB tier.
+The test links the original shards into an isolated filesystem store and
+verifies SHA-256 through the LFS implementation before measuring indexing.
+The test catalog and writable metadata use an in-memory store with
+conditional updates.
+It checks the split count and cold seeks at the start, middle and end.
+No upload bandwidth or remote latency is measured. The generated directory
+remains available for repeated runs.
+
+The 100 GiB run used 200 distinct SHA-256 digests, 107,696,728,000
+physical bytes and 26,214,400 rows. The full test including initial
+hashing took 1,115 seconds. Preparation with receipts took 4.15 seconds
+and read 223,008,800 source bytes via 6,800 range GETs and 200 HEADs.
+Two source requests ran concurrently at peak. Each cold seek projected
+one ID using seven dataset reads, including one 32,797-byte source
+range. These timings reflect a local debug build and OS file caches.
 
 ## Render repository content safely
 

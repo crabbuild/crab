@@ -37,8 +37,8 @@ pub(super) struct Bounds {
 }
 
 impl Bounds {
-    pub(super) fn includes(self, value: i64) -> bool {
-        (self.min..=self.max).contains(&value)
+    pub(super) fn includes(self, op: rows::Operator, value: i64) -> bool {
+        op.intersects(self.min, self.max, value)
     }
 
     pub(super) fn merge(self, other: Self) -> Self {
@@ -128,14 +128,19 @@ impl Footer {
             let physical_type = column.physical_type();
             let compatible = match field.kind {
                 Logical::Int64 => {
-                    let width = match physical_type {
-                        Physical::INT32 => 32,
-                        Physical::INT64 => 64,
-                        _ => 0,
+                    // Parquet writers may express signed integers through
+                    // ConvertedType alone. Match the width that Arrow decodes.
+                    let signed = |width, annotation| {
+                        logical == Some(&LogicalType::integer(width, true))
+                            || logical.is_none()
+                                && (column.converted_type() == ConvertedType::NONE
+                                    || column.converted_type() == annotation)
                     };
-                    width > 0
-                        && (logical == Some(&LogicalType::integer(width, true))
-                            || logical.is_none() && column.converted_type() == ConvertedType::NONE)
+                    match physical_type {
+                        Physical::INT32 => signed(32, ConvertedType::INT_32),
+                        Physical::INT64 => signed(64, ConvertedType::INT_64),
+                        _ => false,
+                    }
                 }
                 Logical::Utf8 => {
                     physical_type == Physical::BYTE_ARRAY
@@ -386,11 +391,11 @@ impl LoadedGroup {
         let expected = self.metadata.row_group(self.group).num_rows() as u64;
         let mut row = query.offset.saturating_sub(query.base);
         let (fields, reader) = self.batches(row)?;
-        let predicate = if let Some((field, value)) = query.predicate {
+        let predicate = if let Some((field, op, value)) = query.predicate {
             let Some(slot) = fields.iter().position(|&f| f == field) else {
                 return Ok(page);
             };
-            Some((slot, value))
+            Some((slot, op, value))
         } else {
             None
         };
@@ -405,8 +410,9 @@ impl LoadedGroup {
             for i in 0..batch.num_rows() {
                 let ordinal = query.base.checked_add(row).ok_or(Error::Invalid)?;
                 row += 1;
-                if let Some((slot, expected)) = predicate
-                    && signed(batch.column(slot).as_ref(), i)? != Some(expected)
+                if let Some((slot, op, expected)) = predicate
+                    && !signed(batch.column(slot).as_ref(), i)?
+                        .is_some_and(|n| op.intersects(n, n, expected))
                 {
                     continue;
                 }
@@ -449,7 +455,7 @@ impl LoadedGroup {
 pub(super) struct GroupQuery {
     pub(super) offset: u64,
     pub(super) base: u64,
-    pub(super) predicate: Option<(usize, i64)>,
+    pub(super) predicate: Option<(usize, rows::Operator, i64)>,
     pub(super) project: Vec<usize>,
     pub(super) length: usize,
     pub(super) bytes: usize,

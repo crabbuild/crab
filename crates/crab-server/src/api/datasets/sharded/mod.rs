@@ -60,6 +60,12 @@ struct Page {
 }
 
 #[derive(Deserialize, Serialize)]
+struct ShardPage {
+    inputs: [u8; 32],
+    shards: Vec<Shard>,
+}
+
+#[derive(Deserialize, Serialize)]
 struct Shard {
     #[serde(skip_serializing_if = "Option::is_none")]
     stats: Option<Stats>,
@@ -163,34 +169,60 @@ pub(super) async fn build(
     let eq = schema
         .equality
         .and_then(|id| schema.fields.iter().position(|field| field.id == id));
-    let mut rows = progress.rows;
-    let mut page = Vec::<Shard>::new();
-    let mut page_bytes = 2;
-    // Retain only compact summaries, never all footers. Multiple paths can
-    // reference the same verified object without repeating origin lookups.
     let mut summaries = std::collections::HashMap::new();
-    for path in paths.into_iter().skip(progress.shards as usize) {
-        if cancel.is_cancelled() {
-            return Err(Error::Cancelled.into());
+    while progress.shards < progress.total_shards {
+        let remaining = &paths[progress.shards as usize..];
+        let mut inputs = blake3::Hasher::new_derive_key("Crab dataset shard page v1");
+        inputs.update(&progress.rows.to_le_bytes());
+        let mut keys = Vec::new();
+        let mut pending = Vec::new();
+        let mut seen = HashSet::new();
+        // Reserve space for each bounded histogram and artifact in addition to
+        // the escaped path. A page boundary must be knowable before any GET.
+        let mut bytes = 256;
+        for path in remaining
+            .iter()
+            .take(dataset_jobs::CHECKPOINT_SHARDS as usize)
+        {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled.into());
+            }
+            bytes += serde_json::to_vec(path).map_err(Error::from)?.len() + 10 * 1024;
+            if bytes > PAGE_BYTES as usize {
+                break;
+            }
+            let source = source::Source::resolve(data, path).await?;
+            let mut hash = schema_hash.clone();
+            hash.update(source.metadata.oid.as_bytes());
+            let key = (hash.finalize(), source.size);
+            inputs.update(&(path.len() as u64).to_le_bytes());
+            inputs.update(path.as_bytes());
+            inputs.update(key.0.as_bytes());
+            inputs.update(&key.1.to_le_bytes());
+            keys.push(key);
+            if seen.insert(key) && !summaries.contains_key(&key) {
+                pending.push((key, source));
+            }
         }
-        let mut source = source::Source::resolve(data, &path).await?;
-        // The Git blob identity anchors reuse independently of the path
-        // or split revision that contains the ordinary blob or native pointer.
-        let mut hash = schema_hash.clone();
-        hash.update(source.metadata.oid.as_bytes());
-        let identity = hash.finalize();
-        let key = (identity, source.size);
-        let (artifact, count, bounds, part) = if let Some(summary) = summaries.get(&key).cloned() {
-            summary
+        let paths = &remaining[..keys.len()];
+        let identity = inputs.finalize();
+        // A singleton can use its existing shard record without another lookup.
+        let hit = if keys.len() > 1 {
+            store::lookup(cache, repo, identity).await?
         } else {
-            let (artifact, verified) = match store::lookup(cache, repo, identity).await? {
-                Some(artifact) => {
-                    let verified = cache.json(repo, &artifact, SHARD_BYTES).await?;
-                    (artifact, verified)
-                }
-                None => {
-                    // Reuse the job's catalog while releasing projection capacity
-                    // between shards. Background work leaves the page cache alone.
+            None
+        };
+        let (artifact, shards) = if let Some(artifact) = hit {
+            let page: ShardPage = cache.json(repo, &artifact, PAGE_BYTES).await?;
+            if page.inputs != *identity.as_bytes() {
+                return Err(Error::Invalid.into());
+            }
+            (artifact, page.shards)
+        } else {
+            // Two independent shard workers share one fenced lease. Neither
+            // advances progress. Dropping this stream cancels unfinished I/O.
+            let jobs = stream::iter(pending)
+                .map(|(key, mut source)| {
                     let reader = source::Reader::new(
                         server,
                         &internal,
@@ -200,57 +232,82 @@ pub(super) async fn build(
                         &projection,
                         None,
                     );
-                    prepare(cache, &reader, &mut source, &schema, eq, identity, cancel).await?
-                }
-            };
-            let count = verified.validate(identity, source.size)?;
-            let summary = (artifact, count, bounds(&verified.groups), verified.stats);
+                    let schema = &schema;
+                    async move {
+                        let (artifact, verified) = match store::lookup(cache, repo, key.0).await? {
+                            Some(artifact) => {
+                                let verified = cache.json(repo, &artifact, SHARD_BYTES).await?;
+                                (artifact, verified)
+                            }
+                            None => {
+                                prepare(cache, &reader, &mut source, schema, eq, key.0, cancel)
+                                    .await?
+                            }
+                        };
+                        let count = verified.validate(key.0, key.1)?;
+                        Ok::<_, Problem>((
+                            key,
+                            (artifact, count, bounds(&verified.groups), verified.stats),
+                        ))
+                    }
+                })
+                .buffered(2);
+            tokio::pin!(jobs);
+            while let Some(result) = jobs.next().await {
+                let (key, summary) = result?;
+                summaries.insert(key, summary);
+            }
+            let mut start = progress.rows;
+            let mut shards = Vec::with_capacity(keys.len());
+            for (path, key) in paths.iter().zip(keys) {
+                let (artifact, count, bounds, stats) =
+                    summaries.get(&key).cloned().ok_or(Error::Invalid)?;
+                let end = start.checked_add(count).ok_or(Error::Invalid)?;
+                shards.push(Shard {
+                    stats,
+                    path: path.clone(),
+                    start,
+                    end,
+                    bounds,
+                    artifact,
+                });
+                start = end;
+            }
             if summaries.len() >= 256 {
                 summaries.clear();
             }
-            summaries.insert(key, summary.clone());
-            summary
+            let page = ShardPage {
+                inputs: *identity.as_bytes(),
+                shards,
+            };
+            let artifact = store::publish_json(cache, repo, &page, PAGE_BYTES).await?;
+            if paths.len() > 1 {
+                store::record(cache, repo, identity, &artifact).await?;
+            }
+            (artifact, page.shards)
         };
-        let end = rows.checked_add(count).ok_or(Error::Invalid)?;
-        let entry = Shard {
-            stats: part,
-            path,
-            start: rows,
-            end,
-            bounds,
+        let end = validate_page(&shards, paths, progress.rows, &mut stats)?;
+        let checkpoint = CheckpointPage {
             artifact,
+            shards: shards.len() as u32,
+            end,
         };
-        let entry_bytes = serde_json::to_vec(&entry).map_err(Error::from)?.len() + 1;
-        if !page.is_empty() && page_bytes + entry_bytes > PAGE_BYTES as usize {
-            pages.push(seal_page(cache, repo, lease, &page, &mut progress).await?);
-            if lease.should_yield(progress) {
-                return Ok(Update::Yield(progress));
-            }
-            page.clear();
-            page_bytes = 2;
+        let mut next = progress;
+        next.append(&checkpoint).map_err(app::Error::Cell)?;
+        // Only the lease owner may commit the ordered, fully verified page.
+        lease.checkpoint(progress, checkpoint.clone()).await?;
+        pages.push(Page::from_checkpoint(checkpoint, &shards, progress.rows));
+        progress = next;
+        if lease.should_yield(progress) {
+            return Ok(Update::Yield(progress));
         }
-        accumulate(&mut stats, &entry)?;
-        page.push(entry);
-        page_bytes += entry_bytes;
-        rows = end;
-        if page.len() == dataset_jobs::CHECKPOINT_SHARDS as usize {
-            pages.push(seal_page(cache, repo, lease, &page, &mut progress).await?);
-            if lease.should_yield(progress) {
-                return Ok(Update::Yield(progress));
-            }
-            page.clear();
-            page_bytes = 2;
-        }
-    }
-    if !page.is_empty() {
-        pages.push(seal_page(cache, repo, lease, &page, &mut progress).await?);
     }
     let equality = schema.equality;
     let root = Root {
         stats,
         schema,
         pages,
-        rows,
+        rows: progress.rows,
     };
     let root = store::publish_json(cache, repo, &root, ROOT_BYTES).await?;
     Ok(Update::PublishSharded {
@@ -285,19 +342,10 @@ async fn restore_pages(
         for checkpoint in batch {
             let mut next = *progress;
             next.append(&checkpoint).map_err(app::Error::Cell)?;
-            let shards: Vec<Shard> = cache.json(repo, &checkpoint.artifact, PAGE_BYTES).await?;
+            let page: ShardPage = cache.json(repo, &checkpoint.artifact, PAGE_BYTES).await?;
+            let shards = page.shards;
             let expected_paths = &paths[progress.shards as usize..next.shards as usize];
-            if shards.len() != expected_paths.len() {
-                return Err(Error::Invalid.into());
-            }
-            let mut end = progress.rows;
-            for (shard, path) in shards.iter().zip(expected_paths) {
-                if shard.path != *path || shard.start != end || shard.end <= end {
-                    return Err(Error::Invalid.into());
-                }
-                accumulate(stats, shard)?;
-                end = shard.end;
-            }
+            let end = validate_page(&shards, expected_paths, progress.rows, stats)?;
             if end != checkpoint.end {
                 return Err(Error::Invalid.into());
             }
@@ -312,25 +360,23 @@ async fn restore_pages(
     Ok(pages)
 }
 
-async fn seal_page(
-    cache: &Cache,
-    repo: &Repository,
-    lease: &PreparationLease<'_>,
+fn validate_page(
     shards: &[Shard],
-    progress: &mut Progress,
-) -> Result<Page, Problem> {
-    let checkpoint = CheckpointPage {
-        artifact: store::publish_json(cache, repo, shards, PAGE_BYTES).await?,
-        shards: shards.len() as u32,
-        end: shards.last().ok_or(Error::Invalid)?.end,
-    };
-    let mut next = *progress;
-    next.append(&checkpoint).map_err(app::Error::Cell)?;
-    // A sealed body alone cannot advance the cursor after a worker loses its lease.
-    lease.checkpoint(*progress, checkpoint.clone()).await?;
-    let page = Page::from_checkpoint(checkpoint, shards, progress.rows);
-    *progress = next;
-    Ok(page)
+    paths: &[String],
+    mut end: u64,
+    stats: &mut Option<Stats>,
+) -> Result<u64, Error> {
+    if shards.is_empty() || shards.len() != paths.len() {
+        return Err(Error::Invalid);
+    }
+    for (shard, path) in shards.iter().zip(paths) {
+        if shard.path != *path || shard.start != end || shard.end <= end {
+            return Err(Error::Invalid);
+        }
+        accumulate(stats, shard)?;
+        end = shard.end;
+    }
+    Ok(end)
 }
 
 impl Page {

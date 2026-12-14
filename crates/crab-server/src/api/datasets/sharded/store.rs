@@ -72,12 +72,12 @@ impl Cache {
         .await
     }
 
-    pub(super) async fn load(
+    pub(super) async fn load<E: From<Error>>(
         &self,
         repo: &Repository,
         key: CacheKey,
-        fetch: impl Future<Output = Result<Bytes, Error>>,
-    ) -> Result<Bytes, Error> {
+        fetch: impl Future<Output = Result<Bytes, E>>,
+    ) -> Result<Bytes, E> {
         let mut entries = self.entries.lock().await;
         let body = if let Some(index) = entries.iter().position(|entry| {
             entry.repo == repo.id

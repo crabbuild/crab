@@ -70,7 +70,7 @@ impl ReadBudget {
 struct Projection {
     selected: Vec<usize>,
     read: Vec<usize>,
-    predicate: Option<(usize, i64)>,
+    predicate: Option<(usize, rows::Operator, i64)>,
 }
 
 impl Projection {
@@ -102,11 +102,7 @@ impl Projection {
         }
         let predicate = match selection {
             rows::Selection::Rows => None,
-            rows::Selection::Filter {
-                column,
-                op: rows::Operator::Eq,
-                value,
-            } => {
+            rows::Selection::Filter { column, op, value } => {
                 let field = schema
                     .fields
                     .iter()
@@ -117,12 +113,12 @@ impl Projection {
                     value => value.as_i64(),
                 }
                 .ok_or_else(|| input("The indexed field requires a signed 64-bit integer"))?;
-                Some((field, value))
+                Some((field, op, value))
             }
             _ => return Err(Problem::Capability),
         };
         let mut read = selected.clone();
-        if let Some((field, _)) = predicate
+        if let Some((field, _, _)) = predicate
             && !read.contains(&field)
         {
             read.push(field);
@@ -136,7 +132,7 @@ impl Projection {
 
     fn accepts(&self, bounds: Option<Bounds>) -> bool {
         self.predicate
-            .is_none_or(|(_, value)| bounds.is_some_and(|bounds| bounds.includes(value)))
+            .is_none_or(|(_, op, value)| bounds.is_some_and(|bounds| bounds.includes(op, value)))
     }
 
     fn digest(
@@ -301,7 +297,10 @@ async fn read_pages(
         }
         let index_timing = Phase::Index.start(reader.timing);
         budget.metadata(&page.artifact)?;
-        let shards: Vec<Shard> = cache.json(reader.repo, &page.artifact, PAGE_BYTES).await?;
+        let shards = cache
+            .json::<ShardPage>(reader.repo, &page.artifact, PAGE_BYTES)
+            .await?
+            .shards;
         let mut end = page.start;
         if shards.is_empty() || shards.len() > inventory::MAX_SHARDS_PER_PAGE {
             return Err(Error::Invalid.into());

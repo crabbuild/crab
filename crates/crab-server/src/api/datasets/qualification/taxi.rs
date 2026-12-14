@@ -1,5 +1,4 @@
 use super::*;
-use crab_storage::test_support::ObjectReadKind;
 use futures_util::future::join_all;
 
 const ROW_COUNT: u64 = 432_101_963;
@@ -10,34 +9,6 @@ const COLUMN: &[u8] = br#"{"version":1,"equality":1,"fields":[
 const SHARDED: &[u8] = br#"{"version":2,"configurations":[{"name":"default","splits":[
   {"name":"train","format":"parquet","schema":"schema.json","inventory":"inventory.json"}
 ]}]}"#;
-
-fn reads(store: &CountingObjectStore, start: Instant) -> Value {
-    let mut result = observation(store, start.elapsed());
-    let requests = store.requests();
-    let source = |kind| {
-        requests
-            .iter()
-            .filter(|request| request.location.contains("lfs/objects/") && request.kind == kind)
-            .count()
-    };
-    assert_eq!(
-        source(ObjectReadKind::Full),
-        0,
-        "a verified shard was downloaded"
-    );
-    result["source_ranges"] = json!(source(ObjectReadKind::Range));
-    result["source_heads"] = json!(source(ObjectReadKind::Head));
-    result["source_bytes"] = json!(store.metered_response_bytes());
-    result["dataset_reads"] = json!(
-        requests
-            .iter()
-            .filter(|request| {
-                request.location.contains("lfs/") || request.location.contains("dataset-shards-v1/")
-            })
-            .count()
-    );
-    result
-}
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the NYC yellow taxi Git LFS checkout and loopback dataset runner"]
@@ -157,7 +128,7 @@ async fn rustfs_taxi() {
                 .await
                 .unwrap()
         );
-        evidence[stage] = reads(&counter, start);
+        evidence[stage] = shard_reads(&counter, start);
         evidence[stage]["commit"] = json!(commit);
         eprintln!("{stage} {}", evidence[stage]);
         let status = h.json(&format!("{ROOT}/index?{selector}"), &cookie).await;
@@ -171,6 +142,7 @@ async fn rustfs_taxi() {
         assert_eq!(counter.metered_response_bytes(), 0);
         evidence["counts"] = result["rows"].clone();
         if stage == "reuse" {
+            assert_eq!(evidence[stage]["dataset_reads"], 5);
             assert_eq!(evidence[stage]["source_ranges"], 0);
             assert_eq!(evidence[stage]["source_heads"], 0);
             break;
@@ -188,7 +160,7 @@ async fn rustfs_taxi() {
             counter.reset();
             let start = Instant::now();
             let pages = join_all((0..readers).map(|_| h.json(&url, &cookie))).await;
-            evidence[label] = reads(&counter, start);
+            evidence[label] = shard_reads(&counter, start);
             evidence[label]["readers"] = json!(pages.len());
             eprintln!("{label} {}", evidence[label]);
             for response in pages {

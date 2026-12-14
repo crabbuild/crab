@@ -98,6 +98,50 @@ const OPERATORS = [
   ["ge", "At least"],
 ];
 
+function Comparison({
+  op,
+  setOp,
+  scalar = false,
+}: {
+  op: string;
+  setOp: (op: string) => void;
+  scalar?: boolean;
+}) {
+  const id = useId();
+  return (
+    <div className="grid min-w-28 flex-1 gap-1.5">
+      <label htmlFor={id} className="text-xs font-medium">
+        Comparison
+      </label>
+      <Select
+        value={op}
+        onValueChange={(next) => {
+          if (next) setOp(next);
+        }}
+      >
+        <SelectTrigger id={id} className="w-full">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent
+          position="popper"
+          align="start"
+          className="border border-border"
+        >
+          <SelectGroup>
+            {OPERATORS.slice(0, scalar ? 2 : undefined).map(
+              ([value, label]) => (
+                <SelectItem key={value} value={value}>
+                  {label}
+                </SelectItem>
+              ),
+            )}
+          </SelectGroup>
+        </SelectContent>
+      </Select>
+    </div>
+  );
+}
+
 function FilterForm({
   columns,
   onApply,
@@ -191,36 +235,7 @@ function FilterForm({
           </SelectContent>
         </Select>
       </div>
-      <div className="grid min-w-28 flex-1 gap-1.5">
-        <label htmlFor={`${filterId}-op`} className="text-xs font-medium">
-          Comparison
-        </label>
-        <Select
-          value={op}
-          onValueChange={(next) => {
-            if (next) setOp(next);
-          }}
-        >
-          <SelectTrigger id={`${filterId}-op`} className="w-full">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent
-            position="popper"
-            align="start"
-            className="border border-border"
-          >
-            <SelectGroup>
-              {OPERATORS.slice(0, scalar ? 2 : undefined).map(
-                ([value, label]) => (
-                  <SelectItem key={value} value={value}>
-                    {label}
-                  </SelectItem>
-                ),
-              )}
-            </SelectGroup>
-          </SelectContent>
-        </Select>
-      </div>
+      <Comparison op={op} setOp={setOp} scalar={scalar} />
       {kind !== "null" &&
         (kind === "boolean" ? (
           <div className="grid min-w-28 flex-1 gap-1.5">
@@ -285,7 +300,7 @@ function RowJson({ row }: { row: DatasetRow["row"] }) {
   );
 }
 
-function EqualityForm({
+function IntegerFilterForm({
   column,
   onApply,
 }: {
@@ -294,6 +309,7 @@ function EqualityForm({
 }) {
   const [error, setError] = useState("");
   const errorId = useId();
+  const [op, setOp] = useState("eq");
   return (
     <form
       aria-label="Filter dataset rows"
@@ -314,13 +330,14 @@ function EqualityForm({
         onApply({
           action: "filter",
           column,
-          op: "eq",
+          op,
           value: JSON.stringify(value),
         });
       }}
     >
+      <Comparison op={op} setOp={setOp} />
       <label className="grid min-w-44 gap-1.5 text-xs font-medium">
-        {column} equals
+        {column} {OPERATORS.find(([value]) => value === op)?.[1].toLowerCase()}
         <Input
           name="value"
           inputMode="text"
@@ -445,8 +462,8 @@ function ServerCounts({
       </summary>
       <p className="mt-2 text-xs text-muted-foreground">
         {sharded
-          ? "Count all rows. Group by the indexed integer field if its values are between 0 and 511."
-          : "Count all rows or group by one integer column with values from 0 to 511. For other queries, open the browser SQL workbench."}
+          ? "Count all rows. For an indexed field with values from 0 to 511, use COUNT, MIN, MAX or SUM with an optional WHERE comparison. Grouped counts use the same field."
+          : "Count all rows or use COUNT, MIN, MAX or SUM on one integer column with values from 0 to 511. You can filter that column with WHERE. For other queries, open the browser SQL workbench."}
       </p>
       <form
         className="mt-2 flex gap-2"
@@ -756,7 +773,7 @@ function RowBrowser({
       )}
       <div id={filterControls} hidden={!filterOpen}>
         {equality ? (
-          <EqualityForm column={equality.name} onApply={apply} />
+          <IntegerFilterForm column={equality.name} onApply={apply} />
         ) : (
           !index.sharded && (
             <FilterForm
