@@ -128,6 +128,13 @@ caller's verifier again; a rejected hit is dropped and the origin answers.
 Retained bytes can outlive the origin object, so strict presence proofs use
 `without_cdn_route`, which drops both edge routes and retention.
 
+`read_retained_body` uses the same byte budget and 64 KiB entry limit for
+complete GETs with fresh listing proof. These entries have a separate
+authority scope and retain both provider receipt fields. The caller checks
+listed size and identity on warm and cold reads. Only matching, verified
+bodies enter retention. Strict origin reads, CDN routes and unbound targets
+bypass it. A receipt from retention cannot authorize a conditional write.
+
 Signed-range acceleration is used only when no object-store read wrapper is
 required. Routed reads, caller admission/cancellation, and lifecycle observers
 keep the canonical transport path; direct HTTP must not bypass their policy or

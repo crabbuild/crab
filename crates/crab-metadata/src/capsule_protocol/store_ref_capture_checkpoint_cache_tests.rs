@@ -518,3 +518,34 @@ async fn bounded_diagnostics_never_read_the_derived_checkpoint_cache_payload() {
             .all(|path| path.starts_with(layout.capsule_ref_heads_prefix().as_ref()))
     );
 }
+
+#[tokio::test]
+async fn restore_invalidates_service_heads_without_a_persisted_head_cache() {
+    let (layout, root, store, preparing, _) = prepared_head_fixture().await;
+    store.replacements.lock().unwrap().clear();
+    // Checkpoint before binding the transport so only the service cache
+    // can supply a prior receipt after the epoch changes.
+    let (root, _) = checkpoint_heads(&layout, &root).await;
+    let layout = service_layout(&layout);
+    capture_ref_heads(&layout, &root).await.unwrap();
+    store
+        .inner
+        .delete(&layout.capsule_transaction_path(preparing.activation_id()))
+        .await
+        .unwrap();
+    let record = RootRecord::encode(root).unwrap();
+    let restored = record
+        .root()
+        .begin_restore(
+            record.digest(),
+            crate::capsule_protocol::GcFence::new("6".repeat(64), 1).unwrap(),
+            "7".repeat(64),
+        )
+        .unwrap();
+    store.reads.lock().unwrap().clear();
+    assert_eq!(
+        capture_ref_heads(&layout, &restored).await.unwrap(),
+        (vec![], BTreeSet::new())
+    );
+    assert_eq!(store.reads.lock().unwrap().values().sum::<usize>(), 2);
+}
