@@ -508,7 +508,8 @@ pub async fn load_capsule_run_git_control(
 }
 
 // Catalog capture can coalesce small visibility bodies within admitted headroom.
-// Git views retain selected paging; both paths keep payloads cold and authenticate pages.
+// Git reconciliation may group dense tip proofs. Both paths keep Git
+// payloads cold and authenticate each selected page.
 pub(super) async fn load_run_git_control(
     router: &StoreLayout<Store>,
     pointer: &super::CapsulePointer,

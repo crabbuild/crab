@@ -184,6 +184,14 @@ members. Ordered reconciliation still validates prior closures, removed objects
 and resulting tip membership. Unselected members and payloads remain cold.
 This changes neither catalog precedence nor GC authority.
 
+Git snapshot reconciliation groups tip reads for a shared visibility body
+on a publication leaf with at least 16 live refs. The body must fit both
+8 MiB and three 8 KiB leaves per ref. The first missing proof reads that
+range once for the scan. Each selected page still passes the usual hash,
+admission and membership checks. The scan releases its buffer before later
+point lookups. Sparse, compacted and catalog reads keep their own paging.
+Ref-head capture and publication are unchanged.
+
 Service stores with a `VerifiedReadCache` let later captures reuse run controls,
 trailers, catalog and visibility sections, checkpoint ref-head caches and pages
 that an earlier capture verified. Exact, grouped and read-ahead transfers retain

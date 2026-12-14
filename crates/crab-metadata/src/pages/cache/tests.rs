@@ -479,24 +479,35 @@ async fn prefetched_pages_still_require_their_own_authentication() {
         .create_strict(&path, writer.bytes.into())
         .await
         .unwrap();
-    let cache = PageCache::for_region(region.clone());
-    cache
-        .fetch(
-            &store,
-            &path,
-            0,
-            region.clone(),
-            &first,
-            Kind::VisibilityChanges,
-        )
-        .await
-        .unwrap();
-    assert!(
+    for cache in [
+        PageCache::for_region(region.clone()),
+        PageCache::for_scan(region.clone()),
+    ] {
         cache
-            .fetch(&store, &path, 0, region, &second, Kind::VisibilityChanges)
+            .fetch(
+                &store,
+                &path,
+                0,
+                region.clone(),
+                &first,
+                Kind::VisibilityChanges,
+            )
             .await
-            .is_err()
-    );
+            .unwrap();
+        assert!(
+            cache
+                .fetch(
+                    &store,
+                    &path,
+                    0,
+                    region.clone(),
+                    &second,
+                    Kind::VisibilityChanges
+                )
+                .await
+                .is_err()
+        );
+    }
 }
 
 #[tokio::test]

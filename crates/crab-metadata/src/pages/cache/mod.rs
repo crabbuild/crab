@@ -15,8 +15,15 @@ pub(crate) const READ_AHEAD_BYTES: u64 = 64 * 1024;
 pub(crate) struct PageCache {
     state: Mutex<State>,
     read_ahead: Option<std::ops::Range<u64>>,
+    scan: Option<Arc<Scan>>,
     prefetched: Option<(u64, bytes::Bytes)>,
     block_reads: [futures_util::lock::Mutex<()>; 4],
+}
+
+#[derive(Debug)]
+struct Scan {
+    region: std::ops::Range<u64>,
+    bytes: tokio::sync::OnceCell<bytes::Bytes>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -188,12 +195,15 @@ impl PageWork {
 }
 
 impl PageCache {
+    pub(crate) const MAX_SCAN_BYTES: u64 = CACHE_BYTES as u64;
+
     /// Fork warm pages and read-ahead boundaries for the same captured source.
     pub(crate) fn fork(&self) -> Result<Self> {
         let state = self.state()?.clone();
         Ok(Self {
             state: Mutex::new(state),
             read_ahead: self.read_ahead.clone(),
+            scan: self.scan.clone(),
             prefetched: self.prefetched.clone(),
             ..Self::default()
         })
@@ -202,6 +212,18 @@ impl PageCache {
     pub(crate) fn for_region(region: std::ops::Range<u64>) -> Self {
         Self {
             read_ahead: Some(region),
+            ..Self::default()
+        }
+    }
+
+    // One short-lived scan shares its first origin miss. Keep exact page
+    // admission and service-store verification on both warm and cold reads.
+    pub(crate) fn for_scan(region: std::ops::Range<u64>) -> Self {
+        Self {
+            scan: Some(Arc::new(Scan {
+                region,
+                bytes: tokio::sync::OnceCell::new(),
+            })),
             ..Self::default()
         }
     }
@@ -569,6 +591,22 @@ impl PageCache {
                         *start <= body.len() as u64 && length <= body.len() as u64 - *start
                     })
                     .ok_or_else(|| corruption("metadata range is outside the prefetched region"))?;
+                return Ok(body.slice(start as usize..(start + length) as usize));
+            }
+            if let Some(scan) = &self.scan {
+                let region = &scan.region;
+                let size = range_length(region, maximum.min(Self::MAX_SCAN_BYTES))?;
+                if range.start < region.start || range.end > region.end {
+                    return Err(corruption("metadata page is outside the scan region"));
+                }
+                let body = scan
+                    .bytes
+                    .get_or_try_init(|| store.range_get(path, region.clone()))
+                    .await?;
+                if body.len() as u64 != size {
+                    return Err(corruption("metadata scan region is truncated"));
+                }
+                let start = range.start - region.start;
                 return Ok(body.slice(start as usize..(start + length) as usize));
             }
             let blocks = self.blocks(range.clone());

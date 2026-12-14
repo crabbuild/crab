@@ -830,3 +830,54 @@ async fn many_ref_controls_read_tips_concurrently_with_exact_closures() {
         );
     }
 }
+
+#[tokio::test]
+async fn dense_shared_tip_scan_reads_one_body_and_keeps_ref_membership_separate() {
+    use crate::git_visibility::{GitVisibilityDictionary, GitVisibilityObjects};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    let requests = Arc::new(AtomicU64::new(0));
+    let observed = requests.clone();
+    let store = Store::new(Arc::new(InMemory::new()))
+        .with_target_identity([3; 32])
+        .with_verified_read_cache(crab_storage::VerifiedReadCache::new(1 << 20))
+        .with_read_request_observer(Arc::new(move |_| {
+            observed.fetch_add(1, Relaxed);
+        }));
+    let layout = StoreLayout::new(store.clone(), "repositories/shared-tips".into());
+    let dictionary = GitVisibilityDictionary::new((0..=64).map(hex).collect()).unwrap();
+    let edits = (1..=64)
+        .map(|tip| {
+            let mut edit = GitVisibilityEdit::from_replacement_objects(None, hex(tip), Vec::new());
+            edit.added = GitVisibilityObjects::from_shared_ordinals(
+                dictionary.clone(),
+                vec![0, u32::from(tip)],
+            )
+            .unwrap();
+            (format!("refs/heads/ref-{tip}"), (None, edit))
+        })
+        .collect();
+    let control = control_set(&layout, edits).await;
+    let mut captured = CapturedVisibility::new(store.clone(), initial(), std::iter::empty());
+    assert!(captured.ready(&control, &BTreeMap::new()).await.unwrap());
+    requests.store(0, Relaxed);
+    captured.apply(&control).await.unwrap();
+    assert_eq!(requests.load(Relaxed), 1);
+    let mut warm = CapturedVisibility::new(store, initial(), std::iter::empty());
+    warm.apply(&control).await.unwrap();
+    assert_eq!(
+        requests.load(Relaxed),
+        1,
+        "warm proofs should avoid the body read"
+    );
+    for tip in [1, 64] {
+        let layer = captured.refs[&format!("refs/heads/ref-{tip}")];
+        assert_eq!(
+            captured
+                .contains(Some(layer), &[object(0), object(tip), object(65 - tip)])
+                .await
+                .unwrap(),
+            [true, true, false]
+        );
+    }
+}
