@@ -548,7 +548,8 @@ It retains the current layer's dictionary, audit, and bounded page cache.
 Only successful EOF proves a complete scan; callers must not publish readiness
 after partial output or an error. A scan keeps up to 8 MiB of one authenticated
 layer for reuse during page decoding. Larger layers use a streaming hash pass
-and bounded page reads. Checkpoint construction carries similarly sized layers
+and reuse 64 KiB blocks within that layer while verifying each page.
+Checkpoint construction carries similarly sized layers
 and keeps older layer references stable during smaller compactions.
 
 No release tag contains a path-state format; maintenance rebuilds

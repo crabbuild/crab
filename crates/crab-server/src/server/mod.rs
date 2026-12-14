@@ -191,6 +191,17 @@ impl Server {
             .is_some_and(|routing| routing.is_local(proof))
     }
 
+    pub(crate) async fn local_repository_owner(&self, id: Uuid) -> Result<bool> {
+        let Some(routing) = &self.owner_routing else {
+            return Ok(true);
+        };
+        let cells = self
+            .cells
+            .as_ref()
+            .ok_or(crate::Error::Config("missing repository owner client"))?;
+        Ok(routing.is_local(&cells.repository_owner(id).await?))
+    }
+
     #[cfg(test)]
     pub(crate) fn route_test_repository_owners(
         &mut self,

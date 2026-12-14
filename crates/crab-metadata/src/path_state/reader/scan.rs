@@ -36,7 +36,13 @@ pub struct PathStateScan<'a> {
     nodes: Cursor,
     records: Cursor,
     children: Option<(PathStateNodeRef, Cursor)>,
-    layer_body: Option<bytes::Bytes>,
+    pages: LayerPages,
+}
+
+#[derive(Default)]
+struct LayerPages {
+    body: Option<bytes::Bytes>,
+    cache: paged::PageCache,
 }
 
 enum Phase {
@@ -98,7 +104,7 @@ impl PathStateReader {
             nodes: Cursor::default(),
             records: Cursor::default(),
             children: None,
-            layer_body: None,
+            pages: LayerPages::default(),
         })
     }
 }
@@ -126,7 +132,7 @@ impl PathStateScan<'_> {
                         self.reader,
                         self.store,
                         self.layer,
-                        self.layer_body.as_deref(),
+                        &self.pages,
                         Kind::Children,
                         &mut self.audit,
                     )
@@ -152,7 +158,7 @@ impl PathStateScan<'_> {
                 Phase::Begin => {
                     // Reuse the verified body for ordinary layers. Larger
                     // compacted layers keep the streaming memory bound.
-                    self.layer_body = if reference.bytes <= BUFFERED_LAYER_BYTES {
+                    self.pages = if reference.bytes <= BUFFERED_LAYER_BYTES {
                         let (body, _) = self
                             .store
                             .get_with_etag_bounded(path, reference.bytes)
@@ -162,7 +168,10 @@ impl PathStateScan<'_> {
                         {
                             return corrupt("layer content identity mismatch");
                         }
-                        Some(body)
+                        LayerPages {
+                            body: Some(body),
+                            ..LayerPages::default()
+                        }
                     } else {
                         let (meta, _, mut stream) = self.store.get_stream(path, None).await?;
                         if meta.size != reference.bytes {
@@ -175,7 +184,7 @@ impl PathStateScan<'_> {
                         if hasher.finalize().to_hex().as_str() != reference.hash {
                             return corrupt("layer content identity mismatch");
                         }
-                        None
+                        LayerPages::streaming(reference.bytes)
                     };
                     let mut ordered = BTreeMap::new();
                     if let Some(root) = &reference.pages.names {
@@ -185,7 +194,7 @@ impl PathStateScan<'_> {
                                 self.reader,
                                 self.store,
                                 self.layer,
-                                self.layer_body.as_deref(),
+                                &self.pages,
                                 Kind::Names,
                                 &mut self.audit,
                             )
@@ -220,7 +229,7 @@ impl PathStateScan<'_> {
                             self.reader,
                             self.store,
                             self.layer,
-                            self.layer_body.as_deref(),
+                            &self.pages,
                             Kind::Nodes,
                             &mut self.audit,
                         )
@@ -256,7 +265,7 @@ impl PathStateScan<'_> {
                             self.reader,
                             self.store,
                             self.layer,
-                            self.layer_body.as_deref(),
+                            &self.pages,
                             Kind::Records,
                             &mut self.audit,
                         )
@@ -290,7 +299,7 @@ impl PathStateScan<'_> {
                     }
                     self.audit.finish_layer(reference.bytes, path.as_ref())?;
                     self.layer += 1;
-                    self.layer_body = None;
+                    self.pages = LayerPages::default();
                     self.names.clear();
                     self.used.clear();
                     self.phase = Phase::Begin;
@@ -299,6 +308,46 @@ impl PathStateScan<'_> {
             }
         }
         Ok(None)
+    }
+}
+
+impl LayerPages {
+    fn streaming(bytes: u64) -> Self {
+        // Read-ahead blocks are keyed by offset. Scope them to this verified
+        // layer so another layer cannot reuse bytes at the same offset.
+        Self {
+            body: None,
+            cache: paged::PageCache::for_region(0..bytes),
+        }
+    }
+
+    async fn page(
+        &self,
+        reader: &PathStateReader,
+        store: &Store,
+        layer: usize,
+        reference: &PageRef,
+        kind: Kind,
+    ) -> Result<Arc<Page>> {
+        if let Some(body) = &self.body {
+            return self.cache.fetch_inline(
+                reader.paths[layer].as_ref(),
+                layer,
+                reference,
+                kind,
+                body,
+            );
+        }
+        self.cache
+            .fetch(
+                store,
+                &reader.paths[layer],
+                layer,
+                0..reader.descriptor.layers[layer].bytes,
+                reference,
+                kind,
+            )
+            .await
     }
 }
 
@@ -315,7 +364,7 @@ impl Cursor {
         reader: &PathStateReader,
         store: &Store,
         layer: usize,
-        layer_body: Option<&[u8]>,
+        pages: &LayerPages,
         kind: Kind,
         audit: &mut paged::PageAudit,
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
@@ -335,17 +384,7 @@ impl Cursor {
             };
             reference.validate(kind, reader.descriptor.layers[layer].bytes)?;
             audit.record(kind, &reference, reader.paths[layer].as_ref())?;
-            let page = if let Some(body) = layer_body {
-                reader.cache.fetch_inline(
-                    reader.paths[layer].as_ref(),
-                    layer,
-                    &reference,
-                    kind,
-                    body,
-                )?
-            } else {
-                reader.page(store, layer, &reference, kind).await?
-            };
+            let page = pages.page(reader, store, layer, &reference, kind).await?;
             // Keep the cursor unchanged across I/O. A dropped next() future
             // must not skip a page and later claim complete scan coverage.
             self.pending.pop();

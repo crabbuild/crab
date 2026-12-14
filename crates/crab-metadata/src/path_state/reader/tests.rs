@@ -195,31 +195,6 @@ async fn required_corrupt_or_missing_pages_never_become_a_lookup_miss() {
 }
 
 #[tokio::test]
-async fn cache_identity_includes_the_page_kind() {
-    let (store, layout, graph, write) = fixture().await;
-    let reader = PathStateReader::load(
-        &store,
-        &layout,
-        &write.descriptor_hash,
-        CommitGraphView::Materialized(&graph),
-        DEFAULT_MAX_PATH_STATE_BYTES,
-    )
-    .await
-    .unwrap();
-    let reference = &reader.descriptor.layers[1].pages.records;
-    reader
-        .page(&store, 1, reference, Kind::Records)
-        .await
-        .unwrap();
-    assert!(
-        reader
-            .page(&store, 1, reference, Kind::Nodes)
-            .await
-            .is_err()
-    );
-}
-
-#[tokio::test]
 async fn warm_cache_cannot_bypass_the_query_byte_limit() {
     let (store, layout, graph, write) = fixture().await;
     let mut reader = PathStateReader::load(

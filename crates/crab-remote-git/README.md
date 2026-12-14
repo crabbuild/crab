@@ -66,6 +66,11 @@ multiple members keep their existing paths. Account opening I/O separately and
 publish read-ahead bytes alongside request savings; fewer requests do not imply
 zero total I/O.
 
+Dense code index scans opt into 64 KiB alignment on single-entry misses.
+Concurrent requests for the same block in a scan share the first fill through
+the ordinary 4 KiB window cache. Tight budgets still admit exact reads. The
+alignment does not apply to foreground code search or shared delta flights.
+
 Delta reads retain the selected physical representation. OFS bases and in-pack
 REF bases resolve inside their source pack. External REF lookup starts with
 the snapshot's preferred representation. If that physical walk cycles or exceeds

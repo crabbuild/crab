@@ -430,25 +430,6 @@ impl PathStateReader {
         }
         Ok(())
     }
-
-    async fn page(
-        &self,
-        store: &Store,
-        layer: usize,
-        reference: &PageRef,
-        kind: Kind,
-    ) -> Result<Arc<Page>> {
-        self.cache
-            .fetch(
-                store,
-                &self.paths[layer],
-                layer,
-                0..self.descriptor.layers[layer].bytes,
-                reference,
-                kind,
-            )
-            .await
-    }
 }
 
 fn matches_graph(descriptor: &PathStateDescriptor, graph: CommitGraphView<'_>) -> bool {

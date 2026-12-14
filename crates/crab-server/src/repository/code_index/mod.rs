@@ -158,20 +158,20 @@ async fn default_snapshot(
     Ok(Some(op.finish(snapshot).await?))
 }
 
-/// Index the default-branch tree of the current snapshot; returns that snapshot's source token.
+/// Return a source token only when the snapshot needs no further indexing.
 pub(crate) async fn reconcile(
     server: &Server,
     repo: &Repository,
     cancel: &CancellationToken,
-) -> Result<String, Error> {
+) -> Result<Option<String>, Error> {
     let opened = repo.revalidate(server, cancel).await?;
     let (git, source) = (opened.git, opened.source.source_token);
     let Some(snapshot) = default_snapshot(server, &git, cancel).await? else {
-        return Ok(source);
+        return Ok(Some(source));
     };
     let tree = snapshot.root_tree_oid();
     if server.code_indexes.get(repo.id, tree).await.is_some() {
-        return Ok(source);
+        return Ok(Some(source));
     }
     let previous = stored(repo).await?;
     let (old, etag) = match previous {
@@ -188,11 +188,17 @@ pub(crate) async fn reconcile(
     let old = match old {
         Some(old) if old.tree == tree => {
             server.code_indexes.insert(repo.id, Arc::new(old)).await;
-            return Ok(source);
+            return Ok(Some(source));
         }
         old => old,
     };
 
+    // Only the current Cell owner should pay for a cold build. A handoff
+    // can race this hint, so revalidate the tree and CAS the publication
+    // regardless. Other replicas retry until they see a complete index.
+    if !server.local_repository_owner(repo.id).await? {
+        return Ok(None);
+    }
     let index = build(server, &git, &snapshot, old.as_ref(), cancel).await?;
     let (index, bytes) = tokio::task::spawn_blocking(move || {
         let bytes = index.encode()?;
@@ -205,7 +211,7 @@ pub(crate) async fn reconcile(
             .await?
             .is_none_or(|live| live.root_tree_oid() != tree)
     {
-        return Ok(source);
+        return Ok(None);
     }
     let path = repo.layout.repo_path(PATH);
     // Readers require the exact tree, and an older builder can never
@@ -216,10 +222,10 @@ pub(crate) async fn reconcile(
     };
     match publication {
         Ok(_) => server.code_indexes.insert(repo.id, Arc::new(index)).await,
-        Err(StorageError::StateConflict { .. }) => (),
+        Err(StorageError::StateConflict { .. }) => return Ok(None),
         Err(error) => return Err(error.into()),
     }
-    Ok(source)
+    Ok(Some(source))
 }
 
 async fn build(
@@ -254,7 +260,8 @@ async fn build(
                 cancel,
                 server.options.operation_limits(),
             )
-            .await?;
+            .await?
+            .with_pack_read_ahead();
         let page = async {
             let operation = &operation;
             let listing = snapshot.list_tree_blobs(&request, operation).await?;
@@ -381,8 +388,8 @@ pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
                 }
                 let permit = server.maintenance_admission.clone().acquire_owned().await;
                 if let Ok(_permit) = permit {
-                    let reconciled = reconcile(&server, &repo, &cancel).await?;
-                    *repo.code_index_source.lock().await = Some(reconciled);
+                    *repo.code_index_source.lock().await =
+                        reconcile(&server, &repo, &cancel).await?;
                 }
                 Ok::<_, Error>(())
             };

@@ -116,6 +116,7 @@ const MAX_COALESCED_SOURCE_GAP_BYTES: u64 = 64 * 1024;
 const MAX_COALESCED_SOURCE_EXTRA_BYTES: u64 = 4 * 1024 * 1024;
 const DELTA_PREFETCH_BATCH_SIZE: usize = 50_000;
 const MATERIALIZE_CHUNK_SIZE: usize = 256;
+const SCAN_BLOCK_BYTES: u64 = 64 * 1024;
 // Small hashes stay inline; larger bodies must yield the async executor.
 const INLINE_CHECKSUM_BYTES: usize = 64 * 1024;
 const REQUESTED_OBJECT_SIZE: &str = "requested object bytes";
@@ -665,6 +666,23 @@ impl RemoteGitReader {
         cancellation: &CancellationToken,
         read_ahead: bool,
     ) -> Result<Bytes> {
+        // Concurrent blob reads in the same scan can miss the same cold
+        // block. Wait before checking the cache or reserving origin capacity.
+        let mut alignment = crate::runtime::PACK_WINDOW_BYTES;
+        let _guard = if read_ahead
+            && self.runtime.pack_windows_enabled()
+            && let Some(lanes) = &budget.pack_scan
+        {
+            alignment = SCAN_BLOCK_BYTES;
+            let lane = (start / alignment) as usize % lanes.len();
+            Some(tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return Err(Error::Cancelled),
+                guard = lanes[lane].lock() => guard,
+            })
+        } else {
+            None
+        };
         let length = end.checked_sub(start).ok_or(Error::Corrupt {
             stage: CorruptionStage::PackEntry,
         })?;
@@ -680,8 +698,8 @@ impl RemoteGitReader {
         };
         self.read_pack_range_admitted(
             pack_id,
-            start,
-            end,
+            start..end,
+            alignment,
             maximum,
             budget.read_admission(cancellation.clone()),
             cancellation,
@@ -692,12 +710,13 @@ impl RemoteGitReader {
     async fn read_pack_range_admitted(
         &self,
         pack_id: &MerkleHash,
-        start: u64,
-        end: u64,
+        range: std::ops::Range<u64>,
+        alignment: u64,
         maximum: u64,
         admission: Arc<dyn crab_storage::ReadAdmission>,
         cancellation: &CancellationToken,
     ) -> Result<Bytes> {
+        let (start, end) = (range.start, range.end);
         check_cancelled(cancellation)?;
         let length = end.checked_sub(start).ok_or(Error::Corrupt {
             stage: CorruptionStage::PackEntry,
@@ -747,11 +766,10 @@ impl RemoteGitReader {
                 check_cancelled(cancellation)?;
                 return Ok(bytes);
             }
-            let window_start =
-                start / crate::runtime::PACK_WINDOW_BYTES * crate::runtime::PACK_WINDOW_BYTES;
+            let window_start = start / alignment * alignment;
             let window_end = end
-                .div_ceil(crate::runtime::PACK_WINDOW_BYTES)
-                .saturating_mul(crate::runtime::PACK_WINDOW_BYTES)
+                .div_ceil(alignment)
+                .saturating_mul(alignment)
                 .min(pack_size);
             let window_bytes = window_end - window_start;
             // Aligned edges let the next delta or batch read reuse neighbours.
@@ -2571,8 +2589,8 @@ impl RemoteGitReader {
                     let bytes = reader
                         .read_pack_range_admitted(
                             &locator.pack_id,
-                            pack_offset,
-                            end,
+                            pack_offset..end,
+                            crate::runtime::PACK_WINDOW_BYTES,
                             maximum,
                             shared_budget.clone(),
                             &shared_cancellation,

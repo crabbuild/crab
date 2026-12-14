@@ -87,6 +87,45 @@ async fn adjacent_pack_reads_reuse_bounded_source_bytes() {
 }
 
 #[tokio::test]
+async fn concurrent_scan_reads_share_one_admitted_block() {
+    for (limit, requests, fetched) in [(SCAN_BLOCK_BYTES * 2, 1, SCAN_BLOCK_BYTES + 8), (16, 2, 16)]
+    {
+        let runtime = Arc::new(RemoteGitRuntime::default());
+        let (reader, pack_id, bytes) = stored_pack_reader(runtime.clone(), "repository").await;
+        let mut budget = OperationBudget::new(
+            crate::OperationLimits {
+                max_fetched_bytes: limit,
+                ..Default::default()
+            },
+            runtime.clone(),
+        );
+        budget.pack_scan = Some(Arc::default());
+        let cancel = CancellationToken::new();
+        let (first, second) = tokio::try_join!(
+            reader.read_pack_range(&pack_id, 12, 20, &budget, &cancel, true),
+            reader.read_pack_range(&pack_id, 8200, 8208, &budget, &cancel, true),
+        )
+        .unwrap();
+        let usage = budget.usage().await;
+        runtime.shutdown().await;
+        assert_eq!(
+            (
+                first,
+                second,
+                usage.amount(BudgetDimension::StorageRequests),
+                usage.amount(BudgetDimension::FetchedBytes)
+            ),
+            (
+                bytes.slice(12..20),
+                bytes.slice(8200..8208),
+                requests,
+                fetched
+            )
+        );
+    }
+}
+
+#[tokio::test]
 async fn exact_pack_reads_retain_only_their_complete_windows() {
     let runtime = Arc::new(RemoteGitRuntime::default());
     let (reader, pack_id, bytes) = stored_pack_reader(runtime.clone(), "repository").await;

@@ -76,6 +76,7 @@ pub(crate) struct WorkBudget {
 
 #[derive(Clone)]
 pub(crate) struct OperationBudget {
+    pub(crate) pack_scan: Option<Arc<[Mutex<()>; 16]>>,
     parent_read_admission: Option<Arc<dyn crab_storage::ReadAdmission>>,
     read_progress: Option<crab_storage::ReadProgress>,
     owner: BudgetOwner,
@@ -111,6 +112,7 @@ static NEXT_BUDGET_ID: AtomicU64 = AtomicU64::new(1);
 impl OperationBudget {
     pub(crate) fn new(limits: OperationLimits, runtime: Arc<RemoteGitRuntime>) -> Self {
         Self {
+            pack_scan: None,
             parent_read_admission: None,
             read_progress: None,
             owner: BudgetOwner::Operation(Arc::new(Mutex::new(WorkBudget::new(limits)))),
@@ -121,6 +123,7 @@ impl OperationBudget {
 
     pub(crate) fn shared(shared: Arc<SharedBudget>, runtime: Arc<RemoteGitRuntime>) -> Self {
         Self {
+            pack_scan: None,
             parent_read_admission: None,
             read_progress: None,
             owner: BudgetOwner::Shared(shared),
