@@ -1,24 +1,24 @@
 use super::*;
 use crate::auth::tests::{drain_account_audit, unprepared_auth};
+use crab_storage::{StorageObservation, StorageObserver, StorageOperation, Store};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(Default)]
+struct Lists(AtomicUsize);
+
+impl StorageObserver for Lists {
+    fn started(&self, operation: StorageOperation) {
+        if operation == StorageOperation::List {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn finished(&self, _: StorageObservation) {}
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn idle_audit_probes_empty_directories_only_after_a_quiet_single_frame() {
-    use crab_storage::{StorageObservation, StorageObserver, StorageOperation, Store};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[derive(Default)]
-    struct Lists(AtomicUsize);
-    impl StorageObserver for Lists {
-        fn started(&self, operation: StorageOperation) {
-            if operation == StorageOperation::List {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        fn finished(&self, _: StorageObservation) {}
-    }
-
     let lists = Arc::new(Lists::default());
     let reads = Arc::new(crab_storage::test_support::CountingObjectStore::new(
         Arc::new(object_store::memory::InMemory::new()),
@@ -785,5 +785,41 @@ async fn continuing_audit_rechecks_scim_after_a_missing_directory() {
     let arrival = auth.reconcile_account_audit(&cells, false).await.unwrap();
     assert_eq!(arrival.failed, 1);
     assert_eq!(issuer_reads().len(), 1);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_audit_listing_is_bounded_and_never_hides_a_credential() {
+    let lists = Arc::new(Lists::default());
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+        .with_storage_observer(lists.clone());
+    let h = crate::tests::http::Harness::with_ci_key_store("audit-bounded", store).await;
+    let auth = h.server.auth.as_ref().unwrap();
+    let cells = h.server.cells().unwrap();
+    let prefix = &auth.state.prefix;
+    let path = ObjectPath::from(format!(
+        "{prefix}/credential-authorities/personal-tokens/broken"
+    ));
+    auth.state
+        .store
+        .create_strict(&path, Bytes::from_static(b"invalid"))
+        .await
+        .unwrap();
+    for (frame, expected) in [(0, 5), (1, 2), (2, 6), (3, 5)] {
+        if frame == 2 {
+            for i in 0..33 {
+                let path = ObjectPath::from(format!("{prefix}/unrelated/{i}"));
+                auth.state
+                    .store
+                    .create_strict(&path, Bytes::new())
+                    .await
+                    .unwrap();
+            }
+        }
+        lists.0.store(0, Ordering::Relaxed);
+        let result = auth.reconcile_account_audit(&cells, false).await.unwrap();
+        assert_eq!(result.failed, 1, "frame {frame}");
+        assert_eq!(lists.0.load(Ordering::Relaxed), expected, "frame {frame}");
+    }
     h.close().await;
 }

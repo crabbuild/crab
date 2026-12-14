@@ -24,7 +24,7 @@ pub(crate) struct ReconcileProgress {
 #[derive(Default)]
 pub(crate) struct AccountAuditScan {
     discovery: Discovery,
-    empty_credentials: bool,
+    listing: Listing,
     objects: Option<crab_storage::StorageObjectStream>,
     accounts_complete: bool,
     sessions_complete: bool,
@@ -45,16 +45,40 @@ enum Discovery {
     Continuing,
 }
 
+#[derive(Default, Clone, Copy)]
+enum Listing {
+    #[default]
+    First,
+    Shared,
+    Separate,
+}
+
 #[derive(Default)]
-pub(in crate::auth) struct AuditPrefixes(Option<Vec<ObjectPath>>);
+pub(in crate::auth) enum AuditPrefixes {
+    #[default]
+    Direct,
+    Directories(Vec<ObjectPath>),
+    Entries(Vec<object_store::ObjectMeta>),
+}
 
 impl AuditPrefixes {
+    // Bound the inventory to two frames of metadata. Only a complete listing
+    // can supply source streams or prove absence. Overflow and errors leave
+    // the independent provider cursors in charge for the rest of this sweep.
+    async fn shared(state: &AuthState) -> Self {
+        let root = ObjectPath::from(state.prefix.clone());
+        match state.store.list_prefix_bounded(&root, 32).await {
+            Ok(Some(entries)) => Self::Entries(entries),
+            Ok(None) | Err(_) => Self::Direct,
+        }
+    }
+
     async fn discover(state: &AuthState) -> Self {
         // Only fixed source directories live directly under auth. Never list
         // their contents recursively to decide which streams need opening.
         let root = ObjectPath::from(state.prefix.clone());
         match state.store.inner().list_with_delimiter(Some(&root)).await {
-            Ok(list) => Self(Some(list.common_prefixes)),
+            Ok(list) => Self::Directories(list.common_prefixes),
             // A provider may allow individual prefixes but deny the parent.
             // In that case each lane must still do its own discovery.
             Err(_) => Self::default(),
@@ -62,9 +86,13 @@ impl AuditPrefixes {
     }
 
     fn absent(&self, prefix: &ObjectPath) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|dirs| !dirs.iter().any(|dir| prefix.prefix_matches(dir)))
+        match self {
+            Self::Direct => false,
+            Self::Directories(dirs) => !dirs.iter().any(|dir| prefix.prefix_matches(dir)),
+            Self::Entries(entries) => !entries
+                .iter()
+                .any(|entry| entry.location.prefix_matches(prefix)),
+        }
     }
 
     pub(in crate::auth) fn stream(
@@ -72,6 +100,15 @@ impl AuditPrefixes {
         state: &AuthState,
         prefix: &ObjectPath,
     ) -> crab_storage::StorageObjectStream {
+        if let Self::Entries(entries) = self {
+            let selected: Vec<_> = entries
+                .iter()
+                .filter(|entry| entry.location != *prefix && entry.location.prefix_matches(prefix))
+                .cloned()
+                .map(Ok)
+                .collect();
+            return Box::pin(futures_util::stream::iter(selected));
+        }
         if self.absent(prefix) {
             return Box::pin(futures_util::stream::empty());
         }
@@ -358,27 +395,28 @@ impl Authentication {
             progress.failed += 1;
             tracing::warn!(error = %error, "account source discovery will retry");
         }
-        // Only the decision to probe survives between frames. A newly written
-        // outbox must be visible to the next sweep, including after an empty one.
-        // While visiting a long repository queue, a fresh parent LIST can
-        // replace the two empty credential listings on every subsequent frame.
-        let probe = if repositories_complete {
-            scan.discovery == Discovery::Probe && scan.accounts_complete
-        } else {
-            scan.empty_credentials
-        };
-        let prefixes = if probe {
+        // Only the strategy survives. Never reuse a previous frame's absence
+        // to skip a newly published audit event.
+        let prefixes = if !repositories_complete && matches!(scan.listing, Listing::Shared) {
+            AuditPrefixes::shared(&self.state).await
+        } else if repositories_complete
+            && scan.discovery == Discovery::Probe
+            && scan.accounts_complete
+        {
             AuditPrefixes::discover(&self.state).await
         } else {
-            AuditPrefixes::default()
+            AuditPrefixes::Direct
+        };
+        let listing = match (repositories_complete, scan.listing, &prefixes) {
+            (true, _, _) => Listing::First,
+            (false, Listing::First, _) | (false, _, AuditPrefixes::Entries(_)) => Listing::Shared,
+            _ => Listing::Separate,
         };
         // Both credential families share one preparation record, but their
         // provider cursors and visit limits must stay independent.
-        let mut empty_credentials = false;
         match self.audit_credentials_ready().await {
             Ok(true) => {
                 use crate::auth::account_credentials::Family;
-                empty_credentials = true;
                 for (position, family) in [Family::PersonalToken, Family::S3Key]
                     .into_iter()
                     .enumerate()
@@ -395,8 +433,6 @@ impl Authentication {
                     progress.attempted += result.attempted;
                     progress.acknowledged += result.acknowledged;
                     progress.failed += result.failed;
-                    empty_credentials &=
-                        result.sweep_complete && result.attempted == 0 && result.failed == 0;
                     scan.credentials_complete[position] |= result.sweep_complete;
                 }
             }
@@ -483,7 +519,7 @@ impl Authentication {
         } else {
             scan.discovery = Discovery::Continuing;
         }
-        scan.empty_credentials = !repositories_complete && empty_credentials;
+        scan.listing = listing;
         Ok(progress)
     }
 }
