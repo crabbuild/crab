@@ -47,7 +47,9 @@ string or null. Read the Arrow schema before decoding numeric results.
   view first. One claim transaction records the actor, placement, ownership
   and request digest together with the commit before any table lookup.
   A local query uses two ledger mutations including release. Distributed
-  execution adds plan registration and one mutation per completion.
+  execution registers a plan, checkpoints every mapper in an exchange
+  and persists the final outputs from peers. On a fresh query, the
+  coordinator sends its own terminal output directly to the merge worker.
   An existing binding wins even when the branch moved or disappeared. The
   server closes a displaced view and reopens the bound commit under the
   same deadline. The ledger holds at most 128 bindings. The
@@ -185,7 +187,7 @@ client and result delivery.
 
 ### Native distributed execution
 
-The [scheduler](../../../crates/crab-server/src/iceberg/scheduler.rs)
+The [scheduler](../../../crates/crab-server/src/iceberg/scheduler/mod.rs)
 can place one file partition on the coordinator and one on each of up
 to three peers. All servers need the same server build,
 catalog storage, account authority and access to the same Repository Cells.
@@ -211,8 +213,20 @@ Each replica opens its own retained Git reader and resolves the pinned
 tables. A plan fingerprint covers SQL, aliases, hints, schemas, snapshot
 IDs and ordered paths, sizes, row counts and delete positions. A peer reads
 its share of the files directly through Crab's validated range reader.
-Each mapper verifies manifests and delete applicability before selecting
-every Nth live file in path order. Remote reducers bind the same Git
+Each mapper verifies manifests and deletes before assigning files.
+The [placement planner](../../../crates/crab-server/src/iceberg/scheduler/placement.rs)
+evaluates two to four slots subject to peer availability and file count.
+It estimates each file's cost as bytes plus eight bytes per physical row.
+Within each input it assigns largest files first to the least loaded slot,
+carrying load across join inputs. Path order breaks ties and determines
+the scan order within a slot. It minimizes the busiest slot's estimated
+cost, preferring fewer slots on a tie. When the whole input fits the row
+budget it avoids splits that would exceed a slot's share. Otherwise the
+planner still allows row-group pruning to establish whether the scan fits.
+The dynamic load estimate selects peers only. A takeover uses the original
+width and verified inputs to reproduce identical assignments.
+
+Remote reducers bind the same Git
 commit, table schemas, SQL, aliases and optimized plan. They verify the
 logical fingerprint and consume committed Arrow buckets without reopening
 manifests or reconstructing delete masks. Per-partition data, transfer,
@@ -222,13 +236,18 @@ that exceeds its budget can cause a fresh local execution at the same pin.
 
 - A single-table projection of ungrouped counts and integer sums uses
   [checked scalar reduction](../../../crates/crab-server/src/sql_worker/partial.rs).
-- A direct integer grouping key or a two-input, same-type integer inner
-  equijoin can use [Arrow exchange](../../../crates/crab-server/src/sql_worker/exchange.rs).
-  Mappers distribute projected live rows by Euclidean remainder, including
-  negative keys. Nulls use one bucket. Each reducer reapplies the original
-  SQL predicates on its bucket. A mapper cannot use bounds from an incomplete
+- A direct integer or string grouping key or a two-input, same-type
+  integer or string inner equijoin can use
+  [Arrow exchange](../../../crates/crab-server/src/sql_worker/exchange.rs).
+  Mappers use Euclidean remainder for integers and the first four bytes
+  of the BLAKE3 digest of UTF-8 keys as a little-endian unsigned integer
+  modulo the partition count for strings. Nulls use one bucket. Each
+  reducer reapplies the original SQL predicates on its bucket. A mapper cannot use bounds from an incomplete
   build side to prune a probe. A grouped join requires the same named join
-  key as its grouping column. The final worker checks schemas, total rows
+  key as its grouping column. For global counts and integer sums over
+  eligible joins, each reducer computes an aggregate on its complete key
+  groups and the final worker adds the partial results with overflow checks.
+  For other distributed results the final worker checks schemas, total rows
   and IPC bytes before concatenation. Result order is unspecified.
 - Global ordering, LIMIT, HAVING, self-joins, arbitrary join predicates
   and other unsupported distributed shapes use the existing local planner.
@@ -237,17 +256,27 @@ that exceeds its budget can cause a fresh local execution at the same pin.
 
 The [Repository Cell ledger](../../../crates/crab-server/src/cells/repository/iceberg_query.rs)
 registers the actor, request, commit, partition count and fingerprint before
-dispatch. A stage has at most four slots. Each slot accepts its first
-completion under the active lease. A reducer cannot commit until every map
-slot is complete. The coordinator reads the committed slots even after a
+dispatch. A stage has at most four slots. Each durable slot accepts its
+first completion under the active lease. Slot zero belongs to the coordinator.
+On fresh execution, only its final scalar or reducer output bypasses the
+ledger and base64 encoding. A successful fenced release still precedes
+delivery. Loss before release can cost one extra local task. Recovery
+persists all missing outputs before sealing. A reducer cannot commit until
+every map slot is complete. The coordinator reads the committed slots even after a
 lost response. Recovery reuses a complete stage from the first read.
 It recomputes only missing partitions. A displaced worker
 cannot replace a result or release the successor's claim.
 
 The S3-enabled table maintenance loop checks eight repositories per
 ten-second poll. It checks for expired jobs in the existing status read.
-After a 90-second coordinator lease expires, a surviving eligible server
-can claim the job, reauthorize the actor, reopen the original commit,
+A transient capacity or storage failure can yield the job immediately.
+The Cell expires the lease atomically, retaining completed slots and fencing
+late writes. If the Cell itself cannot commit the yield, crash expiry still
+applies. A disconnected foreground request releases its work. Maintenance
+prefers the oldest due lease and assigns peers to missing slots first.
+It checks readiness and memory before takeover, stage dispatch, local
+replay and final merge. After a yield or a 90-second lease expiry, an
+eligible server can claim the job, reauthorize the actor, reopen the original commit,
 verify the fingerprint, finish missing slots and seal the work. This
 requires an available commit and a scan of the repository before the
 15-minute request window expires. A large catalog or an unavailable
@@ -256,36 +285,43 @@ died resubmits the same request ID and body to collect the result. A new
 request can reclaim sealed scratch space. Normal release deletes the
 chunks. The maintenance loop reclaims abandoned work after expiry.
 
-Each mapper reserves 256 KiB per reducer through the server's local
+Each mapper reserves 512 KiB per reducer through the server's local
 staging budget. The worker writes each bucket to an anonymous file in
 that directory. It appends one Arrow IPC stream per alias and enforces
 the limit on every write. The reservation stays live until the worker
 finishes. A skewed bucket can still exceed its limit.
 
-The worker reads the completed files into one bounded message of up to
-1 MiB plus frame lengths. One Cell command commits all the mapper's
-buckets atomically. A slot with at most 3 KiB of encoded data stores
+The worker reads one bucket at a time and compresses it with LZ4 when
+that shrinks the payload. Each block carries its original length and must
+fit 256 KiB including the four-byte header before checkpointing. Reducers
+validate that length before allocation and require exact decompression.
+One Cell command commits all of a mapper's buckets atomically.
+A slot with at most 3 KiB of encoded data stores
 it inline in the receipt, at most 24 KiB per job. Larger slots use
 96 KiB base64 chunks per bucket. Duplicate completions leave the winning
 receipt and chunks untouched. The coordinator gets bucket zero with the
 map receipts. Each remote reducer gets its own bucket from every mapper
-with the task description, up to 1 MiB of raw IPC for four mappers.
+with the task description, up to 1 MiB before base64 encoding and up to
+2 MiB after decompression with four mappers.
 Scalar and reducer outputs retain their 256 KiB per-task limit. The
-largest exchange retains 4 MiB of map data and 1 MiB of results per query. Four simultaneous
-exchanges can use 20 MiB raw, about 26.7 MiB encoded, plus metadata,
+largest recovered exchange retains 4 MiB of map blocks and 1 MiB of
+results per query. Four simultaneous exchanges can use 20 MiB before
+base64 encoding, about 26.7 MiB encoded, plus metadata,
 durability overhead and transient serialization buffers. Normal release
 removes the chunks. Recovery needs no files from the failed host.
 
-The preview changes the ledger keys, job fingerprint and task selection
-format. Before switching versions, stop admission, drain active jobs and
+The preview changes ledger keys, plan fingerprints, placement and
+worker bucket encoding. Before switching versions, stop admission,
+drain active jobs and
 allow all retry IDs to expire (15 minutes from issuance plus up to 30
 seconds of clock skew). Let maintenance reclaim expired work, then deploy
-matching binaries together. Mixing versions could admit the same ID twice.
+the same `crab-server` version on every replica. Mixing versions could admit the same ID twice.
 
-For a successful N-part scalar query the coordinator and peers use
-N + 3 Cell mutations and N stage or task reads. A shuffle uses 2N + 3
+For a fresh N-part scalar query the coordinator and peers use
+N + 2 Cell mutations and N stage or task reads. A shuffle uses 2N + 2
 mutations and 2N reads (N − 1 peer scans, N − 1 peer reducers and
-two stage reads). The previous scheduler used 3N reads. These counts
+two stage reads). For three partitions that saves one mutation per query,
+from six to five for scalar queries and nine to eight for exchanges. These counts
 exclude authorization, Git retention, retries and Cell replication.
 Discovery costs up to one LIST and eight lease GETs per observation,
 with one observation per eligible query in the absence of overlap.
@@ -300,15 +336,16 @@ checks can replace GETs with HEADs.
 The input metrics report acknowledged remote scans in `remote_tasks`,
 their groups in `remote_groups`, acknowledged peer reductions in
 `remote_reducers`, partition payload bytes in `remote_bytes`,
-shuffle map bytes in `exchange_bytes`, missing acknowledgements in
+raw shuffle IPC bytes in `exchange_bytes`, scan-stage checkpoint payload
+bytes before base64 in `checkpoint_bytes`, missing acknowledgements in
 `task_replays` and previously committed scan slots in `reused_tasks`.
-Exchange bytes are shared between the input aliases. Count them once.
+Exchange and checkpoint bytes are shared between aliases. Count them once.
 Scan counts describe the winning partitions. They do not measure retries
 or all metadata work by reducers.
 
 #### Fleet qualification
 
-Build both binaries first. The focused Unix query tests above include
+Build `crab-server` first. The focused Unix query tests above include
 peer overload, lost completion replies, a constrained peer, a grouped
 join and automatic recovery with the real lease duration. To run the
 local three-host Spark comparison, use the same disposable settings as
@@ -372,6 +409,24 @@ the ten same-ID waves, median admitted latency changed from 465 to
 for joins. One earlier baseline failed the no-replay check. Another
 baseline during concurrent builds admitted only 189 requests. Host load
 varied too much to attribute the throughput difference to scheduling alone.
+
+#### Weighted placement and compressed exchange
+
+The expanded three-host gate retains the 108,000-row case and adds
+a 216,000-row grouped scan over six files. The larger case matched
+Spark with two remote scans and two remote reductions. Its 2,615,304
+bytes of Arrow IPC exceeded the previous nine-bucket aggregate limit
+of 2,359,296 bytes. LZ4 reduced the checkpoint payload to 879,958
+bytes before base64, including block headers. This gain depends on
+compressibility and key skew. The same gate matched Spark for an
+integer join with global COUNT and SUM and a grouped UTF-8 join
+with null keys after deletes.
+
+With competing builds, the five-minute mixed phase matched Spark for
+315 admitted requests (106 scalar, 97 grouped and 112 grouped joins)
+in 105 waves. One submission per wave returned 503. The workload and
+host activity differed from the earlier comparison. Run under controlled
+load before drawing conclusions about throughput.
 
 #### Memory investigation
 

@@ -188,7 +188,16 @@ pub(super) async fn execute(
             }
             .await;
             let result = async {
-                if change(&catalog.server, &catalog.repository, lease, Action::Release).await?
+                // Preserve a distributed job on transient storage or capacity
+                // failures. Explicit disconnects still discard the attempt.
+                let action = if !cancel.is_cancelled()
+                    && matches!(result, Err(CatalogError::Unavailable(_)))
+                {
+                    Action::Defer
+                } else {
+                    Action::Release
+                };
+                if change(&catalog.server, &catalog.repository, lease, action).await?
                     != Outcome::Accepted
                 {
                     return Err(busy());
@@ -340,7 +349,10 @@ pub(super) async fn persisted(
 }
 
 pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, request: Uuid) {
-    if server.iceberg_task_bytes() == 0 || !server.accepts_new_cells() {
+    if server.iceberg.fleet.is_none()
+        || !server.accepts_new_cells()
+        || !scheduler::has_capacity(server)
+    {
         return;
     }
     let Ok(_permit) = server.iceberg.queries.clone().try_acquire_owned() else {
@@ -375,11 +387,12 @@ pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, reques
     .await;
     let action = match result {
         Ok(()) => Action::Seal,
-        Err(CatalogError::Unavailable(_)) => return,
+        Err(CatalogError::Unavailable(_)) => Action::Defer,
         Err(_) => Action::Release,
     };
     let finished = change(server, repo, lease, action).await;
-    tracing::info!(repository=%repo.id,request=%request,success=result.is_ok() && finished.is_ok(),"Iceberg query recovery");
+    tracing::info!(repository=%repo.id,request=%request,success=result.is_ok() && finished.is_ok(),
+        deferred=matches!(result, Err(CatalogError::Unavailable(_))) && finished.is_ok(), "Iceberg query recovery");
 }
 
 pub(super) struct Prepared {
@@ -453,6 +466,9 @@ impl Prepared {
 
     pub fn fingerprint(&self) -> Result<String, CatalogError> {
         let mut hash = blake3::Hasher::new();
+        // Placement and bucket encoding must agree before reusing a slot
+        // written by a different process.
+        hash.update(b"weighted-files-lz4-v1");
         hash.update(self.plan.fingerprint()?.as_bytes());
         for input in &self.inputs {
             hash.update(&super::tree::canonical(&(
@@ -564,10 +580,14 @@ impl Worker {
     pub(super) async fn combine(
         &mut self,
         operation: Operation,
+        local: Option<&[u8]>,
         parts: &[Part],
     ) -> Result<Vec<u8>, CatalogError> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         self.send(&super::tree::canonical(&operation)?).await?;
+        if let Some(bytes) = local {
+            self.send(bytes).await?;
+        }
         for part in parts {
             self.send(&STANDARD.decode(&part.data).map_err(|_| busy())?)
                 .await?;

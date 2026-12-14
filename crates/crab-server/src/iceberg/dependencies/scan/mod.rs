@@ -71,7 +71,8 @@ pub(in crate::iceberg) struct Metrics {
     remote_tasks: usize,
     pub(in crate::iceberg) remote_reducers: usize,
     reused_tasks: usize,
-    exchange_bytes: usize,
+    pub(in crate::iceberg) exchange_bytes: usize,
+    checkpoint_bytes: usize,
     remote_bytes: usize,
     task_replays: usize,
     files: usize,
@@ -92,7 +93,6 @@ impl Metrics {
         replayed: bool,
         reused: bool,
         bytes: usize,
-        exchange: bool,
     ) {
         self.files += part.files;
         self.manifests += part.manifests;
@@ -115,9 +115,8 @@ impl Metrics {
             self.remote_groups += part.selected_groups;
             self.remote_bytes += bytes;
         }
-        if exchange {
-            self.exchange_bytes += bytes;
-        }
+        self.exchange_bytes += part.exchange_bytes;
+        self.checkpoint_bytes += bytes;
     }
 }
 
@@ -417,8 +416,15 @@ impl Scan {
         Ok(())
     }
 
-    pub(in crate::iceberg) fn files(&self) -> usize {
-        self.files.len()
+    pub(in crate::iceberg) fn workload(&self) -> Vec<(u64, u64)> {
+        self.files
+            .iter()
+            .map(|file| (file.source.size, file.rows))
+            .collect()
+    }
+
+    pub(in crate::iceberg) fn row_limit(&self) -> u64 {
+        self.max_rows
     }
 
     pub(in crate::iceberg) fn fingerprint(&self, hash: &mut blake3::Hasher) {
@@ -435,13 +441,13 @@ impl Scan {
         }
     }
 
-    // Delete validation precedes the split. File order comes from the mask
-    // BTreeMap, so a new owner can derive identical disjoint assignments.
-    pub(in crate::iceberg) fn partition(&mut self, index: usize, count: usize) {
+    // Apply the assignment only after delete validation. Retain the same
+    // path order within each split for stable reads and file-relative masks.
+    pub(in crate::iceberg) fn partition(&mut self, index: usize, count: usize, slots: Vec<usize>) {
         self.files = std::mem::take(&mut self.files)
             .into_iter()
-            .skip(index)
-            .step_by(count)
+            .zip(slots)
+            .filter_map(|(file, slot)| (slot == index).then_some(file))
             .collect();
         self.partitions = count;
         self.budget

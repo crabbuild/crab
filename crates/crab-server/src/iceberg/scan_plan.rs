@@ -77,7 +77,7 @@ pub(crate) enum Comparison {
     Ge,
 }
 
-pub(crate) const BUCKET_BYTES: usize = 256 * 1024;
+pub(crate) const BUCKET_BYTES: usize = 512 * 1024;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Operation {

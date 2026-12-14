@@ -1,4 +1,4 @@
-//! Repartition projected live rows by integer key before evaluating SQL.
+//! Repartition projected live rows by key before evaluating SQL.
 //! No two reducers can see the same key, including the NULL group.
 use super::{
     Bytes, DataType, Expr, ExprSchemable, LogicalPlan, MAX_RESULT, Operation, Query, Result,
@@ -6,7 +6,7 @@ use super::{
 };
 use datafusion::{
     arrow::{
-        array::{BooleanArray, Int32Array, Int64Array},
+        array::{BooleanArray, Int32Array, Int64Array, StringArray},
         compute::filter_record_batch,
         ipc::{reader::StreamReader, writer::StreamWriter},
         record_batch::RecordBatch,
@@ -49,13 +49,14 @@ pub(super) fn plan(plan: &LogicalPlan, scans: &mut [ScanPlan]) {
     };
     let input = project.input.as_ref();
     let (input, group) = match input {
+        LogicalPlan::Aggregate(agg) if partial::eligible(plan, true) => (agg.input.as_ref(), None),
         LogicalPlan::Aggregate(agg) => {
             let [key @ Expr::Column(c)] = agg.group_expr.as_slice() else {
                 return;
             };
             if !matches!(
                 key.get_type(agg.input.schema().as_ref()),
-                Ok(DataType::Int32 | DataType::Int64)
+                Ok(DataType::Int32 | DataType::Int64 | DataType::Utf8)
             ) {
                 return;
             }
@@ -77,6 +78,10 @@ pub(super) fn plan(plan: &LogicalPlan, scans: &mut [ScanPlan]) {
             {
                 a.exchange = Some(x.clone());
                 b.exchange = Some(y.clone());
+                // Each reducer evaluates a complete join for its keys. Only
+                // additive global aggregates can then merge across reducers.
+                a.additive = partial::eligible(plan, true);
+                b.additive = a.additive;
             }
         }
         _ => {}
@@ -90,7 +95,7 @@ pub(super) async fn run(
     operation: Operation,
     mut next: impl FnMut() -> Result<Bytes>,
 ) -> Result<Vec<u8>> {
-    let scalar = matches!(query.plans.as_slice(), [scan] if scan.additive);
+    let scalar = query.plans.iter().all(|scan| scan.additive);
     let exchange = query.plans.iter().all(|scan| scan.exchange.is_some());
     let parts = match operation {
         Operation::Merge { partitions } if scalar || exchange => partitions,
@@ -113,7 +118,7 @@ pub(super) async fn run(
     }
     if let Operation::Reduce { .. } = operation {
         let mut maps = (0..parts)
-            .map(|_| next().map(Cursor::new))
+            .map(|_| unpack(next()?).map(Cursor::new))
             .collect::<Result<Vec<_>>>()?;
         for name in aliases {
             let schema = query
@@ -175,6 +180,16 @@ pub(super) async fn run(
                 a.iter().map(bucket).collect()
             } else if let Some(a) = column.downcast_ref::<Int32Array>() {
                 a.iter().map(|x| bucket(x.map(i64::from))).collect()
+            } else if let Some(a) = column.downcast_ref::<StringArray>() {
+                a.iter()
+                    .map(|value| {
+                        value.map_or(0, |text| {
+                            let hash = blake3::hash(text.as_bytes());
+                            let [a, b, c, d, ..] = *hash.as_bytes();
+                            u32::from_le_bytes([a, b, c, d]) as usize % parts
+                        })
+                    })
+                    .collect()
             } else {
                 return Err("invalid exchange key".into());
             };
@@ -190,15 +205,40 @@ pub(super) async fn run(
             writer.finish()?;
         }
     }
-    let mut output = Vec::with_capacity(buckets.iter().map(|b| b.bytes + 4).sum());
+    let mut output = Vec::new();
     for mut bucket in buckets {
-        output.extend_from_slice(&(bucket.bytes as u32).to_le_bytes());
         bucket.file.rewind()?;
-        let start = output.len();
-        output.resize(start + bucket.bytes, 0);
-        bucket.file.read_exact(&mut output[start..])?;
+        let mut raw = vec![0; bucket.bytes];
+        bucket.file.read_exact(&mut raw)?;
+        let compressed = lz4_flex::block::compress(&raw);
+        // Equal lengths identify an uncompressed block. Expansion is bounded
+        // independently of the smaller serialized checkpoint limit.
+        let data = if compressed.len() < raw.len() {
+            &compressed
+        } else {
+            &raw
+        };
+        output.extend_from_slice(&((4 + data.len()) as u32).to_le_bytes());
+        output.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        output.extend_from_slice(data);
     }
     Ok(output)
+}
+
+fn unpack(frame: Bytes) -> Result<Bytes> {
+    let size = u32::from_le_bytes(*frame.first_chunk().ok_or("missing bucket size")?) as usize;
+    let block = frame.slice(4..);
+    if size == 0 || size > BUCKET_BYTES || block.len() > size {
+        return Err("invalid bucket size".into());
+    }
+    if block.len() == size {
+        return Ok(block);
+    }
+    let mut raw = vec![0; size];
+    if lz4_flex::block::decompress_into(&block, &mut raw)? != size {
+        return Err("incomplete exchange bucket".into());
+    }
+    Ok(Bytes::from(raw))
 }
 
 fn concatenate(parts: usize, mut next: impl FnMut() -> Result<Bytes>) -> Result<Vec<u8>> {
@@ -230,4 +270,21 @@ fn concatenate(parts: usize, mut next: impl FnMut() -> Result<Bytes>) -> Result<
         }
     }
     Ok(writer.ok_or("no partitions")?.into_inner()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_expansion_is_bounded_and_exact() {
+        let data = vec![0; BUCKET_BYTES];
+        let frame = Bytes::from(lz4_flex::block::compress_prepend_size(&data));
+        assert_eq!(unpack(frame.clone()).unwrap().len(), BUCKET_BYTES);
+        assert!(unpack(frame.slice(..frame.len() - 3)).is_err());
+        let oversized = Bytes::copy_from_slice(&((BUCKET_BYTES + 1) as u32).to_le_bytes());
+        assert!(unpack(oversized).is_err());
+        let raw = Bytes::from_static(b"\x03\0\0\0abc");
+        assert_eq!(unpack(raw).unwrap().as_ref(), b"abc");
+    }
 }

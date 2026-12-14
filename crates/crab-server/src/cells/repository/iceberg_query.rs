@@ -74,6 +74,7 @@ pub(crate) enum Action {
         metrics: String,
     },
     Resume,
+    Defer,
     Seal,
     Release,
 }
@@ -226,7 +227,12 @@ impl Ledger {
                 self.sealed = Some(request);
                 self.active = None;
             }
-            Action::Release => {
+            // A healthy owner can relinquish after a transient failure instead
+            // of waiting for crash detection. Expiry fences its late workers.
+            Action::Defer if self.work.is_some() => {
+                self.active = Some((attempt, now));
+            }
+            Action::Release | Action::Defer => {
                 self.active = None;
                 self.work = None;
             }
@@ -349,7 +355,12 @@ pub(crate) fn due(cx: &Transaction<'_>) -> Result<Option<Uuid>> {
     Ok(cx
         .documents_after::<Ledger>(LIVE, None, MAX_ACTIVE)?
         .into_iter()
-        .find_map(|(_, ledger)| ledger.due(now)))
+        .filter_map(|(_, ledger)| {
+            let id = ledger.due(now)?;
+            Some((ledger.active.map_or(0, |(_, until)| until), id))
+        })
+        .min()
+        .map(|(_, id)| id))
 }
 
 pub(crate) struct Inspect;
@@ -499,6 +510,7 @@ impl Mutation for Change {
         // Stage cleanup while the slot addresses still exist. Transaction::apply
         // rolls these deletes back if the lease or recovery fence rejects it.
         let cleanup = matches!(action, Action::Release)
+            || matches!(action, Action::Defer) && ledger.work.is_none()
             || matches!(action, Action::Resume) && !ledger.retained(attempt.request, now);
         if cleanup {
             ledger.clear_chunks(cx)?;
@@ -528,18 +540,8 @@ impl Mutation for Change {
 mod tests {
     use super::*;
 
-    #[test]
-    fn recovery_fences_the_previous_owner_and_expires_sealed_outputs() {
-        let original = Attempt {
-            request: Uuid::now_v7(),
-            lease: Uuid::now_v7(),
-        };
-        let now = (original.request.as_u128() >> 80) as i64;
-        let successor = Attempt {
-            lease: Uuid::now_v7(),
-            ..original
-        };
-        let job = Job {
+    fn job() -> Job {
+        Job {
             actor: Identity {
                 issuer: "test".into(),
                 subject: "actor".into(),
@@ -552,7 +554,21 @@ mod tests {
             partitions: 2,
             exchange: None,
             fingerprint: "0".repeat(64),
+        }
+    }
+
+    #[test]
+    fn recovery_fences_the_previous_owner_and_expires_sealed_outputs() {
+        let original = Attempt {
+            request: Uuid::now_v7(),
+            lease: Uuid::now_v7(),
         };
+        let now = (original.request.as_u128() >> 80) as i64;
+        let successor = Attempt {
+            lease: Uuid::now_v7(),
+            ..original
+        };
+        let job = job();
         let mut ledger = Ledger::default();
         let claim = Action::Claim {
             digest: "digest".into(),
@@ -602,6 +618,41 @@ mod tests {
             Outcome::Accepted
         );
         assert!(ledger.work.is_none());
+    }
+
+    #[test]
+    fn transient_failures_yield_work_and_fence_late_releases() {
+        let owner = Attempt {
+            request: Uuid::now_v7(),
+            lease: Uuid::now_v7(),
+        };
+        let next = Attempt {
+            lease: Uuid::now_v7(),
+            ..owner
+        };
+        let now = (owner.request.as_u128() >> 80) as i64;
+        let mut ledger = Ledger::default();
+        let job = job();
+        let claim = Action::Claim {
+            digest: "d".into(),
+            commit: Some(job.commit.clone()),
+        };
+        assert!(matches!(
+            ledger.apply(now, owner, claim),
+            Outcome::Claimed(_)
+        ));
+        assert_eq!(
+            ledger.apply(now, owner, Action::Start(job.clone())),
+            Outcome::Accepted
+        );
+        assert_eq!(ledger.apply(now, owner, Action::Defer), Outcome::Accepted);
+        assert_eq!(ledger.apply(now, owner, Action::Release), Outcome::Expired);
+        assert_eq!(
+            ledger.apply(now, next, Action::Resume),
+            Outcome::Resumed(job)
+        );
+        assert_eq!(ledger.apply(now, owner, Action::Defer), Outcome::Expired);
+        assert_eq!(ledger.due(now), None);
     }
 
     #[test]

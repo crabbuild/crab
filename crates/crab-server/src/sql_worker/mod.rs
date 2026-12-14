@@ -205,7 +205,7 @@ async fn prepare(
     let optimized = ctx.state().optimize(&plan)?;
     let mut plans = planner::plans(&plan, &optimized, aliases)?;
     if let [scan] = plans.as_mut_slice() {
-        scan.additive = partial::eligible(&plan);
+        scan.additive = partial::eligible(&plan, false);
         if dataset {
             scan.reductions = partial::reductions(&plan).unwrap_or_default();
         }
