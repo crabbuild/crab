@@ -1844,7 +1844,12 @@ fills the vacated `max-parallel` slot. Start and cancellation replies carry
 the current set of queued job indexes. The Repository applies that demand
 only for the matching delivery, claims newly eligible groups once and
 reserves up to two jobs across all attempts. Waiters rotate by attempt
-after each grant. Run detail reports `reserved_jobs`. A stale delivery
+after each grant. Each reservation also arms durable delivery to ActionRun.
+Only the matching attempt can record the grant for still-queued jobs before
+the queue deadline. Replay cannot shrink the accepted set. Cancellation
+preempts delivery and removes the affected receipts in the same transaction
+as the job changes. The Repository delivers any surviving set again.
+Run detail reports `reserved_jobs` and `permits_pending`. A stale delivery
 cannot return another attempt's capacity. Cancellation acknowledgement
 can release queued work because no sandbox submission is possible yet.
 Once execution is enabled, a job must keep its permit until the executor
@@ -1920,15 +1925,21 @@ execution disabled.
   release. The first run released its queue charge while the replacement
   stayed queued. The API returned 404 for an unknown run,
   202 on cancellation and 204 after the terminal receipt. The original
-  submission replayed after a branch move. A stale new submission, changed
-  duplicate and invalid choice were refused. Both replay and cancellation
+  submission replayed after a branch move. A push while a different
+  dispatch was creating its read claim caused a 409 and left the earlier
+  run queued. Shutdown left no active dispatch claims. A stale new
+  submission, changed duplicate and invalid choice were refused.
+  Both replay and cancellation
   returned 403 after a write downgrade.
 - The [native test](../../../crates/crab-server/src/cells/native_tests.rs)
   dropped both replies after the durable mutation, restarted the node and
   recovered the same queued attempt. A different actor could not reuse it.
   With a 45-second test deadline the job timed out and the Repository
   recorded the terminal receipt in the transaction releasing its slot.
-  The production queue deadline remains one hour.
+  The production queue deadline remains one hour. A separate restart
+  recovered both reservations and ActionRun grants. A duplicate grant
+  preserved the revision. Replacing a matrix leg returned its slot to
+  the next waiter, and a delayed grant could not restore the old leg.
 - The [issue-transfer test](../../../crates/crab-server/src/cells/repository/issues/transfer/tests.rs)
   verified publication and Actions delivery during the same restart.
   Planner tests rejected duplicate YAML keys, aliases, dependency and call
@@ -2008,15 +2019,23 @@ covers the shared server write path. A [protocol test](../../../crates/crab-serv
 checks the listing and fetch roots, including an explicit prefix and a
 symbolic HEAD pointing into the reserved tree.
 
+Manual dispatch observes the repository and global GC barriers before
+opening the Git view. The temporary claim retains that view through planning
+and admission. Under the selected and default ref leases followed by the
+policy lease, Crab checks the current placement, ownership epoch, writer,
+default branch and both tips. A concurrent replay can still recover its
+committed receipt. The tracked admission task drains the leases even if
+the HTTP client disconnects. The claim ends after the decision. A run
+has no durable checkout root yet.
+
 A [storage fixture](../../../crates/crab-server/src/git/receive/tests/faults.rs)
-publishes both event roots pointing at one Git commit with no user branch,
-through the shared Capsule transaction and plan receipt. It forces a logical
-checkpoint, previews GC beyond the grace period and reads the original file
-through the unfiltered storage handle. The current and cached server readers
-must reject both the hidden name and the otherwise unreachable SHA.
-This covers a Git-only fixture. Manual dispatch still publishes no roots.
-Distinct source and definition histories, Xet and LFS data, physical repack,
-destructive GC and release after the final run reference remain open.
+publishes independent orphan histories for source and definition in one
+Capsule transaction with no user branch. It checks the exact ref edits
+in the plan receipt, forces a logical checkpoint, previews GC beyond
+the grace period and reads both files through the storage handle.
+Current and cached server readers must reject both hidden names and SHAs.
+This covers Git only. Production publication, Xet and LFS data, physical
+repack, destructive GC and release after the last reference remain open.
 
 - Implement source/definition retention roots through existing publication APIs.
   Close capture/GC races with the receipt-bound ref transaction. Cover hosted

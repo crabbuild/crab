@@ -16,6 +16,8 @@ pub(in crate::cells) const NAMESPACE: &str = "ACTION_RUNS";
 const STATE: &str = "actions/v1/run";
 const RESULT: &str = "actions/v1/result";
 const PLAN: &str = "actions/v1/plan";
+const PERMITS: &str = "actions/v1/permits";
+pub(super) const JOB_LIMIT: usize = 2;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct Key {
@@ -80,6 +82,7 @@ pub(crate) struct View {
     pub run: Run,
     pub status: String,
     pub jobs: Vec<Job>,
+    pub permits: BTreeSet<usize>,
 }
 
 pub(super) fn initialize(ctx: &Transaction<'_>, key: Key, create: bool) -> Result<()> {
@@ -154,6 +157,7 @@ impl Mutation for Start {
         }
         ctx.put_document(STATE, &run)?;
         ctx.put_document(PLAN, &plan)?;
+        ctx.put_document(PERMITS, &BTreeSet::<usize>::new())?;
         for (i, job) in plan.jobs.iter().enumerate() {
             ctx.put_document(&format!("actions/v1/jobs/{i:02}"), job)?;
         }
@@ -173,6 +177,52 @@ struct Terminal {
     delivered: bool,
 }
 
+#[derive(Deserialize, Serialize)]
+pub(super) struct Grant {
+    pub run: Run,
+    pub jobs: BTreeSet<usize>,
+}
+
+fn permits(ctx: &Transaction<'_>) -> Result<BTreeSet<usize>> {
+    ctx.document(PERMITS)?.ok_or(Error::NotInitialized)
+}
+
+impl Mutation for Grant {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 3;
+    type Input = Self;
+    type Output = Key;
+
+    fn execute(ctx: &mut Transaction<'_>, grant: Self) -> Result<MutationResult<Key>> {
+        let Grant { run, jobs } = grant;
+        if ctx.document::<Run>(STATE)?.as_ref() != Some(&run)
+            || jobs.is_empty()
+            || jobs.len() > JOB_LIMIT
+        {
+            return Err(Error::RequestConflict);
+        }
+        // The repository may have reassigned a cancelled slot before an old
+        // grant arrives. Only cancellation can shrink the accepted set.
+        let held = permits(ctx)?;
+        if !held.is_subset(&jobs) || ctx.now_ms() >= run.queue_deadline_ms {
+            return Err(Error::RequestConflict);
+        }
+        for job in &jobs {
+            if ctx
+                .document::<Job>(&format!("actions/v1/jobs/{job:02}"))?
+                .is_none_or(|row| row.state != "queued")
+            {
+                return Err(Error::RequestConflict);
+            }
+        }
+        if held != jobs {
+            ctx.put_document(PERMITS, &jobs)?;
+            advance_revision(ctx)?;
+        }
+        Ok(MutationResult::Success(run.key))
+    }
+}
+
 fn finish(ctx: &Transaction<'_>, status: &str) -> Result<()> {
     for (key, mut job) in ctx.documents_after::<Job>("actions/v1/jobs/", None, 32)? {
         if matches!(job.state.as_str(), "queued" | "blocked") {
@@ -180,6 +230,9 @@ fn finish(ctx: &Transaction<'_>, status: &str) -> Result<()> {
             ctx.put_document(&key, &job)?;
         }
     }
+    // All jobs are still pre-submission. A live sandbox will require a
+    // separate retirement receipt before its permit can be returned.
+    ctx.put_document(PERMITS, &BTreeSet::<usize>::new())?;
     ctx.put_document(
         RESULT,
         &Terminal {
@@ -232,6 +285,7 @@ impl Mutation for Cancel {
             if targets.is_empty() {
                 return Err(Error::Invalid("Invalid cancellation target"));
             }
+            let mut held = permits(ctx)?;
             let mut changed = false;
             for (i, by) in targets {
                 let (key, job) = jobs
@@ -241,6 +295,7 @@ impl Mutation for Cancel {
                     "queued" => {
                         job.state = "cancelled".into();
                         job.superseded_by = Some(by);
+                        held.remove(&i);
                         ctx.put_document(key, job)?;
                         changed = true;
                     }
@@ -276,6 +331,7 @@ impl Mutation for Cancel {
                 remaining |= matches!(job.state.as_str(), "queued" | "blocked");
             }
             if remaining {
+                ctx.put_document(PERMITS, &held)?;
                 advance_revision(ctx)?;
                 return demand(ctx, run.key);
             }
@@ -296,6 +352,7 @@ pub(super) fn write(
     match id {
         Start::ID if input["run"]["key"] == target => invoke_mutation::<Start>(ctx, input),
         Cancel::ID if input["run"]["key"] == target => invoke_mutation::<Cancel>(ctx, input),
+        Grant::ID if input["run"]["key"] == target => invoke_mutation::<Grant>(ctx, input),
         _ => Err(Error::Invalid("Invalid ActionRun target")),
     }
 }
@@ -320,7 +377,12 @@ impl Read for Inspect {
         let status = ctx
             .document::<Terminal>(RESULT)?
             .map_or_else(|| "queued".into(), |t| t.status);
-        Ok(View { run, jobs, status })
+        Ok(View {
+            run,
+            jobs,
+            status,
+            permits: permits(ctx)?,
+        })
     }
 }
 

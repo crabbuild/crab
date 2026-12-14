@@ -92,10 +92,16 @@ ActionRun commits a job replacement, dependent skips and any refill of
 a ready matrix in one transaction. Its reply identifies the attempt and
 the queued job indexes. Only the current delivery can reconcile those
 indexes with Repository reservations. The ledger has two slots and
-rotates waiting attempts after each grant. Group displacement and writer
-cancellation retain existing reservations until ActionRun confirms
-removal or delivers a terminal receipt. This release rule applies only
-while submissions to an executor are disabled.
+rotates waiting attempts after each grant. A reservation arms the same
+Repository alarm for delivery of the attempt's complete permit set.
+ActionRun checks the immutable run, queued job indexes and deadline before
+saving the set. Repeating a grant leaves the revision unchanged. A stale
+grant cannot shrink that set or restore a cancelled leg. Acknowledgement
+clears only the matching retry and job set. Cancellation preempts grant
+delivery, then reissues any surviving grants after acknowledgement.
+Group displacement and writer cancellation retain existing reservations
+until ActionRun confirms removal or delivers a terminal receipt. This
+release rule applies only while submissions to an executor are disabled.
 A fully skipped dispatch never takes a concurrency group and concludes as
 `invalid_workflow`. The first committed terminal state survives retries.
 The run retries its receipt until the Repository releases its queue charge.

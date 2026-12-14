@@ -5,7 +5,7 @@ use super::collaboration::lifecycle::{
 use super::{CLASS, Mutation, MutationResult, Read, SqlValue, Transaction, schedule};
 use crate::cells::{
     Error, Result,
-    actions::{Cancellation, Capture, Demand, Key, Run, Scope},
+    actions::{Cancellation, Capture, Demand, Grant, JOB_LIMIT, Key, Run, Scope},
     directory::IdentityKey,
 };
 use serde::{Deserialize, Serialize};
@@ -186,6 +186,7 @@ pub(crate) struct Entry {
     unclaimed: BTreeMap<usize, String>,
     waiting: BTreeSet<usize>,
     pub permitted: BTreeSet<usize>,
+    grant_at: Option<i64>,
     cancellation: Option<Scope>,
     stop: Option<Stop>,
 }
@@ -210,10 +211,27 @@ impl Entry {
         }
     }
 
-    fn arm_cancel(&self, ctx: &Transaction<'_>) -> Result<()> {
+    fn clear_grant(&mut self, ctx: &Transaction<'_>) -> Result<()> {
+        if let Some(at) = self.grant_at.take() {
+            ctx.delete_document(&wake(self.run.key.run, at))?;
+        }
+        Ok(())
+    }
+
+    // One wake per attempt. A larger grant replaces the old delivery, and
+    // cancellation takes priority even if a grant RPC is awaiting a reply.
+    fn arm_grant(&mut self, ctx: &Transaction<'_>, at: i64) -> Result<()> {
+        self.clear_grant(ctx)?;
+        let id = self.run.key.run;
+        self.grant_at = Some(at);
+        ctx.put_document(&wake(id, at), &(at, id))
+    }
+
+    fn arm_cancel(&mut self, ctx: &Transaction<'_>) -> Result<()> {
         // The start wake must create ActionRun before cancellation. Replacements
         // during delivery share its retry and are merged on acknowledgement.
         if !self.pending && self.cancellation.is_none() {
+            self.clear_grant(ctx)?;
             let now = ctx.now_ms();
             let id = self.run.key.run;
             ctx.put_document(&wake(id, now), &(now, id))?;
@@ -398,6 +416,7 @@ impl Mutation for Admit {
             unclaimed: BTreeMap::new(),
             waiting: BTreeSet::new(),
             permitted: BTreeSet::new(),
+            grant_at: None,
             stop: None,
             cancellation: None,
         };
@@ -459,6 +478,7 @@ pub(super) fn deadline(ctx: &Transaction<'_>) -> Result<Option<i64>> {
 pub(in crate::cells) enum Delivery {
     Start(Capture),
     Cancel(Cancellation),
+    Grant(Grant),
 }
 
 pub(in crate::cells) fn due(ctx: &Transaction<'_>) -> Result<Option<(Delivery, i64)>> {
@@ -468,13 +488,34 @@ pub(in crate::cells) fn due(ctx: &Transaction<'_>) -> Result<Option<(Delivery, i
     if at > ctx.now_ms() {
         return Ok(None);
     }
+    let retry = ctx.now_ms() + 30_000;
     let delivery = match ctx.document::<Capture>(&outbox(id))? {
         Some(capture) => Delivery::Start(capture),
         None => {
-            let row = ctx
+            let mut row = ctx
                 .document::<Entry>(&index(id))?
                 .filter(|r| !r.pending)
                 .ok_or(Error::Invalid("Missing Actions delivery"))?;
+            if row.grant_at == Some(at) {
+                let eligible = state(ctx)?
+                    .ok_or(Error::SchemaUnavailable)?
+                    .eligible(&row, ctx.now_ms());
+                if eligible {
+                    row.arm_grant(ctx, retry)?;
+                } else {
+                    // Expiry fences delivery. Only the run's receipt releases capacity.
+                    row.clear_grant(ctx)?;
+                }
+                ctx.put_document(&index(id), &row)?;
+                schedule(ctx)?;
+                return Ok(eligible.then_some((
+                    Delivery::Grant(Grant {
+                        run: row.run,
+                        jobs: row.permitted,
+                    }),
+                    retry,
+                )));
+            }
             Delivery::Cancel(Cancellation {
                 run: row.run,
                 scope: row
@@ -483,11 +524,27 @@ pub(in crate::cells) fn due(ctx: &Transaction<'_>) -> Result<Option<(Delivery, i
             })
         }
     };
-    let retry = ctx.now_ms() + 30_000;
     ctx.delete_document(&wake(id, at))?;
     ctx.put_document(&wake(id, retry), &(retry, id))?;
     schedule(ctx)?;
     Ok(Some((delivery, retry)))
+}
+
+pub(in crate::cells) fn granted(
+    ctx: &Transaction<'_>,
+    key: Key,
+    jobs: &BTreeSet<usize>,
+    retry: i64,
+) -> Result<()> {
+    let mut row = ctx
+        .document::<Entry>(&index(key.run))?
+        .ok_or(Error::NotInitialized)?;
+    if row.run.key == key && row.grant_at == Some(retry) && &row.permitted == jobs {
+        row.clear_grant(ctx)?;
+        ctx.put_document(&index(key.run), &row)?;
+        schedule(ctx)?;
+    }
+    Ok(())
 }
 
 impl State {
@@ -525,7 +582,12 @@ impl State {
             .checked_sub(previous - row.permitted.len())
             .ok_or(Error::Invalid("Actions permit underflow"))?;
         row.waiting = ready;
-        if row.waiting.is_empty() || !self.eligible(&row, ctx.now_ms()) {
+        let eligible = self.eligible(&row, ctx.now_ms());
+        // A cancellation may have preempted delivery of surviving reservations.
+        if eligible && !row.permitted.is_empty() {
+            row.arm_grant(ctx, ctx.now_ms())?;
+        }
+        if row.waiting.is_empty() || !eligible {
             self.waiters.retain(|k| *k != key);
         } else if !self.waiters.contains(&key) {
             self.waiters.push_back(key);
@@ -534,7 +596,7 @@ impl State {
 
         // Rotate after one grant. A matrix cannot jump ahead of runs that
         // were already waiting when another slot became available.
-        while self.occupied < 2 {
+        while self.occupied < JOB_LIMIT {
             let Some(next) = self.waiters.pop_front() else {
                 break;
             };
@@ -552,6 +614,7 @@ impl State {
                 return Err(Error::Invalid("Duplicate Actions permit"));
             }
             self.occupied += 1;
+            candidate.arm_grant(ctx, ctx.now_ms())?;
             if !candidate.waiting.is_empty() {
                 self.waiters.push_back(next);
             }
@@ -575,7 +638,10 @@ pub(in crate::cells) fn acknowledged(
         return Err(Error::RequestConflict);
     }
     // A delayed reply cannot erase the wake owned by a newer delivery.
-    if row.pending == delivered.is_none() && ctx.delete_document(&wake(id, at))? {
+    if row.grant_at.is_none()
+        && row.pending == delivered.is_none()
+        && ctx.delete_document(&wake(id, at))?
+    {
         if row.pending {
             ctx.delete_document(&outbox(id))?;
             row.pending = false;
@@ -673,7 +739,9 @@ impl Mutation for Finish {
             }
             entry.groups.clear();
             entry.finished = true;
+            entry.clear_grant(ctx)?;
             ledger.reconcile(ctx, entry, BTreeSet::new())?;
+            schedule(ctx)?;
             super::advance_revision(ctx)?;
         }
         Ok(MutationResult::Success(run.key))

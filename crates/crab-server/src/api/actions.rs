@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::read_admission;
+use super::{artifact_content::Capture, read_admission};
+use crate::repository::{Repository, settings};
 use crate::{
     actions,
     app::{self, Result},
@@ -186,8 +187,12 @@ pub(super) async fn dispatch(
     };
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
-    let git = repo
-        .open_current(&server, RepositoryOptions::default(), &cancel)
+    let capture = Capture::observe(&server, &repo.layout)
+        .await
+        .map_err(crate::Error::from)?;
+    let options = RepositoryOptions::default().without_ref_namespace(crate::git::ACTIONS_EVENTS);
+    let (view, git) = repo
+        .open_capsule_repository(&server, options, &cancel)
         .await?;
     let head = git.refs().head.as_ref().ok_or(Error::NotFound)?;
     let selected = request.reference.as_deref().unwrap_or(&head.name);
@@ -198,6 +203,19 @@ pub(super) async fn dispatch(
     if target.target.to_string() != request.expected_commit {
         return Err(Error::Conflict);
     }
+    // The claim and the reader must describe the same Capsule capture.
+    // Observe both GC domains before opening and validate after claiming.
+    let lookup = view
+        .pointer_catalog_lookup(
+            &repo.layout,
+            crab_metadata::capsule_protocol::MAX_CATALOG_BYTES,
+        )
+        .map_err(crate::Error::from)?;
+    let retained = capture
+        .retain(&repo.layout, &view, &lookup)
+        .await
+        .map_err(crate::Error::from)?;
+    let pin = retained.pin().map_err(crate::Error::from)?;
     let operation = git
         .operation(OperationKind::Tree, &cancel)
         .await
@@ -241,13 +259,7 @@ pub(super) async fn dispatch(
             return Ok((StatusCode::UNPROCESSABLE_ENTITY, Json(problem)).into_response());
         }
     };
-    if !app::membership(&server, &principal, &repo)
-        .await?
-        .principal
-        .can_write(repo.id)
-    {
-        return Err(Error::Forbidden);
-    }
+    pin.ensure_valid().map_err(crate::Error::from)?;
     let intent = queue::Intent {
         binding,
         generation: git.generation(),
@@ -257,11 +269,87 @@ pub(super) async fn dispatch(
         commit: request.expected_commit,
         plan,
     };
-    decision(app::command_output(
-        cell.client
-            .command::<queue::Admit>(repo.id, app::mutation_identity()?, intent)
-            .await,
-    )?)
+    let head = head.clone();
+    // A dropped HTTP response cannot abandon ref leases or the claim while
+    // admission is in flight. The server drains this task during shutdown.
+    let (send, reply) = tokio::sync::oneshot::channel();
+    let tracker = server.receives.clone();
+    tracker.spawn(async move {
+        let result = admit(&server, &principal, &repo, &head, intent, &pin).await;
+        drop(retained);
+        let _ = send.send(result);
+    });
+    decision(reply.await.map_err(|_| Error::CellUnavailable)??)
+}
+
+async fn admit(
+    server: &Server,
+    principal: &Principal,
+    repo: &Repository,
+    head: &crab_remote_git::HeadReference,
+    intent: queue::Intent,
+    pin: &crab_coordination::read_retention_runtime::ReadRetentionPin,
+) -> Result<Decision> {
+    let refs = std::collections::BTreeSet::from([head.name.clone(), intent.reference.clone()]);
+    crab_remote::publication::with_leases(
+        &repo.store,
+        &repo.layout,
+        refs.clone(),
+        crate::storage_root::POLICY_LEASE_TTL,
+        &server.cancellation,
+        |_, scoped| async move {
+            settings::with_ruleset_lease(
+                server,
+                settings::RulesetScope::Repository(repo),
+                &scoped,
+                |cancel| async move {
+                    let key = (repo.config.owner.clone(), repo.config.name.clone());
+                    let current = app::repository(server, principal, &key)?;
+                    if current.id != repo.id
+                        || current.ownership_epoch != repo.ownership_epoch
+                        || current.identity != repo.identity
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    if !app::membership(server, principal, &current)
+                        .await?
+                        .principal
+                        .can_write(repo.id)
+                    {
+                        return Err(Error::Forbidden);
+                    }
+                    let cell = app::repository_cell(server, &current)?;
+                    // Another copy of this submission may have committed while we
+                    // planned. Its receipt wins even if the branch moved since.
+                    if let Some(saved) = app::query_output(
+                        cell.client
+                            .query::<queue::Submission>(repo.id, None, intent.binding.clone())
+                            .await,
+                    )? {
+                        return Ok(saved);
+                    }
+                    let live = current.ref_view_for_refs(&refs).await?;
+                    if live.head() != head.name
+                        || live.refs().get(&head.name) != Some(&head.target.to_string())
+                        || live.refs().get(&intent.reference) != Some(&intent.commit)
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    pin.ensure_valid().map_err(crate::Error::from)?;
+                    if cancel.is_cancelled() {
+                        return Err(Error::CellUnavailable);
+                    }
+                    app::command_output(
+                        cell.client
+                            .command::<queue::Admit>(repo.id, app::mutation_identity()?, intent)
+                            .await,
+                    )
+                },
+            )
+            .await
+        },
+    )
+    .await
 }
 
 pub(super) async fn cancel(
@@ -322,9 +410,12 @@ pub(super) async fn run(
         .filter(|(i, job)| job.state == "queued" && entry.permitted.contains(i))
         .map(|(_, job)| &job.id)
         .collect();
-    Ok(Json(
-        json!({"run":view.run,"status":view.status,"superseded_by":superseded_by,"jobs":view.jobs,"reserved_jobs":reserved_jobs,"execution_enabled":false}),
-    ))
+    let pending = view.status == "queued" && !entry.permitted.is_subset(&view.permits);
+    Ok(Json(json!({
+        "run":view.run, "status":view.status, "superseded_by":superseded_by,
+        "jobs":view.jobs, "reserved_jobs":reserved_jobs, "permits_pending":pending,
+        "execution_enabled":false
+    })))
 }
 
 #[cfg(test)]

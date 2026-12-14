@@ -12,15 +12,33 @@ pub(super) async fn repository(context: &Context) -> Result<()> {
         return Ok(());
     };
     // The retry is durable before crossing the native output gate.
-    let delivered = match &delivery {
-        queue::Delivery::Start(_) => None,
-        queue::Delivery::Cancel(cancel) => Some(cancel.scope.clone()),
-    };
-    let (key, result) = match delivery {
+    let (key, delivered, result) = match delivery {
+        queue::Delivery::Grant(grant) => {
+            let key = grant.run.key;
+            let jobs = grant.jobs.clone();
+            let result =
+                command_from_alarm::<actions::Grant>(context, Address::ActionRun(key), grant).await;
+            if !matches!(result, Ok(saved) if saved == key) {
+                tracing::warn!(run=%key.run,"Actions permit delivery pending");
+                return Ok(());
+            }
+            let now = unix_now_ms()?;
+            return storage
+                .transaction_sync(|s| {
+                    Ok(queue::granted(
+                        &Transaction::alarm(s, now),
+                        key,
+                        &jobs,
+                        retry,
+                    )?)
+                })
+                .map_err(Error::sdk);
+        }
         queue::Delivery::Start(capture) => {
             let key = capture.run.key;
             (
                 key,
+                None,
                 command_from_alarm::<actions::Start>(context, Address::ActionRun(key), capture)
                     .await,
             )
@@ -29,6 +47,7 @@ pub(super) async fn repository(context: &Context) -> Result<()> {
             let key = cancel.run.key;
             (
                 key,
+                Some(cancel.scope.clone()),
                 command_from_alarm::<actions::Cancel>(context, Address::ActionRun(key), cancel)
                     .await,
             )
