@@ -143,7 +143,6 @@ impl Source {
             if pointer.size != self.size {
                 return Err(Error::Invalid.into());
             }
-            app::membership(context.server, context.principal, repo).await?;
             self.lfs_oid = Some(pointer.oid);
             pointer.oid
         };
@@ -152,6 +151,10 @@ impl Source {
         let interactive = context.admission.is_some();
         let fetch = async {
             if self.ranges.is_none() {
+                // Interactive pages check the grant before querying and before
+                // returning. Only a reader opening a new origin stream needs
+                // this additional check, including a waiter retrying a miss.
+                app::membership(context.server, context.principal, repo).await?;
                 let metrics = context.server.metrics.datasets();
                 let source = if interactive {
                     &metrics.page
@@ -178,12 +181,12 @@ impl Source {
                 self.ranges = ranges;
             }
             let verified = self.ranges.as_ref().ok_or(Error::Invalid)?;
-            verified.read(range).await.map_err(Error::from)
+            Ok::<_, Problem>(verified.read(range).await.map_err(Error::from)?)
         };
         if interactive {
-            Ok(cache.load(repo, key, fetch).await?)
+            cache.load(repo, key, fetch).await
         } else {
-            Ok(fetch.await?)
+            fetch.await
         }
     }
 }

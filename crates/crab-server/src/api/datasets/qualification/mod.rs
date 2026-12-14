@@ -7,7 +7,10 @@ use std::{
 };
 
 use crab_metadata::capsule_protocol::PointerCatalog;
-use crab_storage::{Store, test_support::CountingObjectStore};
+use crab_storage::{
+    Store,
+    test_support::{CountingObjectStore, ObjectReadKind},
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -17,6 +20,7 @@ use crate::tests::{
     xet::publish_history,
 };
 
+mod physical;
 mod pilot;
 mod taxi;
 
@@ -56,6 +60,34 @@ fn write_fixture(path: &Path) -> ([u8; 32], u64) {
     let mut hash = Sha256::new();
     assert_eq!(std::io::copy(&mut source, &mut hash).unwrap(), size);
     (hash.finalize().into(), size)
+}
+
+fn shard_reads(store: &CountingObjectStore, start: Instant) -> Value {
+    let mut result = observation(store, start.elapsed());
+    let requests = store.requests();
+    let source = |kind| {
+        requests
+            .iter()
+            .filter(|request| request.location.contains("lfs/objects/") && request.kind == kind)
+            .count()
+    };
+    assert_eq!(
+        source(ObjectReadKind::Full),
+        0,
+        "a verified shard was downloaded"
+    );
+    result["source_ranges"] = json!(source(ObjectReadKind::Range));
+    result["source_heads"] = json!(source(ObjectReadKind::Head));
+    result["source_bytes"] = json!(store.metered_response_bytes());
+    result["dataset_reads"] = json!(
+        requests
+            .iter()
+            .filter(|request| {
+                request.location.contains("lfs/") || request.location.contains("dataset-shards-v1/")
+            })
+            .count()
+    );
+    result
 }
 
 fn observation(store: &CountingObjectStore, elapsed: Duration) -> Value {

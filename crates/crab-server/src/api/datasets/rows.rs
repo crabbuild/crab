@@ -20,7 +20,7 @@ pub(super) struct Parameters {
     value: Option<String>,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Operator {
     Eq,
@@ -29,6 +29,19 @@ pub(super) enum Operator {
     Le,
     Gt,
     Ge,
+}
+
+impl Operator {
+    pub(super) fn intersects(self, lo: i64, hi: i64, n: i64) -> bool {
+        match self {
+            Self::Eq => lo <= n && n <= hi,
+            Self::Ne => lo != n || hi != n,
+            Self::Lt => lo < n,
+            Self::Le => lo <= n,
+            Self::Ge => hi >= n,
+            Self::Gt => hi > n,
+        }
+    }
 }
 
 pub(super) enum Selection {

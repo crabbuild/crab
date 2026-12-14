@@ -8258,6 +8258,7 @@ for (const unsaved of [false, true])
 test("Data Studio projects sharded columns and keeps paging and filters revision-pinned", async ({
   page,
 }) => {
+  let comparison = "eq";
   await page.route("**/api/repos/team/project/datasets/*?*", (route) => {
     const { pathname, searchParams } = new URL(route.request().url());
     const action = pathname.split("/").at(-1);
@@ -8325,7 +8326,7 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
     const filtered = action === "filter";
     if (filtered) {
       expect(searchParams.get("column")).toBe("key");
-      expect(searchParams.get("op")).toBe("eq");
+      expect(searchParams.get("op")).toBe(comparison);
       expect(searchParams.get("value")).toBe('"9007199254740993"');
       expect(searchParams.get("columns")).toBe("1");
       expect(searchParams.get("offset")).toBe("0");
@@ -8378,6 +8379,18 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
   await expect(
     studio.getByRole("cell", { name: "9007199254740993" }),
   ).toBeVisible();
+  comparison = "ge";
+  await studio.getByRole("combobox", { name: "Comparison" }).click();
+  await page.getByRole("option", { name: "At least" }).click();
+  const range = page.waitForRequest((request) => {
+    const url = new URL(request.url());
+    return (
+      url.pathname.endsWith("/datasets/filter") &&
+      url.searchParams.get("op") === "ge"
+    );
+  });
+  await studio.getByRole("button", { name: "Apply filter" }).click();
+  await range;
   await studio.getByRole("link", { name: "Profile", exact: true }).click();
   await expect(studio.getByText(/row count covers every shard/)).toBeVisible();
 });

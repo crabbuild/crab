@@ -15,14 +15,7 @@ fn possible(block: &Block, selection: &Selection) -> bool {
     let (Some(&(lo, hi)), Some(n)) = (block.bounds.get(column), value.as_i64()) else {
         return true;
     };
-    match op {
-        Operator::Eq => lo <= n && n <= hi,
-        Operator::Ne => lo != n || hi != n,
-        Operator::Lt => lo < n,
-        Operator::Le => lo <= n,
-        Operator::Ge => hi >= n,
-        Operator::Gt => hi > n,
-    }
+    op.intersects(lo, hi, n)
 }
 
 fn matches_row(row: &Value, selection: &Selection) -> bool {
@@ -312,39 +305,93 @@ fn aggregate(stats: &Stats, sql: &str) -> Result<Value, Problem> {
     if sql.len() > 2048 {
         return Err(input("Query too long"));
     }
-    let syntax=regex::Regex::new(r"(?i)^\s*select\s+(?:([a-z_][a-z_0-9]*)\s*,\s*)?count\s*\(\s*\*\s*\)(?:\s+as\s+([a-z_][a-z_0-9]*))?\s+from\s+data(?:\s+group\s+by\s+([a-z_][a-z_0-9]*)(?:\s+order\s+by\s+([a-z_][a-z_0-9]*)(?:\s+asc)?)?)?\s*;?\s*$").map_err(|_|Error::Invalid)?;
-    let parts = syntax.captures(sql).ok_or(Problem::Capability)?;
-    let alias = parts.get(2).map_or("count", |m| m.as_str());
-    let Some(group) = parts.get(1) else {
-        if parts.get(3).is_some() {
-            return Err(Problem::Capability);
-        }
-        return Ok(json!([{(alias):stats.rows}]));
-    };
-    let name = group.as_str();
-    if name.eq_ignore_ascii_case(alias)
-        || !parts
-            .get(3)
-            .is_some_and(|m| m.as_str().eq_ignore_ascii_case(name))
-        || parts
-            .get(4)
-            .is_some_and(|m| !m.as_str().eq_ignore_ascii_case(name))
+    static SYNTAX: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(concat!(
+                r"(?ix-u)^\s*select\s+(?:(?P<key>[a-z_]\w*)\s*,\s*)?",
+                r"(?P<func>count|sum|min|max)\s*\(\s*(?P<arg>\*|[a-z_]\w*)\s*\)",
+                r"(?:\s+as\s+(?P<alias>[a-z_]\w*))?\s+from\s+data",
+                r"(?:\s+where\s+(?P<field>[a-z_]\w*)\s*(?P<op><>|!=|<=|>=|=|<|>)\s*(?P<n>-?\d+))?",
+                r"(?:\s+group\s+by\s+(?P<group>[a-z_]\w*)",
+                r"(?:\s+order\s+by\s+(?P<order>[a-z_]\w*)(?:\s+asc)?)?)?\s*;?\s*$"
+            ))
+        });
+    let parts = SYNTAX
+        .as_ref()
+        .map_err(|_| Error::Invalid)?
+        .captures(sql)
+        .ok_or(Problem::Capability)?;
+    let capture = |name: &str| parts.name(name).map(|m| m.as_str());
+    let function = parts["func"].to_ascii_lowercase();
+    let alias = capture("alias").unwrap_or(&function);
+    let key = capture("key");
+    let arg = capture("arg").filter(|arg| *arg != "*");
+    let filter = capture("field");
+    let same_key = |name: &str| key.is_some_and(|key| key.eq_ignore_ascii_case(name));
+    if key.is_some() != capture("group").is_some()
+        || capture("group").is_some_and(|group| !same_key(group))
+        || capture("order").is_some_and(|order| !same_key(order))
+        || key.is_some_and(|name| name.eq_ignore_ascii_case(alias) || arg.is_some())
+        || function != "count" && arg.is_none()
     {
+        return Err(Problem::Capability);
+    }
+    let Some(name) = key.or(arg).or(filter) else {
+        return Ok(json!([{(alias): stats.rows}]));
+    };
+    // Independent histograms cannot answer predicates across two columns.
+    if filter.is_some_and(|field| field != name) {
         return Err(Problem::Capability);
     }
     let field = stats.fields.get(name).ok_or(Problem::Capability)?;
     let counts = field.counts.as_ref().ok_or(Problem::Capability)?;
-    let mut rows: Vec<_> = counts
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| **n > 0)
-        .map(|(i, n)| json!({(name):i,(alias):n}))
-        .collect();
-    let nulls = field.nulls + field.absent(stats.rows);
-    if nulls > 0 {
-        rows.push(json!({(name):null,(alias):nulls}));
+    let predicate = if let Some(comparison) = capture("op") {
+        let op = match comparison {
+            "=" => Operator::Eq,
+            "!=" | "<>" => Operator::Ne,
+            "<" => Operator::Lt,
+            "<=" => Operator::Le,
+            ">" => Operator::Gt,
+            ">=" => Operator::Ge,
+            _ => return Err(Problem::Capability),
+        };
+        Some((
+            op,
+            parts["n"].parse::<i64>().map_err(|_| Problem::Capability)?,
+        ))
+    } else {
+        None
+    };
+    let mut bins = counts.iter().copied().enumerate().filter(|&(value, n)| {
+        n != 0 && predicate.is_none_or(|(op, x)| op.intersects(value as i64, value as i64, x))
+    });
+    if key.is_some() {
+        let mut rows: Vec<_> = bins.map(|(i, n)| json!({(name):i,(alias):n})).collect();
+        let nulls = field.nulls + field.absent(stats.rows);
+        if nulls > 0 && predicate.is_none() {
+            rows.push(json!({(name):null,(alias):nulls}));
+        }
+        return Ok(Value::Array(rows));
     }
-    Ok(Value::Array(rows))
+    let value = match function.as_str() {
+        "count" => json!(bins.map(|(_, n)| n).sum::<u64>()),
+        "min" => json!(bins.next().map(|(i, _)| i)),
+        "max" => json!(bins.next_back().map(|(i, _)| i)),
+        "sum" => {
+            let mut sum = None::<u64>;
+            for (i, n) in bins {
+                let term = (i as u64).checked_mul(n).ok_or(Error::Invalid)?;
+                sum = Some(
+                    sum.unwrap_or_default()
+                        .checked_add(term)
+                        .ok_or(Error::Invalid)?,
+                );
+            }
+            json!(sum)
+        }
+        _ => return Err(Problem::Capability),
+    };
+    Ok(json!([{(alias):value}]))
 }
 
 pub(in crate::api::datasets) async fn sql(
@@ -397,4 +444,49 @@ pub(in crate::api::datasets) async fn sql(
         .await
         .map_err(|_| Problem::Timeout)??;
     Ok(read_admission::retain(result, admission))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::Int64Array;
+
+    #[test]
+    fn filtered_aggregates_require_one_complete_histogram_and_ignore_nulls() {
+        let mut stats = Stats::default();
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int64Array::from(vec![Some(0), None, Some(3)])) as arrow_array::ArrayRef,
+            ),
+            (
+                "other",
+                Arc::new(Int64Array::from(vec![1, 2, 3])) as arrow_array::ArrayRef,
+            ),
+        ])
+        .unwrap();
+        stats.observe(&batch).unwrap();
+        for (query, expected) in [
+            ("SELECT count(id) FROM data", json!([{"count":2}])),
+            ("SELECT sum(id) FROM data WHERE id = 0", json!([{"sum":0}])),
+            (
+                "SELECT sum(id) FROM data WHERE id > 9",
+                json!([{"sum":null}]),
+            ),
+            (
+                "SELECT id,count(*) FROM data WHERE id <> 0 GROUP BY id",
+                json!([{"id":3,"count":1}]),
+            ),
+        ] {
+            assert_eq!(aggregate(&stats, query).unwrap(), expected);
+        }
+        for query in [
+            "SELECT sum(id) FROM data WHERE other > 0",
+            "SELECT max(*) FROM data",
+            "SELECT count(*) FROM data WHERE id > 9223372036854775808",
+            "SELECT count(*) FROM data; SELECT count(*) FROM data",
+        ] {
+            assert!(matches!(aggregate(&stats, query), Err(Problem::Capability)));
+        }
+    }
 }
