@@ -19,7 +19,7 @@ use super::{
     Catalog, CatalogError, Failure, Namespace, TableName,
     scan_plan::{BOUNDS, DONE, Operation, ScanPlan},
     scheduler,
-    snapshot::{InputScan, Pinned},
+    snapshot::{Bound, InputScan, Pinned},
 };
 use crate::{
     api::read_admission,
@@ -383,19 +383,23 @@ pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, reques
 }
 
 pub(super) struct Prepared {
-    pub worker: Worker,
+    pub plan: Logical,
     pub inputs: Vec<InputScan>,
+}
+
+pub(super) struct Logical {
+    pub worker: Worker,
     pub plans: Vec<ScanPlan>,
     pub statement: Vec<u8>,
     pub schemas: Vec<Vec<u8>>,
 }
 
-impl Prepared {
-    pub async fn open(
+impl Logical {
+    pub async fn bind(
         catalog: &Catalog,
         reader: &Pinned<'_>,
         request: &Request,
-    ) -> Result<Self, Failure> {
+    ) -> Result<(Self, Vec<Bound>), Failure> {
         let mut worker = Worker::spawn()?;
         let mut bindings = Vec::new();
         for (table, snapshot) in request.tables()? {
@@ -409,31 +413,52 @@ impl Prepared {
             .map(|b| b.schema_bytes())
             .collect::<Result<Vec<_>, _>>()?;
         let plans = worker.prepare(&statement, &schemas).await?;
-        let mut inputs = Vec::new();
-        for (bound, plan) in bindings.into_iter().zip(&plans) {
-            inputs.push(reader.scan(bound, plan).await?);
-        }
-        authorize(catalog).await?;
-        Ok(Self {
-            worker,
-            inputs,
-            plans,
-            statement,
-            schemas,
-        })
+        Ok((
+            Self {
+                worker,
+                statement,
+                schemas,
+                plans,
+            },
+            bindings,
+        ))
     }
 
     pub fn fingerprint(&self) -> Result<String, CatalogError> {
         let mut hash = blake3::Hasher::new();
         hash.update(&self.statement);
         hash.update(&super::tree::canonical(&self.plans)?);
-        for (input, schema) in self.inputs.iter().zip(&self.schemas) {
+        for schema in &self.schemas {
+            hash.update(schema);
+        }
+        Ok(hash.finalize().to_hex().to_string())
+    }
+}
+
+impl Prepared {
+    pub async fn open(
+        catalog: &Catalog,
+        reader: &Pinned<'_>,
+        request: &Request,
+    ) -> Result<Self, Failure> {
+        let (plan, bindings) = Logical::bind(catalog, reader, request).await?;
+        let mut inputs = Vec::new();
+        for (bound, scan) in bindings.into_iter().zip(&plan.plans) {
+            inputs.push(reader.scan(bound, scan).await?);
+        }
+        authorize(catalog).await?;
+        Ok(Self { plan, inputs })
+    }
+
+    pub fn fingerprint(&self) -> Result<String, CatalogError> {
+        let mut hash = blake3::Hasher::new();
+        hash.update(self.plan.fingerprint()?.as_bytes());
+        for input in &self.inputs {
             hash.update(&super::tree::canonical(&(
                 input.table,
                 input.schema,
                 input.snapshot,
             ))?);
-            hash.update(schema);
             input.scan.fingerprint(&mut hash);
         }
         Ok(hash.finalize().to_hex().to_string())

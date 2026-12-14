@@ -31,7 +31,7 @@ pub(crate) struct Job {
     pub request: String,
     pub commit: String,
     pub partitions: usize,
-    pub exchange: bool,
+    pub exchange: Option<String>,
     pub fingerprint: String,
 }
 
@@ -43,8 +43,14 @@ pub(crate) struct Part {
 }
 
 #[derive(Serialize, Deserialize)]
+enum Payload {
+    Inline(Vec<String>),
+    Chunks(Vec<usize>),
+}
+
+#[derive(Serialize, Deserialize)]
 struct Receipt {
-    chunks: Vec<usize>,
+    payload: Payload,
     bytes: usize,
     metrics: String,
 }
@@ -88,7 +94,7 @@ pub(crate) enum Outcome {
     Busy,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Binding {
     request: Uuid,
     digest: String,
@@ -98,7 +104,7 @@ struct Binding {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Ledger {
-    bindings: Vec<Binding>,
+    binding: Option<Binding>,
     active: Option<(Attempt, i64)>,
     work: Option<Work>,
     sealed: Option<Uuid>,
@@ -110,7 +116,7 @@ fn key(request: Uuid, slot: usize, bucket: usize, chunk: usize) -> String {
 
 impl Ledger {
     fn retained(&self, request: Uuid, now: i64) -> bool {
-        self.bindings
+        self.binding
             .iter()
             .any(|b| b.request == request && b.expires > now)
     }
@@ -158,37 +164,28 @@ impl Ledger {
             if issued > now + 30_000 || issued + RETRY_MS <= now {
                 return Outcome::Expired;
             }
-            if live.is_some()
-                || self
-                    .due(now)
-                    .is_some_and(|id| id != request && self.retained(id, now))
-            {
+            if live.is_some() {
                 return Outcome::Busy;
             }
-            self.bindings.retain(|b| b.expires > now);
-            let commit =
-                if let Some(binding) = self.bindings.iter_mut().find(|b| b.request == request) {
-                    if binding.digest != digest {
-                        return Outcome::Conflict;
-                    }
-                    // A retry may observe a moved or missing branch. The first
-                    // successful resolution always wins, even after lease loss.
-                    if binding.commit.is_none() {
-                        binding.commit = commit;
-                    }
-                    binding.commit.clone()
-                } else {
-                    if self.bindings.len() >= CAPACITY {
-                        return Outcome::Busy;
-                    }
-                    self.bindings.push(Binding {
-                        request,
-                        digest,
-                        commit: commit.clone(),
-                        expires: issued + RETRY_MS,
-                    });
-                    commit
-                };
+            let commit = if let Some(binding) = self.binding.as_mut() {
+                if binding.request != request || binding.digest != digest {
+                    return Outcome::Conflict;
+                }
+                // A retry may observe a moved or missing branch. The first
+                // successful resolution always wins, even after lease loss.
+                if binding.commit.is_none() {
+                    binding.commit = commit;
+                }
+                binding.commit.clone()
+            } else {
+                self.binding = Some(Binding {
+                    request,
+                    digest,
+                    commit: commit.clone(),
+                    expires: issued + RETRY_MS,
+                });
+                commit
+            };
             let resume = self.due(now) == Some(request) || self.sealed == Some(request);
             self.active = Some((attempt, now + LEASE_MS));
             self.sealed = None;
@@ -207,11 +204,12 @@ impl Ledger {
                     && (2..=4).contains(&job.partitions)
                     && job.request.len() <= 24 * 1024
                     && job.fingerprint.len() == 64
-                    && self.bindings.iter().any(|b| {
+                    && job.exchange.as_ref().is_none_or(|hash| hash.len() == 64)
+                    && self.binding.iter().any(|b| {
                         b.request == request && b.commit.as_ref() == Some(&job.commit)
                     }) =>
             {
-                let count = job.partitions * if job.exchange { 2 } else { 1 };
+                let count = job.partitions * if job.exchange.is_some() { 2 } else { 1 };
                 self.work = Some(Work {
                     job,
                     slots: (0..count).map(|_| None).collect(),
@@ -244,15 +242,19 @@ impl Ledger {
         slot: usize,
         buckets: Vec<String>,
         metrics: String,
-    ) -> Result<Outcome> {
+    ) -> Result<MutationResult<Outcome>> {
         if !matches!(self.active,Some((owner,until)) if owner==attempt && until>cx.now_ms()) {
-            return Ok(Outcome::Expired);
+            return Ok(MutationResult::Rejected(Outcome::Expired));
         }
         let Some(work) = self.work.as_mut() else {
-            return Ok(Outcome::Conflict);
+            return Ok(MutationResult::Rejected(Outcome::Conflict));
         };
         let n = work.job.partitions;
-        let width = if work.job.exchange && slot < n { n } else { 1 };
+        let width = if work.job.exchange.is_some() && slot < n {
+            n
+        } else {
+            1
+        };
         if slot >= work.slots.len()
             || metrics.len() > 4096
             || buckets.len() != width
@@ -264,35 +266,66 @@ impl Ledger {
             })
             || slot >= n && work.slots[..n].iter().any(Option::is_none)
         {
-            return Ok(Outcome::Conflict);
+            return Ok(MutationResult::Rejected(Outcome::Conflict));
         }
         // First accepted result wins even on an ambiguous peer acknowledgement.
         if work.slots[slot].is_some() {
-            return Ok(Outcome::Accepted);
+            return Ok(MutationResult::Success(Outcome::Accepted));
         }
-        let mut chunks = Vec::with_capacity(width);
         let mut bytes = 0;
-        for (bucket, data) in buckets.into_iter().enumerate() {
-            chunks.push(data.len().div_ceil(CHUNK));
-            bytes += data.len() / 4 * 3 - (data.len() - data.trim_end_matches('=').len()).min(2);
-            for i in 0..data.len().div_ceil(CHUNK) {
-                let range = i * CHUNK..((i + 1) * CHUNK).min(data.len());
-                cx.put_document(
-                    &key(attempt.request, slot, bucket, i),
-                    &data[range].to_owned(),
-                )?;
+        for data in &buckets {
+            let size = data.len() / 4 * 3 - (data.len() - data.trim_end_matches('=').len()).min(2);
+            if size > MAX_PART {
+                return Ok(MutationResult::Rejected(Outcome::Conflict));
             }
+            bytes += size;
         }
+        // Bound inline payloads to 24 KiB across eight slots. Small Arrow
+        // results need no extra chunk documents on completion, read or release.
+        let payload = if buckets.iter().map(String::len).sum::<usize>() <= 3 * 1024 {
+            Payload::Inline(buckets)
+        } else {
+            let mut chunks = Vec::with_capacity(width);
+            for (bucket, data) in buckets.into_iter().enumerate() {
+                chunks.push(data.len().div_ceil(CHUNK));
+                for i in 0..data.len().div_ceil(CHUNK) {
+                    let range = i * CHUNK..((i + 1) * CHUNK).min(data.len());
+                    cx.put_document(
+                        &key(attempt.request, slot, bucket, i),
+                        &data[range].to_owned(),
+                    )?;
+                }
+            }
+            Payload::Chunks(chunks)
+        };
         work.slots[slot] = Some(Receipt {
-            chunks,
+            payload,
             metrics,
             bytes,
         });
-        Ok(Outcome::Accepted)
+        cx.put_document(&live(attempt.request), self)?;
+        Ok(MutationResult::Success(Outcome::Accepted))
     }
 
-    fn owner(&self) -> Option<Uuid> {
-        self.active.map(|(a, _)| a.request).or(self.sealed)
+    fn clear_chunks(&self, cx: &Transaction<'_>) -> Result<()> {
+        let Some(work) = &self.work else {
+            return Ok(());
+        };
+        let request = self.binding.as_ref().ok_or(Error::Unavailable)?.request;
+        for (i, slot) in work.slots.iter().enumerate() {
+            if let Some(Receipt {
+                payload: Payload::Chunks(counts),
+                ..
+            }) = slot
+            {
+                for (b, count) in counts.iter().enumerate() {
+                    for c in 0..*count {
+                        cx.delete_document(&key(request, i, b, c))?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn available(&self, now: i64) -> bool {
@@ -302,30 +335,29 @@ impl Ledger {
     }
 }
 
-// Keep jobs in separate documents so four full plans and their receipts
-// cannot overflow a Cell document. Selection and reassignment are atomic.
-fn lane(i: usize) -> String {
-    format!("iceberg-query/lane/{i}")
-}
+// Only admission needs the repository-wide retry window. Task reads and
+// checkpoints address one live attempt, regardless of the number of old pins.
+const BINDINGS: &str = "iceberg-query/bindings";
+const LIVE: &str = "iceberg-query/live/";
 
-fn lanes(cx: &Transaction<'_>) -> Result<Vec<Ledger>> {
-    (0..MAX_ACTIVE)
-        .map(|i| Ok(cx.document(&lane(i))?.unwrap_or_default()))
-        .collect()
+fn live(request: Uuid) -> String {
+    format!("{LIVE}{request}")
 }
 
 pub(crate) fn due(cx: &Transaction<'_>) -> Result<Option<Uuid>> {
     let now = cx.now_ms();
-    Ok(lanes(cx)?.iter().find_map(|l| l.due(now)))
+    Ok(cx
+        .documents_after::<Ledger>(LIVE, None, MAX_ACTIVE)?
+        .into_iter()
+        .find_map(|(_, ledger)| ledger.due(now)))
 }
 
 pub(crate) struct Inspect;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Select {
-    Job,
+    Task(usize),
     Stage(usize),
-    Bucket(usize),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -341,28 +373,27 @@ impl Read for Inspect {
     type Output = Option<Stage>;
 
     fn execute(cx: &mut Transaction<'_>, (attempt, select): Self::Input) -> Result<Self::Output> {
-        let Some(work) = lanes(cx)?
-            .into_iter()
-            .find(|l| matches!(l.active,Some((a,until)) if a==attempt && until>cx.now_ms()))
+        let Some(work) = cx
+            .document::<Ledger>(&live(attempt.request))?
+            .filter(|l| matches!(l.active,Some((a,until)) if a==attempt && until>cx.now_ms()))
             .and_then(|l| l.work)
         else {
             return Ok(None);
         };
         let n = work.job.partitions;
         let (stage, bucket) = match select {
-            Select::Job => {
+            Select::Task(slot) if slot < n => {
                 return Ok(Some(Stage {
                     job: work.job,
                     parts: Vec::new(),
                 }));
             }
-            Select::Stage(0) if work.job.exchange => (0, None),
-            Select::Stage(s) if s < work.slots.len() / n => (s, Some(0)),
-            Select::Bucket(i) if work.job.exchange && i < n => (0, Some(i)),
+            Select::Task(slot) if slot < work.slots.len() => (0, slot - n),
+            Select::Stage(s) if s < work.slots.len() / n => (s, 0),
             _ => return Ok(None),
         };
-        // Coordinators need only map receipts. Reducers read their bucket
-        // from each mapper, never the other reducers' rows.
+        // The coordinator owns bucket zero. Return it with the map barrier,
+        // just as peers get their own bucket with the task description.
         let mut parts = Vec::with_capacity(n);
         for (i, receipt) in work.slots.into_iter().enumerate().skip(stage * n).take(n) {
             let Some(receipt) = receipt else {
@@ -370,12 +401,17 @@ impl Read for Inspect {
                 continue;
             };
             let mut data = String::new();
-            if let Some(b) = bucket {
-                for c in 0..receipt.chunks[b] {
-                    data.push_str(
-                        &cx.document::<String>(&key(attempt.request, i, b, c))?
-                            .ok_or(Error::Unavailable)?,
-                    );
+            match receipt.payload {
+                Payload::Inline(values) => {
+                    data = values.into_iter().nth(bucket).ok_or(Error::Unavailable)?
+                }
+                Payload::Chunks(counts) => {
+                    for c in 0..*counts.get(bucket).ok_or(Error::Unavailable)? {
+                        data.push_str(
+                            &cx.document::<String>(&key(attempt.request, i, bucket, c))?
+                                .ok_or(Error::Unavailable)?,
+                        );
+                    }
                 }
             }
             parts.push(Some(Part {
@@ -393,16 +429,55 @@ impl Read for Inspect {
 
 pub(crate) struct Change;
 
-fn assign(ledgers: &[Ledger], now: i64, request: Uuid) -> Option<usize> {
-    ledgers
-        .iter()
-        .position(|l| l.owner() == Some(request))
-        .or_else(|| {
-            ledgers
-                .iter()
-                .position(|l| l.available(now) && l.work.is_none())
-        })
-        .or_else(|| ledgers.iter().position(|l| l.available(now)))
+fn claim(
+    cx: &Transaction<'_>,
+    attempt: Attempt,
+    action: Action,
+) -> Result<MutationResult<Outcome>> {
+    let now = cx.now_ms();
+    let request = attempt.request;
+    let mut bindings = cx.document::<Vec<Binding>>(BINDINGS)?.unwrap_or_default();
+    bindings.retain(|b| b.expires > now);
+    let previous = bindings.iter().position(|b| b.request == request);
+    if previous.is_none() && bindings.len() >= CAPACITY {
+        return Ok(MutationResult::Rejected(Outcome::Busy));
+    }
+
+    let mut active = cx.documents_after::<Ledger>(LIVE, None, MAX_ACTIVE)?;
+    let id = live(request);
+    let mut ledger = if let Some(i) = active.iter().position(|(key, _)| *key == id) {
+        active.swap_remove(i).1
+    } else {
+        Ledger {
+            binding: previous.map(|i| bindings[i].clone()),
+            ..Ledger::default()
+        }
+    };
+    let outcome = ledger.apply(now, attempt, action);
+    if !matches!(outcome, Outcome::Claimed(_) | Outcome::Resumed(_)) {
+        return Ok(MutationResult::Rejected(outcome));
+    }
+    if active.len() == MAX_ACTIVE {
+        let Some((old, stale)) = active
+            .iter()
+            .filter(|(_, l)| l.available(now))
+            .min_by_key(|(_, l)| l.work.is_some())
+        else {
+            return Ok(MutationResult::Rejected(Outcome::Busy));
+        };
+        stale.clear_chunks(cx)?;
+        cx.delete_document(old)?;
+    }
+    let binding = ledger.binding.as_ref().ok_or(Error::Unavailable)?;
+    if previous.is_none_or(|i| bindings[i] != *binding) {
+        if let Some(i) = previous {
+            bindings.swap_remove(i);
+        }
+        bindings.push(binding.clone());
+        cx.put_document(BINDINGS, &bindings)?;
+    }
+    cx.put_document(&id, &ledger)?;
+    Ok(MutationResult::Success(outcome))
 }
 
 impl Mutation for Change {
@@ -412,86 +487,40 @@ impl Mutation for Change {
     type Output = Outcome;
 
     fn execute(cx: &mut Transaction<'_>, input: Input) -> Result<MutationResult<Outcome>> {
-        let mut ledgers = lanes(cx)?;
+        let Input { attempt, action } = input;
+        if matches!(action, Action::Claim { .. }) {
+            return claim(cx, attempt, action);
+        }
+        let id = live(attempt.request);
+        let Some(mut ledger) = cx.document::<Ledger>(&id)? else {
+            return Ok(MutationResult::Rejected(Outcome::Expired));
+        };
         let now = cx.now_ms();
-        let request = input.attempt.request;
-        let Some(index) = assign(&ledgers, now, request) else {
-            return Ok(MutationResult::Rejected(
-                if matches!(input.action, Action::Claim { .. }) {
-                    Outcome::Busy
-                } else {
-                    Outcome::Expired
-                },
-            ));
-        };
-        let mut moved = None;
-        if matches!(input.action, Action::Claim { .. }) {
-            // A released retry may run in a different lane. Transfer its
-            // original pin rather than resolving the branch a second time.
-            let previous = ledgers.iter().position(|l| l.retained(request, now));
-            if let Some(old) = previous {
-                if old != index {
-                    let ledger = &mut ledgers[old];
-                    let i = ledger
-                        .bindings
-                        .iter()
-                        .position(|b| b.request == request)
-                        .ok_or(Error::Unavailable)?;
-                    let binding = ledger.bindings.swap_remove(i);
-                    ledgers[index].bindings.push(binding);
-                    moved = Some(old);
-                }
-            } else if ledgers
-                .iter()
-                .flat_map(|l| &l.bindings)
-                .filter(|b| b.expires > now)
-                .count()
-                >= CAPACITY
-            {
-                return Ok(MutationResult::Rejected(Outcome::Busy));
-            }
+        // Stage cleanup while the slot addresses still exist. Transaction::apply
+        // rolls these deletes back if the lease or recovery fence rejects it.
+        let cleanup = matches!(action, Action::Release)
+            || matches!(action, Action::Resume) && !ledger.retained(attempt.request, now);
+        if cleanup {
+            ledger.clear_chunks(cx)?;
         }
-        let ledger = &mut ledgers[index];
-        let outcome = match input.action {
-            Action::Complete {
-                slot,
-                buckets,
-                metrics,
-            } => ledger.complete(cx, input.attempt, slot, buckets, metrics)?,
-            action => {
-                let old = ledger.owner().zip(ledger.work.as_ref().map(|w| {
-                    w.slots
-                        .iter()
-                        .map(|r| r.as_ref().map(|r| r.chunks.clone()).unwrap_or_default())
-                        .collect::<Vec<_>>()
-                }));
-                let outcome = ledger.apply(now, input.attempt, action);
-                if ledger.work.is_none()
-                    && let Some((id, slots)) = old
-                {
-                    for (i, buckets) in slots.into_iter().enumerate() {
-                        for (b, chunks) in buckets.into_iter().enumerate() {
-                            for c in 0..chunks {
-                                cx.delete_document(&key(id, i, b, c))?;
-                            }
-                        }
-                    }
-                }
-                outcome
-            }
-        };
-        if matches!(
-            outcome,
-            Outcome::Claimed(_) | Outcome::Resumed(_) | Outcome::Accepted
-        ) {
-            cx.put_document(&lane(index), ledger)?;
-            if let Some(old) = moved {
-                cx.put_document(&lane(old), &ledgers[old])?;
-            }
-            Ok(MutationResult::Success(outcome))
+        if let Action::Complete {
+            slot,
+            buckets,
+            metrics,
+        } = action
+        {
+            return ledger.complete(cx, attempt, slot, buckets, metrics);
+        }
+        let outcome = ledger.apply(now, attempt, action);
+        if !matches!(outcome, Outcome::Resumed(_) | Outcome::Accepted) {
+            return Ok(MutationResult::Rejected(outcome));
+        }
+        if cleanup {
+            cx.delete_document(&id)?;
         } else {
-            Ok(MutationResult::Rejected(outcome))
+            cx.put_document(&id, &ledger)?;
         }
+        Ok(MutationResult::Success(outcome))
     }
 }
 
@@ -521,7 +550,7 @@ mod tests {
             request: "{}".into(),
             commit: "a".into(),
             partitions: 2,
-            exchange: false,
+            exchange: None,
             fingerprint: "0".repeat(64),
         };
         let mut ledger = Ledger::default();
@@ -556,7 +585,7 @@ mod tests {
         );
         for slot in &mut ledger.work.as_mut().unwrap().slots {
             *slot = Some(Receipt {
-                chunks: vec![1],
+                payload: Payload::Chunks(vec![1]),
                 bytes: 1,
                 metrics: String::new(),
             });

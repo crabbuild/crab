@@ -38,10 +38,11 @@ string or null. Read the Arrow schema before decoding numeric results.
   request more groups. Losing the pin cancels the query and discards output.
 - The [Repository Cell](../../../crates/crab-server/src/cells/repository/iceberg_query.rs)
   admits four distinct concurrent requests per repository. A request ID
-  has at most one active attempt across the fleet. Admission selects a
-  free slot and transfers an existing retry binding atomically if its
-  original slot is occupied. Live and recoverable attempts cannot be
-  displaced by unrelated requests. The server captures a candidate Git
+  has at most one active attempt across the fleet. Admission checks
+  the bounded retry history and at most four live documents in the same
+  transaction. Only admission reads the history. Checkpoints address the
+  request ID directly and verify the active lease. Live and recoverable
+  attempts cannot be displaced by unrelated requests. The server captures a candidate Git
   view first. One claim transaction records the actor, placement, ownership
   and request digest together with the commit before any table lookup.
   A local query uses two ledger mutations including release. Distributed
@@ -195,7 +196,9 @@ claims cannot authorize background reads. Only an authorized caller at the
 public endpoint can receive the final result.
 
 The coordinator samples the first eight Cellar leases on demand, with
-a one-second deadline. It orders eligible peers by reported memory use.
+a one-second deadline. Overlapping schedulers on the same server share
+one in-flight observation. The last waiter drops it so the next wave
+checks current leases and load. Peers are ordered by reported memory use.
 The receiver checks its generation, readiness, memory headroom, worker
 permit and bulk read admission. The task budget reserves half of effective
 memory for server work. Each slot reserves 512 MiB for the worker and decode buffers.
@@ -207,8 +210,11 @@ Each replica opens its own retained Git reader and resolves the pinned
 tables. A plan fingerprint covers SQL, aliases, hints, schemas, snapshot
 IDs and ordered paths, sizes, row counts and delete positions. A peer reads
 its share of the files directly through Crab's validated range reader.
-Each participant verifies manifests and delete applicability before
-selecting every Nth live file in path order. Per-partition data, transfer,
+Each mapper verifies manifests and delete applicability before selecting
+every Nth live file in path order. Remote reducers bind the same Git
+commit, table schemas, SQL, aliases and optimized plan. They verify the
+logical fingerprint and consume committed Arrow buckets without reopening
+manifests or reconstructing delete masks. Per-partition data, transfer,
 row and expansion limits divide the local scan budget among N tasks.
 Manifest and delete planning can repeat on peers. A distributed partition
 that exceeds its budget can cause a fresh local execution at the same pin.
@@ -233,7 +239,8 @@ registers the actor, request, commit, partition count and fingerprint before
 dispatch. A stage has at most four slots. Each slot accepts its first
 completion under the active lease. A reducer cannot commit until every map
 slot is complete. The coordinator reads the committed slots even after a
-lost response. It recomputes only missing partitions. A displaced worker
+lost response. Recovery reuses a complete stage from the first read.
+It recomputes only missing partitions. A displaced worker
 cannot replace a result or release the successor's claim.
 
 The S3-enabled table maintenance loop checks eight repositories per
@@ -256,30 +263,38 @@ finishes. A skewed bucket can still exceed its limit.
 
 The worker reads the completed files into one bounded message of up to
 1 MiB plus frame lengths. One Cell command commits all the mapper's
-buckets atomically, base64 encoded in 96 KiB chunks. The coordinator
-reads map receipts. Each reducer requests only its own bucket from each
-mapper, up to 1 MiB of raw IPC for four mappers. Scalar and reducer
-outputs retain their 256 KiB per-task limit. The largest exchange retains
-4 MiB of map data and 1 MiB of results per query. Four simultaneous
+buckets atomically. A slot with at most 3 KiB of encoded data stores
+it inline in the receipt, at most 24 KiB per job. Larger slots use
+96 KiB base64 chunks per bucket. Duplicate completions leave the winning
+receipt and chunks untouched. The coordinator gets bucket zero with the
+map receipts. Each remote reducer gets its own bucket from every mapper
+with the task description, up to 1 MiB of raw IPC for four mappers.
+Scalar and reducer outputs retain their 256 KiB per-task limit. The
+largest exchange retains 4 MiB of map data and 1 MiB of results per query. Four simultaneous
 exchanges can use 20 MiB raw, about 26.7 MiB encoded, plus metadata,
 durability overhead and transient serialization buffers. Normal release
 removes the chunks. Recovery needs no files from the failed host.
 
-Deploy matching binaries together and drain existing preview requests
-before upgrading. The unreleased single-attempt ledger and worker pipe
-format do not interoperate with the concurrent scheduler.
+The preview changes the ledger keys, job fingerprint and task selection
+format. Before switching versions, stop admission, drain active jobs and
+allow all retry IDs to expire (15 minutes from issuance plus up to 30
+seconds of clock skew). Let maintenance reclaim expired work, then deploy
+matching binaries together. Mixing versions could admit the same ID twice.
 
 For a successful N-part scalar query the coordinator and peers use
 N + 3 Cell mutations and N stage or task reads. A shuffle uses 2N + 3
-mutations and 3N reads. These exclude authorization, Git retention,
-retries and Cell replication. Discovery costs up to one LIST and eight
-lease GETs per eligible query, or 1,000 LISTs and 8,000 GETs per 1,000
-queries on a large fleet. There is no additional idle polling loop.
+mutations and 2N reads (N − 1 peer scans, N − 1 peer reducers and
+two stage reads). The previous scheduler used 3N reads. These counts
+exclude authorization, Git retention, retries and Cell replication.
+Discovery costs up to one LIST and eight lease GETs per observation,
+with one observation per eligible query in the absence of overlap.
+There is no additional idle polling loop.
 Direct data reads replace forwarding Parquet bytes to peers. For cold
 metadata, budget one manifest list and the selected manifest bodies per
-planning replica. An exchange can plan up to 2N - 1 times. At four
-partitions and 16 MiB of selected manifests this can reach 112 MiB
-per input before retries. Warm version checks can replace GETs with HEADs.
+planning replica. An exchange plans files N times, down from 2N − 1.
+At four partitions and 16 MiB of selected manifests this totals up to
+64 MiB per input before retries, down from 112 MiB. Warm version
+checks can replace GETs with HEADs.
 
 The input metrics report acknowledged remote scans in `remote_tasks`,
 their groups in `remote_groups`, acknowledged peer reductions in
@@ -330,15 +345,37 @@ two admissions in a wave.
 | Previous single slot | 300.40 | 850 | 850 | 2,550 | 2.83 |
 | Three slots | 304.52 | 243 | 729 | 243 | 2.39 |
 
-The new run admitted three requests per wave, with 245 scalar aggregates,
-245 grouped aggregates and 239 grouped joins. The admission rate rose
+The first three-slot run admitted three requests per wave, with 245
+scalar aggregates, 245 grouped aggregates and 239 grouped joins. The admission rate rose
 from 25% to 75%. Throughput was lower. The two runs had different host
 load and the driver waits for the slowest request in each wave. Use
 identical hardware and an open-loop load test before claiming speedup.
 
+#### Scheduling and checkpoint comparison
+
+The same three-host gate ran with both schedulers on the shared Mac.
+Each wave admitted three distinct IDs and returned one 503. The updated
+scheduler matched Spark for 225 scalar aggregates, 236 grouped aggregates
+and 232 grouped joins. Neither successful run needed a task replay.
+
+| Scheduler | Seconds | Waves | Admitted | Successes/s | SQLite growth per admission |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prior scheduler, repeat | 300.12 | 219 | 657 | 2.19 | 458 KiB |
+| Request-keyed checkpoints | 300.14 | 231 | 693 | 2.31 | 348 KiB |
+
+Growth divides the change in sampled development bucket SQLite file
+sizes, including journals, by admitted requests during mixed load. It is
+a proxy for storage overhead. It cannot isolate checkpoint bytes. In
+the ten same-ID waves, median admitted latency changed from 465 to
+432 ms for scalar queries, 722 to 858 ms for groups and 947 to 664 ms
+for joins. One earlier baseline failed the no-replay check. Another
+baseline during concurrent builds admitted only 189 requests. Host load
+varied too much to attribute the throughput difference to scheduling alone.
+
 #### Memory investigation
 
-Two-second samples of the server test process showed about 266 MiB RSS
+In the first three-slot run, two-second samples of the server test
+process showed about 266 MiB RSS
 at the start of mixed load, a sampled peak of 288 MiB, 225 MiB at the
 end and 225 MiB after 75 seconds idle. The earlier single-slot run grew
 from 259 to 302 MiB. The shared Mac was also compiling other programs.
@@ -355,6 +392,13 @@ bucket's SQLite files including its journal grew from about 17.5 to
 size does not measure live heap or production storage cost. Repeat with
 a persistent repository backend and measure allocations, checkpoint
 traffic and reclamation through multiple GC windows before sizing nodes.
+
+In the run with request-keyed checkpoints, sampled RSS of the three-host
+test process started mixed load at 273 MiB, peaked at 322 MiB and fell to
+195 MiB after idle. At shutdown the store held 9,669 retention objects and
+zero active roots. No worker remained. The SQLite files grew from about
+20 to 256 MiB during the mixed phase. These samples include other Cell
+activity, journals and allocation granularity.
 
 #### Repeated coordinator failure
 

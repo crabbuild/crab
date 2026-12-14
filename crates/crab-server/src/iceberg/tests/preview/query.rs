@@ -468,7 +468,7 @@ async fn constrained_peer_declines_before_opening_a_worker() {
 
 #[cfg(feature = "iceberg-query")]
 #[tokio::test(flavor = "multi_thread")]
-async fn concurrent_claims_keep_pins_when_a_retry_moves_to_another_lane() {
+async fn concurrent_claims_keep_pins_when_a_retry_rejoins_a_full_pool() {
     use crate::{
         cells::repository::iceberg_query::{Action, Attempt, MAX_ACTIVE, Outcome},
         iceberg::{CatalogError, query::change},
@@ -534,5 +534,100 @@ async fn concurrent_claims_keep_pins_when_a_retry_moves_to_another_lane() {
     change(&h.server, &repo, retry, Action::Release)
         .await
         .unwrap();
+    h.close().await;
+}
+
+#[cfg(feature = "iceberg-query")]
+#[tokio::test(flavor = "multi_thread")]
+async fn map_barrier_routes_inline_and_chunked_buckets_under_the_winning_lease() {
+    use crate::{
+        app,
+        auth::Identity,
+        cells::repository::iceberg_query::{Action, Attempt, Inspect, Job, MAX_PART, Select},
+        iceberg::query::change,
+    };
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let h = Harness::with_ci_key("iceberg-checkpoints").await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let owner = Attempt {
+        request: Uuid::now_v7(),
+        lease: Uuid::now_v7(),
+    };
+    let stale = Attempt {
+        lease: Uuid::now_v7(),
+        ..owner
+    };
+    let apply = |action| change(&h.server, &repo, owner, action);
+    apply(Action::Claim {
+        digest: "d".into(),
+        commit: Some("pin".into()),
+    })
+    .await
+    .unwrap();
+    apply(Action::Start(Job {
+        actor: Identity {
+            issuer: "test".into(),
+            subject: "actor".into(),
+            name: "Actor".into(),
+        },
+        ownership: 1,
+        placement: 1,
+        request: "{}".into(),
+        commit: "pin".into(),
+        partitions: 2,
+        exchange: Some("e".repeat(64)),
+        fingerprint: "a".repeat(64),
+    }))
+    .await
+    .unwrap();
+    let done = |slot, buckets| Action::Complete {
+        slot,
+        buckets,
+        metrics: "[]".into(),
+    };
+    let small = vec![STANDARD.encode(b"first"), STANDARD.encode(b"second")];
+    let large = vec![
+        STANDARD.encode(vec![1; MAX_PART]),
+        STANDARD.encode(vec![2; MAX_PART]),
+    ];
+    apply(done(0, small.clone())).await.unwrap();
+    assert!(apply(done(2, vec![small[0].clone()])).await.is_err());
+    apply(done(0, large.clone())).await.unwrap();
+    let oversized = STANDARD.encode(vec![3; MAX_PART + 1]);
+    assert!(
+        apply(done(1, vec![oversized, small[1].clone()]))
+            .await
+            .is_err()
+    );
+    apply(done(1, large.clone())).await.unwrap();
+    // Rejected cleanup must roll back every staged chunk deletion.
+    assert!(
+        change(&h.server, &repo, stale, Action::Release)
+            .await
+            .is_err()
+    );
+    let cell = app::repository_cell(&h.server, &repo).unwrap();
+    let read = async |select| {
+        app::query_output(
+            cell.client
+                .query::<Inspect>(&cell.target, None, (owner, select))
+                .await,
+        )
+        .unwrap()
+    };
+    for (b, select) in [Select::Stage(0), Select::Task(3)].into_iter().enumerate() {
+        let stage = read(select).await.unwrap();
+        let parts = stage.parts.into_iter().collect::<Option<Vec<_>>>().unwrap();
+        assert_eq!(parts[0].data, small[b]);
+        assert_eq!(parts[1].data, large[b]);
+        assert_eq!(parts[1].bytes, MAX_PART * 2);
+    }
+    assert!(read(Select::Task(4)).await.is_none());
+    apply(Action::Release).await.unwrap();
+    assert!(read(Select::Task(3)).await.is_none());
     h.close().await;
 }
