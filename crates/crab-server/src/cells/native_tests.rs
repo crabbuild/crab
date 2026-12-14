@@ -464,6 +464,24 @@ async fn repository_permits_survive_restart_and_rotate_after_job_replacement() {
         .await
         .unwrap()
     };
+    let received = async |client: &CellClient,
+                          entry: &crate::cells::repository::actions::Entry,
+                          job: usize| {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let view = client
+                    .query::<Inspect>(Address::ActionRun(entry.run.key), None, entry.run.clone())
+                    .await
+                    .unwrap();
+                if view.output.permits.contains(&job) {
+                    return view.receipt.revision;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
     let single =
         "on: workflow_dispatch\njobs: {work: {runs-on: ubuntu-latest, steps: [{run: echo hi}]}}";
     let matrix = submit(
@@ -485,6 +503,8 @@ jobs:
     assert_eq!(second.permitted, [0].into());
     let waiting = submit(&node.client, single).await;
     assert!(waiting.permitted.is_empty());
+    let revision = received(&node.client, &matrix, 0).await;
+    received(&node.client, &second, 0).await;
     stop(node.node).await;
     let restored = runtime::test_node(local.path(), address).await;
     let client = &restored.client;
@@ -498,6 +518,29 @@ jobs:
             .permitted
     };
     assert_eq!(permits(matrix.run.key.run).await, [0].into());
+    assert_eq!(received(client, &matrix, 0).await, revision);
+    let deliver = async |jobs| {
+        client
+            .command::<crate::cells::actions::Grant>(
+                Address::ActionRun(matrix.run.key),
+                identity(),
+                crate::cells::actions::Grant {
+                    run: matrix.run.clone(),
+                    jobs,
+                },
+            )
+            .await
+    };
+    // Domain replay with a fresh transport ID cannot charge twice or
+    // allocate a blocked leg, even after the receiving Cell restarts.
+    assert_eq!(
+        deliver([0].into()).await.unwrap().receipt.revision,
+        revision
+    );
+    assert!(matches!(
+        deliver([0, 1].into()).await,
+        Err(Error::RequestConflict)
+    ));
     let replace =
         |group: &str| single.replace("work: {", &format!("work: {{concurrency: {group}, "));
     let replacement = submit(client, &replace("build-a")).await;
@@ -512,6 +555,7 @@ jobs:
         .unwrap()
     };
     wait_permit(waiting.run.key.run).await;
+    received(client, &waiting, 0).await;
     assert!(permits(replacement.run.key.run).await.is_empty());
     assert!(permits(matrix.run.key.run).await.is_empty());
     let inspect = async || {
@@ -524,6 +568,11 @@ jobs:
     let view = inspect().await;
     assert_eq!(view.jobs[0].superseded_by, Some(replacement.run.key.run));
     assert_eq!(view.jobs[1].state, "queued");
+    assert!(view.permits.is_empty());
+    assert!(matches!(
+        deliver([0].into()).await,
+        Err(Error::RequestConflict)
+    ));
     for run in [second.run, waiting.run] {
         client
             .command::<CancelRun>(
@@ -541,8 +590,15 @@ jobs:
     wait_permit(matrix.run.key.run).await;
     wait_permit(replacement.run.key.run).await;
     assert_eq!(permits(matrix.run.key.run).await, [1].into());
+    received(client, &matrix, 1).await;
+    assert!(matches!(
+        deliver([0].into()).await,
+        Err(Error::RequestConflict)
+    ));
     let last = submit(client, &replace("build-b")).await;
     wait_permit(last.run.key.run).await;
+    received(client, &last, 0).await;
+    assert!(inspect().await.permits.is_empty());
     assert_eq!(
         inspect().await.jobs[1].superseded_by,
         Some(last.run.key.run)

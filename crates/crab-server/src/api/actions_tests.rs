@@ -101,7 +101,9 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn manual_dispatch_freezes_the_plan_and_replays_after_branch_movement() {
-    let h = Harness::new(false).await;
+    use crate::tests::auth_state::{DelayedAuth, PausedPut};
+    let origin = std::sync::Arc::new(DelayedAuth::default());
+    let h = Harness::new_with_store(false, false, crab_storage::Store::new(origin.clone())).await;
     let alice = h.login().await;
     h.write(
         Method::PUT,
@@ -217,6 +219,13 @@ jobs:
     assert_eq!(view["jobs"][0]["state"], "queued");
     assert_eq!(view["jobs"][2]["state"], "blocked");
     assert_eq!(view["reserved_jobs"], json!(["build[0]", "build[1]"]));
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while h.json(&detail, &alice).await["permits_pending"] != false {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(view["jobs"][2]["needs"], json!(["build[0]", "build[1]"]));
     assert_eq!(view["run"]["commit"], commit);
     let submit = async |lane: &str| {
@@ -399,7 +408,32 @@ jobs:
     assert_eq!(ended["jobs"][2]["state"], "skipped");
     assert_eq!(observe(&replacement).await["status"], "queued");
     std::fs::write(workflows.join("ci.yml"), "on: push").unwrap();
-    let next = push().await;
+    // Pause after selecting a valid workflow. The ref must still point at
+    // that capture when the submission is committed under publication leases.
+    let repo = h.server.repositories.values()[0].clone();
+    let next = {
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (resume, release) = tokio::sync::oneshot::channel();
+        *origin.next_create_prefix.lock().unwrap() = Some(PausedPut {
+            path: repo.layout.read_retention_prefix(),
+            entered,
+            release,
+        });
+        let attempt = dispatch(
+            json!({"submission_id":uuid::Uuid::now_v7(), "expected_commit":revision,"inputs":{}}),
+        );
+        tokio::pin!(attempt);
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("capture did not start"),
+            ready = waiting => ready.unwrap(),
+            result = &mut attempt => panic!("dispatch finished before retaining source: {}", result.status()),
+        }
+        let moved = push().await;
+        resume.send(()).unwrap();
+        assert_eq!(attempt.await.status(), StatusCode::CONFLICT);
+        moved
+    };
+    assert_eq!(observe(&replacement).await["status"], "queued");
     assert_eq!(
         dispatch(body.clone()).await.json::<Value>().await.unwrap(),
         accepted
@@ -423,4 +457,22 @@ jobs:
     assert_eq!(cancel(&third).await, StatusCode::FORBIDDEN);
     assert_eq!(observe(&third).await["status"], "queued");
     h.close().await;
+    for claim in repo
+        .store
+        .list_prefix(&repo.layout.read_retention_prefix())
+        .await
+        .unwrap()
+    {
+        if claim.location.as_ref().ends_with("/claim") {
+            assert!(
+                crab_coordination::read_retention::load_read_retention_root(
+                    repo.store.inner(),
+                    &claim.location
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+        }
+    }
 }

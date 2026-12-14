@@ -496,9 +496,14 @@ mutation headers and a JSON body of at most 16 KiB.
 Use a new submission UUID and the full current commit of the selected branch.
 Omit `ref` for the default branch. The path must also exist on the default
 branch. A moved branch or a changed request under the same submission ID
-returns 409. Retry an uncertain submission with the original body to recover
-the captured attempt. A planning rejection returns 422 with the source path,
-reason and a line number when available. A full queue returns 429.
+returns 409. A new dispatch holds a temporary read claim while it plans.
+Before accepting, Crab locks the selected and default branches and checks
+both tips, the default branch name and the writer's current access again.
+A change during planning returns 409 even if the selected branch stayed
+at the requested commit but the default branch moved. Retry an uncertain
+submission with the original body to recover the captured attempt.
+A planning rejection returns 422 with the source path, reason and a line
+number when available. A full queue returns 429.
 
 HTTP 202 records the intent. Read `run.key.run` from the response and poll
 `GET /api/repos/{owner}/{name}/actions/runs/{run}`. During durable delivery
@@ -510,8 +515,11 @@ terminal receipt. It cannot displace an existing concurrency group owner.
 The run detail lists expanded job IDs in `reserved_jobs` when job rows
 are available. Up to two queued jobs share the repository's capacity.
 When a slot returns, waiting attempts take turns, one job at a time.
-Reservations survive a restart. A reserved job stays `queued` and its
-reservation grants no credentials or permission to start a sandbox.
+Reservations survive a restart. `permits_pending` is true while a queued
+run has reservations that its ActionRun has yet to record. A confirmed
+permit still leaves the job `queued`. It grants no credentials or permission
+to start a sandbox. The temporary read claim ends after admission. A
+planning submission does not retain a Git checkout for later execution.
 
 **Execution remains disabled.** The queue deadline
 is one hour. No repository commands run and no merge check is issued.
