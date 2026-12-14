@@ -22,6 +22,11 @@ validators, including within the ordinary two-second browse freshness window.
 Cold browse opens load complete control metadata; Git pack bodies stay in their
 authenticated object-store sources and objects use verified bounded range reads.
 
+Only the current repository Cell owner starts a missing default-branch code
+search index. Other nodes retry on later passes and can reuse the published
+index for the same tree. A handoff may overlap an older build. Each builder
+still revalidates the tree and publishes conditionally.
+
 Repository pages select their metadata with `/api/repos?owner=OWNER&name=NAME`
 so unrelated repository Cell reads do not block browsing. The unfiltered catalog
 still supplies the repository list and loads Git access scopes when that

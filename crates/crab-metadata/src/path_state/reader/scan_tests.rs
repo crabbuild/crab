@@ -37,16 +37,17 @@ async fn cancelled_page_read_can_resume_without_skipping_records() {
         },
     ));
     let slow = Store::new(throttled.clone());
+    let pages = LayerPages::streaming(reader.descriptor.layers[0].bytes);
     let mut cursor = Cursor::new(reader.descriptor.layers[0].pages.records.clone());
     let mut audit = paged::PageAudit::new(DEFAULT_MAX_PATH_STATE_BYTES);
     {
-        let pending = cursor.row(&reader, &slow, 0, None, Kind::Records, &mut audit);
+        let pending = cursor.row(&reader, &slow, 0, &pages, Kind::Records, &mut audit);
         tokio::pin!(pending);
         assert!(futures_util::poll!(pending.as_mut()).is_pending());
     }
     throttled.config_mut(|config| config.wait_get_per_call = std::time::Duration::ZERO);
     let row = cursor
-        .row(&reader, &slow, 0, None, Kind::Records, &mut audit)
+        .row(&reader, &slow, 0, &pages, Kind::Records, &mut audit)
         .await
         .unwrap();
     assert_eq!(
@@ -205,4 +206,64 @@ async fn full_scan_rejects_unreferenced_bytes_and_cannot_resume_after_error() {
         .unwrap();
     while matches!(scan.next().await, Ok(Some(_))) {}
     assert!(scan.next().await.is_err());
+}
+
+#[tokio::test]
+async fn cache_identity_includes_the_page_kind() {
+    let (store, layout, graph, write) = fixture().await;
+    let reader = PathStateReader::load(
+        &store,
+        &layout,
+        &write.descriptor_hash,
+        CommitGraphView::Materialized(&graph),
+        DEFAULT_MAX_PATH_STATE_BYTES,
+    )
+    .await
+    .unwrap();
+    let reference = &reader.descriptor.layers[1].pages.records;
+    let pages = LayerPages::streaming(reader.descriptor.layers[1].bytes);
+    pages
+        .page(&reader, &store, 1, reference, Kind::Records)
+        .await
+        .unwrap();
+    assert!(
+        pages
+            .page(&reader, &store, 1, reference, Kind::Nodes)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn streaming_scan_shares_blocks_across_adjacent_pages() {
+    let (store, layout, graph, write) = fixture().await;
+    let reader = PathStateReader::load(
+        &store,
+        &layout,
+        &write.descriptor_hash,
+        CommitGraphView::Materialized(&graph),
+        DEFAULT_MAX_PATH_STATE_BYTES,
+    )
+    .await
+    .unwrap();
+    let reads = Arc::new(ScanReads::default());
+    let store = store.with_storage_observer(reads.clone());
+    let layer = &reader.descriptor.layers[0];
+    let pages = LayerPages::streaming(layer.bytes);
+    let mut audit = paged::PageAudit::new(DEFAULT_MAX_PATH_STATE_BYTES);
+    for (kind, root) in [
+        (Kind::Names, layer.pages.names.as_ref().unwrap()),
+        (Kind::Nodes, &layer.pages.nodes),
+        (Kind::Records, &layer.pages.records),
+    ] {
+        let mut cursor = Cursor::new(root.clone());
+        while cursor
+            .row(&reader, &store, 0, &pages, kind, &mut audit)
+            .await
+            .unwrap()
+            .is_some()
+        {}
+    }
+    let blocks = layer.bytes.div_ceil(paged::READ_AHEAD_BYTES);
+    assert!(reads.0.load(Ordering::Relaxed) <= blocks && blocks < 3);
 }

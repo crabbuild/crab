@@ -5,6 +5,56 @@ use serde_json::{Value, json};
 
 mod corpus;
 
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_owner_builds_a_missing_index_and_followers_reuse_it() {
+    let h = Harness::new(false).await;
+    let alice = h.login().await;
+    searchable_repository(
+        &h,
+        &alice,
+        "team",
+        "private",
+        [("lib.rs".into(), "fn example() {}".into())],
+    )
+    .await;
+    let key = ("team".into(), "private".into());
+    let repo = h.server.repositories.get(&key).unwrap();
+    let client = h.server.cells().unwrap();
+    let owner = client.repository_owner(repo.id).await.unwrap().node;
+    let mut peer = owner.clone();
+    peer.generation.push_str("-other");
+    let mut server = crate::server::Server::for_test(
+        std::collections::BTreeMap::from([(key, repo.clone())]).into(),
+        crate::transfer_admission::TransferAdmission::new(
+            repo.store.clone(),
+            "test/index".into(),
+            1,
+        ),
+    );
+    server.cells = Some(client);
+    let cancel = &h.server.cancellation;
+    server.route_test_repository_owners(peer.clone());
+    assert!(
+        code_index::reconcile(&server, &repo, cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    server.route_test_repository_owners(owner);
+    let source = code_index::reconcile(&server, &repo, cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    server.code_indexes = Default::default();
+    server.route_test_repository_owners(peer);
+    assert_eq!(
+        code_index::reconcile(&server, &repo, cancel).await.unwrap(),
+        Some(source)
+    );
+    server.runtime.shutdown().await;
+    h.close().await;
+}
+
 #[tokio::test]
 async fn code_search_pins_its_pages_and_requires_current_repository_access() {
     let h = Harness::new(false).await;

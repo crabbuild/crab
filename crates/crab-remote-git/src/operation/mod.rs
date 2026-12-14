@@ -876,6 +876,16 @@ impl OperationContext {
         Ok(blob)
     }
 
+    /// Share bounded read-ahead across neighboring pack entries in a dense scan.
+    ///
+    /// Point reads should keep the default window. Speculative bytes count
+    /// against the same operation limits as the requested object.
+    #[must_use]
+    pub fn with_pack_read_ahead(mut self) -> Self {
+        self.budget.pack_scan = Some(Arc::default());
+        self
+    }
+
     /// Read one verified Git object from the pinned repository generation.
     pub async fn read_object(&self, oid: gix_hash::ObjectId) -> Result<crate::RemoteGitObject> {
         check_cancelled(&self.cancellation)?;
