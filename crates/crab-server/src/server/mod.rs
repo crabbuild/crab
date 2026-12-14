@@ -738,7 +738,8 @@ pub async fn serve(config: Config) -> Result<()> {
                       )))
                   });
                   let refresh = server.clone();
-                  background.spawn(async move { background::refresh_catalog(refresh).await; Ok(()) });
+                  let (updates, discovery) = tokio::sync::watch::channel(None);
+                  background.spawn(async move { background::refresh_catalog(refresh, updates).await; Ok(()) });
                   background.spawn(background::sweep_git_publications(server.clone()));
                   let projection = server.clone();
                   background.spawn(async move { background::sweep_projections(projection).await });
@@ -755,7 +756,7 @@ pub async fn serve(config: Config) -> Result<()> {
                   background.spawn(background::sweep_notification_filing(server.clone()));
                   background.spawn(background::sweep_provisioning(server.clone()));
                   // Repository outboxes remain deliverable with sign-in disabled.
-                  background.spawn(background::sweep_account_audit(server.clone()));
+                  background.spawn(background::sweep_account_audit(server.clone(), discovery));
                   background.spawn(crate::git_import::mirror::run(server.clone()));
                   if server.email.is_some() {
                       background.spawn(email::run(server.clone()));

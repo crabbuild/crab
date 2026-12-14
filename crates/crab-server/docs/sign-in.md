@@ -589,7 +589,9 @@ and skip absent directories. Each sweep checks again. If the parent listing
 fails, the worker lists each source independently.
 
 Background repository discovery can use a successful catalog refresh
-once, within five seconds of starting that refresh. This includes deleted
+once, within five seconds of starting that refresh. If an unused refresh
+has expired, discovery waits up to 250 milliseconds for its replacement
+before reading the catalog independently. This includes deleted
 repositories. A newly created repository may first appear in the next sweep.
 Manual discovery always reads the catalog when starting a repository scan.
 

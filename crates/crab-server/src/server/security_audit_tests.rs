@@ -18,19 +18,21 @@ async fn only_one_background_sweep_can_reuse_a_recent_catalog_refresh() {
     let path = catalog.fixture_path().to_string();
     let (document, _) = catalog.load_snapshot().await.unwrap();
     let interval = super::super::background::CATALOG_INTERVAL;
-    for (trigger, age, expected) in [
-        (Trigger::Background, Some(std::time::Duration::ZERO), 0),
-        (Trigger::Background, None, 1),
-        (Trigger::Background, Some(interval), 1),
-        (Trigger::Manual, Some(std::time::Duration::ZERO), 1),
+    let (publish, mut updates) = watch::channel(None);
+    for (manual, age, expected) in [
+        (false, Some(std::time::Duration::ZERO), 0),
+        (false, None, 1),
+        (false, Some(interval), 1),
+        (true, Some(std::time::Duration::ZERO), 1),
     ] {
         if let Some(age) = age {
-            h.server
-                .security_audit_scan
-                .lock()
-                .await
-                .offer_refresh(Instant::now() - age, document.clone());
+            publish.send_replace(Some((Instant::now() - age, document.clone())));
         }
+        let trigger = if manual {
+            Trigger::Manual
+        } else {
+            Trigger::Background(&mut updates)
+        };
         reads.reset();
         let progress = reconcile(&h.server, trigger).await.unwrap();
         assert!(progress.sweep_complete);
@@ -44,6 +46,17 @@ async fn only_one_background_sweep_can_reuse_a_recent_catalog_refresh() {
             expected
         );
     }
+    // A refresh completing during the sweep must replace the expired
+    // snapshot without a second catalog read or a lock on the audit cursor.
+    publish.send_replace(Some((Instant::now() - interval, document.clone())));
+    reads.reset();
+    {
+        let mut sweep = std::pin::pin!(reconcile(&h.server, Trigger::Background(&mut updates)));
+        assert!(futures_util::poll!(sweep.as_mut()).is_pending());
+        publish.send_replace(Some((Instant::now(), document)));
+        assert!(sweep.await.unwrap().sweep_complete);
+    }
+    assert!(!reads.requests().iter().any(|read| read.location == path));
     h.close().await;
 }
 
@@ -192,7 +205,8 @@ async fn deleted_repository_delivery_survives_disabled_auth_and_no_auth_worker_s
         sink::Initiator::Browser { .. }
     ));
     let mut worker = std::pin::pin!(super::super::background::sweep_account_audit(
-        service.clone()
+        service.clone(),
+        watch::channel(None).1
     ));
     assert!(
         futures_util::poll!(worker.as_mut()).is_pending(),
