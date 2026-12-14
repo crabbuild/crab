@@ -229,6 +229,8 @@ struct Job {
     attempt: u32,
     #[serde(default)]
     retry_floor: u32,
+    #[serde(default)]
+    claimed_pages: u32,
     state: State,
     #[serde(default)]
     progress: Option<Progress>,
@@ -352,6 +354,7 @@ fn new_job(target: Target) -> Job {
         target,
         attempt: 0,
         retry_floor: 0,
+        claimed_pages: 0,
         state: State::Cancelled,
         progress: None,
         ticket: None,
@@ -614,6 +617,7 @@ impl Mutation for Claim {
         if let Some(ticket) = &ticket {
             context.put_document(&ticket_fence(&key, ticket.organization), &ticket.generation)?;
         }
+        job.claimed_pages = job.progress.map_or(0, |p| p.pages);
         job.ticket = ticket;
         job.save(context, &key, State::Leased(expiry))?;
         Ok(MutationResult::Success(Some(Claimed {
@@ -730,6 +734,7 @@ impl Read for Checkpoints {
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Update {
     Renew,
+    Yield(Progress),
     Retry,
     Publish(Receipt),
     Checkpoint {
@@ -780,6 +785,20 @@ impl Mutation for Advance {
                     .as_ref()
                     .map_or(expiry, |ticket| expiry.min(ticket.work_until()));
                 job.save(context, &key, State::Leased(expiry))?
+            }
+            Update::Yield(progress) => {
+                // Only newly sealed pages justify a clean handoff. Reclaiming
+                // unchanged work must still consume the consecutive retry budget.
+                if job.progress != Some(progress)
+                    || progress.pages <= job.claimed_pages
+                    || progress.shards >= progress.total_shards
+                {
+                    return Err(Error::Invalid(
+                        "Dataset handoff requires new unfinished progress",
+                    ));
+                }
+                job.retry_floor = job.attempt;
+                job.save(context, &key, State::Queued(context.now_ms()))?;
             }
             Update::Publish(receipt) => {
                 if matches!(receipt, Receipt::Sharded { .. } | Receipt::Columnar { .. }) {

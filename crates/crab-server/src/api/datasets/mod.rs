@@ -326,23 +326,11 @@ fn no_store(response: impl IntoResponse) -> Response {
 
 pub(super) fn routes() -> Router<Arc<Server>> {
     Router::new()
-        .merge(jobs::routes())
-        .merge(external::routes())
-        .route("/api/datasets", get(discover))
-        .route("/api/repos/{owner}/{name}/datasets/splits", get(splits))
         .route("/api/repos/{owner}/{name}/datasets/sql", get(index::sql))
         .route("/api/repos/{owner}/{name}/datasets/rows", get(rows::read))
         .route(
             "/api/repos/{owner}/{name}/datasets/profile",
             get(index::read_profile),
-        )
-        .route(
-            "/api/repos/{owner}/{name}/datasets/index",
-            get(index::status),
-        )
-        .route(
-            "/api/repos/{owner}/{name}/datasets/parquet",
-            get(index::download),
         )
         .route(
             "/api/repos/{owner}/{name}/datasets/search",
@@ -351,6 +339,21 @@ pub(super) fn routes() -> Router<Arc<Server>> {
         .route(
             "/api/repos/{owner}/{name}/datasets/filter",
             get(rows::filter),
+        )
+        .route_layer(axum::middleware::from_fn(
+            crate::metrics::DatasetMetrics::measure_query,
+        ))
+        .merge(jobs::routes())
+        .merge(external::routes())
+        .route("/api/datasets", get(discover))
+        .route("/api/repos/{owner}/{name}/datasets/splits", get(splits))
+        .route(
+            "/api/repos/{owner}/{name}/datasets/index",
+            get(index::status),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/datasets/parquet",
+            get(index::download),
         )
 }
 

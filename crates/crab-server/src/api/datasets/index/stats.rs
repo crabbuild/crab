@@ -1,14 +1,17 @@
 use super::*;
+use arrow_array::RecordBatch;
 use arrow_array::{Array, Float32Array, Float64Array, Int32Array, Int64Array};
 use arrow_schema::DataType;
+use serde_json::Value;
+use std::collections::BTreeMap;
 
-#[derive(Default, Serialize, Deserialize)]
-pub(in crate::api::datasets::index) struct Stats {
-    pub(in crate::api::datasets::index) rows: u64,
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(in crate::api::datasets) struct Stats {
+    pub(in crate::api::datasets) rows: u64,
     pub(super) fields: BTreeMap<String, Field>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Field {
     pub(super) nulls: u64,
     numbers: u64,
@@ -18,6 +21,8 @@ pub(super) struct Field {
     // vector on overflow prevents a partial distribution being reported as exact.
     pub(super) counts: Option<Vec<u64>>,
     range: Option<(f64, f64)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exact: Option<(i64, i64)>,
 }
 
 impl Default for Field {
@@ -29,6 +34,7 @@ impl Default for Field {
             texts: 0,
             counts: Some(Vec::new()),
             range: None,
+            exact: None,
         }
     }
 }
@@ -59,6 +65,7 @@ impl Field {
         if lo > hi {
             return None;
         }
+        self.exact = Some(self.exact.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
         self.expand(lo as f64, hi as f64);
         Some((lo, hi))
     }
@@ -97,12 +104,43 @@ impl Field {
                 }
             }
         }
-        Some(json!({"min":min.to_string(),"max":max.to_string(),"bins":bins}))
+        let (min, max) = self.exact.map_or_else(
+            || (min.to_string(), max.to_string()),
+            |(a, b)| (a.to_string(), b.to_string()),
+        );
+        Some(json!({"min":min,"max":max,"bins":bins}))
     }
 }
 
 impl Stats {
-    pub(super) fn observe(
+    pub(in crate::api::datasets) fn indexed_integer(
+        &mut self,
+        name: String,
+        rows: u64,
+    ) -> Result<Option<(i64, i64)>, Error> {
+        // A missing optional field contributes absent rows without fabricating nulls.
+        let field = self
+            .fields
+            .pop_first()
+            .map(|(_, field)| field)
+            .unwrap_or_default();
+        if !self.fields.is_empty() || field.numbers + field.nulls != self.rows {
+            return Err(Error::Invalid);
+        }
+        self.rows = rows;
+        let range = field.exact;
+        self.fields.insert(name, field);
+        Ok(range)
+    }
+
+    pub(in crate::api::datasets) fn count_only(rows: u64) -> Self {
+        Self {
+            rows,
+            ..Self::default()
+        }
+    }
+
+    pub(in crate::api::datasets) fn observe(
         &mut self,
         batch: &RecordBatch,
     ) -> Result<BTreeMap<String, (i64, i64)>, Error> {
@@ -169,11 +207,17 @@ impl Stats {
         Ok(bounds)
     }
 
-    pub(super) fn merge(&mut self, other: Stats) -> Result<(), Error> {
+    pub(in crate::api::datasets) fn merge(&mut self, other: Stats) -> Result<(), Error> {
         self.rows = self.rows.checked_add(other.rows).ok_or(Error::Invalid)?;
         for (name, field) in other.fields {
             let entry = self.fields.entry(name).or_default();
             entry.nulls += field.nulls;
+            entry.exact = match (entry.exact, field.exact) {
+                (Some((a, b)), Some((x, y))) => Some((a.min(x), b.max(y))),
+                (None, range) if entry.numbers == 0 => range,
+                (range, None) if field.numbers == 0 => range,
+                _ => None,
+            };
             entry.numbers += field.numbers;
             entry.booleans += field.booleans;
             entry.texts += field.texts;

@@ -8295,6 +8295,28 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
       });
     expect(searchParams.get("config")).toBe("default");
     expect(searchParams.get("split")).toBe("train");
+    if (action === "sql") {
+      expect(searchParams.get("query")).toBe(
+        "SELECT count(*) AS rows FROM data",
+      );
+      return route.fulfill({
+        json: { commit: oid, source_rows: 2, rows: [{ rows: 2 }] },
+      });
+    }
+    if (action === "profile") {
+      return route.fulfill({
+        json: {
+          state: "ready",
+          commit: oid,
+          config: "default",
+          split: "train",
+          rows: 2,
+          truncated: false,
+          sharded: true,
+          columns: [],
+        },
+      });
+    }
     const continued = searchParams.has("cursor");
     if (continued) {
       expect(searchParams.get("cursor")).toBe("signed-cursor");
@@ -8308,7 +8330,7 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
       expect(searchParams.get("columns")).toBe("1");
       expect(searchParams.get("offset")).toBe("0");
     }
-    const last = continued || filtered;
+    const last = continued || filtered || searchParams.get("offset") === "1";
     const row =
       searchParams.get("columns") === "1"
         ? { key: last ? "9007199254740993" : "1" }
@@ -8334,6 +8356,14 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
   await expect(
     studio.getByRole("cell", { name: "9007199254740993" }),
   ).toBeVisible();
+  await studio.getByRole("spinbutton", { name: "Row number" }).fill("1");
+  await studio.getByRole("button", { name: "Go to row" }).click();
+  await expect(
+    studio.getByRole("cell", { name: "1", exact: true }),
+  ).toBeVisible();
+  await studio.getByText("Server SQL · Whole-split counts").click();
+  await studio.getByRole("button", { name: "Run on server" }).click();
+  await expect(studio.getByText("2 source rows · Crab Server")).toBeVisible();
   await studio.getByRole("button", { name: "Columns (2)" }).click();
   await page.getByRole("checkbox", { name: "label" }).uncheck();
   await page.keyboard.press("Escape");
@@ -8348,6 +8378,8 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
   await expect(
     studio.getByRole("cell", { name: "9007199254740993" }),
   ).toBeVisible();
+  await studio.getByRole("link", { name: "Profile", exact: true }).click();
+  await expect(studio.getByText(/row count covers every shard/)).toBeVisible();
 });
 
 test("Data Studio seeks by row and runs revision-pinned server counts on a columnar split", async ({

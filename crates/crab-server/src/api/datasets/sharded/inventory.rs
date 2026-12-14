@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) const MAX_PAGES: usize = 1024;
 pub(super) const MAX_PAGE_BYTES: u64 = 1024 * 1024;
-pub(super) const MAX_SHARDS_PER_PAGE: usize = 1024;
+pub(in crate::api::datasets) const MAX_SHARDS_PER_PAGE: usize = 1024;
 const MAX_FIELDS: usize = 64;
 
 #[derive(Deserialize)]

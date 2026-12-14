@@ -30,7 +30,10 @@ mod convert;
 pub(super) use columnar::sql;
 mod db;
 mod profile;
+mod stats;
 mod worker;
+pub(super) use stats::Stats;
+const MAX_COLUMN_COUNT: usize = 128;
 pub(super) use profile::read as read_profile;
 pub(super) use worker::PreparationLease;
 #[cfg(test)]
@@ -77,6 +80,10 @@ pub(crate) enum Error {
     Cancelled,
     #[error("Dataset storage operation failed")]
     Storage(#[from] StorageError),
+    #[error("Dataset LFS range is unavailable")]
+    Lfs(#[from] crab_lfs::LfsError),
+    #[error("Invalid dataset LFS pointer")]
+    Pointer(#[from] crate::git::lfs::Error),
     #[error("Dataset staging operation failed")]
     Staging(#[from] crate::local_disk::Error),
     #[error("Dataset file operation failed")]
@@ -150,7 +157,6 @@ impl Artifact {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct IndexService {
     wake: Notify,
     cache: Mutex<VecDeque<(Key, Arc<StagingDirectory>)>>,
@@ -160,6 +166,16 @@ pub(crate) struct IndexService {
 }
 
 impl IndexService {
+    pub(crate) fn new(metrics: crate::metrics::Metrics) -> Self {
+        Self {
+            wake: Notify::new(),
+            cache: Default::default(),
+            downloads: Default::default(),
+            sharded: sharded::MetadataCache::new(metrics),
+            projections: Default::default(),
+        }
+    }
+
     pub(super) fn wake(&self) {
         self.wake.notify_one();
     }

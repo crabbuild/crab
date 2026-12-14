@@ -52,6 +52,7 @@ type Ready = {
   rows: number;
   truncated: boolean;
   columnar?: boolean;
+  sharded?: boolean;
   columns: Column[];
 };
 type Profile = PendingPreparation | Ready;
@@ -236,6 +237,12 @@ function ProfileView({
           {data.rows.toLocaleString()} {data.rows === 1 ? "row" : "rows"} across
           the split · {data.columns.length.toLocaleString()} columns profiled
         </p>
+        {data.sharded && (
+          <p className="text-xs text-muted-foreground">
+            The row count covers every shard. Column statistics are available
+            for the indexed integer field when prepared.
+          </p>
+        )}
         {data.columnar && (
           <p className="text-xs text-muted-foreground">
             Counts and ranges cover all files. Histograms are available for

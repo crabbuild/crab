@@ -280,8 +280,18 @@ pub(in crate::api::datasets::index) async fn page(
         }
     }
     let next = (scan.offset < root.stats.rows).then_some(scan.offset);
-    metrics::counter!("crab_dataset_blocks_read_total").increment(reads as u64);
-    metrics::counter!("crab_dataset_block_bytes_total").increment(bytes);
+    reader
+        .server
+        .metrics
+        .datasets()
+        .blocks
+        .increment(reads as u64);
+    reader
+        .server
+        .metrics
+        .datasets()
+        .block_bytes
+        .increment(bytes);
     Ok(no_store(Json(
         json!({"commit":key.commit.to_string(),"split":key.split,"config":key.config,"rows":scan.rows,"next_offset":next}),
     )))
@@ -362,13 +372,21 @@ pub(in crate::api::datasets) async fn sql(
         )
         .await?;
         app::membership(&server, &principal, &repo).await?;
-        let root = match observe(&server, &repo, &key).await? {
-            Some(Status::Complete(Receipt::Columnar { root, .. })) => root,
+        let stats = match observe(&server, &repo, &key).await? {
+            Some(Status::Complete(Receipt::Columnar { root, rows })) => {
+                let stats = load(&server, &repo, &root).await?.stats;
+                if stats.rows != rows {
+                    return Err(Error::Invalid.into());
+                }
+                stats
+            }
+            Some(Status::Complete(Receipt::Sharded { root, rows, .. })) => {
+                sharded::summary(&server.dataset_indexes.sharded, &repo, &root, rows).await?
+            }
             Some(Status::Complete(Receipt::Failed { message })) => return Ok(failed(message)),
             Some(Status::Complete(_)) => return Err(Problem::Capability),
             state => return Ok(pending(state)),
         };
-        let stats = load(&server, &repo, &root).await?.stats;
         let rows = aggregate(&stats, &params.query)?;
         app::membership(&server, &principal, &repo).await?;
         Ok::<_, Problem>(no_store(Json(

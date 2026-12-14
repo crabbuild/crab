@@ -17,6 +17,8 @@ pub(super) struct Source {
     pub(super) metadata: BlobMetadata,
     pub(super) size: u64,
     inline: Option<Bytes>,
+    lfs_oid: Option<[u8; 32]>,
+    ranges: Option<crab_lfs::object_store::VerifiedRanges>,
     projected: Option<ProjectedArtifact>,
 }
 
@@ -30,17 +32,20 @@ impl Source {
             .ok_or(Error::Input("Parquet shards must be regular files"))?;
         match metadata.classification {
             ContentClassification::OrdinaryGit if size <= MAX_INLINE => {}
-            ContentClassification::CrabPointer => {}
+            ContentClassification::CrabPointer | ContentClassification::LfsPointer => {}
             _ => {
-                return Err(
-                    Error::Input("Large Parquet shards require native Crab storage").into(),
-                );
+                return Err(Error::Input(
+                    "Large Parquet shards require native Crab storage or Git LFS",
+                )
+                .into());
             }
         }
         Ok(Self {
             metadata,
             size,
             inline: None,
+            lfs_oid: None,
+            ranges: None,
             projected: None,
         })
     }
@@ -72,6 +77,12 @@ impl Source {
             }
             let blob = self.inline.as_ref().ok_or(Error::Invalid)?;
             return Ok(blob.slice(range.start as usize..range.end as usize));
+        }
+
+        if self.metadata.classification == ContentClassification::LfsPointer {
+            return Phase::Range
+                .measure(context.timing, self.lfs_range(context, range))
+                .await;
         }
 
         if self.projected.is_none() {
@@ -107,6 +118,72 @@ impl Source {
             )
             .await
             .map_err(ApiError::from)?;
+        Ok(bytes)
+    }
+
+    async fn lfs_range(
+        &mut self,
+        context: &Reader<'_>,
+        range: Range<u64>,
+    ) -> Result<Bytes, Problem> {
+        use crate::git::lfs;
+        let repo = context.repo;
+        let oid = if let Some(oid) = self.lfs_oid {
+            oid
+        } else {
+            let blob = context
+                .data
+                .operation
+                .read_object(self.metadata.oid)
+                .await?;
+            let pointer = crab_git::LfsPointer::parse(&blob.data)
+                .map_err(lfs::Error::from)
+                .map_err(Error::from)?;
+            lfs::validate_size(pointer.size, &repo.store).map_err(Error::from)?;
+            if pointer.size != self.size {
+                return Err(Error::Invalid.into());
+            }
+            app::membership(context.server, context.principal, repo).await?;
+            self.lfs_oid = Some(pointer.oid);
+            pointer.oid
+        };
+        let cache = &context.server.dataset_indexes.sharded;
+        let key = store::CacheKey::Lfs(oid, self.size, range.clone());
+        let interactive = context.admission.is_some();
+        if interactive && let Some(bytes) = cache.cached(repo, &key).await {
+            return Ok(bytes);
+        }
+        if self.ranges.is_none() {
+            let metrics = context.server.metrics.datasets();
+            let source = if interactive {
+                &metrics.page
+            } else {
+                &metrics.prepare
+            };
+            let lfs =
+                crab_lfs::LfsObjectStore::new(source.observe(&repo.store), &repo.config.prefix);
+            let mut ranges = lfs
+                .verified_ranges(&oid, self.size)
+                .await
+                .map_err(Error::from)?;
+            // Only a background worker may perform a full hash to establish a missing
+            // proof. Interactive reads must never silently download the entire shard.
+            if ranges.is_none() && !interactive {
+                lfs.verify_size(&oid, self.size)
+                    .await
+                    .map_err(Error::from)?;
+                ranges = lfs
+                    .verified_ranges(&oid, self.size)
+                    .await
+                    .map_err(Error::from)?;
+            }
+            self.ranges = ranges;
+        }
+        let verified = self.ranges.as_ref().ok_or(Error::Invalid)?;
+        let bytes = verified.read(range).await.map_err(Error::from)?;
+        if interactive {
+            cache.retain(repo, key, bytes.clone()).await;
+        }
         Ok(bytes)
     }
 }

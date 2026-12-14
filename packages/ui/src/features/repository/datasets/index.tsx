@@ -383,8 +383,8 @@ function DatasetSplits({
   const panel =
     requestedPanel === "python" && split?.viewer
       ? "python"
-      : !split?.sharded &&
-          (requestedPanel === "sql" || requestedPanel === "profile")
+      : (requestedPanel === "sql" && !split?.sharded) ||
+          requestedPanel === "profile"
         ? requestedPanel
         : undefined;
   const showingSql = panel === "sql" || !split?.viewer;
@@ -563,37 +563,35 @@ function DatasetSplits({
                   <TableIcon /> Rows
                 </Link>
               </Button>
+              <Button
+                asChild
+                size="sm"
+                variant={showingProfile ? "secondary" : "outline"}
+              >
+                <Link
+                  href={href({
+                    config,
+                    split: split.split,
+                    panel: "profile",
+                  })}
+                  aria-current={showingProfile ? "page" : undefined}
+                >
+                  <GraphIcon /> Profile
+                </Link>
+              </Button>
               {!split.sharded && (
-                <>
-                  <Button
-                    asChild
-                    size="sm"
-                    variant={showingProfile ? "secondary" : "outline"}
+                <Button
+                  asChild
+                  size="sm"
+                  variant={showingSql ? "secondary" : "outline"}
+                >
+                  <Link
+                    href={href({ config, split: split.split, panel: "sql" })}
+                    aria-current={showingSql ? "page" : undefined}
                   >
-                    <Link
-                      href={href({
-                        config,
-                        split: split.split,
-                        panel: "profile",
-                      })}
-                      aria-current={showingProfile ? "page" : undefined}
-                    >
-                      <GraphIcon /> Profile
-                    </Link>
-                  </Button>
-                  <Button
-                    asChild
-                    size="sm"
-                    variant={showingSql ? "secondary" : "outline"}
-                  >
-                    <Link
-                      href={href({ config, split: split.split, panel: "sql" })}
-                      aria-current={showingSql ? "page" : undefined}
-                    >
-                      <CodeIcon /> SQL workbench
-                    </Link>
-                  </Button>
-                </>
+                    <CodeIcon /> SQL workbench
+                  </Link>
+                </Button>
               )}
               <Button asChild size="sm" variant="outline">
                 <Link

@@ -337,11 +337,18 @@ committed file such as the source dataset's README.
 }
 ```
 
-Each split can use one supported file or up to 128 distinct Parquet shards.
+Each version-1 split can use one supported file or up to 128 distinct Parquet shards.
 Paths are exact repository-relative UTF-8 names. Crab resolves every file at
 the selected commit.
 
-**Rows** opens by default for indexable splits. Search text across the split,
+For larger collections, use a [version-2 inventory](repository-apis.md#browse-sharded-parquet).
+It accepts up to 16,384 native or Git LFS Parquet shards. In **Rows**, project
+columns, jump to a one-based row number or filter on the indexed integer.
+**Profile** shows the total row count and available indexed-field statistics.
+**Server SQL** can count the split or group by the indexed field when its
+values are in 0–511. The browser SQL workbench requires a version-1 split.
+
+**Rows** opens by default for indexable splits. For version-1 splits, search text across the split,
 or filter one column by a text, number, boolean, or null value. Results retain
 their original row numbers. Select a row number to inspect all its fields.
 **Download Parquet** appears when Crab has published a conversion. While the

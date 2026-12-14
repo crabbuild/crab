@@ -1,16 +1,22 @@
 use std::{io::Cursor, ops::Range};
 
 use ::parquet::{
+    arrow::{
+        ProjectionMask,
+        arrow_reader::{
+            ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader,
+            ParquetRecordBatchReaderBuilder,
+        },
+    },
     basic::{ConvertedType, LogicalType, Type as Physical},
     errors::ParquetError,
     file::{
         metadata::{ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData},
-        properties::ReaderProperties,
-        reader::{ChunkReader, Length, RowGroupReader},
-        serialized_reader::SerializedRowGroupReader,
+        reader::{ChunkReader, Length},
     },
-    record::{Field as Cell, reader::RowIter},
-    schema::types::Type,
+};
+use arrow_array::{
+    Array, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array, StringArray,
 };
 use serde_json::Value;
 
@@ -18,7 +24,10 @@ use super::{inventory::Logical, source, *};
 
 pub(super) const MAX_FOOTER: u64 = 4 * 1024 * 1024;
 const MAX_GROUP_BYTES: i64 = 128 * 1024 * 1024;
-const MAX_GROUP_ROWS: i64 = 1_048_576;
+// A wide physical group can exceed the interactive projection limit.
+// Its selected column chunks still share the original 128 MiB decode budget.
+const MAX_PHYSICAL_BYTES: i64 = 512 * 1024 * 1024;
+const MAX_GROUP_ROWS: i64 = 16 * 1024 * 1024;
 const MAX_ROW_GROUPS: usize = 4096;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -152,7 +161,7 @@ impl Footer {
         let mut rows = 0i64;
         for group in metadata.row_groups() {
             if !(1..=MAX_GROUP_ROWS).contains(&group.num_rows())
-                || !(1..=MAX_GROUP_BYTES).contains(&group.total_byte_size())
+                || !(1..=MAX_PHYSICAL_BYTES).contains(&group.total_byte_size())
                 || group.num_columns() != descriptor.num_columns()
             {
                 return Err(Error::Input(
@@ -201,7 +210,6 @@ impl Footer {
         bytes_left: &mut u64,
     ) -> Result<LoadedGroup, Problem> {
         let metadata = self.groups().get(group).ok_or(Error::Invalid)?;
-        let descriptor = metadata.schema_descr();
         let mut ranges = Vec::new();
         let mut selected = Vec::new();
         let mut decoded = 0u64;
@@ -224,7 +232,7 @@ impl Footer {
                 return Err(Problem::Budget);
             }
             ranges.push(range);
-            selected.push((field, descriptor.column(physical).self_type_ptr()));
+            selected.push((physical, field));
         }
         ranges.sort_unstable_by_key(|range| range.start);
         let mut merged: Vec<Range<u64>> = Vec::new();
@@ -251,19 +259,17 @@ impl Footer {
                 segments.push((range, bytes.slice(start..end)));
             }
         }
-        let projection = Type::group_type_builder(descriptor.root_schema().name())
-            .with_fields(selected.iter().map(|(_, ty)| ty.clone()).collect())
-            .build()
-            .map_err(Error::from)?;
+        // Arrow emits columns in file order even when the request or logical
+        // schema orders them differently. Keep the corresponding field IDs.
+        selected.sort_unstable();
         Ok(LoadedGroup {
             metadata: Arc::clone(&self.metadata),
             group,
-            projection,
-            fields: selected.into_iter().map(|(field, _)| field).collect(),
-            chunks: Arc::new(Chunks {
+            selected,
+            chunks: Chunks {
                 size: source.size,
                 segments,
-            }),
+            },
         })
     }
 }
@@ -307,80 +313,63 @@ impl ChunkReader for Chunks {
 pub(super) struct LoadedGroup {
     metadata: Arc<ParquetMetaData>,
     group: usize,
-    projection: Type,
-    fields: Vec<usize>,
-    chunks: Arc<Chunks>,
+    selected: Vec<(usize, usize)>,
+    chunks: Chunks,
 }
 
 impl LoadedGroup {
-    fn scan(
+    fn batches(self, offset: u64) -> Result<(Vec<usize>, ParquetRecordBatchReader), Error> {
+        let descriptor = self.metadata.file_metadata().schema_descr();
+        let mask = ProjectionMask::leaves(descriptor, self.selected.iter().map(|&(slot, _)| slot));
+        let text = self
+            .selected
+            .iter()
+            .any(|&(slot, _)| descriptor.column(slot).physical_type() == Physical::BYTE_ARRAY);
+        // Reuse only the verified footer and projected chunks. Ignore optional
+        // producer-provided Arrow overrides of the validated physical types.
+        let metadata = ArrowReaderMetadata::try_new(
+            self.metadata,
+            ArrowReaderOptions::new().with_skip_arrow_metadata(true),
+        )?;
+        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(self.chunks, metadata)
+            .with_row_groups(vec![self.group])
+            .with_projection(mask)
+            .with_offset(usize::try_from(offset).map_err(|_| Error::Invalid)?)
+            .with_batch_size(if text { 32 } else { 8192 })
+            .build()?;
+        Ok((
+            self.selected.into_iter().map(|(_, field)| field).collect(),
+            reader,
+        ))
+    }
+
+    pub(super) fn summarize(
         self,
-        offset: u64,
+        name: String,
         cancel: &CancellationToken,
-        mut visit: impl FnMut(u64, Vec<(usize, Cell)>) -> Result<bool, Error>,
-    ) -> Result<(), Error> {
-        let metadata = self.metadata.row_group(self.group);
-        let rows = metadata.num_rows() as u64;
-        if self.fields.is_empty() {
-            for row in offset..rows {
+    ) -> Result<(Option<Bounds>, index::Stats), Error> {
+        let rows = self.metadata.row_group(self.group).num_rows() as u64;
+        let mut stats = index::Stats::default();
+        if !self.selected.is_empty() {
+            let (_, reader) = self.batches(0)?;
+            for batch in reader {
                 if cancel.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
-                if !visit(row, Vec::new())? {
-                    break;
+                let batch = batch?;
+                if batch.num_columns() != 1 {
+                    return Err(Error::Invalid);
                 }
+                stats.observe(&batch)?;
             }
-            return Ok(());
-        }
-        let props = Arc::new(ReaderProperties::builder().build());
-        let reader = SerializedRowGroupReader::new(self.chunks, metadata, None, props)?;
-        let mut records: RowIter<'_> = reader.get_row_iter(Some(self.projection))?;
-        for ordinal in 0..rows {
-            if cancel.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            let row = records.next().ok_or(Error::Invalid)??;
-            if ordinal < offset {
-                continue;
-            }
-            let values = row.into_columns();
-            if values.len() != self.fields.len() {
+            if stats.rows != rows {
                 return Err(Error::Invalid);
             }
-            let cells = self
-                .fields
-                .iter()
-                .copied()
-                .zip(values.into_iter().map(|(_, value)| value))
-                .collect();
-            if !visit(ordinal, cells)? {
-                return Ok(());
-            }
         }
-        if records.next().is_some() {
-            return Err(Error::Invalid);
-        }
-        Ok(())
-    }
-
-    pub(super) fn bounds(self, cancel: &CancellationToken) -> Result<Option<Bounds>, Error> {
-        let mut bounds: Option<Bounds> = None;
-        self.scan(0, cancel, |_, cells| {
-            if let Some(value) = cells
-                .first()
-                .map(|(_, value)| signed(value))
-                .transpose()?
-                .flatten()
-            {
-                let found = Bounds {
-                    min: value,
-                    max: value,
-                };
-                bounds = Some(bounds.map_or(found, |bounds| bounds.merge(found)));
-            }
-            Ok(true)
-        })?;
-        Ok(bounds)
+        let bounds = stats
+            .indexed_integer(name, rows)?
+            .map(|(min, max)| Bounds { min, max });
+        Ok((bounds, stats))
     }
 
     pub(super) fn page(
@@ -394,51 +383,65 @@ impl LoadedGroup {
             next: None,
             bytes: 0,
         };
-        self.scan(query.offset.saturating_sub(query.base), cancel, |row, cells| {
-            if let Some((field, expected)) = query.predicate {
-                let actual = cells.iter().find(|(id, _)| *id == field)
-                    .map(|(_, value)| signed(value)).transpose()?.flatten();
-                if actual != Some(expected) {
-                    return Ok(true);
-                }
+        let expected = self.metadata.row_group(self.group).num_rows() as u64;
+        let mut row = query.offset.saturating_sub(query.base);
+        let (fields, reader) = self.batches(row)?;
+        let predicate = if let Some((field, value)) = query.predicate {
+            let Some(slot) = fields.iter().position(|&f| f == field) else {
+                return Ok(page);
+            };
+            Some((slot, value))
+        } else {
+            None
+        };
+        for batch in reader {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
             }
-            let ordinal = query.base.checked_add(row).ok_or(Error::Invalid)?;
-            if page.rows.len() == query.length {
-                page.next = Some(ordinal);
-                return Ok(false);
+            let batch = batch?;
+            if batch.num_columns() != fields.len() || row + batch.num_rows() as u64 > expected {
+                return Err(Error::Invalid);
             }
-            let mut object = serde_json::Map::new();
-            for (field, cell) in cells {
-                if !query.project.contains(&field) {
+            for i in 0..batch.num_rows() {
+                let ordinal = query.base.checked_add(row).ok_or(Error::Invalid)?;
+                row += 1;
+                if let Some((slot, expected)) = predicate
+                    && signed(batch.column(slot).as_ref(), i)? != Some(expected)
+                {
                     continue;
                 }
-                let declared = &schema.fields[field];
-                let value = match cell {
-                    Cell::Null if declared.nullable => Value::Null,
-                    other => match declared.kind {
-                        Logical::Int64 => Value::String(signed(&other)?.ok_or(Error::Invalid)?.to_string()),
-                        Logical::Utf8 if matches!(&other, Cell::Str(value) if value.len() <= 1024 * 1024) => other.to_json_value(),
-                        Logical::Boolean if matches!(other, Cell::Bool(_)) => other.to_json_value(),
-                        Logical::Float64 if matches!(other, Cell::Float(x) if x.is_finite())
-                            || matches!(other, Cell::Double(x) if x.is_finite()) => other.to_json_value(),
-                        _ => return Err(Error::Input("Parquet cell is incompatible with the dataset response")),
-                    },
-                };
-                object.insert(declared.name.clone(), value);
-            }
-            let row = rows::Row { row_idx: ordinal, row: Value::Object(object) };
-            let size = serde_json::to_vec(&row)?.len() + 1;
-            if page.bytes + size > query.bytes {
-                if page.rows.is_empty() && query.full_response {
-                    return Err(Error::Input("A projected dataset row exceeds the response limit"));
+                if page.rows.len() == query.length {
+                    page.next = Some(ordinal);
+                    return Ok(page);
                 }
-                page.next = Some(ordinal);
-                return Ok(false);
+                let mut object = serde_json::Map::new();
+                for (&field, column) in fields.iter().zip(batch.columns()) {
+                    if query.project.contains(&field) {
+                        let declared = &schema.fields[field];
+                        object.insert(declared.name.clone(), cell(column.as_ref(), i, declared)?);
+                    }
+                }
+                let record = rows::Row {
+                    row_idx: ordinal,
+                    row: Value::Object(object),
+                };
+                let size = serde_json::to_vec(&record)?.len() + 1;
+                if page.bytes + size > query.bytes {
+                    if page.rows.is_empty() && query.full_response {
+                        return Err(Error::Input(
+                            "A projected dataset row exceeds the response limit",
+                        ));
+                    }
+                    page.next = Some(ordinal);
+                    return Ok(page);
+                }
+                page.bytes += size;
+                page.rows.push(record);
             }
-            page.bytes += size;
-            page.rows.push(row);
-            Ok(true)
-        })?;
+        }
+        if row != expected {
+            return Err(Error::Invalid);
+        }
         Ok(page)
     }
 }
@@ -459,11 +462,63 @@ pub(super) struct GroupPage {
     pub(super) bytes: usize,
 }
 
-fn signed(value: &Cell) -> Result<Option<i64>, Error> {
-    match value {
-        Cell::Null => Ok(None),
-        Cell::Int(value) => Ok(Some(i64::from(*value))),
-        Cell::Long(value) => Ok(Some(*value)),
-        _ => Err(Error::Invalid),
+fn signed(column: &dyn Array, row: usize) -> Result<Option<i64>, Error> {
+    if column.is_null(row) {
+        return Ok(None);
+    }
+    if let Some(values) = column.as_any().downcast_ref::<Int64Array>() {
+        return Ok(Some(values.value(row)));
+    }
+    let values = column
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .ok_or(Error::Invalid)?;
+    Ok(Some(i64::from(values.value(row))))
+}
+
+fn cell(column: &dyn Array, row: usize, field: &inventory::Field) -> Result<Value, Error> {
+    if column.is_null(row) {
+        return field.nullable.then_some(Value::Null).ok_or(Error::Invalid);
+    }
+    let values = column.as_any();
+    match field.kind {
+        Logical::Int64 => Ok(Value::String(
+            signed(column, row)?.ok_or(Error::Invalid)?.to_string(),
+        )),
+        Logical::Boolean => Ok(Value::Bool(
+            values
+                .downcast_ref::<BooleanArray>()
+                .ok_or(Error::Invalid)?
+                .value(row),
+        )),
+        Logical::Utf8 => {
+            let text = values
+                .downcast_ref::<StringArray>()
+                .ok_or(Error::Invalid)?
+                .value(row);
+            if text.len() > 1024 * 1024 {
+                return Err(Error::Input(
+                    "A projected dataset string exceeds the response limit",
+                ));
+            }
+            Ok(Value::String(text.to_owned()))
+        }
+        Logical::Float64 => {
+            let value = if let Some(double) = values.downcast_ref::<Float64Array>() {
+                double.value(row)
+            } else {
+                f64::from(
+                    values
+                        .downcast_ref::<Float32Array>()
+                        .ok_or(Error::Invalid)?
+                        .value(row),
+                )
+            };
+            serde_json::Number::from_f64(value)
+                .map(Value::Number)
+                .ok_or(Error::Input(
+                    "Non-finite values cannot be represented in dataset JSON",
+                ))
+        }
     }
 }

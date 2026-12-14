@@ -12,16 +12,15 @@ use crate::api::datasets::sharded::store;
 use dataset_jobs::{CheckpointPage, Progress, Update};
 
 mod query;
-mod stats;
+
 pub(super) use query::page;
 pub(in crate::api::datasets) use query::sql;
-use stats::Stats;
 
 pub(super) const SMALL_BYTES: u64 = 16 << 20;
 const BLOCK_ROWS: usize = 65_536;
 const BLOCK_BYTES: u64 = 16 << 20;
 const MAX_BLOCKS: usize = 4096;
-const MAX_COLUMN_COUNT: usize = 128;
+
 const MAX_SOURCE_BYTES: u64 = 512 << 20;
 const MAX_DECODED_BYTES: i64 = 2 << 30;
 
@@ -219,7 +218,7 @@ async fn normalize(
         stats,
     };
     let artifact = store::publish_json(cache, repo, &file, PROFILE_BYTES).await?;
-    store::record(repo, identity, &artifact).await?;
+    store::record(cache, repo, identity, &artifact).await?;
     Ok((artifact, file))
 }
 
@@ -280,7 +279,7 @@ pub(super) async fn build(
         hash.update(meta.oid.as_bytes());
         hash.update(&size.to_be_bytes());
         let identity = hash.finalize();
-        let (artifact, file) = if let Some(artifact) = store::lookup(repo, identity).await? {
+        let (artifact, file) = if let Some(artifact) = store::lookup(cache, repo, identity).await? {
             let file = cache.json(repo, &artifact, PROFILE_BYTES).await?;
             (artifact, file)
         } else {
@@ -321,6 +320,9 @@ pub(super) async fn build(
         lease.checkpoint(progress, page.clone()).await?;
         root.files.push(page);
         progress = next;
+        if lease.should_yield(progress) {
+            return Ok(Update::Yield(progress));
+        }
     }
     let root = store::publish_json(cache, repo, &root, PROFILE_BYTES).await?;
     Ok(Update::PublishColumnar { progress, root })

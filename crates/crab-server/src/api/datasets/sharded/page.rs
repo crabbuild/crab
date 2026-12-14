@@ -228,9 +228,10 @@ pub(in crate::api::datasets) async fn read(
     let mut result = PageResult {
         rows: Vec::new(),
         next: None,
+        scanned: offset,
         bytes: RESPONSE_BYTES,
     };
-    read_pages(
+    let scan = read_pages(
         reader,
         &root,
         &projection,
@@ -239,7 +240,15 @@ pub(in crate::api::datasets) async fn read(
         &mut result,
         &mut budget,
     )
-    .await?;
+    .await;
+    match scan {
+        // A sparse filter may consume the scan budget before its next hit.
+        // Resume only at a proven boundary, never skip an oversized first group.
+        Err(Problem::Budget) if result.scanned > offset && result.scanned < root.rows => {
+            result.next = Some(result.scanned);
+        }
+        other => other?,
+    }
     let cursor = result
         .next
         .map(|offset| cursor_token(&server.cursor_key, digest, offset))
@@ -270,6 +279,7 @@ fn check_pages(root: &Root) -> Result<(), Error> {
 struct PageResult {
     rows: Vec<rows::Row>,
     next: Option<u64>,
+    scanned: u64,
     bytes: usize,
 }
 
@@ -285,6 +295,7 @@ async fn read_pages(
     let cache = &reader.server.dataset_indexes.sharded;
     let first_page = root.pages.partition_point(|page| page.end <= offset);
     for page in &root.pages[first_page..] {
+        result.scanned = offset.max(page.start);
         if !projection.accepts(page.bounds) {
             continue;
         }
@@ -307,6 +318,7 @@ async fn read_pages(
         drop(index_timing);
         let first_shard = shards.partition_point(|shard| shard.end <= offset);
         for shard in &shards[first_shard..] {
+            result.scanned = offset.max(shard.start);
             if !projection.accepts(shard.bounds) {
                 continue;
             }
@@ -382,6 +394,7 @@ async fn load_shard(
             return Err(Error::Invalid.into());
         }
         end = group.end;
+        result.scanned = offset.max(base);
         if !projection.accepts(group.bounds) {
             continue;
         }

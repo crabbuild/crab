@@ -418,7 +418,13 @@ function RowsTable({
   );
 }
 
-function ServerCounts({ repo, rev, config, split }: Address) {
+function ServerCounts({
+  repo,
+  rev,
+  config,
+  split,
+  sharded,
+}: Address & { sharded?: boolean }) {
   const [query, setQuery] = useState("");
   const state = useRequest<{
     commit: string;
@@ -438,8 +444,9 @@ function ServerCounts({ repo, rev, config, split }: Address) {
         Server SQL · Whole-split counts
       </summary>
       <p className="mt-2 text-xs text-muted-foreground">
-        Count all rows or group by one integer column with values from 0 to 511.
-        For other queries, open the browser SQL workbench.
+        {sharded
+          ? "Count all rows. Group by the indexed integer field if its values are between 0 and 511."
+          : "Count all rows or group by one integer column with values from 0 to 511. For other queries, open the browser SQL workbench."}
       </p>
       <form
         className="mt-2 flex gap-2"
@@ -729,8 +736,14 @@ function RowBrowser({
           )}
         </div>
       </header>
-      {index.columnar && (
-        <ServerCounts repo={repo} rev={rev} config={config} split={split} />
+      {(index.columnar || index.sharded) && (
+        <ServerCounts
+          sharded={index.sharded}
+          repo={repo}
+          rev={rev}
+          config={config}
+          split={split}
+        />
       )}
       {searchError && (
         <p
@@ -846,33 +859,38 @@ function RowBrowser({
               ` · First ${MAX_COLUMNS} columns shown.`}
           </p>
           <nav aria-label="Dataset row pages" className="flex flex-wrap gap-2">
-            {selection.action === "rows" && index.columnar && (
-              <form
-                className="flex items-center gap-1"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  const row = Number(
-                    new FormData(event.currentTarget).get("row"),
-                  );
-                  if (Number.isSafeInteger(row) && row > 0 && row <= index.rows)
-                    setOffsets([{ offset: String(row - 1) }]);
-                }}
-              >
-                <Input
-                  aria-label="Row number"
-                  name="row"
-                  type="number"
-                  min={1}
-                  max={index.rows}
-                  required
-                  placeholder="Row"
-                  className="h-8 w-32"
-                />
-                <Button size="sm" variant="outline" type="submit">
-                  Go to row
-                </Button>
-              </form>
-            )}
+            {selection.action === "rows" &&
+              (index.columnar || index.sharded) && (
+                <form
+                  className="flex items-center gap-1"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    const row = Number(
+                      new FormData(event.currentTarget).get("row"),
+                    );
+                    if (
+                      Number.isSafeInteger(row) &&
+                      row > 0 &&
+                      row <= index.rows
+                    )
+                      setOffsets([{ offset: String(row - 1) }]);
+                  }}
+                >
+                  <Input
+                    aria-label="Row number"
+                    name="row"
+                    type="number"
+                    min={1}
+                    max={index.rows}
+                    required
+                    placeholder="Row"
+                    className="h-8 w-32"
+                  />
+                  <Button size="sm" variant="outline" type="submit">
+                    Go to row
+                  </Button>
+                </form>
+              )}
             <Button
               variant="outline"
               size="sm"

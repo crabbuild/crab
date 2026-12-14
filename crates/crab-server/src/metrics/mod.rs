@@ -15,6 +15,8 @@ use metrics::{Counter, Gauge, Histogram, Key, KeyName, Label, Level, Metadata, R
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 
 mod billing;
+mod datasets;
+pub(crate) use datasets::DatasetMetrics;
 mod git;
 mod webhooks;
 
@@ -70,6 +72,7 @@ struct MetricsInner {
     git: git::GitReadMetrics,
     webhooks: webhooks::WebhookMetrics,
     billing: BillingMetrics,
+    datasets: DatasetMetrics,
     methods: [MethodMetrics; METHOD_COUNT],
     admission: [AdmissionMetrics; ADMISSION_COUNT],
     repositories: Gauge,
@@ -130,6 +133,7 @@ impl Metrics {
                 git: git::GitReadMetrics::new(&recorder),
                 webhooks: webhooks::WebhookMetrics::new(&recorder),
                 billing: BillingMetrics::new(&recorder),
+                datasets: DatasetMetrics::new(&recorder),
                 methods,
                 admission,
                 repositories: recorder.register_gauge(
@@ -229,6 +233,10 @@ impl Metrics {
                 }),
             }),
         })
+    }
+
+    pub(crate) fn datasets(&self) -> &DatasetMetrics {
+        &self.inner.datasets
     }
 
     pub(crate) fn billing(&self) -> &BillingMetrics {
