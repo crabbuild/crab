@@ -15,7 +15,7 @@ fn unalias(expr: &Expr) -> &Expr {
     }
 }
 
-pub(super) fn eligible(plan: &LogicalPlan) -> bool {
+pub(super) fn eligible(plan: &LogicalPlan, join: bool) -> bool {
     // Check the original plan. A HAVING, LIMIT or expression above the
     // aggregate can change meaning when evaluated independently per split.
     let LogicalPlan::Projection(project) = plan else {
@@ -28,7 +28,11 @@ pub(super) fn eligible(plan: &LogicalPlan) -> bool {
         LogicalPlan::Filter(filter) => filter.input.as_ref(),
         input => input,
     };
-    matches!(source, LogicalPlan::TableScan(scan) if scan.fetch.is_none())
+    (if join {
+        matches!(source, LogicalPlan::Join(_))
+    } else {
+        matches!(source, LogicalPlan::TableScan(scan) if scan.fetch.is_none())
+    })
         && agg.group_expr.is_empty()
         && !agg.aggr_expr.is_empty()
         && project.expr.iter().all(|e| matches!(unalias(e), Expr::Column(_)))

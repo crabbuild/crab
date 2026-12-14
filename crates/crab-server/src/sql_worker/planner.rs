@@ -61,7 +61,7 @@ pub(super) fn plans(
             && let (Some(i), Some(j)) = (index(a.table()), index(b.table()))
             && i != j
         {
-            // Restrict the probe only for direct, same-type integer keys.
+            // Only direct, same-type keys can be exchanged between inputs.
             // Aggregate or transformed keys do not describe source rows.
             let direct = |node: &LogicalPlan| {
                 matches!(node, LogicalPlan::TableScan(_))
@@ -72,7 +72,7 @@ pub(super) fn plans(
                 && let Ok(l) = join.left.schema().field_from_column(left)
                 && let Ok(r) = join.right.schema().field_from_column(right)
                 && l.data_type() == r.data_type()
-                && matches!(l.data_type(),DataType::Int32 | DataType::Int64)
+                && matches!(l.data_type(),DataType::Int32 | DataType::Int64 | DataType::Utf8)
             {
                 plans[i].join_key = Some(left.name.clone());
                 plans[j].join_key = Some(right.name.clone());

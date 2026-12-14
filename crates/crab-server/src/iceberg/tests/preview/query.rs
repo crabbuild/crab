@@ -624,7 +624,38 @@ async fn map_barrier_routes_inline_and_chunked_buckets_under_the_winning_lease()
         assert_eq!(parts[1].bytes, MAX_PART * 2);
     }
     assert!(read(Select::Task(4)).await.is_none());
-    apply(Action::Release).await.unwrap();
+    apply(Action::Defer).await.unwrap();
     assert!(read(Select::Task(3)).await.is_none());
+    let next = Attempt {
+        lease: Uuid::now_v7(),
+        ..owner
+    };
+    assert!(matches!(
+        change(&h.server, &repo, next, Action::Resume)
+            .await
+            .unwrap(),
+        crate::cells::repository::iceberg_query::Outcome::Resumed(_)
+    ));
+    assert!(apply(Action::Release).await.is_err());
+    let resumed = app::query_output(
+        cell.client
+            .query::<Inspect>(&cell.target, None, (next, Select::Task(3)))
+            .await,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(resumed.parts[1].as_ref().unwrap().data, large[1]);
+    change(&h.server, &repo, next, Action::Release)
+        .await
+        .unwrap();
+    assert!(
+        app::query_output(
+            cell.client
+                .query::<Inspect>(&cell.target, None, (next, Select::Task(3)))
+                .await
+        )
+        .unwrap()
+        .is_none()
+    );
     h.close().await;
 }

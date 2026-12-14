@@ -144,7 +144,14 @@ pub(super) fn table(
     let join_key = plan
         .and_then(|p| p.join_key.as_ref())
         .map(|name| schema.index_of(name))
-        .transpose()?;
+        .transpose()?
+        // String keys support exchange, but the range protocol is integer-only.
+        .filter(|&i| {
+            matches!(
+                schema.field(i).data_type(),
+                DataType::Int32 | DataType::Int64
+            )
+        });
     let partition = Partition {
         join_key,
         bounds,

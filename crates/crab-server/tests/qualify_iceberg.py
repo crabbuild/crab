@@ -236,7 +236,9 @@ def native_fleet(spark):
         spark.sql(f"""CREATE TABLE crab.qualification.{name} USING iceberg
             PARTITIONED BY (dept) TBLPROPERTIES ('format-version'='3',
             'write.delete.mode'='merge-on-read') AS SELECT /*+ COALESCE(1) */
-            id, CAST(id % 6 AS INT) AS dept FROM range({length})""")
+            id, CAST(id % 6 AS INT) AS dept,
+            CASE WHEN id % 7 = 0 THEN NULL ELSE concat('dépt-', CAST(id % 5 AS STRING)) END AS label
+            FROM range({length})""")
     spark.sql("DELETE FROM crab.qualification.fleet_events WHERE id < 12")
     # Spread each grouping key across files independently of the reducer
     # key. Three balanced mappers each exceed the old 256 KiB output cap.
@@ -244,6 +246,10 @@ def native_fleet(spark):
         PARTITIONED BY (shard) TBLPROPERTIES ('format-version'='3') AS
         SELECT /*+ COALESCE(1) */ id, CAST(id % 97 AS INT) AS dept,
         CAST(id DIV 18000 AS INT) AS shard FROM range(108000)""")
+    spark.sql("""CREATE TABLE crab.qualification.fleet_wide USING iceberg
+        PARTITIONED BY (shard) TBLPROPERTIES ('format-version'='3') AS
+        SELECT /*+ COALESCE(1) */ id, CAST(id % 97 AS INT) AS dept,
+        CAST(id DIV 36000 AS INT) AS shard FROM range(216000)""")
     tables = catalog("dev")
     table = tables.load_table("qualification.fleet_events")
     repo = uuid.UUID(urlsplit(table.location()).netloc.split("--")[0])
@@ -294,6 +300,11 @@ def native_fleet(spark):
             if index == len(cases):
                 assert scan["exchange_bytes"] > 3 * 256 * 1024, scan
                 print("Native fleet large Spark matched, exchange bytes", scan["exchange_bytes"], flush=True)
+            if index == len(cases) + 1:
+                # Raw IPC exceeds all nine checkpoint buckets combined.
+                assert scan["exchange_bytes"] > 9 * 256 * 1024 >= scan["checkpoint_bytes"] > 0, scan
+                print("Native fleet wide Spark matched, exchange bytes", scan["exchange_bytes"],
+                      "checkpoint bytes", scan["checkpoint_bytes"], flush=True)
         return (time.monotonic() - start) * 1000
 
     large = dict(sources[0], table="fleet_large")
@@ -302,6 +313,24 @@ def native_fleet(spark):
     workloads.append((dict(sql=cases[1], inputs=[large], rev="dev"),
                       [row.asDict() for row in expected.collect()]))
     assert sample((len(cases), str(new_request_id()))) is not None
+    wide = dict(sources[0], table="fleet_wide")
+    expected = spark.sql("""SELECT dept AS k, count(*) AS n, sum(id) AS total
+        FROM crab.qualification.fleet_wide GROUP BY dept ORDER BY dept""")
+    workloads.append((dict(sql=cases[1], inputs=[wide], rev="dev"),
+                      [row.asDict() for row in expected.collect()]))
+    assert sample((len(cases) + 1, str(new_request_id()))) is not None
+
+    for sql in [
+        "SELECT count(*) AS n, sum(a.id) AS total FROM a JOIN b ON a.dept=b.dept",
+        "SELECT a.label AS k, count(*) AS n FROM a JOIN b ON a.label=b.label GROUP BY a.label",
+    ]:
+        reference = sql.replace("FROM a", "FROM crab.qualification.fleet_events a")
+        reference = reference.replace("JOIN b", "JOIN crab.qualification.fleet_lookup b")
+        expected = [row.asDict() for row in spark.sql(reference).collect()]
+        expected.sort(key=lambda row: row.get("k", 0))
+        workloads.append((dict(sql=sql, inputs=sources, rev="dev"), expected))
+        assert sample((len(workloads) - 1, str(new_request_id()))) is not None
+        print("Native fleet join Spark matched", sql, flush=True)
 
     for index in range(len(cases)):
         job = (index, str(new_request_id()))

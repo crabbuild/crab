@@ -1,5 +1,7 @@
 //! Private placement RPCs carry only a repository, lease and ordinal. The
 //! Repository Cell is the authority for both the task and its completion.
+mod placement;
+
 use super::{
     Catalog, CatalogError, Failure,
     dependencies::scan::Metrics,
@@ -129,6 +131,12 @@ struct Task {
     slot: usize,
 }
 
+pub(super) fn has_capacity(server: &Server) -> bool {
+    // Foreground coordinators can use an existing Cell client without
+    // hosting new Cells. Peer and recovery admission also require a live host.
+    !server.cancellation.is_cancelled() && server.iceberg_task_bytes() >= MAX_PART * 4
+}
+
 async fn inspect(
     server: &Server,
     repo: &Repository,
@@ -154,21 +162,33 @@ async fn checkpoint(
     task: Task,
     job: &Job,
     mut bytes: &[u8],
-    metrics: &[Metrics],
+    mut metrics: Vec<Metrics>,
 ) -> Result<(), CatalogError> {
     let mut buckets = Vec::new();
     if job.exchange.is_some() && task.slot < job.partitions {
+        let mut raw = 0;
         for _ in 0..job.partitions {
             let length = u32::from_le_bytes(*bytes.first_chunk().ok_or_else(busy)?) as usize;
             bytes = &bytes[4..];
-            if length > MAX_PART || length > bytes.len() {
+            if length > MAX_PART {
+                return Err(CatalogError::BadRequest(
+                    "Shuffle exceeds the checkpoint budget".into(),
+                ));
+            }
+            let block = bytes.get(..length).ok_or_else(busy)?;
+            let size = u32::from_le_bytes(*block.first_chunk().ok_or_else(busy)?) as usize;
+            if size == 0 || size > BUCKET_BYTES || length <= 4 || length - 4 > size {
                 return Err(busy());
             }
-            buckets.push(STANDARD.encode(&bytes[..length]));
+            raw += size;
+            buckets.push(STANDARD.encode(block));
             bytes = &bytes[length..];
         }
         if !bytes.is_empty() {
             return Err(busy());
+        }
+        for metric in &mut metrics {
+            metric.exchange_bytes = raw;
         }
     } else {
         if bytes.len() > MAX_PART {
@@ -178,7 +198,7 @@ async fn checkpoint(
         }
         buckets.push(STANDARD.encode(bytes));
     }
-    let metrics = serde_json::to_string(metrics).map_err(|_| busy())?;
+    let metrics = serde_json::to_string(&metrics).map_err(|_| busy())?;
     query::authorize(catalog).await?;
     query::change(
         &catalog.server,
@@ -203,9 +223,7 @@ async fn scan(
     if prepared.fingerprint()? != job.fingerprint || task.slot >= job.partitions {
         return Err(busy());
     }
-    for input in &mut prepared.inputs {
-        input.scan.partition(task.slot, job.partitions);
-    }
+    placement::Workload::new(&prepared).assign(&mut prepared, task.slot, job.partitions);
     // Hold the reservation through worker exit. Only the server chooses
     // the scratch root, and the worker opens anonymous files beneath it.
     let scratch;
@@ -246,13 +264,16 @@ async fn run_scan(
     task: Task,
 ) -> Result<(), CatalogError> {
     let (metrics, bytes) = scan(catalog, prepared, job, task).await?;
-    checkpoint(catalog, task, job, &bytes, &metrics).await
+    checkpoint(catalog, task, job, &bytes, metrics).await
 }
 
 async fn run_remote(server: Arc<Server>, task: Task) -> Result<(), CatalogError> {
     let _bulk = read_admission::acquire_bulk(&server).map_err(|_| busy())?;
     let repo = server.repositories.by_id(task.repo).ok_or_else(busy)?;
     let Stage { job, parts } = inspect(&server, &repo, task.lease, Select::Task(task.slot)).await?;
+    if task.slot.is_multiple_of(job.partitions) {
+        return Err(busy());
+    }
     let (catalog, request) = query::persisted(&server, &repo, &job).await?;
     let reader = Pinned::open(&catalog).await?;
     let execute = async {
@@ -274,7 +295,7 @@ async fn run_remote(server: Arc<Server>, task: Task) -> Result<(), CatalogError>
             partitions: job.partitions,
             bucket: task.slot - job.partitions,
         };
-        let bytes = plan.worker.combine(op, &maps).await?;
+        let bytes = plan.worker.combine(op, None, &maps).await?;
         Ok::<_, Failure>((Vec::new(), bytes))
     };
     let result = tokio::select! {
@@ -284,7 +305,7 @@ async fn run_remote(server: Arc<Server>, task: Task) -> Result<(), CatalogError>
     // The coordinator may consume an unacknowledged slot. Finish the
     // peer's retained read and check its pin before making the slot visible.
     let (metrics, bytes) = reader.finish(result).await?;
-    checkpoint(&catalog, task, &job, &bytes, &metrics).await
+    checkpoint(&catalog, task, &job, &bytes, metrics).await
 }
 
 async fn dispatch(fleet: &Fleet, peer: &NodeView, task: Task) -> bool {
@@ -315,7 +336,7 @@ async fn receive(
     };
     if server.billing.is_some()
         || !server.accepts_new_cells()
-        || server.iceberg_task_bytes() < MAX_PART * 4
+        || !has_capacity(&server)
         || request.headers().get(TARGET).and_then(|v| v.to_str().ok())
             != Some(&fleet.node.generation)
     {
@@ -364,25 +385,26 @@ pub(super) async fn execute(
     prepared: Prepared,
 ) -> Result<Output, Failure> {
     let server = &catalog.server;
+    let recovering = resume.is_some();
     let Some(fleet) = &server.iceberg.fleet else {
+        if recovering {
+            return Err(busy().into());
+        }
         return local(catalog, prepared).await;
     };
+    if !server.accepts_query_work() || server.cancellation.is_cancelled() {
+        return Err(busy().into());
+    }
     let exchange = prepared.plan.plans.iter().all(|p| p.exchange.is_some());
-    let files = prepared
-        .inputs
-        .iter()
-        .map(|i| i.scan.files())
-        .max()
-        .unwrap_or(0);
-    if resume.is_none()
-        && (files < 2
-            || server.iceberg_task_bytes() < MAX_PART * 4
+    let work = placement::Workload::new(&prepared);
+    if !recovering
+        && (work.files() < 2
+            || !has_capacity(server)
             || !(exchange || matches!(prepared.plan.plans.as_slice(),[p] if p.additive)))
     {
         return local(catalog, prepared).await;
     }
-    let recovering = resume.is_some();
-    if recovering && server.iceberg_task_bytes() < MAX_PART * 4 {
+    if !has_capacity(server) {
         return Err(busy().into());
     }
     let peers = fleet.peers().await;
@@ -392,8 +414,11 @@ pub(super) async fn execute(
         }
         job
     } else {
+        let Some(partitions) = work.width(peers.len() + 1) else {
+            return local(catalog, prepared).await;
+        };
         let json = serde_json::to_string(request).map_err(|_| busy())?;
-        if peers.is_empty() || json.len() > 24 * 1024 {
+        if json.len() > 24 * 1024 {
             return local(catalog, prepared).await;
         }
         let job = Job {
@@ -403,7 +428,7 @@ pub(super) async fn execute(
             ownership: catalog.repository.ownership_epoch,
             placement: catalog.repository.identity.placement_generation(),
             fingerprint: prepared.fingerprint()?,
-            partitions: files.min(peers.len() + 1),
+            partitions,
             exchange: exchange.then(|| prepared.plan.fingerprint()).transpose()?,
         };
         query::change(
@@ -463,6 +488,7 @@ impl Assignment<'_, '_> {
         let schemas = prepared.plan.schemas.clone();
         let mut initial = Some(prepared);
         let mut results = Vec::new();
+        let mut terminal = None;
         for stage in 0..=usize::from(self.job.exchange.is_some()) {
             let prior = if recovering {
                 self.parts(Select::Stage(stage)).await?
@@ -477,36 +503,63 @@ impl Assignment<'_, '_> {
                 lease: self.lease,
                 slot: stage * partitions + i,
             };
-            let peers = join_all(self.peers.iter().take(partitions - 1).enumerate().map(
-                |(i, p)| {
-                    let skip = reused[i + 1];
-                    async move { !skip && dispatch(self.fleet, p, task(i + 1)).await }
-                },
-            ));
+            if !has_capacity(&self.catalog.server) {
+                return Err(busy().into());
+            }
+            // Compact the pending list before assigning peers. A recovered slot
+            // must not strand a healthy peer while another slot is outstanding.
+            let pending: Vec<_> = (1..partitions).filter(|&i| !reused[i]).collect();
+            let peers = join_all(
+                pending
+                    .iter()
+                    .zip(self.peers)
+                    .map(|(&i, peer)| dispatch(self.fleet, peer, task(i))),
+            );
             let owner = async {
-                if !reused[0] {
-                    if let Some(plan) = initial.take() {
-                        run_scan(self.catalog, plan, self.job, task(0)).await?;
-                    } else {
-                        self.reduce(task(0), &statement, &schemas, &results).await?;
-                    }
-                } else {
+                if reused[0] {
                     drop(initial.take());
+                    return Ok(None);
                 }
-                Ok::<_, CatalogError>(())
+                let (values, bytes) = if let Some(plan) = initial.take() {
+                    scan(self.catalog, plan, self.job, task(0)).await?
+                } else {
+                    let bytes = self.reduce(task(0), &statement, &schemas, &results).await?;
+                    (Vec::new(), bytes)
+                };
+                // Only the coordinator runs slot zero. Its terminal output has
+                // no downstream reader except its own merge. If it dies before
+                // release, recovery recomputes that slot and seals all outputs.
+                if !recovering && (stage == 1 || self.job.exchange.is_none()) {
+                    if bytes.len() > MAX_PART {
+                        return Err(CatalogError::BadRequest(
+                            "Query exceeds the distributed partition budget".into(),
+                        ));
+                    }
+                    query::authorize(self.catalog).await?;
+                    return Ok(Some((values, bytes)));
+                }
+                checkpoint(self.catalog, task(0), self.job, &bytes, values).await?;
+                Ok::<_, CatalogError>(None)
             };
             let (owner, replies) = tokio::join!(owner, peers);
-            owner?;
+            let local = owner?;
+            let mut remote = vec![false; partitions];
+            for (slot, ack) in pending.into_iter().zip(replies) {
+                remote[slot] = ack;
+            }
             // An RPC acknowledgement is only a hint. Always use the committed
-            // slot, including when a worker vanished just after committing it.
+            // peer slot, including when a worker vanished after committing it.
             let mut slots = if reused.iter().all(|done| *done) {
                 prior
             } else {
                 self.parts(Select::Stage(stage)).await?
             };
             let mut missed = false;
-            for (i, slot) in slots.iter().enumerate() {
+            for (i, slot) in slots.iter().enumerate().skip(usize::from(local.is_some())) {
                 if slot.is_none() {
+                    if !has_capacity(&self.catalog.server) {
+                        return Err(busy().into());
+                    }
                     missed = true;
                     if stage == 0 {
                         let plan = Prepared::open(self.catalog, self.reader, self.request).await?;
@@ -514,45 +567,61 @@ impl Assignment<'_, '_> {
                     } else {
                         let retry = task(i);
                         let maps = complete(self.parts(Select::Task(retry.slot)).await?)?;
-                        self.reduce(retry, &statement, &schemas, &maps).await?;
+                        let bytes = self.reduce(retry, &statement, &schemas, &maps).await?;
+                        checkpoint(self.catalog, retry, self.job, &bytes, Vec::new()).await?;
                     }
                 }
             }
             if missed {
                 slots = self.parts(Select::Stage(stage)).await?;
             }
+            if let Some((values, bytes)) = local {
+                if slots.remove(0).is_some() {
+                    return Err(busy().into());
+                }
+                for (total, value) in metrics.iter_mut().zip(values) {
+                    total.include(value, false, false, false, 0);
+                }
+                terminal = Some(bytes);
+            }
             results = complete(slots)?;
             if stage == 1 {
                 for total in &mut metrics {
-                    total.remote_reducers = replies.iter().filter(|reply| **reply).count();
+                    total.remote_reducers = remote.iter().filter(|reply| **reply).count();
                 }
             } else {
-                for (i, part) in results.iter().enumerate() {
+                for (index, part) in results.iter().enumerate() {
+                    let i = index + usize::from(terminal.is_some());
                     let values: Vec<Metrics> =
                         serde_json::from_str(&part.metrics).map_err(|_| busy())?;
                     if values.len() != metrics.len() {
                         return Err(busy().into());
                     }
-                    let remote = i > 0 && replies.get(i - 1) == Some(&true);
                     for (total, value) in metrics.iter_mut().zip(values) {
                         total.include(
                             value,
-                            remote,
-                            i > 0 && !remote && !reused[i],
+                            remote[i],
+                            i > 0 && !remote[i] && !reused[i],
                             reused[i],
                             part.bytes,
-                            self.job.exchange.is_some(),
                         );
                     }
                 }
             }
+        }
+        if !has_capacity(&self.catalog.server) {
+            return Err(busy().into());
         }
         let mut worker = Worker::spawn(None)?;
         worker.prepare(&statement, &schemas).await?;
         Ok((
             metrics,
             worker
-                .combine(Operation::Merge { partitions }, &results)
+                .combine(
+                    Operation::Merge { partitions },
+                    terminal.as_deref(),
+                    &results,
+                )
                 .await?,
         ))
     }
@@ -563,125 +632,18 @@ impl Assignment<'_, '_> {
         statement: &[u8],
         schemas: &[Vec<u8>],
         maps: &[Part],
-    ) -> Result<(), CatalogError> {
+    ) -> Result<Vec<u8>, CatalogError> {
         let bucket = task.slot - self.job.partitions;
         let mut worker = Worker::spawn(None)?;
         worker.prepare(statement, schemas).await?;
         let partitions = self.job.partitions;
-        let bytes = worker
-            .combine(Operation::Reduce { partitions, bucket }, maps)
-            .await?;
-        checkpoint(self.catalog, task, self.job, &bytes, &[]).await
+        worker
+            .combine(Operation::Reduce { partitions, bucket }, None, maps)
+            .await
     }
-}
-
-#[cfg(all(test, unix))]
-pub(super) async fn interrupt_after_one_partition(
-    server: &Arc<Server>,
-    repo: Uuid,
-    request: serde_json::Value,
-) {
-    let repo = server.repositories.by_id(repo).unwrap();
-    let actor = crate::auth::Identity {
-        issuer: server.auth.as_ref().unwrap().issuer().to_owned(),
-        subject: "alice-id".into(),
-        name: "Alice".into(),
-    };
-    let lease = Attempt {
-        request: serde_json::from_value(request["request_id"].clone()).unwrap(),
-        lease: Uuid::now_v7(),
-    };
-    let request: query::Request = serde_json::from_value(request).unwrap();
-    let digest = blake3::hash(
-        &super::tree::canonical(&(
-            repo.ownership_epoch,
-            repo.identity.placement_generation(),
-            &actor.issuer,
-            &actor.subject,
-            &request,
-        ))
-        .unwrap(),
-    )
-    .to_hex()
-    .to_string();
-    let catalog = Catalog {
-        server: server.clone(),
-        repository: repo.clone(),
-        principal: crate::auth::Principal::table_maintenance(repo.id, actor.clone()),
-        reference: "refs/heads/dev".into(),
-    };
-    let reader = Pinned::open(&catalog).await.unwrap();
-    let commit = reader.commit();
-    query::change(
-        server,
-        &repo,
-        lease,
-        Action::Claim {
-            digest,
-            commit: Some(commit.clone()),
-        },
-    )
-    .await
-    .unwrap();
-    let prepared = Prepared::open(&catalog, &reader, &request)
-        .await
-        .ok()
-        .unwrap();
-    let job = Job {
-        actor,
-        request: serde_json::to_string(&request).unwrap(),
-        commit,
-        ownership: repo.ownership_epoch,
-        placement: repo.identity.placement_generation(),
-        fingerprint: prepared.fingerprint().unwrap(),
-        partitions: 3,
-        exchange: None,
-    };
-    query::change(server, &repo, lease, Action::Start(job.clone()))
-        .await
-        .unwrap();
-    run_scan(
-        &catalog,
-        prepared,
-        &job,
-        Task {
-            repo: repo.id,
-            lease,
-            slot: 0,
-        },
-    )
-    .await
-    .unwrap();
-    reader.finish(Ok(())).await.unwrap();
-    // No release. The next host must take over using the Cell's clock.
 }
 
 #[cfg(test)]
-#[tokio::test]
-async fn overlapping_schedulers_share_only_the_current_observation() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    #[derive(Default)]
-    struct Counter(AtomicUsize);
-    #[async_trait::async_trait]
-    impl Inventory for Counter {
-        async fn peers(&self, _: &str) -> Vec<NodeView> {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            tokio::task::yield_now().await;
-            Vec::new()
-        }
-    }
-    let counter = Arc::new(Counter::default());
-    let fleet = Fleet::new(
-        counter.clone(),
-        OwnerNode {
-            name: "owner".into(),
-            advertise: String::new(),
-            generation: "one".into(),
-        },
-        reqwest::Client::new(),
-    );
-    tokio::join!(fleet.peers(), fleet.peers(), fleet.peers());
-    assert_eq!(counter.0.load(Ordering::Relaxed), 1);
-    fleet.peers().await;
-    assert_eq!(counter.0.load(Ordering::Relaxed), 2);
-}
+mod tests;
+#[cfg(all(test, unix))]
+pub(super) use tests::interrupt_after_one_partition;
