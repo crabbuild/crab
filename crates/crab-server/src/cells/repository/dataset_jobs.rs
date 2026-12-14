@@ -29,7 +29,7 @@ impl Scope {
         Ok(format!("{}/jobs/{id}", self.namespace()))
     }
 
-    fn validate(self, context: &Transaction<'_>) -> Result<()> {
+    pub(super) fn validate(self, context: &Transaction<'_>) -> Result<()> {
         let identity = context.query(
             "SELECT repository_uuid FROM repository_identity WHERE singleton=1",
             &[],
@@ -223,8 +223,43 @@ enum State {
     Cancelled,
 }
 
+pub(crate) const ASSIST_MS: u64 = 20_000;
+pub(crate) const MAX_HELPERS: usize = 2;
+pub(crate) const OFFER_BYTES: usize = 32 << 10;
+
+#[derive(Deserialize, Serialize)]
+enum Assignment {
+    Offered(Vec<String>),
+    Running {
+        worker: Uuid,
+        count: usize,
+        expires: i64,
+    },
+    Finished {
+        worker: Uuid,
+        artifacts: Vec<Artifact>,
+    },
+    Local,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Offer {
+    pub attempt: u32,
+    pub ordinal: u32,
+    pub batches: Vec<(usize, Vec<String>)>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Work {
+    pub target: Target,
+    pub offer: Option<Offer>,
+    pub query: Option<Uuid>,
+}
+
 #[derive(Deserialize, Serialize)]
 struct Job {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    assignments: Vec<Assignment>,
     target: Target,
     attempt: u32,
     #[serde(default)]
@@ -294,6 +329,17 @@ impl Job {
     }
 
     fn due_key(&self, time: i64) -> Result<String> {
+        // Surface an unclaimed batch through the same bounded dispatcher
+        // lookup. Claim still checks the real coordinator lease deadline.
+        let time = if self
+            .assignments
+            .iter()
+            .any(|a| matches!(a, Assignment::Offered(_)))
+        {
+            0
+        } else {
+            time
+        };
         let key = self.target.key()?;
         let id = job_id(&key)?;
         Ok(format!(
@@ -302,12 +348,26 @@ impl Job {
         ))
     }
 
+    fn assign(
+        &mut self,
+        context: &Transaction<'_>,
+        key: &str,
+        change: impl FnOnce(&mut Vec<Assignment>),
+    ) -> Result<()> {
+        let due = self.due().ok_or(Error::Invalid("Missing lease"))?;
+        context.delete_document(&self.due_key(due)?)?;
+        change(&mut self.assignments);
+        context.put_document(&self.due_key(due)?, &key)?;
+        context.put_document(key, self)
+    }
+
     fn save(&mut self, context: &Transaction<'_>, key: &str, state: State) -> Result<()> {
         if let Some(time) = self.due() {
             context.delete_document(&self.due_key(time)?)?;
         }
         if !matches!(state, State::Leased(_)) {
             self.ticket = None;
+            self.assignments.clear();
         }
         self.state = state;
         if let Some(time) = self.due() {
@@ -355,6 +415,7 @@ fn new_job(target: Target) -> Job {
         attempt: 0,
         retry_floor: 0,
         claimed_pages: 0,
+        assignments: Vec::new(),
         state: State::Cancelled,
         progress: None,
         ticket: None,
@@ -543,14 +604,14 @@ impl Read for Due {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 501;
     type Input = Scope;
-    type Output = Option<Target>;
+    type Output = Option<Work>;
 
     fn execute(context: &mut Transaction<'_>, scope: Scope) -> Result<Self::Output> {
         scope.validate(context)?;
         let prefix = format!("{}/due/", scope.namespace());
         let Some((due_key, key)) = context.documents_after::<String>(&prefix, None, 1)?.pop()
         else {
-            return Ok(None);
+            return super::dataset_sql::pending(context, scope);
         };
         let job = context
             .document::<Job>(&key)?
@@ -561,7 +622,32 @@ impl Read for Due {
         if due_key != job.due_key(due)? || key != job.target.key()? {
             return Err(Error::Invalid("Invalid dataset due-work index"));
         }
-        Ok((due <= context.now_ms()).then_some(job.target))
+        let offer = if due <= context.now_ms() {
+            None
+        } else {
+            let batches: Vec<_> = job
+                .assignments
+                .into_iter()
+                .enumerate()
+                .filter_map(|(slot, assignment)| match assignment {
+                    Assignment::Offered(paths) => Some((slot, paths)),
+                    _ => None,
+                })
+                .collect();
+            if batches.is_empty() {
+                return super::dataset_sql::pending(context, scope);
+            }
+            Some(Offer {
+                attempt: job.attempt,
+                ordinal: job.progress.map_or(0, |p| p.pages),
+                batches,
+            })
+        };
+        Ok(Some(Work {
+            target: job.target,
+            offer,
+            query: None,
+        }))
     }
 }
 
@@ -618,6 +704,12 @@ impl Mutation for Claim {
             context.put_document(&ticket_fence(&key, ticket.organization), &ticket.generation)?;
         }
         job.claimed_pages = job.progress.map_or(0, |p| p.pages);
+        if !job.assignments.is_empty() {
+            context.delete_document(
+                &job.due_key(job.due().ok_or(Error::Invalid("Missing lease"))?)?,
+            )?;
+            job.assignments.clear();
+        }
         job.ticket = ticket;
         job.save(context, &key, State::Leased(expiry))?;
         Ok(MutationResult::Success(Some(Claimed {
@@ -733,6 +825,23 @@ impl Read for Checkpoints {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Update {
+    Offer {
+        ordinal: u32,
+        batches: Vec<Vec<String>>,
+    },
+    Take {
+        slot: usize,
+        ordinal: u32,
+        worker: Uuid,
+    },
+    Withdraw {
+        ordinal: u32,
+    },
+    Finish {
+        ordinal: u32,
+        worker: Uuid,
+        artifacts: Vec<Artifact>,
+    },
     Renew,
     Yield(Progress),
     Retry,
@@ -760,6 +869,45 @@ pub(crate) struct LeaseUpdate {
     pub update: Update,
 }
 
+pub(crate) struct Assistance;
+
+#[derive(Deserialize, Serialize)]
+pub(crate) enum Batch {
+    Running,
+    Ready(Vec<Vec<Artifact>>),
+}
+
+impl Read for Assistance {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 504;
+    type Input = CheckpointQuery;
+    type Output = Option<Batch>;
+
+    fn execute(context: &mut Transaction<'_>, query: CheckpointQuery) -> Result<Self::Output> {
+        query.target.scope.validate(context)?;
+        let Some(job) = context.document::<Job>(&query.target.key()?)? else {
+            return Ok(None);
+        };
+        if !job.holds_lease(context, query.attempt)
+            || query.start != job.progress.map_or(0, |p| p.pages)
+        {
+            return Ok(None);
+        }
+        let mut results = Vec::new();
+        for assignment in job.assignments {
+            match assignment {
+                Assignment::Running { expires, .. } if expires > context.now_ms() => {
+                    return Ok(Some(Batch::Running));
+                }
+                Assignment::Running { .. } | Assignment::Local => results.push(Vec::new()),
+                Assignment::Finished { artifacts, .. } => results.push(artifacts),
+                Assignment::Offered(_) => return Ok(None),
+            }
+        }
+        Ok((!results.is_empty()).then_some(Batch::Ready(results)))
+    }
+}
+
 pub(crate) struct Advance;
 
 impl Mutation for Advance {
@@ -777,7 +925,95 @@ impl Mutation for Advance {
         if !job.holds_lease(context, input.attempt) {
             return Ok(MutationResult::Rejected(false));
         }
+        let current = job.progress.map_or(0, |p| p.pages);
         match input.update {
+            Update::Offer { ordinal, batches } => {
+                if current != ordinal
+                    || !job.assignments.is_empty()
+                    || !(1..=MAX_HELPERS).contains(&batches.len())
+                    || batches.iter().any(|paths| {
+                        paths.is_empty() || paths.len() > CHECKPOINT_SHARDS as usize / 2
+                    })
+                    || serde_json::to_vec(&batches)?.len() > OFFER_BYTES
+                {
+                    return Err(Error::Invalid("Invalid dataset worker assignment"));
+                }
+                job.assign(context, &key, |slots| {
+                    slots.extend(batches.into_iter().map(Assignment::Offered))
+                })?;
+            }
+            Update::Take {
+                ordinal,
+                slot,
+                worker,
+            } => {
+                let Some(Assignment::Offered(paths)) = job.assignments.get(slot) else {
+                    return Ok(MutationResult::Rejected(false));
+                };
+                let due = job.due().ok_or(Error::Invalid("Missing lease"))?;
+                let expires = deadline(context, ASSIST_MS as i64)?;
+                let occupied = job.assignments.iter().any(|assignment| match assignment {
+                    Assignment::Running { worker: id, .. }
+                    | Assignment::Finished { worker: id, .. } => *id == worker,
+                    Assignment::Offered(_) | Assignment::Local => false,
+                });
+                if ordinal != current || expires >= due || occupied {
+                    return Ok(MutationResult::Rejected(false));
+                }
+                let count = paths.len();
+                job.assign(context, &key, |slots| {
+                    slots[slot] = Assignment::Running {
+                        worker,
+                        count,
+                        expires,
+                    }
+                })?;
+            }
+            Update::Withdraw { ordinal } => {
+                if ordinal != current
+                    || !job
+                        .assignments
+                        .iter()
+                        .any(|a| matches!(a, Assignment::Offered(_)))
+                {
+                    return Ok(MutationResult::Rejected(false));
+                }
+                // Close all unclaimed slots in one transition. Keep their
+                // positions so later completions cannot shift shard order.
+                job.assign(context, &key, |slots| {
+                    for slot in slots {
+                        if matches!(slot, Assignment::Offered(_)) {
+                            *slot = Assignment::Local
+                        }
+                    }
+                })?;
+                return Ok(MutationResult::Success(
+                    job.assignments
+                        .iter()
+                        .all(|s| matches!(s, Assignment::Local)),
+                ));
+            }
+            Update::Finish {
+                ordinal,
+                worker,
+                artifacts,
+            } => {
+                let Some(slot) = job
+                    .assignments
+                    .iter_mut()
+                    .find(|a| matches!(a, Assignment::Running { worker: id, .. } if *id == worker))
+                else {
+                    return Ok(MutationResult::Rejected(false));
+                };
+                if ordinal != current
+                    || !matches!(slot, Assignment::Running { expires, count, .. }
+                        if *expires > context.now_ms() && (artifacts.is_empty() || artifacts.len() == *count))
+                {
+                    return Ok(MutationResult::Rejected(false));
+                }
+                *slot = Assignment::Finished { worker, artifacts };
+                context.put_document(&key, &job)?;
+            }
             Update::Renew => {
                 let expiry = deadline(context, LEASE_MS)?;
                 let expiry = job
@@ -828,6 +1064,13 @@ impl Mutation for Advance {
                     }
                     return Ok(MutationResult::Rejected(true));
                 }
+                if job.assignments.iter().any(|a| {
+                    matches!(a, Assignment::Offered(_))
+                        || matches!(a,Assignment::Running{expires,..} if *expires>context.now_ms())
+                }) {
+                    return Err(Error::Invalid("Dataset worker still active"));
+                }
+                job.assignments.clear();
                 progress.append(&page)?;
                 // A worker can consume several work tickets on a large revision.
                 // Only advancing the durable cursor resets the consecutive failure count.

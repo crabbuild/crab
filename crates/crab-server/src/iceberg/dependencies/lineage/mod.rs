@@ -180,7 +180,6 @@ pub(super) const LIMIT: u64 = 128 << 20;
 #[derive(Default)]
 pub(super) struct Verifier<'a> {
     preview: bool,
-    #[cfg(feature = "iceberg-query")]
     pub(super) scan: Option<Arc<super::scan::Budget>>,
     schemas: &'a [serde_json::Value],
     specs: &'a [serde_json::Value],
@@ -325,12 +324,8 @@ impl<'a> Verifier<'a> {
         let schemas = self.schemas;
         let specs = self.specs;
         let preview = self.preview;
-        #[cfg(feature = "iceberg-query")]
         let scan = self.scan.clone();
-        #[cfg(feature = "iceberg-query")]
         let query = scan.is_some();
-        #[cfg(not(feature = "iceberg-query"))]
-        let query = false;
         let deletes = preview
             && live
                 .values()
@@ -407,7 +402,6 @@ impl<'a> Verifier<'a> {
             }
             let path = key(repository, layout, root, location)?;
             let object = Source::new(store, path, size);
-            #[cfg(feature = "iceberg-query")]
             let object = {
                 let mut object = object;
                 object.scan = scan.clone();

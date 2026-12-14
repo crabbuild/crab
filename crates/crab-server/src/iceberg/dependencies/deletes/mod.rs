@@ -272,7 +272,6 @@ impl State {
         Ok(current)
     }
 
-    #[cfg(feature = "iceberg-query")]
     pub(super) fn masks(self) -> impl Iterator<Item = (String, RoaringTreemap)> {
         self.files
             .into_iter()

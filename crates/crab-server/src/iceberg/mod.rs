@@ -26,12 +26,9 @@ mod names;
 mod pagination;
 mod preview;
 mod primitive;
-#[cfg(feature = "iceberg-query")]
-mod query;
+pub(crate) mod query;
 mod replay;
-#[cfg(feature = "iceberg-query")]
-mod scan_plan;
-#[cfg(feature = "iceberg-query")]
+pub(crate) mod scan_plan;
 pub(crate) mod scheduler;
 mod snapshot;
 pub(crate) mod tree;
@@ -99,9 +96,7 @@ pub(crate) struct State {
     turns: std::sync::Mutex<Turns>,
     requests: Arc<Semaphore>,
     previews: Arc<Semaphore>,
-    #[cfg(feature = "iceberg-query")]
-    queries: Arc<Semaphore>,
-    #[cfg(feature = "iceberg-query")]
+    pub(crate) queries: Arc<Semaphore>,
     pub(crate) fleet: Option<scheduler::Fleet>,
     pub(crate) table_reads: Arc<Semaphore>,
     pub(crate) table_writes: Arc<Semaphore>,
@@ -117,9 +112,7 @@ impl State {
             turns: std::sync::Mutex::default(),
             requests: Arc::new(Semaphore::new(REQUEST_CAPACITY)),
             previews: Arc::new(Semaphore::new(4)),
-            #[cfg(feature = "iceberg-query")]
             queries: Arc::new(Semaphore::new(_capacity.iceberg_slots())),
-            #[cfg(feature = "iceberg-query")]
             fleet: None,
             table_reads: Arc::new(Semaphore::new(TABLE_READ_CAPACITY)),
             table_writes: Arc::new(Semaphore::new(TABLE_WRITE_CAPACITY)),

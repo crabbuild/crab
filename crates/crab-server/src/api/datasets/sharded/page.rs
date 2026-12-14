@@ -27,8 +27,9 @@ struct Cursor {
     expires: u64,
 }
 
-struct ReadBudget {
-    bytes: u64,
+pub(super) struct ReadBudget {
+    pub(super) full: bool,
+    pub(super) bytes: u64,
     ranges: usize,
     groups: usize,
     metadata: u64,
@@ -38,6 +39,7 @@ struct ReadBudget {
 impl Default for ReadBudget {
     fn default() -> Self {
         Self {
+            full: false,
             bytes: SOURCE_BUDGET,
             ranges: RANGE_BUDGET,
             groups: GROUP_BUDGET,
@@ -48,7 +50,12 @@ impl Default for ReadBudget {
 }
 
 impl ReadBudget {
-    fn metadata(&mut self, artifact: &Artifact) -> Result<(), Problem> {
+    pub(super) fn metadata(&mut self, artifact: &Artifact) -> Result<(), Problem> {
+        // A full query walks the verified page and shard lists once per
+        // cursor. Each artifact still has its own size and digest checks.
+        if self.full {
+            return Ok(());
+        }
         self.metadata = self
             .metadata
             .checked_sub(artifact.bytes)
@@ -60,7 +67,11 @@ impl ReadBudget {
         Ok(())
     }
 
-    fn group(&mut self, fields: usize) -> Result<(), Problem> {
+    pub(super) fn group(&mut self, fields: usize) -> Result<(), Problem> {
+        if self.full {
+            self.bytes = crate::iceberg::scan_plan::FULL_GROUP_BYTES as u64;
+            return Ok(());
+        }
         self.groups = self.groups.checked_sub(1).ok_or(Problem::Budget)?;
         self.ranges = self.ranges.checked_sub(fields).ok_or(Problem::Budget)?;
         Ok(())
@@ -255,7 +266,7 @@ pub(in crate::api::datasets) async fn read(
     }))))
 }
 
-fn check_pages(root: &Root) -> Result<(), Error> {
+pub(super) fn check_pages(root: &Root) -> Result<(), Error> {
     if root.pages.is_empty() || root.pages.len() > inventory::MAX_PAGES {
         return Err(Error::Invalid);
     }
@@ -279,6 +290,33 @@ struct PageResult {
     bytes: usize,
 }
 
+pub(super) async fn open_page(
+    cache: &Cache,
+    repo: &Repository,
+    page: &Page,
+    budget: &mut ReadBudget,
+) -> Result<Vec<Shard>, Problem> {
+    budget.metadata(&page.artifact)?;
+    let shards = cache
+        .json::<ShardPage>(repo, &page.artifact, PAGE_BYTES)
+        .await?
+        .shards;
+    let mut end = page.start;
+    if shards.is_empty() || shards.len() > inventory::MAX_SHARDS_PER_PAGE {
+        return Err(Error::Invalid.into());
+    }
+    for shard in &shards {
+        if shard.start != end || shard.end <= end {
+            return Err(Error::Invalid.into());
+        }
+        end = shard.end;
+    }
+    if end != page.end {
+        return Err(Error::Invalid.into());
+    }
+    Ok(shards)
+}
+
 async fn read_pages(
     reader: &source::Reader<'_>,
     root: &Root,
@@ -296,24 +334,7 @@ async fn read_pages(
             continue;
         }
         let index_timing = Phase::Index.start(reader.timing);
-        budget.metadata(&page.artifact)?;
-        let shards = cache
-            .json::<ShardPage>(reader.repo, &page.artifact, PAGE_BYTES)
-            .await?
-            .shards;
-        let mut end = page.start;
-        if shards.is_empty() || shards.len() > inventory::MAX_SHARDS_PER_PAGE {
-            return Err(Error::Invalid.into());
-        }
-        for shard in &shards {
-            if shard.start != end || shard.end <= end {
-                return Err(Error::Invalid.into());
-            }
-            end = shard.end;
-        }
-        if end != page.end {
-            return Err(Error::Invalid.into());
-        }
+        let shards = open_page(cache, reader.repo, page, budget).await?;
         drop(index_timing);
         let first_shard = shards.partition_point(|shard| shard.end <= offset);
         for shard in &shards[first_shard..] {
@@ -347,18 +368,21 @@ async fn read_pages(
     Ok(())
 }
 
-async fn load_shard(
+pub(super) struct Opened {
+    pub(super) verified: VerifiedShard,
+    pub(super) source: source::Source,
+    pub(super) footer: parquet::Footer,
+    pub(super) bytes: Bytes,
+}
+
+pub(super) async fn open_shard(
     reader: &source::Reader<'_>,
     schema: &Schema,
     shard: &Shard,
-    projection: &Projection,
-    offset: u64,
-    length: usize,
-    result: &mut PageResult,
     budget: &mut ReadBudget,
-) -> Result<(), Problem> {
+) -> Result<Opened, Problem> {
     let cache = &reader.server.dataset_indexes.sharded;
-    let index_timing = Phase::Index.start(reader.timing);
+
     budget.metadata(&shard.artifact)?;
     let verified: VerifiedShard = cache
         .json(reader.repo, &shard.artifact, SHARD_BYTES)
@@ -367,7 +391,7 @@ async fn load_shard(
     let bytes = cache
         .read(reader.repo, &verified.footer, parquet::MAX_FOOTER)
         .await?;
-    let mut source = source::Source::resolve(reader.data, &shard.path).await?;
+    let source = source::Source::resolve(reader.data, &shard.path).await?;
     let mut hash = shard_identity(schema)?;
     hash.update(source.metadata.oid.as_bytes());
     let count = verified.validate(hash.finalize(), source.size)?;
@@ -378,6 +402,31 @@ async fn load_shard(
     if footer.groups().len() != verified.groups.len() {
         return Err(Error::Invalid.into());
     }
+    Ok(Opened {
+        verified,
+        source,
+        footer,
+        bytes,
+    })
+}
+
+async fn load_shard(
+    reader: &source::Reader<'_>,
+    schema: &Schema,
+    shard: &Shard,
+    projection: &Projection,
+    offset: u64,
+    length: usize,
+    result: &mut PageResult,
+    budget: &mut ReadBudget,
+) -> Result<(), Problem> {
+    let index_timing = Phase::Index.start(reader.timing);
+    let Opened {
+        verified,
+        mut source,
+        footer,
+        ..
+    } = open_shard(reader, schema, shard, budget).await?;
     drop(index_timing);
 
     let start = offset.saturating_sub(shard.start);

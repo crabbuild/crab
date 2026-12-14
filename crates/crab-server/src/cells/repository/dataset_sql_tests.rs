@@ -1,0 +1,170 @@
+use super::*;
+use crate::{
+    app,
+    cells::{repository::dataset_jobs::Split, runtime},
+};
+use cellar::sdk::ShutdownMode;
+
+fn plan(repository: Uuid) -> Plan {
+    Plan {
+        target: Target {
+            scope: Scope {
+                repository,
+                ownership_epoch: 1,
+                placement_generation: 1,
+            },
+            split: Split {
+                commit: "a".repeat(40),
+                config: "default".into(),
+                split: "train".into(),
+            },
+        },
+        actor: Identity {
+            issuer: "test".into(),
+            subject: "owner".into(),
+            name: "Owner".into(),
+        },
+        local: false,
+        sql: "select sum(id) as n from data".into(),
+        root: Artifact {
+            digest: [1; 32],
+            bytes: 64,
+        },
+        rows: 500,
+        reductions: vec![("n".into(), Reduction::Add)],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_resumes_the_next_group_once_and_keeps_partial_rows_private() {
+    let local = tempfile::tempdir().unwrap();
+    let address = "127.0.0.1:8788".parse().unwrap();
+    let node = runtime::test_node(local.path(), address).await;
+    let repository = Uuid::now_v7();
+    node.client.initialize(repository).await.unwrap();
+    let plan = plan(repository);
+    let id = Uuid::now_v7();
+    let scope = plan.target.scope;
+    let send = |action| {
+        node.client.command::<Change>(
+            repository,
+            app::mutation_identity().unwrap(),
+            Command { scope, id, action },
+        )
+    };
+    assert!(matches!(
+        send(Action::Submit(plan.clone())).await.unwrap().output,
+        Outcome::Accepted
+    ));
+    let lease = Uuid::now_v7();
+    assert!(matches!(
+        send(Action::Claim { lease }).await.unwrap().output,
+        Outcome::Claimed(_)
+    ));
+    let position = Position {
+        page: 0,
+        shard: 0,
+        group: 64,
+    };
+    let finish = || Action::Complete {
+        lease,
+        next: Some(position),
+        values: vec![Some("123".into())],
+    };
+    assert!(matches!(
+        send(finish()).await.unwrap().output,
+        Outcome::Accepted
+    ));
+    runtime::finish_shutdown(node.node.shutdown(ShutdownMode::Preserve).await.unwrap()).unwrap();
+    let node = runtime::test_node(local.path(), address).await;
+    let send = |action| {
+        node.client.command::<Change>(
+            repository,
+            app::mutation_identity().unwrap(),
+            Command { scope, id, action },
+        )
+    };
+    let status = || {
+        node.client
+            .query::<Inspect>(repository, None, (scope, id, plan.actor.clone()))
+    };
+    let view = status().await.unwrap().output.unwrap();
+    assert_eq!(view.checkpoints, 1);
+    assert!(view.rows.is_none());
+    assert!(matches!(
+        send(finish()).await.unwrap().output,
+        Outcome::Stale
+    ));
+    for lane in 0..LANES {
+        let lease = Uuid::now_v7();
+        let Outcome::Claimed(task) = send(Action::Claim { lease }).await.unwrap().output else {
+            panic!("Missing claim")
+        };
+        assert_eq!(task.lane, lane);
+        assert_eq!(
+            task.start,
+            if lane == 0 {
+                position
+            } else {
+                Position::default()
+            }
+        );
+        let value = (lane != 1).then(|| "10".into());
+        assert!(matches!(
+            send(Action::Complete {
+                lease,
+                next: None,
+                values: vec![value]
+            })
+            .await
+            .unwrap()
+            .output,
+            Outcome::Accepted
+        ));
+    }
+    let view = status().await.unwrap().output.unwrap();
+    assert_eq!(view.rows.unwrap()[0]["n"].as_deref(), Some("143"));
+    let mut stranger = plan.actor.clone();
+    stranger.subject = "other".into();
+    assert!(
+        node.client
+            .query::<Inspect>(repository, None, (scope, id, stranger))
+            .await
+            .unwrap()
+            .output
+            .is_none()
+    );
+    runtime::finish_shutdown(node.node.shutdown(ShutdownMode::Preserve).await.unwrap()).unwrap();
+}
+
+#[test]
+fn takeover_and_cancellation_fence_late_completions() {
+    let mut job = Job {
+        id: Uuid::now_v7(),
+        plan: plan(Uuid::now_v7()),
+        values: vec![None],
+        lanes: Default::default(),
+        checkpoints: 0,
+        error: None,
+    };
+    let first = Uuid::now_v7();
+    let next = Uuid::now_v7();
+    let complete = |lease| Action::Complete {
+        lease,
+        next: None,
+        values: vec![Some("1".into())],
+    };
+    job.apply(Action::Claim { lease: first }, 0).unwrap();
+    job.apply(Action::Claim { lease: next }, LEASE_MS).unwrap();
+    assert!(matches!(
+        job.apply(complete(first), LEASE_MS).unwrap(),
+        Outcome::Stale
+    ));
+    job.apply(Action::Cancel(job.plan.actor.clone()), LEASE_MS)
+        .unwrap();
+    assert!(matches!(
+        job.apply(complete(next), LEASE_MS).unwrap(),
+        Outcome::Stale
+    ));
+    assert!(job.view().rows.is_none());
+}

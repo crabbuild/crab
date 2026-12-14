@@ -547,7 +547,7 @@ impl Assignment<'_, '_> {
                 }
             }
         }
-        let mut worker = Worker::spawn()?;
+        let mut worker = Worker::spawn(None)?;
         worker.prepare(&statement, &schemas).await?;
         Ok((
             metrics,
@@ -565,7 +565,7 @@ impl Assignment<'_, '_> {
         maps: &[Part],
     ) -> Result<(), CatalogError> {
         let bucket = task.slot - self.job.partitions;
-        let mut worker = Worker::spawn()?;
+        let mut worker = Worker::spawn(None)?;
         worker.prepare(statement, schemas).await?;
         let partitions = self.job.partitions;
         let bytes = worker

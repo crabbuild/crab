@@ -381,7 +381,6 @@ async fn rustfs_iceberg_release_gate() {
     iceberg_gate(false).await;
 }
 
-#[cfg(feature = "iceberg-query")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated RustFS, PyIceberg and the native query binaries"]
 async fn rustfs_iceberg_query_coordinator_loss() {
@@ -549,7 +548,6 @@ async fn iceberg_gate(query: bool) {
     .error_for_status()
     .unwrap();
     stop(first).await;
-    #[cfg(feature = "iceberg-query")]
     if query {
         let raw = std::fs::read_to_string(&fixture.second.config).unwrap();
         std::fs::write(
@@ -674,8 +672,6 @@ async fn iceberg_gate(query: bool) {
         stop(peer).await;
         return;
     }
-    #[cfg(not(feature = "iceberg-query"))]
-    let _ = query;
     fixture.storage_endpoint = endpoint;
     let mut first = fixture.start(&fixture.first).await;
     let mut second = fixture.start(&fixture.second).await;

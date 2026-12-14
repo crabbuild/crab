@@ -323,6 +323,41 @@ pub(super) struct LoadedGroup {
 }
 
 impl LoadedGroup {
+    pub(super) fn worker_frame(
+        &self,
+        footer: Option<&Bytes>,
+        limit: usize,
+    ) -> Result<Vec<u8>, Problem> {
+        use bytes::BufMut;
+        let length = 16
+            + footer.map_or(0, |b| 4 + b.len())
+            + self
+                .chunks
+                .segments
+                .iter()
+                .map(|(_, b)| 12 + b.len())
+                .sum::<usize>();
+        if length > limit {
+            return Err(Problem::Budget);
+        }
+        let mut frame = Vec::with_capacity(length);
+        if let Some(bytes) = footer {
+            frame.put_u64_le(self.chunks.size);
+            frame.put_u32_le(bytes.len() as u32);
+            frame.extend_from_slice(bytes);
+        } else {
+            frame.put_u64_le(0);
+        }
+        frame.put_u32_le(self.group as u32);
+        frame.put_u32_le(0); // No Iceberg position deletes on a Git dataset.
+        for (range, bytes) in &self.chunks.segments {
+            frame.put_u64_le(range.start);
+            frame.put_u32_le(bytes.len() as u32);
+            frame.extend_from_slice(bytes);
+        }
+        Ok(frame)
+    }
+
     fn batches(self, offset: u64) -> Result<(Vec<usize>, ParquetRecordBatchReader), Error> {
         let descriptor = self.metadata.file_metadata().schema_descr();
         let mask = ProjectionMask::leaves(descriptor, self.selected.iter().map(|&(slot, _)| slot));

@@ -19,8 +19,9 @@ commit on that branch. It needs `[s3]`; without it the catalog answers 404.
 It is not for production data. See the [parity assessment](iceberg-parity.md)
 for engine coverage, operational limits, and proposed release criteria.
 The [native SQL preview](iceberg-query.md#native-worker-preview) runs bounded
-joins at one Git commit in a separate DataFusion process. It requires the
-`iceberg-query` build feature and an authenticated repository administrator.
+joins at one Git commit in a separate DataFusion process. It requires an
+authenticated repository administrator. The server launches its own executable
+as the worker.
 
 What runs:
 

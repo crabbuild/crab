@@ -400,14 +400,15 @@ impl Logical {
         reader: &Pinned<'_>,
         request: &Request,
     ) -> Result<(Self, Vec<Bound>), Failure> {
-        let mut worker = Worker::spawn()?;
+        let mut worker = Worker::spawn(None)?;
         let mut bindings = Vec::new();
         for (table, snapshot) in request.tables()? {
             bindings.push(reader.bind(&table, snapshot).await?);
         }
         authorize(catalog).await?;
         let aliases = request.inputs.iter().map(|s| &s.alias).collect::<Vec<_>>();
-        let statement = super::tree::canonical(&(&request.sql, aliases))?;
+        let statement =
+            super::tree::canonical(&(&request.sql, aliases, super::scan_plan::InputKind::Iceberg))?;
         let schemas = bindings
             .iter()
             .map(|b| b.schema_bytes())
@@ -465,7 +466,7 @@ impl Prepared {
     }
 }
 
-pub(super) struct Worker {
+pub(crate) struct Worker {
     child: Child,
     stdin: ChildStdin,
     stdout: ChildStdout,
@@ -474,17 +475,23 @@ pub(super) struct Worker {
 const MAX_RESULT: u64 = 4 << 20;
 
 impl Worker {
-    pub(super) fn spawn() -> Result<Self, CatalogError> {
+    pub(crate) fn spawn(scratch: Option<&std::path::Path>) -> Result<Self, CatalogError> {
         #[cfg(test)]
-        let exe =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/crab-server");
+        let exe = std::env::var_os("CRAB_HTTP_CELL_TEST_BINARY")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../target/debug")
+                    .join(format!("crab-server{}", std::env::consts::EXE_SUFFIX))
+            });
         #[cfg(not(test))]
         let exe = std::env::current_exe().map_err(|_| busy())?;
-        let path = exe.with_file_name(format!(
-            "crab-iceberg-query{}",
-            std::env::consts::EXE_SUFFIX
-        ));
-        let mut child = Command::new(path)
+        let mut command = Command::new(exe);
+        if let Some(path) = scratch {
+            command.current_dir(path);
+        }
+        let mut child = command
+            .arg("--sql-worker")
             .env_clear()
             .kill_on_drop(true)
             .stdin(Stdio::piped())
@@ -492,7 +499,7 @@ impl Worker {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|error| {
-                tracing::error!(%error,"could not start Iceberg query worker");
+                tracing::error!(%error,"could not start SQL worker");
                 busy()
             })?;
         let stdin = child.stdin.take().ok_or_else(busy)?;
@@ -504,7 +511,7 @@ impl Worker {
         })
     }
 
-    pub(super) async fn send(&mut self, bytes: &[u8]) -> Result<(), CatalogError> {
+    pub(crate) async fn send(&mut self, bytes: &[u8]) -> Result<(), CatalogError> {
         self.stdin
             .write_u32_le(bytes.len() as u32)
             .await
@@ -538,7 +545,7 @@ impl Worker {
         serde_json::from_slice(&hints).map_err(|_| busy())
     }
 
-    pub(super) async fn prepare(
+    pub(crate) async fn prepare(
         &mut self,
         statement: &[u8],
         schemas: &[Vec<u8>],
@@ -577,14 +584,7 @@ impl Worker {
     ) -> Result<Vec<u8>, CatalogError> {
         self.send(&super::tree::canonical(&operation)?).await?;
         let store = catalog.repository.layout.store();
-        loop {
-            let Ok(request) = self.stdout.read_u8().await else {
-                self.exit().await?;
-                return Err(busy());
-            };
-            if request == DONE {
-                break;
-            }
+        while let Some(request) = self.request().await? {
             let input = inputs.get_mut(usize::from(request & 1)).ok_or_else(busy)?;
             if request & BOUNDS != 0 {
                 let lower = self.stdout.read_i64_le().await.map_err(|_| busy())?;
@@ -604,6 +604,14 @@ impl Worker {
         self.output().await
     }
 
+    pub(crate) async fn request(&mut self) -> Result<Option<u8>, CatalogError> {
+        let Ok(request) = self.stdout.read_u8().await else {
+            self.exit().await?;
+            return Err(busy());
+        };
+        Ok((request != DONE).then_some(request))
+    }
+
     pub(super) async fn control(&mut self, expected: u8) -> Result<(), CatalogError> {
         if self.stdout.read_u8().await.map_err(|_| busy())? != expected {
             return Err(busy());
@@ -611,7 +619,7 @@ impl Worker {
         Ok(())
     }
 
-    pub(super) async fn output(&mut self) -> Result<Vec<u8>, CatalogError> {
+    pub(crate) async fn output(&mut self) -> Result<Vec<u8>, CatalogError> {
         let mut output = Vec::new();
         (&mut self.stdout)
             .take(MAX_RESULT + 1)

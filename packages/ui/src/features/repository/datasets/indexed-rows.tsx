@@ -1,3 +1,4 @@
+import { useMutation } from "@/components/discussion/mutations";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
 import {
@@ -441,20 +442,49 @@ function ServerCounts({
   config,
   split,
   sharded,
-}: Address & { sharded?: boolean }) {
-  const [query, setQuery] = useState("");
+  csrf,
+}: Address & { sharded?: boolean; csrf: string }) {
+  const mutation = useMutation(csrf, repo);
+  const background = sharded && repo.can_admin && !repo.archived;
+  const key = JSON.stringify(["dataset-sql", repo.id, rev, config, split]);
+  const [job, setJob] = useState<string | null>(() => {
+    if (!background) return null;
+    try {
+      return sessionStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  });
+  const remember = (id: string | null) => {
+    setJob(id);
+    try {
+      if (id) sessionStorage.setItem(key, id);
+      else sessionStorage.removeItem(key);
+    } catch {
+      /* Status remains available while this view is open. */
+    }
+  };
+  const [request, setRequest] = useState<{ query: string; scan?: string }>();
   const state = useRequest<{
     commit: string;
     source_rows: number;
-    rows: Record<string, number | null>[];
+    state?: "running" | "failed" | "cancelled" | "complete";
+    error?: string;
+    checkpoints?: number;
+    rows: Record<string, string | boolean | number | null>[] | null;
   }>(
-    query
-      ? endpoint(repo, "datasets/sql", { rev, config, split, query })
-      : null,
+    job
+      ? endpoint(repo, `datasets/queries/${encodeURIComponent(job)}`)
+      : request
+        ? endpoint(repo, "datasets/sql", { rev, config, split, ...request })
+        : null,
     repo.id,
+    undefined,
+    { interval: (result) => (result.state === "running" ? 5000 : null) },
   );
   const data = state.data?.commit === rev ? state.data : undefined;
-  const names = Object.keys(data?.rows[0] ?? {});
+  const names = Object.keys(data?.rows?.[0] ?? {});
+  const running = data?.state === "running";
   return (
     <details className="border-b px-3 py-2 text-sm">
       <summary className="cursor-pointer font-medium">
@@ -462,18 +492,42 @@ function ServerCounts({
       </summary>
       <p className="mt-2 text-xs text-muted-foreground">
         {sharded
-          ? "Count all rows. For an indexed field with values from 0 to 511, use COUNT, MIN, MAX or SUM with an optional WHERE comparison. Grouped counts use the same field."
+          ? "Count all rows or group by the indexed field. Select columns from data, filter, aggregate and sort. Use WHERE on the indexed field and LIMIT to keep scans small."
           : "Count all rows or use COUNT, MIN, MAX or SUM on one integer column with values from 0 to 511. You can filter that column with WHERE. For other queries, open the browser SQL workbench."}
       </p>
       <form
-        className="mt-2 flex gap-2"
-        onSubmit={(event) => {
+        className="mt-2 flex flex-wrap items-center gap-2"
+        onSubmit={async (event) => {
           event.preventDefault();
-          const next = String(
-            new FormData(event.currentTarget).get("query") ?? "",
-          ).trim();
-          if (next === query) state.retry();
-          else setQuery(next);
+          const form = new FormData(
+            event.currentTarget,
+            (event.nativeEvent as SubmitEvent).submitter,
+          );
+          const query = String(form.get("query") ?? "").trim();
+          if (!query) return;
+          if (form.has("background")) {
+            const result = await mutation.run<{ id: string }>(
+              endpoint(repo, "datasets/queries"),
+              "POST",
+              {
+                request_id: crypto.randomUUID(),
+                rev,
+                config,
+                split,
+                query,
+              },
+            );
+            if (result) {
+              setRequest(undefined);
+              remember(result.id);
+            }
+            return;
+          }
+          mutation.reset();
+          remember(null);
+          const scan = form.has("full") ? "full" : undefined;
+          if (query === request?.query && scan === request.scan) state.retry();
+          else setRequest({ query, scan });
         }}
       >
         <Input
@@ -484,14 +538,64 @@ function ServerCounts({
           className="font-mono"
           defaultValue="SELECT count(*) AS rows FROM data"
         />
-        <Button size="sm" type="submit">
+        {sharded && (
+          <label className="flex items-center gap-2 py-2 text-xs">
+            <input type="checkbox" name="full" />
+            Scan entire split (may read all matching files and take up to 5
+            minutes)
+          </label>
+        )}
+        <Button size="sm" type="submit" disabled={running || mutation.pending}>
           Run on server
         </Button>
+        {background && (
+          <Button
+            size="sm"
+            variant="outline"
+            name="background"
+            type="submit"
+            disabled={running || mutation.pending}
+          >
+            Run in background
+          </Button>
+        )}
       </form>
-      {query && (
+      {background && (
+        <p className="mt-2 text-xs text-muted-foreground">
+          Background queries scan the full split and resume after interruption.
+          Use COUNT or integer SUM, MIN or MAX with optional filters and no
+          grouping.
+        </p>
+      )}
+      {mutation.error && <p role="alert">{mutation.error}</p>}
+      {(request || job) && (
         <Result state={state} timingLabel="Server SQL">
           {() =>
-            data ? (
+            running && job ? (
+              <div role="status">
+                Query running · {data?.checkpoints} checkpoints
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={mutation.pending}
+                  onClick={async () => {
+                    await mutation.run(
+                      endpoint(
+                        repo,
+                        `datasets/queries/${encodeURIComponent(job)}`,
+                      ),
+                      "DELETE",
+                      {},
+                    );
+                    state.retry();
+                  }}
+                >
+                  Cancel query
+                </Button>
+              </div>
+            ) : data?.error ? (
+              <p role="alert">{data.error}</p>
+            ) : data?.rows ? (
               <div className="mt-2 max-h-64 overflow-auto">
                 <table className="w-full text-right tabular-nums">
                   <caption className="py-1 text-left text-xs text-muted-foreground">
@@ -755,6 +859,8 @@ function RowBrowser({
       </header>
       {(index.columnar || index.sharded) && (
         <ServerCounts
+          key={JSON.stringify([repo.id, rev, config, split])}
+          csrf={csrf}
           sharded={index.sharded}
           repo={repo}
           rev={rev}

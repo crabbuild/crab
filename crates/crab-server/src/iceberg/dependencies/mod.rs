@@ -4,7 +4,6 @@ mod lineage;
 mod physical;
 mod puffin;
 mod scalar;
-#[cfg(feature = "iceberg-query")]
 pub(super) mod scan;
 mod source;
 
@@ -41,7 +40,6 @@ struct References {
     preview_blocked: bool,
     manifests: BTreeMap<String, Manifest>,
     // Scan-only data. Publication cache records stay independent of SQL.
-    #[cfg(feature = "iceberg-query")]
     #[serde(skip)]
     summaries: BTreeMap<String, Vec<Value>>,
     records: BTreeMap<String, DataFile>,
@@ -948,7 +946,6 @@ fn reference(
             let (path, size) = path(&entry, "manifest_path", "manifest_length")?;
             let content = int(&entry, "content")?;
             references.preview_blocked |= content > 1 || encrypted(entry.get("key_metadata"));
-            #[cfg(feature = "iceberg-query")]
             if matches!(record, Record::Manifest { preview: true })
                 && let Some(Value::Array(fields)) = optional(entry.get("partitions"))
             {

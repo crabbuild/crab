@@ -73,7 +73,14 @@ async fn fixture(mut bytes: Bytes, planning: bool) -> Result<Vec<u8>> {
             Bytes::new()
         })
     });
-    let query = prepare(&sql, &aliases, &schemas, fetch).await?;
+    let query = prepare(
+        &sql,
+        &aliases,
+        &schemas,
+        fetch,
+        scan_plan::InputKind::Iceberg,
+    )
+    .await?;
     if planning {
         return Ok(serde_json::to_vec(&query.plans)?);
     }
@@ -323,6 +330,7 @@ async fn limit_ends_the_stream_before_a_second_group_is_requested() {
         &["t".into()],
         &[schema],
         fetch,
+        scan_plan::InputKind::Iceberg,
     )
     .await
     .unwrap();
@@ -356,9 +364,15 @@ async fn late_storage_failure_discards_partial_output() {
         }
         Ok(table.clone())
     });
-    let query = prepare("select renamed from t", &["t".into()], &[schema], fetch)
-        .await
-        .unwrap();
+    let query = prepare(
+        "select renamed from t",
+        &["t".into()],
+        &[schema],
+        fetch,
+        scan_plan::InputKind::Iceberg,
+    )
+    .await
+    .unwrap();
     assert!(execute(query).await.is_err());
 }
 
@@ -391,6 +405,7 @@ async fn completed_join_side_supplies_only_live_integer_bounds() {
         &["a".into(), "b".into()],
         &[schema.clone(), schema],
         fetch,
+        InputKind::Iceberg,
     )
     .await
     .unwrap();
@@ -506,7 +521,9 @@ async fn exchange_colocates_null_groups_and_matches_keys_from_other_mappers() {
                     Bytes::new()
                 })
             });
-            prepare(sql, aliases, &schemas, fetch).await.unwrap()
+            prepare(sql, aliases, &schemas, fetch, InputKind::Iceberg)
+                .await
+                .unwrap()
         };
         let mut maps = Vec::new();
         for i in 0..parts {

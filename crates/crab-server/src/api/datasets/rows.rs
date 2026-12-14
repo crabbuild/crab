@@ -160,7 +160,14 @@ pub(super) struct PageAdmission<'a> {
     active: Mutex<Option<read_admission::Admission>>,
 }
 
-impl PageAdmission<'_> {
+impl<'a> PageAdmission<'a> {
+    pub(super) fn new(timing: &'a ReadTiming) -> Self {
+        Self {
+            timing,
+            active: Mutex::new(None),
+        }
+    }
+
     pub(super) async fn acquire(&self, server: &Server) -> Result<(), Problem> {
         let admission = Phase::Queue
             .measure(Some(self.timing), read_admission::acquire_dataset(server))
@@ -194,10 +201,7 @@ async fn page(
     let Ok(_request) = server.dataset_requests.try_acquire() else {
         return Ok(([("server-timing", timing.header())], read_admission::busy()).into_response());
     };
-    let admission = PageAdmission {
-        timing: &timing,
-        active: Mutex::new(None),
-    };
+    let admission = PageAdmission::new(&timing);
     if admission.acquire(&server).await.is_err() {
         return Ok(([("server-timing", timing.header())], read_admission::busy()).into_response());
     }

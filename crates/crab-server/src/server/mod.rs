@@ -47,7 +47,6 @@ trait NativeDomain: Send + Sync {
 
     fn metrics(&self) -> String;
 
-    #[cfg(feature = "iceberg-query")]
     fn can_delegate(&self) -> bool;
 }
 
@@ -60,7 +59,6 @@ impl NativeDomain for cellar::sdk::HostServices {
         crate::cells::runtime::metrics(self)
     }
 
-    #[cfg(feature = "iceberg-query")]
     fn can_delegate(&self) -> bool {
         self.node_load().is_some_and(|load| {
             load.memory_headroom.load(Ordering::Relaxed)
@@ -155,7 +153,7 @@ impl Server {
             options: RepositoryOptions::default(),
             cursor_key: [0; 32],
             code_indexes: Default::default(),
-            dataset_indexes: crate::api::datasets::IndexService::new(metrics.clone()),
+            dataset_indexes: crate::api::datasets::IndexService::new(metrics.clone(), true),
             admission: Arc::new(Semaphore::new(READ_ADMISSION_CAPACITY)),
             bulk_reads: Arc::new(Semaphore::new(BULK_READ_CAPACITY)),
             dataset_reads: Arc::new(Semaphore::new(DATASET_READ_CAPACITY)),
@@ -323,14 +321,12 @@ impl Server {
         Ok(())
     }
 
-    #[cfg(feature = "iceberg-query")]
     pub(crate) fn accepts_query_work(&self) -> bool {
         self.native_services
             .as_ref()
             .is_none_or(|services| services.can_delegate())
     }
 
-    #[cfg(feature = "iceberg-query")]
     pub(crate) fn iceberg_task_bytes(&self) -> usize {
         if !self.accepts_query_work() {
             return 0;
@@ -614,7 +610,6 @@ pub async fn serve(config: Config) -> Result<()> {
     let dataset_projections =
         transfer_admission.dataset_projections(capacity.dataset_projection_slots());
     let iceberg = crate::iceberg::State::new(&config.cells.data_dir, &capacity);
-    #[cfg(feature = "iceberg-query")]
     let iceberg = {
         let mut iceberg = iceberg;
         iceberg.fleet = Some(crate::iceberg::scheduler::Fleet::new(
@@ -643,7 +638,10 @@ pub async fn serve(config: Config) -> Result<()> {
         #[cfg(test)]
         cell_test_runtime: None,
         code_indexes: Default::default(),
-        dataset_indexes: crate::api::datasets::IndexService::new(metrics.clone()),
+        dataset_indexes: crate::api::datasets::IndexService::new(
+            metrics.clone(),
+            config.cells.durability == crate::CellDurabilityMode::Fleet,
+        ),
         cursor_key: auth
             .as_ref()
             .map(Authentication::cursor_key)
@@ -695,7 +693,6 @@ pub async fn serve(config: Config) -> Result<()> {
         s3_app,
         huggingface_app.clone(),
     ));
-    #[cfg(feature = "iceberg-query")]
     let management = management.merge(crate::iceberg::scheduler::router(server.clone()));
     let stopped = management_shutdown.clone();
     let mut management_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {

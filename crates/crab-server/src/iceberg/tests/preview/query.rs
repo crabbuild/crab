@@ -77,9 +77,8 @@ async fn one_retained_view_survives_a_drop_between_table_lookups() {
     h.close().await;
 }
 
-#[cfg(feature = "iceberg-query")]
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "build the debug crab-iceberg-query binary first"]
+#[ignore = "build the debug crab-server binary first"]
 async fn native_join_replays_the_pinned_revision_after_a_drop() {
     use datafusion::arrow::{
         array::{Decimal128Array, Int64Array},
@@ -183,9 +182,9 @@ async fn native_join_replays_the_pinned_revision_after_a_drop() {
     h.close().await;
 }
 
-#[cfg(all(unix, feature = "iceberg-query"))]
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "build the debug crab-iceberg-query binary first"]
+#[ignore = "build the debug crab-server binary first"]
 async fn two_replicas_reduce_once_after_losing_a_completed_task() {
     use datafusion::arrow::{
         array::{Decimal128Array, Int64Array},
@@ -256,7 +255,7 @@ async fn two_replicas_reduce_once_after_losing_a_completed_task() {
     .await;
 }
 
-#[cfg(all(unix, feature = "iceberg-query"))]
+#[cfg(unix)]
 async fn populate(
     h: &Harness,
     s3: &Listener,
@@ -300,7 +299,7 @@ async fn populate(
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
-#[cfg(all(unix, feature = "iceberg-query"))]
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "build the debug worker first; waits for the real query lease"]
 async fn three_replicas_exchange_rows_and_resume_a_stopped_coordinator() {
@@ -414,7 +413,7 @@ async fn three_replicas_exchange_rows_and_resume_a_stopped_coordinator() {
     .await;
 }
 
-#[cfg(all(unix, feature = "iceberg-query"))]
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "build the debug worker first"]
 async fn constrained_peer_declines_before_opening_a_worker() {
@@ -466,7 +465,6 @@ async fn constrained_peer_declines_before_opening_a_worker() {
     .await;
 }
 
-#[cfg(feature = "iceberg-query")]
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_claims_keep_pins_when_a_retry_rejoins_a_full_pool() {
     use crate::{
@@ -537,7 +535,6 @@ async fn concurrent_claims_keep_pins_when_a_retry_rejoins_a_full_pool() {
     h.close().await;
 }
 
-#[cfg(feature = "iceberg-query")]
 #[tokio::test(flavor = "multi_thread")]
 async fn map_barrier_routes_inline_and_chunked_buckets_under_the_winning_lease() {
     use crate::{

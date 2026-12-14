@@ -1,23 +1,24 @@
 # Server-side SQL for Crab Tables
 
-**Crab v2 preview, 13 December 2026.** The opt-in synchronous worker
+**Crab v2 preview, 13 December 2026.** The synchronous worker
 supports bounded scans and distributed execution on up to four replicas. The asynchronous
 service, general distributed planning and workbench remain proposals. The existing
 [Tables preview](iceberg-tables.md#preview-status) still runs SQL locally.
 
 ## Native worker preview
 
-Build both binaries together. Deploy the matching `crab-iceberg-query`
-executable beside `crab-server`. Default builds omit the SQL route and worker.
+Deploy one `crab-server` executable. The server starts a copy of itself as
+an isolated worker for each SQL execution. Both use the same protocol by
+construction. No extra build feature or worker service is required.
 Use a dedicated qualification deployment with authentication and S3 enabled.
 An authenticated repository administrator needs the current table read grant.
 Local unauthenticated mode and public visibility do not grant compute access.
 
 ```sh
 npm run build --prefix packages/ui
-cargo build -p crab-server --features iceberg-query --locked --bins
-cargo test -p crab-server --features iceberg-query --locked --bin crab-iceberg-query
-cargo test -p crab-server --features iceberg-query --locked --lib iceberg::tests::preview::query -- --include-ignored
+cargo build -p crab-server --locked --bins
+cargo test -p crab-server --locked --bin crab-server sql_worker::
+cargo test -p crab-server --locked --lib iceberg::tests::preview::query -- --include-ignored
 cargo test -p crab-server --locked --lib cells::repository::iceberg_query
 ```
 
@@ -66,13 +67,13 @@ string or null. Read the Arrow schema before decoding numeric results.
   deadline. It rechecks current access before dispatch and delivery.
   Disconnect and shutdown cancel the attempt. A stale lease cannot release
   a successor or deliver output. A retry with changed inputs returns 409.
-- The [worker](../../../crates/crab-server/src/bin/crab-iceberg-query/main.rs)
+- The [worker](../../../crates/crab-server/src/sql_worker/mod.rs)
   accepts one read-only SELECT with comparisons, IN, BETWEEN, null tests,
   inner joins, grouping, count, sum, min, max, ordering and limit. No table functions,
   external scans, writes or scalar subqueries. It applies delete masks
   before SQL. It binds flat columns by Parquet field ID, preserves stored
   nulls and supplies initial defaults for absent fields. Ungrouped integer
-  [sums](../../../crates/crab-server/src/bin/crab-iceberg-query/sum.rs) reduce
+  [sums](../../../crates/crab-server/src/sql_worker/sum.rs) reduce
   typed Arrow buffers into 128-bit totals without a decimal array per batch.
   Empty and all-null inputs return null. Grouped and distinct sums keep
   DataFusion's widened decimal path. Decimal sums accept up to 28 input digits.
@@ -94,7 +95,7 @@ reuses its DataFusion session and can reuse the validated logical plan
 when the projected schemas are unchanged and no runtime key needs binding.
 No worker state crosses requests.
 
-The [worker planner](../../../crates/crab-server/src/bin/crab-iceberg-query/planner.rs)
+The [worker planner](../../../crates/crab-server/src/sql_worker/planner.rs)
 collects columns needed to resolve the original statement and filters
 DataFusion places directly above a single use of each input. An equality
 join can propagate a range on one key to both scans. Each input binds names
@@ -134,11 +135,11 @@ in the footer window. Equality keys, position deletes and deletion vectors
 use the same source tracking and read budget. The server resolves delete
 masks up front, including any required equality-key reads.
 
-DataFusion drives the [worker stream](../../../crates/crab-server/src/bin/crab-iceberg-query/projection.rs)
+DataFusion drives the [worker stream](../../../crates/crab-server/src/sql_worker/projection.rs)
 through a bidirectional pipe. The worker identifies an input and a forward-only
 cursor. Only the server selects objects, ranges and generations. On demand
 it opens a file, inspects its footer and sends one projected group with
-group-relative delete positions. The [sparse reader](../../../crates/crab-server/src/bin/crab-iceberg-query/ranges.rs)
+group-relative delete positions. The [sparse reader](../../../crates/crab-server/src/sql_worker/ranges.rs)
 reuses the parsed footer for later groups in that file. A count without data
 columns still applies deletes. A limit can stop later reads after DataFusion
 has applied deletes and filters. Sorting may still require the entire scan.
@@ -186,7 +187,7 @@ client and result delivery.
 
 The [scheduler](../../../crates/crab-server/src/iceberg/scheduler.rs)
 can place one file partition on the coordinator and one on each of up
-to three peers. All servers need matching feature builds, worker binaries,
+to three peers. All servers need the same server build,
 catalog storage, account authority and access to the same Repository Cells.
 The private mTLS request contains a repository UUID, attempt, task ordinal
 and destination generation. The peer obtains the statement and identity
@@ -220,9 +221,9 @@ Manifest and delete planning can repeat on peers. A distributed partition
 that exceeds its budget can cause a fresh local execution at the same pin.
 
 - A single-table projection of ungrouped counts and integer sums uses
-  [checked scalar reduction](../../../crates/crab-server/src/bin/crab-iceberg-query/partial.rs).
+  [checked scalar reduction](../../../crates/crab-server/src/sql_worker/partial.rs).
 - A direct integer grouping key or a two-input, same-type integer inner
-  equijoin can use [Arrow exchange](../../../crates/crab-server/src/bin/crab-iceberg-query/exchange.rs).
+  equijoin can use [Arrow exchange](../../../crates/crab-server/src/sql_worker/exchange.rs).
   Mappers distribute projected live rows by Euclidean remainder, including
   negative keys. Nulls use one bucket. Each reducer reapplies the original
   SQL predicates on its bucket. A mapper cannot use bounds from an incomplete
@@ -404,11 +405,11 @@ activity, journals and allocation granularity.
 
 The separate `rustfs_iceberg_query_coordinator_loss` test uses the isolated
 RustFS process fixture described in [the table gate](iceberg-tables.md).
-Build both binaries with `iceberg-query` and use the same disposable
+Build `crab-server` and use the same disposable
 bucket, server binary and PyIceberg interpreter as the release gate.
 
 ```sh
-cargo test --locked -p crab-server --features iceberg-query --lib \
+cargo test --locked -p crab-server --lib \
   server::peer_e2e_tests::iceberg::rustfs_iceberg_query_coordinator_loss \
   -- --ignored --exact --nocapture
 ```
@@ -439,9 +440,8 @@ coordinator termination.
 
 Use the Python 3.12 packages, Java 17 and `CRAB_ICEBERG_JARS` from the
 [engine qualification job](../../../.github/workflows/architecture.yml).
-After building the worker, start a fresh disposable server with the
-[demo setup](../../../crates/crab-server/tests/demo_iceberg.py). Include
-`--features iceberg-query` on the server test command. In a second shell,
+After building the server, start a fresh disposable server with the
+[demo setup](../../../crates/crab-server/tests/demo_iceberg.py). In a second shell,
 export the same `CRAB_ICEBERG_DEMO_DIR` and the demo's `server.env` settings.
 Run the following from the repository root.
 

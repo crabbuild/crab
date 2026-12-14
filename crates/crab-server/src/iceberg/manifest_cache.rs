@@ -45,7 +45,6 @@ impl Index {
             .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
     }
 
-    #[cfg(feature = "iceberg-query")]
     pub(super) fn reuse(&self) -> (u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
         (self.hits.load(Relaxed), self.avoided.load(Relaxed))

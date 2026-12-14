@@ -20,7 +20,6 @@ pub(super) struct Source {
     pub(super) size: u64,
     target: Option<[u8; 32]>,
     observed: OnceCell<ETag>,
-    #[cfg(feature = "iceberg-query")]
     pub(super) scan: Option<std::sync::Arc<super::scan::Budget>>,
 }
 
@@ -31,7 +30,6 @@ impl Source {
             path,
             size,
             observed: OnceCell::new(),
-            #[cfg(feature = "iceberg-query")]
             scan: None,
         }
     }
@@ -89,7 +87,6 @@ impl Source {
         range: Range<u64>,
     ) -> Result<Bytes, CatalogError> {
         let len = range.end - range.start;
-        #[cfg(feature = "iceberg-query")]
         if let Some(scan) = &self.scan {
             scan.charge(len)?;
         }
@@ -112,7 +109,6 @@ impl Source {
         }
         // A whole object has one observation. Combining independent ranges
         // needs a generation or strong validator even on unversioned stores.
-        #[cfg(feature = "iceberg-query")]
         if self.scan.is_some()
             && len != self.size
             && !identity.version.as_deref().is_some_and(immutable)

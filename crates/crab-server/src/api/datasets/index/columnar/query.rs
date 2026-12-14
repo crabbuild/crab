@@ -297,10 +297,17 @@ pub(in crate::api::datasets) struct Sql {
     config: String,
     split: String,
     query: String,
+    scan: Option<ScanMode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ScanMode {
+    Full,
 }
 
 // Accept only reductions that can be answered exactly by a verified summary.
-// User input is never executed by a general SQL engine or passed to storage.
+// Every other SELECT requires a bounded scan in the isolated worker.
 fn aggregate(stats: &Stats, sql: &str) -> Result<Value, Problem> {
     if sql.len() > 2048 {
         return Err(input("Query too long"));
@@ -394,6 +401,62 @@ fn aggregate(stats: &Stats, sql: &str) -> Result<Value, Problem> {
     Ok(json!([{(alias):value}]))
 }
 
+async fn sql_rows(
+    server: &Server,
+    principal: &Principal,
+    repo: &Repository,
+    key: &Key,
+    query: &str,
+    data: (&Dataset, bool),
+    cancel: &CancellationToken,
+) -> Result<Response, Problem> {
+    app::membership(server, principal, repo).await?;
+    let (stats, rows) = match observe(server, repo, key).await? {
+        Some(Status::Complete(Receipt::Columnar { root, rows })) => {
+            let stats = load(server, repo, &root).await?.stats;
+            if stats.rows != rows {
+                return Err(Error::Invalid.into());
+            }
+            let result = aggregate(&stats, query)?;
+            (stats, result)
+        }
+        Some(Status::Complete(Receipt::Sharded { root, rows, .. })) => {
+            let stats =
+                sharded::summary(&server.dataset_indexes.sharded, repo, &root, rows).await?;
+            let result = match aggregate(&stats, query) {
+                Err(Problem::Capability) => {
+                    let (data, full) = data;
+                    let _request = server
+                        .dataset_requests
+                        .try_acquire()
+                        .map_err(|_| Problem::Busy)?;
+                    let timing = crate::api::dataset_timing::ReadTiming::default();
+                    let page = rows::PageAdmission::new(&timing);
+                    page.acquire(server).await?;
+                    let reader = sharded::Reader::new(
+                        server,
+                        principal,
+                        repo,
+                        data,
+                        cancel,
+                        &server.dataset_indexes.projections,
+                        Some(&page),
+                    );
+                    sharded::sql::execute(&reader, &root, query, full).await?
+                }
+                result => result?,
+            };
+            (stats, result)
+        }
+        Some(Status::Complete(Receipt::Failed { message })) => return Ok(failed(message)),
+        Some(Status::Complete(_)) => return Err(Problem::Capability),
+        state => return Ok(pending(state)),
+    };
+    Ok::<_, Problem>(no_store(Json(
+        json!({"commit":key.commit.to_string(),"config":key.config,"split":key.split,"source_rows":stats.rows,"rows":rows}),
+    )))
+}
+
 pub(in crate::api::datasets) async fn sql(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -401,13 +464,19 @@ pub(in crate::api::datasets) async fn sql(
     Query(params): Query<Sql>,
 ) -> Result<Response, Problem> {
     let repo = app::repository(&server, &principal, &address)?;
+    let full = params.scan.is_some();
+    let deadline = if full {
+        Duration::from_secs(300)
+    } else {
+        DEADLINE
+    };
     let Ok(admission) = read_admission::acquire_metadata(&server) else {
         return Ok(read_admission::busy());
     };
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
     let read = async {
-        let key = resolve(
+        let (key, data) = resolve_open(
             &server,
             &repo,
             &Selector {
@@ -418,29 +487,22 @@ pub(in crate::api::datasets) async fn sql(
             &cancel,
         )
         .await?;
+        let result = sql_rows(
+            &server,
+            &principal,
+            &repo,
+            &key,
+            &params.query,
+            (&data, full),
+            &cancel,
+        )
+        .await;
+        data.operation.finish(Ok(())).await?;
+        let response = result?;
         app::membership(&server, &principal, &repo).await?;
-        let stats = match observe(&server, &repo, &key).await? {
-            Some(Status::Complete(Receipt::Columnar { root, rows })) => {
-                let stats = load(&server, &repo, &root).await?.stats;
-                if stats.rows != rows {
-                    return Err(Error::Invalid.into());
-                }
-                stats
-            }
-            Some(Status::Complete(Receipt::Sharded { root, rows, .. })) => {
-                sharded::summary(&server.dataset_indexes.sharded, &repo, &root, rows).await?
-            }
-            Some(Status::Complete(Receipt::Failed { message })) => return Ok(failed(message)),
-            Some(Status::Complete(_)) => return Err(Problem::Capability),
-            state => return Ok(pending(state)),
-        };
-        let rows = aggregate(&stats, &params.query)?;
-        app::membership(&server, &principal, &repo).await?;
-        Ok::<_, Problem>(no_store(Json(
-            json!({"commit":key.commit.to_string(),"config":key.config,"split":key.split,"source_rows":stats.rows,"rows":rows}),
-        )))
+        Ok::<_, Problem>(response)
     };
-    let result = tokio::time::timeout(DEADLINE, read)
+    let result = tokio::time::timeout(deadline, read)
         .await
         .map_err(|_| Problem::Timeout)??;
     Ok(read_admission::retain(result, admission))

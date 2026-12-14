@@ -315,6 +315,12 @@ jobs:
           run_test cargo test -p crab-server --locked --lib
           run_test cargo test -p crab-server --locked --bin crab-server
           cargo build -p crab-server --locked --bin crab-server
+          # Exercise the same binary as both SQL child and HTTP server.
+          for test in api::datasets::tests::sql_projects_and_prunes_distributed_lfs_shards \
+            server::peer_e2e_tests::datasets::three_replicas_prepare_and_scan_an_entire_split; do
+            run_test env CRAB_HTTP_CELL_TEST_BINARY="$CARGO_TARGET_DIR/debug/crab-server" \
+              cargo test -p crab-server --locked --lib "$test" -- --ignored --exact --nocapture
+          done
           run_test cargo test -p crab-server --locked --example qualify_http_load
           for test in \
             file_recovery::rustfs_file_commands_recover_exact_commits_after_reply_loss_restart_and_branch_advance \

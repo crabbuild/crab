@@ -13,7 +13,6 @@ use super::{
     Catalog, CatalogError, Failure, Reader, TableMetadata, TableName, dependencies,
     preview::unsupported, tree,
 };
-#[cfg(feature = "iceberg-query")]
 use super::{dependencies::scan, scan_plan::ScanPlan};
 use crate::api::artifact_content::Capture;
 
@@ -74,7 +73,6 @@ pub(super) struct Rows {
     pub payload: Vec<u8>,
 }
 
-#[cfg(feature = "iceberg-query")]
 pub(super) struct InputScan {
     pub table: Uuid,
     pub snapshot: Option<i64>,
@@ -122,7 +120,6 @@ impl<'a> Pinned<'a> {
         })
     }
 
-    #[cfg(feature = "iceberg-query")]
     pub(super) fn commit(&self) -> String {
         self.reader.snapshot.commit_oid().to_string()
     }
@@ -162,13 +159,11 @@ impl<'a> Pinned<'a> {
         }
     }
 
-    #[cfg(feature = "iceberg-query")]
     pub(super) async fn expired(&self) -> CatalogError {
         self.pin.cancellation().cancelled().await;
         lost()
     }
 
-    #[cfg(feature = "iceberg-query")]
     pub(super) async fn scan(
         &self,
         mut bound: Bound,
