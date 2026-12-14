@@ -1,4 +1,9 @@
-use std::{collections::VecDeque, sync::Arc, time::Instant};
+use std::{
+    collections::VecDeque,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::Server;
@@ -12,25 +17,43 @@ use crate::{
 #[derive(Default)]
 pub(crate) struct Scan {
     repositories: VecDeque<Uuid>,
-    refresh: Option<(Instant, Arc<CatalogDocument>)>,
     auth_complete: bool,
     repositories_complete: bool,
 }
 
-impl Scan {
-    pub(super) fn offer_refresh(&mut self, started: Instant, document: Arc<CatalogDocument>) {
-        if self.repositories.is_empty() {
-            self.refresh = Some((started, document));
-        }
-    }
-}
+pub(super) type Refresh = Option<(Instant, Arc<CatalogDocument>)>;
 
-pub(super) enum Trigger {
-    Background,
+pub(super) enum Trigger<'a> {
+    Background(&'a mut watch::Receiver<Refresh>),
     Manual,
 }
 
-pub(super) async fn reconcile(server: &Server, trigger: Trigger) -> Result<ReconcileProgress> {
+impl Trigger<'_> {
+    async fn recent_refresh(self) -> Option<Arc<CatalogDocument>> {
+        let Self::Background(updates) = self else {
+            return None;
+        };
+        if !updates.has_changed().ok()? {
+            return None;
+        }
+        let interval = super::background::CATALOG_INTERVAL;
+        let (started, document) = updates.borrow_and_update().clone()?;
+        if started.elapsed() < interval {
+            return Some(document);
+        }
+        // The refresh worker sleeps for a full interval after finishing its
+        // read. An audit tick at expiry can duplicate every partition read.
+        // Bound the wait so stalled refreshes cannot block outbox discovery.
+        tokio::time::timeout(Duration::from_millis(250), updates.changed())
+            .await
+            .ok()?
+            .ok()?;
+        let (started, document) = updates.borrow_and_update().clone()?;
+        (started.elapsed() < interval).then_some(document)
+    }
+}
+
+pub(super) async fn reconcile(server: &Server, trigger: Trigger<'_>) -> Result<ReconcileProgress> {
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let mut scan = server
         .security_audit_scan
@@ -42,16 +65,10 @@ pub(super) async fn reconcile(server: &Server, trigger: Trigger) -> Result<Recon
     let result = async {
         if scan.repositories.is_empty() {
             let catalog = server.catalog().ok_or(Error::NotFound)?;
-            // Reuse a refresh once for discovery only. A stalled refresher cannot
-            // hide a new outbox, and manual sweeps still start with a fresh read.
-            let document = match scan.refresh.take() {
-                Some((started, document))
-                    if matches!(trigger, Trigger::Background)
-                        && started.elapsed() < super::background::CATALOG_INTERVAL
-                        && document.version >= server.repositories.version() =>
-                {
-                    document
-                }
+            // Compare against the installed version after waiting. A concurrent
+            // installation may already have made this snapshot obsolete.
+            let document = match trigger.recent_refresh().await {
+                Some(document) if document.version >= server.repositories.version() => document,
                 _ => {
                     catalog
                         .load_snapshot()

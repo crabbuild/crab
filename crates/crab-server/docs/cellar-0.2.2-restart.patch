@@ -1,0 +1,507 @@
+--- a/durability/log/mod.rs
++++ b/durability/log/mod.rs
+@@ -4224,6 +4224,9 @@
+     /// cycle saw a candidate, the wait applied after the last empty cycle,
+     /// and when the next cycle may start.
+     other_generation_gc_idle: std::sync::Mutex<IdleSweep>,
++    // Only dead, logless records qualify. The next sweep must see the
++    // same provider token before it can skip a GET for that node.
++    retired_without_log: Mutex<HashMap<String, String>>,
+     /// Sessions whose bundle subtree one sweep pass confirmed empty:
+     /// a permanent tombstone (dead-lease GC never deletes a folded
+     /// record) must not cost a bundle LIST on every sweep tick forever
+@@ -4848,6 +4851,7 @@
+             recovery_gather_peak_bytes: std::sync::atomic::AtomicU64::new(0),
+             predecessors_clean: std::sync::atomic::AtomicBool::new(false),
+             recovery_locks: Mutex::new(BTreeMap::new()),
++            retired_without_log: Mutex::new(HashMap::new()),
+             gc_confirmed_empty: Mutex::new(std::collections::HashSet::new()),
+             epoch_gc_due: Mutex::new(BTreeMap::new()),
+             declared_bundle_losses: Mutex::new(BTreeSet::new()),
+@@ -6968,7 +6972,8 @@
+         if !self.other_generation_gc_idle.lock().unwrap().due(mono_ms()) {
+             return Ok(());
+         }
+-        crate::asyncrt::timeout(std::time::Duration::from_secs(2), async {
++        let deadline = mono_ms().saturating_add(2_000);
++        crate::asyncrt::timeout_at(deadline, async {
+             let mut cursor = self.other_generation_gc_cursor.lock().await;
+             let prefix = format!("log/{}/{}/", self.node, self.lineage);
+             let page = self
+@@ -6982,67 +6987,77 @@
+                 .await?;
+             let mut covered = HashMap::new();
+             let mut deletable = Vec::new();
+-            for meta in page.objects {
+-                let key = meta.key;
+-                // Advance even on skipped, corrupt or unavailable objects.
+-                // Cancellation keeps this progress and the next pass wraps.
+-                *cursor = Some(key.clone());
+-                let Some(rest) = key.strip_prefix(&prefix) else {
+-                    continue;
+-                };
+-                let Some((generation, tail)) = rest.split_once('/') else {
+-                    continue;
+-                };
+-                if format!("{}/{}/{generation}", self.node, self.lineage) == self.session {
+-                    continue;
+-                }
+-                let bundle = tail.starts_with("bundle/");
+-                if !bundle && !tail.starts_with("recovered/") {
+-                    continue;
+-                }
+-                self.other_generation_gc_idle.lock().unwrap().found = true;
+-                let Ok(Some((bytes, _))) = self.bucket.get(&key).await else {
+-                    continue;
+-                };
+-                let cells = if bundle {
+-                    let Ok(rows) = cellar_ltx::bundle::decode_rows(&bytes) else {
++            // Finish the proven batch even if a later coverage read stalls.
++            // Keep the hard two-second bound, including the delete request.
++            let scan = async {
++                for meta in page.objects {
++                    let key = meta.key;
++                    // Advance even on skipped, corrupt or unavailable objects.
++                    // Cancellation keeps this progress and the next pass wraps.
++                    *cursor = Some(key.clone());
++                    let Some(rest) = key.strip_prefix(&prefix) else {
+                         continue;
+                     };
+-                    rows.into_iter()
+-                        .map(|row| recovery_progress::CoveredCell {
+-                            cell: row.cell,
+-                            epoch: row.cell_epoch,
+-                            through: row.txid,
+-                        })
+-                        .collect()
+-                } else {
+-                    let Ok(cells) = recovery_progress::decode_checkpoint(&key, &bytes) else {
++                    let Some((generation, tail)) = rest.split_once('/') else {
+                         continue;
+                     };
+-                    cells
+-                };
+-                let mut safe = true;
+-                for cell in cells {
+-                    let identity = (cell.cell.clone(), cell.epoch);
+-                    let watermark = match covered.get(&identity) {
+-                        Some(through) => *through,
+-                        None => {
+-                            let through =
+-                                self.ltx.observed_covered_txid(&cell.cell, cell.epoch).await;
+-                            covered.insert(identity, through);
+-                            through
++                    if format!("{}/{}/{generation}", self.node, self.lineage) == self.session {
++                        continue;
++                    }
++                    let bundle = tail.starts_with("bundle/");
++                    if !bundle && !tail.starts_with("recovered/") {
++                        continue;
++                    }
++                    self.other_generation_gc_idle.lock().unwrap().found = true;
++                    let Ok(Some((bytes, _))) = self.bucket.get(&key).await else {
++                        continue;
++                    };
++                    let cells = if bundle {
++                        let Ok(rows) = cellar_ltx::bundle::decode_rows(&bytes) else {
++                            continue;
++                        };
++                        rows.into_iter()
++                            .map(|row| recovery_progress::CoveredCell {
++                                cell: row.cell,
++                                epoch: row.cell_epoch,
++                                through: row.txid,
++                            })
++                            .collect()
++                    } else {
++                        let Ok(cells) = recovery_progress::decode_checkpoint(&key, &bytes) else {
++                            continue;
++                        };
++                        cells
++                    };
++                    let mut safe = true;
++                    for cell in cells {
++                        let identity = (cell.cell.clone(), cell.epoch);
++                        let watermark = match covered.get(&identity) {
++                            Some(through) => *through,
++                            None => {
++                                let through =
++                                    self.ltx.observed_covered_txid(&cell.cell, cell.epoch).await;
++                                covered.insert(identity, through);
++                                through
++                            }
++                        };
++                        if !log_tier::bundle_deletable([(cell.through, watermark)]) {
++                            safe = false;
++                            break;
+                         }
+-                    };
+-                    if !log_tier::bundle_deletable([(cell.through, watermark)]) {
+-                        safe = false;
+-                        break;
++                    }
++                    if safe {
++                        deletable.push(key);
+                     }
+                 }
+-                if safe {
+-                    deletable.push(key);
+-                }
+-            }
+-            if !page.truncated {
++            };
++            let exhausted = crate::asyncrt::timeout_at(deadline.saturating_sub(500), scan)
++                .await
++                .is_ok();
++            if !exhausted && deletable.is_empty() {
++                anyhow::bail!("historical generation GC timed out without a verified batch");
++            }
++            if exhausted && !page.truncated {
+                 *cursor = None;
+                 self.other_generation_gc_idle.lock().unwrap().cycle_ended(
+                     mono_ms(),
+@@ -7199,7 +7214,10 @@
+     /// onto the CAS like every other recovery race.
+     pub async fn sweep_dead_leaders(&self) -> anyhow::Result<()> {
+         let now = crate::ownership_store::now_ms();
+-        for meta in self.bucket.list("nodes/").await? {
++        let nodes = self.bucket.list("nodes/").await?;
++        let previous = std::mem::take(&mut *self.retired_without_log.lock().unwrap());
++        let mut retired = HashMap::new();
++        for meta in nodes {
+             let Some(node) = meta
+                 .location
+                 .as_ref()
+@@ -7215,7 +7233,23 @@
+             }
+             // One unreadable record must not end the sweep for every node
+             // sorted after it.
+-            let Ok(Some(folded)) = read_record(&self.bucket, &node).await else {
++            // LIST still discovers replacements on every tick. Missing tokens,
++            // changed generations and all folded logs require a fresh read.
++            if let Some(known) = previous.get(&node) {
++                let listed = self.bucket.backend().token(meta.e_tag, meta.version);
++                if listed.as_ref().ok() == Some(known) {
++                    retired.insert(node, known.clone());
++                    continue;
++                }
++            }
++            let Ok(Some((wire, token))) = read_node_record(&self.bucket, &node).await else {
++                continue;
++            };
++            if wire.expires_ms == 0 && wire.log.is_none() {
++                retired.insert(node, token);
++                continue;
++            }
++            let Ok(Some(folded)) = folded_record(wire, token, "") else {
+                 continue;
+             };
+             let session = format!("{node}/{}/{}", folded.wire.lineage, folded.wire.generation);
+@@ -7260,6 +7294,7 @@
+                 warn!(session, %error, "eager node-log recovery failed");
+             }
+         }
++        *self.retired_without_log.lock().unwrap() = retired;
+         Ok(())
+     }
+
+--- a/durability/log/bundle_index_tests.rs
++++ b/durability/log/bundle_index_tests.rs
+@@ -329,3 +329,245 @@
+     checked??;
+     Ok(())
+ }
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn historical_gc_commits_proved_prefix_before_timeout() -> anyhow::Result<()> {
++    use crate::ltx_replication::Replication;
++    use crate::sdk::{ExecutionDomain, ReplicaStorage, ReplicaStorageOptions, ReplicationOptions};
++    use cellar_ltx::{bundle, ltx, TXID};
++
++    let directory = tempfile::tempdir()?;
++    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
++    let checked = domain
++        .run(async {
++            let bucket = Arc::new(crate::bucket::Bucket::open_dev(
++                &directory.path().join("objects.sqlite"),
++            )?);
++            let ownership = Arc::new(crate::ownership_store::BucketOwnership::new(
++                (*bucket).clone(),
++                (*bucket).clone(),
++                "bundle-index".into(),
++                "bundle-index-generation".into(),
++            ));
++            ownership.prepare_lineage().await?;
++            let replica = Replication::start(
++                &directory.path().join("replicas"),
++                ReplicaStorage::new(
++                    bucket.store.clone(),
++                    ReplicaStorageOptions {
++                        prefix: bucket.prefix.clone(),
++                        ..Default::default()
++                    },
++                )?,
++                ReplicationOptions {
++                    compaction: None,
++                    ..Default::default()
++                },
++            )?;
++            let mut slow = (*bucket).clone();
++            let throttle = Arc::new(object_store::throttle::ThrottledStore::new(
++                bucket.store.clone(),
++                object_store::throttle::ThrottleConfig::default(),
++            ));
++            slow.store = throttle.clone();
++            let manager = Arc::new(NodeLogManager::new(
++                &ownership.log_session()?,
++                Arc::new(slow),
++                Arc::new(OwnLog {
++                    ownership,
++                    nudge: Box::new(|| {}),
++                    write_lock: tokio::sync::Mutex::new(()),
++                }),
++                replica.ltx(),
++                Arc::new(NoPeers),
++                LogOptions::default(),
++            )?);
++            let mut owner = DurabilityOwner::new(manager.clone(), false);
++            let result = async {
++                let header = ltx::Header {
++                    version: ltx::VERSION,
++                    flags: ltx::HEADER_FLAG_NO_CHECKSUM,
++                    page_size: 4096,
++                    commit: 1,
++                    min_txid: TXID(1),
++                    max_txid: TXID(1),
++                    ..Default::default()
++                };
++                let body = bundle::encode(&[bundle::BundleEntry {
++                    cell: "Counter:slow".into(),
++                    cell_epoch: 1,
++                    txid: 1,
++                    bytes: ltx::encode_file(&header, &[(1, vec![0; 4096])], 0)?,
++                }])?;
++
++                let segment = ltx::encode_file(&header, &[(1, vec![0; 4096])], 0)?;
++                manager
++                    .ltx
++                    .upload_raw_l0("Counter:slow", 1, 1, 1, &segment)
++                    .await?;
++                let history = format!("log/{}/{}/old/bundle", manager.node, manager.lineage);
++                let current = format!("log/{}/bundle/live", manager.session);
++                let missing = format!("{history}/uncovered");
++                bucket.put(&current, body.clone()).await?;
++                bucket
++                    .put(
++                        &missing,
++                        bundle::encode(&[bundle::BundleEntry {
++                            cell: "Counter:slow".into(),
++                            cell_epoch: 2,
++                            txid: 1,
++                            bytes: segment,
++                        }])?,
++                    )
++                    .await?;
++                for i in 0..20 {
++                    bucket
++                        .put(&format!("{history}/{i:02}"), body.clone())
++                        .await?;
++                }
++                throttle.config_mut(|cfg| {
++                    cfg.wait_get_per_call = std::time::Duration::from_millis(150)
++                });
++                manager.gc_other_generations().await?;
++                let remaining = bucket.list(&history).await?.len();
++                anyhow::ensure!(
++                    remaining > 1 && remaining < 21,
++                    "expected a partial batch, got {remaining} objects"
++                );
++                throttle.config_mut(|cfg| cfg.wait_get_per_call = std::time::Duration::ZERO);
++                for _ in 0..2 {
++                    manager.gc_other_generations().await?;
++                }
++                anyhow::ensure!(bucket.list(&history).await?.len() == 1);
++                anyhow::ensure!(bucket.get(&missing).await?.is_some());
++                anyhow::ensure!(bucket.get(&current).await?.is_some());
++                anyhow::Ok(())
++            }
++            .await;
++            owner.shutdown_local().await;
++            result
++        })
++        .await;
++    domain.shutdown().await;
++    checked??;
++    Ok(())
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn dead_leader_sweep_reuses_only_unchanged_logless_tombstones() -> anyhow::Result<()> {
++    use crate::ltx_replication::Replication;
++    use crate::sdk::{ExecutionDomain, ReplicaStorage, ReplicaStorageOptions, ReplicationOptions};
++
++    let directory = tempfile::tempdir()?;
++    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
++    let checked = domain
++        .run(async {
++            let bucket = Arc::new(crate::bucket::Bucket::open_dev(
++                &directory.path().join("objects.sqlite"),
++            )?);
++            let ownership = Arc::new(crate::ownership_store::BucketOwnership::new(
++                (*bucket).clone(),
++                (*bucket).clone(),
++                "bundle-index".into(),
++                "bundle-index-generation".into(),
++            ));
++            ownership.prepare_lineage().await?;
++            let replica = Replication::start(
++                &directory.path().join("replicas"),
++                ReplicaStorage::new(
++                    bucket.store.clone(),
++                    ReplicaStorageOptions {
++                        prefix: bucket.prefix.clone(),
++                        ..Default::default()
++                    },
++                )?,
++                ReplicationOptions {
++                    compaction: None,
++                    ..Default::default()
++                },
++            )?;
++            let mut slow = (*bucket).clone();
++            let throttle = Arc::new(object_store::throttle::ThrottledStore::new(
++                object_store::memory::InMemory::new(),
++                object_store::throttle::ThrottleConfig::default(),
++            ));
++            slow.store = throttle.clone();
++            let manager = Arc::new(NodeLogManager::new(
++                &ownership.log_session()?,
++                Arc::new(slow),
++                Arc::new(OwnLog {
++                    ownership,
++                    nudge: Box::new(|| {}),
++                    write_lock: tokio::sync::Mutex::new(()),
++                }),
++                replica.ltx(),
++                Arc::new(NoPeers),
++                LogOptions::default(),
++            )?);
++            let mut owner = DurabilityOwner::new(manager.clone(), false);
++            let result = async {
++                let node = "peer-test";
++                let key = lease_key(node);
++                let mut lease = crate::ownership_store::NodeLeaseWire {
++                    lineage: manager.lineage.clone(),
++                    node: node.into(),
++                    expires_ms: 0,
++                    addr: String::new(),
++                    probe_public_key: String::new(),
++                    peer_protocol: 1,
++                    paced_handoff: true,
++                    generation: "peer-generation".into(),
++                    log: None,
++                    load: Default::default(),
++                };
++                manager
++                    .bucket
++                    .put(&key, serde_json::to_vec(&lease)?)
++                    .await?;
++                manager.sweep_dead_leaders().await?;
++                // A single GET would exceed the entire test window.
++                throttle
++                    .config_mut(|cfg| cfg.wait_get_per_call = std::time::Duration::from_secs(30));
++                crate::asyncrt::timeout(
++                    std::time::Duration::from_secs(2),
++                    manager.sweep_dead_leaders(),
++                )
++                .await??;
++                throttle.config_mut(|cfg| cfg.wait_get_per_call = std::time::Duration::ZERO);
++                // Reuse the key with a sealed record. A fresh read must drive
++                // the sealed-session collector even though expiry is still zero.
++                lease.log = Some(crate::ownership_store::NodeLogWire {
++                    state: "sealed".into(),
++                    epoch: 1,
++                    ensemble: Vec::new(),
++                    tiered: 0,
++                    may_have_fleet_acks: false,
++                    claimant: None,
++                    claimed_ms: None,
++                });
++                let bundle = format!("log/{node}/{}/{}/bundle/1", lease.lineage, lease.generation);
++                manager.bucket.put(&bundle, vec![0]).await?;
++                manager
++                    .bucket
++                    .put(&key, serde_json::to_vec(&lease)?)
++                    .await?;
++                manager.sweep_dead_leaders().await?;
++                anyhow::ensure!(manager.bucket.get(&bundle).await?.is_none());
++                anyhow::ensure!(manager.bucket.get(&key).await?.is_some());
++                anyhow::Ok(())
++            }
++            .await;
++            owner.shutdown_local().await;
++            result
++        })
++        .await;
++    domain.shutdown().await;
++    checked??;
++    Ok(())
++}
++
++#[test]
++fn long_wake_scan_caps_the_advisory_lease() {
++    assert_eq!(crate::wake::waker_ttl_ms(10_000), 30_000);
++    assert_eq!(crate::wake::waker_ttl_ms(600_000), 120_000);
++}
+--- a/fleet/retirement.rs
++++ b/fleet/retirement.rs
+@@ -60,7 +60,7 @@
+         node: &str,
+         tick_ms: u64,
+     ) -> Option<BTreeSet<String>> {
+-        let lease_ttl_ms = tick_ms.saturating_mul(3).min(i64::MAX as u64);
++        let lease_ttl_ms = crate::wake::waker_ttl_ms(tick_ms);
+         if !crate::wake::try_hold_waker(
+             bucket,
+             node,
+@@ -148,7 +148,9 @@
+                     .strip_prefix("nodes/")
+                     .and_then(|key| key.strip_suffix(".json"))?;
+                 match read_node(bucket, key).await {
+-                    Ok(Some((record, _))) if record.node == node => {
++                    // A tombstone is already retired. A successor still appears
++                    // on the next scan and every actual CAS re-reads its authority.
++                    Ok(Some((record, _))) if record.node == node && record.expires_ms != 0 => {
+                         Some((node.to_owned(), record.expires_ms <= now_ms))
+                     }
+                     Ok(_) => None,
+--- a/fleet/wake/mod.rs
++++ b/fleet/wake/mod.rs
+@@ -185,6 +185,12 @@
+     );
+ }
+
++// The idle scan period can be much longer than the time we want a
++// stopped waker to block a successor. Long passes renew at one third.
++pub(crate) fn waker_ttl_ms(tick_ms: u64) -> u64 {
++    tick_ms.saturating_mul(3).min(120_000)
++}
++
+ async fn run_cleanup(
+     bucket: Bucket,
+     ownership: std::sync::Arc<BucketOwnership>,
+@@ -206,13 +212,7 @@
+             }
+         };
+         let now_ms = crate::asyncrt::wall_ms();
+-        let elected = try_hold_waker(
+-            &bucket,
+-            &node,
+-            now_ms,
+-            tick_ms.saturating_mul(3).min(i64::MAX as u64) as i64,
+-        )
+-        .await;
++        let elected = try_hold_waker(&bucket, &node, now_ms, waker_ttl_ms(tick_ms) as i64).await;
+         let live = if elected {
+             crate::dead_node_gc::live_nodes(&bucket, now_ms.max(0) as u64).await
+         } else {

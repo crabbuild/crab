@@ -112,7 +112,10 @@ pub(super) async fn sweep_notification_filing(server: Arc<Server>) -> Result<()>
     }
 }
 
-pub(super) async fn refresh_catalog(server: Arc<Server>) {
+pub(super) async fn refresh_catalog(
+    server: Arc<Server>,
+    updates: tokio::sync::watch::Sender<security_audit::Refresh>,
+) {
     let Some(catalog) = server.catalog() else {
         return;
     };
@@ -164,10 +167,9 @@ pub(super) async fn refresh_catalog(server: Arc<Server>) {
             continue;
         }
         server.catalog_healthy.store(true, Ordering::Release);
-        // A busy audit worker can read its own snapshot. Never queue refresh behind it.
-        if let Ok(mut scan) = server.security_audit_scan.try_lock() {
-            scan.offer_refresh(started, document);
-        }
+        // Publish only after installation succeeds. Discovery never holds a
+        // watch borrow over I/O, so refresh can finish during an audit sweep.
+        updates.send_replace(Some((started, document)));
     }
 }
 
@@ -213,7 +215,10 @@ impl AuditSchedule {
     }
 }
 
-pub(super) async fn sweep_account_audit(server: Arc<Server>) -> Result<()> {
+pub(super) async fn sweep_account_audit(
+    server: Arc<Server>,
+    mut updates: tokio::sync::watch::Receiver<security_audit::Refresh>,
+) -> Result<()> {
     let mut schedule = AuditSchedule::default();
     let mut delay = AUDIT_INTERVAL;
     loop {
@@ -225,7 +230,7 @@ pub(super) async fn sweep_account_audit(server: Arc<Server>) -> Result<()> {
         // target is unavailable. Its own provider stream advances after failures.
         tokio::select! {
             () = server.cancellation.cancelled() => return Ok(()),
-            result = security_audit::reconcile(&server, security_audit::Trigger::Background) => {
+            result = security_audit::reconcile(&server, security_audit::Trigger::Background(&mut updates)) => {
                 delay = schedule.next_delay(result);
             }
         }
