@@ -37,7 +37,11 @@ string or null. Read the Arrow schema before decoding numeric results.
   masks. SQL retains the view throughout execution because the worker can
   request more groups. Losing the pin cancels the query and discards output.
 - The [Repository Cell](../../../crates/crab-server/src/cells/repository/iceberg_query.rs)
-  serializes one attempt per repository. The server captures a candidate Git
+  admits four distinct concurrent requests per repository. A request ID
+  has at most one active attempt across the fleet. Admission selects a
+  free slot and transfers an existing retry binding atomically if its
+  original slot is occupied. Live and recoverable attempts cannot be
+  displaced by unrelated requests. The server captures a candidate Git
   view first. One claim transaction records the actor, placement, ownership
   and request digest together with the commit before any table lookup.
   A local query uses two ledger mutations including release. Distributed
@@ -51,7 +55,12 @@ string or null. Read the Arrow schema before decoding numeric results.
   An ordinary retry recomputes the result. Use ORDER BY with a unique key for stable
   ordering. Recovered tasks can be reused, but execution may repeat.
 - The [server](../../../crates/crab-server/src/iceberg/query.rs) accepts one
-  or two lowercase aliases, 8 KiB of SQL and one active query per process.
+  or two lowercase aliases and 8 KiB of SQL. A shared semaphore limits
+  coordinators, remote tasks and recovery attempts per server. It uses
+  the smaller of CPU job credits and half the effective memory divided
+  by 544 MiB, clamped to one through four slots. With enough credits,
+  2 GiB admits one worker, 4 GiB admits three and 8 GiB admits four.
+  Requests that encounter a full pool or node pressure receive HTTP 503.
   It shares bulk read admission and gives planning and execution a 45-second
   deadline. It rechecks current access before dispatch and delivery.
   Disconnect and shutdown cancel the attempt. A stale lease cannot release
@@ -68,7 +77,8 @@ string or null. Read the Arrow schema before decoding numeric results.
   DataFusion's widened decimal path. Decimal sums accept up to 28 input digits.
 - Each input can span more than 16 MiB of data. Admission now charges
   [selected ranges](#range-planning) and rows. DataFusion receives a
-  128 MiB operator pool with spill disabled. The Unix CPU limit is 15 seconds.
+  128 MiB operator pool with internal operator spill disabled. The
+  distributed map stage uses [separate disk reservations](#recovery-and-cost). The Unix CPU limit is 15 seconds.
   Linux also sets a 1 GiB address-space ceiling. Other systems need external memory isolation.
   More than 10,000 output rows or 4 MiB of Arrow IPC fails the entire query.
   Unsupported inputs include encrypted files, Avro, nested fields, lineage
@@ -188,7 +198,7 @@ The coordinator samples the first eight Cellar leases on demand, with
 a one-second deadline. It orders eligible peers by reported memory use.
 The receiver checks its generation, readiness, memory headroom, worker
 permit and bulk read admission. The task budget reserves half of effective
-memory for server work, then 512 MiB for the worker and decode buffers.
+memory for server work. Each slot reserves 512 MiB for the worker and decode buffers.
 One quarter of the remainder, capped at 8 MiB, must cover four 256 KiB
 partition payloads. A 1 GiB profile declines delegated tasks. RPCs time
 out after ten seconds inside the 45-second execution deadline.
@@ -238,16 +248,30 @@ died resubmits the same request ID and body to collect the result. A new
 request can reclaim sealed scratch space. Normal release deletes the
 chunks. The maintenance loop reclaims abandoned work after expiry.
 
-Each task stores at most 256 KiB of Arrow IPC, base64 encoded in 96 KiB
-chunks below the Cell document limit. Four maps and four reducers retain
-up to 2 MiB of raw input and output, about 2.67 MiB encoded per active
-repository, plus metadata and Cell durability overhead. Each reducer reads
-the bounded map stage and selects its bucket. The current exchange thus
-trades extra Cell traffic for a recoverable handoff. There is no disk spill.
+Each mapper reserves 256 KiB per reducer through the server's local
+staging budget. The worker writes each bucket to an anonymous file in
+that directory. It appends one Arrow IPC stream per alias and enforces
+the limit on every write. The reservation stays live until the worker
+finishes. A skewed bucket can still exceed its limit.
+
+The worker reads the completed files into one bounded message of up to
+1 MiB plus frame lengths. One Cell command commits all the mapper's
+buckets atomically, base64 encoded in 96 KiB chunks. The coordinator
+reads map receipts. Each reducer requests only its own bucket from each
+mapper, up to 1 MiB of raw IPC for four mappers. Scalar and reducer
+outputs retain their 256 KiB per-task limit. The largest exchange retains
+4 MiB of map data and 1 MiB of results per query. Four simultaneous
+exchanges can use 20 MiB raw, about 26.7 MiB encoded, plus metadata,
+durability overhead and transient serialization buffers. Normal release
+removes the chunks. Recovery needs no files from the failed host.
+
+Deploy matching binaries together and drain existing preview requests
+before upgrading. The unreleased single-attempt ledger and worker pipe
+format do not interoperate with the concurrent scheduler.
 
 For a successful N-part scalar query the coordinator and peers use
 N + 3 Cell mutations and N stage or task reads. A shuffle uses 2N + 3
-mutations and 3N - 1 reads. These exclude authorization, Git retention,
+mutations and 3N reads. These exclude authorization, Git retention,
 retries and Cell replication. Discovery costs up to one LIST and eight
 lease GETs per eligible query, or 1,000 LISTs and 8,000 GETs per 1,000
 queries on a large fleet. There is no additional idle polling loop.
@@ -274,38 +298,65 @@ join and automatic recovery with the real lease duration. To run the
 local three-host Spark comparison, use the same disposable settings as
 the integrated check below. Start `iceberg::tests::fleet_demo_server`
 instead of `iceberg::tests::demo_server`, then select the `native-fleet`
-phase. The fixture runs three Cellar hosts in one process, with matching
-native children. The gate checks Spark results and requires two remote
-scans, then measures admitted requests and overload responses under
-concurrent load. It then mixes all three workloads in waves of four
-independent requests for five minutes using 96 distinct request IDs.
-Every wave must make progress. Every admitted request must match the
-Spark rows at the original commit and use both peers. A normal release
-retains only the binding, so retries repeat execution.
+phase. The fixture runs three Cellar hosts in one process, each with a
+4 GiB admission profile and separate native worker children. A profile
+sets admission limits. It does not impose an OS memory limit.
 
-On a shared development Mac, the debug build matched Spark 4.0.3 with
-Iceberg Java 1.11.0 on all 30 admitted requests. Each workload ran ten
-waves of four concurrent requests after warm-up. One request per wave
-was admitted. The other 90 requests returned HTTP 503 under the
-per-repository limit. Both peers completed scans and exchange reductions.
+On a shared Mac, the debug build matched Spark 4.0.3 and Iceberg Java
+1.11.0 on a 108,000-row grouped scan. Three mappers exchanged 1,310,856
+bytes, exceeding their former combined 786,432-byte limit. Each reducer
+consumed its own bucket.
+
+The gate measures four concurrent submissions of **one request ID** in
+each of ten waves per workload after warm-up. In this run, one attempt
+succeeded and three returned HTTP 503 per wave. The sample sizes are
+small and timings depend on other host activity.
 
 | Workload | Admitted median (ms) | Admitted p95 (ms) |
 | --- | ---: | ---: |
-| Scalar aggregate | 128.81 | 195.79 |
-| Grouped aggregate | 222.67 | 257.27 |
-| Grouped join | 261.95 | 279.19 |
+| Scalar aggregate | 174.04 | 440.53 |
+| Grouped aggregate | 402.21 | 828.90 |
+| Grouped join | 522.53 | 584.08 |
 
-Each latency sample contains only ten observations. In a separate run on
-the same host the grouped join median reached 728.14 ms. Compare identical
-hardware and load before drawing conclusions about scale-out speedup.
+The mixed phase uses four **different request IDs** per wave from a
+pool of 96. A normal release retains only the pin binding, so a retry
+executes the SQL again. Each admitted query must match Spark at the
+original commit, use two peer scans and, for exchanges, two peer
+reductions. The gate checks progress in every wave and requires at least
+two admissions in a wave.
 
-The following mixed phase ran for 300.4 seconds. All 850 waves made
-progress. Spark matched 288 scalar aggregates, 276 grouped aggregates
-and 286 grouped joins. The remaining 2,550 requests received HTTP 503.
-A one-second sampler observed about 259 MiB of server process RSS near
-the beginning of the mixed phase and 302 MiB near the end. This includes
-all three hosts and the test harness but excludes worker children. Track
-memory over longer runs and after idle periods before sizing deployments.
+| Local mixed run | Seconds | Waves | Admitted | Busy (503) | Successes/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous single slot | 300.40 | 850 | 850 | 2,550 | 2.83 |
+| Three slots | 304.52 | 243 | 729 | 243 | 2.39 |
+
+The new run admitted three requests per wave, with 245 scalar aggregates,
+245 grouped aggregates and 239 grouped joins. The admission rate rose
+from 25% to 75%. Throughput was lower. The two runs had different host
+load and the driver waits for the slowest request in each wave. Use
+identical hardware and an open-loop load test before claiming speedup.
+
+#### Memory investigation
+
+Two-second samples of the server test process showed about 266 MiB RSS
+at the start of mixed load, a sampled peak of 288 MiB, 225 MiB at the
+end and 225 MiB after 75 seconds idle. The earlier single-slot run grew
+from 259 to 302 MiB. The shared Mac was also compiling other programs.
+RSS can fall under system pressure without freeing live allocations.
+Worker children were sampled separately, with up to six visible at once
+and a peak combined 214 MiB. No worker remained during the idle interval.
+
+At shutdown the in-memory repository store held 10,089 retention objects
+with 12,644,880 payload bytes and **zero live read roots**. Released
+claims remain until repository GC. Deleting them at query completion
+would bypass the retention protocol. Separately, the development Cellar
+bucket's SQLite files including its journal grew from about 17.5 to
+361 MiB on disk during mixed load and stayed there through idle. File
+size does not measure live heap or production storage cost. Repeat with
+a persistent repository backend and measure allocations, checkpoint
+traffic and reclamation through multiple GC windows before sizing nodes.
+
+#### Repeated coordinator failure
 
 The separate `rustfs_iceberg_query_coordinator_loss` test uses the isolated
 RustFS process fixture described in [the table gate](iceberg-tables.md).
@@ -318,12 +369,19 @@ cargo test --locked -p crab-server --features iceberg-query --lib \
   -- --ignored --exact --nocapture
 ```
 
-On isolated loopback RustFS, the test killed the coordinator while its
-Parquet GET was suspended. The peer used a separate connection to RustFS.
-After 115 seconds without a retry, the first request to the survivor
-reused both completed partitions and returned six rows at the original
-commit. Run the fixture on an idle volume. Concurrent builds and storage
-tests on the same disk caused node lease expiry during setup.
+The isolated loopback RustFS run passed both failures in 292.5 seconds.
+It suspended the coordinator's Parquet GET, killed the process and
+withheld client retries for 115 seconds. The second server recovered the
+scalar count. After the original server restarted, the second server
+still owned the repository. The test gated and killed that new owner
+during a grouped scan. The restarted server completed both stages.
+Each first retry reused two scan partitions at the original commit and
+returned either the count of six or all six groups. The two gates matter
+because killing an HTTP forwarder disconnects the request while leaving
+the actual coordinator alive.
+
+Run the fixture on an idle volume. Concurrent builds and storage tests
+on the same disk caused node lease expiry during setup.
 
 These checks cannot establish physical multi-host performance, container
 memory isolation or production capacity. Repeat with separate machines

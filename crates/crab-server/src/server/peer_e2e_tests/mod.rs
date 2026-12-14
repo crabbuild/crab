@@ -154,12 +154,7 @@ impl Host {
                 super::storage::transfer_admission(&catalog),
             );
             if let Some((h, memory_bytes)) = fixture {
-                server.cell_capacity.resources.memory_bytes = memory_bytes;
-                server.cell_capacity.admission =
-                    super::capacity::CellRuntimeBudget::from_resources(
-                        server.cell_capacity.resources,
-                    )
-                    .unwrap();
+                server.query_memory(memory_bytes);
                 server.auth = Some(h.replica_auth());
                 server.s3 = h.server.s3.clone();
             }

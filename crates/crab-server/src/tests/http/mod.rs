@@ -803,6 +803,7 @@ impl Harness {
             server.cell_test_runtime = runtime;
             #[cfg(feature = "iceberg-query")]
             if let Some((_, fleet)) = query {
+                server.query_memory(4 << 30);
                 server.iceberg.fleet = Some(fleet);
             }
             server.cursor_key = [7; 32];

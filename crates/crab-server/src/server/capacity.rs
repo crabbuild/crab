@@ -84,10 +84,22 @@ impl CellRuntimeBudget {
 
 impl CellCapacityReport {
     #[cfg(feature = "iceberg-query")]
+    pub(crate) fn iceberg_slots(&self) -> usize {
+        // Reserve half the node for non-query work. Each extra worker needs
+        // the full decode allowance plus its own exchange and transport buffers.
+        let memory = self.resources.memory_bytes / 2 / (544 * MIB);
+        self.resources
+            .job_credits
+            .min(memory as usize)
+            .clamp(1, crate::cells::repository::iceberg_query::MAX_ACTIVE)
+    }
+
+    #[cfg(feature = "iceberg-query")]
     pub(crate) fn iceberg_task_bytes(&self) -> usize {
         // Keep half for the server and 512 MiB for the operator pool, decode
         // buffers and worker overhead. Budget four copies of the task frame.
-        let spare = (self.resources.memory_bytes / 2).saturating_sub(512 * MIB);
+        let spare = (self.resources.memory_bytes / 2 / self.iceberg_slots() as u64)
+            .saturating_sub(512 * MIB);
         (spare / 4).min(8 * MIB) as usize
     }
 

@@ -119,6 +119,11 @@ pub(super) async fn execute(
         request: request.request_id,
         lease: Uuid::now_v7(),
     };
+    // Local execution shares the node with peer and recovery workers. A
+    // pressured node must not convert refused remote work into more local load.
+    if !server.accepts_query_work() {
+        return Err(busy());
+    }
     let permit = Arc::clone(&server.iceberg.queries)
         .try_acquire_owned()
         .map_err(|_| busy())?;

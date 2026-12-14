@@ -515,7 +515,10 @@ async fn exchange_colocates_null_groups_and_matches_keys_from_other_mappers() {
                 query,
                 sql,
                 aliases,
-                Operation::Map { partitions: parts },
+                Operation::Map {
+                    partitions: parts,
+                    directory: std::env::temp_dir(),
+                },
                 || Err("unexpected read".into()),
             )
             .await
@@ -524,7 +527,7 @@ async fn exchange_colocates_null_groups_and_matches_keys_from_other_mappers() {
         }
         let mut out = Vec::new();
         for bucket in 0..parts {
-            let mut queue = maps.iter().cloned();
+            let mut queue = maps.iter_mut().map(|map| frame(map).unwrap());
             let bytes = exchange::run(
                 make(0).await,
                 sql,
@@ -539,6 +542,7 @@ async fn exchange_colocates_null_groups_and_matches_keys_from_other_mappers() {
             .unwrap();
             out.push(Bytes::from(bytes));
         }
+        assert!(maps.iter().all(Bytes::is_empty));
         let mut queue = out.into_iter();
         let result = exchange::run(
             make(0).await,

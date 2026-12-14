@@ -4,7 +4,7 @@ use super::{
     Catalog, CatalogError, Failure,
     dependencies::scan::Metrics,
     query::{self, Prepared, Worker, busy},
-    scan_plan::Operation,
+    scan_plan::{BUCKET_BYTES, Operation},
     snapshot::Pinned,
 };
 use crate::{
@@ -12,7 +12,7 @@ use crate::{
     app,
     cells::{
         application::OwnerNode,
-        repository::iceberg_query::{Action, Attempt, Inspect, Job, MAX_PART, Part, Stage},
+        repository::iceberg_query::{Action, Attempt, Inspect, Job, MAX_PART, Part, Select, Stage},
     },
     peer::tls::PeerTlsIdentity,
     repository::Repository,
@@ -109,12 +109,12 @@ async fn inspect(
     server: &Server,
     repo: &Repository,
     lease: Attempt,
-    stage: Option<usize>,
+    select: Select,
 ) -> Result<Stage, CatalogError> {
     let cell = app::repository_cell(server, repo).map_err(super::app_failure)?;
     app::query_output(
         cell.client
-            .query::<Inspect>(&cell.target, None, (lease, stage))
+            .query::<Inspect>(&cell.target, None, (lease, select))
             .await,
     )
     .map_err(super::app_failure)?
@@ -128,18 +128,33 @@ fn complete(parts: Vec<Option<Part>>) -> Result<Vec<Part>, CatalogError> {
 async fn checkpoint(
     catalog: &Catalog,
     task: Task,
-    bytes: &[u8],
+    job: &Job,
+    mut bytes: &[u8],
     metrics: &[Metrics],
 ) -> Result<(), CatalogError> {
-    if bytes.len() > MAX_PART {
-        return Err(CatalogError::BadRequest(
-            "Query exceeds the distributed partition budget".into(),
-        ));
+    let mut buckets = Vec::new();
+    if job.exchange && task.slot < job.partitions {
+        for _ in 0..job.partitions {
+            let length = u32::from_le_bytes(*bytes.first_chunk().ok_or_else(busy)?) as usize;
+            bytes = &bytes[4..];
+            if length > MAX_PART || length > bytes.len() {
+                return Err(busy());
+            }
+            buckets.push(STANDARD.encode(&bytes[..length]));
+            bytes = &bytes[length..];
+        }
+        if !bytes.is_empty() {
+            return Err(busy());
+        }
+    } else {
+        if bytes.len() > MAX_PART {
+            return Err(CatalogError::BadRequest(
+                "Query exceeds the distributed partition budget".into(),
+            ));
+        }
+        buckets.push(STANDARD.encode(bytes));
     }
-    let part = Part {
-        data: STANDARD.encode(bytes),
-        metrics: serde_json::to_string(metrics).map_err(|_| busy())?,
-    };
+    let metrics = serde_json::to_string(metrics).map_err(|_| busy())?;
     query::authorize(catalog).await?;
     query::change(
         &catalog.server,
@@ -147,7 +162,8 @@ async fn checkpoint(
         task.lease,
         Action::Complete {
             slot: task.slot,
-            part,
+            buckets,
+            metrics,
         },
     )
     .await?;
@@ -166,8 +182,21 @@ async fn scan(
     for input in &mut prepared.inputs {
         input.scan.partition(task.slot, job.partitions);
     }
+    // Hold the reservation through worker exit. Only the server chooses
+    // the scratch root, and the worker opens anonymous files beneath it.
+    let scratch;
     let operation = if job.exchange {
+        scratch = catalog
+            .server
+            .local_staging
+            .create(
+                (BUCKET_BYTES * job.partitions) as u64,
+                &catalog.server.cancellation,
+            )
+            .await
+            .map_err(|_| busy())?;
         Operation::Map {
+            directory: scratch.path().to_owned(),
             partitions: job.partitions,
         }
     } else {
@@ -192,13 +221,13 @@ async fn run_scan(
     task: Task,
 ) -> Result<(), CatalogError> {
     let (metrics, bytes) = scan(catalog, prepared, job, task).await?;
-    checkpoint(catalog, task, &bytes, &metrics).await
+    checkpoint(catalog, task, job, &bytes, &metrics).await
 }
 
 async fn run_remote(server: Arc<Server>, task: Task) -> Result<(), CatalogError> {
     let _bulk = read_admission::acquire_bulk(&server).map_err(|_| busy())?;
     let repo = server.repositories.by_id(task.repo).ok_or_else(busy)?;
-    let Stage { job, .. } = inspect(&server, &repo, task.lease, None).await?;
+    let Stage { job, .. } = inspect(&server, &repo, task.lease, Select::Job).await?;
     let (catalog, request) = query::persisted(&server, &repo, &job).await?;
     let reader = Pinned::open(&catalog).await?;
     let execute = async {
@@ -215,7 +244,13 @@ async fn run_remote(server: Arc<Server>, task: Task) -> Result<(), CatalogError>
         {
             return Err(busy().into());
         }
-        let stage = inspect(&server, &repo, task.lease, Some(0)).await?;
+        let stage = inspect(
+            &server,
+            &repo,
+            task.lease,
+            Select::Bucket(task.slot - job.partitions),
+        )
+        .await?;
         let maps = complete(stage.parts)?;
         let op = Operation::Reduce {
             partitions: job.partitions,
@@ -231,7 +266,7 @@ async fn run_remote(server: Arc<Server>, task: Task) -> Result<(), CatalogError>
     // The coordinator may consume an unacknowledged slot. Finish the
     // peer's retained read and check its pin before making the slot visible.
     let (metrics, bytes) = reader.finish(result).await?;
-    checkpoint(&catalog, task, &bytes, &metrics).await
+    checkpoint(&catalog, task, &job, &bytes, &metrics).await
 }
 
 async fn dispatch(fleet: &Fleet, peer: &NodeView, task: Task) -> bool {
@@ -391,12 +426,12 @@ struct Assignment<'a, 'pin> {
 }
 
 impl Assignment<'_, '_> {
-    async fn parts(&self, stage: usize) -> Result<Vec<Option<Part>>, CatalogError> {
+    async fn parts(&self, select: Select) -> Result<Vec<Option<Part>>, CatalogError> {
         Ok(inspect(
             &self.catalog.server,
             &self.catalog.repository,
             self.lease,
-            Some(stage),
+            select,
         )
         .await?
         .parts)
@@ -412,7 +447,7 @@ impl Assignment<'_, '_> {
         for stage in 0..=usize::from(self.job.exchange) {
             let mut reused = vec![false; partitions];
             if recovering {
-                for (slot, part) in self.parts(stage).await?.iter().enumerate() {
+                for (slot, part) in self.parts(Select::Stage(stage)).await?.iter().enumerate() {
                     reused[slot] = part.is_some();
                 }
             }
@@ -432,7 +467,7 @@ impl Assignment<'_, '_> {
                     if let Some(plan) = initial.take() {
                         run_scan(self.catalog, plan, self.job, task(0)).await?;
                     } else {
-                        self.reduce(task(0), &statement, &schemas, &results).await?;
+                        self.reduce(task(0), &statement, &schemas).await?;
                     }
                 } else {
                     drop(initial.take());
@@ -443,7 +478,7 @@ impl Assignment<'_, '_> {
             owner?;
             // An RPC acknowledgement is only a hint. Always use the committed
             // slot, including when a worker vanished just after committing it.
-            let mut slots = self.parts(stage).await?;
+            let mut slots = self.parts(Select::Stage(stage)).await?;
             let mut missed = false;
             for (i, slot) in slots.iter().enumerate() {
                 if slot.is_none() {
@@ -452,12 +487,12 @@ impl Assignment<'_, '_> {
                         let plan = Prepared::open(self.catalog, self.reader, self.request).await?;
                         run_scan(self.catalog, plan, self.job, task(i)).await?;
                     } else {
-                        self.reduce(task(i), &statement, &schemas, &results).await?;
+                        self.reduce(task(i), &statement, &schemas).await?;
                     }
                 }
             }
             if missed {
-                slots = self.parts(stage).await?;
+                slots = self.parts(Select::Stage(stage)).await?;
             }
             results = complete(slots)?;
             if stage == 1 {
@@ -478,8 +513,7 @@ impl Assignment<'_, '_> {
                             remote,
                             i > 0 && !remote && !reused[i],
                             reused[i],
-                            part.data.len() / 4 * 3
-                                - (part.data.len() - part.data.trim_end_matches('=').len()),
+                            part.bytes,
                             self.job.exchange,
                         );
                     }
@@ -501,21 +535,16 @@ impl Assignment<'_, '_> {
         task: Task,
         statement: &[u8],
         schemas: &[Vec<u8>],
-        maps: &[Part],
     ) -> Result<(), CatalogError> {
+        let bucket = task.slot - self.job.partitions;
+        let maps = complete(self.parts(Select::Bucket(bucket)).await?)?;
         let mut worker = Worker::spawn()?;
         worker.prepare(statement, schemas).await?;
         let partitions = self.job.partitions;
         let bytes = worker
-            .combine(
-                Operation::Reduce {
-                    partitions,
-                    bucket: task.slot - partitions,
-                },
-                maps,
-            )
+            .combine(Operation::Reduce { partitions, bucket }, &maps)
             .await?;
-        checkpoint(self.catalog, task, &bytes, &[]).await
+        checkpoint(self.catalog, task, self.job, &bytes, &[]).await
     }
 }
 

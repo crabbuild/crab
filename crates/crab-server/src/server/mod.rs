@@ -135,7 +135,8 @@ impl Server {
             "test".into(),
         ));
         let local_staging = crate::local_disk::LocalStaging::for_test();
-        let iceberg = crate::iceberg::State::new(local_staging.test_cache_root());
+        let iceberg =
+            crate::iceberg::State::new(local_staging.test_cache_root(), &capacity::for_test());
         #[cfg(feature = "provider-cdn")]
         let lfs_read_cache = lfs_read_cache(
             local_staging.test_cache_root().join("lfs-read-cache"),
@@ -191,6 +192,15 @@ impl Server {
             metrics,
             security_audit_scan: Default::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn query_memory(&mut self, bytes: u64) {
+        self.cell_capacity.resources.memory_bytes = bytes;
+        self.cell_capacity.admission =
+            capacity::CellRuntimeBudget::from_resources(self.cell_capacity.resources).unwrap();
+        self.iceberg =
+            crate::iceberg::State::new(self.local_staging.test_cache_root(), &self.cell_capacity);
     }
 
     pub(crate) fn cells(&self) -> Option<Arc<crate::cells::CellClient>> {
@@ -303,12 +313,15 @@ impl Server {
     }
 
     #[cfg(feature = "iceberg-query")]
-    pub(crate) fn iceberg_task_bytes(&self) -> usize {
-        if self
-            .native_services
+    pub(crate) fn accepts_query_work(&self) -> bool {
+        self.native_services
             .as_ref()
-            .is_some_and(|services| !services.can_delegate())
-        {
+            .is_none_or(|services| services.can_delegate())
+    }
+
+    #[cfg(feature = "iceberg-query")]
+    pub(crate) fn iceberg_task_bytes(&self) -> usize {
+        if !self.accepts_query_work() {
             return 0;
         }
         self.cell_capacity.iceberg_task_bytes()
@@ -589,7 +602,7 @@ pub async fn serve(config: Config) -> Result<()> {
     let transfer_admission = storage::transfer_admission(&catalog);
     let dataset_projections =
         transfer_admission.dataset_projections(capacity.dataset_projection_slots());
-    let iceberg = crate::iceberg::State::new(&config.cells.data_dir);
+    let iceberg = crate::iceberg::State::new(&config.cells.data_dir, &capacity);
     #[cfg(feature = "iceberg-query")]
     let iceberg = {
         let mut iceberg = iceberg;

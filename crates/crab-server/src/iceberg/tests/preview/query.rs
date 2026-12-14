@@ -465,3 +465,74 @@ async fn constrained_peer_declines_before_opening_a_worker() {
     })
     .await;
 }
+
+#[cfg(feature = "iceberg-query")]
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_claims_keep_pins_when_a_retry_moves_to_another_lane() {
+    use crate::{
+        cells::repository::iceberg_query::{Action, Attempt, MAX_ACTIVE, Outcome},
+        iceberg::{CatalogError, query::change},
+    };
+    let h = Harness::with_ci_key("iceberg-concurrency").await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let new_attempt = || Attempt {
+        request: Uuid::now_v7(),
+        lease: Uuid::now_v7(),
+    };
+    let claim = |attempt, commit: &str| {
+        change(
+            &h.server,
+            &repo,
+            attempt,
+            Action::Claim {
+                digest: "same".into(),
+                commit: Some(commit.into()),
+            },
+        )
+    };
+    let first = new_attempt();
+    claim(first, "original").await.unwrap();
+    change(&h.server, &repo, first, Action::Release)
+        .await
+        .unwrap();
+    let mut live = vec![];
+    for _ in 1..MAX_ACTIVE {
+        let current = new_attempt();
+        claim(current, "moved").await.unwrap();
+        live.push(current);
+    }
+    let retry = Attempt {
+        lease: Uuid::now_v7(),
+        ..first
+    };
+    assert_eq!(
+        claim(retry, "moved").await.unwrap(),
+        Outcome::Claimed(Some("original".into()))
+    );
+    assert!(matches!(
+        claim(new_attempt(), "new").await,
+        Err(CatalogError::Unavailable(_))
+    ));
+    assert!(
+        change(&h.server, &repo, first, Action::Release)
+            .await
+            .is_err()
+    );
+    for attempt in live {
+        change(&h.server, &repo, attempt, Action::Release)
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        claim(first, "new").await,
+        Err(CatalogError::Unavailable(_))
+    ));
+    change(&h.server, &repo, retry, Action::Release)
+        .await
+        .unwrap();
+    h.close().await;
+}

@@ -923,7 +923,7 @@ async fn demo_server() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "disposable three-replica Spark and DataFusion qualification"]
 async fn fleet_demo_server() {
-    crate::server::peer_e2e_tests::query_cluster(&[2 << 30; 2], async |h, _| demo(h).await).await;
+    crate::server::peer_e2e_tests::query_cluster(&[4 << 30; 2], async |h, _| demo(h).await).await;
 }
 
 async fn demo(h: Harness) {
@@ -942,6 +942,30 @@ async fn demo(h: Harness) {
     std::fs::write(&settings, env).unwrap();
     println!("Demo settings: {}", settings.display());
     tokio::signal::ctrl_c().await.unwrap();
+    #[cfg(feature = "iceberg-query")]
+    if h.server.iceberg.fleet.is_some() {
+        let repo = h
+            .server
+            .repositories
+            .get(&("team".into(), "private".into()))
+            .unwrap();
+        let objects = repo
+            .store
+            .list_prefix(&repo.layout.read_retention_prefix())
+            .await
+            .unwrap();
+        let active = crab_remote::repository_gc::reader_claims(&repo.layout, &objects, None)
+            .await
+            .unwrap();
+        let bytes = objects.iter().map(|o| o.size).sum::<u64>();
+        println!(
+            "Fleet retention objects={} bytes={} active={}",
+            objects.len(),
+            bytes,
+            active.len()
+        );
+        assert!(active.is_empty());
+    }
     for branch in ["iceberg-demo", "main"] {
         println!("Commits on {branch}, newest first:");
         for message in history(&h, &alice, branch).await {

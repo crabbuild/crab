@@ -47,10 +47,20 @@ pub(crate) enum Comparison {
     Ge,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) const BUCKET_BYTES: usize = 256 * 1024;
+
+#[derive(Serialize, Deserialize)]
 pub(crate) enum Operation {
     Execute,
-    Map { partitions: usize },
-    Reduce { partitions: usize, bucket: usize },
-    Merge { partitions: usize },
+    Map {
+        partitions: usize,
+        directory: std::path::PathBuf,
+    },
+    Reduce {
+        partitions: usize,
+        bucket: usize,
+    },
+    Merge {
+        partitions: usize,
+    },
 }

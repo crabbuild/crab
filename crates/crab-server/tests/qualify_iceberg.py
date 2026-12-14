@@ -238,6 +238,12 @@ def native_fleet(spark):
             'write.delete.mode'='merge-on-read') AS SELECT /*+ COALESCE(1) */
             id, CAST(id % 6 AS INT) AS dept FROM range({length})""")
     spark.sql("DELETE FROM crab.qualification.fleet_events WHERE id < 12")
+    # Spread each grouping key across files independently of the reducer
+    # key. Three balanced mappers each exceed the old 256 KiB output cap.
+    spark.sql("""CREATE TABLE crab.qualification.fleet_large USING iceberg
+        PARTITIONED BY (shard) TBLPROPERTIES ('format-version'='3') AS
+        SELECT /*+ COALESCE(1) */ id, CAST(id % 97 AS INT) AS dept,
+        CAST(id DIV 18000 AS INT) AS shard FROM range(108000)""")
     tables = catalog("dev")
     table = tables.load_table("qualification.fleet_events")
     repo = uuid.UUID(urlsplit(table.location()).netloc.split("--")[0])
@@ -285,7 +291,17 @@ def native_fleet(spark):
             assert scan["remote_tasks"] >= 2 and not scan["task_replays"], scan
             if index:
                 assert scan["exchange_bytes"] > 0 and scan["remote_reducers"] >= 2, scan
+            if index == len(cases):
+                assert scan["exchange_bytes"] > 3 * 256 * 1024, scan
+                print("Native fleet large Spark matched, exchange bytes", scan["exchange_bytes"], flush=True)
         return (time.monotonic() - start) * 1000
+
+    large = dict(sources[0], table="fleet_large")
+    expected = spark.sql("""SELECT dept AS k, count(*) AS n, sum(id) AS total
+        FROM crab.qualification.fleet_large GROUP BY dept ORDER BY dept""")
+    workloads.append((dict(sql=cases[1], inputs=[large], rev="dev"),
+                      [row.asDict() for row in expected.collect()]))
+    assert sample((len(cases), str(new_request_id()))) is not None
 
     for index in range(len(cases)):
         job = (index, str(new_request_id()))
@@ -305,19 +321,21 @@ def native_fleet(spark):
     jobs = [(i, str(new_request_id())) for _ in range(32) for i in range(len(cases))]
     admitted = [0] * len(cases)
     waves = 0
+    peak = 0
     start = time.monotonic()
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         while time.monotonic() - start < 300:
             batch = [jobs[(4 * waves + j) % len(jobs)] for j in range(4)]
             wave = list(pool.map(sample, batch))
             assert any(value is not None for value in wave), "mixed load stopped making progress"
+            peak = max(peak, sum(value is not None for value in wave))
             for (index, _), value in zip(batch, wave, strict=True):
                 if value is not None:
                     admitted[index] += 1
             waves += 1
-    assert all(admitted), admitted
+    assert all(admitted) and peak >= 2, (admitted, peak)
     print("Native fleet mixed Spark matched", admitted, "admitted in", waves,
-          "waves,", 4 * waves - sum(admitted), "busy, elapsed seconds",
+          "waves, peak admitted", peak, "busy", 4 * waves - sum(admitted), "elapsed seconds",
           round(time.monotonic() - start, 2), flush=True)
 
 

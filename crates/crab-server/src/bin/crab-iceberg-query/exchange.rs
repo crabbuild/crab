@@ -2,7 +2,7 @@
 //! No two reducers can see the same key, including the NULL group.
 use super::{
     Bytes, DataType, Expr, ExprSchemable, LogicalPlan, MAX_RESULT, Operation, Query, Result,
-    ScanPlan, execute, frame, logical, partial,
+    ScanPlan, execute, logical, partial, scan_plan::BUCKET_BYTES,
 };
 use datafusion::{
     arrow::{
@@ -14,7 +14,33 @@ use datafusion::{
     datasource::MemTable,
 };
 use futures_util::TryStreamExt;
-use std::sync::Arc;
+use std::{
+    fs::File,
+    io::{self, Cursor, Read, Seek, Write},
+    sync::Arc,
+};
+
+// Each reducer owns a file containing one complete IPC stream per alias.
+// Enforce capacity on writes, including IPC headers and stream terminators.
+struct Bucket {
+    file: File,
+    bytes: usize,
+}
+
+impl Write for Bucket {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > BUCKET_BYTES - self.bytes {
+            return Err(io::Error::other("exchange bucket full"));
+        }
+        let written = self.file.write(data)?;
+        self.bytes += written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
 
 pub(super) fn plan(plan: &LogicalPlan, scans: &mut [ScanPlan]) {
     // Sort, limits, nested aggregates, and HAVING need a global stage.
@@ -68,7 +94,7 @@ pub(super) async fn run(
     let exchange = query.plans.iter().all(|scan| scan.exchange.is_some());
     let parts = match operation {
         Operation::Merge { partitions } if scalar || exchange => partitions,
-        Operation::Map { partitions } if exchange => partitions,
+        Operation::Map { partitions, .. } if exchange => partitions,
         Operation::Reduce { partitions, bucket } if exchange && bucket < partitions => partitions,
         _ => return Err("invalid exchange".into()),
     };
@@ -85,8 +111,10 @@ pub(super) async fn run(
         }
         return concatenate(parts, next);
     }
-    if let Operation::Reduce { bucket, .. } = operation {
-        let mut maps = (0..parts).map(|_| next()).collect::<Result<Vec<_>>>()?;
+    if let Operation::Reduce { .. } = operation {
+        let mut maps = (0..parts)
+            .map(|_| next().map(Cursor::new))
+            .collect::<Result<Vec<_>>>()?;
         for name in aliases {
             let schema = query
                 .ctx
@@ -95,30 +123,38 @@ pub(super) async fn run(
                 .schema();
             let mut batches = Vec::new();
             for map in &mut maps {
-                for i in 0..parts {
-                    let bytes = frame(map)?;
-                    if i == bucket {
-                        let stream = StreamReader::try_new(bytes.as_ref(), None)?;
-                        if stream.schema() != schema {
-                            return Err("exchange schema".into());
-                        }
-                        for batch in stream {
-                            batches.push(batch?);
-                        }
-                    }
+                let stream = StreamReader::try_new(map, None)?;
+                if stream.schema() != schema {
+                    return Err("exchange schema".into());
+                }
+                for batch in stream {
+                    batches.push(batch?);
                 }
             }
             let table = MemTable::try_new(schema, vec![batches])?;
             query.ctx.register_table(name.as_str(), Arc::new(table))?;
         }
-        if maps.iter().any(|m| !m.is_empty()) {
+        if maps
+            .iter()
+            .any(|m| m.position() != m.get_ref().len() as u64)
+        {
             return Err("trailing exchange data".into());
         }
         // Rebind the original query so all filters run against the shuffled rows.
         query.plan = logical(&query.ctx, sql, aliases).await?;
         return execute(query).await;
     }
-    let mut output = Vec::new();
+    let Operation::Map { directory, .. } = operation else {
+        return Err("invalid shuffle".into());
+    };
+    let mut buckets = (0..parts)
+        .map(|_| {
+            Ok(Bucket {
+                file: tempfile::tempfile_in(&directory)?,
+                bytes: 0,
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     for (name, plan) in aliases.iter().zip(&query.plans) {
         let mut stream = query
             .ctx
@@ -128,8 +164,9 @@ pub(super) async fn run(
             .await?;
         let schema = stream.schema();
         let index = schema.index_of(plan.exchange.as_deref().ok_or("missing key")?)?;
-        let mut writers = (0..parts)
-            .map(|_| StreamWriter::try_new(Vec::new(), &schema))
+        let mut writers = buckets
+            .iter_mut()
+            .map(|bucket| StreamWriter::try_new(bucket, &schema))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         while let Some(batch) = stream.try_next().await? {
             let column = batch.column(index).as_any();
@@ -148,19 +185,18 @@ pub(super) async fn run(
                     w.write(&selected)?;
                 }
             }
-            if output.len() + writers.iter().map(|w| w.get_ref().len()).sum::<usize>() > MAX_RESULT
-            {
-                return Err("exchange limit".into());
-            }
         }
-        for writer in writers {
-            let bytes = writer.into_inner()?;
-            output.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-            output.extend_from_slice(&bytes);
-            if output.len() > MAX_RESULT {
-                return Err("exchange limit".into());
-            }
+        for mut writer in writers {
+            writer.finish()?;
         }
+    }
+    let mut output = Vec::with_capacity(buckets.iter().map(|b| b.bytes + 4).sum());
+    for mut bucket in buckets {
+        output.extend_from_slice(&(bucket.bytes as u32).to_le_bytes());
+        bucket.file.rewind()?;
+        let start = output.len();
+        output.resize(start + bucket.bytes, 0);
+        bucket.file.read_exact(&mut output[start..])?;
     }
     Ok(output)
 }

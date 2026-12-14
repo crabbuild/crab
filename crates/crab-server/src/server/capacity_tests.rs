@@ -121,3 +121,14 @@ fn iceberg_peer_admission_preserves_server_headroom() {
         assert_eq!(report.iceberg_task_bytes(), expected as usize);
     }
 }
+
+#[cfg(feature = "iceberg-query")]
+#[test]
+fn concurrent_queries_are_bounded_by_memory_and_job_credits() {
+    for (gib, credits, expected) in [(2, 4, 1), (4, 4, 3), (8, 2, 2), (32, 16, 4)] {
+        let mut resources = local_resources(gib * GIB, 32 * GIB, 1024);
+        resources.job_credits = credits;
+        let report = CellCapacityReport::from_resources(resources).unwrap();
+        assert_eq!(report.iceberg_slots(), expected);
+    }
+}
