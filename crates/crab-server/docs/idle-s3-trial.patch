@@ -1,0 +1,203 @@
+--- a/crates/crab-server/src/cells/runtime.rs
++++ b/crates/crab-server/src/cells/runtime.rs
+@@ -218,7 +218,12 @@
+             idle_evict_ms: None,
+             pressure: budget.pressure(),
+         },
+-        lease_ttl_ms: 10_000,
++        // Maintenance nodes must finish inside the initializer's lease expiry budget.
++        lease_ttl_ms: if config.cells.durability == CellDurabilityMode::Fleet {
++            120_000
++        } else {
++            10_000
++        },
+         placement_weight: 1,
+         generation: owner.generation.clone(),
+         resume_generation: None,
+@@ -241,6 +246,10 @@
+     // Large Cells publish handoff snapshots before releasing ownership. Keep
+     // the SDK's no-progress bound, with time inside the 110-second server drain.
+     node_config.shutdown.total_ms = 90_000;
++    if config.cells.durability == CellDurabilityMode::Fleet {
++        node_config.maintenance.fleet_sample_period = std::time::Duration::from_secs(120);
++        node_config.maintenance.wake_period = std::time::Duration::from_secs(600);
++    }
+     let replica_storage = ReplicaStorage::new(
+         bucket.store.clone(),
+         ReplicaStorageOptions {
+--- a/crates/crab-server/src/server/background.rs
++++ b/crates/crab-server/src/server/background.rs
+@@ -21,12 +21,12 @@
+ pub(super) const CATALOG_INTERVAL: Duration = Duration::from_secs(5);
+ const PROJECTION_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+ /// Longest a swept repository's verified snapshot is reused while it stays idle.
+-const PROJECTION_PROBE_MAX: Duration = Duration::from_secs(60);
++const PROJECTION_PROBE_MAX: Duration = IDLE_SCAN;
+ const PROJECTION_SWEEP_BATCH: usize = 16;
+ const PROJECTION_RETRY_BASE: Duration = Duration::from_secs(10);
+ const PROJECTION_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
+ const AUDIT_INTERVAL: Duration = Duration::from_secs(1);
+-const AUDIT_IDLE_MAX: Duration = Duration::from_secs(10);
++const IDLE_SCAN: Duration = Duration::from_secs(600);
+
+ pub(super) async fn sweep_git_publications(server: Arc<Server>) -> Result<()> {
+     let Some(catalog) = server.catalog() else {
+@@ -37,7 +37,7 @@
+     loop {
+         tokio::select! {
+             () = server.cancellation.cancelled() => return Ok(()),
+-            () = tokio::time::sleep(Duration::from_secs(10)) => {}
++            () = tokio::time::sleep(IDLE_SCAN) => {}
+         }
+         let pins = crab_coordination::PublicationPin::repositories(root.store.inner(), &global)?;
+         let mut batches = pins.chunks(16);
+@@ -101,7 +101,7 @@
+             result = sweep => match result {
+                 Ok(progress) => {
+                     before = progress.next;
+-                    delay = if before.is_some() { Duration::from_secs(1) } else { Duration::from_secs(60) };
++                    delay = if before.is_some() { Duration::from_secs(1) } else { IDLE_SCAN };
+                 }
+                 Err(error) => {
+                     tracing::warn!(%error, "notification filing sweep will be retried");
+@@ -122,7 +122,7 @@
+     loop {
+         tokio::select! {
+             () = server.cancellation.cancelled() => return,
+-            () = tokio::time::sleep(CATALOG_INTERVAL) => {}
++            () = tokio::time::sleep(IDLE_SCAN) => {}
+         }
+         let active_version = server.repositories.version();
+         let started = Instant::now();
+@@ -186,7 +186,6 @@
+
+ #[derive(Default)]
+ struct AuditSchedule {
+-    idle_delay: Duration,
+     busy: bool,
+ }
+
+@@ -206,12 +205,11 @@
+         if !progress.sweep_complete {
+             return AUDIT_INTERVAL;
+         }
+-        self.idle_delay = if std::mem::take(&mut self.busy) {
++        if std::mem::take(&mut self.busy) {
+             AUDIT_INTERVAL
+         } else {
+-            (self.idle_delay.max(AUDIT_INTERVAL) * 2).min(AUDIT_IDLE_MAX)
+-        };
+-        self.idle_delay
++            IDLE_SCAN
++        }
+     }
+ }
+
+@@ -271,11 +269,13 @@
+ pub(super) async fn sweep_projections(server: Arc<Server>) -> Result<()> {
+     let mut cursor = 0_usize;
+     let mut states = HashMap::<Uuid, ProjectionSweepState>::new();
++    let mut delay = PROJECTION_SWEEP_INTERVAL;
+     loop {
+         tokio::select! {
+             () = server.cancellation.cancelled() => return Ok(()),
+-            () = tokio::time::sleep(PROJECTION_SWEEP_INTERVAL) => {}
++            () = tokio::time::sleep(delay) => {}
+         }
++        delay = IDLE_SCAN;
+         let repositories = server.repositories.values();
+         if repositories.is_empty() {
+             continue;
+--- a/crates/crab-server/src/auth/scim/mod.rs
++++ b/crates/crab-server/src/auth/scim/mod.rs
+@@ -508,7 +508,7 @@
+     if let Ok(issuer) = Issuer::new(server) {
+         match issuer.sweep().await {
+             Ok(issuer::DirectoryState::Absent) if issuer.auth.scim_key.is_none() => {
+-                return Duration::from_secs(10);
++                return Duration::from_secs(600);
+             }
+             Ok(_) => {}
+             Err(error) => {
+--- a/crates/crab-server/src/server/mentions.rs
++++ b/crates/crab-server/src/server/mentions.rs
+@@ -33,7 +33,7 @@
+     repository::{Repository, access},
+ };
+
+-const SWEEP_INTERVAL: Duration = Duration::from_secs(2);
++const SWEEP_INTERVAL: Duration = Duration::from_secs(600);
+ const SWEEP_BATCH: usize = 16;
+
+ pub(super) async fn current_grants(
+--- a/crates/crab-server/src/api/pulls/auto_merge/worker.rs
++++ b/crates/crab-server/src/api/pulls/auto_merge/worker.rs
+@@ -5,7 +5,7 @@
+ use super::super::head_branch::automatic as cleanup;
+ use super::*;
+
+-const INTERVAL: Duration = Duration::from_secs(3);
++const INTERVAL: Duration = Duration::from_secs(600);
+ const REPOSITORIES_PER_PASS: usize = 8;
+ const WORKERS: usize = 4;
+
+--- a/crates/crab-server/src/api/datasets/index/worker.rs
++++ b/crates/crab-server/src/api/datasets/index/worker.rs
+@@ -13,7 +13,7 @@
+ use dataset_jobs::Update;
+
+ const RECONCILE_CONCURRENCY: usize = 4;
+-const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
++const REFRESH_INTERVAL: Duration = Duration::from_secs(600);
+
+ async fn discover_head(server: &Server, repo: &Repository) {
+     let cancel = server.cancellation.child_token();
+--- a/crates/crab-server/src/api/discussion_attachments.rs
++++ b/crates/crab-server/src/api/discussion_attachments.rs
+@@ -26,7 +26,7 @@
+ };
+
+ const TRANSFER_BUDGET: Duration = Duration::from_secs(120);
+-const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
++const SWEEP_INTERVAL: Duration = Duration::from_secs(600);
+ const SWEEP_BATCH: usize = 16;
+
+ pub(super) fn routes() -> Router<Arc<Server>> {
+--- a/crates/crab-server/src/repository/code_index/mod.rs
++++ b/crates/crab-server/src/repository/code_index/mod.rs
+@@ -365,11 +365,13 @@
+ }
+
+ pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
++    let mut delay = Duration::from_secs(10);
+     loop {
+         tokio::select! {
+             () = server.cancellation.cancelled() => return Ok(()),
+-            () = tokio::time::sleep(Duration::from_secs(10)) => {}
++            () = tokio::time::sleep(delay) => {}
+         }
++        delay = Duration::from_secs(600);
+         for repo in server.repositories.values() {
+             let cancel = server.cancellation.child_token();
+             let work = async {
+--- a/crates/crab-server/src/server/webhooks.rs
++++ b/crates/crab-server/src/server/webhooks.rs
+@@ -32,7 +32,7 @@
+ const CIRCUIT_BASE_COOLDOWN_MS: u64 = 30_000;
+ const CIRCUIT_MAX_COOLDOWN_MS: u64 = 600_000;
+ const DISCOVERY_SWEEP_BATCH: usize = 16;
+-const DISCOVERY_SWEEP_INTERVAL: Duration = Duration::from_secs(10);
++const DISCOVERY_SWEEP_INTERVAL: Duration = Duration::from_secs(600);
+
+ pub(crate) struct PublicDnsResolver;
+
+--- a/crates/crab-server/src/api/integrations/pipelines/mod.rs
++++ b/crates/crab-server/src/api/integrations/pipelines/mod.rs
+@@ -25,6 +25,6 @@
+ pub(crate) use transport::machine_path;
+ pub(super) use transport::{credentials, routes};
+
+-const INTERVAL: Duration = Duration::from_secs(5);
++const INTERVAL: Duration = Duration::from_secs(600);
+ // Claims without a confirmed build before the run needs an administrator.
+ const MAX_UNCONFIRMED: u8 = 6;
