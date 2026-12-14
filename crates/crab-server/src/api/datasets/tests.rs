@@ -327,7 +327,7 @@ async fn managed_preparation_waits_for_organization_capacity() {
         ..
     } = submit_managed(&h, organization, &cookie, "beta").await;
     let cell = crate::app::repository_cell(&h.server, &running).unwrap();
-    let target = cell
+    let work = cell
         .client
         .query::<Due>(cell.target, None, super::index::scope(&running))
         .await
@@ -338,7 +338,7 @@ async fn managed_preparation_waits_for_organization_capacity() {
     let identity = || crate::app::mutation_identity().unwrap();
     let ticket = cell
         .client
-        .command::<Reserve>(organization, identity(), target)
+        .command::<Reserve>(organization, identity(), work.target)
         .await
         .unwrap()
         .output
@@ -563,7 +563,7 @@ async fn discovery_and_viewer_share_repository_grants_and_pinned_shard_order() {
             .await
             .unwrap();
         assert_eq!(
-            due.output.map(|target| target.split.commit),
+            due.output.map(|work| work.target.split.commit),
             can_schedule.then(|| commit.clone())
         );
     }
@@ -717,7 +717,8 @@ async fn explicit_preparation_replays_commands_and_fences_cancelled_workers() {
         .await
         .unwrap()
         .output
-        .unwrap();
+        .unwrap()
+        .target;
     let claim = || {
         cell.client.command::<Claim>(
             cell.target,
@@ -2043,6 +2044,231 @@ async fn new_revision_reuses_verified_pages_and_invalidates_only_changed_inputs(
             )
             .await;
         assert_eq!(sql["rows"], json!([{"n":last}]));
+    }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replica_verifies_distinct_lfs_shards_before_ordered_publication() {
+    replica_fixture(false).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "build the debug crab-server binary first"]
+async fn sql_projects_and_prunes_distributed_lfs_shards() {
+    replica_fixture(true).await
+}
+
+async fn replica_fixture(query_worker: bool) {
+    use crate::cells::repository::dataset_jobs::Due;
+    use crab_storage::{Store, test_support::CountingObjectStore};
+    use object_store::throttle::ThrottledStore;
+    use std::time::Duration;
+    let origin = Arc::new(ThrottledStore::new(
+        object_store::memory::InMemory::new(),
+        Default::default(),
+    ));
+    let counter = Arc::new(CountingObjectStore::new(origin.clone()));
+    let store = Store::new(counter.clone()).with_target_identity([7; 32]);
+    let h = Harness::new_with_store(false, false, store.clone()).await;
+    h.initialize_directory().await;
+    let cookie = h.login().await;
+    let name = ("team".to_string(), "private".to_string());
+    let repo = h.server.repositories.get(&name).unwrap();
+    let mut replica = crate::server::Server::for_test(
+        std::collections::BTreeMap::from([(name, repo.clone())]).into(),
+        crate::transfer_admission::TransferAdmission::new(
+            store,
+            "test/.crab/http-server/v1/admission".into(),
+            4,
+        ),
+    );
+    replica.cells = h.server.cells();
+    let lfs = crab_lfs::LfsObjectStore::new(repo.store.clone(), &repo.config.prefix);
+    let mut sources = std::collections::HashSet::new();
+    let mut files = Vec::new();
+    for i in 0..12 {
+        let body = parquet(&[(i * 2, "even"), (i * 2 + 1, "odd")]);
+        let size = body.len() as u64;
+        let oid = Sha256::digest(&body).into();
+        lfs.put(&oid, Bytes::from(body)).await.unwrap();
+        lfs.verify_size(&oid, size).await.unwrap();
+        sources.insert(lfs.object_path_for(&oid).to_string());
+        let pointer = crab_git::LfsPointer {
+            oid,
+            size,
+            extensions: vec![],
+        }
+        .serialize();
+        files.push((format!("part-{i}.parquet"), pointer));
+    }
+    let inventory = serde_json::to_vec(&json!({"version":1,"shards":files.iter().map(|(path,_)|json!({"path":path})).collect::<Vec<_>>()})).unwrap();
+    let mut entries = vec![
+        (super::MANIFEST, 0o100644, SHARDED_MANIFEST),
+        ("schema.json", 0o100644, SHARDED_SCHEMA),
+        (
+            "inventory.json",
+            0o100644,
+            br#"{"version":1,"pages":["page.json"]}"#.as_slice(),
+        ),
+        ("page.json", 0o100644, &inventory),
+        (".gitattributes", 0o100644, b"*.parquet filter=lfs\n"),
+    ];
+    entries.extend(
+        files
+            .iter()
+            .map(|(name, body)| (name.as_str(), 0o100644, body.as_slice())),
+    );
+    let commit = publish_history(
+        &repo.layout,
+        "refs/heads/main",
+        git::history_with_entries(&entries),
+        PointerCatalog::new(),
+    )
+    .await;
+    let root = "/api/repos/team/private/datasets";
+    let query = format!("rev={commit}&config=default&split=train");
+    request_preparation(&h, root, &query, &cookie)
+        .await
+        .error_for_status()
+        .unwrap();
+    let cell = crate::app::repository_cell(&replica, &repo).unwrap();
+    let scope = super::index::scope(&repo);
+    let helper = async {
+        loop {
+            let work = cell
+                .client
+                .query::<Due>(cell.target, None, scope)
+                .await
+                .unwrap()
+                .output;
+            if let Some(offer) = work.and_then(|w| w.offer) {
+                assert_eq!(
+                    offer
+                        .batches
+                        .iter()
+                        .map(|(_, paths)| paths.len())
+                        .collect::<Vec<_>>(),
+                    [4, 4]
+                );
+                return super::index::prepare_due(&replica, &repo).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    // Keep the coordinator busy while the second scheduler discovers its offer.
+    origin.config_mut(|c| c.wait_put_per_call = Duration::from_millis(15));
+    counter.reset();
+    let (published, assisted) = tokio::join!(
+        super::index::prepare_due(&h.server, &repo),
+        tokio::time::timeout(Duration::from_secs(10), helper)
+    );
+    origin.config_mut(|c| c.wait_put_per_call = Duration::ZERO);
+    assert!(published.unwrap() && assisted.unwrap());
+    let reads = || {
+        use crab_storage::test_support::ObjectReadKind;
+        let mut heads = 0;
+        let mut ranges = 0;
+        for request in counter
+            .requests()
+            .iter()
+            .filter(|r| sources.contains(&r.location))
+        {
+            match request.kind {
+                ObjectReadKind::Head => heads += 1,
+                ObjectReadKind::Range => ranges += 1,
+                ObjectReadKind::Full => panic!("unexpected whole-file read"),
+            }
+        }
+        (heads, ranges)
+    };
+    eprintln!(
+        "12 distinct LFS files, two workers, source (heads,ranges)={:?}",
+        reads()
+    );
+    assert_eq!(reads(), (12, 48));
+    let rows = h
+        .json(
+            &format!("{root}/rows?{query}&offset=11&length=2&columns=1"),
+            &cookie,
+        )
+        .await;
+    assert_eq!(rows["rows"][0]["row"]["key"], "11");
+    assert_eq!(rows["rows"][1]["row"]["key"], "12");
+    if query_worker {
+        let url = |sql: &str| format!("{root}/sql?{query}&query={}", urlencoding::encode(sql));
+        for (sql, expected, requests) in [
+            (
+                "SELECT label, AVG(key) AS mean FROM data WHERE key < 16 GROUP BY label ORDER BY label",
+                json!([{"label":"even","mean":7.0},{"label":"odd","mean":8.0}]),
+                (8, 16),
+            ),
+            (
+                "SELECT label, key + 1 AS next_key, description FROM data WHERE key BETWEEN 21 AND 22 AND label = 'odd' ORDER BY key DESC LIMIT 5",
+                json!([{"label":"odd","next_key":"22","description":null}]),
+                (2, 2),
+            ),
+            (
+                "SELECT label, AVG(key) AS mean, SUM(key) AS total FROM data WHERE key IN (2, 21) GROUP BY label ORDER BY label",
+                json!([{"label":"even","mean":2.0,"total":"2"},{"label":"odd","mean":21.0,"total":"21"}]),
+                (2, 2),
+            ),
+            (
+                "SELECT label FROM data WHERE key > 100 ORDER BY label",
+                json!([]),
+                (0, 0),
+            ),
+            (
+                "SELECT label FROM data LIMIT 1",
+                json!([{"label":"even"}]),
+                (1, 1),
+            ),
+            ("SELECT count(*) AS n FROM data", json!([{"n":24}]), (0, 0)),
+        ] {
+            h.server
+                .dataset_indexes
+                .sharded
+                .evict_for_qualification()
+                .await;
+            counter.reset();
+            let result = h.json(&url(sql), &cookie).await;
+            eprintln!(
+                "SQL {sql} source (heads,ranges)={:?} result={result}",
+                reads()
+            );
+            assert_eq!(result["rows"], expected, "{sql}");
+            assert_eq!(reads(), requests, "{sql}");
+        }
+        let ordered = url("SELECT key FROM data ORDER BY key DESC LIMIT 2");
+        h.server
+            .dataset_indexes
+            .sharded
+            .evict_for_qualification()
+            .await;
+        counter.reset();
+        let result = h.json(&format!("{ordered}&scan=full"), &cookie).await;
+        assert_eq!(result["rows"], json!([{"key":"23"},{"key":"22"}]));
+        assert_eq!(reads(), (12, 24));
+
+        for sql in [
+            "SELECT label FROM data ORDER BY label",
+            "SELECT * FROM other",
+            "DELETE FROM data",
+            "SELECT * FROM data; SELECT * FROM data",
+        ] {
+            let response = h
+                .http
+                .get(format!("{}{}", h.origin, url(sql)))
+                .header("cookie", &cookie)
+                .send()
+                .await
+                .unwrap();
+            assert!(
+                response.status().is_client_error(),
+                "{sql} {}",
+                response.status()
+            );
+        }
     }
     h.close().await;
 }

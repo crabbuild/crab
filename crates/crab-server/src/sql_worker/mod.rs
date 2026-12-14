@@ -4,7 +4,7 @@ mod partial;
 mod planner;
 mod projection;
 mod ranges;
-#[path = "../../iceberg/scan_plan.rs"]
+#[path = "../iceberg/scan_plan.rs"]
 mod scan_plan;
 mod sum;
 
@@ -30,13 +30,13 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-use scan_plan::{DONE, MAX_TRANSFER, Operation, ScanPlan};
+use scan_plan::{DONE, InputKind, Operation, ScanPlan};
 
 const BATCH_SIZE: usize = 8192;
 type Fetch = Arc<dyn Fn(u8, Option<(i64, i64)>) -> Result<Bytes> + Send + Sync>;
 const MAX_RESULT: usize = 4 * 1024 * 1024;
 
-fn main() -> ExitCode {
+pub(super) fn main() -> ExitCode {
     // Only an exit code crosses the error boundary. Engine diagnostics can
     // contain SQL, values or file names.
     match run() {
@@ -46,6 +46,9 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
+    let (sql, aliases, kind): (String, Vec<String>, scan_plan::InputKind) =
+        serde_json::from_slice(&receive(64 << 10)?)?;
+
     #[cfg(unix)]
     {
         use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
@@ -61,14 +64,19 @@ fn run() -> Result<()> {
             )
         };
         limit(Resource::Core, 0)?;
-        limit(Resource::Cpu, 15)?;
+        let cpu = if matches!(kind, InputKind::FullDataset { .. }) {
+            240
+        } else {
+            15
+        };
+        limit(Resource::Cpu, cpu)?;
         #[cfg(target_os = "linux")]
         limit(Resource::As, 1024 * 1024 * 1024)?;
     }
     let output = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(serve())?;
+        .block_on(serve(sql, aliases, kind))?;
     let mut out = std::io::stdout().lock();
     out.write_all(&[DONE])?;
     out.write_all(&output)?;
@@ -89,8 +97,7 @@ fn receive(limit: usize) -> Result<Bytes> {
     Ok(bytes.into())
 }
 
-async fn serve() -> Result<Vec<u8>> {
-    let (sql, aliases): (String, Vec<String>) = serde_json::from_slice(&receive(64 << 10)?)?;
+async fn serve(sql: String, aliases: Vec<String>, kind: InputKind) -> Result<Vec<u8>> {
     if !(1..=2).contains(&aliases.len()) {
         return Err("invalid input count".into());
     }
@@ -110,9 +117,9 @@ async fn serve() -> Result<Vec<u8>> {
             out.write_all(&[request])?;
         }
         out.flush()?;
-        receive(MAX_TRANSFER)
+        receive(kind.transfer_limit())
     });
-    let query = prepare(&sql, &aliases, &schemas, fetch).await?;
+    let query = prepare(&sql, &aliases, &schemas, fetch, kind).await?;
     let hints = serde_json::to_vec(&query.plans)?;
     {
         let mut out = std::io::stdout().lock();
@@ -143,14 +150,26 @@ struct Query {
     ctx: SessionContext,
     plan: LogicalPlan,
     plans: Vec<ScanPlan>,
+    dataset: bool,
 }
 
-async fn prepare(sql: &str, aliases: &[String], schemas: &[Bytes], fetch: Fetch) -> Result<Query> {
+async fn prepare(
+    sql: &str,
+    aliases: &[String],
+    schemas: &[Bytes],
+    fetch: Fetch,
+    kind: InputKind,
+) -> Result<Query> {
+    let disk = if matches!(kind, InputKind::FullDataset { .. }) {
+        DiskManagerBuilder::default()
+            .with_mode(DiskManagerMode::Directories(vec![std::env::current_dir()?]))
+            .with_max_temp_directory_size(scan_plan::SPILL_BYTES)
+    } else {
+        DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled)
+    };
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_limit(128 * 1024 * 1024, 1.0)
-        .with_disk_manager_builder(
-            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
-        )
+        .with_disk_manager_builder(disk)
         .build_arc()?;
     // Remove table functions before planning. Resolving one can open a source.
     let state = SessionStateBuilder::new()
@@ -164,10 +183,17 @@ async fn prepare(sql: &str, aliases: &[String], schemas: &[Bytes], fetch: Fetch)
         )
         .build();
     let ctx = SessionContext::new_with_state(state);
+    let dataset = kind != InputKind::Iceberg;
     let bounds = Arc::new(Default::default());
     for (i, (alias, schema)) in aliases.iter().zip(schemas).enumerate() {
-        let provider =
-            projection::table(schema, None, i as u8, fetch.clone(), Arc::clone(&bounds))?;
+        let provider = projection::table(
+            schema,
+            None,
+            i as u8,
+            fetch.clone(),
+            Arc::clone(&bounds),
+            kind,
+        )?;
         if ctx
             .register_table(alias.as_str(), Arc::new(provider))?
             .is_some()
@@ -175,11 +201,14 @@ async fn prepare(sql: &str, aliases: &[String], schemas: &[Bytes], fetch: Fetch)
             return Err("duplicate input".into());
         }
     }
-    let mut plan = logical(&ctx, sql, aliases).await?;
+    let mut plan = logical(&ctx, sql, aliases, dataset).await?;
     let optimized = ctx.state().optimize(&plan)?;
     let mut plans = planner::plans(&plan, &optimized, aliases)?;
     if let [scan] = plans.as_mut_slice() {
         scan.additive = partial::eligible(&plan);
+        if dataset {
+            scan.reductions = partial::reductions(&plan).unwrap_or_default();
+        }
     }
     exchange::plan(&plan, &mut plans);
     // Bind only the columns the server will send. A full-schema scan can
@@ -192,11 +221,13 @@ async fn prepare(sql: &str, aliases: &[String], schemas: &[Bytes], fetch: Fetch)
             i as u8,
             fetch.clone(),
             Arc::clone(&bounds),
+            kind,
         )?;
         let previous = ctx
             .deregister_table(alias.as_str())?
             .ok_or("unbound table")?;
-        if selection.join_key.is_none()
+        if !selection.join
+            && selection.join_key.is_none()
             && previous.schema() == datafusion::catalog::TableProvider::schema(&provider)
         {
             ctx.register_table(alias.as_str(), previous)?;
@@ -206,30 +237,45 @@ async fn prepare(sql: &str, aliases: &[String], schemas: &[Bytes], fetch: Fetch)
         }
     }
     if rebind {
-        plan = logical(&ctx, sql, aliases).await?;
+        plan = logical(&ctx, sql, aliases, dataset).await?;
     }
-    Ok(Query { ctx, plan, plans })
+    Ok(Query {
+        ctx,
+        plan,
+        plans,
+        dataset,
+    })
 }
 
-async fn logical(ctx: &SessionContext, sql: &str, aliases: &[String]) -> Result<LogicalPlan> {
+async fn logical(
+    ctx: &SessionContext,
+    sql: &str,
+    aliases: &[String],
+    dataset: bool,
+) -> Result<LogicalPlan> {
     let plan = ctx.state().create_logical_plan(sql).await?;
     SQLOptions::new()
         .with_allow_ddl(false)
         .with_allow_dml(false)
         .with_allow_statements(false)
         .verify_plan(&plan)?;
-    validate(&plan, aliases)?;
+    validate(&plan, aliases, dataset)?;
     Ok(plan)
 }
 
 async fn execute(query: Query) -> Result<Vec<u8>> {
-    let Query { ctx, plan, .. } = query;
+    let Query {
+        ctx, plan, dataset, ..
+    } = query;
     let plan = widen_sums(plan)?;
     let mut stream = ctx
         .execute_logical_plan(plan)
         .await?
         .execute_stream()
         .await?;
+    if dataset {
+        return dataset_rows(stream).await;
+    }
     let mut output = vec![0; MAX_RESULT];
     let mut remaining = &mut output[..];
     let mut writer = StreamWriter::try_new(&mut remaining, stream.schema().as_ref())?;
@@ -248,7 +294,55 @@ async fn execute(query: Query) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-fn validate(plan: &LogicalPlan, aliases: &[String]) -> Result<()> {
+async fn dataset_rows(
+    mut stream: datafusion::physical_plan::SendableRecordBatchStream,
+) -> Result<Vec<u8>> {
+    use datafusion::arrow::{
+        compute::cast,
+        json::writer::{JsonArray, WriterBuilder},
+        record_batch::RecordBatch,
+    };
+    let schema = stream.schema();
+    let mut names = std::collections::HashSet::new();
+    if schema.fields().len() > 128 || schema.fields().iter().any(|f| !names.insert(f.name())) {
+        return Err("ambiguous or oversized projection".into());
+    }
+    let mut output = vec![0; MAX_RESULT];
+    let mut remaining = &mut output[..];
+    let mut writer = WriterBuilder::new()
+        .with_explicit_nulls(true)
+        .build::<_, JsonArray>(&mut remaining);
+    let mut rows = 0;
+    while let Some(batch) = stream.try_next().await? {
+        rows += batch.num_rows();
+        if rows > 10_000 {
+            return Err("too many rows".into());
+        }
+        // Preserve integer precision in browser clients, including widened sums.
+        let columns = schema
+            .fields()
+            .iter()
+            .zip(batch.columns())
+            .map(|(field, array)| {
+                let values = match field.data_type() {
+                    DataType::Int64 | DataType::UInt64 | DataType::Decimal128(..) => {
+                        cast(array, &DataType::Utf8)?
+                    }
+                    _ => array.clone(),
+                };
+                Ok((field.name(), values))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        writer.write(&RecordBatch::try_from_iter(columns)?)?;
+    }
+    writer.finish()?;
+    drop(writer);
+    let length = MAX_RESULT - remaining.len();
+    output.truncate(length);
+    Ok(output)
+}
+
+fn validate(plan: &LogicalPlan, aliases: &[String], dataset: bool) -> Result<()> {
     let unsupported = || DataFusionError::Plan("unsupported table query".into());
     let mut scans = 0;
     plan.apply(|node| {
@@ -278,19 +372,31 @@ fn validate(plan: &LogicalPlan, aliases: &[String]) -> Result<()> {
                     | Expr::IsNull(_)
                     | Expr::IsNotNull(_)
                     | Expr::Not(_) => true,
-                    Expr::BinaryExpr(expr) => matches!(
-                        expr.op,
-                        Operator::Eq
-                            | Operator::NotEq
-                            | Operator::Lt
-                            | Operator::LtEq
-                            | Operator::Gt
-                            | Operator::GtEq
-                            | Operator::And
-                            | Operator::Or
-                    ),
+                    Expr::Negative(_) | Expr::Case(_) => dataset,
+                    Expr::BinaryExpr(expr) => {
+                        matches!(
+                            expr.op,
+                            Operator::Eq
+                                | Operator::NotEq
+                                | Operator::Lt
+                                | Operator::LtEq
+                                | Operator::Gt
+                                | Operator::GtEq
+                                | Operator::And
+                                | Operator::Or
+                        ) || dataset
+                            && matches!(
+                                expr.op,
+                                Operator::Plus
+                                    | Operator::Minus
+                                    | Operator::Multiply
+                                    | Operator::Divide
+                                    | Operator::Modulo
+                            )
+                    }
                     Expr::AggregateFunction(f) => {
                         matches!(f.func.name(), "count" | "sum" | "min" | "max")
+                            || dataset && f.func.name() == "avg"
                     }
                     _ => false,
                 };

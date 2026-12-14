@@ -919,7 +919,7 @@ async fn demo_server() {
     demo(Harness::with_ci_key("iceberg").await).await;
 }
 
-#[cfg(all(unix, feature = "iceberg-query"))]
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "disposable three-replica Spark and DataFusion qualification"]
 async fn fleet_demo_server() {
@@ -942,7 +942,6 @@ async fn demo(h: Harness) {
     std::fs::write(&settings, env).unwrap();
     println!("Demo settings: {}", settings.display());
     tokio::signal::ctrl_c().await.unwrap();
-    #[cfg(feature = "iceberg-query")]
     if h.server.iceberg.fleet.is_some() {
         let repo = h
             .server

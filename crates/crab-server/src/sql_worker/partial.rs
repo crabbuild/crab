@@ -43,6 +43,66 @@ pub(super) fn eligible(plan: &LogicalPlan) -> bool {
         })
 }
 
+// A checkpoint contains final column values, so only admit reductions
+// whose final values merge exactly, with no dependence on partition order.
+pub(super) fn reductions(plan: &LogicalPlan) -> Option<Vec<(String, super::scan_plan::Reduction)>> {
+    use super::scan_plan::Reduction;
+    let LogicalPlan::Projection(project) = plan else {
+        return None;
+    };
+    let LogicalPlan::Aggregate(agg) = project.input.as_ref() else {
+        return None;
+    };
+    let source = match agg.input.as_ref() {
+        LogicalPlan::Filter(f) => f.input.as_ref(),
+        input => input,
+    };
+    if !matches!(source,LogicalPlan::TableScan(s) if s.fetch.is_none())
+        || !agg.group_expr.is_empty()
+        || !(1..=32).contains(&project.expr.len())
+    {
+        return None;
+    }
+    project
+        .expr
+        .iter()
+        .enumerate()
+        .map(|(i, expr)| {
+            let Expr::Column(c) = unalias(expr) else {
+                return None;
+            };
+            let index = agg.schema.index_of_column(c).ok()?;
+            let Expr::AggregateFunction(f) = unalias(agg.aggr_expr.get(index)?) else {
+                return None;
+            };
+            if f.params.distinct || f.params.filter.is_some() || !f.params.order_by.is_empty() {
+                return None;
+            }
+            let reduction = match f.func.name() {
+                "count" => Reduction::Add,
+                name => {
+                    let [arg @ Expr::Column(_)] = f.params.args.as_slice() else {
+                        return None;
+                    };
+                    if !matches!(
+                        arg.get_type(agg.input.schema().as_ref()),
+                        Ok(DataType::Int64)
+                    ) {
+                        return None;
+                    }
+                    match name {
+                        "sum" => Reduction::Add,
+                        "min" => Reduction::Min,
+                        "max" => Reduction::Max,
+                        _ => return None,
+                    }
+                }
+            };
+            Some((project.schema.field(i).name().clone(), reduction))
+        })
+        .collect()
+}
+
 fn single(bytes: &[u8]) -> Result<RecordBatch> {
     let mut stream = StreamReader::try_new(bytes, None)?;
     let row = stream.next().ok_or("missing aggregate")??;

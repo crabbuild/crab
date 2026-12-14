@@ -1386,13 +1386,35 @@ admission, retained catalog setup, pointer binding, range delivery, decoding,
 and Git operation cleanup. A stage that did not run reports zero. The header
 excludes transmission of the response body. Concurrent
 snapshot opens can share an origin probe that started after they began waiting.
-Preparation processes up to two distinct shards concurrently within one
-lease. Only the lease holder advances the durable cursor, in inventory
-order. Worker tasks never publish partial results. Preparation seals
-pages of up to 32 verified shards and records them in the
-Repository Cell under the active job lease. A retry resumes from those pages
-without reopening completed source bodies. The revision becomes ready after
-every shard is checkpointed and the current worker publishes the verified root.
+Preparation verifies up to two distinct shards concurrently per server.
+One coordinator owns the repository lease and, for managed repositories,
+the organization ticket. It seals pages of up to 32 verified shards in
+inventory order. Retries resume from those pages. Only the coordinator
+can publish the root after every shard has a checkpoint.
+
+On Fleet, a page reuse miss with at least eight pending distinct inputs can
+split the inputs into three batches. The coordinator keeps the first
+batch and offers the remaining two through the Repository Cell. Together
+the offers contain at most 21 paths and 32 KiB of encoded names. The
+existing 15-second dispatcher checks for work, so a short job may finish
+locally. The coordinator withdraws unclaimed work when its batch finishes.
+Each helper takes a local maintenance permit and can claim only one slot
+for the current attempt and page before opening the exact Git commit. Its 20-second deadline
+includes claim latency and must fit inside the coordinator lease. No new
+organization ticket is issued. A stale completion cannot advance a page.
+
+The helper returns ordered content digests and sizes. The coordinator
+verifies each artifact against its own schema, Git object ID and size.
+A failed or expired assignment is completed locally using any immutable
+records the helper already wrote. A page reuse hit skips delegation.
+An accepted assignment adds up to one derived GET per delegated shard
+for coordinator verification, plus the helper's Git metadata reads.
+At 2,048 unique shards and 64 full pages this adds at most 1,344 derived
+GETs on a cold build, excluding retries. There are no extra idle polls.
+An unclaimed offer costs two Cell updates. A successful helper adds
+claim and finish commands and the coordinator reads the result with
+backoff. Deploy the same server version on all replicas before indexing.
+
 Each multi-shard page has a reuse record keyed by the ordered paths,
 Git blob IDs, logical sizes, schema and starting row. The worker checks
 the content digest, input commitment, paths and contiguous row offsets
@@ -1407,11 +1429,166 @@ A group that cannot fit on a fresh page returns HTTP 422 with
 
 The profile reports the whole split row count. With an equality field, new
 shard indexes also accumulate that field's range, nulls, absent values and
-bounded integer histogram during the verification pass. The server runs
-`SELECT count(*) FROM data` from the published summary. Other SQL
-aggregates and SQL predicates require a complete histogram for the
-indexed field in 0–511. Row filters accept the full signed 64-bit range.
-Unsupported SQL and substring searches return HTTP 422.
+bounded integer histogram during the verification pass. The server answers
+`SELECT count(*) FROM data` directly. The summary queries above require
+a complete histogram for the indexed field in 0–511 when they reference
+a column. Row filters accept the full signed 64-bit range.
+
+#### Interactive and full SQL over a version-2 split
+
+Build and deploy only `crab-server`. The same executable runs each isolated
+DataFusion child with cleared environment and a private pipe. Replace all
+replicas together. Drain existing queries and index preparation before
+switching versions. A new installation can bootstrap directly. No worker
+service or build feature is required. The Iceberg catalog endpoint
+retains its own authorization rules. The dataset endpoint requires the
+current repository read grant, even on cached results.
+
+```sh
+cargo build --locked -p crab-server --bin crab-server
+RUST_MIN_STACK=8388608 cargo test --locked -p crab-server --lib sql_projects_and_prunes_distributed_lfs_shards -- --ignored --nocapture
+RUST_MIN_STACK=8388608 cargo test --locked -p crab-server --lib three_replicas_prepare_and_scan_an_entire_split -- --ignored --nocapture
+```
+
+Use the same Server SQL field or `GET /datasets/sql` route. The table
+`data` is the selected split at the pinned commit. The isolated DataFusion
+worker accepts read-only projections, arithmetic, CASE, comparisons,
+BETWEEN, IN, null tests, grouping, COUNT, MIN, MAX, SUM of a column,
+AVG, ordering, LIMIT and an inner self-join. For example, with an
+indexed integer field named `key` and a string field named `label`,
+
+```sql
+SELECT label, AVG(key) AS mean_key, COUNT(*) AS n
+FROM data
+WHERE key BETWEEN 10 AND 20 AND label <> 'unknown'
+GROUP BY label ORDER BY mean_key DESC LIMIT 10
+```
+
+The server reads only the needed columns. It prunes pages, shards and
+row groups using verified bounds on the indexed integer field and
+necessary comparisons from the optimized plan. Uncertain predicates
+remain for DataFusion to evaluate. The worker rechecks the original
+expression. It cannot select a storage path. Integer and decimal results
+from the worker use decimal strings to preserve precision. Existing
+summary responses keep their numeric representation.
+
+The default interactive request allows 25 seconds, 16 groups, 96 projected
+ranges, 32 MiB of compressed source data and 48 metadata objects totaling
+at most 24 MiB. Both self-join cursors share those budgets. A single scan
+can examine up to 16,777,216 physical rows.
+
+Select **Scan entire split** in Server SQL or append `&scan=full` to
+the SQL request to scan beyond those cumulative limits. For example,
+
+```sh
+curl -G "$REPO_API/datasets/sql" --data-urlencode "rev=$COMMIT" \
+  -d config=default -d split=train -d scan=full \
+  --data-urlencode 'query=SELECT label, SUM(key) AS total FROM data GROUP BY label ORDER BY total DESC LIMIT 10'
+```
+
+One worker pulls the projected groups at the pinned revision in order.
+Grouping, ordering and LIMIT apply across the split. The indexed row
+count bounds the scan. Each projected group is limited to 128 MiB of
+compressed input and 128 MiB of decoded column data. The wall deadline
+is 300 seconds and the Unix worker CPU limit is 240 seconds. The server reserves 512 MiB of local staging per full scan for DataFusion
+spill files. The operator pool remains 128 MiB. Operators that cannot spill
+can still exhaust memory. A large synchronous scan can time out. Clients and proxies must
+allow enough time for the response. The server rechecks repository
+membership during long scans and before releasing the result.
+
+Both modes limit SQL to 2,048 bytes, each self-join input to 100,000
+physical rows and output to 10,000 rows and 4 MiB. Server capacity limits concurrent SQL workers to one through four per node. A LIMIT can end a scan early. A sort or
+aggregate may need every candidate group. Exceeding the interactive
+read budget returns HTTP 422. Failed requests never return partial
+results. Arbitrary functions, mutations, external tables and multiple
+statements are unsupported.
+
+A cold single-column full scan of 2,048 LFS files with two groups each
+budgets 2,048 source HEADs, 2,048 receipt GETs, 4,096 range GETs and
+4,161 derived GETs (root, 64 pages, indexes and footers). Add one range
+per additional present projected column per group. Bytes depend on
+compressed column sizes. Pruning and cache hits can reduce those reads.
+The scan adds no source writes, LIST, DELETE or persistent result storage.
+These estimates exclude Git, Cell, authorization and retries.
+
+The local HTTP fixture runs two server instances in one process with
+separate caches, a shared Repository Cell and 12 distinct Git LFS files
+of two row groups each. The test drives the second dispatcher while the
+first is active. The helper took four files and the coordinator finished
+the unclaimed batch. Index preparation issued 12
+source HEADs, 48 range GETs and zero full source GETs. The resulting
+page crossed the coordinator/helper boundary in the original order.
+
+| Cold SQL request on the fixture | Source HEAD | Source range GET |
+| --- | ---: | ---: |
+| Grouped average with `key < 16` | 8 | 16 |
+| Grouped average and sum with `key IN (2, 21)` | 2 | 2 |
+| `BETWEEN 21 AND 22` with a residual string predicate | 2 | 2 |
+| Filter outside the indexed range | 0 | 0 |
+| Project one string with `LIMIT 1` | 1 | 1 |
+| Summary count | 0 | 0 |
+| Full scan, order by key descending with LIMIT 2 | 12 | 24 |
+
+The table counts original file requests only. Verification receipts,
+derived metadata, Git and Cell operations are separate.
+
+The three-replica test starts three local Fleet nodes in one process with
+independent Cell data directories, dispatchers, caches and loopback mTLS.
+It pauses the first source read until both helpers have claimed work.
+Each replica prepares four distinct Git LFS files (four HEADs and 88
+range GETs). The HTTP query on replica three scans 240 groups with
+4,800,000 consecutive IDs. The expected count, maximum and sum are
+4,800,000, 4,799,999 and 11,519,997,600,000. The same query without
+`scan=full` returns HTTP 422. The test also reads across both batch
+boundaries. Three background lanes each exceed the 64-group checkpoint
+limit, delivering the same answer in six checkpoints and 240 source ranges.
+These local tests do not measure live fleet latency or cost.
+
+#### Resumable background SQL
+
+Repository administrators can select **Run in background** on a prepared
+version-2 split. Submit an ungrouped `COUNT` or integer-column `SUM`,
+`MIN` or `MAX` with optional filters. Multiple reductions and aliases are
+supported. Grouping, joins, DISTINCT, AVG, sorting and LIMIT require the
+synchronous endpoint. The planner rejects expressions that cannot be
+merged exactly before a job is queued.
+
+Send **POST** `/api/repos/{owner}/{name}/datasets/queries` with the usual
+repository UUID and mutation headers. Use a fresh request UUID and a
+full Git commit. For example,
+
+```json
+{"request_id":"018f2233-4567-7000-8000-000000000001","rev":"0123456789abcdef0123456789abcdef01234567","config":"default","split":"train","query":"SELECT count(*) AS n, sum(id) AS total FROM data WHERE id >= 100"}
+```
+
+HTTP 202 returns the ID. **GET** `datasets/queries/{id}` returns state,
+checkpoint count, commit and source row count. Only `complete` returns
+rows. **DELETE** on the same URL cancels the job and fences late results.
+One job can run per repository. The Cell retains that job and the last
+eight replaced jobs, including SQL, actor, pinned root and aggregate
+state. Repeating a retained request ID with the same input is idempotent.
+The submitting administrator needs current access to read a result.
+Data Studio remembers the job ID for the split in tab session storage.
+
+The existing dataset dispatcher checks for work on its regular pass.
+Up to three replicas process separate shard positions within each page.
+One replica can drain all three lanes. Each worker rechecks account access,
+opens the pinned commit and validates the merge plan. It checkpoints after
+64 projected groups or 60 seconds at a group boundary. Each attempt has
+150 seconds and a 180-second lease. Three unsuccessful attempts at the
+same position fail the job. A new worker resumes at the last committed
+group boundary after a crash. Checkpoints atomically update the integer
+aggregates and cursor. Cancellation may leave an in-flight slice reading
+until it stops. The five-minute synchronous deadline does not apply to
+the whole job.
+
+The three lanes read disjoint source groups. Each can load the root and
+each candidate page once per cold pass. Compared with a single scan of
+64 pages, allow up to 130 extra cold metadata GETs before checkpoint
+reopens, cache eviction and retries. Resuming mid-file may reopen the
+index, footer and LFS receipt and repeat a HEAD. Checkpoints and status
+use the Repository Cell. No separate idle poll, result object or shuffle
+files are required for these reductions.
 
 #### Request budgets and local verification
 

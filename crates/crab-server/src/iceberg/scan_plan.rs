@@ -3,6 +3,28 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+// The server selects the binding rules. Parquet or Iceberg metadata must
+// never opt into name-based resolution or a different result format.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum InputKind {
+    Iceberg,
+    Dataset,
+    FullDataset { rows: u64 },
+}
+
+impl InputKind {
+    pub(crate) fn transfer_limit(self) -> usize {
+        match self {
+            // One projected group plus the verified footer and frame headers.
+            Self::FullDataset { .. } => FULL_GROUP_BYTES + (4 << 20) + 1024,
+            _ => MAX_TRANSFER,
+        }
+    }
+}
+
+pub(crate) const SPILL_BYTES: u64 = 512 << 20;
+pub(crate) const FULL_GROUP_BYTES: usize = 128 << 20;
+
 // A worker asks for the next group of an input (low bit) and a cursor
 // (second bit for a self-join). BOUNDS prefixes the first fetch with two
 // little-endian i64s from the completed build scan. DONE switches to IPC.
@@ -20,7 +42,15 @@ pub(crate) struct ScanPlan {
     pub join_key: Option<String>,
     pub prefetch: bool,
     pub additive: bool,
+    pub reductions: Vec<(String, Reduction)>,
     pub exchange: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Reduction {
+    Add,
+    Min,
+    Max,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

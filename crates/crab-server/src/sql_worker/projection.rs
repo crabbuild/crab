@@ -28,7 +28,7 @@ use serde_json::Value;
 
 use super::{
     BATCH_SIZE, Fetch, Result, ranges,
-    scan_plan::{MAX_SCAN_ROWS, ScanPlan},
+    scan_plan::{InputKind, MAX_SCAN_ROWS, ScanPlan},
 };
 
 #[derive(Deserialize)]
@@ -36,6 +36,10 @@ struct Projection {
     fields: Vec<Column>,
     #[serde(rename = "identity-ids")]
     identity: Vec<i32>,
+    // Only the dataset server binds validated flat Parquet source names.
+    // Iceberg always requires physical field IDs, even after renames.
+    #[serde(rename = "dataset-sources")]
+    sources: Option<HashMap<String, i32>>,
 }
 
 #[derive(Deserialize)]
@@ -107,6 +111,7 @@ struct Partition {
     fetch: Fetch,
     bounds: Bounds,
     join_key: Option<usize>,
+    row_limit: u64,
 }
 
 impl std::fmt::Debug for Partition {
@@ -121,8 +126,12 @@ pub(super) fn table(
     input: u8,
     fetch: Fetch,
     bounds: Bounds,
+    kind: InputKind,
 ) -> Result<StreamingTable> {
     let mut projection: Projection = serde_json::from_slice(bytes)?;
+    if projection.sources.is_some() != (kind != InputKind::Iceberg) {
+        return Err("invalid source binding".into());
+    }
     if let Some(plan) = plan {
         projection.fields.retain(|f| plan.columns.contains(&f.name));
     }
@@ -140,7 +149,14 @@ pub(super) fn table(
         join_key,
         bounds,
         schema: schema.clone(),
+        row_limit: match kind {
+            InputKind::Iceberg => MAX_SCAN_ROWS as u64,
+            _ if plan.is_some_and(|p| p.join) => 100_000,
+            InputKind::Dataset => 16 << 20,
+            InputKind::FullDataset { rows } => rows,
+        },
         projection: Arc::new(projection),
+
         input,
         fetch,
         cursors: Arc::new(AtomicU8::new(0)),
@@ -188,7 +204,7 @@ struct Cursor {
     id: u8,
     file: ranges::File,
     current: Option<Group>,
-    physical_rows: usize,
+    physical_rows: u64,
     range: Option<(i64, i64)>,
 }
 
@@ -200,19 +216,26 @@ impl Cursor {
             rows: expected,
             deleted,
         } = self.file.group(bytes)?;
-        if expected > MAX_SCAN_ROWS - self.physical_rows {
+        if expected as u64 > self.partition.row_limit - self.physical_rows {
             return Err("input exceeds the row budget".into());
         }
-        self.physical_rows += expected;
+        self.physical_rows += expected as u64;
         let mut ids = HashMap::new();
         let mut seen = std::collections::HashSet::new();
         let mut selected = Vec::new();
         for (i, field) in builder.schema().fields().iter().enumerate() {
-            let id = field
-                .metadata()
-                .get(PARQUET_FIELD_ID_META_KEY)
-                .ok_or("missing field ID")?
-                .parse::<i32>()?;
+            let id = if let Some(sources) = &projection.sources {
+                let Some(&id) = sources.get(field.name()) else {
+                    continue;
+                };
+                id
+            } else {
+                field
+                    .metadata()
+                    .get(PARQUET_FIELD_ID_META_KEY)
+                    .ok_or("missing field ID")?
+                    .parse::<i32>()?
+            };
             if !seen.insert(id) {
                 return Err("duplicate field ID".into());
             }

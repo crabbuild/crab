@@ -141,7 +141,7 @@ pub(super) async fn run(
             return Err("trailing exchange data".into());
         }
         // Rebind the original query so all filters run against the shuffled rows.
-        query.plan = logical(&query.ctx, sql, aliases).await?;
+        query.plan = logical(&query.ctx, sql, aliases, query.dataset).await?;
         return execute(query).await;
     }
     let Operation::Map { directory, .. } = operation else {

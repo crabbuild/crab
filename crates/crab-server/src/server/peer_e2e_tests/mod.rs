@@ -10,6 +10,7 @@ use uuid::Uuid;
 mod automation;
 mod catalog_routes;
 mod credential_recovery;
+mod datasets;
 mod deploy_audit;
 mod fence_requests;
 mod file_recovery;
@@ -42,7 +43,6 @@ pub(crate) struct Host {
     origin: String,
     pub(crate) server: Option<Arc<super::Server>>,
     owner_requests: Arc<AtomicUsize>,
-    #[cfg(feature = "iceberg-query")]
     pub(crate) lose_partial: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -137,7 +137,6 @@ impl Host {
         .unwrap();
         let origin = format!("http://{}", public.local_addr().unwrap());
         let owner_requests = Arc::new(AtomicUsize::new(0));
-        #[cfg(feature = "iceberg-query")]
         let lose_partial = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut peers = peers;
         let (server, public, reserved) = if let Some((root, fixture)) = root {
@@ -165,7 +164,6 @@ impl Host {
                 cells.owner.clone(),
                 transport.stream_http.clone(),
             ));
-            #[cfg(feature = "iceberg-query")]
             {
                 server.node_healthy.store(true, Ordering::Release);
                 server.iceberg.fleet = Some(crate::iceberg::scheduler::Fleet::new(
@@ -175,7 +173,6 @@ impl Host {
                 ));
             }
             let server = Arc::new(server);
-            #[cfg(feature = "iceberg-query")]
             {
                 let lose = lose_partial.clone();
                 peers = peers.merge(
@@ -238,7 +235,6 @@ impl Host {
             origin,
             server,
             owner_requests,
-            #[cfg(feature = "iceberg-query")]
             lose_partial,
         }
     }
@@ -541,7 +537,6 @@ async fn qualify_handoff(
     }
 }
 
-#[cfg(feature = "iceberg-query")]
 pub(crate) async fn query_cluster(
     peer_memory: &[u64],
     run: impl AsyncFnOnce(crate::tests::http::Harness, &mut Vec<Host>),

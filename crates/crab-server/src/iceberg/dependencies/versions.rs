@@ -28,7 +28,6 @@ pub(in crate::iceberg) struct Provider {
     gets: AtomicUsize,
     heads: AtomicUsize,
     suspended: AtomicBool,
-    #[cfg(feature = "iceberg-query")]
     pub(super) gate: Option<tokio::sync::Semaphore>,
 }
 
@@ -40,14 +39,12 @@ impl Default for Provider {
             gets: AtomicUsize::new(0),
             heads: AtomicUsize::new(0),
             suspended: AtomicBool::new(false),
-            #[cfg(feature = "iceberg-query")]
             gate: None,
         }
     }
 }
 
 impl Provider {
-    #[cfg(feature = "iceberg-query")]
     pub(super) fn paused() -> Self {
         Self {
             gate: Some(tokio::sync::Semaphore::new(0)),
@@ -94,7 +91,6 @@ impl ObjectStore for Provider {
         }
         let counter = if opts.head { &self.heads } else { &self.gets };
         counter.fetch_add(1, Ordering::Relaxed);
-        #[cfg(feature = "iceberg-query")]
         if let Some(gate) = &self.gate {
             gate.acquire().await.unwrap().forget();
         }
@@ -251,7 +247,6 @@ async fn conflicting_range_generations_and_suspended_versions_never_prove_reuse(
     assert!(wrong_size.read(&store, path.as_ref(), 0..4).await.is_err());
 }
 
-#[cfg(feature = "iceberg-query")]
 #[tokio::test]
 async fn scan_index_reopens_without_downloading_an_unchanged_manifest() {
     let dir = tempfile::tempdir().unwrap();

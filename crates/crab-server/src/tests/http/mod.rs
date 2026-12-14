@@ -60,7 +60,6 @@ pub(crate) fn rustfs_store(fixture: &str) -> Store {
 
 #[derive(Default)]
 struct TestAuthFiles {
-    #[cfg(feature = "iceberg-query")]
     query: Option<(
         Arc<crate::cells::CellClient>,
         crate::iceberg::scheduler::Fleet,
@@ -451,7 +450,6 @@ impl Harness {
         Authentication::new(config, self.server.catalog.as_ref().unwrap().root()).unwrap()
     }
 
-    #[cfg(feature = "iceberg-query")]
     pub(crate) async fn with_query_fleet(
         client: Arc<crate::cells::CellClient>,
         fleet: crate::iceberg::scheduler::Fleet,
@@ -605,7 +603,6 @@ impl Harness {
         let address = listener.local_addr().unwrap();
         let origin = format!("http://{address}");
         let mut auth_files = auth_files;
-        #[cfg(feature = "iceberg-query")]
         let query = auth_files.as_mut().and_then(|files| files.query.take());
         let root = auth_files
             .as_mut()
@@ -737,10 +734,7 @@ impl Harness {
             .unwrap();
         repository.id = record.id;
         let mut runtime = None;
-        #[cfg(feature = "iceberg-query")]
         let external = query.as_ref().map(|(client, _)| client.clone());
-        #[cfg(not(feature = "iceberg-query"))]
-        let external = None;
         let client = match external {
             Some(client) => client,
             None => {
@@ -801,7 +795,6 @@ impl Harness {
             server.download_url = download_url;
             server.cells = Some(client.clone());
             server.cell_test_runtime = runtime;
-            #[cfg(feature = "iceberg-query")]
             if let Some((_, fleet)) = query {
                 server.query_memory(4 << 30);
                 server.iceberg.fleet = Some(fleet);

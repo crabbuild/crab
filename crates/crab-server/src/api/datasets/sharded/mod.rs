@@ -9,6 +9,7 @@ mod inventory;
 mod page;
 mod parquet;
 mod source;
+pub(super) mod sql;
 pub(super) mod store;
 
 use inventory::Schema;
@@ -149,6 +150,118 @@ fn shard_identity(schema: &Schema) -> Result<blake3::Hasher, Error> {
     Ok(hash)
 }
 
+type ShardKey = (blake3::Hash, u64);
+type ShardSummary = (Artifact, u64, Option<Bounds>, Option<Stats>);
+
+struct ShardInput {
+    path: String,
+    key: ShardKey,
+    source: source::Source,
+}
+
+impl ShardInput {
+    async fn resolve(
+        data: &Dataset,
+        schema_hash: &blake3::Hasher,
+        path: &str,
+    ) -> Result<Self, Problem> {
+        let source = source::Source::resolve(data, path).await?;
+        let mut hash = schema_hash.clone();
+        hash.update(source.metadata.oid.as_bytes());
+        Ok(Self {
+            path: path.to_owned(),
+            key: (hash.finalize(), source.size),
+            source,
+        })
+    }
+}
+
+async fn verify_batch(
+    reader: &Reader<'_>,
+    schema: &Schema,
+    inputs: Vec<ShardInput>,
+    artifacts: Vec<Artifact>,
+) -> Result<Vec<(ShardKey, ShardSummary)>, Problem> {
+    use futures_util::TryStreamExt;
+    if !artifacts.is_empty() && artifacts.len() != inputs.len() {
+        return Err(Error::Invalid.into());
+    }
+    let cache = &reader.server.dataset_indexes.sharded;
+    let repo = reader.repo;
+    let eq = schema
+        .equality
+        .and_then(|id| schema.fields.iter().position(|field| field.id == id));
+    let artifacts = &artifacts;
+    stream::iter(inputs.into_iter().enumerate())
+        .map(|(i, input)| async move {
+            let ShardInput {
+                key, mut source, ..
+            } = input;
+            let existing = match artifacts.get(i) {
+                Some(artifact) => Some(artifact.clone()),
+                None => store::lookup(cache, repo, key.0).await?,
+            };
+            let (artifact, verified) = match existing {
+                Some(artifact) => {
+                    let verified = cache.json(repo, &artifact, SHARD_BYTES).await?;
+                    (artifact, verified)
+                }
+                None => {
+                    prepare(cache, reader, &mut source, schema, eq, key.0, reader.cancel).await?
+                }
+            };
+            // Revalidate helper output against this coordinator's Git snapshot.
+            let count = verified.validate(key.0, key.1)?;
+            Ok::<_, Problem>((
+                key,
+                (artifact, count, bounds(&verified.groups), verified.stats),
+            ))
+        })
+        .buffered(2)
+        .try_collect()
+        .await
+}
+
+pub(super) async fn assist(
+    server: &Server,
+    repo: &Repository,
+    split: &dataset_jobs::Split,
+    paths: &[String],
+    cancel: &CancellationToken,
+) -> Result<Vec<Artifact>, Problem> {
+    let selector = index::Selector {
+        rev: split.commit.clone(),
+        config: split.config.clone(),
+        split: split.split.clone(),
+    };
+    let (_, data) = index::resolve_open(server, repo, &selector, cancel).await?;
+    let result = async {
+        let declaration = data
+            .manifest
+            .splits()
+            .find(|s| s.config == split.config && s.split == split.split)
+            .and_then(|s| s.inventory)
+            .ok_or(Error::Invalid)?;
+        let (schema, _) = declaration.resolve(&data).await?;
+        let hash = shard_identity(&schema)?;
+        let mut inputs = Vec::new();
+        for path in paths {
+            inputs.push(ShardInput::resolve(&data, &hash, path).await?);
+        }
+        let internal = Principal::local().scoped_to_repository(Some(repo.id));
+        let projection = ProjectionReuse::for_preparation();
+        let reader = Reader::new(server, &internal, repo, &data, cancel, &projection, None);
+        let batch = verify_batch(&reader, &schema, inputs, Vec::new()).await?;
+        Ok(batch
+            .into_iter()
+            .map(|(_, (artifact, ..))| artifact)
+            .collect())
+    }
+    .await;
+    data.operation.finish(Ok(())).await?;
+    result
+}
+
 pub(super) async fn build(
     server: &Server,
     repo: &Repository,
@@ -166,9 +279,7 @@ pub(super) async fn build(
     let mut stats = schema.equality.map(|_| Stats::default());
     let mut pages = restore_pages(cache, repo, lease, &paths, &mut progress, &mut stats).await?;
     let schema_hash = shard_identity(&schema)?;
-    let eq = schema
-        .equality
-        .and_then(|id| schema.fields.iter().position(|field| field.id == id));
+    let reader = Reader::new(server, &internal, repo, data, cancel, &projection, None);
     let mut summaries = std::collections::HashMap::new();
     while progress.shards < progress.total_shards {
         let remaining = &paths[progress.shards as usize..];
@@ -191,17 +302,15 @@ pub(super) async fn build(
             if bytes > PAGE_BYTES as usize {
                 break;
             }
-            let source = source::Source::resolve(data, path).await?;
-            let mut hash = schema_hash.clone();
-            hash.update(source.metadata.oid.as_bytes());
-            let key = (hash.finalize(), source.size);
+            let input = ShardInput::resolve(data, &schema_hash, path).await?;
+            let key = input.key;
             inputs.update(&(path.len() as u64).to_le_bytes());
             inputs.update(path.as_bytes());
             inputs.update(key.0.as_bytes());
             inputs.update(&key.1.to_le_bytes());
             keys.push(key);
             if seen.insert(key) && !summaries.contains_key(&key) {
-                pending.push((key, source));
+                pending.push(input);
             }
         }
         let paths = &remaining[..keys.len()];
@@ -219,43 +328,42 @@ pub(super) async fn build(
             }
             (artifact, page.shards)
         } else {
-            // Two independent shard workers share one fenced lease. Neither
-            // advances progress. Dropping this stream cancels unfinished I/O.
-            let jobs = stream::iter(pending)
-                .map(|(key, mut source)| {
-                    let reader = source::Reader::new(
-                        server,
-                        &internal,
-                        repo,
-                        data,
-                        cancel,
-                        &projection,
-                        None,
-                    );
-                    let schema = &schema;
-                    async move {
-                        let (artifact, verified) = match store::lookup(cache, repo, key.0).await? {
-                            Some(artifact) => {
-                                let verified = cache.json(repo, &artifact, SHARD_BYTES).await?;
-                                (artifact, verified)
-                            }
-                            None => {
-                                prepare(cache, &reader, &mut source, schema, eq, key.0, cancel)
-                                    .await?
-                            }
-                        };
-                        let count = verified.validate(key.0, key.1)?;
-                        Ok::<_, Problem>((
-                            key,
-                            (artifact, count, bounds(&verified.groups), verified.stats),
-                        ))
+            // Reserve distinct keys only. The coordinator owns all offsets,
+            // checkpoints and publication even when a helper wins the tail.
+            let mut tails = Vec::new();
+            if server.dataset_indexes.distributed && pending.len() >= 8 {
+                let width = pending.len().div_ceil(dataset_jobs::MAX_HELPERS + 1);
+                let batches = pending[width..]
+                    .chunks(width)
+                    .map(|chunk| chunk.iter().map(|i| i.path.clone()).collect())
+                    .collect();
+                if lease.offer(progress.pages, batches).await? {
+                    while pending.len() > width {
+                        tails.push(
+                            pending
+                                .drain(width..(width * 2).min(pending.len()))
+                                .collect(),
+                        );
                     }
-                })
-                .buffered(2);
-            tokio::pin!(jobs);
-            while let Some(result) = jobs.next().await {
-                let (key, summary) = result?;
-                summaries.insert(key, summary);
+                }
+            }
+            let local = verify_batch(&reader, &schema, pending, Vec::new()).await;
+            // Close every slot before releasing organization capacity, even
+            // if local verification failed or a second replica never arrived.
+            let mut results = if tails.is_empty() {
+                Vec::new()
+            } else {
+                lease.collect(progress.pages).await?
+            };
+            summaries.extend(local?);
+            if results.is_empty() {
+                results.resize_with(tails.len(), Vec::new)
+            }
+            if results.len() != tails.len() {
+                return Err(Error::Invalid.into());
+            }
+            for (inputs, artifacts) in tails.into_iter().zip(results) {
+                summaries.extend(verify_batch(&reader, &schema, inputs, artifacts).await?);
             }
             let mut start = progress.rows;
             let mut shards = Vec::with_capacity(keys.len());

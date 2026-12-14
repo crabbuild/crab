@@ -93,10 +93,65 @@ async fn preparation_claim_survives_restart_and_fences_the_expired_worker() {
             },
         )
     };
+    let owner = Uuid::now_v7();
+    let other = Uuid::now_v7();
+    let offer = |ordinal| Update::Offer {
+        ordinal,
+        batches: vec![vec!["part.parquet".into()]],
+    };
+    let take = |ordinal, worker| Update::Take {
+        ordinal,
+        worker,
+        slot: 0,
+    };
+    let finish = |ordinal, worker| Update::Finish {
+        ordinal,
+        worker,
+        artifacts: vec![page(9, 50).artifact],
+    };
+    let batches = vec![vec!["a.parquet".into()], vec!["b.parquet".into()]];
+    assert!(
+        advance(Update::Offer {
+            ordinal: 0,
+            batches
+        })
+        .await
+        .unwrap()
+        .output
+    );
+    assert!(!advance(take(1, owner)).await.unwrap().output);
+    assert!(advance(take(0, owner)).await.unwrap().output);
+    assert!(!advance(take(0, other)).await.unwrap().output);
+    let last = |worker| Update::Take {
+        ordinal: 0,
+        worker,
+        slot: 1,
+    };
+    assert!(!advance(last(owner)).await.unwrap().output);
+    let third = Uuid::now_v7();
+    let (left, right) = tokio::join!(advance(last(other)), advance(last(third)));
+    let won = left.unwrap().output;
+    assert_ne!(won, right.unwrap().output);
+    let (winner, loser) = if won { (other, third) } else { (third, other) };
+    assert!(!advance(finish(0, loser)).await.unwrap().output);
+    assert!(advance(finish(0, winner)).await.unwrap().output);
+    assert!(
+        !advance(Update::Withdraw { ordinal: 0 })
+            .await
+            .unwrap()
+            .output
+    );
+    assert!(advance(record(0, page(1, 50))).await.is_err());
+    assert!(!advance(finish(0, other)).await.unwrap().output);
+    assert!(advance(finish(0, owner)).await.unwrap().output);
+    assert!(!advance(finish(0, owner)).await.unwrap().output);
     assert!(advance(record(1, page(2, 50))).await.is_err());
     assert!(advance(record(0, page(1, 50))).await.unwrap().output);
     assert!(advance(record(0, page(1, 50))).await.unwrap().output);
     assert!(advance(record(0, page(2, 50))).await.is_err());
+    assert!(advance(offer(1)).await.unwrap().output);
+    assert!(!advance(finish(0, owner)).await.unwrap().output);
+    assert!(advance(take(1, other)).await.unwrap().output);
     node.client
         .command::<ExpireLease>(
             repository,
@@ -113,7 +168,9 @@ async fn preparation_claim_survives_restart_and_fences_the_expired_worker() {
         .query::<Due>(repository, None, target.scope)
         .await
         .unwrap();
-    let recovered = queued.output.unwrap();
+    let work = queued.output.unwrap();
+    assert!(work.offer.is_none());
+    let recovered = work.target;
     assert_eq!(target.key().unwrap(), recovered.key().unwrap());
     let next = restarted
         .client
@@ -131,6 +188,22 @@ async fn preparation_claim_survives_restart_and_fences_the_expired_worker() {
     let mut progress = Progress::new(2).unwrap();
     progress.append(&page(1, 50)).unwrap();
     assert_eq!(next.attempt, 2);
+    assert!(
+        !restarted
+            .client
+            .command::<Advance>(
+                repository,
+                app::mutation_identity().unwrap(),
+                LeaseUpdate {
+                    target: target.clone(),
+                    attempt: 1,
+                    update: finish(1, other)
+                }
+            )
+            .await
+            .unwrap()
+            .output
+    );
     assert_eq!(next.progress, Some(progress));
     let checkpoints = |attempt, start| {
         restarted.client.query::<Checkpoints>(

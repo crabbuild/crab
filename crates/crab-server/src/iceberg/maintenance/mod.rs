@@ -185,12 +185,9 @@ pub(super) async fn run_repository(
             .query::<jobs::Status>(&cell.target, None, scope)
             .await,
     )?;
-    #[cfg(feature = "iceberg-query")]
     if let Some(request) = recovery {
         super::query::recover(server, repository, request).await;
     }
-    #[cfg(not(feature = "iceberg-query"))]
-    let _ = recovery;
     let now = crate::cells::unix_now_ms().map_err(app::Error::Cell)?;
     if state.due_ms.is_none_or(|due| now < due) {
         return Ok(());

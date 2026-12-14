@@ -36,7 +36,6 @@ pub(crate) fn routes() -> Router<Arc<Server>> {
             "/api/repos/{owner}/{name}/tables/rows",
             get(super::preview::fetch),
         );
-    #[cfg(feature = "iceberg-query")]
     let routes = routes.route(
         "/api/repos/{owner}/{name}/tables/query",
         axum::routing::post(super::query::execute),

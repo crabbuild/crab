@@ -8363,8 +8363,44 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
     studio.getByRole("cell", { name: "1", exact: true }),
   ).toBeVisible();
   await studio.getByText("Server SQL · Whole-split counts").click();
+  await studio.getByRole("checkbox", { name: /Scan entire split/ }).check();
+  const full = page.waitForRequest((request) => {
+    const url = new URL(request.url());
+    return (
+      url.pathname.endsWith("/datasets/sql") &&
+      url.searchParams.get("scan") === "full"
+    );
+  });
   await studio.getByRole("button", { name: "Run on server" }).click();
+  await full;
   await expect(studio.getByText("2 source rows · Crab Server")).toBeVisible();
+  const job = crypto.randomUUID();
+  await page.route("**/api/repos/team/project/datasets/queries?*", (route) => {
+    expect(route.request().method()).toBe("POST");
+    expect(route.request().postDataJSON()).toMatchObject({
+      rev: oid,
+      config: "default",
+      split: "train",
+      query: "SELECT count(*) AS rows FROM data",
+    });
+    return route.fulfill({ status: 202, json: { id: job } });
+  });
+  await page.route(
+    `**/api/repos/team/project/datasets/queries/${job}?*`,
+    (route) =>
+      route.fulfill({
+        json: {
+          id: job,
+          commit: oid,
+          state: "complete",
+          checkpoints: 3,
+          source_rows: 2,
+          rows: [{ background_count: "2" }],
+        },
+      }),
+  );
+  await studio.getByRole("button", { name: "Run in background" }).click();
+  await expect(studio.getByText("background_count")).toBeVisible();
   await studio.getByRole("button", { name: "Columns (2)" }).click();
   await page.getByRole("checkbox", { name: "label" }).uncheck();
   await page.keyboard.press("Escape");

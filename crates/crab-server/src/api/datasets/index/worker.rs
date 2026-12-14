@@ -96,22 +96,55 @@ impl PreparationLease<'_> {
         self.claim.progress
     }
 
+    pub(in crate::api::datasets) async fn offer(
+        &self,
+        ordinal: u32,
+        batches: Vec<Vec<String>>,
+    ) -> Result<bool, Problem> {
+        if Instant::now() >= self.yield_at
+            || serde_json::to_vec(&batches).map_err(Error::from)?.len() > dataset_jobs::OFFER_BYTES
+        {
+            return Ok(false);
+        }
+        if !self.advance(Update::Offer { ordinal, batches }).await? {
+            return Err(Error::Cancelled.into());
+        }
+        Ok(true)
+    }
+
+    pub(in crate::api::datasets) async fn collect(
+        &self,
+        ordinal: u32,
+    ) -> Result<Vec<Vec<Artifact>>, Problem> {
+        // Race the helper for unclaimed work. Never wait for a replica to
+        // appear. Only an accepted assignment justifies a bounded wait.
+        if self.advance(Update::Withdraw { ordinal }).await? {
+            return Ok(Vec::new());
+        }
+        let mut delay = Duration::from_millis(50);
+        loop {
+            let query = dataset_jobs::CheckpointQuery {
+                target: self.target.clone(),
+                attempt: self.claim.attempt,
+                start: ordinal,
+            };
+            let result = self
+                .cell
+                .client
+                .query::<dataset_jobs::Assistance>(self.cell.target, None, query)
+                .await
+                .map_err(app::Error::Cell)?;
+            match result.output {
+                Some(dataset_jobs::Batch::Ready(artifacts)) => return Ok(artifacts),
+                Some(dataset_jobs::Batch::Running) => tokio::time::sleep(delay).await,
+                None => return Err(Error::Cancelled.into()),
+            }
+            delay = (delay * 2).min(Duration::from_secs(1));
+        }
+    }
+
     async fn advance(&self, update: Update) -> Result<bool, Problem> {
-        let outcome = self
-            .cell
-            .client
-            .command::<dataset_jobs::Advance>(
-                self.cell.target,
-                app::mutation_identity()?,
-                dataset_jobs::LeaseUpdate {
-                    target: self.target.clone(),
-                    attempt: self.claim.attempt,
-                    update,
-                },
-            )
-            .await
-            .map_err(app::Error::Cell)?;
-        Ok(outcome.output)
+        advance(self.cell, self.target, self.claim.attempt, update).await
     }
 
     pub(in crate::api::datasets) async fn checkpoint(
@@ -154,7 +187,31 @@ impl PreparationLease<'_> {
     }
 }
 
+async fn advance(
+    cell: &RepositoryCell,
+    target: &dataset_jobs::Target,
+    attempt: u32,
+    update: Update,
+) -> Result<bool, Problem> {
+    let outcome = cell
+        .client
+        .command::<dataset_jobs::Advance>(
+            cell.target,
+            app::mutation_identity()?,
+            dataset_jobs::LeaseUpdate {
+                target: target.clone(),
+                attempt,
+                update,
+            },
+        )
+        .await
+        .map_err(app::Error::Cell)?;
+    Ok(outcome.output)
+}
+
 struct DuePreparation {
+    query: Option<uuid::Uuid>,
+    offer: Option<dataset_jobs::Offer>,
     cell: RepositoryCell,
     target: dataset_jobs::Target,
 }
@@ -166,7 +223,12 @@ async fn due(server: &Server, repo: &Repository) -> Result<Option<DuePreparation
         .query::<dataset_jobs::Due>(cell.target, None, scope(repo))
         .await
         .map_err(app::Error::Cell)?;
-    Ok(due.output.map(|target| DuePreparation { cell, target }))
+    Ok(due.output.map(|work| DuePreparation {
+        cell,
+        target: work.target,
+        offer: work.offer,
+        query: work.query,
+    }))
 }
 
 #[cfg(test)]
@@ -189,7 +251,72 @@ async fn prepare_target(
     due: &DuePreparation,
     _permit: OwnedSemaphorePermit,
 ) -> Result<bool, Problem> {
-    let DuePreparation { cell, target } = due;
+    if let Some(id) = due.query {
+        return queries::run(server, repo, id).await;
+    }
+    let DuePreparation {
+        query: _,
+        cell,
+        target,
+        offer,
+    } = due;
+    if let Some(offer) = offer {
+        let worker = server.dataset_indexes.worker;
+        let ordinal = offer.ordinal;
+        let cancel = server.cancellation.child_token();
+        let _guard = cancel.clone().drop_guard();
+        // The helper borrows the active job's admission. Include claim latency
+        // in its deadline so a delayed reply cannot extend the grant.
+        let until = Instant::now() + Duration::from_millis(dataset_jobs::ASSIST_MS);
+        let run = async {
+            // Both replicas may discover the same first slot. The Cell
+            // arbitrates each claim and limits a replica to one slot per page.
+            let mut assigned = None;
+            for (slot, paths) in &offer.batches {
+                if advance(
+                    cell,
+                    target,
+                    offer.attempt,
+                    Update::Take {
+                        ordinal,
+                        worker,
+                        slot: *slot,
+                    },
+                )
+                .await?
+                {
+                    assigned = Some(paths);
+                    break;
+                }
+            }
+            let Some(paths) = assigned else {
+                return Ok(false);
+            };
+            let result = sharded::assist(server, repo, &target.split, paths, &cancel).await;
+            let artifacts = match result {
+                Ok(artifacts) => artifacts,
+                Err(error) => {
+                    tracing::debug!(repository_id=%repo.id, %error,"Dataset helper returned unfinished work");
+                    Vec::new()
+                }
+            };
+            advance(
+                cell,
+                target,
+                offer.attempt,
+                Update::Finish {
+                    ordinal,
+                    worker,
+                    artifacts,
+                },
+            )
+            .await
+        };
+        return tokio::select! {
+            () = cancel.cancelled()=>Ok(false),
+            result=tokio::time::timeout_at(until,run)=>result.unwrap_or(Ok(false)),
+        };
+    }
     let ticket = if let Some(organization) = repo.owning_organization() {
         let outcome = cell
             .client

@@ -112,7 +112,6 @@ fn cell_runtime_budget_rejects_insufficient_file_descriptors() {
     );
 }
 
-#[cfg(feature = "iceberg-query")]
 #[test]
 fn iceberg_peer_admission_preserves_server_headroom() {
     for (memory, expected) in [(GIB, 0), (GIB + 16 * MIB, 2 * MIB), (2 * GIB, 8 * MIB)] {
@@ -122,7 +121,6 @@ fn iceberg_peer_admission_preserves_server_headroom() {
     }
 }
 
-#[cfg(feature = "iceberg-query")]
 #[test]
 fn concurrent_queries_are_bounded_by_memory_and_job_credits() {
     for (gib, credits, expected) in [(2, 4, 1), (4, 4, 3), (8, 2, 2), (32, 16, 4)] {

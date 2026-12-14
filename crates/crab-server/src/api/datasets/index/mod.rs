@@ -158,6 +158,8 @@ impl Artifact {
 }
 
 pub(crate) struct IndexService {
+    pub(super) distributed: bool,
+    worker: uuid::Uuid,
     wake: Notify,
     cache: Mutex<VecDeque<(Key, Arc<StagingDirectory>)>>,
     downloads: Mutex<()>,
@@ -166,14 +168,21 @@ pub(crate) struct IndexService {
 }
 
 impl IndexService {
-    pub(crate) fn new(metrics: crate::metrics::Metrics) -> Self {
+    pub(crate) fn new(metrics: crate::metrics::Metrics, distributed: bool) -> Self {
         Self {
+            distributed,
+            worker: uuid::Uuid::now_v7(),
             wake: Notify::new(),
             cache: Default::default(),
             downloads: Default::default(),
             sharded: sharded::MetadataCache::new(metrics),
             projections: Default::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn evict_for_qualification(&self) {
+        self.sharded.evict_for_qualification().await;
     }
 
     pub(super) fn wake(&self) {

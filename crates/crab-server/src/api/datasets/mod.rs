@@ -21,6 +21,7 @@ use crate::{app, auth::Principal, repository::Repository, server::Server};
 mod external;
 mod index;
 pub(super) mod jobs;
+mod queries;
 mod rows;
 mod sharded;
 pub(crate) use index::{IndexService, run};
@@ -344,6 +345,7 @@ pub(super) fn routes() -> Router<Arc<Server>> {
             crate::metrics::DatasetMetrics::measure_query,
         ))
         .merge(jobs::routes())
+        .merge(queries::routes())
         .merge(external::routes())
         .route("/api/datasets", get(discover))
         .route("/api/repos/{owner}/{name}/datasets/splits", get(splits))
