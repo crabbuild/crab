@@ -585,8 +585,11 @@ have finished, the worker can use remaining visits for Git tokens in the same
 frame. Both credential families share one preparation read per frame.
 After a quiet single-frame sweep with at most two records, the next sweep
 can list the immediate directories under the authentication prefix once
-and skip absent directories. Each sweep checks again. If the parent listing
-fails, the worker lists each source independently.
+and skip absent directories. While the repository scan continues, finding both
+credential families empty also triggers a fresh parent listing on the next
+intermediate frame. An absent SCIM directory avoids both issuer reads for
+that frame. If the parent listing fails, the worker checks each source
+independently. Authorization and provisioning still read their own authorities.
 
 Background repository discovery can use a successful catalog refresh
 once, within five seconds of starting that refresh. If an unused refresh

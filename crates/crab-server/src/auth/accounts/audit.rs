@@ -24,6 +24,7 @@ pub(crate) struct ReconcileProgress {
 #[derive(Default)]
 pub(crate) struct AccountAuditScan {
     discovery: Discovery,
+    empty_credentials: bool,
     objects: Option<crab_storage::StorageObjectStream>,
     accounts_complete: bool,
     sessions_complete: bool,
@@ -60,14 +61,18 @@ impl AuditPrefixes {
         }
     }
 
+    fn absent(&self, prefix: &ObjectPath) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|dirs| !dirs.iter().any(|dir| prefix.prefix_matches(dir)))
+    }
+
     pub(in crate::auth) fn stream(
         &self,
         state: &AuthState,
         prefix: &ObjectPath,
     ) -> crab_storage::StorageObjectStream {
-        if let Some(dirs) = &self.0
-            && !dirs.iter().any(|dir| prefix.prefix_matches(dir))
-        {
+        if self.absent(prefix) {
             return Box::pin(futures_util::stream::empty());
         }
         state.store.list_stream(prefix)
@@ -355,19 +360,25 @@ impl Authentication {
         }
         // Only the decision to probe survives between frames. A newly written
         // outbox must be visible to the next sweep, including after an empty one.
-        let prefixes = if scan.discovery == Discovery::Probe
-            && repositories_complete
-            && scan.accounts_complete
-        {
+        // While visiting a long repository queue, a fresh parent LIST can
+        // replace the two empty credential listings on every subsequent frame.
+        let probe = if repositories_complete {
+            scan.discovery == Discovery::Probe && scan.accounts_complete
+        } else {
+            scan.empty_credentials
+        };
+        let prefixes = if probe {
             AuditPrefixes::discover(&self.state).await
         } else {
             AuditPrefixes::default()
         };
         // Both credential families share one preparation record, but their
         // provider cursors and visit limits must stay independent.
+        let mut empty_credentials = false;
         match self.audit_credentials_ready().await {
             Ok(true) => {
                 use crate::auth::account_credentials::Family;
+                empty_credentials = true;
                 for (position, family) in [Family::PersonalToken, Family::S3Key]
                     .into_iter()
                     .enumerate()
@@ -384,6 +395,8 @@ impl Authentication {
                     progress.attempted += result.attempted;
                     progress.acknowledged += result.acknowledged;
                     progress.failed += result.failed;
+                    empty_credentials &=
+                        result.sweep_complete && result.attempted == 0 && result.failed == 0;
                     scan.credentials_complete[position] |= result.sweep_complete;
                 }
             }
@@ -408,19 +421,26 @@ impl Authentication {
                 tracing::warn!(error=%error,"login attempt source discovery will retry");
             }
         }
-        match self
-            .reconcile_scim_deletions(cells, &mut scan.scim, 3)
-            .await
-        {
-            Ok(result) => {
-                progress.attempted += result.attempted;
-                progress.acknowledged += result.acknowledged;
-                progress.failed += result.failed;
-                scan.scim_complete |= result.sweep_complete;
-            }
-            Err(error) => {
-                progress.failed += 1;
-                tracing::warn!(error=%error,"SCIM deletion discovery will retry");
+        // Both the issuer snapshot and legacy group record live under scim/.
+        // This proof applies only to this audit frame, never authorization.
+        if prefixes.absent(&ObjectPath::from(format!("{}/scim", self.state.prefix))) {
+            scan.scim = Default::default();
+            scan.scim_complete = true;
+        } else {
+            match self
+                .reconcile_scim_deletions(cells, &mut scan.scim, 3)
+                .await
+            {
+                Ok(result) => {
+                    progress.attempted += result.attempted;
+                    progress.acknowledged += result.acknowledged;
+                    progress.failed += result.failed;
+                    scan.scim_complete |= result.sweep_complete;
+                }
+                Err(error) => {
+                    progress.failed += 1;
+                    tracing::warn!(error=%error,"SCIM deletion discovery will retry");
+                }
             }
         }
         // Spend spare session visits on the second prefix only when this can
@@ -463,6 +483,7 @@ impl Authentication {
         } else {
             scan.discovery = Discovery::Continuing;
         }
+        scan.empty_credentials = !repositories_complete && empty_credentials;
         Ok(progress)
     }
 }

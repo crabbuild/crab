@@ -744,3 +744,46 @@ async fn late_session_event_is_delivered_while_the_account_stream_is_unfinished(
     .unwrap();
     outcome.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn continuing_audit_rechecks_scim_after_a_missing_directory() {
+    let reads = Arc::new(crab_storage::test_support::CountingObjectStore::new(
+        Arc::new(object_store::memory::InMemory::new()),
+    ));
+    let store = crab_storage::Store::new(reads.clone());
+    let h = crate::tests::http::Harness::with_ci_key_store("audit-long", store).await;
+    let auth = h.server.auth.as_ref().unwrap();
+    let cells = h.server.cells().unwrap();
+    let issuer_reads = || {
+        reads
+            .requests()
+            .into_iter()
+            .filter(|r| r.location.contains("/scim/"))
+            .collect::<Vec<_>>()
+    };
+    reads.reset();
+    auth.reconcile_account_audit(&cells, false).await.unwrap();
+    let initial = issuer_reads();
+    assert_eq!(initial.len(), 2);
+    reads.reset();
+    let quiet = auth.reconcile_account_audit(&cells, false).await.unwrap();
+    assert_eq!(quiet.failed, 0);
+    assert!(issuer_reads().is_empty());
+
+    let path = initial
+        .iter()
+        .find(|r| r.location.ends_with("/directory"))
+        .unwrap();
+    auth.state
+        .store
+        .create_strict(
+            &ObjectPath::from(path.location.clone()),
+            Bytes::from_static(b"invalid"),
+        )
+        .await
+        .unwrap();
+    let arrival = auth.reconcile_account_audit(&cells, false).await.unwrap();
+    assert_eq!(arrival.failed, 1);
+    assert_eq!(issuer_reads().len(), 1);
+    h.close().await;
+}

@@ -283,35 +283,8 @@ pub(super) async fn sweep_projections(server: Arc<Server>) -> Result<()> {
         let start = cursor % repositories.len();
         let count = repositories.len().min(PROJECTION_SWEEP_BATCH);
         for offset in 0..count {
-            let repository = Arc::clone(&repositories[(start + offset) % repositories.len()]);
-            if server.cells().is_some()
-                && let Err(error) =
-                    crate::repository::commit_closures::recover(&server, &repository).await
-            {
-                tracing::warn!(repository = %repository.id, %error, "issue closure recovery will retry");
-            }
-            if server.cells().is_some()
-                && let Err(error) =
-                    crate::repository::development_branches::recover(&server, &repository).await
-            {
-                tracing::warn!(repository = %repository.id, %error, "development branch creation recovery will retry");
-            }
-            if server.cells().is_some()
-                && let Err(error) = crate::repository::development_branches::promotion::recover(
-                    &server,
-                    &repository,
-                )
-                .await
-            {
-                tracing::warn!(repository = %repository.id, %error, "cross-repository development branch recovery will retry");
-            }
-            if server.cells().is_some()
-                && let Err(error) =
-                    crate::repository::development_references::recover(&server, &repository).await
-            {
-                tracing::warn!(repository = %repository.id, %error, "qualified issue reference recovery will retry");
-            }
-            poll_projection(&server, &repository, &mut states).await;
+            let repository = &repositories[(start + offset) % repositories.len()];
+            poll_projection(&server, repository, &mut states).await;
         }
         cursor = next_projection_sweep_cursor(start, count, repositories.len());
         states.retain(|repository_id, _| server.repositories.by_id(*repository_id).is_some());
@@ -320,21 +293,40 @@ pub(super) async fn sweep_projections(server: Arc<Server>) -> Result<()> {
 
 async fn poll_projection(
     server: &Server,
-    repository: &crate::repository::Repository,
+    repository: &Arc<crate::repository::Repository>,
     states: &mut HashMap<Uuid, ProjectionSweepState>,
 ) {
-    // Only the current Cell owner needs to poll origin. This is a scheduling
-    // hint, so publication still checks the source after a possible handoff.
-    match server.local_repository_owner(repository.id).await {
-        Ok(true) => {}
-        Ok(false) => {
-            states.remove(&repository.id);
-            return;
+    // A confirmed peer can skip the durable queues as well as origin. Keep
+    // recovery independent of a failed lookup, and let each operation retain
+    // its own authority checks if the owner changes during this pass.
+    let local = server.local_repository_owner(repository.id).await;
+    if matches!(local, Ok(false)) {
+        states.remove(&repository.id);
+        return;
+    }
+    if server.cells().is_some() {
+        if let Err(error) = crate::repository::commit_closures::recover(server, repository).await {
+            tracing::warn!(repository = %repository.id, %error, "issue closure recovery will retry");
         }
-        Err(error) => {
-            tracing::warn!(repository_id = %repository.id, %error, "Projection owner lookup will retry");
-            return;
+        if let Err(error) =
+            crate::repository::development_branches::recover(server, repository).await
+        {
+            tracing::warn!(repository = %repository.id, %error, "development branch creation recovery will retry");
         }
+        if let Err(error) =
+            crate::repository::development_branches::promotion::recover(server, repository).await
+        {
+            tracing::warn!(repository = %repository.id, %error, "cross-repository development branch recovery will retry");
+        }
+        if let Err(error) =
+            crate::repository::development_references::recover(server, repository).await
+        {
+            tracing::warn!(repository = %repository.id, %error, "qualified issue reference recovery will retry");
+        }
+    }
+    if let Err(error) = local {
+        tracing::warn!(repository_id = %repository.id, %error, "Projection owner lookup will retry");
+        return;
     }
     let now = Instant::now();
     let probe_started = now;
