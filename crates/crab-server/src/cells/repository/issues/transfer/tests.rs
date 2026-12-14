@@ -767,7 +767,16 @@ async fn issue_transfer_alarm_publishes_the_reserved_number_after_restart() {
         commit: "a".repeat(40),
         plan: crate::actions::plan::fixture(source).unwrap(),
     };
-    let queue::Decision::Accepted(run) = mutate::<queue::Admit>(&origin, intent).await else {
+    let proof = queue::Admit {
+        binding: intent.binding.clone(),
+        commit: intent.commit.clone(),
+        transaction: "d".repeat(64),
+    };
+    assert!(matches!(
+        mutate::<queue::Reserve>(&origin, intent).await,
+        queue::Decision::Reserved(_)
+    ));
+    let queue::Decision::Accepted(run) = mutate::<queue::Admit>(&origin, proof).await else {
         panic!("run refused")
     };
     let NodeOutcome::Stopped(report) = started.node.shutdown(ShutdownMode::Preserve).await.unwrap()

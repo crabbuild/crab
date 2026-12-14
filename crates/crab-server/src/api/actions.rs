@@ -7,6 +7,7 @@ use crate::cells::{
     directory::IdentityKey,
     repository::actions::{self as queue, Decision},
 };
+use crate::git::receive::{ActionSource, ReceiveError, fence::Fence};
 use axum::http::StatusCode;
 use axum::{
     Extension, Json,
@@ -135,6 +136,7 @@ fn decision(result: Decision) -> Result<Response> {
             Json(json!({"error":"workflow_queue_full"})),
         )
             .into_response()),
+        Decision::Reserved(_) => Err(Error::CellUnavailable),
         Decision::Conflict => Err(Error::Conflict),
         Decision::Unprepared => Err(Error::Cell(crate::cells::Error::SchemaUnavailable)),
     }
@@ -180,7 +182,28 @@ pub(super) async fn dispatch(
             .query::<queue::Submission>(repo.id, None, binding.clone())
             .await,
     )? {
-        return decision(saved);
+        match saved {
+            Decision::Reserved(commit) => {
+                // A response can disappear after Git commits but before the
+                // Repository schedules the run. Never replan a proven capture.
+                let source = ActionSource::manual(&repo, binding.submission, &commit)
+                    .map_err(source_error)?;
+                if let Some(transaction) = source.receipt(&repo).await.map_err(source_error)? {
+                    let proof = queue::Admit {
+                        binding,
+                        commit,
+                        transaction,
+                    };
+                    let tracker = server.receives.clone();
+                    let result = tracker
+                        .spawn(async move { recover(&server, &principal, &repo, proof).await })
+                        .await
+                        .map_err(|_| Error::CellUnavailable)??;
+                    return decision(result);
+                }
+            }
+            _ => return decision(saved),
+        }
     }
     let Ok(_admission) = read_admission::acquire_bulk(&server) else {
         return Ok(read_admission::busy());
@@ -272,14 +295,77 @@ pub(super) async fn dispatch(
     let head = head.clone();
     // A dropped HTTP response cannot abandon ref leases or the claim while
     // admission is in flight. The server drains this task during shutdown.
-    let (send, reply) = tokio::sync::oneshot::channel();
     let tracker = server.receives.clone();
-    tracker.spawn(async move {
-        let result = admit(&server, &principal, &repo, &head, intent, &pin).await;
-        drop(retained);
-        let _ = send.send(result);
-    });
-    decision(reply.await.map_err(|_| Error::CellUnavailable)??)
+    let result = tracker
+        .spawn(async move {
+            let result = admit(&server, &principal, &repo, &head, intent, &pin).await;
+            drop(retained);
+            result
+        })
+        .await
+        .map_err(|_| Error::CellUnavailable)??;
+    decision(result)
+}
+
+fn source_error(error: ReceiveError) -> Error {
+    match error {
+        ReceiveError::Settings(error) => *error,
+        ReceiveError::NotFound => Error::NotFound,
+        ReceiveError::BranchChanged => Error::Conflict,
+        error => Error::ActionSource(Box::new(error)),
+    }
+}
+
+async fn authorize(server: &Server, principal: &Principal, repo: &Repository) -> Result<()> {
+    let key = (repo.config.owner.clone(), repo.config.name.clone());
+    let current = app::repository(server, principal, &key)?;
+    if current.id != repo.id
+        || current.ownership_epoch != repo.ownership_epoch
+        || current.identity != repo.identity
+    {
+        return Err(Error::Conflict);
+    }
+    if current.mirror.is_some()
+        || !app::membership(server, principal, &current)
+            .await?
+            .principal
+            .can_write(repo.id)
+        || settings::load_lifecycle(server, &current).await?.archived
+    {
+        return Err(Error::Forbidden);
+    }
+    Ok(())
+}
+
+async fn confirm(server: &Server, repo: &Repository, proof: queue::Admit) -> Result<Decision> {
+    app::command_output(
+        app::repository_cell(server, repo)?
+            .client
+            .command::<queue::Admit>(repo.id, app::mutation_identity()?, proof)
+            .await,
+    )
+}
+
+async fn recover(
+    server: &Server,
+    principal: &Principal,
+    repo: &Repository,
+    proof: queue::Admit,
+) -> Result<Decision> {
+    settings::with_ruleset_lease::<_, ReceiveError, _, _>(
+        server,
+        settings::RulesetScope::Repository(repo),
+        &server.cancellation,
+        |cancel| async move {
+            authorize(server, principal, repo).await?;
+            if cancel.is_cancelled() {
+                return Err(ReceiveError::Cancelled);
+            }
+            Ok(confirm(server, repo, proof).await?)
+        },
+    )
+    .await
+    .map_err(source_error)
 }
 
 async fn admit(
@@ -290,66 +376,114 @@ async fn admit(
     intent: queue::Intent,
     pin: &crab_coordination::read_retention_runtime::ReadRetentionPin,
 ) -> Result<Decision> {
+    let source = ActionSource::manual(repo, intent.binding.submission, &intent.commit)
+        .map_err(source_error)?;
+    let fence = Fence::start(server, Some(principal), repo, &server.cancellation)
+        .await
+        .map_err(source_error)?;
     let refs = std::collections::BTreeSet::from([head.name.clone(), intent.reference.clone()]);
-    crab_remote::publication::with_leases(
+    let names = refs
+        .iter()
+        .cloned()
+        .chain(source.names())
+        .collect::<std::collections::BTreeSet<_>>();
+    let ttl = crate::storage_root::POLICY_LEASE_TTL;
+    let plan = source.plan.clone();
+    let binding = intent.binding.clone();
+    let commit = intent.commit.clone();
+    let source = &source;
+    let outcome = crab_remote::publication::with_capsule_plan::<_, ReceiveError, _, _>(
         &repo.store,
         &repo.layout,
-        refs.clone(),
-        crate::storage_root::POLICY_LEASE_TTL,
+        &plan,
+        ttl,
         &server.cancellation,
-        |_, scoped| async move {
-            settings::with_ruleset_lease(
-                server,
-                settings::RulesetScope::Repository(repo),
+        |scoped| async move {
+            crab_remote::publication::with_leases(
+                &repo.store,
+                &repo.layout,
+                names,
+                ttl,
                 &scoped,
-                |cancel| async move {
-                    let key = (repo.config.owner.clone(), repo.config.name.clone());
-                    let current = app::repository(server, principal, &key)?;
-                    if current.id != repo.id
-                        || current.ownership_epoch != repo.ownership_epoch
-                        || current.identity != repo.identity
-                    {
-                        return Err(Error::Conflict);
-                    }
-                    if !app::membership(server, principal, &current)
-                        .await?
-                        .principal
-                        .can_write(repo.id)
-                    {
-                        return Err(Error::Forbidden);
-                    }
-                    let cell = app::repository_cell(server, &current)?;
-                    // Another copy of this submission may have committed while we
-                    // planned. Its receipt wins even if the branch moved since.
-                    if let Some(saved) = app::query_output(
-                        cell.client
-                            .query::<queue::Submission>(repo.id, None, intent.binding.clone())
-                            .await,
-                    )? {
-                        return Ok(saved);
-                    }
-                    let live = current.ref_view_for_refs(&refs).await?;
-                    if live.head() != head.name
-                        || live.refs().get(&head.name) != Some(&head.target.to_string())
-                        || live.refs().get(&intent.reference) != Some(&intent.commit)
-                    {
-                        return Err(Error::Conflict);
-                    }
-                    pin.ensure_valid().map_err(crate::Error::from)?;
-                    if cancel.is_cancelled() {
-                        return Err(Error::CellUnavailable);
-                    }
-                    app::command_output(
-                        cell.client
-                            .command::<queue::Admit>(repo.id, app::mutation_identity()?, intent)
-                            .await,
+                |writers, scoped| async move {
+                    settings::with_ruleset_lease(
+                        server,
+                        settings::RulesetScope::Repository(repo),
+                        &scoped,
+                        |cancel| async move {
+                            authorize(server, principal, repo).await?;
+                            let live = repo.ref_view_for_refs(&refs).await?;
+                            if live.head() != head.name
+                                || live.refs().get(&head.name) != Some(&head.target.to_string())
+                                || live.refs().get(&intent.reference) != Some(&intent.commit)
+                            {
+                                return Err(ReceiveError::BranchChanged);
+                            }
+                            pin.ensure_valid().map_err(crate::Error::from)?;
+                            if cancel.is_cancelled() {
+                                return Err(ReceiveError::Cancelled);
+                            }
+                            let binding = intent.binding.clone();
+                            let expected = intent.commit.clone();
+                            let reservation = app::command_output(
+                                app::repository_cell(server, repo)?
+                                    .client
+                                    .command::<queue::Reserve>(
+                                        repo.id,
+                                        app::mutation_identity()?,
+                                        intent,
+                                    )
+                                    .await,
+                            )?;
+                            let Decision::Reserved(commit) = reservation else {
+                                return Ok(reservation);
+                            };
+                            if commit != expected {
+                                return Err(ReceiveError::BranchChanged);
+                            }
+                            let transaction = Box::pin(source.publish(
+                                server,
+                                repo,
+                                fence.as_ref(),
+                                &writers,
+                                &cancel,
+                            ))
+                            .await?;
+                            let proof = queue::Admit {
+                                binding,
+                                commit,
+                                transaction,
+                            };
+                            Ok(confirm(server, repo, proof).await?)
+                        },
                     )
+                    .await
                 },
             )
             .await
         },
     )
-    .await
+    .await;
+    // An identical request can win the plan lease after our initial read.
+    // Only the matching committed pair can resolve an attempted marker.
+    if let Err(ReceiveError::Metadata(crab_metadata::error::MetadataError::PlanAlreadyAttempted {
+        ..
+    })) = &outcome
+        && let Some(transaction) = source.receipt(repo).await.map_err(source_error)?
+    {
+        return recover(
+            server,
+            principal,
+            repo,
+            queue::Admit {
+                binding,
+                commit,
+                transaction,
+            },
+        )
+        .await;
+    }
+    outcome.map_err(source_error)
 }
 
 pub(super) async fn cancel(

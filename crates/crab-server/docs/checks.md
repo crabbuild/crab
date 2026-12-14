@@ -502,6 +502,9 @@ both tips, the default branch name and the writer's current access again.
 A change during planning returns 409 even if the selected branch stayed
 at the requested commit but the default branch moved. Retry an uncertain
 submission with the original body to recover the captured attempt.
+If publication returns 503 with `actions_source_pending`, reuse that
+submission ID. Its reservation counts toward quota but cannot start jobs
+or displace another run before Git confirms the capture.
 A planning rejection returns 422 with the source path, reason and a line
 number when available. A full queue returns 429.
 
@@ -518,8 +521,15 @@ When a slot returns, waiting attempts take turns, one job at a time.
 Reservations survive a restart. `permits_pending` is true while a queued
 run has reservations that its ActionRun has yet to record. A confirmed
 permit still leaves the job `queued`. It grants no credentials or permission
-to start a sandbox. The temporary read claim ends after admission. A
-planning submission does not retain a Git checkout for later execution.
+to start a sandbox.
+
+Crab records the selected commit under two hidden Git refs for the source
+and workflow definition. Both use the selected revision, including local
+workflow calls. The default branch determines eligibility. HTTP 202
+includes `run.event` and `run.source_transaction`. The refs outlive the
+temporary read claim, branch movement and cancellation. They currently
+have no expiry. Retaining Git objects alone cannot guarantee a checkout
+of Xet or LFS data.
 
 **Execution remains disabled.** The queue deadline
 is one hour. No repository commands run and no merge check is issued.

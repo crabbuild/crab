@@ -166,6 +166,10 @@ impl Binding {
         Ok(())
     }
 
+    fn pending(&self) -> String {
+        format!("actions/v1/captures/{}", self.submission)
+    }
+
     fn key(&self) -> String {
         format!("actions/v1/submissions/{}", self.submission)
     }
@@ -291,6 +295,7 @@ impl Entry {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Decision {
+    Reserved(String),
     Accepted(Run),
     Conflict,
     Full,
@@ -309,6 +314,13 @@ impl Read for Submission {
         binding.validate(ctx)?;
         if state(ctx)?.is_none() {
             return Ok(Some(Decision::Unprepared));
+        }
+        if let Some(pending) = ctx.document::<Reservation>(&binding.pending())? {
+            return Ok(Some(if pending.intent.binding == binding {
+                Decision::Reserved(pending.intent.commit)
+            } else {
+                Decision::Conflict
+            }));
         }
         Ok(ctx.document::<Saved>(&binding.key())?.map(|saved| {
             if saved.binding == binding {
@@ -356,24 +368,22 @@ pub(crate) struct Intent {
     pub plan: crate::actions::plan::Plan,
 }
 
-pub(crate) struct Admit;
+#[derive(Deserialize, Serialize)]
+struct Reservation {
+    intent: Intent,
+    workflow: Uuid,
+}
 
-impl Mutation for Admit {
+pub(crate) struct Reserve;
+
+impl Mutation for Reserve {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6101;
+    const ID: u32 = 6104;
     type Input = Intent;
     type Output = Decision;
 
     fn execute(ctx: &mut Transaction<'_>, intent: Intent) -> Result<MutationResult<Decision>> {
-        let Intent {
-            binding,
-            generation,
-            paths,
-            reference,
-            path,
-            commit,
-            plan,
-        } = intent;
+        let binding = &intent.binding;
         if let Some(decision) = Submission::execute(ctx, binding.clone())? {
             return Ok(MutationResult::Success(decision));
         }
@@ -381,17 +391,75 @@ impl Mutation for Admit {
         if ledger.queued >= 100 {
             return Ok(MutationResult::Rejected(Decision::Full));
         }
-        let now = ctx.now_ms();
-        let id = Uuid::now_v7();
-        ledger.registry =
-            Registry::reconcile(ledger.registry, binding.owner_epoch, generation, paths);
+        ledger.registry = Registry::reconcile(
+            ledger.registry,
+            binding.owner_epoch,
+            intent.generation,
+            intent.paths.clone(),
+        );
         let Some(&workflow) = ledger
             .registry
             .as_ref()
-            .and_then(|r| r.workflows.get(&path))
+            .and_then(|r| r.workflows.get(&intent.path))
         else {
             return Ok(MutationResult::Rejected(Decision::Conflict));
         };
+        // Unknown publication consumes quota, but cannot displace a group or
+        // arm a start. Only the exact Git receipt can promote this intent.
+        ledger.queued += 1;
+        ctx.put_document(STATE, &ledger)?;
+        let commit = intent.commit.clone();
+        ctx.put_document(&binding.pending(), &Reservation { intent, workflow })?;
+        super::advance_revision(ctx)?;
+        Ok(MutationResult::Success(Decision::Reserved(commit)))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Admit {
+    pub binding: Binding,
+    pub commit: String,
+    pub transaction: String,
+}
+
+impl Mutation for Admit {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 6101;
+    type Input = Self;
+    type Output = Decision;
+
+    fn execute(ctx: &mut Transaction<'_>, proof: Self) -> Result<MutationResult<Decision>> {
+        let Self {
+            binding,
+            commit,
+            transaction,
+        } = proof;
+        binding.validate(ctx)?;
+        let key = binding.pending();
+        let Some(Reservation { intent, workflow }) = ctx.document::<Reservation>(&key)? else {
+            return match Submission::execute(ctx, binding)? {
+                Some(Decision::Accepted(run))
+                    if run.commit == commit && run.source_transaction == transaction =>
+                {
+                    Ok(MutationResult::Success(Decision::Accepted(run)))
+                }
+                _ => Ok(MutationResult::Rejected(Decision::Conflict)),
+            };
+        };
+        if intent.binding != binding
+            || intent.commit != commit
+            || blake3::Hash::from_hex(&transaction).is_err()
+        {
+            return Ok(MutationResult::Rejected(Decision::Conflict));
+        }
+        let Intent {
+            reference,
+            path,
+            plan,
+            ..
+        } = intent;
+        let now = ctx.now_ms();
+        let id = Uuid::now_v7();
         let run = Run {
             key: Key {
                 repository: binding.repository,
@@ -399,6 +467,8 @@ impl Mutation for Admit {
                 attempt: 1,
             },
             workflow,
+            event: binding.submission,
+            source_transaction: transaction,
             reference,
             path,
             commit,
@@ -439,8 +509,7 @@ impl Mutation for Admit {
                 entry.unclaimed.insert(i, policy.group.clone());
             }
         }
-        ledger.queued += 1;
-        ctx.put_document(STATE, &ledger)?;
+        ctx.delete_document(&key)?;
         ctx.put_document(
             &binding.key(),
             &Saved {

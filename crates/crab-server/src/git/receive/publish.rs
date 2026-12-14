@@ -1670,6 +1670,16 @@ pub(super) async fn committed_plan(
     updates: &[crab_git::receive_plan::RefUpdate],
     plan_id: &str,
 ) -> Result<bool> {
+    Ok(committed_transaction(entry, updates, plan_id)
+        .await?
+        .is_some())
+}
+
+async fn committed_transaction(
+    entry: &Repository,
+    updates: &[crab_git::receive_plan::RefUpdate],
+    plan_id: &str,
+) -> Result<Option<String>> {
     let Some(receipt) = crab_metadata::capsule_protocol::resolve_capsule_plan_receipt(
         &entry.store,
         &entry.layout,
@@ -1677,7 +1687,7 @@ pub(super) async fn committed_plan(
     )
     .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let receipt_updates = receipt
         .transaction()
@@ -1700,7 +1710,7 @@ pub(super) async fn committed_plan(
             "Publication receipt does not match the ref update",
         ));
     }
-    Ok(true)
+    Ok(Some(receipt.transaction().id()?))
 }
 
 async fn committed_pull_branch(
@@ -2098,5 +2108,95 @@ fn dependency_limits() -> DependencyProofLimits {
             max_chunks: 1_000_000,
             max_duration: super::REQUEST_BUDGET,
         },
+    }
+}
+
+// Internal roots retain existing objects only. Never accept ref names, packs,
+// policy bypasses or a plan ID from the HTTP request.
+pub(crate) struct ActionSource {
+    pub plan: String,
+    updates: [crab_git::receive_plan::RefUpdate; 2],
+}
+
+impl ActionSource {
+    pub(crate) fn manual(repo: &Repository, event: uuid::Uuid, commit: &str) -> Result<Self> {
+        let target = gix_hash::ObjectId::from_hex(commit.as_bytes())
+            .map_err(|_| ReceiveError::BranchChanged)?;
+        let prefix = format!("{}/{event}", crate::git::ACTIONS_EVENTS);
+        let plan = blake3::hash(format!("{}:{prefix}:{target}", repo.id).as_bytes()).to_string();
+        // Manual dispatch reads the definition and local calls at the selected revision.
+        let updates = ["source", "definition"].map(|kind| crab_git::receive_plan::RefUpdate {
+            name: format!("{prefix}/{kind}"),
+            old: None,
+            new: Some(target),
+        });
+        Ok(Self { plan, updates })
+    }
+
+    pub(crate) fn names(&self) -> impl Iterator<Item = String> + '_ {
+        self.updates.iter().map(|edit| edit.name.clone())
+    }
+
+    pub(crate) async fn receipt(&self, repo: &Repository) -> Result<Option<String>> {
+        committed_transaction(repo, &self.updates, &self.plan).await
+    }
+
+    // Caller holds the plan, source, destination and policy leases in that
+    // order. Use the normal publication authority including billing and GC
+    // pins, without synthesizing user push events for these internal refs.
+    pub(crate) async fn publish(
+        &self,
+        server: &Server,
+        repo: &Repository,
+        fence: Option<&Fence>,
+        writers: &GcWriters,
+        cancel: &CancellationToken,
+    ) -> Result<String> {
+        let (view, git) = repo
+            .open_capsule_repository(server, repository_options(server)?, cancel)
+            .await?;
+        view.root().root().require_current_format()?;
+        let visibility = view.git_visibility_index().await?;
+        let directory = server.local_staging.create(1, cancel).await?;
+        let scratch = server.local_staging.scratch(Arc::new(directory))?;
+        let options = validate::options(
+            repo.layout.clone(),
+            None,
+            2,
+            BTreeSet::new(),
+            None,
+            BTreeSet::new(),
+        );
+        let prepared = crab_remote::prepare::prepare_capsule(
+            git,
+            visibility,
+            scratch,
+            None,
+            self.updates.to_vec(),
+            BTreeMap::new(),
+            cancel,
+            options,
+        )
+        .await
+        .map_err(validate::map_error)?;
+        let artifacts = prepared
+            .upload_capsule(&view, dependency_limits(), cancel)
+            .await
+            .map_err(validate::map_error)?;
+        let authority = fence.map(|f| f.publication_authority(server, repo, writers));
+        let outcome = artifacts
+            .commit_authorized(Some(&self.plan), TTL, cancel, authority)
+            .await
+            .map_err(validate::map_error)?;
+        repo.invalidate().await;
+        if let crab_remote::prepare::CapsuleCommitOutcome::Indeterminate { source, .. } = outcome {
+            return Err(ReceiveError::Write(*source));
+        }
+        if let Some(fence) = fence {
+            fence.finished(server, repo).await;
+        }
+        self.receipt(repo)
+            .await?
+            .ok_or(ReceiveError::Request("Missing Actions source receipt"))
     }
 }

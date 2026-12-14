@@ -29,7 +29,7 @@ mod push_attribution;
 mod recent_pushes;
 pub(crate) use fork_sync::{merge_fork_head, synchronize_fork};
 pub(crate) use publish::file_command_committed;
-pub(crate) use publish::repository_options;
+pub(crate) use publish::{ActionSource, repository_options};
 mod validate;
 
 const MAX_BODY: u64 = 8 * 1024 * 1024 * 1024;

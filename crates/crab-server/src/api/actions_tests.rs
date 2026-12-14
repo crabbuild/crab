@@ -198,9 +198,33 @@ jobs:
         StatusCode::UNPROCESSABLE_ENTITY
     );
     body["inputs"]["linux"] = json!("ubuntu-24.04");
+    let repo = h.server.repositories.values()[0].clone();
+    let pause_capture = async |request: Value| {
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (resume, release) = tokio::sync::oneshot::channel();
+        *origin.next_create_prefix.lock().unwrap() = Some(PausedPut {
+            path: repo.layout.read_retention_prefix(),
+            entered,
+            release,
+        });
+        let mut attempt = Box::pin(dispatch(request));
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("capture did not start"),
+            ready = waiting => ready.unwrap(),
+            result = &mut attempt => panic!("dispatch finished before retaining source: {}", result.status()),
+        }
+        (resume, attempt)
+    };
+    // The second request commits after the first has missed its receipt.
+    // Both must recover the same run without a second publication.
+    let (resume, attempt) = pause_capture(body.clone()).await;
     let first = dispatch(body.clone()).await;
     assert_eq!(first.status(), StatusCode::ACCEPTED);
     let accepted: Value = first.json().await.unwrap();
+    resume.send(()).unwrap();
+    let replay = attempt.await;
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    assert_eq!(replay.json::<Value>().await.unwrap(), accepted);
     let key = accepted["run"]["key"]["run"].as_str().unwrap();
     let detail = format!("/api/repos/team/private/actions/runs/{key}");
     let view = tokio::time::timeout(std::time::Duration::from_secs(45), async {
@@ -342,15 +366,14 @@ jobs:
     );
     // The run can be visible before the Repository commits the receipt.
     // Observe release without issuing a cancellation that could cause it.
-    let repo = h.server.repositories.values()[0].id;
-    let cell = h.server.cells().unwrap().repository(repo).unwrap();
+    let cell = h.server.cells().unwrap().repository(repo.id).unwrap();
     let wait_finished = async |id: &Value| {
         let run = serde_json::from_value(id.clone()).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 let entry = cell
                     .client
-                    .query::<super::queue::Lookup>(repo, None, run)
+                    .query::<super::queue::Lookup>(repo.id, None, run)
                     .await
                     .unwrap()
                     .output
@@ -410,30 +433,27 @@ jobs:
     std::fs::write(workflows.join("ci.yml"), "on: push").unwrap();
     // Pause after selecting a valid workflow. The ref must still point at
     // that capture when the submission is committed under publication leases.
-    let repo = h.server.repositories.values()[0].clone();
     let next = {
-        let (entered, waiting) = tokio::sync::oneshot::channel();
-        let (resume, release) = tokio::sync::oneshot::channel();
-        *origin.next_create_prefix.lock().unwrap() = Some(PausedPut {
-            path: repo.layout.read_retention_prefix(),
-            entered,
-            release,
-        });
-        let attempt = dispatch(
+        let (resume, attempt) = pause_capture(
             json!({"submission_id":uuid::Uuid::now_v7(), "expected_commit":revision,"inputs":{}}),
-        );
-        tokio::pin!(attempt);
-        tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("capture did not start"),
-            ready = waiting => ready.unwrap(),
-            result = &mut attempt => panic!("dispatch finished before retaining source: {}", result.status()),
-        }
+        )
+        .await;
         let moved = push().await;
         resume.send(()).unwrap();
         assert_eq!(attempt.await.status(), StatusCode::CONFLICT);
         moved
     };
     assert_eq!(observe(&replacement).await["status"], "queued");
+    let event = uuid::Uuid::parse_str(body["submission_id"].as_str().unwrap()).unwrap();
+    let retained = crate::git::receive::ActionSource::manual(&repo, event, &commit).unwrap();
+    assert_eq!(
+        retained.receipt(&repo).await.unwrap().unwrap(),
+        accepted["run"]["source_transaction"]
+    );
+    let view = repo.open_view().await.unwrap();
+    for name in retained.names() {
+        assert_eq!(view.refs().get(&name), Some(&commit));
+    }
     assert_eq!(
         dispatch(body.clone()).await.json::<Value>().await.unwrap(),
         accepted

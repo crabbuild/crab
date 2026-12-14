@@ -314,10 +314,39 @@ async fn action_submission_recovers_the_same_queued_attempt_after_lost_replies_a
         commit: "a".repeat(40),
         plan: crate::actions::plan::fixture(source).unwrap(),
     };
+    let proof = || Admit {
+        binding: binding.clone(),
+        commit: "a".repeat(40),
+        transaction: "b".repeat(64),
+    };
+    let reserved = node
+        .client
+        .command::<crate::cells::repository::actions::Reserve>(repository, identity(), intent())
+        .await
+        .unwrap();
+    assert!(matches!(reserved.output, Decision::Reserved(_)));
+    let mut wrong = proof();
+    wrong.commit = "c".repeat(40);
+    assert!(matches!(
+        node.client
+            .command::<Admit>(repository, identity(), wrong)
+            .await
+            .unwrap()
+            .output,
+        Decision::Conflict
+    ));
+    assert!(matches!(
+        node.client
+            .query::<Submission>(repository, None, binding.clone())
+            .await
+            .unwrap()
+            .output,
+        Some(Decision::Reserved(_))
+    ));
     remaining.store(2, Ordering::SeqCst);
     assert!(matches!(
         node.client
-            .command::<Admit>(repository, identity(), intent())
+            .command::<Admit>(repository, identity(), proof())
             .await,
         Err(Error::Pending { .. })
     ));
@@ -334,7 +363,7 @@ async fn action_submission_recovers_the_same_queued_attempt_after_lost_replies_a
     let restored = runtime::test_node(local.path(), address).await;
     let Decision::Accepted(replayed) = restored
         .client
-        .command::<Admit>(repository, identity(), intent())
+        .command::<Admit>(repository, identity(), proof())
         .await
         .unwrap()
         .output
@@ -342,7 +371,7 @@ async fn action_submission_recovers_the_same_queued_attempt_after_lost_replies_a
         panic!("missing replay")
     };
     assert_eq!(replayed, run);
-    let mut altered = intent();
+    let mut altered = proof();
     altered.binding.actor.subject = "another".into();
     assert!(matches!(
         restored
@@ -439,8 +468,18 @@ async fn repository_permits_survive_restart_and_rotate_after_job_replacement() {
             commit: "a".repeat(40),
             plan: crate::actions::plan::fixture(source).unwrap(),
         };
+        let proof = Admit {
+            binding: intent.binding.clone(),
+            commit: intent.commit.clone(),
+            transaction: "c".repeat(64),
+        };
+        let reserved = client
+            .command::<crate::cells::repository::actions::Reserve>(repository, identity(), intent)
+            .await
+            .unwrap();
+        assert!(matches!(reserved.output, Decision::Reserved(_)));
         let Decision::Accepted(run) = client
-            .command::<Admit>(repository, identity(), intent)
+            .command::<Admit>(repository, identity(), proof)
             .await
             .unwrap()
             .output
