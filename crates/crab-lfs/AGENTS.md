@@ -30,6 +30,7 @@ through `crates/crab-server/src/git/lfs/mod.rs`.
 | Task | Start here | Also inspect |
 | --- | --- | --- |
 | Transfer integrity | `crates/crab-lfs/src/object_store/mod.rs` | `crab/src/lfs/transfer_agent.rs` |
+| Receipt-backed byte ranges | `LfsObjectStore::verified_ranges` in `crates/crab-lfs/src/object_store/mod.rs` | `crates/crab-server/src/api/datasets/sharded/source.rs` |
 | Origin proof | `crates/crab-lfs/src/object_store/origin.rs` | `crates/crab-read/src/dependency_proof.rs` |
 | Lock/unlock races | `crates/crab-lfs/src/lock.rs` | `crab/src/lfs/lock.rs` and `crates/crab-server/src/git/lfs/locking.rs` |
 

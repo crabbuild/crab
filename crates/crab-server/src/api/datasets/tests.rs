@@ -1401,3 +1401,509 @@ async fn native_parquet(
     std::fs::write(&input, bytes).unwrap();
     crate::tests::xet::stage_native_file(layout, &input, scratch.path()).await
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn columnar_lfs_serves_boundaries_profiles_filters_and_exact_counts_without_source_reads() {
+    use arrow_array::{Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
+    use crab_storage::{Store, test_support::CountingObjectStore};
+    let counter = Arc::new(CountingObjectStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let h = Harness::new_with_store(false, false, Store::new(counter.clone())).await;
+    h.initialize_directory().await;
+    let cookie = h.login().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let n = 100_002;
+    let batch = RecordBatch::try_from_iter(vec![
+        (
+            "payment_type",
+            Arc::new(Int64Array::from_iter_values((0..n).map(|i| i % 2))) as arrow_array::ArrayRef,
+        ),
+        (
+            "pickup",
+            Arc::new(TimestampMicrosecondArray::from_iter_values(0..n)) as arrow_array::ArrayRef,
+        ),
+        (
+            "label",
+            Arc::new(StringArray::from_iter_values(
+                (0..n).map(|i| if i == 65536 { "Café" } else { "other" }),
+            )) as arrow_array::ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    let bytes = writer.into_inner().unwrap();
+    let oid = Sha256::digest(&bytes).into();
+    let pointer = crab_git::LfsPointer {
+        oid,
+        size: bytes.len() as u64,
+        extensions: vec![],
+    }
+    .serialize();
+    crab_lfs::LfsObjectStore::new(repo.store.clone(), &repo.config.prefix)
+        .put(&oid, Bytes::from(bytes))
+        .await
+        .unwrap();
+    let history = git::history_with_entries(&[
+        (super::MANIFEST, 0o100644, MANIFEST),
+        (".gitattributes", 0o100644, b"*.parquet filter=lfs\n"),
+        ("first.parquet", 0o100644, &pointer),
+        ("last.parquet", 0o100644, &pointer),
+    ]);
+    let commit = publish_history(
+        &repo.layout,
+        "refs/heads/main",
+        history,
+        PointerCatalog::new(),
+    )
+    .await;
+    let root = "/api/repos/team/private/datasets";
+    let query = format!("rev={commit}&config=default&split=train");
+    let worker = tokio::spawn(super::run(Arc::clone(&h.server)));
+    let index = ready(&h, root, &query, &cookie).await;
+    assert_eq!(index["columnar"], true);
+    assert_eq!(index["rows"], 2 * n);
+    let path = crab_lfs::LfsObjectStore::object_path_for_prefix(&repo.config.prefix, &oid);
+    counter.block_body_reads_for(&path);
+    counter.reset();
+    h.server
+        .dataset_indexes
+        .sharded
+        .evict_for_qualification()
+        .await;
+    let boundary = h
+        .json(
+            &format!("{root}/rows?{query}&offset=100001&length=2"),
+            &cookie,
+        )
+        .await;
+    assert_eq!(boundary["rows"][0]["row"]["payment_type"], 1);
+    assert_eq!(boundary["rows"][1]["row"]["payment_type"], 0);
+    assert_eq!(boundary["rows"][1]["row_idx"], n);
+    assert_eq!(boundary["next_offset"], n + 1);
+    assert!(
+        counter
+            .requests()
+            .iter()
+            .filter(|r| r.location.contains("dataset-shards-v1/"))
+            .count()
+            <= 4
+    );
+    counter.reset();
+    let end = h
+        .json(&format!("{root}/rows?{query}&offset=200003"), &cookie)
+        .await;
+    assert_eq!(end["rows"][0]["row_idx"], 2 * n - 1);
+    assert_eq!(end["next_offset"], Value::Null);
+    let filter = h
+        .json(
+            &format!(
+                "{root}/filter?{query}&column=payment_type&op=eq&value=0&offset=65535&length=1"
+            ),
+            &cookie,
+        )
+        .await;
+    assert_eq!(filter["rows"][0]["row_idx"], 65536);
+    assert_eq!(
+        filter["rows"][0]["row"]["pickup"],
+        "1970-01-01T00:00:00.065536"
+    );
+    let search = h
+        .json(
+            &format!("{root}/search?{query}&query=CAF%C3%89&offset=65534&length=1"),
+            &cookie,
+        )
+        .await;
+    assert_eq!(search["rows"][0]["row_idx"], 65536);
+    let profile = h.json(&format!("{root}/profile?{query}"), &cookie).await;
+    assert_eq!(profile["columns"][1]["types"]["number"], 2 * n);
+    let sql = "SELECT payment_type, count(*) AS trips FROM data GROUP BY payment_type ORDER BY payment_type";
+    let url = format!("{root}/sql?{query}&query={}", urlencoding::encode(sql));
+    let results = h.json(&url, &cookie).await;
+    assert_eq!(
+        results["rows"],
+        json!([{"payment_type":0,"trips":n},{"payment_type":1,"trips":n}])
+    );
+    assert!(
+        !counter
+            .requests()
+            .iter()
+            .any(|r| r.location.contains("dataset-shards-v1/") || r.location == path.as_ref())
+    );
+    assert!(
+        !h.http
+            .get(format!("{}{url}", h.origin))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let invalid = h
+        .http
+        .get(format!(
+            "{}{root}/sql?{query}&query=SELECT+count(*)+FROM+data+WHERE+false",
+            h.origin
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    h.close().await;
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sharded_lfs_uses_verified_ranges_and_reuses_page_reads() {
+    exercise_lfs_inventory(parquet(&[(10, "a"), (20, "b")]), LfsFixture::Small).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "large local fixture with one 640 MiB physical LFS object shared by 16,384 paths"]
+async fn sharded_lfs_ten_tib_logical_inventory() {
+    let schema = Arc::new(
+        parse_message_type("message rows { REQUIRED INT64 id; REQUIRED BINARY text (UTF8); }")
+            .unwrap(),
+    );
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .build();
+    let mut writer = SerializedFileWriter::new(Vec::new(), schema, Arc::new(props)).unwrap();
+    let labels = vec![ByteArray::from(vec![b'a'; 2560]); 8192];
+    let ids = (0..8192)
+        .map(|i| if i == 8191 { 20 } else { 10 })
+        .collect::<Vec<i64>>();
+    for _ in 0..32 {
+        let mut group = writer.next_row_group().unwrap();
+        let mut col = group.next_column().unwrap().unwrap();
+        col.typed::<Int64Type>()
+            .write_batch(&ids, None, None)
+            .unwrap();
+        col.close().unwrap();
+        let mut col = group.next_column().unwrap().unwrap();
+        col.typed::<ByteArrayType>()
+            .write_batch(&labels, None, None)
+            .unwrap();
+        col.close().unwrap();
+        group.close().unwrap();
+    }
+    let body = writer.into_inner().unwrap();
+    assert!(body.len() >= 640 << 20);
+    exercise_lfs_inventory(body, LfsFixture::Large).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the original January 2016 yellow taxi Parquet file in CRAB_TEST_TAXI_FILE"]
+async fn sharded_lfs_wide_taxi_group_uses_projection_for_last_trip_and_payment_counts() {
+    let body = std::fs::read(std::env::var_os("CRAB_TEST_TAXI_FILE").unwrap()).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&body)),
+        "ce6e01b31ec0bae7514e47058e85933ecaf7d75030b024bb368a82f1ebdb2544"
+    );
+    exercise_lfs_inventory(body, LfsFixture::Taxi).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LfsFixture {
+    Small,
+    Large,
+    Taxi,
+}
+
+async fn exercise_lfs_inventory(body: Vec<u8>, fixture: LfsFixture) {
+    let (count, rows, expected_ranges, last_value): (usize, u64, usize, &str) = match fixture {
+        LfsFixture::Small => (129, 2, 4, "20"),
+        LfsFixture::Large => (16_384, 32 * 8192, 2, "20"),
+        LfsFixture::Taxi => (1, 10_905_067, 3, "1"),
+    };
+    use crab_storage::{
+        Store,
+        test_support::{CountingObjectStore, ObjectReadKind},
+    };
+    let counter = Arc::new(CountingObjectStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let store = Store::new(counter.clone()).with_target_identity([7; 32]);
+    let h = Harness::new_with_store(false, false, store).await;
+    h.initialize_directory().await;
+    let cookie = h.login().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let size = body.len() as u64;
+    let oid = Sha256::digest(&body).into();
+    let pointer = crab_git::LfsPointer {
+        oid,
+        size,
+        extensions: vec![],
+    }
+    .serialize();
+    let lfs = crab_lfs::LfsObjectStore::new(repo.store.clone(), &repo.config.prefix);
+    lfs.put(&oid, Bytes::from(body)).await.unwrap();
+    lfs.verify_size(&oid, size).await.unwrap();
+    let mut schema: Value = serde_json::from_slice(SHARDED_SCHEMA).unwrap();
+    match fixture {
+        LfsFixture::Small => {}
+        LfsFixture::Large => {
+            schema.as_object_mut().unwrap().remove("equality");
+        }
+        LfsFixture::Taxi => {
+            schema["fields"] = json!([{"id":1,"name":"key","type":"int64","nullable":true,"source":["payment_type"]}]);
+        }
+    }
+    let schema = serde_json::to_vec(&schema).unwrap();
+    let paths = (0..count)
+        .map(|i| format!("data-{i:05}.parquet"))
+        .collect::<Vec<_>>();
+    let pages = paths
+        .chunks(1024)
+        .enumerate()
+        .map(|(i, paths)| {
+            let shards = paths.iter().map(|p| json!({"path":p})).collect::<Vec<_>>();
+            (
+                format!("page-{i}.json"),
+                serde_json::to_vec(&json!({"version":1,"shards":shards})).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let names = pages.iter().map(|(name, _)| name).collect::<Vec<_>>();
+    let inventory = serde_json::to_vec(&json!({"version":1,"pages":names})).unwrap();
+    let file = |body| git::Item::File(0o100644, body);
+    let mut entries = vec![
+        (super::MANIFEST.as_bytes(), file(SHARDED_MANIFEST)),
+        (b"schema.json", file(&schema)),
+        (b"inventory.json", file(&inventory)),
+        (b".gitattributes", file(b"*.parquet filter=lfs\n")),
+    ];
+    entries.extend(
+        pages
+            .iter()
+            .map(|(name, page)| (name.as_bytes(), file(page))),
+    );
+    entries.extend(paths.iter().map(|name| (name.as_bytes(), file(&pointer))));
+    let mut builder = git::HistoryBuilder::new();
+    let tree = builder.tree(&entries);
+    builder.commit(&tree, &[], "Sharded LFS fixture");
+    let commit = publish_history(
+        &repo.layout,
+        "refs/heads/main",
+        builder.finish(),
+        PointerCatalog::new(),
+    )
+    .await;
+    let root = "/api/repos/team/private/datasets";
+    let query = format!("rev={commit}&config=default&split=train");
+    let source = lfs.object_path_for(&oid);
+    let reads = || {
+        counter
+            .requests()
+            .into_iter()
+            .filter(|r| r.location == source.as_ref())
+            .map(|r| r.kind)
+            .collect::<Vec<_>>()
+    };
+    request_preparation(&h, root, &query, &cookie)
+        .await
+        .error_for_status()
+        .unwrap();
+    counter.reset();
+    let started = std::time::Instant::now();
+    for _ in 0..count.div_ceil(1024) {
+        assert!(super::index::prepare_due(&h.server, &repo).await.unwrap());
+    }
+    let index = h.json(&format!("{root}/index?{query}"), &cookie).await;
+    let total = count as u64 * rows;
+    assert_eq!(index["rows"], total, "{index}");
+    eprintln!(
+        "logical_bytes={} rows={total} prepare={:?} source_reads={:?}",
+        size * count as u64,
+        started.elapsed(),
+        reads()
+    );
+    if fixture != LfsFixture::Small {
+        let prefix = repo
+            .layout
+            .repo_path(&format!("v2/derived/dataset-shards-v1/{}", repo.id));
+        let metadata = repo.store.list_prefix(&prefix).await.unwrap();
+        let retained: u64 = metadata.iter().map(|m| m.size).sum();
+        eprintln!(
+            "derived_objects={} retained_bytes={retained}",
+            metadata.len()
+        );
+        assert!(retained > 0 && retained < size / 100);
+    }
+    assert!(!reads().contains(&ObjectReadKind::Full));
+    assert_eq!(
+        reads()
+            .iter()
+            .filter(|k| **k == ObjectReadKind::Range)
+            .count(),
+        expected_ranges
+    );
+    counter.reset();
+    h.server
+        .dataset_indexes
+        .sharded
+        .evict_for_qualification()
+        .await;
+    let url = format!(
+        "{root}/rows?{query}&offset={}&length=1&columns=1",
+        total - 1
+    );
+    let started = std::time::Instant::now();
+    let get_page = || {
+        h.http
+            .get(format!("{}{url}", h.origin))
+            .header("cookie", &cookie)
+            .send()
+    };
+    let cold = get_page().await.unwrap();
+    assert_eq!(cold.status(), reqwest::StatusCode::OK);
+    let usage = cold.headers()["crab-dataset-storage"].to_str().unwrap();
+    let bytes = usage
+        .strip_prefix("get=5, head=1, range=1, bytes=")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(bytes > 0 && bytes <= counter.response_bytes());
+    let page: Value = serde_json::from_slice(&cold.bytes().await.unwrap()).unwrap();
+    assert_eq!(
+        page["rows"],
+        json!([{"row_idx":total-1,"row":{"key":last_value}}])
+    );
+    assert_eq!(reads(), [ObjectReadKind::Head, ObjectReadKind::Range]);
+    let data_reads = || {
+        counter
+            .requests()
+            .into_iter()
+            .filter(|r| r.location.contains("dataset-shards-v1/") || r.location.contains("lfs/"))
+            .count()
+    };
+    eprintln!(
+        "cold={:?} data_reads={} response_bytes={}",
+        started.elapsed(),
+        data_reads(),
+        counter.response_bytes()
+    );
+    assert!(data_reads() <= 7);
+    counter.reset();
+    let warm = get_page().await.unwrap();
+    assert_eq!(
+        warm.headers()["crab-dataset-storage"],
+        "get=0, head=0, range=0, bytes=0"
+    );
+    let warm: Value = serde_json::from_slice(&warm.bytes().await.unwrap()).unwrap();
+    assert_eq!(warm, page);
+    assert_eq!(data_reads(), 0);
+    let metrics = h.server.metrics.render(Default::default());
+    assert!(metrics.lines().any(
+        |line| line.starts_with("crab_dataset_storage_requests_total{")
+            && line.contains("stage=\"page\"")
+            && line.contains("method=\"range\"")
+            && line.ends_with(" 1")
+    ));
+    let sql = h
+        .json(
+            &format!("{root}/sql?{query}&query=SELECT+count(*)+AS+n+FROM+data"),
+            &cookie,
+        )
+        .await;
+    assert_eq!(sql["rows"], json!([{"n":total}]));
+    let profile = h.json(&format!("{root}/profile?{query}"), &cookie).await;
+    assert_eq!(profile["rows"], total);
+    if fixture == LfsFixture::Large {
+        for target in [100_u64 << 30, 1_u64 << 40] {
+            let offset = target.div_ceil(size) * rows - 1;
+            h.server
+                .dataset_indexes
+                .sharded
+                .evict_for_qualification()
+                .await;
+            counter.reset();
+            let page = h
+                .json(
+                    &format!("{root}/rows?{query}&offset={offset}&length=1&columns=1"),
+                    &cookie,
+                )
+                .await;
+            assert_eq!(page["rows"], json!([{"row_idx":offset,"row":{"key":"20"}}]));
+            assert_eq!(reads(), [ObjectReadKind::Head, ObjectReadKind::Range]);
+            assert!(data_reads() <= 7);
+        }
+    } else {
+        assert_eq!(profile["columns"][0]["types"]["number"], total);
+        let grouped = h
+            .json(
+                &format!(
+                    "{root}/sql?{query}&query=SELECT+key,count(*)+AS+n+FROM+data+GROUP+BY+key"
+                ),
+                &cookie,
+            )
+            .await;
+        let expected = if fixture == LfsFixture::Taxi {
+            json!([{"key":1,"n":7180903},{"key":2,"n":3672469},{"key":3,"n":38285},{"key":4,"n":13409},{"key":5,"n":1}])
+        } else {
+            json!([{"key":10,"n":count},{"key":20,"n":count}])
+        };
+        assert_eq!(grouped["rows"], expected);
+        let empty = h
+            .json(
+                &format!("{root}/filter?{query}&column=key&op=eq&value=21"),
+                &cookie,
+            )
+            .await;
+        assert_eq!(empty["rows"], json!([]));
+        assert!(reads().is_empty());
+    }
+    if fixture == LfsFixture::Small {
+        let filtered = format!("{root}/filter?{query}&column=key&op=eq&value=20&columns=1");
+        let first = h.json(&filtered, &cookie).await;
+        let last = first["rows"].as_array().unwrap().last().unwrap()["row_idx"]
+            .as_u64()
+            .unwrap();
+        assert!(first["next_offset"].as_u64().unwrap() > last);
+        let token = first["next_cursor"].as_str().unwrap();
+        let second = h.json(&format!("{filtered}&cursor={token}"), &cookie).await;
+        assert_eq!(second["rows"][0]["row_idx"], last + 2);
+    }
+    h.server
+        .dataset_indexes
+        .sharded
+        .evict_for_qualification()
+        .await;
+    counter.reset();
+    let invalid = h
+        .http
+        .get(format!("{}{url}", h.origin))
+        .send()
+        .await
+        .unwrap();
+    assert!(!invalid.status().is_success());
+    assert_eq!(data_reads(), 0);
+    if fixture == LfsFixture::Small {
+        repo.store
+            .put_overwrite(&source, Bytes::from(vec![0; size as usize]))
+            .await
+            .unwrap();
+        counter.reset();
+        let response = h
+            .http
+            .get(format!("{}{url}", h.origin))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(reads(), [ObjectReadKind::Head]);
+    }
+    h.close().await;
+}

@@ -18,6 +18,7 @@ use crate::tests::{
 };
 
 mod pilot;
+mod taxi;
 
 const ROWS: u64 = 32_768;
 const SERIAL: u64 = 9_007_199_254_740_993;

@@ -1,6 +1,6 @@
 use bytes::Bytes;
 
-use super::index::{Error, PreparationLease};
+use super::index::{Error, PreparationLease, Stats};
 use super::*;
 use crate::api::artifact_content::ProjectionReuse;
 use crate::cells::repository::dataset_jobs::{self, CheckpointPage, Progress, Update};
@@ -9,12 +9,12 @@ mod inventory;
 mod page;
 mod parquet;
 mod source;
-mod store;
+pub(super) mod store;
 
 use inventory::Schema;
 use parquet::{Bounds, Summary};
 
-pub(super) use inventory::Declaration;
+pub(super) use inventory::{Declaration, MAX_SHARDS_PER_PAGE};
 pub(super) use page::{Query, read};
 pub(super) use source::Reader;
 pub(super) use store::Cache as MetadataCache;
@@ -44,6 +44,8 @@ pub(super) async fn inventory_page(
 
 #[derive(Deserialize, Serialize)]
 struct Root {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stats: Option<Stats>,
     schema: Schema,
     pages: Vec<Page>,
     rows: u64,
@@ -59,6 +61,8 @@ struct Page {
 
 #[derive(Deserialize, Serialize)]
 struct Shard {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stats: Option<Stats>,
     path: String,
     start: u64,
     end: u64,
@@ -68,6 +72,8 @@ struct Shard {
 
 #[derive(Deserialize, Serialize)]
 struct VerifiedShard {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stats: Option<Stats>,
     identity: [u8; 32],
     size: u64,
     footer: Artifact,
@@ -95,6 +101,32 @@ pub(super) async fn columns(
             name: field.name,
         })
         .collect())
+}
+
+pub(super) async fn summary(
+    cache: &Cache,
+    repo: &Repository,
+    artifact: &Artifact,
+    rows: u64,
+) -> Result<Stats, Error> {
+    let root: Root = cache.json(repo, artifact, ROOT_BYTES).await?;
+    if root.rows != rows || root.stats.as_ref().is_some_and(|s| s.rows != rows) {
+        return Err(Error::Invalid);
+    }
+    Ok(root.stats.unwrap_or_else(|| Stats::count_only(rows)))
+}
+
+// Never present partial frequencies when an indexed shard lacks a summary.
+fn accumulate(stats: &mut Option<Stats>, shard: &Shard) -> Result<(), Error> {
+    if let (Some(total), Some(part)) = (stats.as_mut(), &shard.stats) {
+        if part.rows != shard.end - shard.start {
+            return Err(Error::Invalid);
+        }
+        total.merge(part.clone())?;
+    } else {
+        *stats = None;
+    }
+    Ok(())
 }
 
 fn bounds(groups: &[Summary]) -> Option<Bounds> {
@@ -125,7 +157,8 @@ pub(super) async fn build(
     let (schema, input_pages) = declaration.resolve(data).await?;
     let paths = inventory::shard_paths(data, &schema, &input_pages).await?;
     let mut progress = Progress::new(paths.len() as u32).map_err(app::Error::Cell)?;
-    let mut pages = restore_pages(cache, repo, lease, &paths, &mut progress).await?;
+    let mut stats = schema.equality.map(|_| Stats::default());
+    let mut pages = restore_pages(cache, repo, lease, &paths, &mut progress, &mut stats).await?;
     let schema_hash = shard_identity(&schema)?;
     let eq = schema
         .equality
@@ -133,6 +166,9 @@ pub(super) async fn build(
     let mut rows = progress.rows;
     let mut page = Vec::<Shard>::new();
     let mut page_bytes = 2;
+    // Retain only compact summaries, never all footers. Multiple paths can
+    // reference the same verified object without repeating origin lookups.
+    let mut summaries = std::collections::HashMap::new();
     for path in paths.into_iter().skip(progress.shards as usize) {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled.into());
@@ -143,39 +179,65 @@ pub(super) async fn build(
         let mut hash = schema_hash.clone();
         hash.update(source.metadata.oid.as_bytes());
         let identity = hash.finalize();
-        let (artifact, verified) = match store::lookup(repo, identity).await? {
-            Some(artifact) => {
-                let verified = cache.json(repo, &artifact, SHARD_BYTES).await?;
-                (artifact, verified)
+        let key = (identity, source.size);
+        let (artifact, count, bounds, part) = if let Some(summary) = summaries.get(&key).cloned() {
+            summary
+        } else {
+            let (artifact, verified) = match store::lookup(cache, repo, identity).await? {
+                Some(artifact) => {
+                    let verified = cache.json(repo, &artifact, SHARD_BYTES).await?;
+                    (artifact, verified)
+                }
+                None => {
+                    // Reuse the job's catalog while releasing projection capacity
+                    // between shards. Background work leaves the page cache alone.
+                    let reader = source::Reader::new(
+                        server,
+                        &internal,
+                        repo,
+                        data,
+                        cancel,
+                        &projection,
+                        None,
+                    );
+                    prepare(cache, &reader, &mut source, &schema, eq, identity, cancel).await?
+                }
+            };
+            let count = verified.validate(identity, source.size)?;
+            let summary = (artifact, count, bounds(&verified.groups), verified.stats);
+            if summaries.len() >= 256 {
+                summaries.clear();
             }
-            None => {
-                // Reuse the job's catalog while releasing projection capacity
-                // between shards. Background work leaves the page cache alone.
-                let reader =
-                    source::Reader::new(server, &internal, repo, data, cancel, &projection, None);
-                prepare(cache, &reader, &mut source, &schema, eq, identity, cancel).await?
-            }
+            summaries.insert(key, summary.clone());
+            summary
         };
-        let count = verified.validate(identity, source.size)?;
         let end = rows.checked_add(count).ok_or(Error::Invalid)?;
         let entry = Shard {
+            stats: part,
             path,
             start: rows,
             end,
-            bounds: bounds(&verified.groups),
+            bounds,
             artifact,
         };
         let entry_bytes = serde_json::to_vec(&entry).map_err(Error::from)?.len() + 1;
         if !page.is_empty() && page_bytes + entry_bytes > PAGE_BYTES as usize {
             pages.push(seal_page(cache, repo, lease, &page, &mut progress).await?);
+            if lease.should_yield(progress) {
+                return Ok(Update::Yield(progress));
+            }
             page.clear();
             page_bytes = 2;
         }
+        accumulate(&mut stats, &entry)?;
         page.push(entry);
         page_bytes += entry_bytes;
         rows = end;
         if page.len() == dataset_jobs::CHECKPOINT_SHARDS as usize {
             pages.push(seal_page(cache, repo, lease, &page, &mut progress).await?);
+            if lease.should_yield(progress) {
+                return Ok(Update::Yield(progress));
+            }
             page.clear();
             page_bytes = 2;
         }
@@ -185,6 +247,7 @@ pub(super) async fn build(
     }
     let equality = schema.equality;
     let root = Root {
+        stats,
         schema,
         pages,
         rows,
@@ -203,6 +266,7 @@ async fn restore_pages(
     lease: &PreparationLease<'_>,
     paths: &[String],
     progress: &mut Progress,
+    stats: &mut Option<Stats>,
 ) -> Result<Vec<Page>, Problem> {
     let Some(expected) = lease.progress() else {
         return Ok(Vec::new());
@@ -231,6 +295,7 @@ async fn restore_pages(
                 if shard.path != *path || shard.start != end || shard.end <= end {
                     return Err(Error::Invalid.into());
                 }
+                accumulate(stats, shard)?;
                 end = shard.end;
             }
             if end != checkpoint.end {
@@ -314,6 +379,7 @@ async fn prepare(
     let footer = parquet::Footer::parse(&bytes, source.size, schema)?;
     let mut groups = Vec::with_capacity(footer.groups().len());
     let mut end = 0u64;
+    let mut stats = Stats::default();
     for (index, group) in footer.groups().iter().enumerate() {
         let bounds = if let Some(field) = equality {
             let mut bytes_left = MAX_INDEX_COLUMN_BYTES;
@@ -321,9 +387,13 @@ async fn prepare(
                 .read(reader, source, index, &[field], &mut bytes_left)
                 .await?;
             let cancel_decode = cancel.clone();
-            tokio::task::spawn_blocking(move || loaded.bounds(&cancel_decode))
-                .await
-                .map_err(Error::from)??
+            let name = schema.fields[field].name.clone();
+            let (range, summary) =
+                tokio::task::spawn_blocking(move || loaded.summarize(name, &cancel_decode))
+                    .await
+                    .map_err(Error::from)??;
+            stats.merge(summary)?;
+            range
         } else {
             None
         };
@@ -334,12 +404,13 @@ async fn prepare(
     }
     let footer = store::publish(cache, reader.repo, bytes, parquet::MAX_FOOTER).await?;
     let verified = VerifiedShard {
+        stats: equality.map(|_| stats),
         identity: *identity.as_bytes(),
         size: source.size,
         footer,
         groups,
     };
     let artifact = store::publish_json(cache, reader.repo, &verified, SHARD_BYTES).await?;
-    store::record(reader.repo, identity, &artifact).await?;
+    store::record(cache, reader.repo, identity, &artifact).await?;
     Ok((artifact, verified))
 }

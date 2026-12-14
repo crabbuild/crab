@@ -162,6 +162,37 @@ pub struct LfsObjectStore {
     primary_fallback: Option<(Store, String)>,
 }
 
+/// One verified origin incarnation for bounded, repeated range reads.
+pub struct VerifiedRanges {
+    store: Store,
+    path: Path,
+    meta: ObjectMeta,
+}
+
+impl VerifiedRanges {
+    /// Buffer one caller-bounded range and reject replacement before delivery.
+    pub async fn read(&self, range: Range<u64>) -> Result<Bytes> {
+        if range.is_empty() || range.end > self.meta.size {
+            return Err(
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid LFS range").into(),
+            );
+        }
+        let length = range.end - range.start;
+        let (bytes, meta) = self.store.range_get_with_meta(&self.path, range).await?;
+        if meta.size != self.meta.size
+            || meta.e_tag != self.meta.e_tag
+            || meta.version != self.meta.version
+            || bytes.len() as u64 != length
+        {
+            return Err(StorageError::StateConflict {
+                path: self.path.to_string(),
+            }
+            .into());
+        }
+        Ok(bytes)
+    }
+}
+
 impl LfsObjectStore {
     /// Creates a new LFS object store rooted at `prefix`.
     pub fn new(store: Store, prefix: &str) -> Self {
@@ -779,6 +810,39 @@ impl LfsObjectStore {
             });
         }
         Ok(bytes)
+    }
+
+    /// Open a canonical source only when a current receipt proves its bytes.
+    ///
+    /// A missing or stale receipt returns None without fetching the object body.
+    /// Background preparation can call verify_size to establish the proof.
+    pub async fn verified_ranges(
+        &self,
+        oid: &[u8; 32],
+        size: u64,
+    ) -> Result<Option<VerifiedRanges>> {
+        let path = self.object_path(oid);
+        let meta = self.store.head(&path).await?;
+        if meta.size != size {
+            return Err(LfsError::ObjectCorrupt {
+                oid: hex_encode(oid),
+            });
+        }
+        if !has_byte_validator(&meta) || self.store.read_prefix_target_identity(&path).is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "LFS ranges require a bound target and a strong byte validator",
+            )
+            .into());
+        }
+        if !receipt_matches(&self.store, &self.prefix, &path, oid, &meta).await {
+            return Ok(None);
+        }
+        Ok(Some(VerifiedRanges {
+            store: self.store.clone(),
+            path,
+            meta,
+        }))
     }
 
     /// Verifies size and identity, backfilling a receipt only after hashing the object.
@@ -1420,7 +1484,7 @@ async fn receipt_matches(
             tracing::debug!(
                 oid = %hex_encode(oid),
                 error = %error,
-                "LFS verification receipt unavailable; hashing object body"
+                "LFS verification receipt unavailable"
             );
             return false;
         }
@@ -1428,7 +1492,7 @@ async fn receipt_matches(
     let Some(receipt) = decode_receipt(&body) else {
         tracing::debug!(
             oid = %hex_encode(oid),
-            "LFS verification receipt cannot establish proof; hashing object body"
+            "LFS verification receipt cannot establish proof"
         );
         return false;
     };

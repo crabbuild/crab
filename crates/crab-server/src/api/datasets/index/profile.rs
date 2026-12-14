@@ -242,7 +242,26 @@ pub(in crate::api::datasets) async fn read(
         app::membership(&server, &principal, &repo).await?;
         let (artifact, rows) = match state {
             Some(Status::Complete(Receipt::Ready { profile, rows, .. })) => (profile, rows),
-            Some(Status::Complete(Receipt::Sharded { .. })) => return Err(Problem::Capability),
+            Some(Status::Complete(Receipt::Columnar { rows, root })) => {
+                let summary = columnar::load(&server, &repo, &root).await?.stats;
+                if summary.rows != rows {
+                    return Err(Error::Invalid.into());
+                }
+                app::membership(&server, &principal, &repo).await?;
+                return Ok(no_store(Json(json!({
+                    "state":"ready","commit":key.commit.to_string(),"config":key.config,"split":key.split,
+                    "rows":rows,"truncated":false,"columnar":true,"columns":summary.profile(),
+                }))));
+            }
+            Some(Status::Complete(Receipt::Sharded { root, rows, .. })) => {
+                let summary =
+                    sharded::summary(&server.dataset_indexes.sharded, &repo, &root, rows).await?;
+                app::membership(&server, &principal, &repo).await?;
+                return Ok(no_store(Json(json!({
+                    "state":"ready","commit":key.commit.to_string(),"config":key.config,"split":key.split,
+                    "rows":rows,"truncated":false,"sharded":true,"columns":summary.profile(),
+                }))));
+            }
             Some(Status::Complete(Receipt::Failed { message })) => return Ok(failed(message)),
             waiting => return Ok(pending(waiting)),
         };

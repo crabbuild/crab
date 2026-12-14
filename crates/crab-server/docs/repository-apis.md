@@ -1102,13 +1102,13 @@ every request. The endpoints use Crab's HTTP API and query parameters.
 `offset` is a zero-based source row ordinal. Each response contains `commit`,
 `config`, `split`, `rows` with `row_idx` and a JSON object in `row`, and
 `next_offset`. Use `next_offset` for the next request with the same query
-and commit. It points to the next matching source row if one exists. A null
+and commit. For SQLite indexes it points to the next matching source row if one exists. For columnar indexes it points to the next unexamined source row. A null
 continuation means the query reached the end. Pass the predicate value as JSON, for example
 `value=42`, `value=true`, or `value=%22Caf%C3%A9%22`. Missing columns and type
 mismatches match no rows. Null and boolean filters support equality operations.
 
 `length` accepts 1–100 rows and defaults to 100. Viewer queries return up to
-4 MiB of row data per page. Rows come from the published index. Text search
+4 MiB of row data per page. Rows come from the published index. For SQLite indexes, text search
 uses a trigram index and scalar predicates use an ordered index. The server
 verifies and caches the immutable index locally when it is first opened.
 
@@ -1153,7 +1153,12 @@ repositories and server replicas. Each replica rotates its dispatch order
 across organizations and personal namespaces, then through repositories within
 each tenant. Discovery runs independently of execution. Queued jobs maintain
 their pinned revision and progress while capacity is occupied. A normal
-attempt can work for up to five minutes. After an interrupted attempt, the
+attempt can work for up to five minutes. At a sealed checkpoint, a worker
+returns unfinished work to the queue after 1,024 new shards or four fifths
+of its work window. Another replica may claim the next turn. Only a lease
+holder that advanced the durable cursor can yield without spending a retry.
+Upgrade all replicas before enabling the new worker transition.
+After an interrupted attempt, the
 Organization Cell allows time for cleanup and returns capacity once the
 Repository Cell fences the previous reservation.
 
@@ -1161,10 +1166,83 @@ The worker indexes committed Parquet shards and converts single CSV, TSV, JSON
 array, and JSON Lines files to Parquet. CSV and TSV headers name string columns.
 JSON conversion preserves consistently typed scalars and uses Parquet's JSON
 logical type for nested or mixed columns. Row JSON retains the original shapes
-for indexing and pagination. The worker admits up to 384 MiB of source files
+for indexing and pagination. The SQLite worker admits up to 384 MiB of source files
 per split, 128 MiB of uncompressed Parquet data per row group, and a 512 MiB
 index. A converted Parquet file can be up to 384 MiB. A revision publishes its
 index, profile, and any conversion together after the artifacts are complete.
+
+### Large Parquet splits
+
+For version 1 manifests, the worker selects columnar preparation when Parquet
+sources exceed 16 MiB, 100,000 rows, 1,000,000 cells, or a row group exceeds
+128 MiB uncompressed. Each source must be a regular file up to 512 MiB, with
+at most 4,096 row groups, 512 MiB per uncompressed group and 2 GiB total
+declared uncompressed bytes. Supported columns are signed 32/64-bit integers,
+finite floats, booleans, strings, dates, timestamps and nulls. Keep field names
+unique and at most 256 bytes, with at most 128 distinct fields across the split.
+
+The worker stages one verified source at a time, including Git LFS content.
+It encodes immutable Snappy Parquet blocks of up to 65,536 rows and 16 MiB
+each. Each decoded batch is limited to 64 MiB. A file can have up to 4,096
+derived blocks. The server persists the file index, cumulative offsets and
+profile before advancing the checkpoint. A later commit can reuse the same
+source blob in this repository. A current lease holder publishes the root
+only after every file is checkpointed. All replicas must understand columnar
+receipts before enabling preparation. Retry a previously failed split using
+**Retry preparation** after upgrading.
+
+A ready response from `GET /index` includes `columnar: true`. The Rows panel
+accepts one-based row numbers. API offsets remain zero-based. On a cold cache,
+one direct seek within a block reads the split root, one file index and one
+block, in addition to repository and access checks. Filtering can skip blocks
+using integer bounds, then projects the predicate and decodes matching rows.
+A request examines at most eight file indexes and reads at most 16 blocks
+or 32 MiB of compressed block data. Even an empty page can have a non-null
+`next_offset`. Follow it until null. The counters
+`crab_dataset_blocks_read_total` and `crab_dataset_block_bytes_total` include
+cache hits. Measure physical requests separately at the storage provider.
+
+Columnar profiles cover every row. They report type, missing and null counts
+and numeric ranges. Histograms are available for integers in 0–511. Top text
+and boolean values are omitted. The **Server SQL** control in Rows sends
+`GET /datasets/sql` with the pinned `rev`, `config`, `split` and URL-encoded
+`query`. The server supports exact summary queries such as
+
+```sql
+SELECT count(*) AS rows FROM data
+SELECT payment_type, count(*) AS trips FROM data GROUP BY payment_type ORDER BY payment_type
+```
+
+Use an unquoted column name with its original case. Grouping requires all
+non-null values to be integers in 0–511. Missing and null values form one
+group. Unsupported statements return HTTP 422. The browser SQL workbench
+continues to query the original files. Browser Python receives a bounded
+sample. The Hugging Face example streams the original split.
+
+#### Local qualification
+
+With the original January 2016 NYC TLC yellow taxi Parquet file available,
+set `CRAB_TEST_TAXI_FILE` to its path. Run the focused qualification from
+the repository root.
+
+```sh
+RUST_MIN_STACK=8388608 cargo nextest run --locked -p crab-server --lib \
+  --run-ignored all -E 'test(taxi_month_roundtrips_every_block) | test(columnar_lfs_serves_boundaries)'
+```
+
+The January fixture verifies the input digest, all 10,905,067 payment codes,
+the column count and nulls. The private HTTP fixture checks cross-file paging,
+authorization, search, filtering and server counts with source reads blocked.
+Its cold boundary request allows four derived-object reads. Subsequent
+queries on those cached blocks must issue zero derived-object reads.
+
+In a local run using the encoder on all 48 original monthly files for
+2016–2019, 6,135,700,517 source bytes produced 6,620 blocks totaling
+6,843,325,016 bytes. The encoder processed 432,101,963 rows. Retaining both
+copies requires 12,979,025,533 bytes plus metadata. With all distinct new
+files, budget one create per block, two per source for the file index and its
+reuse record, and one for the root. These figures exclude retries, Cell
+operations, storage-provider overhead and network latency.
 
 ### Load a split with an external client
 
@@ -1192,7 +1270,47 @@ The inventory document has `version: 1` and `pages`, an ordered list of
 repository-relative JSON paths. Each page has `version: 1` and `shards`, an
 ordered list of objects with `path` and optional `partition` values keyed by
 field ID. The viewer supports up to 16,384 shards. Store large source shards
-as native Crab files. Ordinary Git Parquet shards can be up to 1 MiB.
+as native Crab files or Git LFS objects. Ordinary Git Parquet shards can be
+up to 1 MiB. The version-1 limits of 128 files and 512 MiB per columnar
+source do not apply to version-2 inventories. Each inventory page holds up to
+1,024 paths. Keep each JSON document under 1 MiB, the total path bytes under
+16 MiB and each Parquet footer within 4 MiB. Shards can have up to 4,096
+row groups of at most 16,777,216 rows and 512 MiB uncompressed each.
+A single column chunk or the columns selected from one group may occupy
+at most 128 MiB uncompressed. Select fewer fields for wide groups. The
+reader skips to the requested offset within the selected group, then
+decodes Arrow batches of up to 8,192 rows, or 32 when reading strings.
+
+Commit these four JSON files alongside the referenced Parquet files. To
+prepare only metadata, omit `equality` from the schema.
+
+`crab-datasets.json`
+
+```json
+{"version":2,"configurations":[{"name":"default","splits":[
+  {"name":"train","format":"parquet","schema":"schema.json","inventory":"inventory.json"}
+]}]}
+```
+
+`schema.json`
+
+```json
+{"version":1,"equality":1,"fields":[
+  {"id":1,"name":"payment_type","source":["payment_type"],"type":"int64","nullable":true}
+]}
+```
+
+`inventory.json`
+
+```json
+{"version":1,"pages":["page-000.json"]}
+```
+
+`page-000.json`
+
+```json
+{"version":1,"shards":[{"path":"data/part-000.parquet"},{"path":"data/part-001.parquet"}]}
+```
 
 The schema has `version: 1` and `fields`. A field has a unique positive `id`,
 logical `name`, `type`, `nullable`, and `source`, a one-component array naming
@@ -1202,7 +1320,10 @@ An explicit null is returned as JSON null. `int64` values are decimal strings,
 including integers outside JavaScript's exact numeric range. Set the schema's
 optional `equality` to the ID of an `int64` field to enable exact equality
 filtering. The worker verifies row-group bounds for that field by reading its
-values. Partition hints are validated against the schema during preparation.
+values. The reader skips pages, shards and row groups outside these bounds.
+Partition hints are checked against the schema during preparation. Only
+bounds verified from values can exclude rows, so a bad partition hint or
+inaccurate min/max in a producer footer cannot silently drop matches.
 
 Sharded splits set `sharded: true` on `/splits` and return declared `columns`
 and `equality_field` from the ready `/index` response. `/rows` and `/filter`
@@ -1212,7 +1333,22 @@ decimal string as `value`. Pass `next_cursor` as `cursor` with the same
 revision, projection, and predicate. The token expires after 15 minutes.
 Use `offset` for a direct seek. Send only one of `offset` and `cursor`.
 
-Sharded browsing reads projected Parquet column ranges through verified native
+Git LFS shards require a canonical storage target and a strong object version
+or ETag. Preparation verifies the committed pointer, then reads the header
+and footer using a matching SHA-256 receipt. If the receipt is absent, the
+worker can hash the source once to establish one. A page never initiates that
+full read. A missing proof or changed object fails a cold read. Reverify the
+original LFS object before retrying. Ranges must match the proven version,
+size and requested length. The replica cache shares a 32 MiB budget across
+derived metadata, columnar blocks and verified LFS ranges. A replica reserves
+space for a pending read before starting it. Concurrent readers of the same
+cached artifact or exact LFS byte range share its verified result within one
+repository, ownership epoch and storage placement. A failed or cancelled
+fetch lets another waiter retry. Each request still checks access, including
+on a cache hit. Only the request performing the fetch reports the storage
+calls for that fetch.
+
+Native sharded browsing reads projected Parquet column ranges through verified
 chunk reads. Each page uses one pinned Git snapshot and checks current grants
 before returning rows. A page that reads native payloads shares one retained
 catalog and transfer admission across its shards and ranges. Each replica
@@ -1246,10 +1382,121 @@ Repository Cell under the active job lease. A retry resumes from those pages
 without reopening completed source bodies. The revision becomes ready after
 every shard is checkpointed and the current worker publishes the verified root.
 A new revision can reuse shard definitions for identical verified sources and
-schema. If a query exceeds the interactive budget, the server returns HTTP 422 with
-`dataset_query_budget_exceeded`. The sharded viewer supports rows, page charts,
-and the declared equality filter. Whole-split profiles, substring search, and
-server SQL are later capabilities.
+schema. A page can examine up to 16 groups and 32 MiB of source ranges.
+A signed continuation resumes at the first unexamined group when that
+budget interrupts a scan. Follow the cursor even after an empty page.
+A group that cannot fit on a fresh page returns HTTP 422 with
+`dataset_query_budget_exceeded`. Select fewer columns or use smaller groups.
+
+The profile reports the whole split row count. With an equality field, new
+shard indexes also accumulate that field's range, nulls, absent values and
+bounded integer histogram during the verification pass. The server runs
+`SELECT count(*) FROM data` from the published summary. Grouped counts require
+a complete histogram for the equality field with values in 0–511. Unsupported
+SQL and substring searches return HTTP 422.
+
+#### Request budgets and local verification
+
+For one distinct LFS shard with a valid receipt, budget a reuse lookup, a
+HEAD, a receipt GET and two range GETs. An oversized footer needs another
+range. An equality field adds one projected range per present row group.
+Store one footer, one verified index and one reuse record per new shard, one
+checkpoint page per 32 shards and one root. For 2,048 distinct 512 MiB shards
+(1 TiB), that gives 6,209 derived creates before retries. A single-block
+cold seek with one projected LFS range uses four derived reads, a HEAD, a
+receipt GET and a range GET. A repeated seek can use the cache for all seven.
+These budgets exclude Git, Cell operations, grants, recovery and retries.
+
+The server exports `crab_dataset_storage_requests_total` by `stage` and
+`method` and `crab_dataset_storage_bytes_total` by `stage` and `direction`.
+The `index` stage covers derived artifacts and reuse records. The `prepare`
+and `page` stages cover sharded LFS sources and proofs. Counters include
+backend attempts at the Crab storage boundary. Compare their deltas with
+provider metrics for actual billing.
+
+HTTP 200 responses from rows, filter, search, profile and SQL include a
+`Crab-Dataset-Storage` header for those same derived and sharded LFS reads.
+For example, `get=5, head=1, range=1, bytes=1720000` describes seven read
+attempts. The byte count covers response bodies. Native payloads, Git,
+Cell and grant operations are outside these counters. A zero count can
+mean a cache hit or a path outside this coverage. For a read-only S3
+Standard estimate, multiply `(get + head + range) / 1000` by your effective
+regional price per thousand reads. Add applicable retrieval and network
+charges separately. Backend attempts do not capture all provider retries.
+
+```sh
+RUST_MIN_STACK=8388608 cargo nextest run --locked -p crab-server --lib \
+  --run-ignored all -j 1 -E 'test(sharded_lfs_) & !test(wide_taxi)' --success-output immediate
+```
+
+The large local test uses one real 640 MiB Parquet object under 16,384 paths.
+It seeks across the 100 GiB and 1 TiB boundaries and to the final row at
+over 10 TiB of logical addressing with physical deduplication. It does not
+measure throughput for 10 TiB of distinct inputs. For the wide-group test,
+set `CRAB_TEST_TAXI_FILE` to the original January 2016 NYC TLC yellow taxi
+Parquet file and remove ` & !test(wide_taxi)` from the filter. The test
+checks its SHA-256, payment frequencies, last row, and read budget.
+
+Local HTTP qualification with an in-memory object store and existing
+verification receipts produced the following results. The derived size
+counts only the dataset objects. Each last-row request projected one field.
+
+| Input | Rows | Derived bytes | Cold reads | Warm reads |
+| --- | ---: | ---: | ---: | ---: |
+| January 2016 yellow taxi, 151,251,087 bytes | 10,905,067 | 11,869 | 7 | 0 |
+| 16,384 references to the same Parquet object | 4,294,967,296 | 3,958,748 | 7 | 0 |
+
+The taxi index read the header, footer and one payment column. Its five
+payment counts matched DuckDB. The repeated-object test read two source
+ranges and passed through 16 worker claims. Its test process peaked at
+1.43 GiB RSS including fixture generation, the server and in-memory storage.
+Worker-only peak memory and throughput across independent objects still
+require separate qualification.
+
+#### Verify the original 48 monthly files
+
+The optional `taxi` tier exercises the private repository HTTP endpoints
+against a dedicated loopback RustFS process. Provide a local checkout with
+`inventory.json` and hydrated `data/yellow_tripdata_YYYY-MM.parquet` files
+for January 2016 through December 2019. The runner checks the ordered
+source hashes and streams each file to the isolated origin. The tier leaves
+the checkout and any deployed cluster untouched.
+
+Use the built server library test executable and a fresh report directory
+under the mounted workspace's `crabbuild-target` directory. Set
+`TAXI_DIR`, `SERVER_TEST_BINARY` and `REPORT_DIR` to the respective paths.
+
+```sh
+CARGO_TARGET_DIR="$REPORT_DIR" python3 -B crab/scripts/e2e/run_dataset_scale.py \
+  --tier taxi --taxi-dir "$TAXI_DIR" --binary "$SERVER_TEST_BINARY" \
+  --run-id taxi-a --report "$REPORT_DIR/taxi-a.json"
+python3 -B crab/scripts/verify-dataset-scale-report.py \
+  --require-tier taxi "$REPORT_DIR/taxi-a.json"
+```
+
+Use a new run ID and report name for each run. The verifier accepts
+`--compare` with a second report from the same build. It checks all six
+payment groups, the source byte budget, a cold and warm last-row lookup,
+and a cold wave of eight identical requests. It also requires zero source
+reads for a README-only revision, less than 1% derived storage and a
+sampled test-process peak RSS of at most 1 GiB. The runner samples the
+server test process and the RustFS process separately every 500 ms. The
+test process includes uploads and the HTTP client, so its measurements
+do not isolate a production worker.
+
+The 48-file local run covered 432,101,963 rows in 6,135,700,517 source
+bytes. With existing LFS receipts, preparing the payment index read
+69,827,153 source bytes in 144 ranges plus 48 source HEADs. It stored
+547,977 bytes in 147 derived objects. A single cold last-row lookup and
+eight simultaneous identical cold lookups each used seven dataset reads
+in total. The warm repeat used zero dataset reads. Other repository
+operations still reached the store.
+
+With the dataset cache evicted, the README-only revision used 99 derived
+reads and zero source reads. Each distinct shard needed a reuse record
+and verified metadata. The two checkpoint pages and root also needed
+verification on create conflicts. For 2,048 distinct unchanged shards
+packed 32 per page, budget 4,161 derived reads on this path before retries.
 
 ## Render repository content safely
 

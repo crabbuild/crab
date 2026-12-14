@@ -20,6 +20,7 @@ import time
 
 REPO = Path(__file__).resolve().parents[3]
 TESTS = {
+    "taxi": "api::datasets::qualification::taxi::rustfs_taxi",
     "mb": "api::datasets::qualification::rustfs_dataset_baseline",
     "gb": "api::datasets::qualification::pilot::rustfs_dataset_pilot",
     "sharded-smoke": "api::datasets::qualification::pilot::rustfs_dataset_pilot",
@@ -113,7 +114,7 @@ def measure(
             cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT,
         ) as test:
             try:
-                budget_minutes = 45 if tier == "gb" else 20
+                budget_minutes = 45 if tier in ("gb", "taxi") else 20
                 deadline = time.monotonic() + budget_minutes * 60
                 while test.poll() is None:
                     if rustfs.poll() is not None:
@@ -157,7 +158,19 @@ def main() -> None:
     parser.add_argument("--report", required=True, type=Path)
     parser.add_argument("--rustfs-bin", default="rustfs")
     parser.add_argument("--binary", type=Path, help="Previously built crab-server lib test binary")
+    parser.add_argument("--taxi-dir", type=Path, help="Local checkout with inventory.json and 48 hydrated Parquet files")
     args = parser.parse_args()
+    if (args.tier == "taxi") != (args.taxi_dir is not None):
+        parser.error("--taxi-dir must be supplied exactly for the taxi tier")
+    if args.taxi_dir:
+        source = args.taxi_dir.resolve(strict=True)
+        if not (source / "inventory.json").is_file():
+            parser.error("missing inventory.json in the taxi checkout")
+        for year in range(2016, 2020):
+            for month in range(1, 13):
+                path = source / "data" / f"yellow_tripdata_{year}-{month:02d}.parquet"
+                if not path.is_file() or path.stat().st_size < 1024:
+                    parser.error(f"missing or unhydrated taxi file {path.name}")
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", args.run_id):
         parser.error("run ID must be a short lowercase name")
     mounted = (Path.home() / "Workspace").resolve(strict=True)
@@ -167,7 +180,7 @@ def main() -> None:
     report_path = args.report.resolve()
     if not report_path.is_relative_to(target) or report_path.exists():
         parser.error("report must be a new path beneath CARGO_TARGET_DIR")
-    required_gib = 16 if args.tier == "gb" else 4
+    required_gib = 16 if args.tier in ("gb", "taxi") else 4
     if shutil.disk_usage(target).free < required_gib * GIB:
         parser.error(f"the {args.tier} run requires {required_gib} GiB free on its volume")
     directory = target / "dataset-qualification" / args.run_id
@@ -175,6 +188,8 @@ def main() -> None:
     for name in ("rustfs", "tmp"):
         (directory / name).mkdir()
     env = dict(os.environ, TMPDIR=str(directory / "tmp"), RUST_MIN_STACK="8388608")
+    if args.taxi_dir:
+        env["CRAB_DATASET_TAXI_DIR"] = str(source)
     if args.binary:
         binary = args.binary.resolve(strict=True)
         build = "prebuilt"
@@ -274,7 +289,14 @@ def main() -> None:
         "derived_storage": {"objects": len(derived_sizes), "stored_bytes": sum(derived_sizes)},
         "observations": observations,
     }
-    if args.tier != "mb":
+    if args.tier == "taxi":
+        report["measurement"].update(
+            cold_first="dataset metadata and LFS ranges evicted before solo and eight-reader last-row reads",
+            warm="identical last-row read immediately after cold solo",
+            io_scope="derived objects and Git LFS, including verification receipts",
+            source_response_bytes="declared successful LFS object response ranges",
+        )
+    elif args.tier != "mb":
         cold_cache_policy = observations.pop("cold_cache_policy", None)
         if not isinstance(cold_cache_policy, str) or not cold_cache_policy:
             raise RuntimeError("the test binary did not report its dataset cache policy")

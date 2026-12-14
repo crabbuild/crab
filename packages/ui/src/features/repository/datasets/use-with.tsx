@@ -128,6 +128,7 @@ function snippet(
   const inline =
     page.next === null &&
     urls.reduce((size, url) => size + url.length, 0) <= MAX_INLINE_URL_CHARS;
+  const streaming = library.name === "Hugging Face Datasets";
   let code: string[];
   if (inline) {
     const protocol = JSON.stringify(source.protocol.slice(0, -1));
@@ -138,6 +139,7 @@ function snippet(
       `files = ${JSON.stringify(urls, null, 4)}`,
       "data = load_dataset(",
       '    "parquet", data_files=files, split="train",',
+      ...(streaming ? ["    streaming=True,"] : []),
       ...(privateRepo
         ? [`    storage_options={${protocol}: {"headers": headers}},`]
         : []),
@@ -154,6 +156,10 @@ function snippet(
     code = [
       pythonExample
         .replace("# Dataset selection", () => selection.join("\n"))
+        .replace(
+          "streaming=False",
+          streaming ? "streaming=True" : "streaming=False",
+        )
         .trimEnd(),
     ];
   }
@@ -161,6 +167,7 @@ function snippet(
     ...setup,
     "",
     ...code,
+    ...(streaming ? ["", "for row in data.take(5):", "    print(row)"] : []),
     ...(library.example ? ["", library.example] : []),
   ].join("\n");
 }

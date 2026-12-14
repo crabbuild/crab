@@ -39,6 +39,13 @@ use one GET when it fits the 8 MiB response buffer. Streams hold the final bytes
 until SHA-256 verification succeeds. CDN-aware streams also recheck any bound
 online grant before returning buffered bytes. Partial reads require proof of the
 native object version or a verified local descriptor.
+For interactive projections, `LfsObjectStore::verified_ranges` opens a
+canonical object only when its current HEAD matches a verification receipt.
+Missing proof returns `None` without downloading the body. Each buffered
+range checks the response validator, size and length. Callers bound the
+range size and enforce authorization. Only background preparation should
+use `verify_size` to backfill missing proof for these projections.
+
 Verified edge delivery and CLI local-cache evidence include a SHA-256
 fingerprint of the physical object key so qualification can match the selected
 payload without recording its path.

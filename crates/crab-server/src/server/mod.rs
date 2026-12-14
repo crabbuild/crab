@@ -142,7 +142,7 @@ impl Server {
             options: RepositoryOptions::default(),
             cursor_key: [0; 32],
             code_indexes: Default::default(),
-            dataset_indexes: Default::default(),
+            dataset_indexes: crate::api::datasets::IndexService::new(metrics.clone()),
             admission: Arc::new(Semaphore::new(READ_ADMISSION_CAPACITY)),
             bulk_reads: Arc::new(Semaphore::new(BULK_READ_CAPACITY)),
             dataset_reads: Arc::new(Semaphore::new(DATASET_READ_CAPACITY)),
@@ -584,7 +584,7 @@ pub async fn serve(config: Config) -> Result<()> {
         #[cfg(test)]
         cell_test_runtime: None,
         code_indexes: Default::default(),
-        dataset_indexes: Default::default(),
+        dataset_indexes: crate::api::datasets::IndexService::new(metrics.clone()),
         cursor_key: auth
             .as_ref()
             .map(Authentication::cursor_key)

@@ -79,9 +79,19 @@ pub(in crate::api::datasets) struct PreparationLease<'a> {
     cell: &'a RepositoryCell,
     target: &'a dataset_jobs::Target,
     claim: dataset_jobs::Claimed,
+    yield_at: Instant,
 }
 
 impl PreparationLease<'_> {
+    pub(in crate::api::datasets) fn should_yield(&self, progress: dataset_jobs::Progress) -> bool {
+        // Rotate tenants after one inventory page worth of work even on a
+        // warm cache. Timed handoff protects slower jobs from hard expiry.
+        let start = self.progress().map_or(0, |previous| previous.shards);
+        progress.shards < progress.total_shards
+            && (Instant::now() >= self.yield_at
+                || progress.shards.saturating_sub(start) >= sharded::MAX_SHARDS_PER_PAGE as u32)
+    }
+
     pub(in crate::api::datasets) fn progress(&self) -> Option<dataset_jobs::Progress> {
         self.claim.progress
     }
@@ -277,6 +287,8 @@ async fn prepare_claimed(
     let lease = PreparationLease {
         cell,
         target,
+        // Leave time for cleanup and the fenced Cell transition before the hard timeout.
+        yield_at: Instant::now() + Duration::from_millis(claim.work_ms * 4 / 5),
         claim,
     };
     let renewal = Duration::from_secs(20);

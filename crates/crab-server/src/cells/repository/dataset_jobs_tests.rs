@@ -196,3 +196,115 @@ async fn preparation_claim_survives_restart_and_fences_the_expired_worker() {
     )
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn handoff_requires_new_progress_and_fences_previous_attempts() {
+    let local = tempfile::tempdir().unwrap();
+    let node = runtime::test_node(local.path(), "127.0.0.1:8788".parse().unwrap()).await;
+    let repository = Uuid::now_v7();
+    node.client.initialize(repository).await.unwrap();
+    let target = Target {
+        scope: Scope {
+            repository,
+            ownership_epoch: 1,
+            placement_generation: 1,
+        },
+        split: Split {
+            commit: "b".repeat(40),
+            config: "default".into(),
+            split: "train".into(),
+        },
+    };
+    node.client
+        .command::<Admit>(
+            repository,
+            app::mutation_identity().unwrap(),
+            target.clone(),
+        )
+        .await
+        .unwrap();
+    let advance = |attempt, update| {
+        node.client.command::<Advance>(
+            repository,
+            app::mutation_identity().unwrap(),
+            LeaseUpdate {
+                target: target.clone(),
+                attempt,
+                update,
+            },
+        )
+    };
+    let mut progress = Progress::new(MAX_ATTEMPTS + 1).unwrap();
+    for attempt in 1..=progress.total_shards {
+        let claim = node
+            .client
+            .command::<Claim>(
+                repository,
+                app::mutation_identity().unwrap(),
+                ClaimRequest {
+                    target: target.clone(),
+                    ticket: None,
+                },
+            )
+            .await
+            .unwrap()
+            .output
+            .unwrap();
+        assert_eq!(claim.attempt, attempt);
+        if attempt > 1 {
+            assert_eq!(claim.progress, Some(progress));
+            assert!(!advance(attempt - 1, Update::Renew).await.unwrap().output);
+            assert!(advance(attempt, Update::Yield(progress)).await.is_err());
+        }
+        let page = CheckpointPage {
+            artifact: Artifact {
+                digest: [attempt as u8; 32],
+                bytes: 47,
+            },
+            shards: 1,
+            end: u64::from(attempt),
+        };
+        let ordinal = progress.pages;
+        progress.append(&page).unwrap();
+        assert!(
+            advance(
+                attempt,
+                Update::Checkpoint {
+                    total_shards: progress.total_shards,
+                    ordinal,
+                    page
+                }
+            )
+            .await
+            .unwrap()
+            .output
+        );
+        if attempt < progress.total_shards {
+            assert!(
+                advance(attempt, Update::Yield(progress))
+                    .await
+                    .unwrap()
+                    .output
+            );
+        } else {
+            assert!(advance(attempt, Update::Yield(progress)).await.is_err());
+            assert!(
+                advance(
+                    attempt,
+                    Update::PublishSharded {
+                        progress,
+                        root: Artifact {
+                            digest: [8; 32],
+                            bytes: 100
+                        },
+                        equality: None
+                    }
+                )
+                .await
+                .unwrap()
+                .output
+            );
+        }
+    }
+    runtime::finish_shutdown(node.node.shutdown(ShutdownMode::Preserve).await.unwrap()).unwrap();
+}

@@ -978,3 +978,43 @@ async fn put_stream_part_boundary_exact() {
     assert_eq!(got.len(), MIN_STREAM_PART_SIZE);
     assert_eq!(Sha256::digest(&got).as_slice(), oid.as_slice());
 }
+
+#[tokio::test]
+async fn bounded_ranges_require_a_receipt_and_reject_replaced_objects() {
+    let counter = Arc::new(CountingObjectStore::new(Arc::new(InMemory::new())));
+    let lfs = LfsObjectStore::new(
+        Store::new(counter.clone()).with_target_identity([3; 32]),
+        "repo",
+    );
+    let bytes = Bytes::from_static(b"abcdefgh");
+    let oid = sha256_oid(&bytes);
+    lfs.put(&oid, bytes).await.unwrap();
+    counter.reset();
+    let unbound = LfsObjectStore::new(Store::new(counter.clone()), "repo");
+    assert!(unbound.verified_ranges(&oid, 8).await.is_err());
+    assert_eq!(counter.counts().body_requests(), 0);
+    counter.reset();
+    assert!(lfs.verified_ranges(&oid, 8).await.unwrap().is_none());
+    assert_receipt_requests(&counter, 1, 1, 0);
+    lfs.verify_size(&oid, 8).await.unwrap();
+    counter.reset();
+    let ranges = lfs.verified_ranges(&oid, 8).await.unwrap().unwrap();
+    for (window, expected) in [(0..2, b"ab"), (6..8, b"gh")] {
+        assert_eq!(ranges.read(window).await.unwrap().as_ref(), expected);
+    }
+    assert_eq!(
+        counter.counts(),
+        ObjectReadCounts {
+            heads: 1,
+            ranges: 2,
+            full: 1
+        }
+    );
+    assert!(ranges.read(4..9).await.is_err());
+    lfs.store
+        .put_overwrite(&lfs.object_path_for(&oid), Bytes::from_static(b"replaced"))
+        .await
+        .unwrap();
+    assert!(ranges.read(0..2).await.is_err());
+    assert!(lfs.verified_ranges(&oid, 8).await.unwrap().is_none());
+}

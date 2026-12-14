@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use crab_storage::StorageError;
 use serde::de::DeserializeOwned;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 use uuid::Uuid;
 
 use super::*;
@@ -10,8 +10,8 @@ use super::*;
 const PREFIX: &str = "v2/derived/dataset-shards-v1";
 const CACHE_BYTES: u64 = 32 * 1024 * 1024;
 
-#[derive(Default)]
 pub(in crate::api::datasets) struct Cache {
+    metrics: crate::metrics::Metrics,
     entries: Mutex<VecDeque<CacheEntry>>,
 }
 
@@ -19,17 +19,34 @@ struct CacheEntry {
     repo: Uuid,
     epoch: u32,
     placement: crab_remote_git::RepositoryIdentity,
-    artifact: Artifact,
-    body: Bytes,
+    key: CacheKey,
+    body: Arc<OnceCell<Bytes>>,
+}
+
+#[derive(PartialEq)]
+pub(super) enum CacheKey {
+    Derived([u8; 32], u64),
+    Lfs([u8; 32], u64, std::ops::Range<u64>),
 }
 
 impl Cache {
+    pub(in crate::api::datasets) fn new(metrics: crate::metrics::Metrics) -> Self {
+        Self {
+            metrics,
+            entries: Default::default(),
+        }
+    }
+
+    fn store(&self, repo: &Repository) -> crab_storage::Store {
+        self.metrics.datasets().index.observe(&repo.store)
+    }
+
     #[cfg(test)]
     pub(in crate::api::datasets) async fn evict_for_qualification(&self) {
         self.entries.lock().await.clear();
     }
 
-    pub(super) async fn read(
+    pub(in crate::api::datasets) async fn read(
         &self,
         repo: &Repository,
         artifact: &Artifact,
@@ -38,51 +55,77 @@ impl Cache {
         if artifact.bytes == 0 || artifact.bytes > maximum {
             return Err(Error::Invalid);
         }
-        {
-            let mut entries = self.entries.lock().await;
-            if let Some(index) = entries.iter().position(|entry| {
-                entry.repo == repo.id
-                    && entry.epoch == repo.ownership_epoch
-                    && entry.placement == repo.identity
-                    && entry.artifact.digest == artifact.digest
-                    && entry.artifact.bytes == artifact.bytes
-            }) {
-                let entry = entries.remove(index).ok_or(Error::Invalid)?;
-                let body = entry.body.clone();
-                entries.push_front(entry);
-                return Ok(body);
+        let key = CacheKey::Derived(artifact.digest, artifact.bytes);
+        self.load(repo, key, async {
+            let path = object_path(repo, artifact);
+            let body = self
+                .store(repo)
+                .get_immutable_bounded(&path, artifact.bytes)
+                .await?;
+            if body.len() as u64 != artifact.bytes
+                || blake3::hash(&body).as_bytes() != &artifact.digest
+            {
+                return Err(Error::Invalid);
             }
-        }
-        let path = object_path(repo, artifact);
-        let body = repo
-            .store
-            .get_immutable_bounded(&path, artifact.bytes)
-            .await?;
-        if body.len() as u64 != artifact.bytes || blake3::hash(&body).as_bytes() != &artifact.digest
-        {
-            return Err(Error::Invalid);
-        }
-        let mut entries = self.entries.lock().await;
-        entries.push_front(CacheEntry {
-            repo: repo.id,
-            epoch: repo.ownership_epoch,
-            placement: repo.identity.clone(),
-            artifact: artifact.clone(),
-            body: body.clone(),
-        });
-        let mut total = 0u64;
-        let keep = entries
-            .iter()
-            .take_while(|entry| {
-                total += entry.artifact.bytes;
-                total <= CACHE_BYTES
-            })
-            .count();
-        entries.truncate(keep);
-        Ok(body)
+            Ok(body)
+        })
+        .await
     }
 
-    pub(super) async fn json<T: DeserializeOwned>(
+    pub(super) async fn load(
+        &self,
+        repo: &Repository,
+        key: CacheKey,
+        fetch: impl Future<Output = Result<Bytes, Error>>,
+    ) -> Result<Bytes, Error> {
+        let mut entries = self.entries.lock().await;
+        let body = if let Some(index) = entries.iter().position(|entry| {
+            entry.repo == repo.id
+                && entry.epoch == repo.ownership_epoch
+                && entry.placement == repo.identity
+                && entry.key == key
+        }) {
+            let entry = entries.remove(index).ok_or(Error::Invalid)?;
+            let body = Arc::clone(&entry.body);
+            entries.push_front(entry);
+            body
+        } else {
+            let body = Arc::new(OnceCell::new());
+            entries.push_front(CacheEntry {
+                repo: repo.id,
+                epoch: repo.ownership_epoch,
+                placement: repo.identity.clone(),
+                key,
+                body: Arc::clone(&body),
+            });
+            // Charge the declared bytes before any I/O so concurrent misses
+            // cannot all fill the cache against the same available capacity.
+            let mut remaining = CACHE_BYTES;
+            let keep = entries
+                .iter()
+                .take(1024)
+                .take_while(|entry| {
+                    let bytes = match &entry.key {
+                        CacheKey::Derived(_, bytes) => *bytes,
+                        CacheKey::Lfs(_, _, range) => range.end - range.start,
+                    };
+                    if bytes > remaining {
+                        return false;
+                    }
+                    remaining -= bytes;
+                    true
+                })
+                .count();
+            entries.truncate(keep);
+            body
+        };
+        drop(entries);
+        // Only successful verified bodies are shared. If the reader fails or
+        // disconnects, a waiter can retry under its own authorization and deadline.
+        body.get_or_try_init(|| fetch).await.cloned()
+    }
+
+    pub(in crate::api::datasets) async fn json<T: DeserializeOwned>(
         &self,
         repo: &Repository,
         artifact: &Artifact,
@@ -105,7 +148,7 @@ fn verified_path(repo: &Repository, identity: blake3::Hash) -> object_store::pat
         .repo_path(&format!("{PREFIX}/{}/verified/{identity}.json", repo.id))
 }
 
-pub(super) async fn publish(
+pub(in crate::api::datasets) async fn publish(
     cache: &Cache,
     repo: &Repository,
     body: Bytes,
@@ -122,7 +165,7 @@ pub(super) async fn publish(
         bytes,
     };
     let path = object_path(repo, &artifact);
-    match repo.store.create_strict(&path, body).await {
+    match cache.store(repo).create_strict(&path, body).await {
         Ok(()) => {}
         Err(StorageError::StateConflict { .. }) => {
             // Reuse a same-digest winner only after verifying its bytes.
@@ -133,7 +176,7 @@ pub(super) async fn publish(
     Ok(artifact)
 }
 
-pub(super) async fn publish_json<T: Serialize + ?Sized>(
+pub(in crate::api::datasets) async fn publish_json<T: Serialize + ?Sized>(
     cache: &Cache,
     repo: &Repository,
     item: &T,
@@ -142,29 +185,31 @@ pub(super) async fn publish_json<T: Serialize + ?Sized>(
     publish(cache, repo, Bytes::from(serde_json::to_vec(item)?), maximum).await
 }
 
-pub(super) async fn lookup(
+pub(in crate::api::datasets) async fn lookup(
+    cache: &Cache,
     repo: &Repository,
     identity: blake3::Hash,
 ) -> Result<Option<Artifact>, Error> {
     let path = verified_path(repo, identity);
-    match repo.store.get_immutable_bounded(&path, 256).await {
+    match cache.store(repo).get_immutable_bounded(&path, 256).await {
         Ok(body) => Ok(Some(serde_json::from_slice(&body)?)),
         Err(StorageError::NotFound { .. }) => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
 
-pub(super) async fn record(
+pub(in crate::api::datasets) async fn record(
+    cache: &Cache,
     repo: &Repository,
     identity: blake3::Hash,
     artifact: &Artifact,
 ) -> Result<(), Error> {
     let path = verified_path(repo, identity);
     let bytes = Bytes::from(serde_json::to_vec(artifact)?);
-    match repo.store.create_strict(&path, bytes.clone()).await {
+    match cache.store(repo).create_strict(&path, bytes.clone()).await {
         Ok(()) => Ok(()),
         Err(StorageError::StateConflict { .. }) => {
-            let winner = repo.store.get_immutable_bounded(&path, 256).await?;
+            let winner = cache.store(repo).get_immutable_bounded(&path, 256).await?;
             if winner != bytes {
                 return Err(Error::Invalid);
             }
@@ -173,3 +218,7 @@ pub(super) async fn record(
         Err(error) => Err(error.into()),
     }
 }
+
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod tests;

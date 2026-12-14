@@ -25,10 +25,15 @@ use crate::{
     local_disk::StagingDirectory,
 };
 
+mod columnar;
 mod convert;
+pub(super) use columnar::sql;
 mod db;
 mod profile;
+mod stats;
 mod worker;
+pub(super) use stats::Stats;
+const MAX_COLUMN_COUNT: usize = 128;
 pub(super) use profile::read as read_profile;
 pub(super) use worker::PreparationLease;
 #[cfg(test)]
@@ -75,12 +80,18 @@ pub(crate) enum Error {
     Cancelled,
     #[error("Dataset storage operation failed")]
     Storage(#[from] StorageError),
+    #[error("Dataset LFS range is unavailable")]
+    Lfs(#[from] crab_lfs::LfsError),
+    #[error("Invalid dataset LFS pointer")]
+    Pointer(#[from] crate::git::lfs::Error),
     #[error("Dataset staging operation failed")]
     Staging(#[from] crate::local_disk::Error),
     #[error("Dataset file operation failed")]
     Io(#[from] io::Error),
     #[error("Dataset SQLite operation failed")]
     Sql(#[from] rusqlite::Error),
+    #[error("Dataset column operation failed")]
+    Arrow(#[from] arrow_schema::ArrowError),
     #[error("Dataset Parquet operation failed")]
     Parquet(#[from] parquet::errors::ParquetError),
     #[error("Dataset JSON operation failed")]
@@ -146,7 +157,6 @@ impl Artifact {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct IndexService {
     wake: Notify,
     cache: Mutex<VecDeque<(Key, Arc<StagingDirectory>)>>,
@@ -156,6 +166,16 @@ pub(crate) struct IndexService {
 }
 
 impl IndexService {
+    pub(crate) fn new(metrics: crate::metrics::Metrics) -> Self {
+        Self {
+            wake: Notify::new(),
+            cache: Default::default(),
+            downloads: Default::default(),
+            sharded: sharded::MetadataCache::new(metrics),
+            projections: Default::default(),
+        }
+    }
+
     pub(super) fn wake(&self) {
         self.wake.notify_one();
     }
@@ -412,6 +432,10 @@ pub(super) async fn status(
             "state": "ready", "commit": key.commit.to_string(), "rows": rows,
             "converted_parquet": parquet.is_some(),
         }))),
+        Some(Status::Complete(Receipt::Columnar { rows, .. })) => no_store(Json(json!({
+            "state":"ready", "commit":key.commit.to_string(), "rows":rows,
+            "converted_parquet":false, "columnar":true,
+        }))),
         Some(Status::Complete(Receipt::Sharded {
             rows,
             root,
@@ -453,7 +477,9 @@ pub(super) async fn download(
             parquet: Some(file),
             ..
         })) => file,
-        Some(Status::Complete(Receipt::Ready { .. } | Receipt::Sharded { .. })) => {
+        Some(Status::Complete(
+            Receipt::Ready { .. } | Receipt::Sharded { .. } | Receipt::Columnar { .. },
+        )) => {
             return Err(app::Error::NotFound.into());
         }
         Some(Status::Complete(Receipt::Failed { message })) => return Ok(failed(message)),
@@ -531,6 +557,10 @@ pub(super) async fn page(
                     .dataset_indexes
                     .load(server, repo, &key, &index, cancel)
                     .await?
+            }
+            Some(Status::Complete(Receipt::Columnar { root, .. })) => {
+                drop(index_timing);
+                return columnar::page(reader, &key, &root, selection, query).await;
             }
             Some(Status::Complete(Receipt::Sharded { root, .. })) => {
                 drop(index_timing);
@@ -629,8 +659,9 @@ async fn stage(
     key: &Key,
     data: &Dataset,
     files: &[String],
+    lease: &PreparationLease<'_>,
     cancel: &CancellationToken,
-) -> Result<(Arc<StagingDirectory>, Vec<PathBuf>, Format), Problem> {
+) -> Result<Prepared, Problem> {
     let format = format(files).ok_or(Problem::Unsupported)?;
     let mut sources = Vec::new();
     let mut size = 0u64;
@@ -641,6 +672,14 @@ async fn stage(
             .logical_size
             .filter(|_| metadata.kind == EntryKind::Blob)
             .ok_or(Error::Input("Dataset sources must be regular files"))?;
+        // Large Parquet splits never reserve space for the entire revision.
+        if matches!(format, Format::Parquet)
+            && (lease.progress().is_some() || size.saturating_add(logical) > columnar::SMALL_BYTES)
+        {
+            return columnar::build(server, repo, key, data, files, lease, cancel, None)
+                .await
+                .map(Prepared::Sharded);
+        }
         size = size
             .checked_add(logical)
             .filter(|value| *value <= SOURCE_BYTES)
@@ -667,7 +706,22 @@ async fn stage(
         copy_source(server, repo, key, data, &file, metadata, size, &output).await?;
         paths.push(output);
     }
-    Ok((staging, paths, format))
+    if matches!(format, Format::Parquet) {
+        let inputs = paths.clone();
+        let reservation = staging.clone();
+        if tokio::task::spawn_blocking(move || {
+            let _reservation = reservation;
+            columnar::needs_index(&inputs)
+        })
+        .await
+        .map_err(Error::from)??
+        {
+            return columnar::build(server, repo, key, data, files, lease, cancel, Some(staging))
+                .await
+                .map(Prepared::Sharded);
+        }
+    }
+    Ok(Prepared::Staged(staging, paths, format))
 }
 
 enum Prepared {
@@ -693,9 +747,7 @@ async fn prepare(
             let update = sharded::build(server, repo, &data, declaration, lease, cancel).await?;
             Ok::<_, Problem>(Prepared::Sharded(update))
         } else {
-            let (staging, paths, format) =
-                stage(server, repo, key, &data, split.files, cancel).await?;
-            Ok(Prepared::Staged(staging, paths, format))
+            stage(server, repo, key, &data, split.files, lease, cancel).await
         }
     }
     .await;
@@ -751,9 +803,9 @@ async fn prepare(
         Err(Problem::Index(Error::Input(message))) => message,
         Err(Problem::Manifest(_)) => "Dataset schema or shard inventory is invalid",
         Err(Problem::Budget) => "A Parquet shard exceeds the dataset preparation limits",
-        Err(Problem::Index(Error::Json(_) | Error::Csv(_) | Error::Parquet(_))) => {
-            "Dataset source could not be read or converted"
-        }
+        Err(Problem::Index(
+            Error::Json(_) | Error::Csv(_) | Error::Parquet(_) | Error::Arrow(_),
+        )) => "Dataset source could not be read or converted",
         Err(problem) if missing_manifest(&problem) => "A file in this dataset split is missing",
         Err(error) => return Err(error),
     };
