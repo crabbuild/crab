@@ -23,6 +23,11 @@ use uuid::Uuid;
 
 pub(crate) mod access;
 pub(crate) mod catalog;
+const GIT_VIEW_LIMITS: crab_read::capsule_protocol::CapsuleReadLimits =
+    crab_read::capsule_protocol::CapsuleReadLimits {
+        max_capsule_bytes: 2 * 1024 * 1024 * 1024,
+        max_frontier_bytes: 2 * 1024 * 1024 * 1024,
+    };
 pub(crate) const BROWSE_PROBE_INTERVAL: Duration = Duration::from_secs(2);
 /// Entries in the browser's first directory request, the only early-attributed page.
 pub(crate) const FIRST_PAGE_ENTRIES: usize = 100;
@@ -494,16 +499,9 @@ impl Repository {
             .map_err(|source| crate::Error::Settings {
                 source: Box::new(source),
             })?;
-        crab_read::capsule_protocol::open_git_view_from_root(
-            layout,
-            root,
-            crab_read::capsule_protocol::CapsuleReadLimits {
-                max_capsule_bytes: 2 * 1024 * 1024 * 1024,
-                max_frontier_bytes: 2 * 1024 * 1024 * 1024,
-            },
-        )
-        .await
-        .map_err(Into::into)
+        crab_read::capsule_protocol::open_git_view_from_root(layout, root, GIT_VIEW_LIMITS)
+            .await
+            .map_err(Into::into)
     }
 
     pub(crate) async fn open_capsule_repository(
@@ -564,38 +562,6 @@ impl Repository {
         Ok((view, repository))
     }
 
-    pub(crate) async fn browse_state(
-        &self,
-        cancellation: &CancellationToken,
-    ) -> Result<(
-        crab_read::capsule_protocol::CapsuleRepositoryActivity,
-        Option<crab_metadata::capsule_protocol::BrowseIndexes>,
-    )> {
-        tokio::select! {
-            biased;
-            () = cancellation.cancelled() => Err(crab_remote_git::Error::Cancelled.into()),
-            result = async {
-                let activity = async {
-                    let root = crab_metadata::capsule_protocol::load_root(&self.layout)
-                        .await
-                        .map_err(|source| crate::Error::Settings { source: Box::new(source) })?;
-                    Ok::<_, crate::Error>(
-                        crab_read::capsule_protocol::read_activity_from_root(&self.layout, &root).await?,
-                    )
-                };
-                // The index record names its own state digest, so it needs no
-                // root ordering; overlap its GET with ref capture to save a
-                // round trip on every probe.
-                let (activity, indexes) = tokio::try_join!(
-                    activity,
-                    crate::repository::projection::load_browse_indexes(&self.layout),
-                )?;
-                let indexes = indexes.filter(|value| value.state_digest() == activity.state_digest());
-                Ok((activity, indexes))
-            } => result,
-        }
-    }
-
     pub(crate) async fn open(
         &self,
         server: &Server,
@@ -623,31 +589,17 @@ impl Repository {
         .await
     }
 
-    /// Return the snapshot the latest probe verified, probing only when none is current.
+    /// Return only an already verified source for background followers.
     ///
-    /// Background index followers use this instead of probing every repository
-    /// on their own cadence; each probe costs ref-head LISTs. The projection
-    /// sweep and foreground reads keep the snapshot fresh, and pushes or
-    /// maintenance invalidate it so a follower probes before trusting it.
-    pub(crate) async fn observed(
-        &self,
-        server: &Server,
-        cancellation: &CancellationToken,
-    ) -> Result<BrowseRepository> {
-        let pinned = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => return Err(crab_remote_git::Error::Cancelled.into()),
-            pinned = self.pinned.lock() => pinned,
-        };
+    /// A missing or invalidated probe is never proof of completion. Let the
+    /// follower's own read establish freshness without a preliminary capture.
+    pub(crate) async fn observed_source(&self) -> Option<String> {
+        let pinned = self.pinned.lock().await;
         let invalidations = self.browse_probes.count();
-        if let Some(cached) = pinned
+        pinned
             .as_ref()
             .filter(|cached| cached.checked(invalidations).is_some())
-        {
-            return Ok(cached.opened.clone());
-        }
-        drop(pinned);
-        self.open(server, cancellation).await
+            .map(|cached| cached.opened.source.source_token.clone())
     }
 
     pub(crate) async fn revalidate(
@@ -715,36 +667,53 @@ impl Repository {
         };
         let probe_started = Instant::now();
         let invalidations = self.browse_probes.count();
-        let mut retained = None;
-        if let Some(cached) = pinned.as_mut() {
-            // A probe must start after a queued call to cover ref and index
-            // changes that could predate that call.
-            if cached
+        // A probe must start after a queued call to cover ref and index
+        // changes that could predate that call.
+        if let Some(cached) = pinned.as_ref()
+            && cached
                 .checked(invalidations)
                 .is_some_and(|checked| checked > requested_at || checked.elapsed() < reuse)
-            {
+        {
+            return Ok(cached.opened.clone());
+        }
+
+        let (capture, mut indexes) = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(crab_remote_git::Error::Cancelled.into()),
+            result = projection::capture(layout) => result?,
+        };
+        // A ref can move without changing the root ETag. If it moved, build
+        // from the probe's verified heads instead of listing them again.
+        let mut retained = None;
+        if let Some(cached) = pinned.as_mut()
+            && capture.activity()?.state_digest() == cached.state_digest
+        {
+            indexes = indexes.filter(|value| value.state_digest() == cached.state_digest);
+            if indexes == cached.browse_indexes {
+                cached.checked = Some(probe_started);
+                cached.invalidations = invalidations;
                 return Ok(cached.opened.clone());
             }
-            // Ref CAS can advance without a root ETag change; derived indexes
-            // can arrive without a ref change. Check both before reusing the
-            // immutable reader instead of rebuilding it on every cache expiry.
-            let (activity, indexes) = self.browse_state(cancellation).await?;
-            if activity.state_digest() == cached.state_digest {
-                if indexes == cached.browse_indexes {
-                    cached.checked = Some(probe_started);
-                    cached.invalidations = invalidations;
-                    return Ok(cached.opened.clone());
-                }
-                retained = cached
-                    .view
-                    .take()
-                    .map(|view| view.with_browse_indexes(indexes));
-            }
+            retained = cached.view.take();
         }
+        let rebuild = async {
+            let view = match retained {
+                Some(view) => view,
+                None => capture.git_view(GIT_VIEW_LIMITS).await?,
+            };
+            Self::open_browse(
+                view.with_browse_indexes(indexes),
+                layout,
+                identity,
+                server,
+                cancellation,
+            )
+            .await
+        };
         let mut cached = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(crab_remote_git::Error::Cancelled.into()),
-            cached = self.open_browse(retained, layout, identity, server, cancellation) => cached?,
+            cached = rebuild => cached?,
         };
         cached.checked = Some(probe_started);
         cached.invalidations = invalidations;
@@ -767,17 +736,12 @@ impl Repository {
     }
 
     async fn open_browse(
-        &self,
-        retained: Option<crab_read::capsule_protocol::CapsuleRepositoryView>,
+        view: crab_read::capsule_protocol::CapsuleRepositoryView,
         layout: &StoreLayout<Store>,
         identity: &RepositoryIdentity,
         server: &Server,
         cancellation: &CancellationToken,
     ) -> Result<PinnedRepository> {
-        let view = match retained {
-            Some(view) => view,
-            None => crate::repository::projection::open_view(layout).await?,
-        };
         let state_digest = view.state_digest();
         let browse_indexes = view.browse_indexes().cloned();
         let source = crate::repository::projection::source_identity(&view.git_snapshot()?)?;

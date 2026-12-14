@@ -781,31 +781,33 @@ async fn read_snapshot(
 pub(crate) async fn open_view(
     layout: &StoreLayout<Store>,
 ) -> crate::Result<crab_read::capsule_protocol::CapsuleRepositoryView> {
-    let view = async {
+    let (capture, indexes) = capture(layout).await?;
+    Ok(capture
+        .git_view(super::GIT_VIEW_LIMITS)
+        .await?
+        .with_browse_indexes(indexes))
+}
+
+pub(super) async fn capture(
+    layout: &StoreLayout<Store>,
+) -> crate::Result<(
+    crab_read::capsule_protocol::CapsuleRepositoryCapture,
+    Option<crab_metadata::capsule_protocol::BrowseIndexes>,
+)> {
+    let refs = async {
         let root = crab_metadata::capsule_protocol::load_root(layout)
             .await
             .map_err(metadata_error)?;
-        // Origin-backed readers need complete visibility controls, while Git pack
-        // bodies remain in their authenticated sources for bounded range reads.
-        Ok::<_, crate::Error>(
-            crab_read::capsule_protocol::open_git_view_from_root(
-                layout,
-                root,
-                crab_read::capsule_protocol::CapsuleReadLimits {
-                    max_capsule_bytes: 2 * 1024 * 1024 * 1024,
-                    max_frontier_bytes: 2 * 1024 * 1024 * 1024,
-                },
-            )
-            .await?,
-        )
+        crab_read::capsule_protocol::CapsuleRepositoryCapture::from_root(layout.clone(), root)
+            .await
+            .map_err(crate::Error::from)
     };
-    // `with_browse_indexes` keeps only a record naming the view's state
-    // digest, so its GET can overlap the root and visibility reads.
-    let (view, indexes) = tokio::try_join!(view, load_browse_indexes(layout))?;
-    Ok(view.with_browse_indexes(indexes))
+    // The index record names its own state digest, so its GET can overlap
+    // ref capture. Both reader reuse and construction check that digest.
+    tokio::try_join!(refs, load_browse_indexes(layout))
 }
 
-pub(crate) async fn load_browse_indexes(
+async fn load_browse_indexes(
     layout: &StoreLayout<Store>,
 ) -> crate::Result<Option<crab_metadata::capsule_protocol::BrowseIndexes>> {
     crab_metadata::capsule_protocol::load_browse_indexes(layout)

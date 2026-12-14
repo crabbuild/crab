@@ -1110,6 +1110,64 @@ async fn unchanged_projection_probe_reuses_its_verified_descriptor() {
     }
 }
 
+#[tokio::test]
+async fn changed_ref_rebuilds_from_one_verified_capture() {
+    let counting = Arc::new(BrowseFaultStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let server = fixture_with_store(Store::new(counting.clone())).await;
+    let repo = repository(&server);
+    let history = git_history(3);
+    let mut root = crab_write::capsule_protocol::open_root(&repo.layout)
+        .await
+        .unwrap();
+    let mut old = None;
+    let mut pack = Some(history.pack);
+    for target in history.oids {
+        let (next, new) = publish_next(&repo, root, old, target, pack.take()).await;
+        counting.reset();
+        let opened = repo
+            .revalidate(&server, &server.cancellation)
+            .await
+            .unwrap();
+        assert_eq!(
+            opened.git.refs().head.as_ref().unwrap().target.to_string(),
+            new
+        );
+        assert_eq!(counting.list_requests(), 2);
+        for path in [
+            repo.layout.capsule_root_path(),
+            repo.layout.capsule_browse_indexes_path(),
+        ] {
+            assert_eq!(counting.body_reads_containing(path.as_ref()), 1, "{path}");
+        }
+        root = next;
+        old = Some(new);
+    }
+    close(&server).await;
+}
+
+#[tokio::test]
+async fn code_index_follower_probes_once_when_cold_or_invalidated_and_skips_idle_passes() {
+    let counting = Arc::new(BrowseFaultStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let server = fixture_with_store(Store::new(counting.clone())).await;
+    let repo = repository(&server);
+    // An unborn branch completes discovery without building an index.
+    for (invalidate, lists) in [(false, 2), (false, 0), (true, 2)] {
+        if invalidate {
+            repo.browse_probes.invalidate();
+        }
+        counting.reset();
+        crate::repository::code_index::follow(&server, &repo, &server.cancellation)
+            .await
+            .unwrap();
+        assert_eq!(counting.list_requests(), lists);
+    }
+    close(&server).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn queued_revalidation_shares_only_probes_started_after_the_request() {
     let counting = Arc::new(BrowseFaultStore::new(Arc::new(

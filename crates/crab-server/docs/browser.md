@@ -11,16 +11,24 @@ corrupt derived records or path metadata return 503 and schedule repair. Native
 Git and mutation validation do not load the optional browse-index record.
 
 Browse readers retain verified immutable data while revalidating the root,
-transaction-consistent refs, and derived index hashes every two seconds. Ref or
-index changes open a new reader. Index publications for the same captured state
-reuse its verified view until path state, the last index, arrives; only a ref
-or root change captures again. Attribution uses that reader's captured source
+transaction-consistent refs, and derived index hashes every two seconds. A
+refresh checks the ref inventory before and after reading the heads. If the
+root or refs changed, the new reader uses that same verified capture. This
+costs two LISTs for a stable, single-page inventory, with additional requests
+for pagination or retries. Index publications for the same captured state
+reuse its verified view until path state, the last index, arrives.
+Attribution uses that reader's captured source
 identity instead of opening the capsule payloads again for the same request.
 Conditional preview/blob requests probe that authority immediately before using
 validators, including within the ordinary two-second browse freshness window.
 
 Cold browse opens load complete control metadata; Git pack bodies stay in their
 authenticated object-store sources and objects use verified bounded range reads.
+
+Code search and dataset discovery skip completed work when the last verified
+source still matches. On a cold or invalidated reader, each worker checks the
+source as part of its own read. Code search revalidates after admission.
+Dataset discovery records the source it used to read the manifest.
 
 Only the current repository Cell owner starts a missing default-branch code
 search index. Other nodes retry on later passes and can reuse the published

@@ -144,6 +144,11 @@ impl CapsuleRepositoryCapture {
         })
     }
 
+    /// Inspect the captured root and visible refs without loading immutable bodies.
+    pub fn activity(&self) -> Result<CapsuleRepositoryActivity> {
+        captured_activity(&self.root, &self.heads)
+    }
+
     /// Count distinct uncheckpointed transactions without loading immutable bodies.
     pub fn capsule_count(&self) -> Result<u64> {
         Ok(materialize_visible_ref_heads(
@@ -203,6 +208,11 @@ impl CapsuleRepositoryCapture {
         limits: CapsuleReadLimits,
     ) -> Result<CapsuleRepositoryView> {
         self.control_view(limits, ControlRead::TipBoundFetch).await
+    }
+
+    /// Open Git visibility controls from these same heads, deferring paged OID reads.
+    pub async fn git_view(&self, limits: CapsuleReadLimits) -> Result<CapsuleRepositoryView> {
+        self.control_view(limits, ControlRead::Git).await
     }
 
     /// Open complete metadata without Git bodies or a second ref-head capture.
@@ -4215,9 +4225,17 @@ pub async fn read_activity_from_root(
     router: &StoreLayout<Store>,
     snapshot: &crab_metadata::capsule_protocol::RootSnapshot,
 ) -> Result<CapsuleRepositoryActivity> {
-    let (heads, active) = capture_ref_heads(router, snapshot.record().root()).await?;
-    let visible = materialize_visible_ref_heads(snapshot.record().root(), &heads, &active)
-        .map_err(metadata_control_error)?;
+    let heads = capture_ref_head_snapshot(router, snapshot.record().root()).await?;
+    captured_activity(snapshot, &heads)
+}
+
+fn captured_activity(
+    snapshot: &crab_metadata::capsule_protocol::RootSnapshot,
+    heads: &RefHeadSnapshot,
+) -> Result<CapsuleRepositoryActivity> {
+    let visible =
+        materialize_visible_ref_heads(snapshot.record().root(), heads.heads(), heads.active())
+            .map_err(metadata_control_error)?;
     Ok(CapsuleRepositoryActivity {
         state_digest: state_digest(snapshot.record(), &visible.transactions),
         capsule_count: visible.capsule_count,
@@ -4579,7 +4597,7 @@ pub async fn open_git_view_from_root(
 ) -> Result<CapsuleRepositoryView> {
     CapsuleRepositoryCapture::from_root(router.clone(), snapshot)
         .await?
-        .control_view(limits, ControlRead::Git)
+        .git_view(limits)
         .await
 }
 

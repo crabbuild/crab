@@ -80,7 +80,10 @@ captured catalog before selecting the replica.
 ### Captured Git views
 
 `CapsuleRepositoryCapture` retains metadata's ref-head snapshot when changing
-read detail. Complete metadata views carry bounded provider receipts into
+read detail. A caller that checks `activity()` and then opens `git_view()`
+uses the same verified heads and activation decisions, even if a transaction
+commits between those calls. A new capture observes later changes.
+Complete metadata views carry bounded provider receipts into
 checkpoint publication. Serialization and gzip compression run on a blocking
 worker retaining only immutable snapshot data, so cancellation cannot invalidate
 its input. Fetch-only views do not encode a new cache. Physical

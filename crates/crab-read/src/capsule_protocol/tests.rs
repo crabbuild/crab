@@ -160,7 +160,11 @@ async fn seed_one_capsule_with_visibility(
         .unwrap();
 }
 
-async fn seed_prepared_multi_ref(inner: Arc<InMemory>, commit_record: bool, publish_marker: bool) {
+async fn seed_prepared_multi_ref(
+    inner: Arc<InMemory>,
+    commit_record: bool,
+    publish_marker: bool,
+) -> crab_metadata::capsule_protocol::CapsuleTransactionRecord {
     let store = Store::new(inner);
     let router = StoreLayout::new(store.clone(), "repositories/test".to_owned());
     let initial =
@@ -296,6 +300,7 @@ async fn seed_prepared_multi_ref(inner: Arc<InMemory>, commit_record: bool, publ
             .await
             .unwrap();
     }
+    record
 }
 
 fn layered_member_read(path: &str, start: u64, seed: char) -> LayeredMemberRead {
@@ -1903,6 +1908,33 @@ async fn capsule_must_match_every_root_pointer_identity() {
         .expect_err("mismatched transaction identity must fail");
 
     assert!(matches!(error, ReadError::CorruptObject { .. }));
+}
+
+#[tokio::test]
+async fn git_view_keeps_the_probed_activation_until_the_next_capture() {
+    let inner = Arc::new(InMemory::new());
+    let preparing = seed_prepared_multi_ref(inner.clone(), false, false).await;
+    let router = StoreLayout::new(Store::new(inner), "repositories/test".to_owned());
+    let root = load_root(&router).await.unwrap();
+    let capture = CapsuleRepositoryCapture::from_root(router.clone(), root.clone())
+        .await
+        .unwrap();
+    let activity = capture.activity().unwrap();
+
+    // Publish both refs between the change probe and the Git reader open.
+    let path = router.capsule_transaction_path(preparing.activation_id());
+    let (_, etag) = router.store().get_with_etag(&path).await.unwrap();
+    let committed = preparing.commit().unwrap().encode().unwrap();
+    router.store().update(&path, committed, etag).await.unwrap();
+
+    let pinned = capture.git_view(TEST_LIMITS).await.unwrap();
+    assert_eq!(pinned.state_digest(), activity.state_digest());
+    assert!(pinned.refs().is_empty());
+    let current = open_git_view_from_root(&router, root, TEST_LIMITS)
+        .await
+        .unwrap();
+    assert_ne!(current.state_digest(), activity.state_digest());
+    assert_eq!(current.refs().len(), 2);
 }
 
 #[tokio::test]
