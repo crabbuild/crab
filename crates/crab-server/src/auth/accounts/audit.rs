@@ -24,6 +24,7 @@ pub(crate) struct ReconcileProgress {
 #[derive(Default)]
 pub(crate) struct AccountAuditScan {
     discovery: Discovery,
+    listing: Listing,
     objects: Option<crab_storage::StorageObjectStream>,
     accounts_complete: bool,
     sessions_complete: bool,
@@ -44,19 +45,53 @@ enum Discovery {
     Continuing,
 }
 
+#[derive(Default, Clone, Copy)]
+enum Listing {
+    #[default]
+    First,
+    Shared,
+    Separate,
+}
+
 #[derive(Default)]
-pub(in crate::auth) struct AuditPrefixes(Option<Vec<ObjectPath>>);
+pub(in crate::auth) enum AuditPrefixes {
+    #[default]
+    Direct,
+    Directories(Vec<ObjectPath>),
+    Entries(Vec<object_store::ObjectMeta>),
+}
 
 impl AuditPrefixes {
+    // Bound the inventory to two frames of metadata. Only a complete listing
+    // can supply source streams or prove absence. Overflow and errors leave
+    // the independent provider cursors in charge for the rest of this sweep.
+    async fn shared(state: &AuthState) -> Self {
+        let root = ObjectPath::from(state.prefix.clone());
+        match state.store.list_prefix_bounded(&root, 32).await {
+            Ok(Some(entries)) => Self::Entries(entries),
+            Ok(None) | Err(_) => Self::Direct,
+        }
+    }
+
     async fn discover(state: &AuthState) -> Self {
         // Only fixed source directories live directly under auth. Never list
         // their contents recursively to decide which streams need opening.
         let root = ObjectPath::from(state.prefix.clone());
         match state.store.inner().list_with_delimiter(Some(&root)).await {
-            Ok(list) => Self(Some(list.common_prefixes)),
+            Ok(list) => Self::Directories(list.common_prefixes),
             // A provider may allow individual prefixes but deny the parent.
             // In that case each lane must still do its own discovery.
             Err(_) => Self::default(),
+        }
+    }
+
+    fn absent(&self, prefix: &ObjectPath) -> bool {
+        match self {
+            Self::Direct => false,
+            Self::Directories(dirs) => !dirs.iter().any(|dir| prefix.prefix_matches(dir)),
+            Self::Entries(entries) => !entries
+                .iter()
+                .any(|entry| entry.location.prefix_matches(prefix)),
         }
     }
 
@@ -65,9 +100,16 @@ impl AuditPrefixes {
         state: &AuthState,
         prefix: &ObjectPath,
     ) -> crab_storage::StorageObjectStream {
-        if let Some(dirs) = &self.0
-            && !dirs.iter().any(|dir| prefix.prefix_matches(dir))
-        {
+        if let Self::Entries(entries) = self {
+            let selected: Vec<_> = entries
+                .iter()
+                .filter(|entry| entry.location != *prefix && entry.location.prefix_matches(prefix))
+                .cloned()
+                .map(Ok)
+                .collect();
+            return Box::pin(futures_util::stream::iter(selected));
+        }
+        if self.absent(prefix) {
             return Box::pin(futures_util::stream::empty());
         }
         state.store.list_stream(prefix)
@@ -353,15 +395,22 @@ impl Authentication {
             progress.failed += 1;
             tracing::warn!(error = %error, "account source discovery will retry");
         }
-        // Only the decision to probe survives between frames. A newly written
-        // outbox must be visible to the next sweep, including after an empty one.
-        let prefixes = if scan.discovery == Discovery::Probe
-            && repositories_complete
+        // Only the strategy survives. Never reuse a previous frame's absence
+        // to skip a newly published audit event.
+        let prefixes = if !repositories_complete && matches!(scan.listing, Listing::Shared) {
+            AuditPrefixes::shared(&self.state).await
+        } else if repositories_complete
+            && scan.discovery == Discovery::Probe
             && scan.accounts_complete
         {
             AuditPrefixes::discover(&self.state).await
         } else {
-            AuditPrefixes::default()
+            AuditPrefixes::Direct
+        };
+        let listing = match (repositories_complete, scan.listing, &prefixes) {
+            (true, _, _) => Listing::First,
+            (false, Listing::First, _) | (false, _, AuditPrefixes::Entries(_)) => Listing::Shared,
+            _ => Listing::Separate,
         };
         // Both credential families share one preparation record, but their
         // provider cursors and visit limits must stay independent.
@@ -408,19 +457,26 @@ impl Authentication {
                 tracing::warn!(error=%error,"login attempt source discovery will retry");
             }
         }
-        match self
-            .reconcile_scim_deletions(cells, &mut scan.scim, 3)
-            .await
-        {
-            Ok(result) => {
-                progress.attempted += result.attempted;
-                progress.acknowledged += result.acknowledged;
-                progress.failed += result.failed;
-                scan.scim_complete |= result.sweep_complete;
-            }
-            Err(error) => {
-                progress.failed += 1;
-                tracing::warn!(error=%error,"SCIM deletion discovery will retry");
+        // Both the issuer snapshot and legacy group record live under scim/.
+        // This proof applies only to this audit frame, never authorization.
+        if prefixes.absent(&ObjectPath::from(format!("{}/scim", self.state.prefix))) {
+            scan.scim = Default::default();
+            scan.scim_complete = true;
+        } else {
+            match self
+                .reconcile_scim_deletions(cells, &mut scan.scim, 3)
+                .await
+            {
+                Ok(result) => {
+                    progress.attempted += result.attempted;
+                    progress.acknowledged += result.acknowledged;
+                    progress.failed += result.failed;
+                    scan.scim_complete |= result.sweep_complete;
+                }
+                Err(error) => {
+                    progress.failed += 1;
+                    tracing::warn!(error=%error,"SCIM deletion discovery will retry");
+                }
             }
         }
         // Spend spare session visits on the second prefix only when this can
@@ -463,6 +519,7 @@ impl Authentication {
         } else {
             scan.discovery = Discovery::Continuing;
         }
+        scan.listing = listing;
         Ok(progress)
     }
 }

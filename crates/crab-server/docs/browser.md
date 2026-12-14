@@ -46,6 +46,11 @@ configured root; a changed identity requires the bounded body read and complete
 validation. Missing catalogs and provider errors never retain a previous grant.
 Catalog mutations retain their exact conditional-write token.
 
+A confirmed peer skips periodic discovery of pending issue closures, development
+branches and references, and drops its projection poll schedule. The Repository
+Cell owner checks these queues and polls for projection changes. An owner lookup
+failure still permits queue recovery. Foreground probes and explicit recovery
+do not depend on this scheduling hint.
 Unchanged browse and background probes share the root/ref/index change probe.
 Immutable descriptors are verified on identity changes and at the existing
 hourly scrub boundary; explicit repair invalidates the cached proof.
