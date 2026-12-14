@@ -17,7 +17,17 @@ use host::start;
 
 struct App(Arc<dyn SandboxExecutor>);
 
-struct Parent;
+struct Parent {
+    executor: String,
+}
+
+fn allocation_key(child: &SandboxAllocation) -> Value {
+    json!([
+        child.parent_incarnation,
+        child.generation,
+        child.execution_scope
+    ])
+}
 
 // Withhold the real provider's reply while the child still has durable
 // Starting intent. Only the fault subprocess registers this executor.
@@ -68,7 +78,9 @@ impl Application for App {
         identity: &CellIdentity,
     ) -> <HandlerFuture<Arc<dyn Cell>> as Future>::Output {
         assert_eq!(identity.class, "Parent");
-        Ok(Arc::new(Parent))
+        Ok(Arc::new(Parent {
+            executor: self.0.configuration_digest().to_owned(),
+        }))
     }
 
     fn invoke(self: Arc<Self>, ctx: Context, event: Invocation) -> HandlerFuture<Output> {
@@ -183,6 +195,9 @@ impl Cell for Parent {
                 {
                     return Ok(Output::Done);
                 }
+                let permits = storage.get_json("permits")?.unwrap();
+                assert_eq!(permits["timeout"]["executor"], self.executor);
+                assert_eq!(permits["timeout"]["target"], allocation_key(&child));
                 let input = deadline["input"].clone();
                 let state = catalog
                     .execute_child(&ctx, &child, "container.execution.observe", input.clone())
@@ -217,7 +232,7 @@ impl Cell for Parent {
             let script = match name {
                 "workflow" => WORKFLOW,
                 "exited" => "echo finished; sleep 3; exit 0",
-                "failure" | "sealed" => "echo started; sleep 3; exit 23",
+                "failure" | "sealed" | "retired" => "echo started; sleep 3; exit 23",
                 "node" | "broken" => NODE,
                 "pressure" | "oom" => PRESSURE,
                 "tasks" => TASK_LIMIT,
@@ -249,7 +264,22 @@ impl Cell for Parent {
             };
             let manifest = digest(&serde_json::to_vec(&command)?);
             let catalog = SandboxCatalog::open(&ctx)?;
+            let storage = ctx.storage()?;
             let child = if matches!(action, "open" | "interrupt" | "deadline") {
+                // The fixed fixture assigns one name per job. Charge the executor
+                // before crossing the start gate, including a lost allocation reply.
+                storage.transaction_sync(|tx| {
+                    let mut permits = tx.get_json("permits")?.unwrap_or_else(|| json!({}));
+                    if permits[name].is_null() {
+                        assert!(permits.as_object().unwrap().len() < 2);
+                        permits[name] = json!({"executor":self.executor});
+                        tx.put_json("permits", &permits)?;
+                    } else {
+                        assert_eq!(permits[name]["executor"], self.executor);
+                    }
+                    Ok(())
+                })?;
+                storage.sync().await?;
                 let result = catalog
                     .start_child(
                         &ctx,
@@ -265,6 +295,17 @@ impl Cell for Parent {
                             .is_some_and(|failure| failure.kind == SandboxFailureKind::Capacity)
                     })
                 {
+                    // Only a refused open can release a slot without a tombstone.
+                    // A command refusal on a ready child must keep its permit.
+                    let reserved = catalog.get(&ctx, name)?.unwrap();
+                    assert_eq!(reserved.state, SandboxAllocationState::Reserved);
+                    storage.transaction_sync(|tx| {
+                        let mut permits = tx.get_json("permits")?.unwrap();
+                        assert!(permits[name]["target"].is_null());
+                        permits.as_object_mut().unwrap().remove(name).unwrap();
+                        tx.put_json("permits", &permits)
+                    })?;
+                    storage.sync().await?;
                     return Ok(Output::Http(
                         http::Response::from_json(&SandboxFailureKind::Capacity)?
                             .into_http(&ctx)?,
@@ -298,10 +339,71 @@ impl Cell for Parent {
             } else {
                 catalog.get(&ctx, name)?.unwrap()
             };
+            if child.state != SandboxAllocationState::Deleted {
+                // Recover a missing start reply only from the original named
+                // catalog entry. A retry cannot change executor or command.
+                let changed = storage.transaction_sync(|tx| {
+                    let mut permits = tx.get_json("permits")?.unwrap();
+                    let held = &mut permits[name];
+                    assert_eq!(held["executor"], self.executor);
+                    let mut changed = false;
+                    if held["target"].is_null() {
+                        held["target"] = allocation_key(&child);
+                        changed = true;
+                    }
+                    assert_eq!(held["target"], allocation_key(&child));
+                    if action == "submit" {
+                        if held["manifest"].is_null() {
+                            held["manifest"] = json!(manifest);
+                            changed = true;
+                        }
+                        assert_eq!(held["manifest"], manifest);
+                    }
+                    if changed {
+                        tx.put_json("permits", &permits)?;
+                    }
+                    Ok(changed)
+                })?;
+                if changed {
+                    storage.sync().await?;
+                }
+            }
+            let child = if action == "retire" && child.state != SandboxAllocationState::Deleted {
+                let retired = catalog.destroy_child(&ctx, &child).await?;
+                if name == "retired" {
+                    assert_eq!(retired.state, SandboxAllocationState::Deleted);
+                    assert_eq!(fs::read_to_string("fault")?, name);
+                    let receipt = storage
+                        .get_json(&format!("result/{}", retired.execution_scope))?
+                        .unwrap();
+                    exit_owner(&receipt);
+                }
+                retired
+            } else {
+                child
+            };
+            // A crash can separate the durable tombstone from permit release.
+            // Reconcile it before serving even the first result after restart.
+            if child.state == SandboxAllocationState::Deleted {
+                let released = storage.transaction_sync(|tx| {
+                    let mut permits = tx.get_json("permits")?.unwrap();
+                    let Some(held) = permits.as_object_mut().unwrap().remove(name) else {
+                        return Ok(false);
+                    };
+                    assert_eq!(held["executor"], self.executor);
+                    assert_eq!(held["target"], allocation_key(&child));
+                    tx.put_json("permits", &permits)?;
+                    Ok(true)
+                })?;
+                if released {
+                    storage.sync().await?;
+                }
+            }
             let result = if action == "result" {
                 // Only the catalog tombstone for the sealed generation releases
                 // the outcome. A new allocation cannot inherit a prior result.
                 if child.state == SandboxAllocationState::Deleted {
+                    assert!(storage.get_json("permits")?.unwrap()[name].is_null());
                     if name == "timeout" {
                         assert!(ctx.storage()?.get_alarm()?.is_none());
                     }
@@ -316,8 +418,7 @@ impl Cell for Parent {
             } else if action == "inspect" {
                 catalog.inspect_child(&ctx, &child).await?
             } else if action == "retire" {
-                let retired = catalog.destroy_child(&ctx, &child).await?;
-                json!(retired.state == SandboxAllocationState::Deleted)
+                json!(child.state == SandboxAllocationState::Deleted)
             } else {
                 let mut input = json!({"execution_id":"probe", "manifest_digest":manifest});
                 let operation = match action {
@@ -602,7 +703,7 @@ async fn exercise(
     let only = jobs(image);
     assert_eq!(only.len(), 64);
     let allocation = profile(&only, image);
-    if matches!(name, "cancel" | "timeout") {
+    if matches!(name, "cancel" | "timeout" | "retired") {
         // After the stop there is no PID to locate the original cgroup.
         // Save the observer's cleanup evidence before arming the alarm.
         fs::write(
@@ -768,7 +869,7 @@ async fn exercise(
                 assert_eq!(fs::read_to_string("fault").unwrap(), name);
                 exit_owner(&status);
             }
-            if matches!(name, "failure" | "sealed") {
+            if matches!(name, "failure" | "sealed" | "retired") {
                 assert_eq!(status["exit_code"], 23);
                 break;
             }
@@ -860,7 +961,7 @@ async fn exercise(
     }
     let outcome = match name {
         "workflow" => Some("success"),
-        "failure" | "sealed" => Some("failure"),
+        "failure" | "sealed" | "retired" => Some("failure"),
         "cancel" => Some("cancelled"),
         "timeout" => Some("timed_out"),
         "overflow" => Some("infrastructure_failure"),
@@ -907,27 +1008,43 @@ fn assert_absent(id: &str) {
     .is_empty());
 }
 
-fn assert_stopped(outcome: NodeOutcome) {
+fn assert_stopped(outcome: NodeOutcome, mode: ShutdownMode, replicated: bool) {
     let NodeOutcome::Stopped(s) = outcome else {
         panic!(
             "unexpected node outcome {:?}",
             std::mem::discriminant(&outcome)
         );
     };
+    assert_eq!(s.mode, mode);
+    // prepare_clean_reload requires bucket replication. For local SQLite
+    // the proof is reopening the same directory and reading the receipts.
+    assert_eq!(
+        s.clean_reload_prepared,
+        replicated && mode == ShutdownMode::Preserve
+    );
     assert!(
-        s.cells_drained && s.application_work_drained && !s.drain_timed_out && !s.deadline_elapsed,
-        "shutdown {:?} ingress={} cells={} application={} events={} dispatches={} closed={} drain_timeout={} deadline={}",
+        s.ingress_drained
+            && s.cells_drained
+            && s.application_work_drained
+            && s.pending_application_events == 0
+            && s.pending_dispatches == 0
+            && s.log_quiesced
+            && s.local_durability_closed
+            && !s.drain_timed_out
+            && !s.deadline_elapsed,
+        "shutdown {:?} ingress={} cells={} application={} events={} dispatches={} closed={} log={} reload={} drain_timeout={} deadline={}",
         s.mode, s.ingress_drained, s.cells_drained, s.application_work_drained,
         s.pending_application_events, s.pending_dispatches, s.local_durability_closed,
-        s.drain_timed_out, s.deadline_elapsed
+        s.log_quiesced, s.clean_reload_prepared, s.drain_timed_out, s.deadline_elapsed
     );
 }
 
-async fn handoff(node: Node, host: &str) {
-    // Even a failed drain must leave the disposable host under observation.
-    let result = node.shutdown(ShutdownMode::Handoff).await;
+async fn stop_local(node: Node, host: &str) {
+    // Local SQLite has no replica or fleet wake index. Preserve drains the
+    // local owner. The two-node fleet test separately proves real handoff.
+    let result = node.shutdown(ShutdownMode::Preserve).await;
     finish_test_host(host).await;
-    assert_stopped(result.unwrap());
+    assert_stopped(result.unwrap(), ShutdownMode::Preserve, false);
 }
 
 fn jobs(image: &str) -> String {
@@ -961,7 +1078,7 @@ async fn managed_runsc() {
             Ok(Some(result)) => receipts.push((name, result)),
             Ok(None) => {}
             Err(host) => {
-                handoff(node, &host).await;
+                stop_local(node, &host).await;
                 panic!("{name}: expected output before exit");
             }
         }
@@ -972,7 +1089,11 @@ async fn managed_runsc() {
     let first = unread(&client, &address).await;
     let id = first["target"]["container_id"].as_str().unwrap();
     let allocation = profile(id, &image);
-    assert_stopped(node.shutdown(ShutdownMode::Preserve).await.unwrap());
+    assert_stopped(
+        node.shutdown(ShutdownMode::Preserve).await.unwrap(),
+        ShutdownMode::Preserve,
+        false,
+    );
     let (node, address, _) = start(directory.path(), false).await;
     assert_eq!(receipts.len(), 5);
     for (name, receipt) in receipts {
@@ -1035,7 +1156,7 @@ async fn retire(
         "lost target={id} retired=true outcome={}",
         result["outcome"]
     );
-    handoff(node, &allocation.host).await;
+    stop_local(node, &allocation.host).await;
 }
 
 async fn finish_test_host(host: &str) {
@@ -1114,7 +1235,7 @@ async fn interrupted_owner() {
             panic!("unexpected allocation reply")
         }
         "unread" => exit_owner(&unread(&client, &address).await),
-        "sealed" | "cancel" | "timeout" | "exited" => {
+        "sealed" | "cancel" | "timeout" | "exited" | "retired" => {
             exercise(&client, &address, &fault, &image, Path::new("."))
                 .await
                 .unwrap();
@@ -1127,7 +1248,7 @@ async fn interrupted_owner() {
 #[tokio::test(flavor = "multi_thread")]
 async fn abrupt_owner_loss() {
     for fault in [
-        "created", "deadline", "open", "unread", "sealed", "cancel", "timeout", "exited",
+        "created", "deadline", "open", "unread", "sealed", "cancel", "timeout", "exited", "retired",
     ] {
         println!("injecting owner loss at {fault}");
         let dir = tempfile::tempdir().unwrap();
@@ -1151,11 +1272,30 @@ async fn abrupt_owner_loss() {
             "crab-runsc-probe",
         ]);
         let id = jobs(&image);
-        if matches!(fault, "cancel" | "timeout") {
+        if matches!(fault, "cancel" | "timeout" | "retired") {
             let allocation: Allocation = serde_json::from_slice(
                 &fs::read(dir.path().join(format!("{fault}-profile"))).unwrap(),
             )
             .unwrap();
+            if fault == "retired" {
+                assert!(id.is_empty());
+                let original = observed["execution"]["target"]["container_id"]
+                    .as_str()
+                    .unwrap();
+                assert_absent(original);
+                assert!(!allocation.group.try_exists().unwrap());
+                assert_eq!(observed["outcome"], "failure");
+                let (node, address, _) = start(&state, false).await;
+                let client = reqwest::Client::new();
+                let request = async |action: &str| call(&client, &address, fault, action).await;
+                assert_eq!(request("result").await, observed);
+                assert_eq!(request("retire").await, true);
+                assert_eq!(request("result").await, observed);
+                assert!(jobs(&image).is_empty());
+                println!("released the original permit after confirmed deletion of {original}");
+                stop_local(node, &allocation.host).await;
+                continue;
+            }
             let original = observed["target"]["container_id"].as_str().unwrap();
             assert!(id.is_empty() || id == original);
             assert_eq!(observed["cancel_requested"], true);
@@ -1185,7 +1325,7 @@ async fn abrupt_owner_loss() {
             assert_eq!(result["execution"]["cursor"], observed["cursor"]);
             assert!(jobs(&image).is_empty());
             println!("{fault} recovered as {outcome} after retirement of {original}");
-            handoff(node, &allocation.host).await;
+            stop_local(node, &allocation.host).await;
             continue;
         }
         // A timeout during Docker create can leave a container without a
@@ -1245,7 +1385,7 @@ async fn abrupt_owner_loss() {
             }
             assert!(jobs(&image).is_empty());
             println!("{fault} recovered after retirement of {id}");
-            handoff(node, &allocation.host).await;
+            stop_local(node, &allocation.host).await;
             continue;
         }
         if fault != "unread" {
@@ -1259,10 +1399,14 @@ async fn abrupt_owner_loss() {
         let Some(allocation) = allocation else {
             let retired = call(&client, &address, "lost", "retire").await;
             if let Some(host) = early_host {
-                handoff(node, &host).await;
+                stop_local(node, &host).await;
                 assert_absent(&id);
             } else {
-                assert_stopped(node.shutdown(ShutdownMode::Handoff).await.unwrap());
+                assert_stopped(
+                    node.shutdown(ShutdownMode::Preserve).await.unwrap(),
+                    ShutdownMode::Preserve,
+                    false,
+                );
             }
             assert_eq!(retired, true);
             assert!(jobs(&image).is_empty());

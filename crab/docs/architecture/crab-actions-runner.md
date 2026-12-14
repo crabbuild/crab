@@ -1639,10 +1639,38 @@ one quiescing cell and no recorded drain pins with nonzero counts.
 The host had no containers or custom bridges left. Alarm cleanup does
 not establish reliable shutdown.
 
+#### Shutdown diagnosis and recovery
+
+The [Cellar drain diagnostics](https://github.com/crabbuild/cellar/pull/400)
+reproduced the stall after retiring an allocation with unread output.
+A quiescing sandbox reported `alarm_uncovered` with no firing alarm,
+active request, output gate or socket. The local SQLite fixture lacks
+the [replicated wake coverage](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/runtime/cells/state.rs#L377-L385)
+required to evict a Cell with an armed alarm.
+
+For a local restart the probe requests `Preserve`, verifies complete drain,
+log quiescence and local close, and reopens the original state. A local
+node cannot [certify a replicated reload](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/runtime/mod.rs#L1392-L1399).
+In the fleet, the API requests `Handoff` while the runner stays live.
+The runner reads back the same deleted allocation and must produce a
+clean reload certificate on `Preserve`. All paths reject outstanding
+dispatches, application work and elapsed drain or process deadlines.
+
+On released 0.2.2 the eight-interruption build
+`7b998ef938f08fadf6997173909a05a71f4207c6b802d6e65736e8200469244b`
+passed all three combined Linux ARM64 gVisor tests in 232 seconds.
+The nine-interruption build
+`54563770f2ec19c10dd163e2ee40e59eddc294ac98e9c9f937e5febefa6a726e`
+passed the same suite in 267 seconds. A crash after confirmed deletion
+left the executor permit charged. Reading the result after restart
+released the charge. Repeating retirement returned the identical failure
+receipt. The paced task test hit the PID limit once at 494 children.
+Neither run left test containers or custom networks.
+
 #### Remaining Cellar gates
 
 These recovery cases cover process loss with local state and a surviving
-daemon. Burst PID pressure, repeated drain failures, unresolved daemon
+daemon. Burst PID pressure, sustained fleet handoff, unresolved daemon
 creates, machine loss, cross-host placement,
 production-profile pressure, broader traffic checks and credential tracing
 remain open. Two release constraints also block production readiness.
@@ -1731,8 +1759,15 @@ checks the allocation scope and managed state, persists the expiry reason
 and cancels the same execution. The test observes Docker stop the workload
 before making another Cell request. No output frames are needed. The
 fixture has one timed job, synthetic logs and a fixed command list.
-The manual API, durable production log sink and runner role still need
-to be connected.
+The parent saves a permit against the registered executor digest before
+opening a child. It binds the original parent incarnation, allocation
+generation and execution scope, then fixes the command digest at submission.
+An ambiguous open keeps its charge. Only a proven open refusal before
+allocation or a matching deletion record releases it. A lost retirement
+reply can be reconciled from that record before returning the saved result.
+These two fixture slots are local to the trusted parent. Connecting
+Repository grants to this lifecycle, a production log sink and the
+runner role remains open.
 
 Keep this phase's source-free fixture isolated. Public project execution remains
 closed until Phase 3 installs its machine-grant and checkout boundaries.
