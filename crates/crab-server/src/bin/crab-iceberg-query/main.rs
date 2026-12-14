@@ -1,4 +1,5 @@
 //! One isolated SQL execution over server-selected Parquet groups.
+mod partial;
 mod planner;
 mod projection;
 mod ranges;
@@ -98,7 +99,9 @@ async fn serve() -> Result<Vec<u8>> {
         .collect::<Result<Vec<_>>>()?;
     // The isolated worker has one execution thread. A synchronous request
     // cannot interleave with the other side of a join on the same pipe.
-    let fetch: Fetch = Arc::new(|request, bounds| {
+    let partial = Arc::new(std::sync::OnceLock::new());
+    let incoming = partial.clone();
+    let fetch: Fetch = Arc::new(move |request, bounds| {
         let mut out = std::io::stdout().lock();
         if let Some((min, max)) = bounds {
             out.write_all(&[request | scan_plan::BOUNDS])?;
@@ -108,7 +111,14 @@ async fn serve() -> Result<Vec<u8>> {
             out.write_all(&[request])?;
         }
         out.flush()?;
-        receive(MAX_TRANSFER)
+        let bytes = receive(MAX_TRANSFER)?;
+        if bytes.starts_with(&scan_plan::PARTIAL) {
+            incoming
+                .set(bytes.slice(8..))
+                .map_err(|_| "duplicate partial")?;
+            return Ok(Bytes::new());
+        }
+        Ok(bytes)
     });
     let query = prepare(&sql, &aliases, &schemas, fetch).await?;
     let hints = serde_json::to_vec(&query.plans)?;
@@ -118,7 +128,13 @@ async fn serve() -> Result<Vec<u8>> {
         out.write_all(&hints)?;
         out.flush()?;
     }
-    execute(query).await
+    let additive = matches!(query.plans.as_slice(), [plan] if plan.additive);
+    let output = execute(query).await?;
+    match partial.get() {
+        Some(bytes) if additive => partial::merge(&output, bytes),
+        Some(_) => Err("unexpected partial".into()),
+        None => Ok(output),
+    }
 }
 
 fn frame(input: &mut Bytes) -> Result<Bytes> {
@@ -171,7 +187,10 @@ async fn prepare(sql: &str, aliases: &[String], schemas: &[Bytes], fetch: Fetch)
     }
     let mut plan = logical(&ctx, sql, aliases).await?;
     let optimized = ctx.state().optimize(&plan)?;
-    let plans = planner::plans(&plan, &optimized, aliases)?;
+    let mut plans = planner::plans(&plan, &optimized, aliases)?;
+    if let [scan] = plans.as_mut_slice() {
+        scan.additive = partial::eligible(&plan);
+    }
     // Bind only the columns the server will send. A full-schema scan can
     // reuse its validated plan, including widened aggregate inputs.
     let mut rebind = false;

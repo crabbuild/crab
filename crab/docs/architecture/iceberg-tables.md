@@ -169,7 +169,9 @@ on a fresh disposable server, replacing `native-query` with `distributed-query`.
 This starts two local executor JVMs with one core each and checks actual
 executor IDs in the scan stage. The fixture reads 16 partitions at the
 snapshot after a v3 delete and excludes an insert made after that snapshot.
-It exercises the operator path. The native DataFusion child runs on one server.
+It exercises the operator path. The separate
+[native check](iceberg-query.md#native-two-replica-aggregation) exercises
+DataFusion on two Crab replicas without Spark.
 The engine gate exercises a one-partition selection across 34 files, a
 delete-bearing rewrite with stable row identity and a nested decimal join.
 For spatial values the gate uses [Iceberg's Avro mapping](https://iceberg.apache.org/spec/#avro)

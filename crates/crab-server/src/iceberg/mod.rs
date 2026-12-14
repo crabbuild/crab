@@ -31,6 +31,8 @@ mod query;
 mod replay;
 #[cfg(feature = "iceberg-query")]
 mod scan_plan;
+#[cfg(feature = "iceberg-query")]
+pub(crate) mod scheduler;
 mod snapshot;
 pub(crate) mod tree;
 mod views;
@@ -99,6 +101,8 @@ pub(crate) struct State {
     previews: Arc<Semaphore>,
     #[cfg(feature = "iceberg-query")]
     queries: Arc<Semaphore>,
+    #[cfg(feature = "iceberg-query")]
+    pub(crate) fleet: Option<scheduler::Fleet>,
     pub(crate) table_reads: Arc<Semaphore>,
     pub(crate) table_writes: Arc<Semaphore>,
 }
@@ -112,6 +116,8 @@ impl Default for State {
             previews: Arc::new(Semaphore::new(4)),
             #[cfg(feature = "iceberg-query")]
             queries: Arc::new(Semaphore::new(1)),
+            #[cfg(feature = "iceberg-query")]
+            fleet: None,
             table_reads: Arc::new(Semaphore::new(TABLE_READ_CAPACITY)),
             table_writes: Arc::new(Semaphore::new(TABLE_WRITE_CAPACITY)),
         }

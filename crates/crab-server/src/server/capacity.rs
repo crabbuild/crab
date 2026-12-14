@@ -83,6 +83,14 @@ impl CellRuntimeBudget {
 }
 
 impl CellCapacityReport {
+    #[cfg(feature = "iceberg-query")]
+    pub(crate) fn iceberg_task_bytes(&self) -> usize {
+        // Keep half for the server and 512 MiB for the operator pool, decode
+        // buffers and worker overhead. Budget four copies of the task frame.
+        let spare = (self.resources.memory_bytes / 2).saturating_sub(512 * MIB);
+        (spare / 4).min(8 * MIB) as usize
+    }
+
     pub(super) fn hub_write_budget_mib(&self) -> usize {
         (self.resources.memory_bytes / 3 / MIB).min(4096) as usize
     }

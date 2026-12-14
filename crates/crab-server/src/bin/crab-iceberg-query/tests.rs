@@ -423,3 +423,37 @@ async fn integer_sum_preserves_null_and_widens_across_batches() {
         i128::from(i64::MIN) * (BATCH_SIZE + 3) as i128
     );
 }
+
+#[tokio::test]
+async fn distributed_reduction_only_accepts_independent_additive_rows() {
+    for (sql, allowed) in [
+        (
+            "select count(*) as n, sum(renamed) as s from t where renamed > 0",
+            true,
+        ),
+        ("select count(distinct renamed) from t", false),
+        ("select sum(renamed) from t group by renamed", false),
+        ("select sum(renamed) from t having count(*) > 1", false),
+        ("select sum(renamed) from t limit 1", false),
+        ("select min(renamed) from t", false),
+        ("select count(*) > 1 from t", false),
+    ] {
+        let hints = fixture(input(sql, &[], &[]), true).await.unwrap();
+        let plans: Vec<ScanPlan> = serde_json::from_slice(&hints).unwrap();
+        assert_eq!(plans[0].additive, allowed, "{sql}");
+    }
+    let query = "select count(*) as n, sum(renamed) as s from t";
+    let left = fixture(input(query, &[None], &[]), false).await.unwrap();
+    let right = fixture(input(query, &[Some(4), Some(i64::MAX)], &[]), false)
+        .await
+        .unwrap();
+    let actual = partial::merge(&left, &right).unwrap();
+    let expected = first(input(query, &[None, Some(4), Some(i64::MAX)], &[])).await;
+    let batch = StreamReader::try_new(actual.as_slice(), None)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(batch, expected);
+    assert!(partial::merge(&left, &right[..20]).is_err());
+}

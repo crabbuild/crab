@@ -64,6 +64,9 @@ pub(in crate::iceberg) struct Metrics {
     prefetched_groups: usize,
     peak_window_bytes: usize,
     runtime_filter: bool,
+    remote_groups: usize,
+    remote_bytes: usize,
+    task_replays: usize,
     files: usize,
     selected_files: usize,
     groups: usize,
@@ -369,6 +372,35 @@ impl Scan {
         Ok(())
     }
 
+    // Only cut between files. Each side starts with its own Parquet footer.
+    // Plan by rows, then charge actual framed bytes at the transport boundary.
+    pub(in crate::iceberg) fn split(&self) -> Option<usize> {
+        if self.files.len() < 2 {
+            return None;
+        }
+        let total = self
+            .files
+            .iter()
+            .fold(0u64, |n, f| n.saturating_add(f.rows));
+        let mut prefix = 0u64;
+        for (i, file) in self.files.iter().enumerate() {
+            prefix = prefix.saturating_add(file.rows);
+            if prefix >= total / 2 {
+                return Some((i + 1).min(self.files.len() - 1));
+            }
+        }
+        None
+    }
+
+    pub(in crate::iceberg) fn completed(&mut self, groups: usize, bytes: usize, remote: bool) {
+        self.metrics.remote_bytes += bytes;
+        if remote {
+            self.metrics.remote_groups += groups;
+        } else {
+            self.metrics.task_replays += 1;
+        }
+    }
+
     pub(in crate::iceberg) fn metrics(mut self) -> Metrics {
         self.metrics.read_bytes = self.budget.bytes.load(Ordering::Relaxed);
         self.metrics.reads = self.budget.requests.load(Ordering::Relaxed);
@@ -382,6 +414,15 @@ impl Scan {
         store: &Store,
         cursor: usize,
     ) -> Result<Vec<u8>, CatalogError> {
+        self.next_until(store, cursor, self.files.len()).await
+    }
+
+    pub(in crate::iceberg) async fn next_until(
+        &mut self,
+        store: &Store,
+        cursor: usize,
+        end: usize,
+    ) -> Result<Vec<u8>, CatalogError> {
         let cursor = self
             .cursors
             .get_mut(cursor)
@@ -389,7 +430,9 @@ impl Scan {
         if let Some(group) = cursor.ready.pop_front() {
             return Ok(group);
         }
-        while let Some(file) = self.files.get(cursor.index) {
+        while cursor.index < end
+            && let Some(file) = self.files.get(cursor.index)
+        {
             if cursor.open.is_none() {
                 let (footer, offset, tail) =
                     physical::footer(store, &file.source, &file.path, None).await?;

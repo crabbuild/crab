@@ -46,6 +46,9 @@ trait NativeDomain: Send + Sync {
     fn is_closed(&self) -> bool;
 
     fn metrics(&self) -> String;
+
+    #[cfg(feature = "iceberg-query")]
+    fn can_delegate(&self) -> bool;
 }
 
 impl NativeDomain for cellar::sdk::HostServices {
@@ -55,6 +58,15 @@ impl NativeDomain for cellar::sdk::HostServices {
 
     fn metrics(&self) -> String {
         crate::cells::runtime::metrics(self)
+    }
+
+    #[cfg(feature = "iceberg-query")]
+    fn can_delegate(&self) -> bool {
+        self.node_load().is_some_and(|load| {
+            load.memory_headroom.load(Ordering::Relaxed)
+                && !load.pressured.load(Ordering::Relaxed)
+                && !load.draining.load(Ordering::Relaxed)
+        })
     }
 }
 
@@ -288,6 +300,18 @@ impl Server {
         self.graceful_shutdown.store(true, Ordering::Release);
         self.cancellation.cancel();
         Ok(())
+    }
+
+    #[cfg(feature = "iceberg-query")]
+    pub(crate) fn iceberg_task_bytes(&self) -> usize {
+        if self
+            .native_services
+            .as_ref()
+            .is_some_and(|services| !services.can_delegate())
+        {
+            return 0;
+        }
+        self.cell_capacity.iceberg_task_bytes()
     }
 
     pub(crate) fn accepts_new_cells(&self) -> bool {
@@ -565,6 +589,17 @@ pub async fn serve(config: Config) -> Result<()> {
     let transfer_admission = storage::transfer_admission(&catalog);
     let dataset_projections =
         transfer_admission.dataset_projections(capacity.dataset_projection_slots());
+    let iceberg = crate::iceberg::State::new(&config.cells.data_dir);
+    #[cfg(feature = "iceberg-query")]
+    let iceberg = {
+        let mut iceberg = iceberg;
+        iceberg.fleet = Some(crate::iceberg::scheduler::Fleet::new(
+            started.fleet,
+            started.owner.clone(),
+            transport.stream_http.clone(),
+        ));
+        iceberg
+    };
     let server = Arc::new(Server {
         download_url: config
             .downloads
@@ -606,7 +641,7 @@ pub async fn serve(config: Config) -> Result<()> {
         receives: tokio_util::task::TaskTracker::new(),
         auth,
         s3: config.s3.clone(),
-        iceberg: crate::iceberg::State::new(&config.cells.data_dir),
+        iceberg,
         huggingface: config.huggingface.clone(),
         package_storage,
         oci_token_key,
@@ -636,6 +671,8 @@ pub async fn serve(config: Config) -> Result<()> {
         s3_app,
         huggingface_app.clone(),
     ));
+    #[cfg(feature = "iceberg-query")]
+    let management = management.merge(crate::iceberg::scheduler::router(server.clone()));
     let stopped = management_shutdown.clone();
     let mut management_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         axum::serve(
@@ -959,4 +996,4 @@ async fn shutdown_signal() -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod peer_e2e_tests;
+pub(crate) mod peer_e2e_tests;

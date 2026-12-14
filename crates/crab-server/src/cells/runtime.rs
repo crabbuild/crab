@@ -25,6 +25,8 @@ pub(crate) struct RunningCells {
     pub node: Node,
     pub client: Arc<CellClient>,
     pub owner: application::OwnerNode,
+    #[cfg(feature = "iceberg-query")]
+    pub fleet: Arc<dyn crate::iceberg::scheduler::Inventory>,
 }
 
 pub(crate) fn finish_shutdown(outcome: cellar::sdk::NodeOutcome) -> Result<()> {
@@ -184,6 +186,11 @@ pub(crate) async fn start_with_buckets(
     application: Option<Arc<dyn cellar::sdk::Application>>,
 ) -> Result<RunningCells> {
     let (bucket, lease_bucket) = buckets;
+    #[cfg(feature = "iceberg-query")]
+    let fleet = Arc::new(cellar::fleet::management::FleetClient::new(
+        bucket.clone(),
+        false,
+    ));
     let bootstrap = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
     let key = bootstrap.run(PeerAuth::load_or_create(&bucket)).await;
     bootstrap.shutdown().await;
@@ -307,6 +314,8 @@ pub(crate) async fn start_with_buckets(
         .await
         .map_err(Error::sdk)?;
     Ok(RunningCells {
+        #[cfg(feature = "iceberg-query")]
+        fleet,
         node,
         client: Arc::new(CellClient::new(ingress)),
         owner,

@@ -1,8 +1,8 @@
 # Server-side SQL for Crab Tables
 
 **Crab v2 preview, 13 December 2026.** The opt-in synchronous worker
-below implements the first bounded read path. The asynchronous service,
-distributed planning and workbench remain proposals. The existing
+supports bounded scans and two-replica scalar aggregation. The asynchronous
+service, general distributed planning and workbench remain proposals. The existing
 [Tables preview](iceberg-tables.md#preview-status) still runs SQL locally.
 
 ## Native worker preview
@@ -75,7 +75,7 @@ string or null. Read the Arrow schema before decoding numeric results.
 
 ### Range planning
 
-One isolated process handles planning and execution for each statement.
+The owner uses one isolated process for planning and final execution.
 Process startup overlaps table lookups after the Cell claim. Only after
 authorization does the server send the SQL and pinned schemas. The process
 reuses its DataFusion session and can reuse the validated logical plan
@@ -169,6 +169,69 @@ and delete offsets. It excludes the length prefix and decoder allocations.
 `reads` and `read_bytes` measure data and delete object reads, including
 footer probes. They exclude manifests, Git, retries inside the storage
 client and result delivery.
+
+### Native two-replica aggregation
+
+The [scheduler](../../../crates/crab-server/src/iceberg/scheduler.rs) can
+divide one scan between the Repository Cell owner and one live peer. Both
+run the matching DataFusion worker. The [worker](../../../crates/crab-server/src/bin/crab-iceberg-query/partial.rs)
+accepts an ungrouped projection of counts and integer sums over one table
+with an optional filter. Grouping, DISTINCT, LIMIT, HAVING, joins, expressions
+over totals and other aggregates execute locally. A single file stays local.
+
+The owner retains the Git view, verifies all storage reads and splits at a
+file boundary near half the manifest row count. It buffers a prefix of the
+selected projected groups with their original footers and delete masks. It
+sends those frames, SQL and schema over the private peer listener while its
+own worker consumes the remaining files. A peer cannot request additional
+ranges. All reads and rows still count against the original scan limits.
+A task exceeding the frame budget stays local, including any buffered groups.
+
+The owner samples at most eight Cellar 0.2.2 node leases on demand, with
+a one-second discovery deadline. It excludes itself, stale generations,
+incompatible protocols and pressured or draining nodes. Each side reserves
+half its effective memory for server work and budgets 512 MiB for worker
+overhead and decode buffers. One quarter of the remainder, capped at 8 MiB,
+is available for the task body. A 1 GiB profile has no delegation budget.
+The receiver checks its generation, health, memory headroom and shared
+exclusive worker permit before buffering input. The peer deadline is eight
+seconds inside the owner's 45-second query deadline.
+
+The request digest covers the attempt lease, Git commit, repository, table,
+snapshot, schema, split boundary and exact SQL and input frames. Only one
+reply with the matching digest can contribute to the pending fetch. On a
+refusal, timeout, mismatched task or lost response the owner closes the RPC
+and replays the retained groups through its own worker. The scan issues
+no extra storage reads. The worker validates one partial row and matching
+schema before combining totals with checked arithmetic. A malformed Arrow
+result fails the query. Completion is deduplicated within one live attempt.
+A coordinator crash still requires retrying the pinned request after lease
+expiry. There is no persisted partial result, distributed shuffle, or
+cross-replica read of the object store.
+
+`remote_groups` counts accepted peer groups, `remote_bytes` counts task
+payload bytes submitted for dispatch and `task_replays` counts local
+recoveries. A two-node deployment pays up to one LIST and two lease GETs
+for each eligible query plus one peer RPC. For 1,000 queries against eight
+or more nodes the discovery budget is 1,000 LISTs and 8,000 lease GETs.
+Peer traffic is at most 8 MiB of input and 512 KiB of output per dispatched
+query before transport overhead. There is no idle polling. Measure peer
+latency and bandwidth before treating a split as a speedup.
+
+The two-node test starts two Cellar hosts in one process with a local
+development bucket, private mTLS transport and separate worker children.
+It submits the same filtered count and sum over two Parquet files four
+times. Normal delegation, peer saturation, reply loss after computation
+and a final healthy retry each returned one row with count 4 and sum 26.
+Each attempt used two data reads. This check does not simulate owner
+process death or measure multi-host throughput.
+
+Run the check on Unix with the debug worker built.
+
+```sh
+cargo test --locked -p crab-server --features iceberg-query --lib \
+  two_replicas_reduce_once_after_losing_a_completed_task -- --ignored
+```
 
 ### Reproducing the integrated check
 
@@ -757,7 +820,7 @@ local previews expose whole files.
 | 2. Executable scan | Qualify the pinned provider with a bounded local worker and no public SQL endpoint. Compare Arrow results with Spark and the Crab masks. | Reproduce the fixture matrix above. Compare filter-on with filter-off results, including duplicate keys, nulls, wrong partition, evolved specs, same-sequence inserts, vectors across row groups and zero-column counts. Verify actual storage reads as well as planned tasks. |
 | 3. Durable service | Add typed Repository Cell commands, organization admission, worker lifecycle, immutable results and the repository API. | Lose the submit reply, kill a worker during a scan and after sealing output, move Cell ownership and race cancellation with finish. Two replicas must expose at most one result, preserve the pinned inputs and release all budgets. Run repository GC after deleting the source branch during an active scan. Revoke access between pages. |
 | 4. Workbench | Add server execution and job history with pinned links, cancellation and visible errors. | From a real browser, run a delete-aware join on dev, merge its PR, query a tag and reproduce the old rows after compaction. Verify no physical files reach the browser on the server path. |
-| 5. Scale out | Add distributed scan tasks and the standard REST planning surface only after measuring the local worker. | Bound task pages and bytes. Identify a task by plan digest, file generation, row-group range, row offset and delete bindings. Retry one lost task and accept its output once. Compare a merged result with the single-worker result. |
+| 5. Scale out | Extend two-replica scalar reduction to multi-peer scan tasks, resumable execution and the standard REST planning surface. | Bound task pages and bytes. Identify a task by plan digest, file generation, row-group range, row offset and delete bindings. Retry one lost task and accept its output once. Compare a merged result with the single-worker result. |
 
 Defer cross-repository joins, stored view expansion, arbitrary functions,
 writes, encrypted scans, remote shuffle and shared result caching. DataFusion's

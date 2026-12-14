@@ -18,6 +18,7 @@ use uuid::Uuid;
 use super::{
     Catalog, CatalogError, Failure, Namespace, TableName,
     scan_plan::{BOUNDS, DONE, ScanPlan},
+    scheduler::Assignment,
     snapshot::{InputScan, Pinned},
 };
 use crate::{
@@ -46,7 +47,7 @@ struct Source {
     snapshot: Option<String>,
 }
 
-fn busy() -> CatalogError {
+pub(super) fn busy() -> CatalogError {
     CatalogError::Unavailable("Table query capacity is unavailable".into())
 }
 
@@ -165,7 +166,10 @@ pub(super) async fn execute(
                     }
                     _ => candidate?,
                 };
-                run(&catalog, reader, &request, &tables, &cancel, deadline).await
+                run(
+                    &catalog, reader, &request, &tables, &cancel, deadline, lease,
+                )
+                .await
             }
             .await;
             let result = async {
@@ -248,6 +252,7 @@ async fn run(
     tables: &[(TableName, Option<i64>)],
     cancel: &CancellationToken,
     deadline: tokio::time::Instant,
+    lease: Attempt,
 ) -> Result<(String, String, Vec<u8>), CatalogError> {
     let commit = reader.commit();
     let result = tokio::select! {
@@ -263,7 +268,8 @@ async fn run(
             }
             authorize(catalog).await?;
             let aliases = request.inputs.iter().map(|s| &s.alias).collect::<Vec<_>>();
-            worker.send(&super::tree::canonical(&(&request.sql, aliases))?).await?;
+            let statement = super::tree::canonical(&(&request.sql, aliases))?;
+            worker.send(&statement).await?;
             for bound in &bindings {
                 worker.send(&bound.schema_bytes()?).await?;
             }
@@ -271,12 +277,20 @@ async fn run(
             if plans.len() != bindings.len() {
                 return Err(busy().into());
             }
+            let schema = match (plans.as_slice(), bindings.as_slice()) {
+                ([plan], [binding]) if plan.additive && catalog.server.iceberg.fleet.is_some() => Some(binding.schema_bytes()?),
+                _ => None,
+            };
             let mut inputs = Vec::new();
             for (bound, plan) in bindings.into_iter().zip(plans) {
                 inputs.push(reader.scan(bound, &plan).await?);
             }
             authorize(catalog).await?;
-            let output = worker.execute(catalog, &mut inputs).await?;
+            let assignment = match (inputs.as_slice(), schema) {
+                ([input], Some(schema)) => Assignment::plan(catalog, input, lease, &commit, &statement, &schema).await,
+                _ => None,
+            };
+            let output = worker.execute(catalog, &mut inputs, assignment).await?;
             Ok::<_, Failure>((inputs, output))
         } => result,
     };
@@ -297,7 +311,7 @@ async fn run(
     Ok((commit, serde_json::Value::Array(inputs).to_string(), bytes))
 }
 
-struct Worker {
+pub(super) struct Worker {
     child: Child,
     stdin: ChildStdin,
     stdout: ChildStdout,
@@ -306,7 +320,7 @@ struct Worker {
 const MAX_RESULT: u64 = 4 << 20;
 
 impl Worker {
-    fn spawn() -> Result<Self, CatalogError> {
+    pub(super) fn spawn() -> Result<Self, CatalogError> {
         #[cfg(test)]
         let exe =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/crab-server");
@@ -336,7 +350,7 @@ impl Worker {
         })
     }
 
-    async fn send(&mut self, bytes: &[u8]) -> Result<(), CatalogError> {
+    pub(super) async fn send(&mut self, bytes: &[u8]) -> Result<(), CatalogError> {
         self.stdin
             .write_u32_le(bytes.len() as u32)
             .await
@@ -354,7 +368,7 @@ impl Worker {
         }
     }
 
-    async fn plans(&mut self) -> Result<Vec<ScanPlan>, CatalogError> {
+    pub(super) async fn plans(&mut self) -> Result<Vec<ScanPlan>, CatalogError> {
         let Ok(len) = self.stdout.read_u32_le().await else {
             self.exit().await?;
             return Err(busy());
@@ -374,6 +388,7 @@ impl Worker {
         &mut self,
         catalog: &Catalog,
         inputs: &mut [InputScan],
+        mut assignment: Option<Assignment>,
     ) -> Result<Vec<u8>, CatalogError> {
         let store = catalog.repository.layout.store();
         loop {
@@ -383,6 +398,13 @@ impl Worker {
             };
             if request == DONE {
                 break;
+            }
+            if let Some(task) = assignment.take() {
+                if request != 0 {
+                    return Err(busy());
+                }
+                task.run(self, store, &mut inputs[0].scan).await?;
+                continue;
             }
             let input = inputs.get_mut(usize::from(request & 1)).ok_or_else(busy)?;
             if request & BOUNDS != 0 {
@@ -396,6 +418,17 @@ impl Worker {
                 .await?;
             self.send(&bytes).await?;
         }
+        self.output().await
+    }
+
+    pub(super) async fn control(&mut self, expected: u8) -> Result<(), CatalogError> {
+        if self.stdout.read_u8().await.map_err(|_| busy())? != expected {
+            return Err(busy());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn output(&mut self) -> Result<Vec<u8>, CatalogError> {
         let mut output = Vec::new();
         (&mut self.stdout)
             .take(MAX_RESULT + 1)

@@ -60,6 +60,11 @@ pub(crate) fn rustfs_store(fixture: &str) -> Store {
 
 #[derive(Default)]
 struct TestAuthFiles {
+    #[cfg(feature = "iceberg-query")]
+    query: Option<(
+        Arc<crate::cells::CellClient>,
+        crate::iceberg::scheduler::Fleet,
+    )>,
     unprepared_directory: bool,
     state_key: Option<std::path::PathBuf>,
     scim_token: Option<std::path::PathBuf>,
@@ -426,6 +431,27 @@ impl Harness {
     }
 
     pub(crate) async fn with_ci_key_store(catalog_prefix: &str, store: Store) -> Self {
+        Self::keyed(catalog_prefix, store, TestAuthFiles::default()).await
+    }
+
+    #[cfg(feature = "iceberg-query")]
+    pub(crate) async fn with_query_fleet(
+        client: Arc<crate::cells::CellClient>,
+        fleet: crate::iceberg::scheduler::Fleet,
+    ) -> Self {
+        let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+        Self::keyed(
+            "query-fleet",
+            store,
+            TestAuthFiles {
+                query: Some((client, fleet)),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn keyed(catalog_prefix: &str, store: Store, options: TestAuthFiles) -> Self {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), [42_u8; 32]).unwrap();
         let harness = Self::configured(
@@ -435,7 +461,7 @@ impl Harness {
             catalog_prefix,
             Some(TestAuthFiles {
                 state_key: Some(file.path().to_owned()),
-                ..Default::default()
+                ..options
             }),
             None,
             None,
@@ -562,6 +588,8 @@ impl Harness {
         let address = listener.local_addr().unwrap();
         let origin = format!("http://{address}");
         let mut auth_files = auth_files;
+        #[cfg(feature = "iceberg-query")]
+        let query = auth_files.as_mut().and_then(|files| files.query.take());
         let root = auth_files
             .as_mut()
             .and_then(|files| files.storage_root.take())
@@ -691,9 +719,21 @@ impl Harness {
             .await
             .unwrap();
         repository.id = record.id;
-        let cells = crate::cells::runtime::TestRuntime::start(address).await;
-        cells
-            .client
+        let mut runtime = None;
+        #[cfg(feature = "iceberg-query")]
+        let external = query.as_ref().map(|(client, _)| client.clone());
+        #[cfg(not(feature = "iceberg-query"))]
+        let external = None;
+        let client = match external {
+            Some(client) => client,
+            None => {
+                let cells = crate::cells::runtime::TestRuntime::start(address).await;
+                let client = cells.client.clone();
+                runtime = Some(cells as Arc<dyn crate::cells::runtime::TestShutdown>);
+                client
+            }
+        };
+        client
             .repository(repository.id)
             .unwrap()
             .client
@@ -703,23 +743,15 @@ impl Harness {
         // Match the deployed catalog boundary before exposing the ready repository.
         catalog.mark_cell_ready(repository.id).await.unwrap();
         let billing_owner_node = if billing.is_some() {
-            Some(
-                cells
-                    .client
-                    .repository_owner(repository.id)
-                    .await
-                    .unwrap()
-                    .node,
-            )
+            Some(client.repository_owner(repository.id).await.unwrap().node)
         } else {
             None
         };
         if let Some(auth) = &auth {
             use crate::cells::{Address, directory::security_audit};
             if !unprepared_directory {
-                cells.client.initialize(Address::Directory).await.unwrap();
-                cells
-                    .client
+                client.initialize(Address::Directory).await.unwrap();
+                client
                     .command::<security_audit::Prepare>(
                         Address::Directory,
                         crate::app::mutation_identity().unwrap(),
@@ -750,8 +782,12 @@ impl Harness {
                 ),
             );
             server.download_url = download_url;
-            server.cells = Some(cells.client.clone());
-            server.cell_test_runtime = Some(cells);
+            server.cells = Some(client.clone());
+            server.cell_test_runtime = runtime;
+            #[cfg(feature = "iceberg-query")]
+            if let Some((_, fleet)) = query {
+                server.iceberg.fleet = Some(fleet);
+            }
             server.cursor_key = [7; 32];
             let webhook_key = auth.as_ref().and_then(|auth| auth.webhook_key().copied());
             server.auth = auth;
