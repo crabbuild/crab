@@ -1613,6 +1613,32 @@ paced PID trial reached 493 children and one kernel refusal. No containers
 or custom bridges remained. The seven Node cases, including nested
 checkout, ran in a separate offline gVisor test with the rebuilt engine.
 
+The eighth fault interrupts the deadline alarm after the managed stop
+returns, before the alarm can reply or the parent can save a result.
+On restart the parent uses the durable expiry reason to recover
+`timed_out` with the original target and zero observed and acknowledged
+frames. It clears the matching deadline alarm in the receipt transaction.
+A delayed alarm checks for an existing receipt before touching the child.
+The result stays hidden until confirmed retirement.
+
+Two initial runs stalled in Cellar handoff after successful retirement,
+one after unread output and one after the lost alarm reply. Each reported
+one quiescing cell after 25 seconds, with zero active requests, output
+gates or regular or outbound sockets in the drain pin. Both runs passed
+the separate API routing and managed workload tests. The ARM64 build
+with explicit alarm cleanup (SHA-256
+`cdb7272355576c1da51760c878e185ca6b148b0abcc3cbe56deb449d6f5cf677`)
+passed all eight owner-loss cases. In that run fleet capacity remained
+unavailable for ten seconds before submission, and the managed workload
+recovered all five outcomes but stalled on its final handoff. Isolated
+repeats of those two tests passed in 37 and 93 seconds. The paced PID
+test observed one refusal at 494 children. The final combined run passed
+owner-loss recovery and API routing. It recovered all five outcomes
+before stalling again in managed shutdown with one pending dispatch,
+one quiescing cell and no recorded drain pins with nonzero counts.
+The host had no containers or custom bridges left. Alarm cleanup does
+not establish reliable shutdown.
+
 #### Remaining Cellar gates
 
 These recovery cases cover process loss with local state and a surviving
