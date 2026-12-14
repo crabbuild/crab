@@ -177,6 +177,9 @@ impl Cell for Parent {
                 if child.state != SandboxAllocationState::Ready
                     || deadline["scope"] != child.execution_scope
                     || scheduled_ms < deadline["at"].as_i64().unwrap()
+                    || storage
+                        .get_json(&format!("result/{}", child.execution_scope))?
+                        .is_some()
                 {
                     return Ok(Output::Done);
                 }
@@ -194,9 +197,14 @@ impl Cell for Parent {
                     storage.put_json(&key, &json!(scheduled_ms))?;
                 }
                 storage.sync().await?;
-                catalog
+                let stopped = catalog
                     .execute_child(&ctx, &child, "container.execution.cancel", input)
                     .await?;
+                if fs::read_to_string("fault").is_ok_and(|s| s == "timeout") {
+                    // Lose the alarm reply before the parent can seal a result.
+                    // The saved expiry reason must distinguish this from a writer stop.
+                    exit_owner(&stopped);
+                }
                 return Ok(Output::Done);
             }
             let Invocation::Fetch(request) = event else {
@@ -294,6 +302,9 @@ impl Cell for Parent {
                 // Only the catalog tombstone for the sealed generation releases
                 // the outcome. A new allocation cannot inherit a prior result.
                 if child.state == SandboxAllocationState::Deleted {
+                    if name == "timeout" {
+                        assert!(ctx.storage()?.get_alarm()?.is_none());
+                    }
                     ctx.storage()?
                         .get_json(&format!("result/{}", child.execution_scope))?
                         .unwrap_or(Value::Null)
@@ -404,7 +415,18 @@ impl Cell for Parent {
                                 "logs_complete": drained && observed["state"] == "terminated",
                                 "execution": observed,
                             });
-                            storage.put_json(&key, &receipt)?;
+                            // A lost alarm reply can leave a retry armed. Close
+                            // the deadline with its receipt, before retirement.
+                            storage.transaction_sync(|tx| {
+                                if name == "timeout"
+                                    && tx
+                                        .get_json("deadline")?
+                                        .is_some_and(|d| d["scope"] == child.execution_scope)
+                                {
+                                    tx.delete_alarm()?;
+                                }
+                                tx.put_json(&key, &receipt)
+                            })?;
                             storage.sync().await?;
                             if name == "sealed" {
                                 // Lose the reply after the checkpoint, before even
@@ -580,6 +602,15 @@ async fn exercise(
     let only = jobs(image);
     assert_eq!(only.len(), 64);
     let allocation = profile(&only, image);
+    if matches!(name, "cancel" | "timeout") {
+        // After the stop there is no PID to locate the original cgroup.
+        // Save the observer's cleanup evidence before arming the alarm.
+        fs::write(
+            logs.join(format!("{name}-profile")),
+            serde_json::to_vec(&allocation).unwrap(),
+        )
+        .unwrap();
+    }
     let usage = |file: &str| {
         fs::read_to_string(allocation.group.join(file))
             .unwrap()
@@ -690,13 +721,6 @@ async fn exercise(
                 }
             }
             if name == "cancel" && stdout.ends_with(b"child-started\n") {
-                // A stopped container has no PID to locate the original
-                // cgroup. Keep the observer's cleanup evidence outside Cellar.
-                fs::write(
-                    logs.join("cancel-profile"),
-                    serde_json::to_vec(&allocation).unwrap(),
-                )
-                .unwrap();
                 assert_eq!(request("cancel").await["cancel_requested"], true);
                 break;
             }
@@ -1090,7 +1114,7 @@ async fn interrupted_owner() {
             panic!("unexpected allocation reply")
         }
         "unread" => exit_owner(&unread(&client, &address).await),
-        "sealed" | "cancel" | "exited" => {
+        "sealed" | "cancel" | "timeout" | "exited" => {
             exercise(&client, &address, &fault, &image, Path::new("."))
                 .await
                 .unwrap();
@@ -1103,7 +1127,7 @@ async fn interrupted_owner() {
 #[tokio::test(flavor = "multi_thread")]
 async fn abrupt_owner_loss() {
     for fault in [
-        "created", "deadline", "open", "unread", "sealed", "cancel", "exited",
+        "created", "deadline", "open", "unread", "sealed", "cancel", "timeout", "exited",
     ] {
         println!("injecting owner loss at {fault}");
         let dir = tempfile::tempdir().unwrap();
@@ -1127,17 +1151,24 @@ async fn abrupt_owner_loss() {
             "crab-runsc-probe",
         ]);
         let id = jobs(&image);
-        if fault == "cancel" {
-            let allocation: Allocation =
-                serde_json::from_slice(&fs::read(dir.path().join("cancel-profile")).unwrap())
-                    .unwrap();
+        if matches!(fault, "cancel" | "timeout") {
+            let allocation: Allocation = serde_json::from_slice(
+                &fs::read(dir.path().join(format!("{fault}-profile"))).unwrap(),
+            )
+            .unwrap();
             let original = observed["target"]["container_id"].as_str().unwrap();
             assert!(id.is_empty() || id == original);
             assert_eq!(observed["cancel_requested"], true);
-            assert_eq!(observed["cursor"], 1);
+            let (cursor, outcome) = if fault == "timeout" {
+                (0, "timed_out")
+            } else {
+                (1, "cancelled")
+            };
+            assert_eq!(observed["cursor"], cursor);
+            assert_eq!(observed["position"], cursor);
             let (node, address, _) = start(&state, false).await;
             let client = reqwest::Client::new();
-            let request = async |action: &str| call(&client, &address, "cancel", action).await;
+            let request = async |action: &str| call(&client, &address, fault, action).await;
             // Recover from the managed intent alone. Never replay the
             // command or infer an exit code from the missing process.
             let recovered = request("observe").await;
@@ -1149,11 +1180,11 @@ async fn abrupt_owner_loss() {
             assert_absent(original);
             assert!(!allocation.group.try_exists().unwrap());
             let result = request("result").await;
-            assert_eq!(result["outcome"], "cancelled");
+            assert_eq!(result["outcome"], outcome);
             assert_eq!(result["execution"]["target"], observed["target"]);
             assert_eq!(result["execution"]["cursor"], observed["cursor"]);
             assert!(jobs(&image).is_empty());
-            println!("lost cancellation reply recovered after retirement of {original}");
+            println!("{fault} recovered as {outcome} after retirement of {original}");
             handoff(node, &allocation.host).await;
             continue;
         }
