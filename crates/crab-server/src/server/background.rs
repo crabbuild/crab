@@ -311,94 +311,153 @@ pub(super) async fn sweep_projections(server: Arc<Server>) -> Result<()> {
             {
                 tracing::warn!(repository = %repository.id, %error, "qualified issue reference recovery will retry");
             }
-            let now = Instant::now();
-            let probe_started = now;
-            let window = states
-                .get(&repository.id)
-                .map_or(PROJECTION_SWEEP_INTERVAL, |state| state.probe_window(now));
-            let source = match crate::repository::projection::current_source_within(
-                &repository,
-                &server,
-                window,
-                &server.cancellation,
-            )
-            .await
-            {
-                Ok(source) => source,
-                Err(error) => {
-                    server.metrics.record_projection_probe(
-                        crate::metrics::ProjectionProbeResult::Error,
-                        probe_started.elapsed(),
-                    );
-                    tracing::warn!(
-                        repository_id = %repository.id,
-                        error = %error,
-                        "Git projection source probe failed"
-                    );
-                    if let Err(schedule_error) = repository
-                        .schedule_maintenance(&server, MaintenanceTrigger::Repair)
-                        .await
-                    {
-                        tracing::warn!(
-                            repository_id = %repository.id,
-                            error = %schedule_error,
-                            "Git projection repair could not be scheduled"
-                        );
-                    }
-                    continue;
-                }
-            };
-            let state = states
-                .entry(repository.id)
-                .or_insert_with(|| ProjectionSweepState {
-                    source_token: String::new(),
-                    changed_at: now,
-                    next_attempt: now,
-                    retry_delay: PROJECTION_RETRY_BASE,
-                });
-            if state.source_token != source.source_token {
-                server.metrics.record_projection_probe(
-                    crate::metrics::ProjectionProbeResult::Changed,
-                    probe_started.elapsed(),
-                );
-                server.metrics.update_projection_state(false, 0, 0.0, 0);
-                state.source_token = source.source_token.clone();
-                state.changed_at = now;
-                state.next_attempt = now;
-                state.retry_delay = PROJECTION_RETRY_BASE;
-            } else {
-                server.metrics.record_projection_probe(
-                    crate::metrics::ProjectionProbeResult::Ready,
-                    probe_started.elapsed(),
-                );
-            }
-            if now < state.next_attempt {
-                continue;
-            }
-            match repository
-                .schedule_maintenance(&server, MaintenanceTrigger::Poll(&source))
-                .await
-            {
-                Ok(schedule) => state.record_schedule(now, schedule),
-                Err(error) => {
-                    tracing::warn!(
-                        repository_id = %repository.id,
-                        error = %error,
-                        "Git projection maintenance scheduling failed"
-                    );
-                    state.next_attempt = now + state.retry_delay;
-                    state.retry_delay = (state.retry_delay * 2).min(PROJECTION_RETRY_MAX);
-                }
-            }
+            poll_projection(&server, &repository, &mut states).await;
         }
         cursor = next_projection_sweep_cursor(start, count, repositories.len());
         states.retain(|repository_id, _| server.repositories.by_id(*repository_id).is_some());
     }
 }
 
+async fn poll_projection(
+    server: &Server,
+    repository: &crate::repository::Repository,
+    states: &mut HashMap<Uuid, ProjectionSweepState>,
+) {
+    // Only the current Cell owner needs to poll origin. This is a scheduling
+    // hint, so publication still checks the source after a possible handoff.
+    match server.local_repository_owner(repository.id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            states.remove(&repository.id);
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(repository_id = %repository.id, %error, "Projection owner lookup will retry");
+            return;
+        }
+    }
+    let now = Instant::now();
+    let probe_started = now;
+    let window = states
+        .get(&repository.id)
+        .map_or(PROJECTION_SWEEP_INTERVAL, |state| state.probe_window(now));
+    let source = match crate::repository::projection::current_source_within(
+        repository,
+        server,
+        window,
+        &server.cancellation,
+    )
+    .await
+    {
+        Ok(source) => source,
+        Err(error) => {
+            server.metrics.record_projection_probe(
+                crate::metrics::ProjectionProbeResult::Error,
+                probe_started.elapsed(),
+            );
+            tracing::warn!(
+                repository_id = %repository.id,
+                error = %error,
+                "Git projection source probe failed"
+            );
+            if let Err(schedule_error) = repository
+                .schedule_maintenance(server, MaintenanceTrigger::Repair)
+                .await
+            {
+                tracing::warn!(
+                    repository_id = %repository.id,
+                    error = %schedule_error,
+                    "Git projection repair could not be scheduled"
+                );
+            }
+            return;
+        }
+    };
+    let state = states
+        .entry(repository.id)
+        .or_insert_with(|| ProjectionSweepState {
+            source_token: String::new(),
+            changed_at: now,
+            next_attempt: now,
+            retry_delay: PROJECTION_RETRY_BASE,
+        });
+    if state.source_token != source.source_token {
+        server.metrics.record_projection_probe(
+            crate::metrics::ProjectionProbeResult::Changed,
+            probe_started.elapsed(),
+        );
+        server.metrics.update_projection_state(false, 0, 0.0, 0);
+        state.source_token = source.source_token.clone();
+        state.changed_at = now;
+        state.next_attempt = now;
+        state.retry_delay = PROJECTION_RETRY_BASE;
+    } else {
+        server.metrics.record_projection_probe(
+            crate::metrics::ProjectionProbeResult::Ready,
+            probe_started.elapsed(),
+        );
+    }
+    if now < state.next_attempt {
+        return;
+    }
+    match repository
+        .schedule_maintenance(server, MaintenanceTrigger::Poll(&source))
+        .await
+    {
+        Ok(schedule) => state.record_schedule(now, schedule),
+        Err(error) => {
+            tracing::warn!(
+                repository_id = %repository.id,
+                error = %error,
+                "Git projection maintenance scheduling failed"
+            );
+            state.next_attempt = now + state.retry_delay;
+            state.retry_delay = (state.retry_delay * 2).min(PROJECTION_RETRY_MAX);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn projection_poll_follows_the_owner_without_opening_on_peers() {
+        let mut server = crate::tests::server::fixture().await;
+        let repo = server
+            .repositories
+            .get(&("team".into(), "repo".into()))
+            .unwrap();
+        let owner = server
+            .cells()
+            .unwrap()
+            .repository_owner(repo.id)
+            .await
+            .unwrap()
+            .node;
+        let mut peer = owner.clone();
+        peer.generation.push_str("-other");
+        let mut states = HashMap::new();
+
+        Arc::get_mut(&mut server)
+            .unwrap()
+            .route_test_repository_owners(peer.clone());
+        poll_projection(&server, &repo, &mut states).await;
+        assert!(states.is_empty());
+        assert!(repo.observed_source().await.is_none());
+
+        Arc::get_mut(&mut server)
+            .unwrap()
+            .route_test_repository_owners(owner);
+        poll_projection(&server, &repo, &mut states).await;
+        assert!(states.contains_key(&repo.id));
+        Arc::get_mut(&mut server)
+            .unwrap()
+            .route_test_repository_owners(peer);
+        poll_projection(&server, &repo, &mut states).await;
+        assert!(states.is_empty());
+        crate::tests::server::close(&server).await;
+    }
 
     fn quiet_frame(complete: bool) -> app::Result<ReconcileProgress> {
         Ok(ReconcileProgress {
