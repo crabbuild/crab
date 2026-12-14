@@ -140,7 +140,7 @@ impl Profile {
 }
 
 // The SDK's handoff event includes a full actor snapshot. Limit output to
-// counters so a failed drain cannot copy actor data into qualification logs.
+// counts and known categories so failures cannot copy actor data into logs.
 struct DrainCounters;
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DrainCounters {
@@ -161,6 +161,23 @@ impl tracing::field::Visit for DrainCounters {
         };
         if let Some(pins) = snapshot["drainPins"].as_array() {
             for pin in pins {
+                // Never print a scope or request identity from a stalled node.
+                let class = match pin["cell"].as_str().and_then(|s| s.split_once(':')) {
+                    Some(("Parent", _)) => "parent",
+                    Some(("Sandbox", _)) => "sandbox",
+                    _ => "other",
+                };
+                let refusal = match pin["evictionRefusal"].as_str() {
+                    Some(
+                        reason @ ("alarm_uncovered" | "eviction_limit" | "cell_active"
+                        | "cell_transitioning" | "alarm_imminent"),
+                    ) => reason,
+                    _ => "unknown",
+                };
+                eprintln!(
+                    "Cellar drain class={class} refusal={refusal} firing={:?}",
+                    pin["alarmFiring"].as_bool()
+                );
                 for key in [
                     "ageMs",
                     "activeRequestCount",
@@ -322,7 +339,7 @@ fn api_routes_to_runner_and_retires_at_capacity() {
         profile.attach_engine(&mut runner);
         assert!(api.services.containers.is_none());
         assert!(api.graph.primary.containers.is_empty());
-        let (runner, _) = launch(runner).await;
+        let (runner, successor) = launch(runner).await;
         let (api, address) = launch(api).await;
         let client = reqwest::Client::new();
         admit(&client, &address, "lost").await;
@@ -349,11 +366,17 @@ fn api_routes_to_runner_and_retires_at_capacity() {
         println!("API routed {id} to runner and retired it at capacity");
         let logs = tempfile::tempdir().unwrap();
         let result = exercise(&client, &address, "node", &profile.image, logs.path()).await;
-        let api_stop = api.shutdown(ShutdownMode::Preserve).await;
+        // Only the replicated fleet can cover pending wakes on another node.
+        // Read the same retired generation through the surviving peer.
+        let retired = call(&client, &address, "lost", "allocation").await;
+        let api_stop = api.shutdown(ShutdownMode::Handoff).await;
+        let recovered = call(&client, &successor, "lost", "allocation").await;
         let runner_stop = runner.shutdown(ShutdownMode::Preserve).await;
         finish_test_host(&allocation.host).await;
-        assert_stopped(api_stop.unwrap());
-        assert_stopped(runner_stop.unwrap());
+        assert_stopped(api_stop.unwrap(), ShutdownMode::Handoff, true);
+        assert_eq!(retired["state"], "deleted");
+        assert_eq!(recovered, retired);
+        assert_stopped(runner_stop.unwrap(), ShutdownMode::Preserve, true);
         result.expect("node: expected output before exit");
     });
 }
