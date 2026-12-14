@@ -352,6 +352,7 @@ pub(in crate::cells) fn dispatch_mutation(
             invoke_mutation::<dataset_jobs::ExpireLease>(context, input)
         }
         actions::Prepare::ID => invoke_mutation::<actions::Prepare>(context, input),
+        actions::Reserve::ID => invoke_mutation::<actions::Reserve>(context, input),
         actions::Admit::ID => invoke_mutation::<actions::Admit>(context, input),
         actions::CancelRun::ID => invoke_mutation::<actions::CancelRun>(context, input),
         actions::Finish::ID => invoke_mutation::<actions::Finish>(context, input),

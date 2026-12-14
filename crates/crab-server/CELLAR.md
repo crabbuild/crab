@@ -63,8 +63,16 @@ The compiled application binds these Cell classes:
 Repository grants remain in the catalog. Team grants resolve against current
 Organization membership.
 
-The Repository stores each manual Actions submission and its pending
-delivery together. The single Repository alarm selects the earlier of the
+The Repository reserves a queue slot and freezes each manual submission
+before publishing the Git roots. A reservation has no groups, deadline or
+start delivery. After verifying both edits in the Capsule plan receipt,
+the server submits the binding, selected commit and transaction ID.
+The Repository converts that reservation into a run and start delivery
+atomically. Lost replies reuse the original intent. A different actor,
+payload, commit or conflicting confirmed transaction cannot replace it.
+A pending capture remains charged until confirmed.
+
+The single Repository alarm selects the earlier of the
 next issue-transfer and Actions deadlines. Each delivery writes a retry
 before contacting another Cell. An identical start can recover a lost
 reply without replacing the original plan or resetting its deadlines.

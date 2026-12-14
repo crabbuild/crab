@@ -61,6 +61,8 @@ impl Key {
 pub(crate) struct Run {
     pub key: Key,
     pub workflow: Uuid,
+    pub event: Uuid,
+    pub source_transaction: String,
     pub path: String,
     pub reference: String,
     pub commit: String,

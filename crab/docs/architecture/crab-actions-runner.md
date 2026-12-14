@@ -554,8 +554,9 @@ hold references to that capture; a rerun reuses it while retained. Validate the
 namespace against receive, advertisement, GC and native read consumers.
 The server's shared ref mutation policy rejects writes to the event tree
 and its ancestors, including deletions. Sibling names such as
-`refs/crab/actions/events-other` remain available. The server does not yet
-publish these roots. Hosted Git filters the event tree from both upload
+`refs/crab/actions/events-other` remain available. The server publishes
+both roots for manual dispatch. Automatic events still need capture.
+Hosted Git filters the event tree from both upload
 and receive advertisements. Fetch uses the same filtered roots for native
 and planned object selection. The server's current and cached browse readers
 exclude event roots before binding the commit graph or walking history.
@@ -573,6 +574,10 @@ leases until capture-root publication is proven, then commit/admit the event.
 Release those guards only after durable roots exist or a proven nonpublication.
 No later background task may try to pin a SHA already left unprotected.
 
+The target recovery protocol below still needs automatic reconciliation,
+reference accounting and safe cleanup. Manual dispatch currently requires
+the original request to retry an uncertain capture.
+
 Capture intent records the plan, exact before/after values and expected roots.
 The reconciler admits work only from a matching committed publication receipt;
 it retries observation after an uncertain reply. Confirmed nonpublication
@@ -583,7 +588,7 @@ receipt absence or elapsed grace alone cannot authorize root deletion or replay.
 Capture roots and run references have a transactional reference index, including
 pending run initialization, so expiration cannot race a newly admitted rerun.
 
-These roots are proposed ordinary Git-retention inputs, not a new capsule format.
+These roots use ordinary Git refs in the existing Capsule format.
 Phase 3 must prove the full retention closure through GC and compaction. Runtime
 read-retention sessions alone are insufficient across owner loss. A required
 new storage/GC contract must be resolved with its owning crate before execution.
@@ -1824,10 +1829,12 @@ can proceed independently of the execution driver. Discovery and event
 preview read an authorized default-branch snapshot. Manual admission binds
 the submission to the actor, repository, ownership epoch, filename, inputs,
 branch selection and expected commit. Each new admission reconciles the
-default branch's complete path set against the last admitted Git generation.
+default branch's complete path set against the last reserved Git generation.
 Older generations cannot overwrite newer ones. A path absent from a capture
 loses its UUID, and a transfer resets all workflow identities. The Repository
-stores a retryable start alongside the queue slot. The ActionRun owns the job
+reserves quota with the frozen intent. Only confirmation of the source
+transaction can convert that charge into a run and retryable start.
+The ActionRun owns the job
 rows, queue expiry and cancellation. Workflow and queued job concurrency
 replace pending group owners in the admission transaction. A job replacement
 cancels only the displaced matrix leg and records the replacing run.
@@ -1924,14 +1931,19 @@ execution disabled.
   release. The first run released its queue charge while the replacement
   stayed queued. The API returned 404 for an unknown run,
   202 on cancellation and 204 after the terminal receipt. The original
-  submission replayed after a branch move. A push while a different
+  submission replayed after a branch move. Both hidden refs retained
+  the original commit and matched the transaction recorded in the run.
+  An overlapping request paused after its first lookup recovered exactly
+  the same run after another copy published. A push while a different
   dispatch was creating its read claim caused a 409 and left the earlier
   run queued. Shutdown left no active dispatch claims. A stale new
   submission, changed duplicate and invalid choice were refused.
   Both replay and cancellation
   returned 403 after a write downgrade.
 - The [native test](../../../crates/crab-server/src/cells/native_tests.rs)
-  dropped both replies after the durable mutation, restarted the node and
+  rejected confirmation for a different commit without consuming the
+  reservation. It dropped both replies after the matching confirmation,
+  restarted the node and
   recovered the same queued attempt. A different actor could not reuse it.
   With a 45-second test deadline the job timed out and the Repository
   recorded the terminal receipt in the transaction releasing its slot.
@@ -2019,13 +2031,23 @@ checks the listing and fetch roots, including an explicit prefix and a
 symbolic HEAD pointing into the reserved tree.
 
 Manual dispatch observes the repository and global GC barriers before
-opening the Git view. The temporary claim retains that view through planning
-and admission. Under the selected and default ref leases followed by the
-policy lease, Crab checks the current placement, ownership epoch, writer,
-default branch and both tips. A concurrent replay can still recover its
-committed receipt. The tracked admission task drains the leases even if
-the HTTP client disconnects. The claim ends after the decision. A run
-has no durable checkout root yet.
+opening the Git view. A temporary read claim retains that view during
+planning. Under the plan lease, sorted branch and destination leases,
+GC writers and policy lease, the server rechecks placement, ownership,
+write access, default branch and both tips. The Repository freezes the
+intent and charges quota before publication. This cannot displace a
+group or send a start.
+
+The [server publisher](../../../crates/crab-server/src/git/receive/publish.rs)
+creates `refs/crab/actions/events/<submission>/{source,definition}` in
+one Capsule transaction. Both point to the selected commit because manual
+dispatch reads the workflow and its local calls there. The default branch
+only establishes eligibility. The server verifies both creates against
+the plan receipt and records its transaction ID with the run. A retry
+can finish confirmation without resolving a moved branch. A tracked task
+drains leases even if the client disconnects. An uncertain capture stays
+charged pending recovery. There is no automatic reconciliation or expiry
+yet. The Git refs survive cancellation and terminal delivery.
 
 A [storage fixture](../../../crates/crab-server/src/git/receive/tests/faults.rs)
 publishes independent orphan histories for source and definition in one
@@ -2033,11 +2055,11 @@ Capsule transaction with no user branch. It checks the exact ref edits
 in the plan receipt, forces a logical checkpoint, previews GC beyond
 the grace period and reads both files through the storage handle.
 Current and cached server readers must reject both hidden names and SHAs.
-This covers Git only. Production publication, Xet and LFS data, physical
-repack, destructive GC and release after the last reference remain open.
+This covers Git only. Xet and LFS data, physical repack, destructive GC
+and release after the last reference remain open.
 
-- Implement source/definition retention roots through existing publication APIs.
-  Close capture/GC races with the receipt-bound ref transaction. Cover hosted
+- Extend capture to automatic events and reconcile pending publications.
+  Account for each remaining reference before expiry. Cover hosted
   Git/browser/S3/SDK namespace paths and document direct-storage exclusions.
 - Add attempt-scoped read-only checkout and private host output authority. Keep existing tokens
   unchanged; revoke on cancellation, ownership/policy change and expiry.
