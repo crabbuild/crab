@@ -15,6 +15,53 @@ Manual discovery reads the catalog directly. The request-count test in
 `src/server/security_audit_tests.rs` covers the overlapping refresh.
 The savings below include the isolated build changes as well.
 
+## Follow-up with seven repositories
+
+After [the owner and audit changes](https://github.com/crabbuild/crab/pull/929),
+the three test nodes projected **USD 9.53 per month** after five minutes
+of warmup. The first hour including warmup projected to **USD 10.004**.
+The margin depends on restart history, repository workload and ownership
+distribution. The estimates cover requests to one bucket.
+
+Each row covers 60 idle minutes with three healthy targets, no load balancer
+requests, no S3 5xx responses and one scheduled integrity scan. All times
+are UTC. Start is inclusive and end is exclusive. The first three rows
+are December 14, 2026. The last three share data from December 15.
+
+| Build and window | GET | HEAD | LIST | PUT | POST | DELETE | All | 4xx | 730 h USD |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Owner probes 19:38–20:38 | 6,231 | 186 | 1,712 | 584 | 0 | 138 | 8,851 | 1,835 | 10.25 |
+| Owner queues 21:38–22:38 | 5,635 | 162 | 1,611 | 463 | 0 | 129 | 8,000 | 1,689 | 9.26 |
+| Audit listing 22:54–23:55 | 7,194 | 96 | 2,217 | 567 | 2 | 131 | 10,207 | 1,722 | 12.30 |
+| Cleanup 00:00–01:00 | 6,207 | 77 | 1,768 | 470 | 0 | 112 | 8,634 | 1,796 | 10.004 |
+| Cleanup 00:05–01:05 | 5,892 | 78 | 1,675 | 457 | 0 | 126 | 8,228 | 1,731 | 9.53 |
+| Cleanup 00:20–01:21 | 5,740 | 85 | 1,601 | 465 | 0 | 125 | 8,016 | 1,686 | 9.24 |
+
+The [intervals](idle-s3-trial.csv) exclude traffic at 23:15 and 01:15.
+Sum counts for the selected minutes before applying the rates below.
+The audit listing hour included an 84 MB upload. The final two samples
+downloaded 6.76 and 6.81 GB. LIST alone accounted for USD 6.11/month in
+the 00:05 sample. The 00:05 sample had nine more 4xx responses
+than the audit listing hour. Aggregate metrics cannot tell which keys or error codes caused
+them. The changes did not eliminate repeated misses.
+
+The first build gated Git projection polling on ownership. The second
+also checked ownership before discovering recovery queues. The third
+shared a bounded authentication metadata listing within each audit frame.
+The last build changed only historical cleanup relative to the third.
+Retained bundles used to reset the backoff on every pass. Now only a
+verified deletion candidate resets it. With no reclaimable objects,
+the delay grows to ten minutes. Every retry checks coverage again.
+
+The intermediate simultaneous restart hit catalog unavailability. All
+three nodes restarted five times before recovery. The final rollout used
+a verified recovery copy, waited for old leases to expire, then started
+one node before the remaining pair. All seven repository state digests
+and the audit history matched. No node restarted or reported a failed
+lease attempt after the final rollout. One node used S3 acknowledgements
+for about two seconds. Four historical passes timed out without a verified
+batch and skipped deletion. No failure was injected.
+
 ## Three-AZ EC2 restart
 
 **USD 9.70/month projected for three nodes combined**, down 92.5% from
@@ -140,13 +187,24 @@ after follower disk syncs or S3 publication, whichever completes first.
 Use a disposable Crab checkout with the [UI assets built](../README.md)
 and a clean sibling directory containing the extracted `cellar-main` 0.2.2
 crate. Verify the crate archive against its checksum in `Cargo.lock`.
-From the checkout root, apply both patches only to these copies.
+The commands below reproduce the latest experimental settings on the
+current source. The measured builds used the previous deployment base
+with the five changed files from #929, so these instructions do not
+reconstruct a byte-identical binary. The [discovery patch](cellar-0.2.2-discovery.patch)
+adds the historical backoff change and extends the empty retirement queue
+rescan from 30 to 120 seconds. A remote abandoned request can wait that
+long for discovery. Local wakeups and nonempty queue scans are unchanged.
+Omit the discovery patch for the earlier restart experiment.
 
 ```sh
 set -eu
 docs="$PWD/crates/crab-server/docs"
 git apply --check "$docs/idle-s3-trial.patch"
-(cd ../cellar-main-0.2.2 && git apply "$docs/cellar-0.2.2-restart.patch")
+(
+  cd ../cellar-main-0.2.2
+  git apply "$docs/cellar-0.2.2-restart.patch"
+  git apply "$docs/cellar-0.2.2-discovery.patch"
+)
 git apply "$docs/idle-s3-trial.patch"
 printf '\n[patch.crates-io.cellar-main]\npath = "../cellar-main-0.2.2"\n' >> Cargo.toml
 # Keep all unrelated dependency selections pinned, including platform crates.
@@ -271,7 +329,7 @@ and rarer recovery or compaction activity.
 ## Experimental schedule
 
 [The test-only patch](idle-s3-trial.patch) records the changes relative to
-the working tree with catalog sharing. Apply it only in a disposable
+the current server source. Apply it only in a disposable
 qualification checkout. It changes process-wide worker timings, has no
 runtime switch and is unsuitable for production.
 

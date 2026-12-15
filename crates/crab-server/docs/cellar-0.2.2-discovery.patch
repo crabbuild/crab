@@ -1,0 +1,45 @@
+--- a/runtime/cells/retirement.rs
++++ b/runtime/cells/retirement.rs
+@@ -125,7 +125,7 @@
+ /// fleet that rescanned each second paid for a listing per node per second.
+ /// A local request wakes the scan at once; only another node's request that
+ /// its writer could not finish waits up to this long.
+-const PENDING_IDLE_RESCAN_MS: u64 = 30_000;
++const PENDING_IDLE_RESCAN_MS: u64 = 120_000;
+ /// The audit rescans every retirement record at this period while any exist.
+ const AUDIT_RESCAN_MS: u64 = 30_000;
+ /// The longest wait between audits that keep finding no record at all. A
+--- a/durability/log/mod.rs
++++ b/durability/log/mod.rs
+@@ -352,10 +352,9 @@
+ /// lost yet landed later, which is an uncredited duplicate.
+ const BUNDLE_GC_IDLE_RELIST_MS: u64 = 10 * 60 * 1000;
+
+-/// The longest wait between historical-generation GC cycles that found no
+-/// bundle or recovery checkpoint of another generation. New ones appear only
+-/// when a peer's recovery of an older generation finishes late, and they are
+-/// covered garbage, so the wait delays reclaiming space, never data.
++/// The longest wait after an entire historical sweep found nothing
++/// provably reclaimable. Missing coverage delays cleanup only. Every
++/// subsequent attempt still proves coverage from storage before deletion.
+ const OTHER_GENERATION_GC_IDLE_MS: u64 = 10 * 60 * 1000;
+
+ /// A paged sweep that waits longer after cycles that found nothing to do.
+@@ -7008,7 +7007,6 @@
+                     if !bundle && !tail.starts_with("recovered/") {
+                         continue;
+                     }
+-                    self.other_generation_gc_idle.lock().unwrap().found = true;
+                     let Ok(Some((bytes, _))) = self.bucket.get(&key).await else {
+                         continue;
+                     };
+@@ -7047,6 +7045,9 @@
+                         }
+                     }
+                     if safe {
++                        // A retained historical row is not progress. Reset the
++                        // delay for a verified batch, including failed deletes.
++                        self.other_generation_gc_idle.lock().unwrap().found = true;
+                         deletable.push(key);
+                     }
+                 }
