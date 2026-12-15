@@ -96,8 +96,8 @@ crab env  # confirm everything looks right
 
 ## Related Commands
 
-- [`crab doctor`](crab-doctor.md) — comprehensive health check with pass/fail results.
-- [`crab version`](crab-version.md) — print just the version string.
+- [`crab doctor`](doctor.md) — comprehensive health check with pass/fail results.
+- [`crab version`](version.md) — print just the version string.
 
 ## JSON Output
 

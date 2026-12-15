@@ -1,24 +1,11 @@
-# Crab Continuity: Managed Git Storage With an Object-Store Commit Log
+# Continuity design proposal
 
-**A proposed managed Git service for Crab, informed by Cursor's published
-Continuity architecture in [Git at any scale](https://cursor.com/blog/git-at-any-scale)
-(Vicent Martí, Aug 2026). It complements Crab's serverless object-store remote;
-it does not replace it.**
-
------
-
-## Document Metadata
-
-| Field        | Value                                                                    |
-|--------------|--------------------------------------------------------------------------|
-| Project      | crab                                                                     |
-| Scope        | Optional managed Git fleet: object-store commit log, NVMe warm caches, CAS-linearized pushes, hint-assisted replication, preferred-writer compaction |
-| Status       | Proposed; architecture re-audited, prerequisite spikes and live proof pending |
-| Companion to | `push.md`, `technical-design.md`, `../architecture/storage-layer.md`, `../architecture/coordination-consistency.md` |
-| Inspiration  | https://cursor.com/blog/git-at-any-scale                                 |
-| Version      | 1.2                                                                      |
-
------
+This proposal explores a managed Git fleet with an object-store commit log,
+local NVMe caches, and replication. It draws on Cursor's
+[Git at any scale](https://cursor.com/blog/git-at-any-scale).
+For deployed components and operational guidance, see
+[Crab Server architecture](../../../crates/crab-server/docs/architecture.md)
+and [deployment](../../../crates/crab-server/deploy/README.md).
 
 ## Table of Contents
 
@@ -121,7 +108,7 @@ Concretely:
    Git's DAG walk on the network hop-by-hop. The prior-art postmortems in
    [Section 3](#3-background-why-git-hosting-resists-distribution) close these doors.
 4. A relational database for refs or anything else (the Azure DevOps trade-off;
-   see [Section 3.4](#34-prior-art-azure-devops-packfiles-in-blobs-refs-in-a-rdbms)).
+   see [Section 3.4](#34-prior-art-azure-devops--packfiles-in-blobs-refs-in-a-rdbms)).
 5. Cross-provider transactionality. The WAL lives in one bucket per
    deployment; multi-bucket replication is out of scope.
 6. Transparent migration of existing Crab repositories. Continuity is a

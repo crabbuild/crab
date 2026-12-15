@@ -254,7 +254,7 @@ by default and reports the estimated penalty.
 When `crab gc` encounters an object within its minimum retention window, it
 emits `GcEarlyDeleteBlocked [CRAB-E0220]` with the estimated penalty. Use
 `--force-early-delete --yes-really` to proceed (see
-[`crab gc`](crab-gc.md)).
+[`crab gc`](gc.md)).
 
 ### Transition timestamp resolution
 
@@ -503,8 +503,8 @@ and error handling.
 
 ## Related Commands
 
-- [`crab hydrate`](crab-hydrate.md) — materialize pointer files; triggers restore for archived xorbs.
-- [`crab gc`](crab-gc.md) — garbage collect; class-aware early-delete protection.
-- [`crab doctor --cost`](crab-cost.md) — cost analysis and recommendations.
+- [`crab hydrate`](hydrate.md) — materialize pointer files; triggers restore for archived xorbs.
+- [`crab gc`](gc.md) — garbage collect; class-aware early-delete protection.
+- [`crab doctor --cost`](cost.md) — cost analysis and recommendations.
 - [`crab optimize xorbs`](optimize-xorbs.md) — rewrite xorbs to a target size profile.
-- [`crab config`](crab-config.md) — read/write `[tier]` settings.
+- [`crab config`](config.md) — read/write `[tier]` settings.

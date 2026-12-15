@@ -54,8 +54,8 @@ number. The code is case-insensitive when looking up.
 
 ## Related Commands
 
-- [`crab doctor`](crab-doctor.md) — diagnose common setup issues.
-- [`crab logs last`](crab-logs.md) — view the most recent log for details.
+- [`crab doctor`](doctor.md) — diagnose common setup issues.
+- [`crab logs last`](logs.md) — view the most recent log for details.
 
 ## JSON Output
 

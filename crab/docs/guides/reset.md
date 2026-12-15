@@ -86,6 +86,6 @@ This scans the staging area and removes data for files no longer in the index.
 
 ## Related Commands
 
-- [`crab add`](crab-add.md) — stage files for crab.
-- [`crab staging clean`](crab-staging.md) — purge stale staging data.
-- [`crab status`](crab-status.md) — see hydration state of tracked files.
+- [`crab add`](add.md) — stage files for crab.
+- [`crab staging clean`](staging.md) — purge stale staging data.
+- [`crab status`](status.md) — see hydration state of tracked files.

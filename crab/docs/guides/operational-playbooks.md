@@ -16,7 +16,7 @@ running without lifecycle rules.
 
 **Prerequisites:**
 - A provider qualification row with conditional lifecycle-write support (see
-  [IAM requirements](crab-tier.md#iam-requirements))
+  [IAM requirements](tier.md#iam-requirements))
 - Backup of any existing lifecycle rules (IaC or manual export)
 
 **Steps:**

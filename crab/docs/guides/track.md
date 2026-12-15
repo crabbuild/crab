@@ -119,10 +119,10 @@ git commit -m "Track *.safetensors with crab"
 
 ## Related Commands
 
-- [`crab add`](crab-add.md) — stage tracked files for crab.
-- [`crab migrate import`](crab-migrate.md) — convert existing files in history to crab pointers.
-- [`crab ls-files`](crab-ls-files.md) — list files tracked by crab.
-- [`crab status`](crab-status.md) — see hydration state of tracked files.
+- [`crab add`](add.md) — stage tracked files for crab.
+- [`crab migrate import`](migrate.md) — convert existing files in history to crab pointers.
+- [`crab ls-files`](ls-files.md) — list files tracked by crab.
+- [`crab status`](status.md) — see hydration state of tracked files.
 
 ## JSON Output
 

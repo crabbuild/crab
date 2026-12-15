@@ -215,7 +215,7 @@ crab worktree list --json --with-crab-state
 
 ## Related Commands
 
-- [`crab hydrate`](crab-hydrate.md) - materialize Crab pointer files
-- [`crab dehydrate`](crab-dehydrate.md) - replace hydrated files with pointers
-- [`crab status`](crab-status.md) - inspect current worktree hydration state
-- [`crab clone`](crab-clone.md) - clone with Crab filter setup and hydration defaults
+- [`crab hydrate`](hydrate.md) - materialize Crab pointer files
+- [`crab dehydrate`](dehydrate.md) - replace hydrated files with pointers
+- [`crab status`](status.md) - inspect current worktree hydration state
+- [`crab clone`](clone.md) - clone with Crab filter setup and hydration defaults

@@ -106,9 +106,9 @@ Dehydrated 3 files, freed 2.3 GB in 0.4s
 
 ## Related Commands
 
-- [`crab hydrate`](crab-hydrate.md) — materialize pointer files into full content.
-- [`crab status`](crab-status.md) — see which files are hydrated vs. pointers.
-- [`crab du`](crab-du.md) — see disk usage breakdown.
+- [`crab hydrate`](hydrate.md) — materialize pointer files into full content.
+- [`crab status`](status.md) — see which files are hydrated vs. pointers.
+- [`crab du`](du.md) — see disk usage breakdown.
 
 ## JSON Output
 

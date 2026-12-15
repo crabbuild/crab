@@ -120,9 +120,9 @@ A large staging area may indicate that staged data hasn't been pushed yet. Run
 
 ## Related Commands
 
-- [`crab env`](crab-env.md) — print diagnostic environment information.
-- [`crab install`](crab-install.md) — install the git drivers.
-- [`crab init`](crab-init.md) — initialize a crab repository.
+- [`crab env`](env.md) — print diagnostic environment information.
+- [`crab install`](install.md) — install the git drivers.
+- [`crab init`](init.md) — initialize a crab repository.
 
 ## JSON Output
 

@@ -39,7 +39,7 @@ server, this is the layer.
     - [Orphan entries](#orphan-entries)
     - [Merge conflicts](#merge-conflicts)
   - [Command reference](#command-reference)
-    - [`crab run`](#crab-run)
+    - [`crab run` / `crab repro`](#crab-run--crab-repro)
       - [Synopsis](#synopsis)
       - [Key options](#key-options)
       - [Examples](#examples)
@@ -2014,10 +2014,10 @@ It was a cache hit. Either:
 
 ## Related commands
 
-- [`crab add`](crab-add.md) — stage files before a run produces them.
-- [`crab hydrate`](crab-hydrate.md) — materialize dep pointers before a stage runs.
-- [`crab status`](crab-status.md) — working-tree state; pair with `--workflow` for stage state.
-- [`crab gc`](crab-gc.md) — collect unreferenced xorbs, including stale stage entries.
-- [`crab push`](crab-import.md) — replicates workflow refs created in the current push cycle.
+- [`crab add`](add.md) — stage files before a run produces them.
+- [`crab hydrate`](hydrate.md) — materialize dep pointers before a stage runs.
+- [`crab status`](status.md) — working-tree state; pair with `--workflow` for stage state.
+- [`crab gc`](gc.md) — collect unreferenced xorbs, including stale stage entries.
+- [`crab push`](import.md) — replicates workflow refs created in the current push cycle.
 - [Structured Output](structured-output.md) — envelope contract for `--json` / `--jsonl`.
-- [Errors](crab-errors.md) — exit codes and error code lookup.
+- [Errors](errors.md) — exit codes and error code lookup.

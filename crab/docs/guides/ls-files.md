@@ -118,9 +118,9 @@ crab ls-files --debug
 
 ## Related Commands
 
-- [`crab status`](crab-status.md) — hydration state summary.
-- [`crab track`](crab-track.md) — manage tracked patterns.
-- [`crab hydrate`](crab-hydrate.md) — materialize pointer files.
+- [`crab status`](status.md) — hydration state summary.
+- [`crab track`](track.md) — manage tracked patterns.
+- [`crab hydrate`](hydrate.md) — materialize pointer files.
 
 ## JSON Output
 

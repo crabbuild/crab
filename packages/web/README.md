@@ -355,9 +355,9 @@ Add its slug to `components/docs/docs-sidebar-icons.tsx`. The loader attaches ic
 
 ## Related resources
 
-- [Crab repository overview](../README.md)
+- [Crab repository overview](../../README.md)
 - [Crab Server documentation](https://crab.build/docs/server)
 - [Crab CLI documentation](https://crab.build/docs/cli/getting-started)
 - [Crab website](https://crab.build)
 - [Crab GitHub repository](https://github.com/crabbuild/crab)
-- [Apache-2.0 license](../LICENSE)
+- [Apache-2.0 license](../../LICENSE)

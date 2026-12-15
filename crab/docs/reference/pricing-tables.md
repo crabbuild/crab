@@ -19,7 +19,7 @@ Current version: **2026-03-01**
 Contract rates or custom pricing can be supplied via
 `cost.pricing_file` in `.crab/local.toml`. Override fields replace
 embedded values; missing fields inherit. See
-[crab-cost.md](../guides/crab-cost.md) for details.
+[crab-cost.md](../guides/cost.md) for details.
 
 ## AWS S3 — us-east-1
 

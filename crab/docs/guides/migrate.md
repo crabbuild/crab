@@ -181,6 +181,6 @@ crab migrate export --include '*.bin' --dry-run
 
 ## Related Commands
 
-- [`crab track`](crab-track.md) — track new files (without rewriting history).
-- [`crab add`](crab-add.md) — stage files for crab.
-- [`crab lfs migrate`](crab-lfs.md) — LFS-compatible migration.
+- [`crab track`](track.md) — track new files (without rewriting history).
+- [`crab add`](add.md) — stage files for crab.
+- [`crab lfs migrate`](lfs.md) — LFS-compatible migration.

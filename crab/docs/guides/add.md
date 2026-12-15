@@ -152,10 +152,10 @@ modified.
 
 ## Related Commands
 
-- [`crab track`](crab-track.md) — register file patterns for crab tracking.
-- [`crab reset`](crab-reset.md) — unstage files and clean staging data.
-- [`crab status`](crab-status.md) — see hydration state of tracked files.
-- [`crab staging stats`](crab-staging.md) — inspect the staging area.
+- [`crab track`](track.md) — register file patterns for crab tracking.
+- [`crab reset`](reset.md) — unstage files and clean staging data.
+- [`crab status`](status.md) — see hydration state of tracked files.
+- [`crab staging stats`](staging.md) — inspect the staging area.
 
 ## JSON Output
 

@@ -90,6 +90,6 @@ crab install --skip-smudge
 
 ## Related Commands
 
-- [`crab install`](crab-install.md) — register the filter driver.
-- [`crab config`](crab-config.md) — configure lazy mode.
-- [`crab add`](crab-add.md) — parallel alternative to git add for large files.
+- [`crab install`](install.md) — register the filter driver.
+- [`crab config`](config.md) — configure lazy mode.
+- [`crab add`](add.md) — parallel alternative to git add for large files.

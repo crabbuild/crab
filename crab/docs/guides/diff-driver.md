@@ -90,6 +90,6 @@ git diff main..feature   # chunk-level comparison across branches
 
 ## Related Commands
 
-- [`crab diff`](crab-diff.md) — standalone chunk-level diff between refs.
-- [`crab track`](crab-track.md) — register patterns with `diff=crab`.
-- [`crab install`](crab-install.md) — register the diff driver in git config.
+- [`crab diff`](diff.md) — standalone chunk-level diff between refs.
+- [`crab track`](track.md) — register patterns with `diff=crab`.
+- [`crab install`](install.md) — register the diff driver in git config.

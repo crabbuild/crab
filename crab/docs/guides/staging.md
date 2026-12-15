@@ -139,7 +139,7 @@ other crab process is running.
 
 ## Related Commands
 
-- [`crab add`](crab-add.md) — stage files (writes to the staging area).
-- [`crab reset`](crab-reset.md) — unstage files and clean staging data.
-- [`crab du`](crab-du.md) — disk usage breakdown including staging.
-- [`crab stat`](crab-stat.md) — staging area statistics (alternative).
+- [`crab add`](add.md) — stage files (writes to the staging area).
+- [`crab reset`](reset.md) — unstage files and clean staging data.
+- [`crab du`](du.md) — disk usage breakdown including staging.
+- [`crab stat`](stat.md) — staging area statistics (alternative).

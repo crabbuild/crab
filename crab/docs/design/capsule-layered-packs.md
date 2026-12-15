@@ -1308,9 +1308,7 @@ The same rebuilt binary was replayed from an isolated, read-only
 Kubernetes-derived fixture with 20 first-parent commits. The run used local
 RustFS, seeded the remote, created an incremental clone, fetched and repacked
 at pushes 10 and 20, created a final clone, checked the final tip, and ran
-native full fsck. The report is
-`/Users/haipingfu/Workspace/CrabBuild/layered-fixture-e2e-20260920-2/artifacts/report.json`
-and records `status=passed` with the binary SHA-256 above.
+native full fsck. The replay passed with the binary identified by the SHA-256 above.
 
 | Stage | Time | Origin operations |
 | --- | ---: | ---: |

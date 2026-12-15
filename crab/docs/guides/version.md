@@ -38,8 +38,8 @@ crab env
 
 ## Related Commands
 
-- [`crab env`](crab-env.md) — full diagnostic environment information.
-- [`crab doctor`](crab-doctor.md) — comprehensive health check.
+- [`crab env`](env.md) — full diagnostic environment information.
+- [`crab doctor`](doctor.md) — comprehensive health check.
 
 ## JSON Output
 

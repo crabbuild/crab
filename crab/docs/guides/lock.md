@@ -165,8 +165,8 @@ File paths are normalized before locking:
 
 ## Related Commands
 
-- [`crab lfs lock`](crab-lfs.md) — LFS-compatible file locking.
-- [`crab fsck`](crab-fsck.md) — detect expired push locks.
+- [`crab lfs lock`](lfs.md) — LFS-compatible file locking.
+- [`crab fsck`](fsck.md) — detect expired push locks.
 
 ## JSON Output
 

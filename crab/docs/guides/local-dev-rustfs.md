@@ -434,6 +434,6 @@ sudo rm /usr/local/bin/rustfs         # Linux
 ## Related
 
 - [Enterprise Auth](auth/enterprise-auth.md) — production credential patterns
-- [`crab config`](crab-config.md) — endpoint, region, path-style settings
-- [`crab doctor`](crab-doctor.md) — diagnose misconfigured backends
-- [`crab init`](crab-init.md) / [`crab clone`](crab-clone.md) — first-time setup
+- [`crab config`](config.md) — endpoint, region, path-style settings
+- [`crab doctor`](doctor.md) — diagnose misconfigured backends
+- [`crab init`](init.md) / [`crab clone`](clone.md) — first-time setup

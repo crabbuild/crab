@@ -219,9 +219,9 @@ complete authentication. The CLI polls until you're done (5-minute timeout).
 
 ## Related Commands
 
-- [`crab config`](../crab-config.md) — read/write auth configuration
-- [`crab doctor`](../crab-doctor.md) — health check including auth
-- [`crab env`](../crab-env.md) — print environment diagnostics
+- [`crab config`](../config.md) — read/write auth configuration
+- [`crab doctor`](../doctor.md) — health check including auth
+- [`crab env`](../env.md) — print environment diagnostics
 
 ## Credential helper interop
 

@@ -345,9 +345,6 @@ crab version --json
 }
 ```
 
-Version changes are recorded in
-[structured-output-changelog.md](structured-output-changelog.md).
-
 ## Quick Examples
 
 ### Parse a single result

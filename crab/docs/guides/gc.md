@@ -243,10 +243,10 @@ crab gc --force --yes
 
 ## Related Commands
 
-- [`crab prune`](crab-prune.md) — remove unreferenced objects from the local cache.
-- [`crab fsck`](crab-fsck.md) — check repository integrity.
-- [`crab repack`](crab-repack.md) — consolidate remote Git pack files.
-- [`crab du`](crab-du.md) — see storage usage breakdown.
+- [`crab prune`](prune.md) — remove unreferenced objects from the local cache.
+- [`crab fsck`](fsck.md) — check repository integrity.
+- [`crab repack`](repack.md) — consolidate remote Git pack files.
+- [`crab du`](du.md) — see storage usage breakdown.
 
 ## JSON Output
 
