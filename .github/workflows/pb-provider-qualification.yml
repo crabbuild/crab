@@ -339,7 +339,7 @@ jobs:
           CARGO_TARGET_DIR: ${{ runner.temp }}/provider-cdn-features
         run: |
           set -euo pipefail
-          for package in crab crab-sdk crab-desktop-agent crab-server crab-s3-gateway; do
+          for package in crab-cli crab-sdk crab-desktop-agent crab-server crab-s3-gateway; do
             feature_args=()
             case "$package" in
               crab-sdk) feature_args=(--features service) ;;
