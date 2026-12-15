@@ -1,8 +1,11 @@
-# Crab Architecture Documentation
+# Crab architecture
 
-Detailed architecture and design documents for the crab codebase. These
-documents explain how the system works internally, the design decisions behind
-each subsystem, and how the components fit together.
+Start with [Crab Server](../../../crates/crab-server/docs/architecture.md)
+for managed repositories and [Crab CLI](system-overview.md) for direct object
+storage. The [workspace manifest](../../../Cargo.toml) lists the Rust packages.
+The [crate map](../../../crates/AGENTS.md#code-map) describes which crate owns
+each operation and the [architecture checks](../../scripts/check-architecture-gates.py)
+enforce dependency boundaries.
 
 ## Documents
 
@@ -14,13 +17,11 @@ each subsystem, and how the components fit together.
 | [Crab CLI](system-overview.md) | Direct object storage, Git remote helper, and filter driver |
 | [Native Cellar runtime](../../../crates/crab-server/CELLAR.md) | Repository Cells, native storage and peer boundaries, lifecycle, and outstanding release gates |
 | [Server/UI enterprise contract](enterprise-server-ui.md) | Shared wire models, existing enterprise infrastructure, authority boundaries, coverage gaps, and delivery gates |
-| [Multi-Crate Transition Plan](multi-crate-transition.md) | Phased crate split plan, target workspace DAG, hardening gates |
-| [Rust SDK Design and Delivery Plan](crab-sdk.md) | Public remote/local API, publication recovery, Git compatibility, executable phases and acceptance criteria |
+| [Rust SDK architecture](crab-sdk.md) | Public remote/local API, publication recovery, Git compatibility, executable phases and acceptance criteria |
 | [Crab SDK API](crab-sdk-api.md) | Unified repository facade, remote/local interfaces, task namespaces, feature boundaries, and qualification gates |
-| [Crab Packages Technical Design and Implementation Plan](crab-package-registry.md) | OCI and package ecosystem parity, registry authority, object storage, access, and release gates |
-| [S3 Gateway Design and Delivery Plan](crab-s3-gateway.md) | Logical crabfs URIs, S3 protocol, durable multipart design, phased implementation and acceptance gates |
+| [Package registry design](crab-package-registry.md) | OCI and package ecosystem parity, registry authority, object storage, access, and release gates |
+| [S3 gateway design](crab-s3-gateway.md) | Logical crabfs URIs, S3 protocol, durable multipart design, phased implementation and acceptance gates |
 | [Iceberg Tables on Crab Repositories](iceberg-tables.md) | Iceberg REST catalog with Git-ref commits and rename-stable table storage: preview status, design, cleanup, and delivery milestones |
-| [HTTP Server Enhancement Delivery Plan](http-server-enhancement-plan.md) | Ordered capsule read/index and native receive improvements, regression proof, resource limits and Next.js/RustFS acceptance gates |
 | [Storage Layer](storage-layer.md) | Object store abstraction, S3 layout, xorb format, retry/multipart |
 | [Engine: Chunking & Dedup](engine-chunking-dedup.md) | CDC algorithm, dedup tiers, xorb packing, staging area |
 | [Metadata Subsystem](metadata-subsystem.md) | Shards, file-index, chunk-index, bloom filters, pack metadata |

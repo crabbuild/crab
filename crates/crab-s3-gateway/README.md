@@ -537,8 +537,8 @@ reads, writes and shared bucket-global reads use the native store. Gateway
 ranges and ETags come from the pinned repository object and its attributes.
 Container builds include `provider-cdn` and enable only qualified scopes.
 The `GIT_SHA` build argument records the source revision for qualification.
-Live deployment qualification is tracked in
-[Plan 021](../../plans/021-provider-cdn-support.md).
+Follow the [CDN release guide](../../crab/docs/guides/provider-qualification.md#cdn-release-evidence)
+to verify a deployment against a live provider.
 
 ### Background maintenance
 

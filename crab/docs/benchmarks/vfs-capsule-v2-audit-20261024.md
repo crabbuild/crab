@@ -6,17 +6,11 @@ refresh fails, native FUSE loses an open descriptor after rename, and focused
 probes expose cache integrity and local repository state failures.
 
 Audited `origin/crab-v2` at `33f8e6c360d922b3ab1e2c0e5115a2d200eccd97`.
-Fetched `origin/main` separately: `cc2e4e25f46eeaee3cfd30025d257397c17a6049`.
-The working checkout was clean before investigation. Production sources were
-restored after diagnostic probes; the accompanying patch preserves the probes.
-No fixes, dependency changes, commits, or branch pushes are included.
 
 ## Executed evidence
 
 [Exact-commit NFS workflow](https://github.com/crabbuild/crab/actions/runs/40108750432).
 This was dispatched on `crab-v2`; its recorded SHA matches the audited commit.
-[Status snapshot](vfs-capsule-v2-audit-20261024/ci-results.json) records the
-observation time and outstanding jobs.
 
 | Check | Result | Meaning |
 | --- | --- | --- |
@@ -43,11 +37,6 @@ Their object-store origin is in memory, and their pointer includes a shard
 hint. They **do not** establish Capsule catalog lookup or hosted-provider
 performance. The separate CI RustFS test exercises the real Capsule product
 path and fails.
-
-Evidence: [focused probe output](vfs-capsule-v2-audit-20261024/probes-macos.txt),
-[native backend output](vfs-capsule-v2-audit-20261024/native-linux.txt),
-[Capsule refresh output](vfs-capsule-v2-audit-20261024/capsule-refresh.txt),
-[reproduction patch](vfs-capsule-v2-audit-20261024/probes.patch).
 
 ## Findings
 
@@ -271,7 +260,6 @@ The CI native sequential benchmark reads a 4 MiB ordinary Git blob twice with
 These are different client-cache conditions, not a matched OS comparison.
 Neither benchmark reads a Crab pointer (`base_pointer_reads = 0`). They do not
 qualify Capsule/Xet performance, large models, contention or tail latency.
-[Retained measurement extract](vfs-capsule-v2-audit-20261024/measurements.json).
 
 Before its refresh failure, the real RustFS case completed the seed push,
 mounted in a 751 ms readiness phase, and verified the 32 MiB seed pointer's

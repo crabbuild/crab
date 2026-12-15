@@ -622,7 +622,7 @@ as a separate lifecycle gap rather than assuming receipts are removed with
 their bodies.
 
 Sources: [LFS objects](../../../crates/crab-lfs/src/object_store/mod.rs) and
-[LFS lifecycle](../../src/lfs/lifecycle.rs).
+[LFS lifecycle](../../../crates/crab-cli/src/lfs/lifecycle.rs).
 
 ### 9.2 Workflow stage cache and experiments
 
@@ -746,14 +746,9 @@ Direct manifest publication paths still have their manifest CAS boundary.
 The design must describe both paths. “The manifest is the only publication
 point” is not an accurate description of journal-backed publication.
 
-Active-active receive has an additional authority boundary. Its
-`commit_active_active_manifest` commits refs through the configured
-coordinator, then calls `materialize_active_active_manifest_projection` to
-write the regional `R/manifest`. That projection is not the coordinator's
-write authority. This document inventories the object-store keys; it does not
-specify the coordinator's separate persistence layout. See
-[receive finalization](../../../crates/crab-auth-server/src/receive/finalize.rs)
-and [manifest projection](../../../crates/crab-metadata/src/manifest_store.rs).
+This inventory covers object-store keys. For active-active replication,
+see the [failover policy](replica-active-active-failover.md)
+and [receive implementation](../../../crates/crab-auth-server/src/receive/mod.rs).
 
 Sources: [snapshot and compaction](../../../crates/crab-metadata/src/manifest_store.rs)
 and [transaction commit/cleanup](../../../crates/crab-metadata/src/ref_journal.rs).
@@ -1036,8 +1031,8 @@ as part of this documentation-only change.
 | Push and snapshot reads | Manifest store → ref journal → immutable metadata/storage CAS | [manifest tests](../../../crates/crab-metadata/src/manifest_store.rs), [atomic journal tests](../../../crates/crab-metadata/src/ref_journal.rs) |
 | Git helper and wire fetch | Shared generated-pack implementation → storage and Git pack verification | [remote repository integration tests](../../../crates/crab-remote-git/tests/remote_repository.rs) cover reuse, corruption, coalescing, and request/scope identity |
 | Catalog publication/read | Locator writer/reader → SlateDB checkpoint and immutable visibility | [writer tests](../../../crates/crab-metadata/src/git_object_locator/writer.rs), [visibility tests](../../../crates/crab-metadata/src/git_visibility/mod.rs) |
-| Metadata generation coverage | CLI metadb and receive → receipt/segmented formats | [CLI metadata integration](../../src/cmd/metadb.rs), [receive owner](../../../crates/crab-auth-server/src/receive/mod.rs), [segmented tests](../../../crates/crab-metadata/src/segmented_store.rs) |
-| Repo and shared-scope maintenance | GC root visitors → journals/marks → conditional deletion | [GC tests](../../src/cmd/gc/mod.rs), [journal tests](../../src/cmd/gc/journal.rs), [registry tests](../../../crates/crab-metadata/src/ref_registry.rs) |
+| Metadata generation coverage | CLI metadb and receive → receipt/segmented formats | [CLI metadata integration](../../../crates/crab-cli/src/cmd/metadb.rs), [receive owner](../../../crates/crab-auth-server/src/receive/mod.rs), [segmented tests](../../../crates/crab-metadata/src/segmented_store.rs) |
+| Repo and shared-scope maintenance | GC root visitors → journals/marks → conditional deletion | [GC tests](../../../crates/crab-cli/src/cmd/gc/mod.rs), [journal tests](../../../crates/crab-cli/src/cmd/gc/journal.rs), [registry tests](../../../crates/crab-metadata/src/ref_registry.rs) |
 | Coordination | Ref/internal leases, admission, fence → storage versions/backend time | [push-lock tests](../../../crates/crab-coordination/src/push_lock.rs), [fence tests](../../../crates/crab-coordination/src/gc_fence/mod.rs) |
 | Feature publication | Workflow, artifact, LFS, receive/view owners → authorized stores | [artifact tests](../../../crates/crab-workflow/src/artifact.rs), [cache tests](../../../crates/crab-workflow/src/cache.rs), [LFS tests](../../../crates/crab-lfs/src/object_store/mod.rs), [session tests](../../../crates/crab-auth-server/src/receive/session.rs) |
 
@@ -1059,7 +1054,6 @@ repository's external per-checkout target-directory policy.
 | [Architecture layout reference](../architecture/object-storage-layout.md) | Add descriptor, journal, generated-pack, admission/fence, service, and feature inventory; correct authority and lock payload descriptions |
 | [Push design](push.md) | Distinguish journal commit-marker publication from manifest compaction CAS |
 | [Metadata crate README](../../../crates/crab-metadata/README.md) | Reconcile stated manifest/layout versions with current serializers |
-| [Layout descriptor implementation plan](../../../plans/002-layout-descriptor-and-dispatch.md) | Treat historical alternatives as proposals; do not imply physical partitioned database roots exist |
 | [GC CLI documentation](../../../packages/web/content/docs/cli/reference/crab-gc.mdx) | Keep candidate scopes, defaults, preview behavior, and owner boundaries synchronized |
 | [Recovery CLI documentation](../../../packages/web/content/docs/cli/reference/crab-recover.mdx) | Keep explicit history retention/pruning and recovery dependencies synchronized |
 

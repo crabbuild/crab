@@ -1,113 +1,78 @@
 ---
 title: "Fetching Updates"
-description: "How Crab downloads remote objects and pre-warms the local cache for faster hydration."
+description: "Verify selected Crab files and warm the local cache without changing the working tree."
 meta:
   contentType: How-to
-  goal: "Use Fetching Updates in an existing Crab repository and verify the result."
-  audience: "Crab users completing this task in an existing repository."
+  goal: "Preview a fetch, cache model weights, and materialize them when needed."
+  audience: "Developers preparing large files for a checkout or training job."
 ---
 
 # Fetching Updates
 
-Fetching verifies selected Crab files into a discard sink and retains decoded
-xorb ranges and metadata without changing the worktree. Those ranges warm
-explicit hydrate, filter smudge, mount, and worktree-prefetch reads. Fetch followed by
-offline explicit `crab hydrate` is not yet a supported guarantee.
+Use `crab fetch` to download and verify the data behind Crab pointers while
+leaving your working files alone. For example, you can cache model weights on
+a fast connection and wait until a training job needs them to write the files
+to disk.
 
-## Why Fetch Separately?
+## Fetch selected files
 
-Hydration downloads chunks on demand — when you ask for a specific file, Crab fetches its chunks from cloud storage. This works well for small numbers of files, but for large batches it means hydration speed is limited by download latency.
-
-Fetching decouples the download from the reconstruction:
-
-- **Pre-warm checkout or mount reads** — Download selected ranges on a fast connection before those compatible paths need them.
-- **Avoid worktree changes** — Verify remote content without replacing pointer files.
-- **CI optimization** — Fetch objects once at the start of a pipeline, then hydrate selectively in each job.
-- **Warm dedup metadata** — Synchronize the persistent local chunk index after fetch unless disabled.
-
-## How It Works
-
-When you fetch, Crab:
-
-1. Resolves Crab pointer blobs from HEAD/index, or local refs with `--all`.
-2. Applies include/exclude patterns to repository paths.
-3. Selects the configured primary or replica.
-4. Reconstructs each selected file through the verified shard/xorb read path,
-   discarding output after hash and size validation.
-5. Warms the persistent local chunk index from the authenticated Capsule shard
-   catalog unless `--no-sync-chunk-index` is set. Missing or corrupt Capsule
-   authority is an error; manifest metadata cannot replace it.
-
-The local cache lives at `~/.cache/crab/` by default; `$CRAB_CACHE_DIR` overrides its root.
-
-## Selective Fetching
-
-You don't have to fetch everything. For large repositories, fetch only what you'll need:
+Run these commands in a configured Crab CLI repository. The first command
+reports the number of matching files and their logical size without contacting
+the remote. The second reads the selected data and checks each file's size and
+hash. The last shows how much space the cache uses.
 
 ```bash
-# Fetch objects for model files only
+crab fetch --dry-run --include '*.safetensors'
 crab fetch --include '*.safetensors'
+crab cache stats
+```
 
-# Fetch everything except training data
+Crab discards the reconstructed output and keeps reusable ranges and metadata.
+The logical size in the preview can exceed the bytes transferred when files
+share data or some ranges are already cached.
+
+To replace matching pointers with the files themselves, run
+[`crab hydrate`](/docs/cli/reference/crab-hydrate).
+
+```bash
+crab hydrate '*.safetensors'
+```
+
+You can also hydrate directly. Fetching first is useful when you want to
+schedule the download separately. Keep network access available for
+authorization, metadata, and any data missing from the cache.
+
+## Choose which revisions to fetch
+
+By default, Crab reads pointers from the index and HEAD. Use `--exclude`
+to skip a directory or `--all` to include all local refs. To include new
+remote branches, update Git's remote-tracking refs first.
+
+```bash
 crab fetch --exclude 'data/train/*'
 
-# Fetch objects for all branches, not only HEAD
+git fetch origin
+crab fetch --all --dry-run
 crab fetch --all
 ```
 
-## Fetch and Later Reads
+| Command | Effect |
+| --- | --- |
+| `git fetch origin` | Downloads Git objects and updates remote-tracking refs. |
+| `git pull` | Fetches and integrates changes into the current branch. This can change working files. |
+| `crab fetch` | Verifies data behind pointers without changing Git refs or working files. |
+| `crab hydrate` | Replaces selected pointers in the working tree with reconstructed files. |
 
-Fetch can warm compatible checkout and mount reads:
+## Manage disk use
+
+Local cache retention is unlimited by default. To set a 10 GiB payload budget
+and preview which entries are eligible for removal, run the following commands.
 
 ```bash
-# Download objects while on fast network
-crab fetch --include 'models/**'
-
-# A later checkout or mount read can reuse decoded ranges
-git checkout feature/model-update
+crab config set cache.max_bytes 10737418240
+crab prune --dry-run
 ```
 
-Explicit `crab hydrate` now uses the same cache policy. Warm payload reads may
-still require metadata or authorization requests; do not infer fully offline
-access from cached ranges alone. Cross-process and provider qualification is tracked in
-[Plan 017](https://github.com/crab-build/crab/blob/main/plans/017-local-cache-read-hardening.md).
-
-## Cache Management
-
-The fetch cache persists across operations and repositories. Over time it can grow large. Manage it with:
-
-- `crab cache stats` — Inspect per-family logical/allocated usage and availability (`--json` supported)
-- `crab prune` — Evict oldest cache objects until cache budgets are satisfied
-- `crab cache clean` — Remove eligible cached payloads while preserving retained and busy data
-
-Configure the cache budget in `.crab/local.toml`:
-
-```toml
-[cache]
-max_bytes = 10737418240
-```
-
-The default is 10 GiB. Unified accounting and maintenance remain Plan 017 work,
-so this setting does not yet prove a total disk ceiling across all families.
-Unknown `[cache]` keys such as `max_size` are rejected.
-
-Local cache data can reconstruct private repository content. Keep it private
-to one operating-system user; use the authenticated remote cache service for
-team reuse.
-
-## Fetch vs. Pull
-
-`crab fetch` is not the same as `git pull`:
-
-| Operation | Moves | Changes working files |
-| --- | --- | --- |
-| `git fetch` | Git commits, trees, and pointer blobs | No |
-| `git pull` | Git objects and the selected branch integration | It can update pointers through checkout or merge |
-| `crab fetch` | Crab shards and xorbs into local cache | No |
-| `crab hydrate` | Reconstructed file bytes into the working tree | Yes |
-
-You typically need both: `git pull` to get the latest pointers, then `crab fetch` + `crab hydrate` to get the actual file content.
-
-## CLI Reference
-
-For complete command syntax, all options, and JSON output format, see the [crab fetch reference](/docs/cli/reference/crab-fetch).
+Review the preview before running `crab prune`. The [local cache guide](/docs/cli/storage/local-cache)
+explains which data Crab retains. See the [fetch reference](/docs/cli/reference/crab-fetch)
+for options, including how to skip warming the local chunk index.

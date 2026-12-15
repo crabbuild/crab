@@ -21,9 +21,8 @@ a cap, prune removes nothing. Set a cap with
 `crab config set cache.max_bytes 10737418240` (10 GiB), or remove it with
 `crab config set cache.max_bytes unlimited`. `crab cache clean` explicitly
 removes eligible payloads in either mode. Object and range
-maintenance still have separate passes, and busy entries are retained. This
-is not yet a qualified hard cap on all bytes below the cache root; full
-accounting and unified lifecycle acceptance remain in Plan 017.
+maintenance still have separate passes, and busy entries are retained. Databases and
+other retained files can put total disk usage above the payload budget.
 
 ## Options
 
@@ -94,10 +93,10 @@ export CRAB_CACHE_DIR=/path/to/cache
 
 ## Related Commands
 
-- [`crab gc`](crab-gc.md) — garbage collect unreachable objects from the remote.
-- [`crab fetch`](crab-fetch.md) — pre-fetch objects into the local cache.
+- [`crab gc`](gc.md) — garbage collect unreachable objects from the remote.
+- [`crab fetch`](fetch.md) — pre-fetch objects into the local cache.
 - [`crab cache clean`](cache.md) — remove eligible local payloads while preserving retained state.
-- [`crab du`](crab-du.md) — see disk usage breakdown.
+- [`crab du`](du.md) — see disk usage breakdown.
 
 ## JSON Output
 

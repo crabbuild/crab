@@ -198,8 +198,8 @@ the parent's principal fingerprint against the installed login before
 obtaining a grant. They run without ambient cloud credential variables or
 the SDK's explicit storage credentials. Delegated commands skip dotenv
 imports. Local tool invocations clear inherited checkout bindings.
-See the
-[provider CDN qualification plan](../../plans/021-provider-cdn-support.md).
+See [CDN release evidence](../../crab/docs/guides/provider-qualification.md#cdn-release-evidence)
+for the required provider and platform checks.
 
 Remote writes use a prepare-then-execute flow. Persist the prepared mutation's
 recovery token before calling `execute`. See the

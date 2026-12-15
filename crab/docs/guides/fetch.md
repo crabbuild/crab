@@ -10,15 +10,10 @@ crab fetch [OPTIONS]
 
 ## Description
 
-`crab fetch` resolves Crab pointer blobs from Git, reconstructs each selected
-file into a discard sink, and retains the verified xet ranges and metadata in
-the canonical local caches. It never materializes the selected files in the
-working tree.
-
-Fetch warms the xet range cache used by filter smudge, mount, and worktree
-prefetch. The explicit remote-backed `crab hydrate` command does not yet attach
-that cache, so fetch-to-offline-explicit-hydrate reuse is not a supported
-contract. `plans/017-local-cache-read-hardening.md` tracks that convergence.
+`crab fetch` reads Git pointers and verifies the size and hash of each
+selected file without writing reconstructed files to the working tree.
+Hydration, checkout, and mount reads can reuse the cached ranges.
+Metadata and authorization checks may still require network access.
 
 ## Options
 
@@ -109,14 +104,14 @@ crab fetch
 
 ## Prerequisites
 
-- The repository must be initialized with `crab init`.
-- AWS credentials must be configured for the remote bucket.
+Run the command in a configured Crab repository. For a live fetch, ensure
+you have read access to the configured remote.
 
 ## Related Commands
 
-- [`crab hydrate`](crab-hydrate.md) — materialize pointer files using cached objects.
-- [`crab prune`](crab-prune.md) — remove unreferenced objects from the local cache.
-- [`crab cache stats`](crab-cache.md) — inspect cache statistics.
+- [`crab hydrate`](hydrate.md) — materialize pointer files using cached objects.
+- [`crab prune`](prune.md) — trim eligible cache entries toward the configured budget.
+- [`crab cache stats`](cache.md) — inspect cache statistics.
 
 ## JSON Output
 
