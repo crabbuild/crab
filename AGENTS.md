@@ -1,30 +1,75 @@
-# Working on Crab
+# AGENTS.md
 
-These rules apply throughout the repository. Read the nearest scoped
-`AGENTS.md` before editing a subtree. Keep `CLAUDE.md` as a sibling symlink
-to `AGENTS.md`. Use repository-relative paths in replies.
+Telegraph style. Root rules apply throughout the repository. Read the nearest scoped `AGENTS.md` before subtree work.
 
-## Where to start
+## Start
 
-Lead project overviews with [Crab Server](crates/crab-server/README.md).
-It hosts Git repositories in object storage and owns sign-in, permissions,
-repository policy, Git publication, HTTP APIs, and the [web UI](packages/ui/README.md).
-Check the [client guides](crates/crab-server/docs/README.md) for supported
-Git, Git LFS, and GitHub CLI workflows. The Hugging Face CLI requires the
-optional Hub listener.
+- [Crab](https://crab.build) hosts Git repositories in object storage. Lead project overviews with Crab Server for managed Git services and enterprise teams. The independent Crab CLI also supports serverless Git remotes that access storage directly.
+- Use only repository-relative references in replies, for example `crates/crab-cli/src/cmd/push.rs:42`.
+- State important assumptions, clarify competing interpretations, and define how to verify the result. Search the repository before assuming functionality is missing.
+- Limit changes to the request. Avoid speculative abstractions. Flag unrelated dead code and leave it in place.
+- Read the nearest README, manifest, tests, and scoped guidance. Read [crates/AGENTS.md](crates/AGENTS.md) before working under `crates/`.
+- When adding an `AGENTS.md`, create a sibling `CLAUDE.md` symlink. Edit only `AGENTS.md`.
 
-The [Crab CLI](crates/crab-cli/README.md) provides a serverless remote through
-`crab` and `git-remote-crab`. It accesses storage directly. Direct access to
-Crab Server is planned. The [release workflows](RELEASING.md) are independent.
+## Investigation and review
 
-- [Desktop](packages/desktop/README.md) contains Electron and its Rust sidecar.
-- [Website](packages/web/README.md) covers crab.build and the published docs.
-- `crab/` contains the Makefile, scripts, deployments, and engineering docs.
+- For fixes and triage, explain current behavior using source, tests, and dependency contracts. Check upstream docs, source, or types for API behavior, defaults, errors, and timing.
+- Read the whole changed function or module, its callers and callees, sibling implementations, tests, and relevant docs. If challenged, investigate the missing path before defending a conclusion.
+- Before a PR verdict, map the change to its entry point, owning module, callers, callees, shared invariants, existing tests, and current behavior on `main`. If evidence is missing, report the gap and withhold the verdict.
+- For a fix on one path, show why sibling paths are unaffected or name the follow-up work. In every review, explicitly ask whether the PR is the best fix.
+- Verify live behavior when feasible. If a dependency is missing, use the relevant setup instructions below, retry once, and report the first actionable error if still blocked.
+
+## Map
+
+```text
+.
+├── crab/              Workspace Makefile, scripts, deployment, and engineering docs
+├── crates/            Rust products, shared contracts, storage, and orchestration
+├── packages/web/      Next.js website and Fumadocs documentation
+├── packages/desktop/  Electron desktop application and Rust sidecar
+├── packages/ui/       React repository application served by crab-server
+├── packages/workflow-results/  Shared Results contracts and models
+├── diagram/           Architecture diagrams and rendered assets
+└── .github/workflows/ CI, release, service, and evidence workflows
+```
+
+The [desktop application](packages/desktop/README.md) uses the Rust sidecar in
+`packages/desktop/agent` for SDK reads and operations through the bundled CLI.
+The Rust SDK is unpublished. See the [SDK README](crates/crab-sdk/README.md)
+for installation and the [SDK design](crab/docs/architecture/crab-sdk.md) for
+delivery gates. There is no Python SDK package.
+
+## Architecture
+
+### crab-server
+
+- Start with the [server README](crates/crab-server/README.md) and [scoped instructions](crates/crab-server/AGENTS.md). The server owns sign-in, authorization, repository policy, catalog, Git publication, HTTP APIs, and the [embedded UI](packages/ui/README.md).
+- Preserve standard Git and Git LFS access and the documented GitHub CLI (`gh`) workflows. Check client coverage in `crates/crab-server/docs/` before making compatibility claims.
+- Hugging Face CLI (`hf`) access requires the optional Hub listener. Direct Crab CLI access to Crab Server is planned.
+- CLI and server releases are independent. See [RELEASING.md](RELEASING.md) and [CELLAR.md](crates/crab-server/CELLAR.md) for publication gates.
+
+### crab-cli (Rust CLI)
+
+- Entry: `crates/crab-cli/src/main.rs` — dual-mode: `git-remote-crab` remote helper + `crab` CLI.
+- Subcommands: `crates/crab-cli/src/cmd/` (add, clone, push, hydrate, dehydrate, gc, fsck, mount, status, doctor, and other CLI commands).
+- Product modules under `crates/crab-cli/src/` cover command policy, chunking/deduplication, storage, metadata, coordination, Git integration, cache, LFS, auth/read/hydration, tiering/replication, import, and xorb optimization. Reusable contracts and mechanics belong in `crates/`.
+- Stack: Rust 2024, tokio, `object_store`, `thiserror`, `tracing`, Blake3.
+
+### packages/web (Next.js)
+
+- Marketing site + Fumadocs documentation. Hosted at crab.build.
+- Stack: Next.js 16 (Turbopack), React 19, Tailwind v4, Fumadocs, and shadcn/ui.
+- Docs: source content lives under `packages/web/content/docs/`; generated Fumadocs output under `packages/web/.source/` is not hand-edited.
+- See the [web README](packages/web/README.md) and adjacent components for conventions. When collections or paths change, run `npx fumadocs-mdx` in `packages/web/` before typechecking and commit the generated files.
 
 ## Crates overview
 
-Read [crates/AGENTS.md](crates/AGENTS.md) for ownership rules. Check the
-[workspace manifest](Cargo.toml) and each crate's manifest for dependencies.
+Use the [workspace manifest](Cargo.toml) and individual manifests to check
+dependency edges. Shared crates own reusable mechanics. Product crates own
+policy and wiring. For example, the CLI and mounts both use `crab-read` for
+reconstruction. Check all consumers before changing public types, feature
+flags, serialized formats, storage layouts, or errors. Test the minimal and
+affected feature sets.
 
 | Area | Start here |
 | --- | --- |
@@ -41,95 +86,91 @@ Read [crates/AGENTS.md](crates/AGENTS.md) for ownership rules. Check the
 
 ## Design principles
 
-- Trace the entry point, callers, implementation, sibling paths, and tests.
-  Check dependency source or documentation before relying on its behavior.
-- Fix the cause in the owning module. Keep product policy at the edges and
-  share mechanics. For example, mount and CLI reads should both use
-  `crab-read` for reconstruction.
-- Prefer one implementation. Check existing behavior before adding a helper,
-  setting, or fallback. Keep unrelated refactors out of the change.
-- Check consumers of APIs, errors, feature flags, storage keys, and serialized
-  formats. Preserve tagged contracts or document an explicit migration.
-  Test minimal and affected feature sets when changing feature boundaries.
-- Bound storage work to the operation. Measure requests, retries, and bytes
-  at typical and large repository sizes. Protect cost-sensitive paths with a
-  request-count test or benchmark.
+- Fix the cause in the owning module. Prefer a bounded refactor that removes duplicate policy, dead branches, and redundant wrappers. Leave unrelated code and formatting alone.
+- Solve observed failures with general product rules. Only hardcode names, IDs, or log phrases when they are part of an explicit contract.
+- Treat behavior as shipped when it is reachable from a release Git tag. Cite the tag and contract when retaining a legacy path. Tests alone do not establish a public contract.
+- Prefer one implementation. Keep old behavior only for an explicit user requirement, public API, configuration or data contract, tagged upgrade path, security or migration boundary, or dependency contract.
+- Before adding a setting or environment variable, check existing behavior, defaults, and `crab doctor` migration options. Prefer consolidating existing settings.
+- Keep support for retired formats in doctor or migration code. Do not add runtime aliases, shims, or fallback readers for them. For a necessary fallback, name the shipped contract, failure mode, removal plan, and why migration cannot solve it. Ask if the compatibility requirement is unclear.
 
-## Code style and patterns
+### Cloud cost
 
-- Match nearby code. Validate inputs early, use guard clauses, and separate
-  decisions from I/O. Prefer named domain types over lists of boolean flags.
-- Keep helpers private until another caller needs them. Explain non-obvious
-  ordering, ownership, and cleanup in short comments. Skip decorative dividers.
-- Name tests for observable behavior. Cover failures as well as success.
-  Use table-driven cases for repeated inputs and clean up fixtures and mocks.
-- In TypeScript, avoid `any` and `@ts-nocheck`. In `packages/web/`, default to
-  Server Components and isolate browser interactions in client components.
-  Reuse `components/ui/` and `cn()` for conditional classes.
-
-## Rust quality and module layout
-
-- Use Rust 2024, narrow visibility, and borrowed inputs such as `&Path` and
-  `&str` unless ownership is needed. Use `?` and the crate's typed errors.
-  Preserve sources with `#[source]` or `#[from]`. Log once at the boundary
-  with structured `tracing` fields.
-- No `unwrap()`, `expect()`, or `panic!()` outside tests. Restrict unsafe code
-  to FFI and document each unsafe block with a `SAFETY:` comment.
-- Use Tokio. Move blocking work off async workers, release synchronous locks
-  before `.await`, and handle cancellation on every cleanup path.
-- Use `feature.rs` for a leaf and `feature/mod.rs` for a component with
-  production children. Never pair `feature.rs` with Rust files under `feature/`.
-  Keep small tests inline and public API integration tests under `tests/`.
-  For a larger leaf suite, declare a private test module in `feature.rs`.
-
-```rust
-#[cfg(test)]
-#[path = "feature_tests.rs"]
-mod tests;
-```
-
-## Data integrity and security
-
-- Close every SlateDB instance on all exits. Serialize pushes per ref and
-  release every acquired lock, including on cancellation.
-- Flush staged xorbs before publication. Staging and shard reconstruction
-  must cover every chunk of the selected file version. Return exact bytes or an error.
-- Protect referenced objects and the GC grace period. Never run `crab gc --scope=bucket`.
-- Never log or commit secrets, personal data, or live configuration.
-  Review lockfile changes. Get approval for dependency patches, overrides,
-  or vendoring. Never edit `node_modules`.
+- Treat cloud cost as a design constraint. For features that change cloud usage, estimate cost per user action or background job at typical and large repository sizes. Factor in how often the work runs, including idle polling.
+- Count object-store requests by operation (`GET`, `HEAD`, `LIST`, `PUT`, `DELETE`), including range reads, pagination and retries. Track bytes transferred and retained. Compare against the existing path or set a budget for a new operation.
+- If a design exceeds its budget or scales with unrelated data, redesign before merging. For example, avoid a repository-wide scan or one `HEAD` per file to answer a single lookup. Prefer bounded lookups, batching or verified reuse. Parallelism alone does not reduce request counts.
+- For cost-sensitive paths, report measured usage against the baseline or budget in the PR. Guard against regressions with a request-count test or benchmark. Preserve authorization, integrity and durability.
 
 ## Build and test
 
 ### Rust builds across worktrees
 
-On the shared Mac, check the toolchain and mounted volume before building.
+On the shared Mac, check the toolchain and volume before building.
 
 ```sh
 cargo -V
 df -h ~/.cargo/targets/ "$HOME/Workspace"
 ```
 
-Expect the [huacnlee Cargo fork](https://huacnlee.github.io/cargo/) and
-`/Volumes/Workspace` for both paths. Stop if the volume is unmounted.
-`~/.cargo/targets` links to `/Volumes/Workspace/CrabBuild/cargo-targets`.
-Worktrees share the `Crab-<hash>/` build directory. Projects reuse dependencies
-under `shared-deps/`.
-Keep scratch files on the volume, including temporary build and test output.
+Expect [huacnlee/cargo](https://huacnlee.github.io/cargo/) and
+`/Volumes/Workspace` for both paths. If the volume is unmounted, stop and
+report. Every worktree shares `~/.cargo/targets/Crab-<hash>/`. Registry and
+Git dependencies build under `~/.cargo/targets/shared-deps/` across projects.
+Cargo manages both caches.
 
-On this host, omit `CARGO_TARGET_DIR`, `--target-dir`, and Cargo target or
-build directory overrides when running Cargo and Make. The fork copies binaries into
-the checkout's `target/`. Check `target_directory` in
-`cargo metadata --locked --no-deps --format-version 1` before packaging.
-Never run bare `cargo clean` because it clears shared builds. If cleanup is
-necessary, scope it to a package with `cargo clean -p <crate>`. Avoid background
-builds from rust-analyzer, `cargo watch`, or `bacon` in agent worktrees.
+Keep builds and scratch outputs on the volume. Use `$HOME/Workspace` for
+temporary checkouts and test data. Avoid the Mac's internal disk, including
+`/tmp`, `/var`, their `/private` equivalents, and other paths under `$HOME`.
+
+### One-time host setup
+
+1. On a new shared Mac, install the [Cargo fork](https://huacnlee.github.io/cargo/).
+2. With no builds running, link `~/.cargo/targets` to
+   `/Volumes/Workspace/CrabBuild/cargo-targets`. Check the mount first.
+   If the link already resolves there, skip this step. Preserve any existing
+   directory or different link before changing it. For a fresh setup with
+   no existing `targets` entry, run the following.
+
+   ```sh
+   mkdir -p /Volumes/Workspace/CrabBuild/cargo-targets
+   ln -s /Volumes/Workspace/CrabBuild/cargo-targets ~/.cargo/targets
+   ```
+
+3. Merge the shared host settings into `~/.cargo/config.toml` and verify the
+   volume with `df -h ~/.cargo/targets/`.
+
+   ```toml
+   [build]
+   jobs = 4  # per Cargo process
+
+   [build.gc]
+   shared-max-size = "500 GiB"
+   ```
 
 ### Per-checkout commands
 
-Run from the repository root. Use rustup's default toolchain and `--locked`
-unless testing the minimum Rust version. The example below checks the comparison crate.
-Substitute the affected package and repeat for its direct consumers.
+- Run Cargo and Make without directory overrides. The fork ignores
+  `CARGO_TARGET_DIR`, `--target-dir`, `build.target-dir` and `build.build-dir`
+  with a warning.
+- Binaries are still copied into the checkout's `./target`, the
+  `target_directory` that `cargo metadata` reports. Put scratch and
+  qualification checkouts under `$HOME/Workspace` so those copies stay on the
+  volume. Before packaging, install, release, benchmark or smoke-test runs,
+  check that scripts look for binaries there, not under `$CARGO_TARGET_DIR`.
+- Keep build inputs compatible across worktrees so they reuse each other's
+  builds: rustup's default toolchain (except documented MSRV checks),
+  `--locked`, and the documented feature sets.
+- Default to `cargo check` or `cargo clippy` (`-- -D warnings` for strict
+  linting). Build or test only crates whose behavior needs proof. Use
+  `cargo nextest run -p <crate> --locked` for focused tests and
+  `cargo test --doc` for doctests. CI and Make use `cargo test`.
+- No rust-analyzer, `cargo watch`, or `bacon` in agent worktrees.
+- Never run a bare `cargo clean`: it deletes the build directory that every
+  worktree shares, without waiting for builds that use it. Use
+  `cargo clean -p <crate>` only when a task requires it. Check usage with
+  `du -sh ~/.cargo/targets/*/` and `df -h "$HOME/Workspace"`.
+
+For example, run these checks from the repository root for `crab-diff`.
+Substitute the affected crate and repeat for direct consumers as needed.
 
 ```sh
 cargo check -p crab-diff --locked
@@ -138,37 +179,208 @@ cargo nextest run -p crab-diff --locked
 cargo test -p crab-diff --doc --locked
 ```
 
-- **Server** — [The build script](crates/crab-server/build.rs) embeds the UI.
-  Run `npm ci --prefix packages/ui` and `npm run build --prefix packages/ui`
-  before `cargo check -p crab-server --locked`. Rebuild after UI changes.
-- **CLI** — Use `cargo check -p crab-cli --locked` for a quick check.
-  Use `make -C crab install` to install the CLI and Git helper.
-  `make -C crab test` runs the CLI suite.
-- **Website** — In `packages/web/`, run `npm ci`, then `npm run typecheck`,
-  `npm run lint`, `npm run test`, `npm run build`, and `npm run check:links`.
-  Edit MDX under `content/docs/`. When collections or paths change, run
-  `npx fumadocs-mdx` before typechecking. Commit the generated files without
-  editing `.source/` by hand.
+## External checkouts
 
-### External checkouts
+Repositories used for real-repository qualification also belong on the
+mounted workspace volume, not in this checkout or on the main disk.
 
-For tests against real repositories, look under `$HOME/Workspace/Github` first.
-Clone a missing public repository only when needed, into
-`$HOME/Workspace/Github/<owner>/<repository>`. Treat existing checkouts as
-read-only inputs. Do not pull, reset, clean, or modify them without an explicit
-request. Run write tests in a disposable copy under `$HOME/Workspace` and
-keep reports and generated artifacts outside the source checkout.
+- Find repositories used to qualify Crab against real repositories under
+  `$HOME/Workspace/Github` first. When a task genuinely requires a
+  missing public repository, clone it under
+  `$HOME/Workspace/Github/<owner>/<repository>`; do not clone
+  qualification repositories into the Crab tree, `/tmp`, or another GitHub
+  folder.
+- Treat external qualification repositories as read-only inputs. Do not
+  modify, update, reset, or clean an existing checkout unless the task
+  explicitly requires it. Keep generated Crab artifacts outside their tracked
+  source or remove only artifacts created by the current task.
 
-## Before pushing
+## Commands
 
-- Run `cargo check-layout` after moving Rust modules. Run `cargo format` before
-  committing and `cargo format --check` to verify. Review `git diff --check`.
-- Update documentation with behavior changes. Never weaken tests or change
-  baselines, snapshots, inventories, or exclusions to silence failures.
-- Verify user-facing features through a real action and visible result.
-  Use CI or a dedicated environment for broad, live, and cross-platform tests.
-  Report what passed, what failed, and what remains unverified.
-- In reviews, compare with current `main`, assess whether the change is the
-  best fix across affected paths, and identify gaps in the evidence.
-- Preserve unrelated work and commit only intended changes. Rebase on the
-  latest `origin/main` before pushing. Keep `main` linear.
+### Rust (crab-server)
+
+Build the embedded UI before checking `crab-server`. The [build script](crates/crab-server/build.rs)
+embeds the compiled assets. Rebuild after UI changes. Run from the repository root.
+
+```sh
+npm ci --prefix packages/ui
+npm run build --prefix packages/ui
+cargo check -p crab-server --locked
+```
+
+See the [server README](crates/crab-server/README.md) for source builds and local Compose setup.
+
+### Rust (crab-cli)
+
+Choose the relevant [Makefile](crab/Makefile) target from the repository root.
+Always use the install target to install the CLI and Git helper.
+
+```sh
+make -C crab check    # fast CLI compile check
+make -C crab clippy   # strict CLI lint
+make -C crab fmt      # workspace formatting
+make -C crab test     # CLI suite and error_codes test
+make -C crab install  # release binaries and git-remote-crab symlink
+```
+
+### packages/web
+
+```sh
+cd packages/web
+npm ci
+npm run dev                # local Next.js server
+```
+
+Run the web checks in CI order from `packages/web/`.
+
+```sh
+npm run typecheck
+npm run lint
+npm run test
+npm run build
+npm run check:links
+```
+
+### Cross-compilation
+
+[Cross.toml](Cross.toml) configures `x86_64-unknown-linux-gnu`,
+`aarch64-unknown-linux-gnu`, and `x86_64-pc-windows-gnu`. Linux targets
+need `libfuse3-dev`.
+
+## Code style and patterns
+
+- Match neighboring code. Use early returns, separate gathering and validation from decisions and I/O, and keep complex decisions out of call arguments.
+- Keep APIs narrow. Return only values callers use. Keep helpers private and avoid adapters that only rename fields.
+- Create helpers or files for real reuse, fewer call paths, or a distinct responsibility. Check whether existing code can own the behavior first.
+- For non-trivial refactors, inspect `git diff --numstat`. Trim unnecessary growth or explain why added production code improves ownership or maintainability.
+- Use one to three lines to explain non-obvious invariants, lifecycle ordering, ownership, cleanup, fallbacks, or intentional differences between callers. Explain what would break if the code changed. Avoid syntax narration, decorative dividers, PR history, and task IDs.
+
+## Rust quality and module layout
+
+Organize modules by responsibility. Keep implementation details private and public APIs small. Split code when responsibilities diverge. Avoid catch-all helpers and line-count targets.
+
+| Module | Layout |
+| --- | --- |
+| Leaf | `feature.rs` with small unit tests inline |
+| Leaf with substantial tests | `feature.rs` and sibling `feature_tests.rs` |
+| Component with production submodules | `feature/mod.rs` and named child modules |
+
+Never pair `feature.rs` with a `feature/` directory containing Rust files, even if it contains only tests. Run `cargo check-layout` to catch these conflicts and `src/` components without production children. It includes untracked, non-ignored sources.
+
+Declare a sibling test suite as a private child of its leaf.
+
+```rust
+#[cfg(test)]
+#[path = "feature_tests.rs"]
+mod tests;
+```
+
+Components can keep unit tests in `feature/tests.rs` or `feature/tests/mod.rs`. Put public API integration tests in the crate's `tests/` directory. Use `tests/feature/main.rs` for a multi-file integration target.
+
+- Prefer domain types, clear ownership and the narrowest useful visibility.
+- Validate untrusted input. Return recoverable errors with context. Avoid input-triggered panics and silent success defaults.
+- Keep synchronous locks short and release guards before `.await`. Run blocking I/O in the owning execution domain.
+- Introduce abstractions for real contracts or reuse. Document public behavior and non-obvious invariants. Explain unsafe blocks with `SAFETY:` comments.
+- Preserve public APIs, conditional compilation, embedded-file paths and source links when moving code.
+- Run `cargo format` before committing for rustfmt and declaration spacing. Use `cargo format --check` to verify without writing.
+
+## Code — Rust
+
+- Rust 2024 edition, strict.
+- **No `unwrap()` / `expect()` / `panic!` outside tests** — a panic in filter-process or FUSE corrupts the worktree.
+- No `todo!()` / `unimplemented!()` on merged paths.
+- Every `TODO` links to an issue: `// TODO(#123): reason`.
+- Use the owning crate's typed `Result` and error type. The CLI uses `CrabError`. Extend errors with `thiserror`. No `anyhow`.
+- Preserve source errors with `#[source]` / `#[from]`. Never stringify and discard.
+- Prefer `?` for propagation; `match` only when handling variants differently.
+- `tracing::error!` at the boundary, not every layer. Structured fields: `debug!(xorb_hash = %hash, "uploaded")`.
+- Async: `tokio` only. No `std::sync::Mutex` across `.await`. `spawn_blocking` for CPU-bound work. Cancel-safety matters.
+- Params: `&str` / `&[T]` / `&Path` unless storing. Return owned types from constructors.
+- `Arc<T>` for shared state; `Arc<Mutex<T>>` only after proving `RwLock`/atomics won't do.
+- Naming: `snake_case` modules, `CamelCase` types, `SCREAMING_SNAKE_CASE` constants. No `get_` prefix on accessors.
+- Lints: prefer `#[expect(clippy::lint)]` over `#[allow(...)]`. See [clippy.toml](clippy.toml).
+- No `unsafe` except FFI (FUSE, libgit2). Every `unsafe` block needs `// SAFETY:`.
+- Use traits for behavior boundaries. Derive `Default` when all fields have sensible defaults.
+- Prefer `From`/`Into`/`TryFrom`/`TryInto` over manual conversions. Prefer `Option<T>` over sentinel values.
+- Prefer iterators and combinators over manual loops where clearer.
+- Doc comments (`///`) for public APIs only: one-sentence summary, then preconditions/postconditions/error conditions. Skip examples for obvious functions.
+- Keep public API surfaces small. Use `#[must_use]` where return values matter.
+
+## Code — TypeScript (Web)
+
+- Default to Server Components. Use `"use client"` only for browser APIs, local state, event handlers, and client-side animations.
+- Use `cn()` from `lib/utils.ts` for conditional class merging.
+- shadcn/ui components in `components/ui/`. Marketing components in `components/marketing/`.
+- SVG diagrams as React components in `app/diagrams/`. Use CSS custom properties for colors.
+- Performance: LCP < 2.5s, CLS < 0.1. `loading="lazy"` on below-fold images. Explicit dimensions.
+- Every marketing page needs at least one visual diagram.
+- Never add `any` or `@ts-nocheck`. Explain any intentional lint suppression.
+
+## Tests
+
+- Use `proptest` for properties, `cargo insta` for snapshots, and `#[tokio::test(flavor = "multi_thread")]` for concurrency. Run focused tests before broader suites.
+- For web changes, run Vitest, typechecking, and lint. Include the build and link checks for docs or route changes.
+- Name tests for observable behavior, for example `batch_remove_preserves_entries_for_non_deleted_xorbs`.
+- One logical assertion per test. Clean timers/env/globals/mocks.
+- Protect behavior and migration boundaries. Remove duplicate tests and tests for retired internals.
+- Table-drive repetitive tests when it reduces code and keeps failure names clear.
+- Do not edit baseline/inventory/ignore/snapshot/expected-failure files to silence checks without explicit approval.
+- Fix the source of failures. Never weaken tests to make them pass.
+
+## Invariants (Don't Break These)
+
+1. All SlateDB instances closed on every exit path — leaks corrupt metadata.
+2. Lock-then-push serialization per ref; every acquired lock is released.
+3. GC never deletes referenced xorbs or anything inside the grace period.
+4. Reconstruction is byte-identical to original or returns an error.
+5. Staged xorbs must flush before publishing the corresponding Git refs.
+6. Shard reconstruction terms must cover ALL chunks for a file.
+7. Staging `chunks_for_file(file_hash)` returns all chunks for that file version.
+
+## Feature Validation
+
+Require level 3 or higher before describing a feature as working.
+
+| Level | Meaning |
+|-------|---------|
+| 0 | Code exists, compiles |
+| 1 | Unit tests pass (mocked deps) |
+| 2 | Integration wiring (real deps injected) |
+| **3** | **E2E smoke: user action → real side effect → visible result** |
+| 4 | Error paths work (failures shown in UI) |
+| 5 | Production ready (perf, a11y, persistence) |
+
+Check for test-only wiring, unreachable side effects, optimistic UI updates
+that hide failures, and integration paths that were never exercised.
+
+## Validation
+
+- Verify the touched behavior before handoff or push. Build before pushing changes that affect build output, packaging, or published surfaces.
+- Run focused tests, lints, format checks, and type checks locally. Use CI or dedicated environments for full suites, live E2E, and cross-platform checks.
+- Before landing on `main`, verify the original issue and run broader checks unless the scope is clearly narrow. Do not land related failures. Verify any claim of an unrelated failure on current `origin/main`.
+- Report what passed, what failed, and what remains unverified. Explain blockers and flag any partial implementation.
+
+## Security
+
+- Never print secrets. Never commit real credentials, phone numbers, or live config.
+- AWS creds for E2E in `.env` (gitignored). Source before S3 operations.
+- Never `crab gc --scope=bucket` — bucket-wide GC touches other users' data.
+- Dependency patches/overrides/vendor changes need explicit approval.
+- Lockfiles are security surface: review `Cargo.lock`, `package-lock.json` changes.
+- Never edit `node_modules`.
+
+## Docs
+
+- Use **Crab** for the product, `crab-cli` and `crab-server` for Cargo packages, and `crab` for the CLI command. Follow actual paths and configuration keys.
+- Update docs and comments with behavior and API changes. Follow adjacent blog posts and frontmatter in `packages/web/content/blog/`.
+- Follow existing diagram conventions in `diagram/` and `packages/web/app/diagrams/`.
+- Include relevant [published documentation](https://crab.build/docs) URLs in docs handoffs.
+
+## Git
+
+- Conventional-ish commits, concise, grouped.
+- No merge commits on `main`. Rebase on latest `origin/main` before push.
+- User says `commit`: your changes only. `commit all`: all changes in grouped chunks. `push`: may `git pull --rebase` first.
+- User says `ship it`: commit intended changes, pull --rebase, push.
+- Do not delete/rename unexpected files; ask if blocking, else ignore.
+- After landing/ship final: include 2-5 sentence recap of what landed: behavior change, key files/surface, proof run.
