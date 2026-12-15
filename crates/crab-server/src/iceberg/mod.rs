@@ -24,6 +24,7 @@ mod manifest_cache;
 mod metadata;
 mod names;
 mod pagination;
+mod pressure;
 mod preview;
 mod primitive;
 pub(crate) mod query;
@@ -95,6 +96,8 @@ pub(crate) struct State {
     /// queue here instead of racing publication.
     turns: std::sync::Mutex<Turns>,
     batches: Arc<query::batch::Batches>,
+    pressure: Arc<pressure::Pressure>,
+    retained: snapshot::Claims,
     requests: Arc<Semaphore>,
     previews: Arc<Semaphore>,
     pub(crate) queries: Arc<Semaphore>,
@@ -112,6 +115,8 @@ impl State {
             cache: Some(root.join("iceberg-manifests.sqlite")),
             turns: std::sync::Mutex::default(),
             batches: Default::default(),
+            pressure: Default::default(),
+            retained: Default::default(),
             requests: Arc::new(Semaphore::new(REQUEST_CAPACITY)),
             previews: Arc::new(Semaphore::new(4)),
             queries: Arc::new(Semaphore::new(_capacity.iceberg_slots())),

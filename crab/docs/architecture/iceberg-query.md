@@ -32,10 +32,13 @@ a JSON array with each alias, table UUID, schema ID and snapshot ID as a
 string or null. Read the Arrow schema before decoding numeric results.
 
 - The [shared reader](../../../crates/crab-server/src/iceberg/snapshot.rs)
-  creates a native GC claim for the same view it uses for Git lookups.
-  Browser row previews also use this path and require the server to write
-  retention records. Previews release the claim after capturing files and
-  masks. SQL retains the view throughout execution because the worker can
+  captures a native GC claim for the view used for Git lookups. Overlapping
+  readers on one replica can share that claim only for the same repository,
+  ownership epoch, placement identity and Git state digest. The digest covers
+  the root and visible ref transactions. Readers still independently resolve
+  revisions and hold their own pins. A weak reference cannot keep a claim
+  alive once the last reader leaves. Browser previews release their pins
+  after capturing files and masks. SQL retains the view because the worker can
   request more groups. Losing the pin cancels the query and discards output.
 - The [Repository Cell](../../../crates/crab-server/src/cells/repository/iceberg_query.rs)
   admits four distinct concurrent requests per repository. A request ID
@@ -94,6 +97,23 @@ string or null. Read the Arrow schema before decoding numeric results.
   More than 10,000 output rows or 4 MiB of Arrow IPC fails the entire query.
   Unsupported inputs include encrypted files, Avro, nested fields, lineage
   projections and omitted identity partition fields.
+
+### Storage pressure
+
+The [pressure monitor](../../../crates/crab-server/src/iceberg/pressure.rs)
+times retained Git view capture and query ledger commands on each node.
+If an operation is pending after a quarter of the 10-second serving lease,
+fresh plans stay local for one lease interval. After half a lease, the
+node also declines new SQL and peer work with HTTP 503 and defers recovery
+admission. The monitor refreshes these windows every quarter lease while
+the operation is outstanding. Admission reopens 3.5 seconds after the last
+stall observation. No timer runs when the node is idle.
+
+Monitoring keeps the original future alive. Accepted tasks can checkpoint
+and release, and recovery uses its original partition plan. These are load
+signals, independent of Cellar's authority checks. After a lease fence use
+[process supervision](../../../crates/crab-server/deploy/operations.md#recover-a-standalone-unix-server-after-lease-fencing)
+and retry the same request ID and statement within the retry window.
 
 ### Range planning
 
@@ -588,8 +608,46 @@ The logs establish timing, not which operation caused the mismatch.
 After a manual restart the original snapshot and full count and sum
 were intact. A paired repeat passed all 50 timed requests. Median
 latency ranged from 666 ms for the range query to 1,199 ms for grouping.
-Release qualification still needs sustained storage pressure with
-supervised restart and measured recovery time.
+
+#### Slow storage and lease recovery on local RustFS
+
+A loopback proxy delayed one retention descriptor PUT by 7.5 seconds on
+the coordinator. An additional SQL request after 5.3 seconds received
+HTTP 503 with `Retry-After: 1` in 9 ms. The original aggregate completed
+locally with the expected result. The refused request succeeded on retry
+and the next aggregate again used a peer.
+
+A second probe interrupted the supervised server's storage traffic.
+Cellar reported `NodeLeaseExpired`. The child exited 22.3 seconds after
+the interruption began. The parent stayed alive and declined to restart
+while the lease was unreadable. After storage returned, a replacement
+answered HTTP requests in 16.13 seconds. Within 18.09 seconds the client
+had verified the same Git commit and Arrow rows on replay and HTTP 409
+for a changed statement. The full 3.2-million-row count and sum still
+matched Spark. The [process test](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs)
+reproduces the fence and restart using an isolated bucket prefix.
+
+The same proxy counted storage requests with and without claim sharing.
+Each release binary ran 20 waves of four clients per trial after one warmup.
+Each wave used fresh request IDs for a range, partition, aggregate and
+grouping query. All 640 timed responses across the four pairs matched the
+expected Git commit and Spark-checked rows. Retention descriptor PUTs
+fell from 160 to 40 in each trial. The last two pairs limited all PUTs
+to 25 starts per second, including lease traffic, with the new binary
+first in pair 3. The original binary ran first in the other pairs.
+
+| Pair | Median ms, original → shared | p95 ms, original → shared | Total PUTs, original → shared |
+| --- | ---: | ---: | ---: |
+| 1 | 1,465 → 1,107 | 2,739 → 3,099 | unmeasured |
+| 2 | 2,173 → 2,961 | 6,199 → 7,888 | unmeasured |
+| 3, limited | 1,570 → 845 | 3,855 → 3,470 | 497 → 249 |
+| 4, limited | 1,839 → 604 | 6,361 → 8,467 | 504 → 235 |
+
+PUT counts include background work between samples. Concurrent builds
+and memory pressure varied on the same host. Sharing reduced storage
+traffic, but p95 increased in three pairs. Repeat on isolated hosts with
+per-stage latency and memory measurements before setting a latency target.
+Sustained pressure and repeated failover across physical hosts remain open.
 
 #### Measured data and delete requests
 

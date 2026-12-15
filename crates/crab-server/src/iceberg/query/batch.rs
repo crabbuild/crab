@@ -16,9 +16,14 @@ pub(super) async fn submit(
     repo: &Repository,
     input: Input,
 ) -> Result<Outcome, CatalogError> {
+    let pressure = server.iceberg.pressure.clone();
     let cell = app::repository_cell(server, repo).map_err(super::super::app_failure)?;
     if !matches!(input.action, Action::Claim { .. } | Action::Release) {
-        return send(&cell, vec![input]).await?.pop().ok_or_else(busy);
+        return pressure
+            .observe(send(&cell, vec![input]))
+            .await?
+            .pop()
+            .ok_or_else(busy);
     }
     let (tx, rx) = oneshot::channel();
     let mut pending = Some((input, tx));
@@ -32,7 +37,11 @@ pub(super) async fn submit(
         first
     };
     if let Some((input, _)) = pending {
-        return send(&cell, vec![input]).await?.pop().ok_or_else(busy);
+        return pressure
+            .observe(send(&cell, vec![input]))
+            .await?
+            .pop()
+            .ok_or_else(busy);
     }
     if first {
         // The first HTTP request may disconnect. Flush its siblings under
@@ -56,7 +65,7 @@ pub(super) async fn submit(
                     std::mem::take(queued)
                 };
                 let (inputs, replies): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
-                if let Ok(outcomes) = send(&cell, inputs).await {
+                if let Ok(outcomes) = pressure.observe(send(&cell, inputs)).await {
                     for (reply, outcome) in replies.into_iter().zip(outcomes) {
                         let _ = reply.send(outcome);
                     }

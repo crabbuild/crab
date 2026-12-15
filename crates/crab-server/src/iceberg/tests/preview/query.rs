@@ -29,6 +29,42 @@ async fn tables(h: Harness) -> (Harness, Listener, Key, String, String) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn concurrent_readers_share_only_the_exact_live_git_view() {
+    let (h, _s3, key, _alice, path) = setup().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let catalog = Catalog {
+        server: h.server.clone(),
+        repository: repo.clone(),
+        principal: crate::auth::Principal::local(),
+        reference: "refs/heads/dev".into(),
+    };
+    let prefix = repo.layout.read_retention_prefix();
+    let claims = || async {
+        let objects = repo.store.list_prefix(&prefix).await.unwrap();
+        crab_remote::repository_gc::reader_claims(&repo.layout, &objects, None)
+            .await
+            .unwrap()
+            .len()
+    };
+    let before = claims().await;
+    let (a, b) = tokio::try_join!(Pinned::open(&catalog), Pinned::open(&catalog)).unwrap();
+    assert_eq!(claims().await, before + 1);
+    a.finish(Ok(())).await.unwrap();
+    let (status, _) = call(&h, &key, Method::DELETE, &format!("{path}/second"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let next = Pinned::open(&catalog).await.unwrap();
+    assert_ne!(b.commit(), next.commit());
+    assert_eq!(claims().await, before + 2);
+    b.finish(Ok(())).await.unwrap();
+    next.finish(Ok(())).await.unwrap();
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn one_retained_view_survives_a_drop_between_table_lookups() {
     let (h, _s3, key, _alice, path) = setup().await;
     let repo = h

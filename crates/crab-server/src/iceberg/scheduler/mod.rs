@@ -335,6 +335,7 @@ async fn receive(
         return refused;
     };
     if server.billing.is_some()
+        || server.iceberg.pressure.stalled()
         || !server.accepts_new_cells()
         || !has_capacity(&server)
         || request.headers().get(TARGET).and_then(|v| v.to_str().ok())
@@ -398,7 +399,8 @@ pub(super) async fn execute(
     let exchange = prepared.plan.plans.iter().all(|p| p.exchange.is_some());
     let work = placement::Workload::new(&prepared);
     if !recovering
-        && (work.files() < 2
+        && (server.iceberg.pressure.local_only()
+            || work.files() < 2
             || (exchange && work.prefer_local_join())
             || !has_capacity(server)
             || !(exchange || matches!(prepared.plan.plans.as_slice(),[p] if p.additive)))

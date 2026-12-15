@@ -123,7 +123,7 @@ pub(super) async fn execute(
     };
     // Local execution shares the node with peer and recovery workers. A
     // pressured node must not convert refused remote work into more local load.
-    if !server.accepts_query_work() {
+    if server.iceberg.pressure.stalled() || !server.accepts_query_work() {
         return Err(busy());
     }
     let permit = Arc::clone(&server.iceberg.queries)
@@ -342,7 +342,8 @@ pub(super) async fn persisted(
 }
 
 pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, request: Uuid) {
-    if server.iceberg.fleet.is_none()
+    if server.iceberg.pressure.stalled()
+        || server.iceberg.fleet.is_none()
         || !server.accepts_new_cells()
         || !scheduler::has_capacity(server)
     {

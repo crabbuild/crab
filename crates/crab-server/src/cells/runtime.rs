@@ -21,6 +21,8 @@ use super::{
 };
 use crate::{CellDurabilityMode, Config};
 
+pub(crate) const SERVING_LEASE: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub(crate) struct RunningCells {
     pub node: Node,
     pub client: Arc<CellClient>,
@@ -223,7 +225,7 @@ pub(crate) async fn start_with_buckets(
             idle_evict_ms: None,
             pressure: budget.pressure(),
         },
-        lease_ttl_ms: 10_000,
+        lease_ttl_ms: SERVING_LEASE.as_millis() as u64,
         placement_weight: 1,
         generation: owner.generation.clone(),
         resume_generation: None,
