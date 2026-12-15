@@ -659,3 +659,82 @@ async fn map_barrier_routes_inline_and_chunked_buckets_under_the_winning_lease()
     );
     h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_pins_survive_a_burst_and_rejected_siblings() {
+    use crate::{
+        app,
+        cells::repository::iceberg_query::{Action, Attempt, Change, Input, Outcome},
+    };
+    let h = Harness::with_ci_key("iceberg-retry").await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let cell = app::repository_cell(&h.server, &repo).unwrap();
+    let send = async |batch| {
+        cell.client
+            .command::<Change>(&cell.target, app::mutation_identity().unwrap(), batch)
+            .await
+            .unwrap()
+            .output
+    };
+    let claim = |attempt, digest: &str, commit: &str| Input {
+        attempt,
+        action: Action::Claim {
+            digest: digest.into(),
+            commit: Some(commit.into()),
+        },
+    };
+    let release = |attempt| Input {
+        attempt,
+        action: Action::Release,
+    };
+    let new_attempt = || Attempt {
+        request: Uuid::now_v7(),
+        lease: Uuid::now_v7(),
+    };
+    let first = new_attempt();
+    for i in 0..33 {
+        let attempts = [
+            if i == 0 { first } else { new_attempt() },
+            new_attempt(),
+            new_attempt(),
+            new_attempt(),
+        ];
+        let claims = attempts.map(|a| claim(a, "query", "original"));
+        let results = send(claims.into()).await;
+        assert!(
+            results
+                .iter()
+                .all(|r| matches!(r,Outcome::Claimed(Some(c)) if c=="original"))
+        );
+        assert!(
+            send(attempts.map(release).into())
+                .await
+                .iter()
+                .all(|r| *r == Outcome::Accepted)
+        );
+    }
+    let retry = Attempt {
+        lease: Uuid::now_v7(),
+        ..first
+    };
+    assert_eq!(
+        send(vec![
+            claim(retry, "other", "new"),
+            claim(retry, "query", "new"),
+            release(first),
+            release(retry)
+        ])
+        .await,
+        [
+            Outcome::Conflict,
+            Outcome::Claimed(Some("original".into())),
+            Outcome::Expired,
+            Outcome::Accepted
+        ]
+    );
+    h.close().await;
+}

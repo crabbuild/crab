@@ -399,6 +399,7 @@ pub(super) async fn execute(
     let work = placement::Workload::new(&prepared);
     if !recovering
         && (work.files() < 2
+            || (exchange && work.prefer_local_join())
             || !has_capacity(server)
             || !(exchange || matches!(prepared.plan.plans.as_slice(),[p] if p.additive)))
     {

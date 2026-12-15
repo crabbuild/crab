@@ -1,4 +1,6 @@
 //! Synchronous, admin-only qualification of retained table scans and native SQL.
+pub(super) mod batch;
+
 use std::{process::Stdio, sync::Arc, time::Duration};
 
 use axum::{
@@ -258,16 +260,7 @@ pub(super) async fn change(
     attempt: Attempt,
     action: Action,
 ) -> Result<Outcome, CatalogError> {
-    let cell = app::repository_cell(server, repo).map_err(super::app_failure)?;
-    let input = Input { attempt, action };
-    let identity = app::mutation_identity().map_err(super::app_failure)?;
-    match app::command_output(
-        cell.client
-            .command::<Change>(&cell.target, identity, input)
-            .await,
-    )
-    .map_err(super::app_failure)?
-    {
+    match batch::submit(server, repo, Input { attempt, action }).await? {
         Outcome::Busy => Err(busy()),
         Outcome::Conflict => Err(CatalogError::CommitFailed(
             "Query ID already bound to different inputs".into(),
@@ -456,10 +449,14 @@ impl Prepared {
         request: &Request,
     ) -> Result<Self, Failure> {
         let (plan, bindings) = Logical::bind(catalog, reader, request).await?;
-        let mut inputs = Vec::new();
-        for (bound, scan) in bindings.into_iter().zip(&plan.plans) {
-            inputs.push(reader.scan(bound, scan).await?);
-        }
+        // Both inputs share one retained Git view but independent I/O budgets.
+        let inputs = futures_util::future::try_join_all(
+            bindings
+                .into_iter()
+                .zip(&plan.plans)
+                .map(|(bound, scan)| reader.scan(bound, scan)),
+        )
+        .await?;
         authorize(catalog).await?;
         Ok(Self { plan, inputs })
     }

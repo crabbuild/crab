@@ -24,7 +24,7 @@ use super::{
     super::{
         metadata::Snapshot,
         preview::{MAX_ROWS, unsupported},
-        scan_plan::{MAX_SCAN_ROWS, MAX_TRANSFER, ScanPlan},
+        scan_plan::{MAX_SUM_ROWS, MAX_TRANSFER, ScanPlan},
     },
     CatalogError, TableMetadata, check_snapshot, deletes, key, lineage,
     manifest_cache::Index,
@@ -33,8 +33,11 @@ use super::{
     tree,
 };
 
-const MAX_READ: u64 = MAX_TRANSFER as u64;
-const MAX_REQUESTS: u64 = 2048;
+// DataFusion consumes one frame at a time. Bound total I/O separately
+// from the resident frame and decompression limits.
+const MAX_READ: u64 = 1 << 30;
+const MAX_REQUESTS: u64 = 16_384;
+const MAX_EXPANDED: u64 = 64 << 20;
 const MAX_ENTRIES: usize = 1024;
 
 #[derive(Default)]
@@ -46,9 +49,12 @@ pub(super) struct Budget {
 
 impl Budget {
     pub(super) fn charge(&self, len: u64) -> Result<(), CatalogError> {
-        let partitions = self.partitions.load(Ordering::Relaxed).max(1);
-        let limit = MAX_READ / partitions;
-        if self.requests.fetch_add(1, Ordering::Relaxed) >= MAX_REQUESTS / partitions
+        // Delete validation can retain data across files. It keeps its
+        // smaller limit until masks are finalized and streaming begins.
+        let n = self.partitions.load(Ordering::Relaxed);
+        let limit = MAX_READ.checked_div(n).unwrap_or(MAX_TRANSFER as u64);
+        let requests = MAX_REQUESTS.checked_div(n).unwrap_or(2048);
+        if self.requests.fetch_add(1, Ordering::Relaxed) >= requests
             || len > limit
             || self.bytes.fetch_add(len, Ordering::Relaxed) > limit - len
         {
@@ -250,7 +256,6 @@ struct Cursor {
     open: Option<Open>,
     ready: VecDeque<Vec<u8>>,
     rows: u64,
-    expanded: u64,
 }
 
 #[derive(Default)]
@@ -260,7 +265,7 @@ pub(in crate::iceberg) struct Scan {
     budget: Arc<Budget>,
     max_rows: u64,
     cursors: [Cursor; 2],
-    transferred: usize,
+    transferred: u64,
     partitions: usize,
     prefetch: bool,
     metrics: Metrics,
@@ -273,9 +278,8 @@ pub(in crate::iceberg) async fn plan_scan(
     snapshot: &Snapshot,
     schema: &Value,
     plan: &ScanPlan,
-    cache: Option<&std::path::Path>,
+    cache: &Index,
 ) -> Result<Scan, CatalogError> {
-    let cache = Index::open(cache).await;
     let mut metrics = Metrics::default();
     let root = tree::table_location(repository, metadata.table_uuid);
     let projection = Arc::new(Projection::new(schema, plan)?);
@@ -285,7 +289,7 @@ pub(in crate::iceberg) async fn plan_scan(
         &root,
         metadata,
         snapshot,
-        (MAX_ENTRIES, &cache),
+        (MAX_ENTRIES, cache),
         |list, size| {
             metrics.manifests = list.manifests.len();
             let possible = |path: &String, spec| {
@@ -325,7 +329,7 @@ pub(in crate::iceberg) async fn plan_scan(
     let max_rows = if plan.join {
         u64::from(MAX_ROWS)
     } else {
-        MAX_SCAN_ROWS as u64
+        MAX_SUM_ROWS
     };
     let upper = metadata.next_row_id.unwrap_or(i64::MAX);
     let mut live = check_snapshot(snapshot, &paths, &index, upper)?;
@@ -377,6 +381,7 @@ pub(in crate::iceberg) async fn plan_scan(
             deleted: deleted.into_iter().collect(),
         });
     }
+    budget.partitions.store(1, Ordering::Relaxed);
     Ok(Scan {
         files,
         projection,
@@ -533,17 +538,21 @@ impl Scan {
                     break;
                 }
                 if length > MAX_TRANSFER
-                    || self.transferred + length + 4 > MAX_TRANSFER / partitions
+                    || self.transferred + length as u64 + 4 > MAX_READ / partitions as u64
                 {
                     return Err(limit());
                 }
                 let group = open.groups.next().ok_or_else(limit)?;
-                self.transferred += length + 4;
+                self.transferred += length as u64 + 4;
                 size += length;
                 let count = group.rows.end - group.rows.start;
                 cursor.rows = cursor.rows.saturating_add(count);
-                cursor.expanded = cursor.expanded.saturating_add(group.expanded);
-                if cursor.rows > self.max_rows || cursor.expanded > (64 << 20) / partitions as u64 {
+                // The worker drops each row-group reader before requesting
+                // the next. Prefetched groups remain encoded on the server.
+                if cursor.rows > self.max_rows
+                    || group.expanded > MAX_EXPANDED
+                    || count > u64::from(u32::MAX)
+                {
                     return Err(unsupported(
                         "Query exceeds the selected row or expanded column budget",
                     ));

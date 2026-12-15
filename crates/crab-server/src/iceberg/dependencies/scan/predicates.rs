@@ -1,9 +1,8 @@
 //! Inclusive pruning. Unknown evidence always keeps a candidate.
 use crate::iceberg::{
-    dependencies::{Partition, PartitionValue, optional},
+    dependencies::{Partition, PartitionValue, Summary},
     scan_plan::{Comparison, Literal, Predicate},
 };
-use apache_avro::types::Value as Avro;
 use parquet::{
     basic::ConvertedType,
     file::{metadata::ColumnChunkMetaData, statistics::Statistics},
@@ -127,28 +126,24 @@ impl Filter {
         })
     }
 
-    pub(super) fn manifest(&self, specs: &[Value], spec: i32, summaries: &[Avro]) -> bool {
+    pub(super) fn manifest(&self, specs: &[Value], spec: i32, summaries: &[Summary]) -> bool {
         let Some(fields) = fields(specs, spec).filter(|f| f.len() == summaries.len()) else {
             return true;
         };
         // Iceberg stores summaries in spec order, including non-identity
         // transforms. Do not look them up by field ID as an array index.
         fields.iter().zip(summaries).all(|(field, summary)| {
-            let Avro::Record(entries) = summary else {
-                return true;
-            };
             if !self.identity(field) {
                 return true;
             }
-            let get = |key: &str| optional(entries.iter().find(|(k, _)| k == key).map(|(_, v)| v));
             if matches!(self.test, Predicate::IsNull(true)) {
-                return !matches!(get("contains_null"), Some(Avro::Boolean(false)));
+                return summary.contains_null != Some(false);
             }
-            let bound = |name| match get(name)? {
-                Avro::Bytes(bytes) => self.kind.decode(bytes),
-                _ => None,
-            };
-            match (bound("lower_bound"), bound("upper_bound")) {
+            let bound = |bytes: &[u8]| self.kind.decode(bytes);
+            match (
+                summary.lower.as_deref().and_then(bound),
+                summary.upper.as_deref().and_then(bound),
+            ) {
                 (Some(min), Some(max)) => self.possible(&min, &max),
                 _ => true,
             }

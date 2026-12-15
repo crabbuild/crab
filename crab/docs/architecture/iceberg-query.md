@@ -40,25 +40,32 @@ string or null. Read the Arrow schema before decoding numeric results.
 - The [Repository Cell](../../../crates/crab-server/src/cells/repository/iceberg_query.rs)
   admits four distinct concurrent requests per repository. A request ID
   has at most one active attempt across the fleet. Admission checks
-  the bounded retry history and at most four live documents in the same
-  transaction. Only admission reads the history. Checkpoints address the
+  one durable UUIDv7 pin and up to four live documents in one transaction.
+  New pins also reclaim up to four expired pins in issuance order. Retained
+  storage scales with admissions in the retry window. Idle repositories
+  retain expired pins until new admissions. Checkpoints address the
   request ID directly and verify the active lease. Live and recoverable
   attempts cannot be displaced by unrelated requests. The server captures a candidate Git
   view first. One claim transaction records the actor, placement, ownership
   and request digest together with the commit before any table lookup.
-  A local query uses two ledger mutations including release. Distributed
+  An isolated local query uses two ledger mutations including release.
+  Each replica collects overlapping claims and releases while a commit
+  is in flight for that repository. The first request starts immediately.
+  Up to four queued requests share a mutation with independent savepoints.
+  A stale lease cannot undo a sibling's claim. Large checkpoints and
+  recovery transitions still run individually. Distributed
   execution registers a plan, checkpoints every mapper in an exchange
   and persists the final outputs from peers. On a fresh query, the
   coordinator sends its own terminal output directly to the merge worker.
   An existing binding wins even when the branch moved or disappeared. The
   server closes a displaced view and reopens the bound commit under the
-  same deadline. The ledger holds at most 128 bindings. The
+  same deadline. The
   retry window ends 15 minutes after UUIDv7 issuance. Clock skew into the
   future is limited to 30 seconds. A lost attempt expires after 90 seconds.
   A retry after binding reopens the original commit or fails if unavailable.
   An ordinary retry recomputes the result. Use ORDER BY with a unique key for stable
   ordering. Recovered tasks can be reused, but execution may repeat.
-- The [server](../../../crates/crab-server/src/iceberg/query.rs) accepts one
+- The [server](../../../crates/crab-server/src/iceberg/query/mod.rs) accepts one
   or two lowercase aliases and 8 KiB of SQL. A shared semaphore limits
   coordinators, remote tasks and recovery attempts per server. It uses
   the smaller of CPU job credits and half the effective memory divided
@@ -118,7 +125,8 @@ lists. Unknown bounds, unsupported transforms and mixed disjunctions retain
 candidates. This assumes valid writer declarations. A query cannot detect
 incorrect partition tuples or statistics in objects it skips.
 
-The server reads each manifest list fresh. Selected manifests reuse the
+Pinned table metadata, manifest lists with typed partition summaries and
+selected manifests reuse the
 [disposable SQLite index](../../../crates/crab-server/src/iceberg/manifest_cache.rs)
 shared with publication, with scan-specific parsing keys. A fresh HEAD must
 confirm the same transport, immutable version and size to avoid the GET.
@@ -161,12 +169,15 @@ so a late read or decode failure cannot deliver partial rows.
 
 Per input, the planner admits up to 1,024 manifest descriptors and 1,024
 live entries in the manifests it opens, 4 MiB per manifest and 16 MiB of
-stored manifest bytes including the list. The data and delete budget covers
-2,048 logical reads and 32 MiB. Group frames have a separate cumulative
-32 MiB transfer limit. Selected groups must fit 64 MiB of expanded projected columns and
-1,000,000 physical rows for one scan or 100,000 per cursor for a join. The
-join bound limits the maximum cardinality for decimal sums. Deletes have
-a separate 100,000-row limit. A statement exceeding a budget fails in full.
+stored manifest bytes including the list. Delete planning admits 2,048
+logical reads, 32 MiB and 100,000 delete rows. These reads count toward
+the input's 16,384 logical reads and 1 GiB total. The worker pipe has a
+separate 1 GiB cumulative allowance. Each encoded frame fits 32 MiB and
+each group's expanded projected columns fit 64 MiB. Completed groups
+release their buffers before the next demand. To bound decimal accumulation,
+a scan admits up to ten billion physical rows or 100,000 per join cursor.
+I/O, memory and time limits can stop a scan much earlier. A statement
+exceeding a budget fails in full.
 
 Each input in `X-Crab-Table-Inputs` includes a `scan` object. `manifests`
 counts descriptors and `selected_manifests` counts manifests consulted.
@@ -219,9 +230,13 @@ evaluates two to four slots subject to peer availability and file count.
 It estimates each file's cost as bytes plus eight bytes per physical row.
 Within each input it assigns largest files first to the least loaded slot,
 carrying load across join inputs. Path order breaks ties and determines
-the scan order within a slot. It minimizes the busiest slot's estimated
-cost, preferring fewer slots on a tie. When the whole input fits the row
-budget it avoids splits that would exceed a slot's share. Otherwise the
+the scan order within a slot. Starting at one slot, a wider layout must
+lower the busiest slot's estimated cost by at least one eighth to justify
+extra coordination. A join with at least 32 times as many rows on one
+side stays local when both sides fit their cursor limits. This avoids
+shuffling the probe and lets eligible joins use a runtime filter. When
+the whole input fits the row budget the planner avoids splits that
+would exceed a slot's share. Otherwise the
 planner still allows row-group pruning to establish whether the scan fits.
 The dynamic load estimate selects peers only. A takeover uses the original
 width and verified inputs to reproduce identical assignments.
@@ -229,8 +244,9 @@ width and verified inputs to reproduce identical assignments.
 Remote reducers bind the same Git
 commit, table schemas, SQL, aliases and optimized plan. They verify the
 logical fingerprint and consume committed Arrow buckets without reopening
-manifests or reconstructing delete masks. Per-partition data, transfer,
-row and expansion limits divide the local scan budget among N tasks.
+manifests or reconstructing delete masks. Per-partition data, transfer
+and row limits divide the local scan budget among N tasks. Each task
+retains the same per-group memory limits.
 Manifest and delete planning can repeat on peers. A distributed partition
 that exceeds its budget can cause a fresh local execution at the same pin.
 
@@ -317,7 +333,7 @@ allow all retry IDs to expire (15 minutes from issuance plus up to 30
 seconds of clock skew). Let maintenance reclaim expired work, then deploy
 the same `crab-server` version on every replica. Mixing versions could admit the same ID twice.
 
-For a fresh N-part scalar query the coordinator and peers use
+For an isolated fresh N-part scalar query the coordinator and peers use
 N + 2 Cell mutations and N stage or task reads. A shuffle uses 2N + 2
 mutations and 2N reads (N − 1 peer scans, N − 1 peer reducers and
 two stage reads). For three partitions that saves one mutation per query,
@@ -371,9 +387,10 @@ small and timings depend on other host activity.
 | Grouped aggregate | 402.21 | 828.90 |
 | Grouped join | 522.53 | 584.08 |
 
-The mixed phase uses four **different request IDs** per wave from a
-pool of 96. A normal release retains only the pin binding, so a retry
-executes the SQL again. Each admitted query must match Spark at the
+The mixed phase now uses four fresh request IDs per wave and requires
+more than 128 admissions in five minutes. The first two runs below
+cycled a pool of 96 IDs. A normal release retains only the pin binding,
+so a retry executes the SQL again. Each admitted query must match Spark at the
 original commit, use two peer scans and, for exchanges, two peer
 reductions. The gate checks progress in every wave and requires at least
 two admissions in a wave.
@@ -382,6 +399,11 @@ two admissions in a wave.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Previous single slot | 300.40 | 850 | 850 | 2,550 | 2.83 |
 | Three slots | 304.52 | 243 | 729 | 243 | 2.39 |
+| Three slots, fresh IDs | 300.07 | 442 | 1,326 | 442 | 4.42 |
+
+The fresh-ID run matched Spark on 441 scalar aggregates, 455 grouped
+aggregates and 430 grouped joins. All retention claims were released.
+The three hosts shared a process and used release worker children.
 
 The first three-slot run admitted three requests per wave, with 245
 scalar aggregates, 245 grouped aggregates and 239 grouped joins. The admission rate rose
@@ -469,8 +491,13 @@ cargo test --locked -p crab-server --lib \
   -- --ignored --exact --nocapture
 ```
 
-The isolated loopback RustFS run passed both failures in 292.5 seconds.
-It suspended the coordinator's Parquet GET, killed the process and
+The original loopback RustFS run passed both failures in 292.5 seconds.
+The batched admission build repeated both in 355.32 seconds in isolation.
+An earlier attempt alongside a storage benchmark timed out creating the
+namespace, before fault injection. Failure recovery under simultaneous
+storage saturation remains unqualified.
+
+The test suspended the coordinator's Parquet GET, killed the process and
 withheld client retries for 115 seconds. The second server recovered the
 scalar count. After the original server restarted, the second server
 still owned the repository. The test gated and killed that new owner
@@ -514,6 +541,45 @@ Joining `v3_changes` to `upgraded_deletes` returned two matches with a sum
 of three. Multi-replica recovery and provider qualification remain separate
 gates.
 
+#### Streaming and pressure qualification
+
+The `native-query` phase also checks one count and sum against Spark on
+4,500,000 uncompressed IDs. The worker processed 18 groups with 36,072,500
+data bytes read. The peak encoded window was 2,099,894 bytes. The gate
+checks that cumulative reads cross 32 MiB while the window stays within
+2 MiB or one demand group.
+
+A separate release build used a local RustFS bucket on a 32 GiB Mac.
+Spark wrote 3,200,000 rows in 16 files (859,853,861 bytes). A single
+server request counted every row and summed IDs to 5,119,998,400,000.
+The ID projection read 26,670,635 bytes across 416 groups. A maximum over
+the long string column in two partitions read 104,177,159 bytes with a
+2,047,484-byte peak encoded window. The window excludes operator memory.
+After a server restart, repeating the five workloads reused four table
+metadata entries and eight manifest list or manifest entries without
+new inserts. This unversioned bucket still required body downloads.
+
+Grouping by the string column with an ordered one-row result succeeded on
+1,000 rows before and after the full-cardinality query returned HTTP 400.
+A separate 10,001-row result also failed without partial rows. The generic
+worker error does not distinguish operator memory from other limits.
+These runs exercise admission and recovery on one machine. They do not
+establish a hard RSS bound or physical cluster scaling.
+
+Two Crab processes on the same machine served four clients in 98 waves
+with a new UUIDv7 per query. All 392 results matched the Spark-checked
+range, partition, aggregate, grouping and dimension-join results in 302.35 s
+(1.30 queries/s, median 1.76 s, p95 3.80 s). A separate burst admitted
+four of eight. Replaying the initial pin succeeded after the waves and
+changed SQL returned 409. Across these probes and waves, the Repository
+Cell recorded 891 single-operation commands, 43 pairs and 98 triples.
+That is 1,032 durable commands for 1,271 ledger operations, an 18.8%
+reduction relative to one command per operation. This counts query
+commands only, excluding Git retention and authorization. The sampled
+coordinator and peer RSS peaked at 240 and 144 MiB respectively, excluding
+workers. RustFS grew from a first-minute median of 450 MiB to 561 MiB
+in the last minute. Longer isolated runs are needed to characterize it.
+
 #### Measured data and delete requests
 
 The same local run used Spark 4.0.3 and Iceberg Java 1.11.0 to write a
@@ -534,7 +600,7 @@ returned the same 499 live IDs as Spark and the unpruned ID scan.
 
 The first three rows included IDs 0, 1 and 3 after deleting ID 2. The
 worker stopped after the first group. Capturing all labels would exceed
-the 32 MiB transfer budget. For 1,000 of these limited queries budget
+the previous 32 MiB cumulative transfer budget. For 1,000 of these limited queries budget
 6,000 data and delete GETs and about 1.22 GB, plus 3,000 metadata GETs
 and about 21 MB for the manifest lists and manifests. The full ID scan
 sent 38 group frames with a largest payload of 94,863 bytes. Read-ahead
@@ -569,10 +635,10 @@ The data and delete stage issues no HEAD,
 LIST, PUT or DELETE operations, persists no additional objects and does no
 idle polling. A two-input query pays for each scan separately. Budget one GET per
 manifest list and per selected manifest on a cold index. On a versioned
-hit substitute one HEAD per manifest. A stale version can cost both HEAD
+hit substitute one HEAD per list or manifest. A stale version can cost both HEAD
 and GET. For 1,000 queries with 1,024 selected manifests each, budget
-1,025,000 cold metadata GETs or 1,000 list GETs and 1,024,000 HEADs
-on fully warm versioned storage. The estimates exclude Git resolution,
+1,025,000 cold manifest GETs or 1,025,000 HEADs on fully warm versioned
+storage. The estimates exclude table metadata, Git resolution,
 retention claims, Cell commands and result delivery. Price requests
 and transfer at the deployment's provider and region rates.
 

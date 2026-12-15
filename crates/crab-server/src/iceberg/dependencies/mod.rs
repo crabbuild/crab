@@ -39,13 +39,43 @@ struct References {
     claims: BTreeMap<String, physical::Claim>,
     preview_blocked: bool,
     manifests: BTreeMap<String, Manifest>,
-    // Scan-only data. Publication cache records stay independent of SQL.
-    #[serde(skip)]
-    summaries: BTreeMap<String, Vec<Value>>,
+    // Cache the summaries with the list, before filtering for a particular query.
+    encoded_bytes: u64,
+    summaries: BTreeMap<String, Vec<Summary>>,
     records: BTreeMap<String, DataFile>,
     vectors: BTreeMap<String, (DataFile, Vector)>,
     inherited_rows: i64,
     partition_fields: Option<BTreeMap<String, i32>>,
+}
+
+// Preserve spec order even for unknown summary fields. Missing or malformed
+// bounds are inconclusive and must never become a reason to prune a file.
+#[derive(Default, Serialize, Deserialize)]
+struct Summary {
+    contains_null: Option<bool>,
+    lower: Option<Vec<u8>>,
+    upper: Option<Vec<u8>>,
+}
+
+impl From<&Value> for Summary {
+    fn from(value: &Value) -> Self {
+        let Value::Record(entries) = value else {
+            return Self::default();
+        };
+        let get = |key: &str| optional(entries.iter().find(|(k, _)| k == key).map(|(_, v)| v));
+        let bound = |name| match get(name)? {
+            Value::Bytes(bytes) => Some(bytes.clone()),
+            _ => None,
+        };
+        Self {
+            contains_null: match get("contains_null") {
+                Some(Value::Boolean(b)) => Some(*b),
+                _ => None,
+            },
+            lower: bound("lower_bound"),
+            upper: bound("upper_bound"),
+        }
+    }
 }
 
 struct VerifiedManifest {
@@ -514,17 +544,15 @@ async fn scan_manifests(
     use super::preview::unsupported;
     let manifest_list = &snapshot.manifest_list;
     let format_version = metadata.format_version;
-    let list = read(
-        repository,
-        layout,
-        root,
+    let mut manifests = indexed(
+        layout.store(),
+        key(repository, layout, root, manifest_list)?,
         manifest_list,
-        None,
-        PREVIEW_MANIFEST_BYTES,
+        Record::Manifest { preview: true },
+        cache,
     )
     .await?;
-    let mut stored_bytes = list.len() as u64;
-    let mut manifests = records(list, Record::Manifest { preview: true }).await?;
+    let mut stored_bytes = manifests.encoded_bytes;
     if manifests.preview_blocked {
         return Err(super::preview::unsupported(
             "The snapshot uses encrypted or unsupported manifests",
@@ -744,17 +772,6 @@ enum Record {
     },
 }
 
-async fn records(bytes: Bytes, record: Record) -> Result<References, CatalogError> {
-    parse(bytes, record, &Index::default(), None).await
-}
-
-#[derive(Serialize, Deserialize)]
-struct Versioned {
-    version: String,
-    size: u64,
-    references: References,
-}
-
 async fn indexed(
     store: &Store,
     path: object_store::path::Path,
@@ -766,85 +783,38 @@ async fn indexed(
         Record::Manifest { .. } => None,
         Record::File { manifest, .. } => Some(manifest.size),
     };
-    // A path alone can be reused after GC, restore or a provider move.
-    // A fresh HEAD may replace the GET only for a specific transport and
-    // immutable version returned with the bytes that populated the index.
-    let source = store
-        .read_prefix_target_identity(&path)
-        .filter(|_| cache.enabled())
-        .and_then(|target| manifest_cache::key(path.as_ref().as_bytes(), (target, record)).ok());
-    if let Some(key) = source
-        && let Ok(Some(hit)) = cache
-            .run(move |db| manifest_cache::lookup::<Versioned>(db?, &key))
-            .await
-    {
-        let current = store
-            .head(&path)
-            .await
-            .map_err(|e| load_error(location, e))?;
-        if current.version.as_ref() == Some(&hit.version)
-            && current.size == hit.size
-            && expected.is_none_or(|size| size == hit.size)
-        {
-            cache.version_hit(hit.size);
-            return Ok(hit.references);
-        }
-    }
-    let limit = if matches!(record, Record::File { preview: true, .. }) {
+    let preview = match record {
+        Record::File { preview, .. } | Record::Manifest { preview } => preview,
+    };
+    let limit = if preview {
         PREVIEW_MANIFEST_BYTES
     } else {
         MAX_AVRO_BYTES
     };
-    let (bytes, identity) = store
-        .get_with_etag_bounded(&path, limit)
-        .await
-        .map_err(|e| load_error(location, e))?;
-    if expected.is_some_and(|size| size != bytes.len() as u64) {
+    let (references, size, hit) = cache
+        .load(
+            store,
+            &path,
+            limit,
+            record,
+            |error| load_error(location, error),
+            move |bytes| {
+                parse_container(bytes, record).map_err(|error| {
+                    CatalogError::BadRequest(format!("Invalid Iceberg Avro metadata: {error}"))
+                })
+            },
+        )
+        .await?;
+    if expected.is_some_and(|expected| expected != size) {
         return Err(invalid(
             location,
             "Object size differs from Iceberg metadata",
         ));
     }
-    let version = identity.version.filter(|v| source::immutable(v));
-    parse(bytes, record, cache, source.zip(version)).await
-}
-
-async fn parse(
-    bytes: Bytes,
-    record: Record,
-    cache: &Index,
-    versioned: Option<([u8; 32], String)>,
-) -> Result<References, CatalogError> {
-    cache
-        .run(move |db| {
-            let Some(db) = db else {
-                return parse_container(&bytes, record);
-            };
-            if let Some((key, version)) = versioned {
-                let entry = Versioned {
-                    version,
-                    size: bytes.len() as u64,
-                    references: parse_container(&bytes, record)?,
-                };
-                manifest_cache::save(db, &key, &entry);
-                return Ok(entry.references);
-            }
-            let key = manifest_cache::key(&bytes, record)?;
-            if let Some(hit) = manifest_cache::lookup(db, &key) {
-                return Ok(hit);
-            }
-            let refs = parse_container(&bytes, record)?;
-            manifest_cache::save(db, &key, &refs);
-            Ok(refs)
-        })
-        .await
-        .map_err(|error| {
-            tracing::error!(?error, "Iceberg manifest reader failed");
-            CatalogError::Internal("Iceberg manifest reader failed".into())
-        })?
-        .map_err(|error| {
-            CatalogError::BadRequest(format!("Invalid Iceberg Avro metadata: {error}"))
-        })
+    if hit {
+        cache.version_hit(size);
+    }
+    Ok(references)
 }
 
 fn parse_container(bytes: &[u8], record: Record) -> ParseResult<References> {
@@ -856,7 +826,10 @@ fn parse_container(bytes: &[u8], record: Record) -> ParseResult<References> {
     } else {
         MAX_AVRO_BYTES
     } as usize;
-    let mut references = References::default();
+    let mut references = References {
+        encoded_bytes: bytes.len() as u64,
+        ..Default::default()
+    };
     iceberg_avro::visit_with_schema(bytes, limit, |schema, value| {
         if matches!(
             record,
@@ -949,7 +922,9 @@ fn reference(
             if matches!(record, Record::Manifest { preview: true })
                 && let Some(Value::Array(fields)) = optional(entry.get("partitions"))
             {
-                references.summaries.insert(path.clone(), fields.clone());
+                references
+                    .summaries
+                    .insert(path.clone(), fields.iter().map(Summary::from).collect());
             }
             let manifest = Manifest {
                 first_row: row_id(&entry)?,

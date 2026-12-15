@@ -45,6 +45,7 @@ pub(super) struct Pinned<'a> {
 }
 
 pub(super) struct Bound {
+    index: super::manifest_cache::Index,
     metadata: TableMetadata,
     requested: Option<i64>,
     schema: Value,
@@ -136,10 +137,14 @@ impl<'a> Pinned<'a> {
         requested: Option<i64>,
     ) -> Result<Bound, Failure> {
         let pointer = self.reader.table(table).await?;
-        let metadata = self.catalog.metadata(&pointer).await?;
+        let repo = &self.catalog.repository;
+        let index =
+            super::manifest_cache::Index::open(self.catalog.server.iceberg.cache.as_deref()).await;
+        let metadata = super::read_metadata(repo.id, &repo.layout, &pointer, &index).await?;
         let (_, id) = metadata.select_snapshot(requested)?;
         let schema = projection(&metadata, id)?;
         Ok(Bound {
+            index,
             metadata,
             requested,
             schema,
@@ -189,7 +194,7 @@ impl<'a> Pinned<'a> {
                     snapshot,
                     &bound.schema,
                     plan,
-                    self.catalog.server.iceberg.cache.as_deref(),
+                    &bound.index,
                 )
                 .await?
             }
