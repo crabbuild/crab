@@ -10,6 +10,10 @@ mod sql_worker;
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+// A supervisor may retry only an explicit loss of node authority. Ordinary
+// startup failures, signals and incomplete drains keep their usual status.
+const FENCED: u8 = 75;
+
 fn main() -> crab_server::Result<std::process::ExitCode> {
     // The child reads only the private pipe protocol. Never initialize server
     // configuration, peer credentials or the multithreaded runtime here.
@@ -23,8 +27,13 @@ fn main() -> crab_server::Result<std::process::ExitCode> {
         .thread_stack_size(WORKER_STACK_BYTES)
         .enable_all()
         .build()?;
-    runtime.block_on(cli::run())?;
-    Ok(std::process::ExitCode::SUCCESS)
+    match runtime.block_on(cli::run()) {
+        Err(crab_server::Error::CellStopped(cellar::sdk::NodeOutcome::Fenced { code, reason })) => {
+            tracing::error!(code, ?reason, "Cellar fenced the serving process");
+            Ok(std::process::ExitCode::from(FENCED))
+        }
+        result => result.map(|()| std::process::ExitCode::SUCCESS),
+    }
 }
 
 #[cfg(test)]

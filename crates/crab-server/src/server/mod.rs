@@ -421,6 +421,25 @@ fn lfs_read_cache(
     })
 }
 
+impl Config {
+    // A fleet may share a TLS certificate. Only the peer address names
+    // the same logical node across process generations.
+    fn cell_node_name(&self) -> String {
+        format!(
+            "crab-{}",
+            blake3::hash(self.cells.peer_advertise.as_str().as_bytes()).to_hex()
+        )
+    }
+
+    /// Wait for the previous serving lease to expire after a fenced process exits.
+    ///
+    /// Fails on a storage error or a lease still current after thirty seconds.
+    /// A replacement must still acquire its own authority during normal startup.
+    pub async fn wait_for_serving_lease_expiry(&self) -> Result<()> {
+        crate::cells::wait_for_lease_expiry(self, &self.cell_node_name()).await
+    }
+}
+
 /// Serve configured repositories and compiled React assets until shutdown.
 pub async fn serve(config: Config) -> Result<()> {
     config.validate()?;
@@ -519,12 +538,7 @@ pub async fn serve(config: Config) -> Result<()> {
         Arc::new(metrics.clone()),
     )?);
     let tls = crate::peer::tls::LoadedPeerTls::load(&config.cells)?;
-    // Cellar Preserve identifies a logical node by its stable peer address.
-    // A fleet may share a TLS certificate; that certificate cannot name a node.
-    let node_name = format!(
-        "crab-{}",
-        blake3::hash(config.cells.peer_advertise.as_str().as_bytes()).to_hex()
-    );
+    let node_name = config.cell_node_name();
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     let public_address = listener.local_addr()?;
     let management_listener = tokio::net::TcpListener::bind(config.management_listen).await?;
