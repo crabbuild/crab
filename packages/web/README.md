@@ -2,7 +2,7 @@
 
 `packages/web` is Crab’s public website and documentation app. It serves the marketing site at [crab.build](https://crab.build), the Crab Server, CLI and Rust SDK documentation, technical blog, changelog, pricing calculator, integration pages, and public CLI installer scripts.
 
-This package contains the web experience and its content pipeline. [Crab Server](../../crates/crab-server/) is the flagship product. The [serverless CLI and Git remote helper](../../crates/crab-cli/) ship independently.
+The home page introduces [Crab Server](../../crates/crab-server/). The `/cli` page covers the [serverless CLI and Git remote helper](../../crates/crab-cli/).
 
 ## What this app contains
 
@@ -227,7 +227,7 @@ Required blog attributes appear on the dashboard and article page:
 - **Audience**: a short description of the intended reader
 - **Tags**: one or more topic labels
 - **Reading time**: calculated automatically; do not add it to frontmatter
-- **Feature layout**: set `presentation: "feature"` only for a flagship article that needs the long-form hero, scale explorer, and reading rail
+- **Feature layout**: set `presentation: "feature"` for articles that need the long-form hero, scale explorer, and reading rail
 
 ## Author Library guides
 

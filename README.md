@@ -19,9 +19,9 @@
   <a href="https://crab.build">Website</a>
 </p>
 
-**Crab Server** (`crab-server`) is Crab’s flagship product for managed Git
-services and enterprise teams. Teams can review code, merge pull requests,
-and explore datasets at a specific commit in one repository.
+**Crab Server** (`crab-server`) hosts Git repositories for enterprise teams
+and managed Git services. Teams can review code, merge pull requests, and
+explore datasets at a specific commit.
 
 Operators connect the server to Amazon S3, Google Cloud Storage, or Azure Blob
 Storage. The server manages sign-in, team permissions, and repository policy.

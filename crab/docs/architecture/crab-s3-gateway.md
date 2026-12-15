@@ -348,13 +348,12 @@ versions, fixture hash, suite, assertion counts, request/byte counts, latency,
 RSS, disk usage and terminal state. Run independent Git/SDK reads to verify
 visible results, not only gateway responses.
 
-Use per-checkout external Cargo artifacts following root AGENTS.md. Once the
-crate exists, narrow commands are `cargo test -p crab-s3-gateway --locked --test
-<target>` and `cargo clippy -p crab-s3-gateway --all-targets --locked -- -D warnings`,
-with CARGO_TARGET_DIR explicitly set. Test targets below are planned names.
-Run broad/live/process-kill and performance suites in CI or a dedicated test
-environment. Pin the client toolchain and check applicable MSRV rather than
-assuming the gateway can use a newer toolchain than its dependencies permit.
+Follow the [workspace build rules](../../../AGENTS.md#build-and-test).
+Run `cargo test -p crab-s3-gateway --locked --lib` and
+`cargo clippy -p crab-s3-gateway --all-targets --locked -- -D warnings`.
+The test names below describe proposed coverage. Use CI or a dedicated
+environment for live provider, process termination, and performance tests.
+Pin client versions and verify the minimum supported Rust version.
 
 ## Phase 0 — Freeze namespace and compatibility contracts
 
