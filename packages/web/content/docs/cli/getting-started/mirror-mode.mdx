@@ -151,9 +151,9 @@ remote use the same dependency gate without recursively running the mirror.
 
 Installation honors `core.hooksPath` and is idempotent for recognized Crab
 hooks. An unknown/custom pre-push hook is left unchanged and installation
-fails with manual-composition guidance. Do not simply append two commands
-that both read stdin: the first can consume the batch and leave the second
-with nothing to check. A manual wrapper must retain and supply the complete
+fails with manual-composition guidance. If two commands read the same stdin
+stream, the first can consume the batch and leave the second with nothing
+to check. A manual wrapper must retain and supply the complete
 batch to every input consumer and propagate every failure. Status only
 attests exact recognized Crab hook contents, not arbitrary custom wrappers.
 Post-checkout and post-merge installation preserves adjacent custom commands.

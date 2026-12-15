@@ -1,6 +1,6 @@
 ---
 title: "Results workspace"
-description: "Compare captured experiment metrics, curves, and evidence; retain immutable reports."
+description: "Compare experiment metrics and curves, then save an immutable report."
 meta:
   contentType: How-to
   goal: "Compare real runs and recover a published immutable comparison."
@@ -9,10 +9,22 @@ meta:
 
 # Results workspace
 
-Crab captures effective parameters before execution and retains declared metrics,
-plots, outputs, stage witnesses, checkpoint records, and logs before an experiment
-worktree is removed. Results have a separate versioned contract; existing
-experiment metadata keeps its original format.
+Use **Data Workflows → Results** in Crab Desktop to compare experiments.
+The CLI can inspect the same runs and publish a comparison for review.
+
+| Task | Command | What you get |
+| --- | --- | --- |
+| Find a run | `crab results list` | Experiment IDs to use in later commands |
+| Inspect one run | `crab results show` | Captured parameters and observations |
+| Compare two runs | `crab results compare` | Differences relative to the baseline |
+| Save a comparison | `crab results report create` | An immutable report with its own ID |
+| Share offline | `crab results report export` | An HTML file that opens in a browser |
+
+## What a run retains
+
+Crab captures parameters before execution. Before removing the experiment
+worktree, it saves declared metrics, plots, outputs, stage records, checkpoints,
+and logs. Existing experiment metadata keeps its original format.
 
 Input witnesses retain the content hashes admitted before execution, including
 directory and generated inputs. External input locations are omitted; their
@@ -277,6 +289,6 @@ Template metadata never overwrites authored columns; use DVC anchors for
 revision/grouping fields rather than assuming their generated names.
 
 Bound sliders, menus and selection brushes operate on retained observations.
-They do not change frozen metrics or rerun models. Compound templates own their
-interactions; automatic linked cursors remain limited to compatible simple
+They do not change frozen metrics or rerun models. Compound templates define their own
+interactions. Automatic cursor linking applies only to compatible individual
 curves. Existing point/series/byte budgets and offline data restrictions apply.

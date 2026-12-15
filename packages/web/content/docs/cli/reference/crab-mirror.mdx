@@ -29,9 +29,9 @@ the destination before using the plan-first workflow for a first import.
 
 The source namespace is complete, including `refs/remotes/crab/*`. Destination
 tracking is disabled in the mirror cache so pushing cannot overwrite genuine
-source refs. These refs participate in drift checks, pointer discovery and plans
-just like branches and tags; deletion approval cannot turn a source-present ref
-into a destination-only deletion.
+source refs. Crab includes these refs alongside branches and tags in drift
+checks, pointer discovery, and mirror plans. Deletion approval never applies
+to a ref that still exists at the source.
 
 Without an integrity flag, `crab mirror` preserves its original full-mirror
 behavior: destination refs that no longer exist in the source are deleted.
@@ -179,9 +179,9 @@ Crab refs only from the named source. It is blocked if pointer data is
 incomplete, a ref is truly diverged, a common ref is ahead in Crab, or any
 required observation is unverifiable.
 
-The plan records a separate `destination_identity` for the resolved storage
-transport and repository scope, not just the bucket name in the URL. Changing
-endpoint, account or addressing context requires a new plan even if the
+The plan binds `destination_identity` to the resolved storage transport and
+repository scope. Changing the endpoint, account, or addressing context
+requires a new plan even if the bucket name stays the same and the
 destination contains identical refs and metadata. Apply checks this identity
 before accepting an already-converged replay as well as before publication.
 Credential rotation alone does not change that identity; a refresh that
