@@ -94,9 +94,18 @@ pub async fn store_read_capture(
         bytes: 0,
         first: None,
     };
+    let upload = |pointer: &ObjectPointer, bytes| {
+        let path = layout.read_retention_object_path(owner, &pointer.hash);
+        async move { layout.store().put_if_absent_verified(&path, bytes).await }
+    };
+    let mut head = None;
     // Pages contain only bounded pointer records. Catalog pages and payloads
     // remain cold; a million mutable refs never become one unbounded claim.
     for chunk in sorted.rchunks(RUNS_PER_PAGE) {
+        // Drain before encoding another page to keep at most one page in memory.
+        if let Some(write) = head.take() {
+            write.await?;
+        }
         for pointer in chunk {
             super::root::validate_capsule_pointer(pointer)?;
         }
@@ -114,7 +123,8 @@ pub async fn store_read_capture(
             runs,
             next: capture.first.take(),
         };
-        let pointer = write_object(layout, owner, &page, MAX_PAGE_BYTES).await?;
+        let (pointer, bytes) = encode_object(&page, MAX_PAGE_BYTES)?;
+        head = Some(upload(&pointer, bytes));
         capture.pages += 1;
         capture.bytes = capture
             .bytes
@@ -127,7 +137,15 @@ pub async fn store_read_capture(
             "selected catalog source is absent from captured runs",
         ));
     }
-    let pointer = write_object(layout, owner, &capture, MAX_CAPTURE_BYTES).await?;
+    // Only the subsequent claim publishes this private chain to GC. The
+    // descriptor already knows the head hash, so verify both in one round.
+    let (pointer, bytes) = encode_object(&capture, MAX_CAPTURE_BYTES)?;
+    let descriptor = upload(&pointer, bytes);
+    if let Some(page) = head {
+        futures_util::future::try_join(page, descriptor).await?;
+    } else {
+        descriptor.await?;
+    }
     Ok((pointer.hash, pointer.size))
 }
 
@@ -290,12 +308,7 @@ impl RetainedReadCapture {
     }
 }
 
-async fn write_object(
-    layout: &StoreLayout<Store>,
-    owner: &str,
-    value: &impl Serialize,
-    maximum: u64,
-) -> Result<ObjectPointer> {
+fn encode_object(value: &impl Serialize, maximum: u64) -> Result<(ObjectPointer, Bytes)> {
     let bytes = serde_json::to_vec(value).map_err(record_error)?;
     if bytes.len() as u64 > maximum {
         return Err(corrupt("capture object exceeds its byte bound"));
@@ -304,14 +317,7 @@ async fn write_object(
         hash: blake3::hash(&bytes).to_hex().to_string(),
         size: bytes.len() as u64,
     };
-    layout
-        .store()
-        .put_if_absent_verified(
-            &layout.read_retention_object_path(owner, &pointer.hash),
-            Bytes::from(bytes),
-        )
-        .await?;
-    Ok(pointer)
+    Ok((pointer, Bytes::from(bytes)))
 }
 
 async fn read_object<T: DeserializeOwned>(

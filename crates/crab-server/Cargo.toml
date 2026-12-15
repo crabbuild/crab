@@ -23,7 +23,7 @@ crab-cache = { workspace = true, features = ["local-cache"], optional = true }
 crab-cache-store = { workspace = true, optional = true }
 crab-workflow = { workspace = true }
 csv = "1.4"
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio"] }
 bytes = { workspace = true }
 blake3 = { workspace = true }
 clap = { version = "4", features = ["derive"] }

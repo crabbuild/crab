@@ -1,4 +1,9 @@
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
+use tokio::sync::OnceCell;
 
 use axum::{
     Router,
@@ -67,14 +72,68 @@ impl Admission {
     }
 }
 
+type Confirmation = Result<OwnerProof, Arc<crate::cells::Error>>;
+
+#[derive(Default)]
+struct QueryOwners(Mutex<HashMap<Uuid, Weak<OnceCell<Confirmation>>>>);
+
+impl QueryOwners {
+    async fn confirm(
+        &self,
+        repo: Uuid,
+        lookup: impl Future<Output = crate::cells::Result<OwnerProof>>,
+    ) -> Confirmation {
+        let group = {
+            let mut pending = self
+                .0
+                .lock()
+                .map_err(|_| crate::cells::Error::Unavailable)?;
+            pending.retain(|_, group| group.strong_count() != 0);
+            let entry = pending.entry(repo).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let group = Arc::new(OnceCell::new());
+                *entry = Arc::downgrade(&group);
+                group
+            })
+        };
+        group
+            .get_or_init(|| async {
+                // Close membership *before* asking Cellar. Even a request arriving
+                // during the lookup needs its own proof. Cancellation can elect a
+                // new initializer, which must leave any newer group alone.
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                {
+                    let mut pending = self
+                        .0
+                        .lock()
+                        .map_err(|_| crate::cells::Error::Unavailable)?;
+                    if pending
+                        .get(&repo)
+                        .is_some_and(|slot| slot.ptr_eq(&Arc::downgrade(&group)))
+                    {
+                        pending.remove(&repo);
+                    }
+                }
+                lookup.await.map_err(Arc::new)
+            })
+            .await
+            .clone()
+    }
+}
+
 pub(crate) struct Routing {
+    queries: QueryOwners,
     node: OwnerNode,
     client: reqwest::Client,
 }
 
 impl Routing {
     pub(crate) fn new(node: OwnerNode, client: reqwest::Client) -> Self {
-        Self { node, client }
+        Self {
+            node,
+            client,
+            queries: QueryOwners::default(),
+        }
     }
 
     pub(crate) fn is_local(&self, proof: &OwnerProof) -> bool {
@@ -116,7 +175,16 @@ pub(crate) async fn dispatch(
     let Some(client) = server.cells() else {
         return Dispatch::Response(unavailable());
     };
-    let proof = match client.repository_owner(repo).await {
+    let lookup = client.repository_owner(repo);
+    let proof = if forwarded.is_none()
+        && surface == Surface::Public
+        && crate::iceberg::browser::is_query(&request)
+    {
+        routing.queries.confirm(repo, lookup).await
+    } else {
+        lookup.await.map_err(Arc::new)
+    };
+    let proof = match proof {
         Ok(proof) => proof,
         Err(error) => {
             tracing::warn!(repository = %repo, %error, "Repository owner could not be confirmed");
@@ -285,5 +353,64 @@ async fn receive(
     match router.oneshot(request).await {
         Ok(response) => response,
         Err(never) => match never {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test(start_paused = true)]
+    async fn query_owners_close_the_group_before_the_cell_read() {
+        let owners = QueryOwners::default();
+        let repo = Uuid::now_v7();
+        let probes = AtomicUsize::new(0);
+        let probe = async |epoch| {
+            probes.fetch_add(1, Ordering::Relaxed);
+            Ok(OwnerProof {
+                epoch,
+                node: OwnerNode {
+                    name: "owner".into(),
+                    advertise: "localhost".into(),
+                    generation: "one".into(),
+                },
+            })
+        };
+        let (started, wait) = tokio::sync::oneshot::channel();
+        let (first, sibling, other, late) = tokio::join!(
+            biased;
+            owners.confirm(repo, async {
+                started.send(()).unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                probe(1).await
+            }),
+            owners.confirm(repo, probe(1)),
+            owners.confirm(Uuid::now_v7(), probe(2)),
+            async {
+                wait.await.unwrap();
+                owners.confirm(repo, probe(3)).await
+            },
+        );
+        assert_eq!(first.unwrap().epoch, 1);
+        assert_eq!(sibling.unwrap().epoch, 1);
+        assert_eq!(other.unwrap().epoch, 2);
+        assert_eq!(late.unwrap().epoch, 3);
+        assert_eq!(probes.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_owner_lookup_is_shared_only_with_waiting_siblings() {
+        let owners = QueryOwners::default();
+        let repo = Uuid::now_v7();
+        let fail = || async { Err(crate::cells::Error::Unavailable) };
+        let (first, sibling) =
+            tokio::join!(owners.confirm(repo, fail()), owners.confirm(repo, fail()));
+        let error = first.unwrap_err();
+        assert!(Arc::ptr_eq(&error, &sibling.unwrap_err()));
+        assert!(!Arc::ptr_eq(
+            &error,
+            &owners.confirm(repo, fail()).await.unwrap_err()
+        ));
     }
 }

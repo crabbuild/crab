@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use axum::{
     Extension, Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{DefaultBodyLimit, MatchedPath, Path, Query, Request, State},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -29,6 +29,16 @@ const BROWSE_PAGE_SIZE: usize = 100;
 const SNAPSHOT_LIMIT: usize = 50;
 const MAX_SCHEMA_BYTES: usize = 512 * 1024;
 
+const QUERY: &str = "/api/repos/{owner}/{name}/tables/query";
+
+pub(crate) fn is_query(request: &Request) -> bool {
+    request.method() == axum::http::Method::POST
+        && request
+            .extensions()
+            .get::<MatchedPath>()
+            .is_some_and(|path| path.as_str() == QUERY)
+}
+
 pub(crate) fn routes() -> Router<Arc<Server>> {
     let routes = Router::new()
         .route("/api/repos/{owner}/{name}/tables", get(browse).post(apply))
@@ -36,10 +46,7 @@ pub(crate) fn routes() -> Router<Arc<Server>> {
             "/api/repos/{owner}/{name}/tables/rows",
             get(super::preview::fetch),
         );
-    let routes = routes.route(
-        "/api/repos/{owner}/{name}/tables/query",
-        axum::routing::post(super::query::execute),
-    );
+    let routes = routes.route(QUERY, axum::routing::post(super::query::execute));
     let routes = routes.route(
         "/api/repos/{owner}/{name}/tables/compute",
         get(super::query::access::manage).put(super::query::access::manage),

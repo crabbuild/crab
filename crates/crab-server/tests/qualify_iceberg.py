@@ -232,6 +232,38 @@ def new_request_id():
     return uuid.UUID(int=bits | (uuid.uuid4().int & ((1 << 62) - 1)))
 
 
+def timed_query(response, start, received):
+    elapsed = (time.monotonic() - start) * 1000
+    parts = response.headers["server-timing"].split(",")
+    phases = {name.strip(): float(value) for name, value in
+              (part.split(";dur=") for part in parts)}
+    assert len(parts) == len(phases) and phases.keys() == {
+        "admit", "view", "retain", "claim", "bind", "plan", "manifests",
+        "read", "execute", "finish", "release", "authorize",
+        "http_auth", "http_policy", "http_owner", "http_archive", "http_extract", "http_response",
+    }, phases
+    assert all(value >= 0 for value in phases.values()), phases
+    # The HTTP library buffers the full body before returning. Keep client
+    # decoding and result checks out of the transport and outer dispatch gap.
+    http = (received - start) * 1000
+    outside = http - sum(phases.values())
+    phases["client"] = elapsed - http
+    assert outside >= -0.01, (elapsed, phases)
+    phases["outside"] = max(0, outside)
+    return elapsed, phases
+
+
+def report_tail(label, samples):
+    times = [elapsed for elapsed, _ in samples]
+    p95 = statistics.quantiles(times, n=20, method="inclusive")[18]
+    # Attribute the actual slow requests. Summing independent percentiles
+    # would combine different requests and overstate their combined cost.
+    tail = [phases for elapsed, phases in samples if elapsed >= p95]
+    means = {name: round(statistics.mean(row[name] for row in tail), 2) for name in tail[0]}
+    print(label, "median ms", round(statistics.median(times), 2), "p95 ms", round(p95, 2),
+          "tail samples", len(tail), "mean phase ms", means, flush=True)
+
+
 def native_fleet(spark):
     """Require two remote scans, including after delete-aware hash exchange."""
     names = ("fleet_events", "fleet_lookup")
@@ -288,6 +320,7 @@ def native_fleet(spark):
         start = time.monotonic()
         response = requests.post(f"{endpoint}/query", headers=headers, cookies=session.cookies,
                                  timeout=60, json=body)
+        received = time.monotonic()
         if response.status_code == 503:
             return None
         response.raise_for_status()
@@ -308,7 +341,7 @@ def native_fleet(spark):
                 assert scan["exchange_bytes"] > 9 * 256 * 1024 >= scan["checkpoint_bytes"] > 0, scan
                 print("Native fleet wide Spark matched, exchange bytes", scan["exchange_bytes"],
                       "checkpoint bytes", scan["checkpoint_bytes"], flush=True)
-        return (time.monotonic() - start) * 1000
+        return timed_query(response, start, received)
 
     large = dict(sources[0], table="fleet_large")
     expected = spark.sql("""SELECT dept AS k, count(*) AS n, sum(id) AS total
@@ -344,9 +377,8 @@ def native_fleet(spark):
                 wave = list(pool.map(sample, [job] * 4))
                 assert any(value is not None for value in wave), "no forward progress"
                 times.extend(value for value in wave if value is not None)
-        print("Native fleet", index, "Spark matched", len(times), "admitted",
-              40 - len(times), "busy, median ms", round(statistics.median(times), 2),
-              "p95 ms", round(statistics.quantiles(times, n=20, method="inclusive")[18], 2), flush=True)
+        report_tail(f"Native fleet {index} Spark matched {len(times)} admitted {40 - len(times)} busy",
+                    times)
 
     # Bound probes independently of SQL throughput. Verify the actual branch
     # head so a quick error or stale reply cannot count as good latency.
@@ -449,13 +481,17 @@ def compare_native_queries(spark):
     }
     commit = session.get(endpoint, params={"rev": "dev"}).json()["commit"]
 
+    samples = []
+
     def query(sql, *, metrics=None, scans=None, request_id=None, **sources):
         request_id = request_id or new_request_id()
         inputs = [dict(alias=alias, namespace=["qualification"], table=name, snapshot=snapshot)
                   for alias, (name, snapshot) in sources.items()]
+        start = time.monotonic()
         response = session.post(f"{endpoint}/query", headers=headers, timeout=60, json={
             "rev": "dev", "request_id": str(request_id), "inputs": inputs, "sql": sql,
         })
+        received = time.monotonic()
         response.raise_for_status()
         assert response.headers["x-crab-commit"] == commit
         bound = json.loads(response.headers["x-crab-table-inputs"])
@@ -468,7 +504,9 @@ def compare_native_queries(spark):
             snapshot = sources[item["alias"]][1]
             if snapshot is not None:
                 assert item["snapshot"] == snapshot
-        return pa.ipc.open_stream(response.content).read_all().to_pylist()
+        rows = pa.ipc.open_stream(response.content).read_all().to_pylist()
+        samples.append(timed_query(response, start, received))
+        return rows
 
     for snapshot, expected_files in ((str(previous), 1), (None, 2)):
         version = f" VERSION AS OF {snapshot}" if snapshot else ""
@@ -614,6 +652,7 @@ def compare_native_queries(spark):
                    a=("v3_changes", None), b=("upgraded_deletes", None))
     assert joined == [{"n": 2, "total": 3}]
     session.close()
+    report_tail("Native SQL mixed reads", samples)
     print(f"Native SQL matched Spark rows and counts across {reads} reads and passed the join", flush=True)
 
 

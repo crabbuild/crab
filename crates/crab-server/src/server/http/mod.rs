@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 mod boundary;
-pub(crate) use boundary::is_local_host;
+pub(crate) use boundary::{HandlerTiming, is_local_host};
 mod moved;
 pub(crate) mod owner;
 

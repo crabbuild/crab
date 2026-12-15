@@ -85,21 +85,45 @@ on the deployment and compaction schedule.
 
 ### Execution and admission
 
+- For the SQL POST, the [public router](../../../crates/crab-server/src/server/http/owner.rs)
+  groups requests to the same repository during a one-millisecond timer.
+  Scheduling can add delay. The router closes the group before asking
+  Cellar for the owner. Members share that result, including failure.
+  Requests arriving during the lookup start a new group. Forwarded
+  requests independently verify the owner and epoch. Each request still
+  passes the usual identity, repository, archive and query checks.
+  The [HTTP boundary](../../../crates/crab-server/src/server/http/boundary.rs)
+  skips the outbound webhook wake for this route. SQL updates private
+  retry and history state and never enqueues an event. Other POST routes and periodic
+  webhook discovery keep their existing behavior.
 - The [shared reader](../../../crates/crab-server/src/iceberg/snapshot.rs)
   captures a native GC claim for the view used for Git lookups. Overlapping
   readers on one replica can share that claim only for the same repository,
   ownership epoch, placement identity and Git state digest. The digest covers
   the root and visible ref transactions. Readers still independently resolve
-  revisions and hold their own pins. A weak reference cannot keep a claim
-  alive once the last reader leaves. Browser previews release their pins
-  after capturing files and masks. SQL retains the view because the worker can
-  request more groups. Losing the pin cancels the query and discards output.
+  revisions and hold their own pins. The [capture writer](../../../crates/crab-metadata/src/capsule_protocol/read_capture.rs)
+  writes the last inventory page and the small descriptor concurrently.
+  Both must verify before the claim can be created. Earlier pages drain
+  one at a time. Browser previews release their pins after capturing
+  files and masks. SQL retains the view because the worker can request
+  more groups. Losing the pin cancels the query and discards output.
+  After successful local execution a replica can keep up to eight retention
+  claims for three seconds each. The timer starts before fenced release.
+  This can defer table GC during a gap between queries. A second completion
+  cannot extend a running timer. Expiry and shutdown drop the extra owner
+  independently of active readers. A subsequent reader still observes GC
+  barriers, opens the current Git view and acquires a valid pin. Idle
+  claims hold no query slot, Git reader, caller identity or table data.
+  Distributed execution and peer scans do not start idle timers. Their
+  claims drain when the last reader finishes.
 - The [Repository Cell](../../../crates/crab-server/src/cells/repository/iceberg_query.rs)
   admits four distinct concurrent requests per repository. A request ID
   has at most one active attempt across the fleet. Admission checks
   one durable UUIDv7 pin and up to four live documents in one transaction.
-  New pins also reclaim up to four expired pins in issuance order. Retained
-  storage scales with admissions in the retry window. Idle repositories
+  Consecutive accepted claims in one command reuse the live scan,
+  updated in input order. A rejection or any other action invalidates it.
+  The first pin write sweeps expired pins once in issuance order, up to
+  four per input in the command (16 maximum). Retained storage scales with admissions in the retry window. Idle repositories
   retain expired pins until new admissions. Checkpoints address the
   request ID directly and verify the active lease. Live and recoverable
   attempts cannot be displaced by unrelated requests. The server captures a candidate Git
@@ -107,9 +131,18 @@ on the deployment and compaction schedule.
   and request digest together with the commit before any table lookup.
   An isolated local query uses two ledger mutations including release.
   Each replica collects overlapping claims and releases while a commit
-  is in flight for that repository. The first request starts immediately.
-  Up to four queued requests share a mutation with independent savepoints.
-  A stale lease cannot undo a sibling's claim. Large checkpoints and
+  is in flight for that repository. With multiple occupied query slots,
+  a claim sharing a live or warm view can wait up to four milliseconds
+  for readers still opening Git. Scheduling can take longer. If the Cell admits several fresh claims in one transaction,
+  the first successful release can wait for that many queued requests.
+  The wait ends when the queue reaches that size or after one quarter of
+  the measured admission round trip, capped at 40 ms. Delays below 1 ms
+  are skipped. Isolated requests, errors and recovery never start a
+  release timer. Each caller waits for its own fenced outcome before
+  receiving rows. Up to four requests share a mutation. Claims and
+  local releases validate before writing. Distributed cleanup retains a
+  separate savepoint because it can stage chunk deletes before a stale
+  lease is rejected. Storage errors abort the whole command. Large checkpoints and
   recovery transitions still run individually. Distributed
   execution registers a plan, checkpoints every mapper in an exchange
   and persists the final outputs from peers. On a fresh query, the
@@ -157,6 +190,48 @@ on the deployment and compaction schedule.
   More than 10,000 output rows or 4 MiB of Arrow IPC fails the entire query.
   Unsupported inputs include encrypted files, Avro, nested fields, lineage
   projections and omitted identity partition fields.
+
+### Diagnosing slow SQL
+
+Successful responses include [Server-Timing](../../../crates/crab-server/src/iceberg/query/timing.rs)
+durations in milliseconds. The [HTTP boundary](../../../crates/crab-server/src/server/http/boundary.rs)
+measures the local owner's middleware around the query handler. The
+coordinator tracks successive intervals from handler entry through the
+final access check. Repeated intervals accumulate. Parallel reads
+contribute elapsed wall time once. No statement text, paths or identities
+are included.
+
+| Metric | Work included |
+| --- | --- |
+| `http_auth` | Principal authentication |
+| `http_policy` | Ingress checks, mutation policy and repository membership |
+| `http_owner` | Repository owner routing and local admission |
+| `http_archive` | Archive check and principal handoff |
+| `http_extract` | Route dispatch and request extraction including JSON |
+| `http_response` | Audit, task handoff and response preparation after the last access check |
+| `admit` | Repository access, request validation and coordinator scheduling |
+| `view` | GC barriers, opening the Git view and resolving a revision, including a pinned retry |
+| `retain` | Establishing or waiting for a GC claim and acquiring a pin |
+| `claim`, `release` | Repository Cell admission and fenced release, including batch queues |
+| `bind` | Resolving source tables, metadata and schemas |
+| `plan` | Worker launch and waiting for DataFusion plans after binding |
+| `manifests` | Preparing input scans, including manifest pruning and delete preparation |
+| `read` | Servicing local Parquet requests, including footer inspection and prefetch |
+| `execute` | Scheduling, worker and pipe waits, and distributed dispatch, checkpoints and reduction |
+| `finish` | Finishing the Git read, checking the pin and encoding input metrics |
+| `authorize` | Coordinator access checks after binding, scan preparation and release |
+
+The worker can start while the server binds tables. Peer work can overlap
+local reads. Treat `execute` as elapsed time outside those local intervals.
+It includes waits for peers and does not measure worker CPU or sum remote
+I/O. The [Spark qualification](../../../crates/crab-server/tests/qualify_iceberg.py)
+reports the mean phase times of the requests at or above client p95.
+`client` covers decoding and result checks after the HTTP client has
+buffered the response. `outside` covers transport, body transfer, outer
+dispatch and any additional forwarding hop. The forwarding replica
+preserves the owner's timings without adding overlapping intervals.
+Compare equivalent workloads and admission rates. Adding
+per-phase percentiles would mix unrelated requests.
 
 ### Storage pressure
 
@@ -734,6 +809,191 @@ and memory pressure varied on the same host. Sharing reduced storage
 traffic, but p95 increased in three pairs. Repeat on isolated hosts with
 per-stage latency and memory measurements before setting a latency target.
 Sustained pressure and repeated failover across physical hosts remain open.
+
+#### Attributing SQL latency on local RustFS
+
+Four paired trials used the same direct RustFS endpoint and one local
+replica. Both release builds included the phase clock. The baseline used
+the shared claim path at `96fe48426a9`. The changed build overlapped the
+two final capture writes and briefly collected claims sharing a view.
+Each trial restarted the server, discarded one warmup wave, then ran
+20 waves of four concurrent requests with fresh IDs. Each wave queried
+a 1,000-row range, a 200,000-row partition, an 800,000-row aggregate
+and a 40,000-row grouping. All 640 responses matched the pinned Git
+commit and expected Arrow rows. Durations include client decoding.
+
+| Pair | Median ms, baseline → changed | p95 ms, baseline → changed |
+| --- | ---: | ---: |
+| 1, baseline first | 526 → 1,263 | 1,436 → 1,989 |
+| 2, changed first | 1,808 → 1,452 | 2,665 → 2,218 |
+| 3, changed first | 1,866 → 1,562 | 2,502 → 2,436 |
+| 4, baseline first | 1,831 → 1,484 | 2,688 → 2,108 |
+| Pooled | 1,689 → 1,465 | 2,581 → 2,198 |
+
+The table below shows selected mean intervals in milliseconds across
+the 16 slowest requests per build. Client time also includes the other
+phases listed in [Diagnosing slow SQL](#diagnosing-slow-sql).
+
+| Build | Client | Retain | Claim | Release | Read | Execute | Outside |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 2,688 | 935 | 796 | 510 | 8 | 6 | 402 |
+| Changed | 2,385 | 747 | 531 | 580 | 13 | 18 | 414 |
+
+Durable Repository Cell receipts accounted for 320 claims and 320
+releases per build. Claim commands fell from 151 to 80, one per wave.
+Release commands fell from 164 to 160. Retention and the two Cell
+intervals still accounted for 78% of elapsed time in the changed tail.
+Those intervals include storage waits. Average release time increased
+by 70 ms. In these trials `Outside` still included middleware and client
+decoding. The follow-up measurements separate those intervals.
+
+Pooled p95 fell 14.8%, with one regression in four pairs. Host memory
+pressure varied. Two additional runs of the build before claim sharing
+had a pooled p95 of 2,982 ms across 160 requests. Separate proxy probes
+also saw large swings. With no injected delay, p95 was 1,931 ms on
+the baseline and 2,701 ms on the changed build during concurrent work.
+On the baseline, adding 5 ms per Parquet GET raised the mean read
+interval from 23 to 74 ms. These probes help identify the affected
+phase. They cannot establish a stable latency improvement under load.
+
+#### Release batching and short retention reuse on local RustFS
+
+Compared the release build at `933a327e433` with the same build profile
+after adding release batching, warm local claims and HTTP timings.
+One local Crab replica served four concurrent requests per wave. Each
+workload discarded a warmup wave and used fresh UUIDv7 IDs. The binary
+order was baseline, changed, changed, baseline with the workload order
+reversed in alternate trials. A loopback proxy connected both builds
+to the same RustFS instance.
+
+- Mixed waves ran the range, partition, aggregate and grouping queries
+  above. Each build ran 20 measured waves per trial.
+- Scalar and grouped waves both read the same 200,000 rows from shard
+  zero and returned one row. Each label repeats the SHA-256 hex digest
+  of its decimal ID four times. The scalar query took the minimum label
+  and count. The grouped query built 200,000 groups, ordered by descending
+  count and ascending label, and returned the first group. Each build ran
+  ten waves per trial. Sampling worker RSS every 60 ms plus process listing
+  time provides a lower bound on peak usage. This exercises worker memory
+  through query state. The host had no imposed memory limit.
+- Delayed trials added 75 ms before forwarding each retention or Cellar
+  log PUT. Other traffic ran without injected delay. Background RustFS
+  latency and host load could still vary.
+
+All 1,280 measured responses in the completed trials matched the expected
+Arrow values and Git commit. One earlier mixed trial with delayed writes
+returned HTTP 503 after a 24.7-second gap in recorded storage traffic.
+Cellar reported `NodeLeaseExpired` against a ten-second serving lease.
+The trace does not identify the cause. The fixture restarted the server
+and repeated that entire workload with new IDs. The table excludes the
+interrupted trial, including its 32 completed requests.
+
+| Workload | Queries per build | Median ms, baseline → changed | p95 ms, baseline → changed |
+| --- | ---: | ---: | ---: |
+| Mixed | 160 | 1,317 → 1,016 | 2,013 → 2,358 |
+| Mixed, delayed | 160 | 1,902 → 1,375 | 2,913 → 2,091 |
+| Scalar | 80 | 1,312 → 1,170 | 2,674 → 1,899 |
+| Scalar, delayed | 80 | 2,091 → 1,650 | 2,854 → 2,270 |
+| Grouped | 80 | 1,398 → 1,193 | 2,266 → 1,794 |
+| Grouped, delayed | 80 | 2,322 → 1,635 | 2,837 → 3,000 |
+| Pooled | 640 | 1,772 → 1,340 | 2,797 → 2,386 |
+
+The two builds issued 31,520 Parquet GETs each. Peak sampled aggregate
+worker RSS on the changed build reached 171 MiB for scalar queries and
+434 MiB for grouping. Both builds used the same 128 MiB DataFusion
+memory pool per worker. That budget covers tracked allocations only.
+
+Repository Cell receipts accounted for all 640 claims and 640 releases
+per build. Release commands fell from 320 to 186. Claim commands grew
+from 160 to 174. Average release time fell from 521 to 349 ms and
+retention from 509 to 79 ms. Average admission time in `claim` rose
+from 276 to 536 ms. Completing retention earlier lets requests reach
+admission at different times. Sampling alone cannot explain how much
+of the increase came from contention.
+
+Pooled p95 improved 14.7%, but the mean of the slowest 32 requests
+barely changed (2,908 → 2,905 ms). On the changed build those requests
+averaged 1,098 ms in release, 677 ms in admission and 689 ms across
+HTTP middleware. Of the middleware time, 679 ms went to
+[repository owner routing](../../../crates/crab-server/src/server/http/owner.rs),
+including the [Cell owner lookup](../../../crates/crab-server/src/cells/client.rs).
+The remaining client and transport time averaged 3 ms combined.
+For mixed requests without delay, owner routing averaged 1,032 ms
+in the slowest 5%. For grouping with delayed writes, release averaged
+2,201 ms in the slowest 5%. These are small samples from one host.
+
+Both regressions were retested in two more pairs, alternating which
+binary ran first. These 480 additional requests are separate from the
+matrix above. Mixed p95 fell from 2,234 to 1,924 ms and grouped p95 with
+delayed writes fell from 3,132 to 3,057 ms. Release commands fell from
+120 to 77 and mean retention time from 492 to 80 ms. Claim time again
+rose, from 323 to 562 ms. The command reduction held across trials.
+The direction of p95 changes for individual workloads varied.
+
+The first three-replica qualification caught a remaining idle claim
+after distributed execution. With idle timers restricted to local
+execution, the unchanged five-minute Spark gate matched 1,074 admitted
+queries, returned 358 busy responses and found zero active retention
+claims on shutdown.
+
+#### Repository owner lookup and Cell admission on local RustFS
+
+The next comparison used `ad5da534ffe` as its baseline. It repeated the
+four-client protocol above in both binary orders. Each trial discarded
+one warmup wave per workload. All 1,280 measured responses matched
+the expected Arrow rows and pinned Git commit. The proxy counted 31,520
+Parquet GETs per build. Peak sampled aggregate worker RSS reached 171 MiB
+for scalar queries and 432 MiB for grouping on the changed build.
+
+| Workload | Requests per build | Baseline p95 (ms) | Changed p95 (ms) |
+| --- | ---: | ---: | ---: |
+| Mixed | 160 | 2,626 | 1,538 |
+| Scalar | 80 | 2,469 | 1,754 |
+| Grouped | 80 | 3,208 | 1,588 |
+| Mixed, delayed | 160 | 4,690 | 2,239 |
+| Scalar, delayed | 80 | 8,515 | 1,751 |
+| Grouped, delayed | 80 | 4,127 | 2,221 |
+| All delayed writes | 320 | 4,781 | 2,213 |
+| All requests | 640 | 4,378 | 1,928 |
+
+Per-phase p95 fell from 838 to 3.2 ms for owner routing, 1,688 to
+823 ms for admission and 1,313 to 979 ms for fenced release. These
+percentiles come from separate distributions. The slowest 32 changed
+requests still spent an average of 857 ms waiting for release and
+763 ms in admission. Without injected delay mean release time was
+essentially unchanged at 350 versus 351 ms.
+
+Each build recorded 640 claims and 640 releases. The number of commands
+carrying those outcomes fell from 182 to 168 for claims and from 225
+to 198 for releases. Empty-array receipts fell from 349 to 15. The
+[webhook worker](../../../crates/crab-server/src/server/webhooks.rs)
+can still issue empty claims during periodic discovery. The proxy
+observed 840 versus 430 Cellar log PUTs during the timed intervals.
+Both counts include background activity.
+
+Pooled p95 fell 56%. In the baseline-first pair it fell from 4,778 to
+2,022 ms. This includes a delayed scalar wave with responses over 16 s.
+In the changed-first pair p95 fell from 3,508 to 1,884 ms. Host swap
+usage sampled at trial boundaries ranged from 5.3 to 11.3 GiB. Storage
+and CPU contention varied, and Parquet read times also fell. The comparison
+measures the combined change on one host. It cannot isolate the effect
+of each optimization or establish a production latency target.
+
+Two workloads regressed in the changed-first pair without injected
+delay. Mixed p95 rose from 995 to 1,498 ms and grouped p95 from 1,651
+to 1,884 ms. Two additional pairs repeated those workloads in both
+orders. All 480 extra responses matched. Across the repeats mixed p95
+fell from 1,848 to 1,684 ms and grouped p95 from 2,542 to 1,423 ms.
+Release commands rose from 69 to 81 and release p95 from 461 to 724 ms.
+Faster owner lookup and admission do not guarantee cheaper release.
+Measure release batch sizes on undelayed mixed traffic before tuning
+the collection timer.
+
+The separate two-replica RustFS test killed the coordinator during
+scalar and grouped scans. Both retries reused two recovered tasks and
+returned the expected rows at the original commit. The five-minute
+three-replica Spark comparison matched all 867 admitted requests,
+returned 289 busy responses and left zero active retention claims.
 
 #### Local recovery drill
 

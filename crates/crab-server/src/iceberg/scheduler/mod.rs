@@ -361,12 +361,19 @@ async fn receive(
 
 type Output = (Vec<Metrics>, Vec<u8>);
 
-async fn local(catalog: &Catalog, mut prepared: Prepared) -> Result<Output, Failure> {
+async fn local(
+    catalog: &Catalog,
+    reader: &Pinned<'_>,
+    mut prepared: Prepared,
+) -> Result<Output, Failure> {
     let bytes = prepared
         .plan
         .worker
         .execute(catalog, &mut prepared.inputs, Operation::Execute)
         .await?;
+    // Keep short gaps cheap for local scans. Distributed
+    // work must drain the coordinator and peer claims together at completion.
+    reader.keep_warm();
     Ok((
         prepared
             .inputs
@@ -391,7 +398,7 @@ pub(super) async fn execute(
         if recovering {
             return Err(busy().into());
         }
-        return local(catalog, prepared).await;
+        return local(catalog, reader, prepared).await;
     };
     if !server.accepts_query_work() || server.cancellation.is_cancelled() {
         return Err(busy().into());
@@ -405,7 +412,7 @@ pub(super) async fn execute(
             || !has_capacity(server)
             || !(exchange || matches!(prepared.plan.plans.as_slice(),[p] if p.additive)))
     {
-        return local(catalog, prepared).await;
+        return local(catalog, reader, prepared).await;
     }
     if !has_capacity(server) {
         return Err(busy().into());
@@ -418,11 +425,11 @@ pub(super) async fn execute(
         job
     } else {
         let Some(partitions) = work.width(peers.len() + 1) else {
-            return local(catalog, prepared).await;
+            return local(catalog, reader, prepared).await;
         };
         let json = serde_json::to_string(request).map_err(|_| busy())?;
         if json.len() > 24 * 1024 {
-            return local(catalog, prepared).await;
+            return local(catalog, reader, prepared).await;
         }
         let job = Job {
             request: json,
@@ -456,7 +463,12 @@ pub(super) async fn execute(
         // Distributed partitions have smaller budgets than the single worker.
         // A skewed split must not make a valid local query impossible.
         Err(Failure::Catalog(CatalogError::BadRequest(_))) if !recovering => {
-            local(catalog, Prepared::open(catalog, reader, request).await?).await
+            local(
+                catalog,
+                reader,
+                Prepared::open(catalog, reader, request).await?,
+            )
+            .await
         }
         result => result,
     }
