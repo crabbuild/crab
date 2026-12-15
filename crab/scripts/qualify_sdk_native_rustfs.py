@@ -203,9 +203,13 @@ def preflight_backend(environment: dict[str, str], work: Path, bucket: str) -> N
 
 def qualify(output: Path, tests: dict[str, Path], environment: dict[str, str],
             toolchain: str, git: Path, crab: Path) -> None:
-    sources = [ROOT / f"crates/crab-sdk/tests/{name}.rs"
-               for name in ("remote_blob", "remote_write", "local_round_trip")]
-    sources.append(ROOT / "crates/crab-sdk/tests/remote_blob/large_tree.rs")
+    fixtures = ROOT / "crates/crab-sdk/tests"
+    sources = (
+        fixtures / "remote_blob/main.rs",
+        fixtures / "remote_write.rs",
+        fixtures / "local_round_trip.rs",
+        fixtures / "remote_blob/large_tree.rs",
+    )
     digest = hashlib.sha256(b"".join(path.read_bytes() for path in sources)).hexdigest()
     cases = [
         ("remote_blob", "s3_pack_reads_survive_source_removal_and_keep_snapshots_pinned"),
