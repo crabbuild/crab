@@ -61,5 +61,5 @@ Recovery is triggered automatically:
 
 ## Related Commands
 
-- [`crab fsck`](crab-fsck.md) — detect and repair stale markers.
-- [`crab staging clean`](crab-staging.md) — clean local staging state.
+- [`crab fsck`](fsck.md) — detect and repair stale markers.
+- [`crab staging clean`](staging.md) — clean local staging state.

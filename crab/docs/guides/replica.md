@@ -564,7 +564,7 @@ crab replica repair --from-coordinator \
 
 crab replica repair --from-coordinator \
   --service-template kubernetes \
-  --container-image ghcr.io/crab-build/crab:latest \
+  --container-image "${CRAB_IMAGE:?Set CRAB_IMAGE to an image containing the Crab CLI}" \
   --output crab-replica-repair.yaml
 ```
 

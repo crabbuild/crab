@@ -17,8 +17,7 @@ persistent dedup indexes, and related metadata. Fetch, explicit hydrate,
 inline/delayed smudge, mount, and worktree reads use the shared runtime's
 decoded-range cache. Unsafe or unavailable range-cache storage is bypassed.
 Warmed payloads do not imply fully offline access: metadata and authorization
-may still require the network. `plans/017-local-cache-read-hardening.md`
-tracks outstanding cross-process/provider qualification and lifecycle work.
+may still require the network.
 
 The cache is located at `~/.cache/crab/` by default, or at the path specified
 by the `$CRAB_CACHE_DIR` environment variable.
@@ -97,10 +96,8 @@ rotation, not an origin format migration or a dependency patch.
 Clean, verify, and prune reject filesystem roots, the home directory, the current
 directory, and its ancestors before payload maintenance. The shared private-I/O
 boundary separately rejects symlinked or non-private roots. The corresponding
-`crab optimize cache` commands use the same implementations. Clean does not
-expose a dry-run flag; prune does. SQLite/root
-ownership and reservation coverage remain part of Plan 017; explicit cleanup
-does not establish that all automatic maintenance is qualified.
+`crab optimize cache` commands use the same implementations. Use `crab prune --dry-run` to preview
+budget-based eviction. `crab cache clean` has no preview mode.
 
 ### crab cache verify
 
@@ -170,9 +167,8 @@ crab fetch  # re-populate on the fast disk
 Use `crab prune` to trim oldest eligible payloads toward configured byte budgets.
 The current ordering uses modification time, not a complete access-time LRU.
 
-Range and object writes participate in admission, and `crab prune` explicitly
-trims their payloads. Complete physical-root accounting and unified maintenance
-remain Plan 017 work; the configured budget is not yet a qualified total-disk cap.
+The payload budget excludes retained state such as databases and temporary
+files. Check actual disk usage separately.
 
 ## Security
 
@@ -184,9 +180,9 @@ Use the authenticated remote cache service for team reuse.
 
 ## Related Commands
 
-- [`crab prune`](crab-prune.md) — trim eligible cache payloads toward the budget.
-- [`crab fetch`](crab-fetch.md) — pre-fetch objects into the cache.
-- [`crab du`](crab-du.md) — disk usage breakdown including cache size.
+- [`crab prune`](prune.md) — trim eligible cache payloads toward the budget.
+- [`crab fetch`](fetch.md) — pre-fetch objects into the cache.
+- [`crab du`](du.md) — disk usage breakdown including cache size.
 
 ## Remote Cache Service
 

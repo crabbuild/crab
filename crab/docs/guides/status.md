@@ -100,10 +100,10 @@ crab status --porcelain | grep '^m '
 
 ## Related Commands
 
-- [`crab hydrate`](crab-hydrate.md) — materialize pointer files.
-- [`crab dehydrate`](crab-dehydrate.md) — replace files with pointers.
-- [`crab ls-files`](crab-ls-files.md) — list tracked files with hash details.
-- [`crab du`](crab-du.md) — disk usage breakdown.
+- [`crab hydrate`](hydrate.md) — materialize pointer files.
+- [`crab dehydrate`](dehydrate.md) — replace files with pointers.
+- [`crab ls-files`](ls-files.md) — list tracked files with hash details.
+- [`crab du`](du.md) — disk usage breakdown.
 
 ## JSON Output
 

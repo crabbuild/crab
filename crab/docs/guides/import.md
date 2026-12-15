@@ -338,10 +338,10 @@ crab errors CRAB-E0121
 
 ## Related commands
 
-- [`crab clone`](crab-clone.md) — clone an existing Crab repo
+- [`crab clone`](clone.md) — clone an existing Crab repo
   (use this if the source is already a Crab repo).
-- [`crab init`](crab-init.md) — initialize an empty Crab repo.
-- [`crab hydrate`](crab-hydrate.md) — materialize pointer blobs
+- [`crab init`](init.md) — initialize an empty Crab repo.
+- [`crab hydrate`](hydrate.md) — materialize pointer blobs
   into full file content after cloning the imported repo.
 
 ## JSON output

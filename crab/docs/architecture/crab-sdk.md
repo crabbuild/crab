@@ -67,7 +67,7 @@ historical documentation describes a retired implementation.
 
 | Surface | Current source / consumers / proof | Design consequence |
 | --- | --- | --- |
-| Workspace | `Cargo.toml`; `crab/docs/architecture/multi-crate-transition.md` retirement notice | Add a new package; no existing SDK to extend |
+| Workspace | [SDK manifest](../../../crates/crab-sdk/Cargo.toml) and [crate map](../../../crates/AGENTS.md#code-map) | Keep the client API in `crab-sdk` and reusable mechanics in the shared crates. |
 | Remote reads | `crates/crab-remote-git/src/repository.rs`, `snapshot.rs`; HTTP read handlers; `tests/remote_repository.rs` | Preserve generation pinning, byte paths, limits, and explicit operation cleanup |
 | Per-operation limits | `crates/crab-remote-git/src/operation/mod.rs` reads aggregate limits from repository state for deadlines, budgets, accessors and batch admission | Move operation-specific limits through every consuming path; reopening a repository must not be required to tighten a snapshot read budget |
 | SDK path validation | `crates/crab-remote-git/src/path.rs` deliberately preserves dot-like components; HTTP callers use that raw Git contract | SDK-owned `GitPath` must enforce the stricter section-4 input contract without changing the raw reader's semantics |

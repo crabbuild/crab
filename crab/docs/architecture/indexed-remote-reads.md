@@ -94,7 +94,7 @@ remains enabled under `python -O`.
 
 ### Read-hardening measurements
 
-The [combined Plan 020 RustFS report](../benchmarks/v2-read-hardening-rustfs-2026-11-19.md)
+The [combined RustFS report](../benchmarks/v2-read-hardening-rustfs-2026-11-19.md)
 records the implemented seek history, metadata preview, shared blame, resident/
 CPU ownership and authorized HTTP revalidation changes. The final native matrix
 passes 1,440 Git query checks; combined HTTP proof passes 43 checks and an enforced
@@ -205,7 +205,7 @@ remain owned by the qualification environment; there is no cache-reset API.
 The driver's `measured` status is a measurement gate, not whole-product
 qualification. The full matrix, independent cold-run count, mixed-load duration,
 resource plateau, deliberate cancellation, authority faults and hosted-provider
-receipts in Plan 020 remain required. Driver/native-Git HTTP fixtures do not
+receipts remain required. Driver/native-Git HTTP fixtures do not
 substitute for exercising the actual Crab server and store.
 
 ## Reproducible qualification

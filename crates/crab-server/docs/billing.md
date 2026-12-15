@@ -678,8 +678,7 @@ The worker seals a period only after both source records are certified for the
 same UTC month and service window. Their totals must match the physical
 retention intervals and terminal delivery checkpoints. A download waiting
 for the payer's period-close lock uses the database clock once admitted.
-The closing worker checks terminal delivery evidence under that same lock. See the
-[billing implementation plan](../../../plans/023-managed-server-billing.md).
+The closing worker checks terminal delivery evidence under that same lock.
 
 Use private management to inspect, pause, or resume Stripe draft collection.
 

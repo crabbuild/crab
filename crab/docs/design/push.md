@@ -1,21 +1,4 @@
-# crab — Push Pipeline Deep Dive
-
-**How `git push` transforms local pointer blobs and staged chunks into
-durable, deduplicated objects on cloud storage.**
-
------
-
-## Document Metadata
-
-| Field        | Value                                                       |
-|--------------|-------------------------------------------------------------|
-| Project      | crab                                                        |
-| Scope        | Push pipeline architecture, data flow, performance analysis |
-| Status       | Historical legacy publisher reference; current contract below |
-| Companion to | [Capsule Publication Protocol](capsule-publication-protocol.md) |
-| Version      | 0.1                                                         |
-
------
+# Crab CLI push pipeline
 
 ## Current publication contract
 
@@ -28,128 +11,36 @@ transaction. Local push-state and manifest files are not current publication
 authority. See [Git integration](../architecture/git-integration.md) and the
 [Capsule protocol](capsule-publication-protocol.md) for the current contract.
 
-The obsolete Native entry is removed. Follow-tag selection belongs to
+Follow-tag selection belongs to
 `crates/crab-cli/src/cmd/push.rs`, with shared strict tag peeling in `crab-git`. The sections
 below describe the remaining generic manifest publisher and historical designs;
 they do not document a selectable current CLI mode. Its remaining APIs and test
 callers are still being retired.
 
------
+## Contents
 
-## Table of Contents
-
-- [crab — Push Pipeline Deep Dive](#crab--push-pipeline-deep-dive)
-  - [Document Metadata](#document-metadata)
-  - [Table of Contents](#table-of-contents)
-  - [1. Overview](#1-overview)
-  - [2. Entry Point: Git Remote Helper Protocol](#2-entry-point-git-remote-helper-protocol)
-    - [Protocol Exchange](#protocol-exchange)
-    - [Key Design Decisions](#key-design-decisions)
-  - [3. Pre-Push: The Clean Filter (git add)](#3-pre-push-the-clean-filter-git-add)
-    - [Clean Filter Data Flow](#clean-filter-data-flow)
-    - [Staging Area Internals](#staging-area-internals)
-    - [What the Push Pipeline Reads from Staging](#what-the-push-pipeline-reads-from-staging)
-  - [4. The Push Pipeline](#4-the-push-pipeline)
-    - [Pipeline Overview](#pipeline-overview)
-    - [Step-by-Step Detail](#step-by-step-detail)
-      - [Step 1: Enumerate Pointer Blobs](#step-1-enumerate-pointer-blobs)
-      - [Step 2: Staging Lookup](#step-2-staging-lookup)
-      - [Step 3: Classify Chunks](#step-3-classify-chunks)
-      - [Step 5: Pack Xorbs](#step-5-pack-xorbs)
-      - [Step 6: HEAD Check for Resume](#step-6-head-check-for-resume)
-      - [Step 7: Parallel Xorb Uploads](#step-7-parallel-xorb-uploads)
-      - [Step 8: Build Shard](#step-8-build-shard)
-      - [Step 9: Upload Shards and MetaDB Entries](#step-9-upload-shards-and-metadb-entries)
-      - [Step 10: Upload Git Pack](#step-10-upload-git-pack)
-      - [Step 11: Build Manifest](#step-11-build-manifest)
-      - [Step 12: Unified Manifest CAS](#step-12-unified-manifest-cas)
-      - [Steps 13–14: Cleanup](#steps-1314-cleanup)
-  - [5. End-to-End Data Flow Diagram](#5-end-to-end-data-flow-diagram)
-    - [Full Push: Working Tree → Object Storage](#full-push-working-tree--object-storage)
-    - [Data Dependencies Between Steps](#data-dependencies-between-steps)
-  - [6. Phase Diagrams](#6-phase-diagrams)
-    - [Phase 1: Classify](#phase-1-classify)
-    - [Phase 2: Pack (Steps 5–6)](#phase-2-pack-steps-56)
-    - [Phase 3: Upload (Steps 7–10)](#phase-3-upload-steps-710)
-    - [Phase 4: Commit + Cleanup (Steps 11–14)](#phase-4-commit--cleanup-steps-1114)
-  - [7. Coordination and Locking](#7-coordination-and-locking)
-    - [Push Lock Protocol](#push-lock-protocol)
-    - [Lock Lifecycle](#lock-lifecycle)
-    - [Lock Expiry and Reclamation](#lock-expiry-and-reclamation)
-    - [Heartbeat](#heartbeat)
-    - [CAS (Compare-and-Swap) for Manifests](#cas-compare-and-swap-for-manifests)
-  - [8. Object Store Layout](#8-object-store-layout)
-    - [Object Mutability](#object-mutability)
-  - [9. Failure Modes and Recovery](#9-failure-modes-and-recovery)
-    - [Failure Matrix](#failure-matrix)
-    - [Key Safety Properties](#key-safety-properties)
-    - [Cancellation](#cancellation)
-  - [10. Performance Analysis and Bottlenecks](#10-performance-analysis-and-bottlenecks)
-    - [Latency Breakdown (Typical Push of 100 Files, 5 GB Total)](#latency-breakdown-typical-push-of-100-files-5-gb-total)
-    - [Identified Bottlenecks](#identified-bottlenecks)
-      - [Resolved (post-v0.1)](#resolved-post-v01)
-      - [Partially Resolved](#partially-resolved)
-        - [B1: Pointer Walk Coverage](#b1-pointer-walk-coverage)
-        - [B10: Progress Reporting](#b10-progress-reporting)
-      - [Open](#open)
-        - [B3: Sequential Staging Reads](#b3-sequential-staging-reads)
-        - [B12: Adaptive Xorb Sizing Feedback Latency](#b12-adaptive-xorb-sizing-feedback-latency)
-    - [Bottleneck Priority Matrix](#bottleneck-priority-matrix)
-  - [11. Hardening Roadmap](#11-hardening-roadmap)
-    - [Phase 1: Remaining Correctness](#phase-1-remaining-correctness)
-    - [Phase 2: Walk and Read Performance](#phase-2-walk-and-read-performance)
-    - [Phase 3: Scale (100K+ Files)](#phase-3-scale-100k-files)
-  - [12. Configuration Reference](#12-configuration-reference)
-    - [Push-Related Config Keys](#push-related-config-keys)
-    - [Push Lock Config](#push-lock-config)
-    - [CAS Config](#cas-config)
-    - [Xorb Packing Config](#xorb-packing-config)
-  - [13. Source Map](#13-source-map)
-  - [14. Concurrent Push Scenarios](#14-concurrent-push-scenarios)
-    - [Scenario 1: Two Pushers to the Same Ref (Serial)](#scenario-1-two-pushers-to-the-same-ref-serial)
-    - [Scenario 2: Two Pushers to the Same Ref (Late-Lock, Historical)](#scenario-2-two-pushers-to-the-same-ref-late-lock-historical)
-    - [Scenario 3: Two Pushers, Lock Contention (Current: Early Lock)](#scenario-3-two-pushers-lock-contention-current-early-lock)
-    - [Scenario 4: Pusher Crashes Mid-Upload](#scenario-4-pusher-crashes-mid-upload)
-    - [Scenario 5: Manifest CAS Conflict](#scenario-5-manifest-cas-conflict)
-    - [Scenario 6: Push to Different Refs (No Contention)](#scenario-6-push-to-different-refs-no-contention)
-  - [15. Worked Example: Pushing a 2 GB Model Update](#15-worked-example-pushing-a-2-gb-model-update)
-    - [Setup](#setup)
-    - [Step 1: Enumerate Pointers](#step-1-enumerate-pointers)
-    - [Step 3: Shard Sync](#step-3-shard-sync)
-    - [Step 4: Classify](#step-4-classify)
-    - [Step 5: Pack Xorbs](#step-5-pack-xorbs-1)
-    - [Step 7: Upload Xorbs](#step-7-upload-xorbs)
-    - [Step 8: Build Shard](#step-8-build-shard-1)
-    - [Step 9: Upload Shards + MetaDB](#step-9-upload-shards--metadb)
-    - [Step 10: Upload Git Pack](#step-10-upload-git-pack-1)
-    - [Step 11–12: Build Manifest + Unified Manifest CAS](#step-1112-build-manifest--unified-manifest-cas)
-    - [Total Push Time](#total-push-time)
-  - [16. Streaming Packer Architecture](#16-streaming-packer-architecture)
-    - [Sequential Pipeline (v1 baseline)](#sequential-pipeline-v1-baseline)
-    - [Streaming Pipeline (default)](#streaming-pipeline-default)
-    - [Channel-Based Design](#channel-based-design)
-    - [Benefits](#benefits)
-    - [When to Use Which](#when-to-use-which)
-  - [17. Comparison: crab Push vs Git-LFS Push](#17-comparison-crab-push-vs-git-lfs-push)
-    - [Push Size Comparison (2 GB File, 10% Changed)](#push-size-comparison-2-gb-file-10-changed)
-    - [Push Size Comparison (2 GB File, First Push)](#push-size-comparison-2-gb-file-first-push)
-  - [18. Observability and Metrics](#18-observability-and-metrics)
-    - [Push Metrics (Emitted by `Metrics` Struct)](#push-metrics-emitted-by-metrics-struct)
-    - [Tracing Spans](#tracing-spans)
-    - [Recommended Dashboards](#recommended-dashboards)
-  - [19. Invariants Checklist](#19-invariants-checklist)
-  - [20. Advanced Capabilities (post-v0.1)](#20-advanced-capabilities-post-v01)
-    - [20.1 Streaming Packer (`streaming_classify_pack_upload`)](#201-streaming-packer-streaming_classify_pack_upload)
-    - [20.2 Adaptive Compression](#202-adaptive-compression)
-    - [20.3 Adaptive Concurrency](#203-adaptive-concurrency)
-    - [20.4 Adaptive Xorb Sizing](#204-adaptive-xorb-sizing)
-    - [20.5 Cache-Service Dedup Tier](#205-cache-service-dedup-tier)
-    - [20.6 Retired Native Push Orchestrator](#206-retired-native-push-orchestrator)
-    - [20.7 Push-State Tracking for Incremental Walks](#207-push-state-tracking-for-incremental-walks)
-  - [21. Updated Source Map](#21-updated-source-map)
-  - [22. Document Status Note](#22-document-status-note)
-
------
+- [1. Overview](#1-overview)
+- [2. Entry Point: Git Remote Helper Protocol](#2-entry-point-git-remote-helper-protocol)
+- [3. Pre-Push: The Clean Filter (git add)](#3-pre-push-the-clean-filter-git-add)
+- [4. The Push Pipeline](#4-the-push-pipeline)
+- [5. End-to-End Data Flow Diagram](#5-end-to-end-data-flow-diagram)
+- [6. Phase Diagrams](#6-phase-diagrams)
+- [7. Coordination and Locking](#7-coordination-and-locking)
+- [8. Object Store Layout](#8-object-store-layout)
+- [9. Failure Modes and Recovery](#9-failure-modes-and-recovery)
+- [10. Performance Analysis and Bottlenecks](#10-performance-analysis-and-bottlenecks)
+- [11. Hardening Roadmap](#11-hardening-roadmap)
+- [12. Configuration Reference](#12-configuration-reference)
+- [13. Source Map](#13-source-map)
+- [14. Concurrent Push Scenarios](#14-concurrent-push-scenarios)
+- [15. Worked Example: Pushing a 2 GB Model Update](#15-worked-example-pushing-a-2-gb-model-update)
+- [16. Streaming Packer Architecture](#16-streaming-packer-architecture)
+- [17. Comparison: crab Push vs Git-LFS Push](#17-comparison-crab-push-vs-git-lfs-push)
+- [18. Observability and Metrics](#18-observability-and-metrics)
+- [19. Invariants Checklist](#19-invariants-checklist)
+- [20. Advanced Capabilities (post-v0.1)](#20-advanced-capabilities-post-v01)
+- [21. Updated Source Map](#21-updated-source-map)
+- [22. Document Status Note](#22-document-status-note)
 
 ## 1. Overview
 

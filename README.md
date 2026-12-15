@@ -98,19 +98,14 @@ for other platforms. [CLI and server releases](RELEASING.md) use separate tags.
 
 ## Contributing
 
-Contributions are welcome. A useful change generally includes:
+Start with the [crate map](crates/AGENTS.md#code-map) to find the code that
+owns the behavior. Include a regression test for a bug fix and update the
+[server guides](crates/crab-server/docs/README.md) or
+[CLI reference](crab/docs/guides/README.md) when a command or API changes.
 
-1. A focused implementation in the server, UI, CLI, or shared crate that
-   owns the behavior.
-2. Regression tests for changed behavior and error paths.
-3. Updated user documentation when the behavior or configuration surface
-   changes.
-4. Formatting, compile, lint, and targeted test evidence in the pull request.
-
-Before opening a pull request, run the narrowest relevant checks and include
-the exact commands and results. For storage or Git protocol changes, include
-the provider assumptions and any live or local-object-store evidence required
-to reproduce the behavior.
+In the pull request, describe how to reproduce the issue and list the checks
+you ran. For storage or Git protocol changes, include the provider, client
+versions, and the operation you verified.
 
 ## License
 

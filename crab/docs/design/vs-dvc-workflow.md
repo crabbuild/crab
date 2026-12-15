@@ -1,14 +1,9 @@
-# Crab Workflow Engine vs DVC Pipeline Engine — Deep Comparison
+# Comparing Crab and DVC workflows
 
-## Executive Summary
-
-Crab's workflow engine has demonstrated advantages over DVC for parallel DAG
-execution, crash recovery, resource-aware scheduling, structured output, and
-content-defined storage. It is not yet a general DVC replacement: migration
-cutover, checkpoint transport, artifact remote/GC integration, provider live
-qualification, and the complete data-command profile remain gated by Plan 014.
-This document maps current Crab behavior to DVC concepts and names the gaps;
-the verdict column is not a release-parity claim.
+Use this comparison to identify the pipeline features your project needs.
+Verify checkpoint transport, artifact retention, cleanup, and cloud storage
+against your own workload before switching. The [migration contract](dvc-migration-contract.md)
+describes how Crab verifies existing DVC data.
 
 Sources: [DVC docs](https://dvc.org/doc/user-guide/pipelines),
 [DVC dvc.yaml spec](https://dvc.org/doc/user-guide/project-structure/dvcyaml-files),
@@ -354,5 +349,4 @@ recovery, retry, resource scheduling, structured observability, and
 content-defined storage. The schema converter can preserve many DVC pipeline
 fields, but conversion is not a data migration and does not authorize deleting
 `.dvc/`. Keep DVC state until the repository-aware migration report and a
-byte-identical clean-clone verification pass. Consult the Plan 014 gate table
-before describing Crab as a replacement for any broader DVC profile.
+byte-identical clean-clone verification pass.

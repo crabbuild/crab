@@ -223,6 +223,6 @@ cache.
 
 ## Related Commands
 
-- [`crab mount`](crab-mount.md) — mount a single repository.
-- [`crab clone`](crab-clone.md) — clone a repository.
-- [`crab fetch`](crab-fetch.md) — pre-fetch objects.
+- [`crab mount`](mount.md) — mount a single repository.
+- [`crab clone`](clone.md) — clone a repository.
+- [`crab fetch`](fetch.md) — pre-fetch objects.

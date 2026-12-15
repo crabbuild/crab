@@ -127,9 +127,9 @@ crab stat perf | grep bytes_uploaded
 
 ## Related Commands
 
-- [`crab staging stats`](crab-staging.md) — detailed staging area statistics.
-- [`crab du`](crab-du.md) — disk usage breakdown.
-- [`crab env`](crab-env.md) — diagnostic environment information.
+- [`crab staging stats`](staging.md) — detailed staging area statistics.
+- [`crab du`](du.md) — disk usage breakdown.
+- [`crab env`](env.md) — diagnostic environment information.
 
 ## JSON Output
 

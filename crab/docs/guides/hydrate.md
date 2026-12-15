@@ -41,8 +41,7 @@ directly to the shared hydration pipeline, without interpreting filenames as
 patterns. An unchanged sibling matching a changed filename's glob syntax is
 not selected. Post-pull hydration retains the `hydrate` / `hydrate.event`
 reporting used by the released CLI. Whole-command progress/result composition,
-missing-pointer admission and descriptor-race qualification remain open in
-Plan 017.
+missing-pointer admission, and descriptor races still need verification.
 
 Hydration and post-pull hydration leave `.gitattributes` unchanged. Native
 catalog-backed Git files remain selectable without filter attributes. Ordinary
@@ -284,10 +283,10 @@ crab hydrate --manifest ci.txt --jsonl
 
 ## Related Commands
 
-- [`crab dehydrate`](crab-dehydrate.md) — replace hydrated files with pointers.
-- [`crab clone`](crab-clone.md) — clone with optional selective hydration.
-- [`crab fetch`](crab-fetch.md) — pre-fetch objects into the local cache.
-- [`crab status`](crab-status.md) — see which files are hydrated vs. pointers.
+- [`crab dehydrate`](dehydrate.md) — replace hydrated files with pointers.
+- [`crab clone`](clone.md) — clone with optional selective hydration.
+- [`crab fetch`](fetch.md) — pre-fetch objects into the local cache.
+- [`crab status`](status.md) — see which files are hydrated vs. pointers.
 
 ## JSON Output
 

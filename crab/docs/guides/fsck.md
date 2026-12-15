@@ -126,9 +126,9 @@ crab fsck: 1 error(s), 0 info, 1 repaired, 0 repair failure(s)
 
 ## Related Commands
 
-- [`crab gc`](crab-gc.md) — garbage collect unreachable objects.
-- [`crab doctor`](crab-doctor.md) — local health check.
-- [`crab repack`](crab-repack.md) — consolidate remote Git pack files.
+- [`crab gc`](gc.md) — garbage collect unreachable objects.
+- [`crab doctor`](doctor.md) — local health check.
+- [`crab repack`](repack.md) — consolidate remote Git pack files.
 
 ## JSON Output
 

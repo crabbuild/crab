@@ -1,89 +1,28 @@
-# crab — Git LFS Compatibility Deep Dive
+# Git LFS in the Crab CLI
 
-**How crab manages Git LFS pointers without a centralized server, storing
-objects directly in cloud object storage alongside xorbs.**
+For Git LFS over HTTP, see [Crab Server Git access](../../../crates/crab-server/docs/git.md).
+This guide describes direct object storage through the CLI. See the
+[Git LFS commands](../guides/lfs.md) for configuration and usage.
 
------
+## Contents
 
-## Document Metadata
-
-| Field        | Value                                                          |
-|--------------|----------------------------------------------------------------|
-| Project      | crab                                                         |
-| Scope        | LFS architecture, data flow, transfer agent, CLI, migration    |
-| Status       | Living document                                                |
-| Companion to | `Crab-overview.md` (full workflow), `Crab-push.md` (push)  |
-| Version      | 0.1                                                            |
-
------
-
-## Table of Contents
-
-- [crab — Git LFS Compatibility Deep Dive](#crab--git-lfs-compatibility-deep-dive)
-  - [Document Metadata](#document-metadata)
-  - [Table of Contents](#table-of-contents)
-  - [1. Overview](#1-overview)
-  - [2. Key Architectural Difference: Serverless LFS](#2-key-architectural-difference-serverless-lfs)
-  - [3. Dual Pointer System](#3-dual-pointer-system)
-    - [LFS Pointer Format (spec v1)](#lfs-pointer-format-spec-v1)
-    - [Crab Pointer Format (existing)](#crab-pointer-format-existing)
-    - [Detection Logic](#detection-logic)
-  - [4. LFS Object Storage Layout](#4-lfs-object-storage-layout)
-    - [Local Cache Layout](#local-cache-layout)
-    - [Integrity Verification](#integrity-verification)
-  - [5. Filter Process Integration](#5-filter-process-integration)
-    - [Clean (git add)](#clean-git-add)
-    - [Smudge (git checkout)](#smudge-git-checkout)
-  - [6. Standalone Transfer Agent](#6-standalone-transfer-agent)
-    - [Protocol Flow](#protocol-flow)
-    - [Message Types](#message-types)
-    - [Error Codes](#error-codes)
-    - [Concurrency](#concurrency)
-    - [Resume for Large Objects](#resume-for-large-objects)
-  - [7. Batch Resolver: Push and Fetch](#7-batch-resolver-push-and-fetch)
-    - [Push Flow](#push-flow)
-    - [Fetch Flow](#fetch-flow)
-    - [Pull = Fetch + Checkout](#pull--fetch--checkout)
-  - [8. Advisory File Locking](#8-advisory-file-locking)
-    - [Lock Storage](#lock-storage)
-    - [Lock Lifecycle](#lock-lifecycle)
-    - [Pre-Push Lock Conflict Check](#pre-push-lock-conflict-check)
-  - [9. Migration Engine](#9-migration-engine)
-    - [migrate import](#migrate-import)
-    - [migrate export](#migrate-export)
-    - [migrate info](#migrate-info)
-    - [Crab ↔ LFS Conversion](#crab--lfs-conversion)
-    - [Safety Properties](#safety-properties)
-  - [10. CLI Command Reference](#10-cli-command-reference)
-    - [Setup and Configuration](#setup-and-configuration)
-    - [Tracking](#tracking)
-    - [Transfer](#transfer)
-    - [Inspection](#inspection)
-    - [Locking](#locking)
-    - [Migration](#migration)
-    - [Maintenance](#maintenance)
-    - [Standalone Filters](#standalone-filters)
-  - [11. Configuration Reference](#11-configuration-reference)
-    - [LFS Config Keys](#lfs-config-keys)
-    - [Configuration Precedence](#configuration-precedence)
-    - [Transfer Agent Config (set by `crab lfs install`)](#transfer-agent-config-set-by-crab-lfs-install)
-  - [12. Object Store Layout (Full)](#12-object-store-layout-full)
-    - [Object Mutability](#object-mutability)
-  - [13. Error Handling](#13-error-handling)
-    - [Error Variants](#error-variants)
-    - [Retry Strategy](#retry-strategy)
-  - [14. Comparison: crab LFS vs Official git-lfs](#14-comparison-crab-lfs-vs-official-git-lfs)
-    - [Transfer Size Comparison (2 GB File)](#transfer-size-comparison-2-gb-file)
-  - [15. Worked Example: LFS Workflow for a 2 GB Model](#15-worked-example-lfs-workflow-for-a-2-gb-model)
-    - [Setup](#setup)
-    - [Add and Commit](#add-and-commit)
-    - [Push](#push)
-    - [Clone (Another Machine)](#clone-another-machine)
-    - [Lock and Edit](#lock-and-edit)
-  - [16. Source Map](#16-source-map)
-  - [17. Invariants Checklist](#17-invariants-checklist)
-
------
+- [1. Overview](#1-overview)
+- [2. Key Architectural Difference: Serverless LFS](#2-key-architectural-difference-serverless-lfs)
+- [3. Dual Pointer System](#3-dual-pointer-system)
+- [4. LFS Object Storage Layout](#4-lfs-object-storage-layout)
+- [5. Filter Process Integration](#5-filter-process-integration)
+- [6. Standalone Transfer Agent](#6-standalone-transfer-agent)
+- [7. Batch Resolver: Push and Fetch](#7-batch-resolver-push-and-fetch)
+- [8. Advisory File Locking](#8-advisory-file-locking)
+- [9. Migration Engine](#9-migration-engine)
+- [10. CLI Command Reference](#10-cli-command-reference)
+- [11. Configuration Reference](#11-configuration-reference)
+- [12. Object Store Layout (Full)](#12-object-store-layout-full)
+- [13. Error Handling](#13-error-handling)
+- [14. Comparison: crab LFS vs Official git-lfs](#14-comparison-crab-lfs-vs-official-git-lfs)
+- [15. Worked Example: LFS Workflow for a 2 GB Model](#15-worked-example-lfs-workflow-for-a-2-gb-model)
+- [16. Source Map](#16-source-map)
+- [17. Invariants Checklist](#17-invariants-checklist)
 
 ## 1. Overview
 

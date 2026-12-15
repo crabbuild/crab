@@ -143,7 +143,7 @@ Or run `crab doctor` for a full health check.
 
 ## Related Commands
 
-- [`crab init`](crab-init.md) — initialize a repository (includes install).
-- [`crab clone`](crab-clone.md) — clone a repository (includes install).
-- [`crab doctor`](crab-doctor.md) — verify the installation is healthy.
-- [`crab env`](crab-env.md) — print git driver configuration.
+- [`crab init`](init.md) — initialize a repository (includes install).
+- [`crab clone`](clone.md) — clone a repository (includes install).
+- [`crab doctor`](doctor.md) — verify the installation is healthy.
+- [`crab env`](env.md) — print git driver configuration.

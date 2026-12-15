@@ -151,8 +151,7 @@ Historical recovery and checkpoint consolidation use the selected origin.
 Cold-clone sidecar bundles and LFS streams requiring origin validators also use
 that path. Provider HTTPS routing is disabled in default builds while these
 profiles are unqualified. Dedicated builds enable `provider-cdn-qualification`.
-Check provider qualification in
-[Plan 021](../../../plans/021-provider-cdn-support.md).
+See the [CDN release requirements](../guides/provider-qualification.md#cdn-release-evidence).
 
 ## Multipart uploads
 

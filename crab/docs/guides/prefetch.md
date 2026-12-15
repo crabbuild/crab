@@ -311,8 +311,8 @@ ensures shared config files are available to everyone.
 
 ## Related Commands
 
-- [`crab hydrate`](crab-hydrate.md) — materialize pointer files into full content.
-- [`crab dehydrate`](crab-dehydrate.md) — replace hydrated files with pointers.
-- [`crab clone`](crab-clone.md) — clone with automatic prefetch hydration.
-- [`crab config`](crab-config.md) — read/write crab configuration.
-- [`crab status`](crab-status.md) — see which files are hydrated vs. pointers.
+- [`crab hydrate`](hydrate.md) — materialize pointer files into full content.
+- [`crab dehydrate`](dehydrate.md) — replace hydrated files with pointers.
+- [`crab clone`](clone.md) — clone with automatic prefetch hydration.
+- [`crab config`](config.md) — read/write crab configuration.
+- [`crab status`](status.md) — see which files are hydrated vs. pointers.

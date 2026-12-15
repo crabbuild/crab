@@ -896,7 +896,7 @@ error logs while preserving Crab's transfer-history file. Use
 
 ## Related Commands
 
-- [`crab track`](crab-track.md) — native crab file tracking.
-- [`crab hydrate`](crab-hydrate.md) — native crab file hydration.
-- [`crab lock`](crab-lock.md) — native crab file locking.
-- [`crab migrate`](crab-migrate.md) — native crab history migration.
+- [`crab track`](track.md) — native crab file tracking.
+- [`crab hydrate`](hydrate.md) — native crab file hydration.
+- [`crab lock`](lock.md) — native crab file locking.
+- [`crab migrate`](migrate.md) — native crab history migration.

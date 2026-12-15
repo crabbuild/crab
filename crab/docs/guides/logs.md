@@ -117,5 +117,5 @@ crab logs clear
 
 ## Related Commands
 
-- [`crab env`](crab-env.md) — print diagnostic environment information.
-- [`crab doctor`](crab-doctor.md) — comprehensive health check.
+- [`crab env`](env.md) — print diagnostic environment information.
+- [`crab doctor`](doctor.md) — comprehensive health check.

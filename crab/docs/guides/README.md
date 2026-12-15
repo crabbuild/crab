@@ -1,76 +1,77 @@
-# Crab Command Reference
+# Crab CLI command reference
 
-Complete guide to every crab command. Each document covers synopsis, options,
-examples, and related commands.
+For team hosting, start with the [Crab Server guides](../../../crates/crab-server/docs/README.md).
+These commands cover the [serverless CLI](../../../crates/crab-cli/README.md)
+and its Git remote helper.
 
 ## Getting Started
 
 | Command | Description |
 |---------|-------------|
-| [`crab init`](crab-init.md) | Initialize a new crab repository |
-| [`crab clone`](crab-clone.md) | Clone a crab repository in one step |
+| [`crab init`](init.md) | Initialize a new Crab repository |
+| [`crab clone`](clone.md) | Clone a Crab repository |
 | [`crab mirror`](mirror.md) | Mirror an external Git repository into a Crab remote |
-| [`crab import`](crab-import.md) | Onboard an existing object-storage bucket as a Crab repo |
+| [`crab import`](import.md) | Onboard an existing object-storage bucket as a Crab repo |
 | [`crab export`](export.md) | Export a Crab snapshot as raw materialized files |
-| [`crab install`](crab-install.md) | Install/uninstall crab git drivers |
-| [`crab track`](crab-track.md) | Track/untrack file patterns |
+| [`crab install`](install.md) | Install or remove the Crab Git drivers |
+| [`crab track`](track.md) | Track/untrack file patterns |
 
 ## Daily Workflow
 
 | Command | Description |
 |---------|-------------|
-| [`crab add`](crab-add.md) | Stage files (parallel, faster than git add) |
-| [`crab reset`](crab-reset.md) | Unstage files and clean staging data |
-| [`crab hydrate`](crab-hydrate.md) | Materialize pointer files into full content |
-| [`crab dehydrate`](crab-dehydrate.md) | Replace files with pointers to free space |
-| [`crab status`](crab-status.md) | Report hydration state of the working tree |
-| [`crab diff`](crab-diff.md) | Chunk-level diff between git refs |
-| [`crab fetch`](crab-fetch.md) | Pre-fetch objects into the local cache |
-| [`crab worktree`](crab-worktree.md) | Manage Git worktrees with Crab hydration state |
+| [`crab add`](add.md) | Stage tracked files and add their pointers to Git |
+| [`crab reset`](reset.md) | Unstage files and clean staging data |
+| [`crab hydrate`](hydrate.md) | Materialize pointer files into full content |
+| [`crab dehydrate`](dehydrate.md) | Replace files with pointers to free space |
+| [`crab status`](status.md) | Report hydration state of the working tree |
+| [`crab diff`](diff.md) | Chunk-level diff between git refs |
+| [`crab fetch`](fetch.md) | Pre-fetch objects into the local cache |
+| [`crab worktree`](worktree.md) | Manage Git worktrees with Crab hydration state |
 
 ## File Inspection
 
 | Command | Description |
 |---------|-------------|
-| [`crab ls-files`](crab-ls-files.md) | List tracked files with hydration state |
-| [`crab du`](crab-du.md) | Disk usage breakdown |
-| [`crab stat`](crab-stat.md) | Staging area and performance statistics |
+| [`crab ls-files`](ls-files.md) | List tracked files with hydration state |
+| [`crab du`](du.md) | Disk usage breakdown |
+| [`crab stat`](stat.md) | Staging area and performance statistics |
 
 ## Collaboration
 
 | Command | Description |
 |---------|-------------|
-| [`crab lock`](crab-lock.md) | Advisory file locking (lock/unlock/locks) |
+| [`crab lock`](lock.md) | Advisory file locking (lock/unlock/locks) |
 
 ## Maintenance
 
 | Command | Description |
 |---------|-------------|
-| [`crab gc`](crab-gc.md) | Garbage collect unreachable remote objects |
-| [`crab fsck`](crab-fsck.md) | Check and repair repository integrity |
-| [`crab repack`](crab-repack.md) | Consolidate remote Git pack files |
+| [`crab gc`](gc.md) | Garbage collect unreachable remote objects |
+| [`crab fsck`](fsck.md) | Check and repair repository integrity |
+| [`crab repack`](repack.md) | Consolidate remote Git pack files |
 | [`crab optimize xorbs`](optimize-xorbs.md) | Rewrite xorbs to a workload-specific size profile |
 | [`crab replica`](replica.md) | Configure primary-write read replicas |
 | [`crab audit`](audit.md) | Inspect and verify local audit events |
 | [`crab release`](release-manifests.md) | Dataset/model release manifest namespace |
 | [`crab recover`](repository-recovery.md) | Operator recovery plan/apply namespace |
-| [`crab prune`](crab-prune.md) | Remove unreferenced local cache objects |
-| [`crab staging`](crab-staging.md) | Manage the local staging area |
-| [`crab cache`](crab-cache.md) | Manage the local chunk cache |
-| [`crab migrate`](crab-migrate.md) | Rewrite history for crab tracking |
+| [`crab prune`](prune.md) | Trim eligible cached payloads to a configured budget |
+| [`crab staging`](staging.md) | Manage the local staging area |
+| [`crab cache`](cache.md) | Manage the local chunk cache |
+| [`crab migrate`](migrate.md) | Rewrite history for Crab tracking |
 
 ## Virtual Filesystem
 
 | Command | Description |
 |---------|-------------|
-| [`crab mount`](crab-mount.md) | Mount a virtual filesystem for on-demand access |
-| [`crab daemon`](crab-daemon.md) | Multi-repo daemon with shared cache |
+| [`crab mount`](mount.md) | Mount a virtual filesystem for on-demand access |
+| [`crab daemon`](daemon.md) | Multi-repo daemon with shared cache |
 
 ## Workflow
 
 | Guide | Description |
 |-------|-------------|
-| [Workflow](crab-workflow.md) | Content-addressed caching and deterministic replay: `crab run`, `params`, `metrics`, `exp`, and the run journal |
+| [Workflow](workflow.md) | Content-addressed caching and deterministic replay: `crab run`, `params`, `metrics`, `exp`, and the run journal |
 
 ## Guides
 
@@ -83,7 +84,7 @@ examples, and related commands.
 | [Repository Recovery and Repair](repository-recovery.md) | Historical manifest restore plus operator recovery planning and verified repair |
 | [Hermetic Workflows](hermetic-workflows.md) | Workflow sandbox enforcement for declared deps and outs |
 | [Audit Logs](audit.md) | Local audit events, digest verification, export, and future mutation hooks |
-| [Prefetch Profiles](crab-prefetch.md) | Always-materialized files, named hydration sets for CI/IDE/monorepo workflows |
+| [Prefetch Profiles](prefetch.md) | Always-materialized files, named hydration sets for CI/IDE/monorepo workflows |
 | [Local Dev: RustFS](local-dev-rustfs.md) | Run a local S3-compatible backend for end-to-end testing |
 | [Provider Qualification](provider-qualification.md) | Retained S3/GCS/Azure contract evidence and the explicit canonical v1 development reset |
 | [Large-repository RustFS qualification](large-repository-qualification.md) | Replay Kubernetes history and verify large-repository correctness and performance |
@@ -100,23 +101,23 @@ examples, and related commands.
 
 | Command | Description |
 |---------|-------------|
-| [`crab config`](crab-config.md) | Read/write crab configuration |
-| [`crab doctor`](crab-doctor.md) | Comprehensive health check |
-| [`crab env`](crab-env.md) | Print diagnostic environment information |
-| [`crab version`](crab-version.md) | Print version information |
-| [`crab errors`](crab-errors.md) | Look up error codes |
-| [`crab logs`](crab-logs.md) | Manage diagnostic log files |
+| [`crab config`](config.md) | Read or update Crab configuration |
+| [`crab doctor`](doctor.md) | Comprehensive health check |
+| [`crab env`](env.md) | Print diagnostic environment information |
+| [`crab version`](version.md) | Print version information |
+| [`crab errors`](errors.md) | Look up error codes |
+| [`crab logs`](logs.md) | Manage diagnostic log files |
 
 ## Git LFS Compatibility
 
 | Command | Description |
 |---------|-------------|
-| [`crab lfs`](crab-lfs.md) | Crab-managed LFS operations and standalone-agent integration |
+| [`crab lfs`](lfs.md) | Crab-managed LFS operations and standalone-agent integration |
 
 ## Internal (not for direct use)
 
 | Command | Description |
 |---------|-------------|
-| [`crab filter-process`](crab-filter-process.md) | Git clean/smudge filter driver |
-| [`crab diff-driver`](crab-diff-driver.md) | Git external diff driver |
-| [`crab recovery`](crab-recovery.md) | Inflight operation recovery |
+| [`crab filter-process`](filter-process.md) | Git clean/smudge filter driver |
+| [`crab diff-driver`](diff-driver.md) | Git external diff driver |
+| [`crab recovery`](recovery.md) | Inflight operation recovery |

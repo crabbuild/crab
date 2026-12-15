@@ -4,18 +4,9 @@
 The current qualification state appears in
 [remaining priorities](#remaining-priorities).
 Earlier smoke, minimum-profile and timing results retain their actual source bindings.
-The frozen engineering gates did not all pass. This report is not a release or
-production-readiness claim. [PR #693](https://github.com/crabbuild/crab/pull/693)
-targets `crab-v2`; [Plan 020](../../../plans/020-crab-v2-read-hardening.md)
-retains the packet contracts and outstanding acceptance checklist.
-
-Detailed machine-readable results are retained in the task-owned qualification
-archive on the mounted Workspace volume and are excluded from this PR. The
-archive contains every native and HTTP timing cell, provider/resource counts,
-build hashes and failed profile. Raw private configuration, authentication
-headers and request bodies remain excluded from the report. Original journals,
-source archives and failed receipts remain preserved; their SHA-256 hashes bind
-the archived ledger to those inputs.
+Some performance targets failed. See [PR #693](https://github.com/crabbuild/crab/pull/693)
+and the [indexed read design](../architecture/indexed-remote-reads.md).
+The measurements below cover the listed local configurations only.
 
 ## Remaining priorities
 

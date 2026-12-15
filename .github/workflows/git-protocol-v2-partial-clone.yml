@@ -67,8 +67,6 @@ on:
       - "crab/docs/architecture/git-capability-matrix.json"
       - "crab/docs/architecture/git-capability-matrix.md"
       - "crab/docs/design/adr-git-protocol-v2-local-helper.md"
-      - "plans/013-add-git-protocol-v2-and-partial-clone.md"
-      - "plans/designs/client-side-git-v2-partial-clone.md"
   pull_request:
     paths:
       - ".github/workflows/git-protocol-v2-partial-clone.yml"
@@ -134,8 +132,6 @@ on:
       - "crab/docs/architecture/git-capability-matrix.json"
       - "crab/docs/architecture/git-capability-matrix.md"
       - "crab/docs/design/adr-git-protocol-v2-local-helper.md"
-      - "plans/013-add-git-protocol-v2-and-partial-clone.md"
-      - "plans/designs/client-side-git-v2-partial-clone.md"
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
