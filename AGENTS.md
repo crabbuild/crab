@@ -7,8 +7,7 @@ Telegraph style. Root rules apply throughout the repository. Read the nearest sc
 - [Crab](https://crab.build) hosts Git repositories in object storage. Lead project overviews with Crab Server for managed Git services and enterprise teams. The independent Crab CLI also supports serverless Git remotes that access storage directly.
 - Use only repository-relative references in replies, for example `crates/crab-cli/src/cmd/push.rs:42`.
 - State important assumptions, clarify competing interpretations, and define how to verify the result. Search the repository before assuming functionality is missing.
-- Match neighboring code. Avoid decorative dividers and task IDs in comments.
-- Limit changes to the request. Avoid speculative abstractions. Flag unrelated dead code and leave it in place.
+- Match neighboring code. Avoid decorative dividers and task IDs in comments. Flag unrelated dead code and leave it in place.
 - Read the nearest README, manifest, tests, and scoped guidance. Read [crates/AGENTS.md](crates/AGENTS.md) before working under `crates/`.
 - When adding an `AGENTS.md`, create a sibling `CLAUDE.md` symlink. Edit only `AGENTS.md`.
 
@@ -51,16 +50,11 @@ delivery gates. There is no Python SDK package.
 
 ### crab-cli (Rust CLI)
 
-- Entry: `crates/crab-cli/src/main.rs` — dual-mode: `git-remote-crab` remote helper + `crab` CLI.
-- Subcommands: `crates/crab-cli/src/cmd/` (add, clone, push, hydrate, dehydrate, gc, fsck, mount, status, doctor, and other CLI commands).
-- Product modules under `crates/crab-cli/src/` cover command policy, chunking/deduplication, storage, metadata, coordination, Git integration, cache, LFS, auth/read/hydration, tiering/replication, import, and xorb optimization. Reusable contracts and mechanics belong in `crates/`.
-- Stack: Rust 2024, tokio, `object_store`, `thiserror`, `tracing`, Blake3.
+[`main.rs`](crates/crab-cli/src/main.rs) dispatches both `crab` and the `git-remote-crab` helper. Look in [`src/cmd/`](crates/crab-cli/src/cmd/) for command handlers.
 
 ### packages/web (Next.js)
 
-- Marketing site + Fumadocs documentation. Hosted at crab.build.
-- Stack: Next.js 16 (Turbopack), React 19, Tailwind v4, Fumadocs, and shadcn/ui.
-- Docs: source content lives under `packages/web/content/docs/`; generated Fumadocs output under `packages/web/.source/` is not hand-edited.
+- Edit Fumadocs content in `packages/web/content/docs/`. Never hand-edit generated files in `packages/web/.source/`.
 - See the [web README](packages/web/README.md) and adjacent components for conventions. When collections or paths change, run `npx fumadocs-mdx` in `packages/web/` before typechecking and commit the generated files.
 
 ## Crates overview
@@ -87,12 +81,11 @@ affected feature sets.
 
 ## Design principles
 
-- Fix the cause in the owning module. Prefer a bounded refactor that removes duplicate policy, dead branches, and redundant wrappers. Leave unrelated code and formatting alone.
+- Fix the cause in the owning module. Keep refactors within scope and leave unrelated code and formatting alone.
 - Solve observed failures with general product rules. Only hardcode names, IDs, or log phrases when they are part of an explicit contract.
-- Treat behavior as shipped when it is reachable from a release Git tag. Cite the tag and contract when retaining a legacy path.
-- Prefer one implementation. Keep old behavior only for an explicit user requirement, public API, configuration or data contract, tagged upgrade path, security or migration boundary, or dependency contract.
-- Before adding a setting or environment variable, check existing behavior, defaults, and `crab doctor` migration options. Prefer consolidating existing settings.
-- Keep support for retired formats in doctor or migration code. Do not add runtime aliases, shims, or fallback readers for them. For a necessary fallback, name the shipped contract, failure mode, removal plan, and why migration cannot solve it. Ask if the compatibility requirement is unclear.
+- Keep old behavior only for an explicit user requirement, public API, configuration or data contract, tagged upgrade path, security or migration boundary, or dependency contract. Ask if the requirement is unclear.
+- Only behavior reachable from a release Git tag has shipped. Cite the tag and contract for any legacy path. For fallbacks, describe the failure, removal plan, and why migration cannot solve it.
+- Handle retired formats in `crab doctor` or migration code only. Prefer defaults, consolidated settings, or migration over new configuration or environment variables.
 
 ### Cloud cost
 
@@ -269,7 +262,7 @@ need `libfuse3-dev`.
 
 ## Rust quality and module layout
 
-Organize modules by responsibility. Keep implementation details private and public APIs small. Split code when responsibilities diverge. Avoid catch-all helpers and line-count targets.
+Split modules by responsibility. Avoid catch-all helpers and line-count targets.
 
 | Module | Layout |
 | --- | --- |
@@ -289,10 +282,7 @@ mod tests;
 
 Components can keep unit tests in `feature/tests.rs` or `feature/tests/mod.rs`. Put public API integration tests in the crate's `tests/` directory. Use `tests/feature/main.rs` for a multi-file integration target.
 
-- Prefer domain types, clear ownership and the narrowest useful visibility.
-- Validate untrusted input. Return recoverable errors with context. Avoid input-triggered panics and silent success defaults.
-- Keep synchronous locks short and release guards before `.await`. Run blocking I/O in the owning execution domain.
-- Introduce abstractions for real contracts or reuse. Document public behavior and non-obvious invariants. Explain unsafe blocks with `SAFETY:` comments.
+- Prefer domain types and clear ownership. Validate untrusted input and return recoverable errors with context. Never silently default to success.
 - Preserve public APIs, conditional compilation, embedded-file paths and source links when moving code.
 - Run `cargo format` before committing for rustfmt and declaration spacing. Use `cargo format --check` to verify without writing.
 
@@ -306,7 +296,7 @@ Components can keep unit tests in `feature/tests.rs` or `feature/tests/mod.rs`. 
 - Preserve source errors with `#[source]` / `#[from]`. Never stringify and discard.
 - Prefer `?` for propagation; `match` only when handling variants differently.
 - `tracing::error!` at the boundary, not every layer. Structured fields: `debug!(xorb_hash = %hash, "uploaded")`.
-- Async: `tokio` only. No `std::sync::Mutex` across `.await`. `spawn_blocking` for CPU-bound work. Cancel-safety matters.
+- Use Tokio only. Keep synchronous locks short and release guards before `.await`. Run blocking I/O in the owning execution domain. Use `spawn_blocking` for CPU-bound work. Preserve cancellation safety.
 - Params: `&str` / `&[T]` / `&Path` unless storing. Return owned types from constructors.
 - `Arc<T>` for shared state; `Arc<Mutex<T>>` only after proving `RwLock`/atomics won't do.
 - Naming: `snake_case` modules, `CamelCase` types, `SCREAMING_SNAKE_CASE` constants. No `get_` prefix on accessors.
@@ -316,7 +306,7 @@ Components can keep unit tests in `feature/tests.rs` or `feature/tests/mod.rs`. 
 - Prefer `From`/`Into`/`TryFrom`/`TryInto` over manual conversions. Prefer `Option<T>` over sentinel values.
 - Prefer iterators and combinators over manual loops where clearer.
 - Doc comments (`///`) for public APIs only: one-sentence summary, then preconditions/postconditions/error conditions. Skip examples for obvious functions.
-- Keep public API surfaces small. Use `#[must_use]` where return values matter.
+- Use `#[must_use]` where return values matter.
 
 ## Code — TypeScript (Web)
 
@@ -348,7 +338,7 @@ Components can keep unit tests in `feature/tests.rs` or `feature/tests/mod.rs`. 
 6. Shard reconstruction terms must cover ALL chunks for a file.
 7. Staging `chunks_for_file(file_hash)` returns all chunks for that file version.
 
-## Feature Validation
+## Validation
 
 Require level 3 or higher before describing a feature as working.
 
@@ -361,11 +351,7 @@ Require level 3 or higher before describing a feature as working.
 | 4 | Error paths work (failures shown in UI) |
 | 5 | Production ready (perf, a11y, persistence) |
 
-Check for test-only wiring, unreachable side effects, optimistic UI updates
-that hide failures, and integration paths that were never exercised.
-
-## Validation
-
+- Check for test-only wiring, unreachable side effects, optimistic UI updates that hide failures, and untested integration paths.
 - Verify the touched behavior before handoff or push. Build before pushing changes that affect build output, packaging, or published surfaces.
 - Run focused tests, lints, format checks, and type checks locally. Use CI or dedicated environments for full suites, live E2E, and cross-platform checks.
 - Before landing on `main`, verify the original issue and run broader checks unless the scope is clearly narrow. Do not land related failures. Verify any claim of an unrelated failure on current `origin/main`.
