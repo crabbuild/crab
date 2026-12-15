@@ -254,15 +254,12 @@ push can acknowledge a fully readable generation.
 | Capsule initialization, publication and recovery | [Capsule protocol tests](src/capsule_protocol/mod.rs) |
 | Original error retained when cleanup also fails | [Error precedence test](src/lib.rs) |
 
-Run these focused tests from the repository root. Replace `crab-write-dev` with
-a unique checkout name and verify the workspace volume is mounted and writable,
-following root `AGENTS.md`:
+Run these focused checks from the repository root. Follow the
+[workspace build rules](../../AGENTS.md#build-and-test) on the shared Mac.
 
 ```sh
-CARGO_TARGET_DIR=/Volumes/Workspace/crabbuild-target/crab-write-dev \
-  cargo test -p crab-write --locked --lib --test generation --test journal
-CARGO_TARGET_DIR=/Volumes/Workspace/crabbuild-target/crab-write-dev \
-  cargo clippy -p crab-write --locked --all-targets -- -D warnings
+cargo test -p crab-write --locked --lib --test generation --test journal
+cargo clippy -p crab-write --locked --all-targets -- -D warnings
 ```
 
 The tests use local fixtures and in-memory storage; native pack fixtures require

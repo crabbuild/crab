@@ -44,10 +44,7 @@ interface Props {
 
 // ── Constants ───────────────────────────────────────────────────────
 
-// Keep these catalogs ordered newest → oldest so the first non-default
-// option in the picker is always the current flagship. The legacy
-// `claude-*-20250514` IDs were deprecated on the Claude API with
-// retirement on 2026-06-15 — don't re-add them.
+// The picker follows this order. Keep retired `claude-*-20250514` IDs out of the list.
 const MODELS_BY_AGENT: Record<string, { value: string; label: string }[]> = {
   "claude-code": [
     { value: "claude-opus-4-7", label: "Claude Opus 4.7" },

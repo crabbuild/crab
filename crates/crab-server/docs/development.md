@@ -11,9 +11,9 @@ You need:
 - An existing S3 bucket, GCS bucket, or Azure Storage account/container
 - Storage credentials in the environment
 - Writable temporary space for receive packs and index sidecars
-- A unique Cargo target directory on the mounted workspace volume
 
-Set `TMPDIR` to a suitable volume when the system temporary directory is small or read-only. Follow the repository disk policy and never fall back to a local `target/` directory.
+Set `TMPDIR` to a writable volume with enough free space. On the shared Mac,
+follow the [workspace build rules](../../../AGENTS.md#build-and-test).
 
 ## Build the embedded application and server
 
@@ -22,15 +22,13 @@ This sequence installs the locked frontend dependencies, builds the React bundle
 ```sh
 npm ci --prefix packages/ui
 npm run build --prefix packages/ui
-export CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-server-dev"
 cargo build -p crab-server --release --locked
 ```
 
-Qualification builds require a clean committed checkout and `GIT_SHA` set to its
-full commit ID; an unset value reports `unknown`. Build the UI first, freeze build
-inputs through Cargo, use the default toolchain with `--locked -j2` and the
-checkout's unique volume target, then verify the actual binary's runtime revision,
-UI and SDK metadata. A compile or fixture test is not provider qualification.
+For qualification, use a clean checkout and set `GIT_SHA` to its full commit ID
+before the build. An unset value reports `unknown`. Build the UI first, use
+the default Rust toolchain with `--locked -j2`, then verify the binary's runtime
+revision, UI, and SDK metadata. Provider qualification requires a live run.
 
 ## Configure one storage root
 
@@ -135,7 +133,7 @@ Existing catalog-ready repositories require their native schema; missing state
 fails startup. There is no previous-runtime storage reader or layout detector.
 
 ```sh
-SERVER="$CARGO_TARGET_DIR/release/crab-server"
+SERVER=./target/release/crab-server
 "$SERVER" --config /secure/server.toml repository create \
   --owner your-team --name your-project --prefix your-team/your-project \
   --default-branch main --members-file /secure/members.toml
@@ -167,7 +165,7 @@ storage root and matching external secrets before the transition. From a process
 with the deployment's configuration and workload credentials, run:
 
 ```sh
-"$CARGO_TARGET_DIR/release/crab-server" --config /path/to/server.toml \
+./target/release/crab-server --config /path/to/server.toml \
   repository upgrade-format --owner team --name project
 ```
 

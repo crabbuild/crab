@@ -2,8 +2,8 @@
 
 Crab hosts Git repositories, models, and datasets in object storage.
 
-**Crab Server** (`crab-server`) is the flagship product for managed Crab
-services and enterprise teams. Operators configure storage and identity.
+**Crab Server** (`crab-server`) hosts repositories for managed Git services
+and enterprise teams. Operators configure storage and identity.
 The server enforces repository permissions and publication rules for clients
 such as Git, Git LFS, the GitHub CLI, the browser and, with the optional
 Hub listener, the Hugging Face CLI.

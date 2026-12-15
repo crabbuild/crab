@@ -51,10 +51,9 @@ export default function AboutUsPage() {
     >
       <LegalSection id="who-we-are" title="Who we are">
         <p>
-          Beyondnote Technology Inc builds Crab. Our flagship product,{" "}
-          <Link href="/">Crab Server</Link>, gives enterprise teams and managed
-          Git services a shared place to host repositories, review changes and
-          explore datasets.
+          Beyondnote Technology Inc builds Crab. Teams use{" "}
+          <Link href="/">Crab Server</Link> to host Git repositories, review
+          changes and explore datasets in their own object storage.
         </p>
         <p>
           We also build <Link href="/cli">Crab CLI</Link>, a serverless Git

@@ -1,9 +1,9 @@
 # Crab Server
 
-Crab Server (`crab-server`) is Crab’s flagship product for managed Git services
-and enterprise teams. Operators connect object storage (S3, GCS, or Azure Blob
-Storage) and configure sign-in. Teams can use Git, Git LFS, the GitHub CLI, and
-the web UI without installing the Crab CLI or receiving bucket credentials.
+Crab Server (`crab-server`) hosts Git repositories in S3, GCS, or Azure Blob
+Storage. Operators configure storage and sign-in. Teams use Git, Git LFS,
+the GitHub CLI, and the web UI without installing the Crab CLI or receiving
+bucket credentials.
 
 The same Rust binary serves these clients, the HTTP API, and an optional S3
 interface. It enforces repository access and publication rules across clients.
@@ -91,12 +91,10 @@ loopback. Team deployments need browser sign-in.
 ### From source
 
 You need Node 22.12+, Rust, an existing bucket or container, and storage
-credentials. Run from the repository root. Build the frontend first, because
-`build.rs` embeds it. Use a Cargo target directory on the workspace volume, as
-root `AGENTS.md` requires:
+credentials. Run the following commands from the repository root. Build the
+frontend first because `build.rs` embeds it in the server binary.
 
 ```sh
-export CARGO_TARGET_DIR=/Volumes/Workspace/crabbuild-target/crab-server-dev
 npm ci --prefix packages/ui
 npm run build --prefix packages/ui
 cargo build -p crab-server --release --locked
@@ -105,16 +103,16 @@ cargo build -p crab-server --release --locked
 Write a configuration from the
 [development example](docs/development.md#configure-one-storage-root).
 Choose one `s3://`, `gs://`, or `az://` storage root and set up ambient
-credentials. Then create a repository and start the server:
+credentials. Create a repository, check storage and capacity, then start the server.
 
 ```sh
-"$CARGO_TARGET_DIR/release/crab-server" --config /path/to/server.toml \
+./target/release/crab-server --config /path/to/server.toml \
   repository create --owner team --name project --prefix team/project
-"$CARGO_TARGET_DIR/release/crab-server" --config /path/to/server.toml \
+./target/release/crab-server --config /path/to/server.toml \
   storage-probe
-"$CARGO_TARGET_DIR/release/crab-server" --config /path/to/server.toml \
+./target/release/crab-server --config /path/to/server.toml \
   cells capacity --json
-"$CARGO_TARGET_DIR/release/crab-server" --config /path/to/server.toml serve
+./target/release/crab-server --config /path/to/server.toml serve
 ```
 
 Existing native repositories need explicit preparation before they take
