@@ -363,7 +363,7 @@ export default function UseCasesPage() {
                   aria-hidden="true"
                   className="mr-2 size-2 rounded-full bg-primary"
                 />
-                Built around the work, not the file type
+                Crab CLI workflows
               </Badge>
               <h1 className="mt-7 text-4xl font-bold tracking-tight text-foreground md:text-6xl md:leading-[1.05]">
                 Large files belong in your workflow.{" "}
@@ -372,24 +372,24 @@ export default function UseCasesPage() {
                 </span>
               </h1>
               <p className="mt-6 max-w-xl text-lg leading-8 text-muted-foreground">
-                Crab keeps Git as the timeline and your object store as the data
-                plane. Version the whole project, move only the content a task
-                needs, and keep every artifact tied to a commit.
+                Use Crab Server to share code and data with your team. The
+                examples below use the serverless Crab CLI for direct bucket
+                access and selective downloads.
               </p>
               <div className="mt-9 flex flex-wrap gap-3">
                 <Button
                   size="lg"
-                  render={<Link href="/docs/cli/getting-started" />}
+                  render={<Link href="/docs/server" />}
                 >
                   <BookOpen aria-hidden="true" />
-                  Start with Crab
+                  Explore Crab Server
                 </Button>
                 <Button
                   variant="outline"
                   size="lg"
-                  render={<Link href="/docs/cli/guides/migrating-from-lfs" />}
+                  render={<Link href="/docs/cli/getting-started" />}
                 >
-                  Migrate from Git LFS
+                  Start with Crab CLI
                   <ArrowRight aria-hidden="true" />
                 </Button>
               </div>

@@ -124,12 +124,12 @@ uses the default.
 
 ### Regression guard: `hydrate_streaming_smoke`
 
-The integration test `crab/tests/hydrate_streaming.rs` synthesizes a
+The integration test `crates/crab-cli/tests/hydrate_streaming.rs` synthesizes a
 10 GiB pointer-backed blob via a counting reader (no actual 10 GiB
 allocation) and asserts the process peak RSS stays below ~2 GiB. The
 test is `#[ignore]` by default so the full-matrix CI run does not
 allocate the synthetic tree; operators opt in with
-`cargo test -p crab --features gix-worktree --test hydrate_streaming
+`cargo test -p crab-cli --features gix-worktree --test hydrate_streaming
 -- --ignored`.
 
 ## Module-by-module mapping (summary)
@@ -154,7 +154,7 @@ one-pager:
 ## Feature flags
 
 All new behavior lives behind per-requirement feature flags in
-`crab/Cargo.toml`. Req 6 adoption (this document's scope) is gated
+`crates/crab-cli/Cargo.toml`. Req 6 adoption (this document's scope) is gated
 by `gix-worktree`. Flags default off; each flips to default-on after
 one release cycle of green CI and E2E. Legacy paths stay in-tree for
 one cycle after the flag flips, then delete.
@@ -174,11 +174,11 @@ as of the worktree-adoption branch (per Task 7.11):
 
 | File | Legacy lines queued for deletion |
 |------|----------------------------------|
-| `crab/src/cmd/status.rs` | ~40 (`read_committed_pointer` shellout + `use std::process::Command`) |
-| `crab/src/cmd/dehydrate.rs` | ~65 (`query_dirty_files` shellout + `use std::process::Command`) |
-| `crab/src/lfs/status.rs` | ~75 (`diff_index_head` / `diff_files` / `parse_diff_output` shellouts) |
+| `crates/crab-cli/src/cmd/status.rs` | ~40 (`read_committed_pointer` shellout + `use std::process::Command`) |
+| `crates/crab-cli/src/cmd/dehydrate.rs` | ~65 (`query_dirty_files` shellout + `use std::process::Command`) |
+| `crates/crab-cli/src/lfs/status.rs` | ~75 (`diff_index_head` / `diff_files` / `parse_diff_output` shellouts) |
 | **Subtotal from feature-gated cleanup** | **~180** |
-| `crab/src/cmd/hydrate/mod.rs` routing (Task 7.2, queued) | projected ~200 |
+| `crates/crab-cli/src/cmd/hydrate/mod.rs` routing (Task 7.2, queued) | projected ~200 |
 | `crates/crab-vfs/src/engine/mod.rs` bespoke worktree handling (Task 7.3, queued) | projected ~250 |
 | **Projected total when tasks 7.2 + 7.3 land** | **≥ 600** |
 

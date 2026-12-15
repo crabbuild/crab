@@ -98,17 +98,17 @@ export function InteractiveCliSandbox() {
 
   return (
     <div className="w-full">
-      <div className="grid gap-8 lg:grid-cols-12">
+      <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
         {/* Left Side: Dynamic controls & prose */}
         <div className="lg:col-span-5 flex flex-col justify-center">
           <p className="text-xs font-semibold uppercase tracking-[0.08em] text-primary mb-2">
             Interactive Shell Sandbox
           </p>
           <h3 className="text-2xl font-bold tracking-tight text-foreground md:text-3xl">
-            Experience the Crab CLI Workflow
+            Try the serverless CLI workflow
           </h3>
           <p className="mt-3 text-sm leading-relaxed text-muted-foreground">
-            Select a common developer command to see how the single Rust binary chunk-deduplicates, parallel-uploads, and lazy-mounts files straight to your cloud store.
+            Select a command to see how Crab CLI transfers files between your machine and your bucket.
           </p>
 
           <nav className="mt-6 flex flex-col gap-2" aria-label="CLI commands navigation">

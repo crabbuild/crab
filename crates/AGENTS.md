@@ -4,13 +4,17 @@ Scoped rules for `crates/`. Root `AGENTS.md` also applies.
 
 ## Purpose
 
-- Shared Rust crates own reusable contracts and mechanics. Product wiring stays in `crab/` unless multiple consumers need it.
+- Shared Rust crates own reusable contracts and mechanics. Product wiring stays in the CLI and server crates.
 - Keep dependency direction downward. Low-level crates must not import orchestration, server, CLI, or UI policy.
 - Before changing a public item, feature, serialized type, storage key, or error variant, search every workspace consumer and test the affected dependency path.
 
 ## Code Map
 
 `crab-xtask` implements `cargo check-layout` and `cargo format` for the workspace. Keep this private tooling independent of product crates.
+
+### CLI
+
+- `crab-cli` — the `crab` binary, `git-remote-crab` dispatch, command policy, and CLI integration tests. The library target is `crab`. Workspace automation lives under `crab/` at the repository root.
 
 ### Contracts, Git, and Pure Comparison
 
@@ -109,7 +113,7 @@ status. Release evidence must exercise the native implementation.
 - Hydration, fetch, and VFS reads share canonical selection and reconstruction behavior. One-sided fixes require sibling-surface proof.
 - Mount teardown releases leases, IPC resources, background tasks, and filesystem handles on every exit path.
 - Credentials and tokens never enter logs, errors, cache keys, fixtures, or persisted config unless the format explicitly encrypts them.
-- Public contract changes require consumer proof across `crab/` and sibling crates as applicable.
+- Public contract changes require consumer proof across `crates/crab-cli/` and sibling crates as applicable.
 
 ## Validation
 

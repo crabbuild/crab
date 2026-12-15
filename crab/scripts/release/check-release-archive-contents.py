@@ -14,6 +14,7 @@ from release_cli_features import UNIX_CLI_FLAGS, WINDOWS_CLI_FLAGS  # noqa: E402
 
 
 FORBIDDEN_CLI_ARCHIVE_BINARIES = (
+    "crab-server",
     "crab-cache-server",
     "crab-auth-receive",
     "crab-auth-view",
@@ -162,7 +163,7 @@ def check_release_script(root: Path) -> list[str]:
             errors.append("release.sh: Windows archives must contain crab.exe and crab-nfs-mount.exe only")
 
     for needle in (
-        "-p crab --bin crab",
+        "-p crab-cli --bin crab",
         'TARGET_DIR="${CARGO_TARGET_DIR:-$WORKSPACE_DIR/target}"',
         'local bin_path="$TARGET_DIR/$triple/release/crab"',
         'local fuse_path="$TARGET_DIR/$triple/release/crab-fuse-mount"',
@@ -181,7 +182,7 @@ def check_release_script(root: Path) -> list[str]:
         'cp "$binary_dir/crab" /dist/crab-fuse-mount',
         'cp "$binary_dir/crab" /dist/crab',
         'ln -sf crab "$DIST_DIR/crab-nfs-mount"',
-        "-p crab --bin crab-nfs-mount",
+        "-p crab-cli --bin crab-nfs-mount",
         f"--no-default-features --features {WINDOWS_CLI_FLAGS}",
     ):
         if needle not in text:
@@ -290,7 +291,7 @@ def check_release_workflow(root: Path) -> list[str]:
             f'no_fuse_features="{UNIX_CLI_FLAGS}"',
             f"--no-default-features --features {WINDOWS_CLI_FLAGS}",
             '--no-default-features --features "$no_fuse_features"',
-            "-p crab --bin crab-nfs-mount",
+            "-p crab-cli --bin crab-nfs-mount",
             "ln -sf crab target/${{ matrix.target }}/release/crab-nfs-mount",
             "cargo build --release --locked --target ${{ matrix.target }}",
         ):
@@ -392,7 +393,7 @@ def check_release_workflow(root: Path) -> list[str]:
         "GH_TOKEN: ${{ github.token }}",
         "--verify-tag",
         '--notes-file "$notes_file"',
-        "cargo test -p crab --test workflow_v1_contracts --no-default-features --features simd-accel,tier,watch --locked",
+        "cargo test -p crab-cli --test workflow_v1_contracts --no-default-features --features simd-accel,tier,watch --locked",
         'if ! aws --endpoint-url "${WORKFLOW_RUSTFS_ENDPOINT}" s3api head-bucket --bucket "${WORKFLOW_RUSTFS_BUCKET}" >/dev/null 2>&1; then',
         'aws --endpoint-url "${WORKFLOW_RUSTFS_ENDPOINT}" s3api create-bucket --bucket "${WORKFLOW_RUSTFS_BUCKET}" >/dev/null',
         'aws --endpoint-url "${WORKFLOW_RUSTFS_ENDPOINT}" s3api head-bucket --bucket "${WORKFLOW_RUSTFS_BUCKET}" >/dev/null',
@@ -484,7 +485,7 @@ def checks(root: Path) -> list[TextCheck]:
             root / "crab" / "scripts" / "release" / "bump-version.sh",
             contains=(
                 "PRODUCT_MANIFESTS=(",
-                '"$CRAB_DIR/Cargo.toml"',
+                '"$WORKSPACE_DIR/crates/crab-cli/Cargo.toml"',
                 '"$WORKSPACE_DIR/crates/crab-auth-server/Cargo.toml"',
                 '"$WORKSPACE_DIR/crates/crab-cache-server/Cargo.toml"',
                 "cargo metadata --format-version 1",
@@ -503,7 +504,7 @@ def checks(root: Path) -> list[TextCheck]:
         ),
         TextCheck(
             "self-upgrader uses the public release manifest without the GitHub API",
-            root / "crab" / "src" / "cmd" / "upgrade.rs",
+            root / "crates" / "crab-cli" / "src" / "cmd" / "upgrade.rs",
             contains=(
                 "https://github.com/crabbuild/crab/releases/latest/download/crab-release.json",
                 "https://github.com/crabbuild/crab/releases/download",
@@ -847,7 +848,7 @@ def checks(root: Path) -> list[TextCheck]:
                 "--min-smoke-summaries",
                 "--expected-run-suffix $(NFS_RELEASE_EXPECTED_RUN_SUFFIX)",
                 "--require-all-platforms",
-                "check -p crab --bin crab --no-default-features --features nfs,gix-all",
+                "check -p crab-cli --bin crab --no-default-features --features nfs,gix-all",
                 "test -p crab-vfs --features nfs,gix-facade",
                 "--test prop_coordinator response_contains --features fuse",
                 "scripts/verify-nfs-smoke-report.py self-test",
@@ -900,19 +901,7 @@ def checks(root: Path) -> list[TextCheck]:
                 "display_control_endpoint(endpoint)",
                 "endpoint = %display_control_endpoint(&endpoint)",
                 "tcp:{addr}?token=<redacted>",
-                "tcp_endpoint_errors_redact_control_token",
-                "tcp:not-an-addr?token=secret-token",
-                "tcp:192.0.2.10:50000?token=secret-token",
-                "tcp_control_server_requires_token_and_accepts_shutdown",
                 "unauthorized NFS control request",
-                "control_probe_replaces_stale_unix_socket_before_bind",
-                "control_probe_replaces_empty_unix_placeholder_before_bind",
-                "control_probe_creates_private_unix_socket_directory",
-                "control_server_reports_status_accepts_shutdown_and_removes_socket",
-                "assert_eq!(dir_mode, 0o700)",
-                "assert!(!socket_path.exists())",
-                "!malformed.contains(\"secret-token\")",
-                "!non_loopback.contains(\"secret-token\")",
                 "NFS control endpoint must be loopback: {}",
             ),
             excludes=(
@@ -922,8 +911,27 @@ def checks(root: Path) -> list[TextCheck]:
             ),
         ),
         TextCheck(
+            "NFS control endpoint tests",
+            root / "crates" / "crab-vfs" / "src" / "nfs_control_tests.rs",
+            contains=(
+                "tcp_endpoint_errors_redact_control_token",
+                "tcp:not-an-addr?token=secret-token",
+                "tcp:192.0.2.10:50000?token=secret-token",
+                "tcp_control_server_requires_token_and_accepts_shutdown",
+                "control_probe_replaces_stale_unix_socket_before_bind",
+                "control_probe_replaces_empty_unix_placeholder_before_bind",
+                "control_probe_creates_private_unix_socket_directory",
+                "control_server_reports_status_accepts_shutdown_and_removes_socket",
+                "assert_eq!(dir_mode, 0o700)",
+                "assert!(!socket_path.exists())",
+                "!malformed.contains(\"secret-token\")",
+                "!non_loopback.contains(\"secret-token\")",
+            ),
+            excludes=(),
+        ),
+        TextCheck(
             "NFS write journal shutdown drain is source-gated",
-            root / "crates" / "crab-vfs" / "src" / "nfs.rs",
+            root / "crates" / "crab-vfs" / "src" / "nfs_tests.rs",
             contains=(
                 "fn nfs_write_journal_sync_all_clears_successful_shutdown_drain()",
                 "fn nfs_write_journal_sync_all_retains_failures_and_continues_shutdown_drain()",
@@ -938,10 +946,17 @@ def checks(root: Path) -> list[TextCheck]:
             "NFS adapter stale read retry is source-gated",
             root / "crates" / "crab-vfs" / "src" / "nfs.rs",
             contains=(
-                "fn nfs_read_retries_stale_pooled_lease_once()",
                 "self.read_leases.record_stale_retry();",
                 "self.read_leases.evict(id);",
                 "let retry_pin = self.open_read_lease_pin(id, path)?;",
+            ),
+            excludes=(),
+        ),
+        TextCheck(
+            "NFS adapter stale read retry tests",
+            root / "crates" / "crab-vfs" / "src" / "nfs_tests.rs",
+            contains=(
+                "fn nfs_read_retries_stale_pooled_lease_once()",
                 "stale_overlay_view_rejections, 1",
             ),
             excludes=(),
@@ -950,11 +965,18 @@ def checks(root: Path) -> list[TextCheck]:
             "NFS adapter write stability protocol is source-gated",
             root / "crates" / "crab-vfs" / "src" / "nfs.rs",
             contains=(
-                "fn nfs_unstable_write_stays_pending_until_commit()",
-                "fn nfs_stable_write_syncs_and_clears_journal_before_reply()",
                 "stable_how::UNSTABLE => stable_how::UNSTABLE",
                 "stable_how::DATA_SYNC | stable_how::FILE_SYNC",
                 "self.sync_journal_path(&path)?;",
+            ),
+            excludes=(),
+        ),
+        TextCheck(
+            "NFS adapter write stability protocol tests",
+            root / "crates" / "crab-vfs" / "src" / "nfs_tests.rs",
+            contains=(
+                "fn nfs_unstable_write_stays_pending_until_commit()",
+                "fn nfs_stable_write_syncs_and_clears_journal_before_reply()",
                 "<CrabNfsFs as NfsFileSystem>::commit",
             ),
             excludes=(),
@@ -963,12 +985,6 @@ def checks(root: Path) -> list[TextCheck]:
             "NFS adapter mutation protocol state is source-gated",
             root / "crates" / "crab-vfs" / "src" / "nfs.rs",
             contains=(
-                "fn nfs_remove_clears_derived_protocol_state_after_engine_mutation()",
-                "fn nfs_rename_moves_derived_protocol_state_after_engine_mutation()",
-                "fn nfs_failed_remove_keeps_derived_protocol_state_unchanged()",
-                "fn nfs_failed_rename_keeps_derived_protocol_state_unchanged()",
-                "<CrabNfsFs as NfsFileSystem>::remove",
-                "<CrabNfsFs as NfsFileSystem>::rename",
                 "let removed_ids = self.ids.remove_path(&path)?;",
                 "let renamed_ids = self.ids.rename_path(&from_path, &to_path)?;",
                 "self.read_leases.evict_many(removed_ids);",
@@ -976,6 +992,19 @@ def checks(root: Path) -> list[TextCheck]:
                 ".evict_many(renamed_ids.moved.into_iter().chain(renamed_ids.replaced));",
                 "self.write_journal.remove_subtree(&path);",
                 "self.write_journal.rename_subtree(&from_path, &to_path);",
+            ),
+            excludes=(),
+        ),
+        TextCheck(
+            "NFS adapter mutation protocol state tests",
+            root / "crates" / "crab-vfs" / "src" / "nfs_tests.rs",
+            contains=(
+                "fn nfs_remove_clears_derived_protocol_state_after_engine_mutation()",
+                "fn nfs_rename_moves_derived_protocol_state_after_engine_mutation()",
+                "fn nfs_failed_remove_keeps_derived_protocol_state_unchanged()",
+                "fn nfs_failed_rename_keeps_derived_protocol_state_unchanged()",
+                "<CrabNfsFs as NfsFileSystem>::remove",
+                "<CrabNfsFs as NfsFileSystem>::rename",
                 "directory_pages.stale_evictions, 3",
                 "leases.evictions, 0",
                 "directory_pages.stale_evictions, 0",
@@ -1083,7 +1112,7 @@ def checks(root: Path) -> list[TextCheck]:
         ),
         TextCheck(
             "NFS mount doctor exposes machine-readable preflight",
-            root / "crab" / "src" / "cmd" / "mount.rs",
+            root / "crates" / "crab-cli" / "src" / "cmd" / "mount.rs",
             contains=(
                 "MountDoctorNfsPreflight",
                 "MountDoctorAutoDecision",
@@ -1106,6 +1135,13 @@ def checks(root: Path) -> list[TextCheck]:
                 "check_nfs_background_helper",
                 "background NFS mounts use the helper shipped with this crab binary",
                 "crab-nfs-mount was not found next to crab or on PATH",
+            ),
+            excludes=(),
+        ),
+        TextCheck(
+            "NFS mount doctor preflight tests",
+            root / "crates" / "crab-cli" / "src" / "cmd" / "mount_nfs_tests.rs",
+            contains=(
                 "nfs_background_helper_check_requires_colocated_matching_helper",
                 "nfs_background_preflight_failure_hint_preserves_actionable_blocker",
                 "nfs_background_preflight_failure_hint_is_empty_when_ready",

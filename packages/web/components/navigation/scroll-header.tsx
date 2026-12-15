@@ -84,11 +84,10 @@ export function ScrollHeader({
         // settles into its solid state cleanly. Duration sits at 200ms
         // (mid-range of the 150–300ms band specified by the design).
         "transition-[background-color,backdrop-filter,border-color] duration-200 ease-out",
-        // Border is only applied in the solid state; the transparent
-        // state floats over the page without a visible divider.
+        // A backdrop filter would constrain the fixed mobile menu to the header.
         "border-b",
         isScrolled
-          ? "border-border bg-background/80 backdrop-blur"
+          ? "border-border bg-background md:bg-background/80 md:backdrop-blur"
           : "border-transparent bg-background/90",
         className
       )}

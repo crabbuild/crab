@@ -10,7 +10,7 @@
 //! to be meaningful. Run with:
 //!
 //! ```sh
-//! cargo test -p crab --features otlp --test otlp_context_propagation -- --ignored
+//! cargo test -p crab-cli --features otlp --test otlp_context_propagation -- --ignored
 //! ```
 
 #[test]

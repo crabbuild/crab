@@ -121,7 +121,7 @@ def checks() -> list[TextCheck]:
                 'resource "terraform_data" "lambda_build"',
                 "receive_hash = local.receive_helper_source_hash",
                 "Cargo.lock",
-                "crab/Cargo.toml",
+                "crates/crab-cli/Cargo.toml",
                 "./scripts/build-receive-helper.sh ${local.receive_helper_build_arg}",
                 "requirements-lambda.txt",
                 "cp -R src config bin '${local.lambda_build_dir}/'",

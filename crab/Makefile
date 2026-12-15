@@ -293,30 +293,30 @@ all: build
 
 build:
 	@set -e; if [ "$(UNAME_S)" = "Darwin" ]; then \
-		$(CARGO) build $(RELEASE_FLAGS) -p crab --bin $(BINARY_NAME) --no-default-features --features "$(CRAB_CLI_FEATURES_WITH_FUSE)"; \
+		$(CARGO) build $(RELEASE_FLAGS) -p crab-cli --bin $(BINARY_NAME) --no-default-features --features "$(CRAB_CLI_FEATURES_WITH_FUSE)"; \
 		cp "$(RELEASE_BIN)" "$(FUSE_MOUNT_RELEASE_BIN)"; \
-		$(CARGO) build $(RELEASE_FLAGS) -p crab --bin $(BINARY_NAME) --no-default-features --features "$(CRAB_CLI_FEATURES_NO_FUSE)"; \
+		$(CARGO) build $(RELEASE_FLAGS) -p crab-cli --bin $(BINARY_NAME) --no-default-features --features "$(CRAB_CLI_FEATURES_NO_FUSE)"; \
 		ln -sf "$(BINARY_NAME)" "$(NFS_MOUNT_RELEASE_BIN)"; \
 		$(CARGO) build $(RELEASE_FLAGS) -p crab-cache-server --bin $(CACHE_SERVER_NAME); \
 	else \
-		$(CARGO) build $(RELEASE_FLAGS) -p crab --bin $(BINARY_NAME) --no-default-features --features "$(CRAB_CLI_FEATURES_WITH_FUSE)"; \
+		$(CARGO) build $(RELEASE_FLAGS) -p crab-cli --bin $(BINARY_NAME) --no-default-features --features "$(CRAB_CLI_FEATURES_WITH_FUSE)"; \
 		cp "$(RELEASE_BIN)" "$(FUSE_MOUNT_RELEASE_BIN)"; \
-		$(CARGO) build $(RELEASE_FLAGS) -p crab --bin $(BINARY_NAME) --no-default-features --features "$(CRAB_CLI_FEATURES_NO_FUSE)"; \
+		$(CARGO) build $(RELEASE_FLAGS) -p crab-cli --bin $(BINARY_NAME) --no-default-features --features "$(CRAB_CLI_FEATURES_NO_FUSE)"; \
 		ln -sf "$(BINARY_NAME)" "$(NFS_MOUNT_RELEASE_BIN)"; \
 		$(CARGO) build $(RELEASE_FLAGS) -p crab-cache-server --bin $(CACHE_SERVER_NAME); \
 	fi
 
 debug:
 	@if [ "$(UNAME_S)" = "Darwin" ]; then \
-		$(CARGO) build -p crab --bin $(BINARY_NAME) --no-default-features --features "$(CRAB_CLI_FEATURES_WITH_FUSE)"; \
+		$(CARGO) build -p crab-cli --bin $(BINARY_NAME) --no-default-features --features "$(CRAB_CLI_FEATURES_WITH_FUSE)"; \
 		cp "$(DEBUG_BIN)" "$(FUSE_MOUNT_DEBUG_BIN)"; \
-		$(CARGO) build -p crab --bin $(BINARY_NAME) --no-default-features --features "$(CRAB_CLI_FEATURES_NO_FUSE)"; \
+		$(CARGO) build -p crab-cli --bin $(BINARY_NAME) --no-default-features --features "$(CRAB_CLI_FEATURES_NO_FUSE)"; \
 		ln -sf "$(BINARY_NAME)" "$(NFS_MOUNT_DEBUG_BIN)"; \
 		$(CARGO) build -p crab-cache-server --bin $(CACHE_SERVER_NAME); \
 	else \
-		$(CARGO) build -p crab --bin $(BINARY_NAME) --no-default-features --features "$(CRAB_CLI_FEATURES_WITH_FUSE)"; \
+		$(CARGO) build -p crab-cli --bin $(BINARY_NAME) --no-default-features --features "$(CRAB_CLI_FEATURES_WITH_FUSE)"; \
 		cp "$(DEBUG_BIN)" "$(FUSE_MOUNT_DEBUG_BIN)"; \
-		$(CARGO) build -p crab --bin $(BINARY_NAME) --no-default-features --features "$(CRAB_CLI_FEATURES_NO_FUSE)"; \
+		$(CARGO) build -p crab-cli --bin $(BINARY_NAME) --no-default-features --features "$(CRAB_CLI_FEATURES_NO_FUSE)"; \
 		ln -sf "$(BINARY_NAME)" "$(NFS_MOUNT_DEBUG_BIN)"; \
 		$(CARGO) build -p crab-cache-server --bin $(CACHE_SERVER_NAME); \
 	fi
@@ -324,11 +324,11 @@ debug:
 # --- Quality ---
 
 test:
-	$(CARGO) test
-	$(CARGO) test --test error_codes
+	$(CARGO) test -p crab-cli
+	$(CARGO) test -p crab-cli --test error_codes
 
 clippy:
-	$(CARGO) clippy -- -D warnings
+	$(CARGO) clippy -p crab-cli -- -D warnings
 
 split-crate-clippy-check:
 	$(CARGO) clippy $(SPLIT_CRATE_PACKAGES) -- -D warnings
@@ -344,7 +344,7 @@ fmt-check:
 	$(CARGO) format --check
 
 check:
-	$(CARGO) check
+	$(CARGO) check -p crab-cli
 
 architecture-check: crab-types-admission
 	@$(PYTHON) scripts/test_check_architecture_gates.py
@@ -662,9 +662,9 @@ nfs-threshold-suggestions:
 nfs-feature-gate:
 	@$(MAKE) --no-print-directory nfs-smoke-script-check
 	@$(PYTHON) scripts/release/check-release-archive-contents.py
-	@$(CARGO) check -p crab --bin crab --no-default-features --features nfs,gix-all
+	@$(CARGO) check -p crab-cli --bin crab --no-default-features --features nfs,gix-all
 	@$(CARGO) test -p crab-vfs --features nfs,gix-facade
-	@$(CARGO) test -p crab --test prop_coordinator response_contains --features fuse
+	@$(CARGO) test -p crab-cli --test prop_coordinator response_contains --features fuse
 	@$(PYTHON) scripts/verify-nfs-smoke-report.py self-test
 	@$(PYTHON) scripts/nfs-read-path-bench-report.py self-test
 	@$(PYTHON) scripts/nfs-evidence-summary.py self-test
@@ -743,7 +743,7 @@ cache-service-release-gate:
 	fi
 
 cache-service-rustfs-smoke:
-	$(CARGO) build -p crab --bin $(BINARY_NAME)
+	$(CARGO) build -p crab-cli --bin $(BINARY_NAME)
 	$(CARGO) build -p crab-cache-server --bin $(CACHE_SERVER_NAME)
 	@AWS_ACCESS_KEY_ID="$(CACHE_SERVICE_RUSTFS_ACCESS_KEY)" \
 	AWS_SECRET_ACCESS_KEY="$(CACHE_SERVICE_RUSTFS_SECRET_KEY)" \
@@ -844,15 +844,15 @@ release-list:
 
 release-metadata-check:
 	@set -eu; \
-	version=$$(grep -m1 '^version' Cargo.toml | cut -d '"' -f2); \
-	for manifest in Cargo.toml ../crates/crab-auth-server/Cargo.toml ../crates/crab-cache-server/Cargo.toml ../packages/desktop/agent/Cargo.toml; do \
+	version=$$(grep -m1 '^version' ../crates/crab-cli/Cargo.toml | cut -d '"' -f2); \
+	for manifest in ../crates/crab-cli/Cargo.toml ../crates/crab-auth-server/Cargo.toml ../crates/crab-cache-server/Cargo.toml ../packages/desktop/agent/Cargo.toml; do \
 		manifest_version=$$(grep -m1 '^version' "$$manifest" | cut -d '"' -f2); \
 		if [ "$$manifest_version" != "$$version" ]; then \
 			echo "$$manifest has $$manifest_version, expected $$version" >&2; \
 			exit 1; \
 		fi; \
 	done; \
-	for package in crab crab-auth-server crab-cache-server crab-desktop-agent; do \
+	for package in crab-cli crab-auth-server crab-cache-server crab-desktop-agent; do \
 		lock_version=$$(awk -v package="$$package" '$$0 == "name = \"" package "\"" { found = 1; next } found && /^version = / { gsub(/^version = \"|\"$$/, ""); print; exit }' ../Cargo.lock); \
 		if [ "$$lock_version" != "$$version" ]; then \
 			echo "Cargo.lock has $$package $$lock_version, expected $$version" >&2; \
@@ -886,7 +886,7 @@ release-ci: release-metadata-check
 		echo "Run the NFS Mount Evidence workflow on the exact release commit, then pass its GitHub run ID."; \
 		exit 2; \
 	fi
-	@TAG=v$$(grep -m1 '^version' Cargo.toml | cut -d '"' -f2); \
+	@TAG=v$$(grep -m1 '^version' ../crates/crab-cli/Cargo.toml | cut -d '"' -f2); \
 	echo "dispatching GitHub release workflow for $$TAG"; \
 	require_enterprise_evidence=false; \
 	require_nfs_evidence=false; \

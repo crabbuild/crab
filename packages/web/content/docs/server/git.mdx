@@ -1,0 +1,41 @@
+---
+title: "Git and Git LFS"
+description: "Clone over HTTPS with a repository token and push large files with Git LFS."
+---
+
+# Git and Git LFS
+
+Use this workflow on a team server. For the local Docker demo, follow the [quickstart](/docs/server/quickstart).
+
+## Clone a repository
+
+1. Sign in to your Crab Server in a browser and open the repository.
+2. Under **Git access**, create a token. Choose read access to clone and fetch, or write access to push. The token is limited by your current membership.
+3. Copy the HTTPS clone URL. Replace the example host, owner and repository below with yours.
+
+Configure Git to match credentials by repository path before saving a token. Otherwise, a helper can reuse one repository's credentials for another on the same host.
+
+```sh
+git config --global 'credential.https://git.example.com.useHttpPath' true
+git -c protocol.version=2 clone https://git.example.com/git/team/models.git
+cd models
+```
+
+When Git prompts, use `crab` as the username and the token as the password. Save it with your credential manager. Signing out or replacing the browser session invalidates the token.
+
+## Push a large file
+
+Install Git LFS and place a checkpoint named `model.safetensors` in the repository root. With write access, publish it on a branch for review.
+
+```sh
+git switch -c add-checkpoint
+git lfs install --local
+git lfs track '*.safetensors'
+git add .gitattributes model.safetensors
+git commit -m "Add model checkpoint"
+git push -u origin add-checkpoint
+```
+
+Open the branch in the browser to check the commit and create a pull request. Git stores a pointer in the commit. Git LFS transfers the file through Crab Server.
+
+For read-only CI, a repository administrator can create an expiring token under **Settings → Deploy tokens**. See the [Git transport reference](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/git.md) for token lifetimes and supported operations.

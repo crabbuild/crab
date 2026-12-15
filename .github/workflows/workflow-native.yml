@@ -72,29 +72,29 @@ jobs:
         run: cargo test -p crab-workflow --locked
 
       - name: Run CLI v1 contract tests
-        run: cargo test -p crab --test workflow_v1_contracts --no-default-features --features simd-accel,tier,watch --locked
+        run: cargo test -p crab-cli --test workflow_v1_contracts --no-default-features --features simd-accel,tier,watch --locked
 
       - name: Run experiment CLI regressions
         # Existing experiment fixtures still execute POSIX commands.
         if: runner.os != 'Windows'
-        run: cargo test -p crab --locked --no-default-features --features simd-accel,tier,watch --test workflow_exp
+        run: cargo test -p crab-cli --locked --no-default-features --features simd-accel,tier,watch --test workflow_exp
 
       - name: Run native Windows checkpoint and resume regression
         if: runner.os == 'Windows'
-        run: cargo test -p crab --locked --no-default-features --features simd-accel,tier,watch --test workflow_exp checkpoint_lineage_apply_reset_and_resume_preserve_source -- --exact
+        run: cargo test -p crab-cli --locked --no-default-features --features simd-accel,tier,watch --test workflow_exp checkpoint_lineage_apply_reset_and_resume_preserve_source -- --exact
 
       - name: Run Results CLI regressions
-        run: cargo test -p crab --locked --no-default-features --features simd-accel,tier,watch --test workflow_results
+        run: cargo test -p crab-cli --locked --no-default-features --features simd-accel,tier,watch --test workflow_results
 
       - name: Run metrics and plot regressions
         if: runner.os != 'Windows'
-        run: cargo test -p crab --locked --no-default-features --features simd-accel,tier,watch --lib cmd::metrics::tests
+        run: cargo test -p crab-cli --locked --no-default-features --features simd-accel,tier,watch --lib cmd::metrics::tests
 
       - name: Check schema drift
-        run: cargo test -p crab --locked --no-default-features --features simd-accel,tier,watch --test schema_drift
+        run: cargo test -p crab-cli --locked --no-default-features --features simd-accel,tier,watch --test schema_drift
 
       - name: Check Results payload schema
-        run: cargo test -p crab --locked --no-default-features --features simd-accel,tier,watch --test schema_validate results_payloads_use_owner_shapes_and_reject_malformed_reports -- --exact
+        run: cargo test -p crab-cli --locked --no-default-features --features simd-accel,tier,watch --test schema_validate results_payloads_use_owner_shapes_and_reject_malformed_reports -- --exact
 
       - name: Check minimal SDK features
         run: cargo check -p crab-sdk --locked --no-default-features --lib
@@ -107,11 +107,11 @@ jobs:
 
       - name: Build release CLI on Windows feature contract
         if: runner.os == 'Windows'
-        run: cargo build -p crab --release --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch
+        run: cargo build -p crab-cli --release --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch
 
       - name: Build release CLI on Unix
         if: runner.os != 'Windows'
-        run: cargo build -p crab --release --locked --no-default-features --features simd-accel,tier,watch
+        run: cargo build -p crab-cli --release --locked --no-default-features --features simd-accel,tier,watch
 
       - name: Smoke the native Windows release binary
         if: runner.os == 'Windows'

@@ -8,7 +8,10 @@ each subsystem, and how the components fit together.
 
 | Document | Scope |
 |----------|-------|
-| [System Overview](system-overview.md) | High-level architecture, component diagram, data flow |
+| [Crab Server](../../../crates/crab-server/docs/architecture.md) | Managed repositories, client access, authorization, and publication |
+| [Organizations and teams](../../../crates/crab-server/docs/organizations.md) | Team grants, automation credentials, and organization audit history |
+| [Client compatibility](../../../crates/crab-server/docs/github-api.md) | Supported GitHub CLI commands and GitHub API boundaries |
+| [Crab CLI](system-overview.md) | Direct object storage, Git remote helper, and filter driver |
 | [Native Cellar runtime](../../../crates/crab-server/CELLAR.md) | Repository Cells, native storage and peer boundaries, lifecycle, and outstanding release gates |
 | [Server/UI enterprise contract](enterprise-server-ui.md) | Shared wire models, existing enterprise infrastructure, authority boundaries, coverage gaps, and delivery gates |
 | [Multi-Crate Transition Plan](multi-crate-transition.md) | Phased crate split plan, target workspace DAG, hardening gates |
@@ -25,7 +28,6 @@ each subsystem, and how the components fit together.
 | [Coordination & Consistency](coordination-consistency.md) | Push locks, CAS loops, heartbeat, pipelined commit |
 | [Caching Architecture](caching-architecture.md) | Local cache, remote cache service, `.crab/*` path contract, service dedup, eviction |
 | [Cache Service Implementation](cache-service-implementation.md) | Internal source map, HTTP contract, storage layout, dedup index, and implementation gaps |
-| [Managed Service Decisions](decisions/README.md) | Accepted identity, storage-isolation, durable-job, and portable-transfer boundaries |
 | [PB-Scale Repository Technical Design](pb-scale-repositories.md) | Canonical v1 PB layout, partitioned metadata, paged recipes, authoritative add-stage, inventory GC |
 | [Virtual Filesystem](virtual-filesystem.md) | NFS/FUSE mount, overlay, snapshot, on-demand hydration, daemon |
 | [Chunk-Level Diff Engine](diff-engine.md) | Term resolution, chunk comparison, format hints, output modes |

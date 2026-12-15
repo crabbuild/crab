@@ -20,7 +20,9 @@ export default function IntegrationsPage() {
     <MarketingLayout>
       <HeroSection
         headline="Integrations"
-        subheadline="Crab works with the tools you already use — cloud storage, CI/CD pipelines, ML frameworks, and development tools."
+        subheadline="Connect to Crab Server with Git, Git LFS or GitHub CLI. For serverless workflows, use Crab CLI with your cloud provider and CI pipelines."
+        primaryCTA={{ label: "Crab Server clients", href: "/docs/server" }}
+        secondaryCTA={{ label: "Crab CLI guides", href: "/docs/cli/guides" }}
       />
 
       <section className="mx-auto max-w-6xl px-6 pb-24">

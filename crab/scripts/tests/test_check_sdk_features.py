@@ -23,8 +23,8 @@ class FeatureBoundaryTests(unittest.TestCase):
     def test_forbidden_dependencies_and_missing_owners_are_detected(self):
         for profile, extra in [("default", "tokio"), ("default", "crab-storage"),
                                ("remote", "crab-cache"), ("remote-files", "crab-vfs"),
-                               ("remote-files", "crab-server"), ("remote", "crab"),
-                               ("publish", "crab"), ("publish", "crab-auth-server"),
+                               ("remote-files", "crab-server"), ("remote", "crab-cli"),
+                               ("publish", "crab-cli"), ("publish", "crab-auth-server"),
                                ("results", "crab-cache"), ("remote", "crab-workflow")]:
             with self.subTest(profile=profile, extra=extra):
                 forbidden, _ = module.violations(

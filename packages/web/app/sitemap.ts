@@ -2,7 +2,7 @@ import type { MetadataRoute } from "next"
 import { blogSource } from "@/lib/blog-source"
 import { librarySource } from "@/lib/library-source"
 import { SITE_URL } from "@/lib/metadata"
-import { cliSource, sdkSource } from "@/lib/source"
+import { docPages } from "@/lib/source"
 
 export default function sitemap(): MetadataRoute.Sitemap {
   const staticRoutes: MetadataRoute.Sitemap = [
@@ -24,21 +24,11 @@ export default function sitemap(): MetadataRoute.Sitemap {
     { url: `${SITE_URL}/use-cases` },
   ]
 
-  const cliDocEntries: MetadataRoute.Sitemap = cliSource
-    .getPages()
-    .map((page) => ({
-      url: `${SITE_URL}/docs/cli/${page.slugs.join("/")}`,
-      changeFrequency: "weekly",
-      priority: 0.8,
-    }))
-
-  const sdkDocEntries: MetadataRoute.Sitemap = sdkSource
-    .getPages()
-    .map((page) => ({
-      url: `${SITE_URL}/docs/sdk/${page.slugs.join("/")}`,
-      changeFrequency: "weekly",
-      priority: 0.8,
-    }))
+  const docEntries: MetadataRoute.Sitemap = docPages.map((page) => ({
+    url: `${SITE_URL}${page.url}`,
+    changeFrequency: "weekly",
+    priority: 0.8,
+  }))
 
   const blogEntries: MetadataRoute.Sitemap = blogSource
     .getPages()
@@ -62,7 +52,6 @@ export default function sitemap(): MetadataRoute.Sitemap {
     ...staticRoutes,
     ...blogEntries,
     ...libraryEntries,
-    ...cliDocEntries,
-    ...sdkDocEntries,
+    ...docEntries,
   ]
 }

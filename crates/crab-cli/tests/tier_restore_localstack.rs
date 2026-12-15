@@ -6,7 +6,7 @@
 //!
 //! ```sh
 //! LOCALSTACK_ENDPOINT=http://localhost:4566 \
-//!   cargo test -p crab --test tier_restore_localstack -- --ignored
+//!   cargo test -p crab-cli --test tier_restore_localstack -- --ignored
 //! ```
 //!
 //! # Test flow

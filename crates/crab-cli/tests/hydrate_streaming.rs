@@ -18,7 +18,7 @@
 //!
 //! Ignored by default: `cargo test` in the full matrix should not
 //! allocate the scaffolding for this every run. Opt in via
-//! `cargo test -p crab --features gix-worktree --test
+//! `cargo test -p crab-cli --features gix-worktree --test
 //! hydrate_streaming -- --ignored`.
 
 #![cfg(feature = "gix-worktree")]

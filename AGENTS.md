@@ -4,8 +4,9 @@ Telegraph style. Root rules apply throughout the repository. Read the nearest sc
 
 ## Start
 
-- Repo: [Crab](https://crab.build) monorepo — serverless Git remote helper. Repositories live in cloud object storage (S3/GCS/Azure), with no Crab data server.
-- Replies: repo-root-relative refs only: `crab/src/cmd/push.rs:42`. No absolute paths, no `~/`.
+- [Crab](https://crab.build) is a Git hosting platform backed by object storage. Crab Server (`crates/crab-server/`) is the flagship product for managed Crab services and enterprise teams.
+- Lead with server workflows in project overviews. The independent Crab CLI (`crates/crab-cli/`) also supports serverless Git remotes that access storage directly.
+- Replies: repo-root-relative refs only: `crates/crab-cli/src/cmd/push.rs:42`. No absolute paths, no `~/`.
 - Fix/triage answers need source, tests, current behavior, and dependency contract proof.
 - Reviews/answers: high confidence required. Default to exhaustive relevant codebase search/read, including callers, callees, siblings, tests, docs, and upstream/dependency contracts before verdict. Diff-only review is insufficient.
 - Review default: read the whole changed function/module plus callers, callees, sibling implementations, adjacent tests, scoped docs before saying `good`, `bad`, `best fix`, or `proof sufficient`. If challenged, keep reading first; do not defend the earlier verdict until the missing path is checked.
@@ -21,8 +22,8 @@ Telegraph style. Root rules apply throughout the repository. Read the nearest sc
 
 ```
 CrabBuild/
-├── crab/              Rust CLI, remote helper, and product/server composition
-├── crates/            Shared Rust contracts, data plane, storage, and orchestration
+├── crab/              Workspace Makefile, scripts, deployment, and engineering docs
+├── crates/            Rust product crates, shared contracts, storage, and orchestration
 ├── packages/web/      Next.js marketing site and Fumadocs documentation
 ├── packages/desktop/ Electron desktop application and Rust sidecar
 ├── packages/ui/      React repository application served by crab-server
@@ -33,13 +34,20 @@ CrabBuild/
 └── .codex/            Repository-local Codex skills
 ```
 
-Cargo workspace: 27 members — 25 crates under `crates/`, `crab`, and
+Cargo workspace: 27 members — 26 crates under `crates/` and
 `packages/desktop/agent`.
 `crates/crab-sdk` is an unpublished SDK under construction; its delivery gates
 live in `crab/docs/architecture/crab-sdk.md`. The desktop application lives under `packages/desktop/`; its Rust sidecar
 composes native v2 SDK reads and the bundled CLI. There is no Python package.
 
 ## Architecture
+
+### crab-server (Flagship repository server)
+
+- Start with `crates/crab-server/README.md` and `crates/crab-server/AGENTS.md`. The server owns sign-in, authorization, repository policy, catalog, Git publication, HTTP APIs, and the embedded UI in `packages/ui/`.
+- Preserve standard Git and Git LFS access and the documented GitHub CLI (`gh`) workflows. Check client coverage in `crates/crab-server/docs/` before making compatibility claims.
+- Hugging Face CLI (`hf`) access requires the optional Hub listener. Direct Crab CLI access to Crab Server is planned.
+- CLI and HTTP server releases are independent. See `RELEASING.md` and `crates/crab-server/CELLAR.md` for publication gates.
 
 ### crates (Shared Rust Libraries)
 
@@ -48,11 +56,11 @@ composes native v2 SDK reads and the bundled CLI. There is no Python package.
 - Low-level crates own reusable contracts and mechanics. Product wiring stays in binaries and product crates; server crates are top-level composition boundaries.
 - Public types, feature flags, serialized formats, storage layouts, and errors are cross-crate contracts. Search all consumers before changing them.
 
-### crab (Rust CLI)
+### crab-cli (Rust CLI)
 
-- Entry: `crab/src/main.rs` — dual-mode: `git-remote-crab` remote helper + `crab` CLI.
-- Subcommands: `crab/src/cmd/` (add, clone, push, hydrate, dehydrate, gc, fsck, mount, status, doctor, and other CLI commands).
-- Product modules under `crab/src/` cover command policy, chunking/deduplication, storage, metadata, coordination, Git integration, cache, LFS, auth/read/hydration, tiering/replication, import, and xorb optimization. Reusable contracts and mechanics belong in `crates/`.
+- Entry: `crates/crab-cli/src/main.rs` — dual-mode: `git-remote-crab` remote helper + `crab` CLI.
+- Subcommands: `crates/crab-cli/src/cmd/` (add, clone, push, hydrate, dehydrate, gc, fsck, mount, status, doctor, and other CLI commands).
+- Product modules under `crates/crab-cli/src/` cover command policy, chunking/deduplication, storage, metadata, coordination, Git integration, cache, LFS, auth/read/hydration, tiering/replication, import, and xorb optimization. Reusable contracts and mechanics belong in `crates/`.
 - Stack: Rust 2024, tokio, `object_store`, `thiserror`, `tracing`, Blake3.
 
 ### packages/web (Next.js)
@@ -162,7 +170,12 @@ mounted workspace volume, not in this checkout or on the main disk.
 
 ## Commands
 
-### Rust (crab)
+### Rust (crab-server)
+
+Build the embedded UI before checking `crab-server`. See
+`crates/crab-server/README.md` for the source build and local Compose setup.
+
+### Rust (crab-cli)
 
 ```bash
 cd crab

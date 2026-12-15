@@ -10,13 +10,14 @@ import {
   CRAB_LOGO_PATH,
   SITE_DESCRIPTION,
   SITE_NAME,
+  SITE_TITLE,
   SITE_URL,
   createPageMetadata,
 } from "@/lib/metadata"
 import { cn } from "@/lib/utils"
 
 const rootPageMetadata = createPageMetadata({
-  title: "Crab — Serverless Git Remote",
+  title: SITE_TITLE,
   description: SITE_DESCRIPTION,
   path: "/",
   absoluteTitle: true,
@@ -27,10 +28,13 @@ export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
   applicationName: SITE_NAME,
   title: {
-    default: "Crab — Serverless Git Remote",
+    default: SITE_TITLE,
     template: `%s | ${SITE_NAME}`,
   },
   keywords: [
+    "Crab Server",
+    "Git hosting",
+    "Git LFS",
     "serverless Git",
     "Git remote helper",
     "large file version control",

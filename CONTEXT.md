@@ -1,6 +1,16 @@
 # Crab
 
-Crab is a serverless Git remote helper for repositories whose large content lives in cloud object storage. This context defines the domain language used when discussing Crab's Git and large-file behavior.
+Crab hosts Git repositories, models, and datasets in object storage.
+
+**Crab Server** (`crab-server`) is the flagship product for managed Crab
+services and enterprise teams. Operators configure storage and identity.
+The server enforces repository permissions and publication rules for clients
+such as Git, Git LFS, the GitHub CLI, the browser and, with the optional
+Hub listener, the Hugging Face CLI.
+
+**Crab CLI** (`crab-cli`) builds the `crab` command and Git remote helper.
+In direct-storage mode, the client accesses the bucket with the user's
+credentials. This workflow runs independently of Crab Server.
 
 ## Language
 

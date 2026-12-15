@@ -1,5 +1,6 @@
 """Protect native qualification's backend isolation and executable pinning."""
 
+import hashlib
 import importlib.util
 from contextlib import contextmanager
 import json
@@ -22,6 +23,20 @@ DESKTOP_SPEC.loader.exec_module(DESKTOP)
 
 
 class NativeRustfsTests(unittest.TestCase):
+    def test_native_reports_bind_the_checked_in_sdk_fixtures(self):
+        fixtures = RUNNER.ROOT / "crates/crab-sdk/tests"
+        digest = hashlib.sha256()
+        for source in ("remote_blob/main.rs", "remote_write.rs", "local_round_trip.rs",
+                       "remote_blob/large_tree.rs"):
+            digest.update((fixtures / source).read_bytes())
+
+        tests = {name: Path(name) for name in ("remote_blob", "remote_write", "local_round_trip", "crab_sdk")}
+        environment = {"CRAB_SDK_TEST_READ_GUARD_REPORT": "guard.json"}
+        with patch.object(RUNNER.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+            RUNNER.qualify(Path("reports"), tests, environment, "stable", Path("git"), Path("crab"))
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual({args[args.index("--fixture-digest") + 1] for args in commands}, {digest.hexdigest()})
+
     def test_desktop_storage_smoke_uses_the_platform_bundle_and_owned_fixture(self):
         for platform, system, bundle, cli in (
             ("linux", "posix", "linux-unpacked/crab", "linux-unpacked/resources/agent/crab"),

@@ -427,13 +427,13 @@ New-Item -ItemType Directory -Force -Path $LogDir, $TestHome, $Source, $env:CRAB
 try {
     Invoke-Native `
         -FilePath "cargo" `
-        -ArgumentList @("build", "-p", "crab", "--bin", "crab", "--no-default-features", "--features", "nfs") `
+        -ArgumentList @("build", "-p", "crab-cli", "--bin", "crab", "--no-default-features", "--features", "nfs") `
         -LogPath (Join-Path $LogDir "cargo-build-nfs.log") `
         -WorkingDirectory $CrabDir
 
     Invoke-Native `
         -FilePath "cargo" `
-        -ArgumentList @("build", "-p", "crab", "--bin", "crab-nfs-mount", "--no-default-features") `
+        -ArgumentList @("build", "-p", "crab-cli", "--bin", "crab-nfs-mount", "--no-default-features") `
         -LogPath (Join-Path $LogDir "cargo-build-nfs-helper.log") `
         -WorkingDirectory $CrabDir
 

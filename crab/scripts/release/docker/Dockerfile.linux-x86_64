@@ -19,8 +19,8 @@ RUN apt-get update && apt-get install -y \
 WORKDIR /workspace
 COPY . .
 
-RUN cargo build --release --locked --manifest-path crab/Cargo.toml -p crab --bin crab --no-default-features --features "$CRAB_CLI_FEATURES_WITH_FUSE" \
+RUN cargo build --release --locked --manifest-path crates/crab-cli/Cargo.toml -p crab-cli --bin crab --no-default-features --features "$CRAB_CLI_FEATURES_WITH_FUSE" \
     && cp target/release/crab /crab-fuse-mount \
-    && cargo build --release --locked --manifest-path crab/Cargo.toml -p crab --bin crab --no-default-features --features "$CRAB_CLI_FEATURES_NO_FUSE" \
+    && cargo build --release --locked --manifest-path crates/crab-cli/Cargo.toml -p crab-cli --bin crab --no-default-features --features "$CRAB_CLI_FEATURES_NO_FUSE" \
     && cp target/release/crab /crab \
     && rm -rf target

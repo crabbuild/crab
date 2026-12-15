@@ -39,7 +39,7 @@ Trace one path: `crates/crab-server/src/git/receive/validate.rs` → `validate` 
   Sources: `crates/crab-git/src/object_check.rs`, `crates/crab-git/src/import_graph.rs`, `crates/crab-git/src/receive_plan/mod.rs` (`check_object`).
 - Read `GIT_DIR` with `var_os`; an explicit OS path must not disappear because
   it is non-Unicode. Check the feature-gated CLI config resolver sibling too.
-  Sources: `crates/crab-git/src/discover.rs`, `crab/src/core/config_resolver.rs`.
+  Sources: `crates/crab-git/src/discover.rs`, `crates/crab-cli/src/core/config_resolver.rs`.
 - Keep common-directory discovery distinct from the current working tree; discovery has an explicit .git result outside repositories.
   Source: `crates/crab-git/src/discover.rs`.
 
@@ -98,7 +98,7 @@ Checkout may refresh advisory stats while preserving staged IDs/modes/siblings.
 
 `process::tests` covers Darwin exit/permission races. Process callers must stop
 before joining pipes on errors; Unix exit polling retains the leader until the
-group signal. CLI cancellation/grace policy stays in `crab/src/git/process.rs`;
+group signal. CLI cancellation/grace policy stays in `crates/crab-cli/src/git/process.rs`;
 desktop owns its finite output/deadline policy in
 `packages/desktop/agent/src/repository/content/command/mod.rs`.
 

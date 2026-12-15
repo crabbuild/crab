@@ -182,8 +182,8 @@ CONTRACTS: dict[str, ScriptContract] = {
             (
                 "build and helper identity",
                 (
-                    '@("build", "-p", "crab", "--bin", "crab", "--no-default-features", "--features", "nfs")',
-                    '@("build", "-p", "crab", "--bin", "crab-nfs-mount", "--no-default-features")',
+                    '@("build", "-p", "crab-cli", "--bin", "crab", "--no-default-features", "--features", "nfs")',
+                    '@("build", "-p", "crab-cli", "--bin", "crab-nfs-mount", "--no-default-features")',
                     '"crab-version.txt"',
                     '"crab-nfs-mount-version.txt"',
                     "helper_version",

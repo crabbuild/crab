@@ -87,8 +87,8 @@ if (testing) {
       await run("cargo", ["test", "--release", "--locked", "-p", "crab-cache", "--lib", "--features", "local-cache,xet-chunk-cache", filter], env);
     }
     await run("cargo", ["test", "--release", "-p", "crab-workflow", "--locked", "--lib"], env);
-    await run("cargo", ["test", "--release", "-p", "crab", "--locked", "--no-default-features", "--lib", "cmd::run::tests::sole_workflow_file_keeps_discovery_target_identity"], env);
-    await run("cargo", ["test", "--release", "-p", "crab", "--locked", "--no-default-features", "--lib", "cmd::run::tests::local_execution_does_not_resolve_the_repository_remote"], env);
+    await run("cargo", ["test", "--release", "-p", "crab-cli", "--locked", "--no-default-features", "--lib", "cmd::run::tests::sole_workflow_file_keeps_discovery_target_identity"], env);
+    await run("cargo", ["test", "--release", "-p", "crab-cli", "--locked", "--no-default-features", "--lib", "cmd::run::tests::local_execution_does_not_resolve_the_repository_remote"], env);
     await run("cargo", ["test", "--release", "-p", "crab-desktop-agent", "--locked"], env);
     for (const filter of ["native_crab_and_lfs_pointer_previews_use_staging_without_hydrating", "native_crab_comparison_", "materialization_", "restoration_", "native_cleanup_reports_usage_and_preserves_busy_and_retained_state"]) {
       await run("cargo", ["test", "--release", "-p", "crab-desktop-agent", "--locked", filter, "--", "--ignored", "--test-threads=1"], env);
@@ -102,7 +102,7 @@ if (testing) {
 
 // Match the release CLI feature set without requiring a FUSE driver at app startup.
 const features = ["simd-accel", "tier", "replication-s3-control-plane", "replication-gcs-control-plane", "replication-azure-control-plane", "coordinator-dynamodb", "coordinator-spanner", "coordinator-cosmosdb", "watch", "nfs", "gix-pathmatch"];
-const args = ["build", "--release", "--locked", "--no-default-features", "-p", "crab", "--bin", "crab", "--bin", "crab-nfs-mount", "-p", "crab-desktop-agent", "--bin", "crab-desktop-agent", "--features", features.map(feature => `crab/${feature}`).join(",")];
+const args = ["build", "--release", "--locked", "--no-default-features", "-p", "crab-cli", "--bin", "crab", "--bin", "crab-nfs-mount", "-p", "crab-desktop-agent", "--bin", "crab-desktop-agent", "--features", features.map(feature => `crab-cli/${feature}`).join(",")];
 await run("cargo", args, environment);
 
 const destination = path.join(desktop, "resources", "native", `${platform}-${process.arch}`);

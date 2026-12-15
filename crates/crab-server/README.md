@@ -1,8 +1,12 @@
-# crab-server
+# Crab Server
 
-`crab-server` is Crab's repository server. One Rust binary serves the web UI,
-the HTTP API, native Git and Git LFS, and an optional S3 interface. It keeps
-every repository in your own object storage (S3, GCS, or Azure Blob Storage).
+Crab Server (`crab-server`) is Crab’s flagship product for managed Git services
+and enterprise teams. Operators connect object storage (S3, GCS, or Azure Blob
+Storage) and configure sign-in. Teams can use Git, Git LFS, the GitHub CLI, and
+the web UI without installing the Crab CLI or receiving bucket credentials.
+
+The same Rust binary serves these clients, the HTTP API, and an optional S3
+interface. It enforces repository access and publication rules across clients.
 
 **Status:** the Cellar migration and production qualification are in progress.
 Read the [native runtime contract and release gates](CELLAR.md) before you
@@ -25,6 +29,11 @@ deploy. Historical runtime receipts do not qualify this implementation.
 | Clients | The GitHub CLI and GitHub API clients | [GitHub API](docs/github-api.md) |
 | S3 | S3 access to catalog repositories, plus a hosted S3 gateway | [S3 access](docs/s3.md) |
 | Downloads | Large file downloads, optionally through a CDN | [Downloads](docs/downloads.md) |
+
+With the [Hugging Face Hub listener](docs/huggingface.md) enabled, teams can
+upload and download models and datasets with `hf`. The [Crab CLI](../crab-cli/README.md)
+works independently with direct access to object storage. Direct access to
+Crab Server from the Crab CLI is planned.
 
 ## How it works
 

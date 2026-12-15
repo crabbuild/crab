@@ -1,0 +1,54 @@
+---
+title: "Data Studio and Hugging Face"
+description: "Use the Hugging Face CLI with Crab Server, import a Hub snapshot and query committed data with SQL in Data Studio."
+---
+
+# Data Studio and Hugging Face
+
+Crab Server's Data Studio lets you explore a dataset at a specific Git commit. If the data is already in the repository, skip to [Query a commit](#query-a-commit).
+
+## Connect the Hugging Face CLI to Crab Server
+
+If your operator has enabled the [Hugging Face Hub listener](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/huggingface.md), you can upload and download directly with `hf`. Get the Hub endpoint from your operator or the repository’s **Code** menu. It can differ from the browser URL.
+
+For private repositories or uploads, create a Crab personal access token with the `repo` scope under **Settings → Personal access tokens**. Supply it as `HF_TOKEN` through your secret manager in a dedicated shell. Use your own endpoint and repository in these examples.
+
+```sh
+HF_ENDPOINT=https://hf.crab.example.com hf download team/data --repo-type dataset
+HF_ENDPOINT=https://hf.crab.example.com hf upload team/model ./checkpoint
+```
+
+The server checks your repository permissions and records an upload as a commit. Use `--revision` with a full commit hash to download a reproducible snapshot.
+
+## Import from the public Hugging Face Hub
+
+For data hosted on huggingface.co, start a separate shell without Crab’s `HF_TOKEN` or `HF_ENDPOINT`. Download the source snapshot with `hf` and publish it to Crab Server with [Git and Git LFS](/docs/server/git). This path also works when the server’s Hub listener is disabled.
+
+Choose a dataset you have permission to redistribute. In a clone of the destination repository with a tracked branch, replace the example dataset ID and revision with the source dataset and its full commit hash. This example downloads only Parquet files.
+
+```sh
+hf download owner/dataset --repo-type dataset --revision COMMIT_SHA --include '*.parquet' --local-dir snapshot
+git lfs install --local
+git lfs track '*.parquet'
+git add .gitattributes 'snapshot/*.parquet'
+git diff --cached --stat
+```
+
+Check the staged files and sizes. Record the actual source ID and commit in the commit message so teammates can reproduce the import.
+
+```sh
+git commit -m "Import owner/dataset at COMMIT_SHA"
+git push
+```
+
+For a dataset with several shards, commit a root `crab-datasets.json` to group the files into named splits. The [Data Studio guide](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/browser.md#data-studio) includes a sample manifest.
+
+## Query a commit
+
+1. Open **Datasets** in the repository. Choose a branch or tag, then a Parquet file or split.
+2. Open **SQL workbench** and run the query below. DuckDB exposes the selected Parquet data as `data`.
+3. Share the commit link beside the revision picker along with your query. Teammates with read access can open the same snapshot even after the branch advances.
+
+```sql
+SELECT count(*) AS rows_in_snapshot FROM data;
+```

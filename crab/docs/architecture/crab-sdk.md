@@ -76,9 +76,9 @@ historical documentation describes a retired implementation.
 | LFS streaming | `crates/crab-lfs/src/object_store/mod.rs` `get_verified_stream_at`; HTTP LFS download | The current helper attempts a verification-receipt write, then opens another read; SDK reads need a read-only owner path and proof that delivered bytes match the verified object version |
 | Ref publication | `crates/crab-write/src/capsule_protocol/mod.rs`; `crates/crab-remote/src/prepare/capsule.rs` and `publication.rs`; CLI and protected receive | Native commit still requires caller authorization, shared leases/fences, dependency proof and read readiness |
 | Attribution | `crates/crab-metadata/src/capsule_protocol/plan.rs`; native publication, recovery and checkpoint | Read immutable commitment evidence without repair; current ref equality is not historical commit proof |
-| Direct transfer | `crab/src/git/fetch.rs`, `push.rs`, `capsule_push.rs`, `upload_pack_wire.rs`; remote helper and import | Extract orchestration with callers in the same phase; wrapping CLI argument structs is insufficient |
-| Local workflow | `crab/src/cmd/clone.rs`, `pull.rs`, `add.rs`; `crab/src/git/process.rs`; `crab/tests/e2e_add_commit_push.rs` | Extract reusable worktree services and owned subprocess handling |
-| Filters | `crab/src/cmd/init.rs` `DRIVER_CONFIG`; `crab/src/git/worktree_hydration.rs` | Full local mode needs a compatible executable and shared configuration |
+| Direct transfer | `crates/crab-cli/src/git/fetch.rs`, `push.rs`, `capsule_push.rs`, `upload_pack_wire.rs`; remote helper and import | Extract orchestration with callers in the same phase; wrapping CLI argument structs is insufficient |
+| Local workflow | `crates/crab-cli/src/cmd/clone.rs`, `pull.rs`, `add.rs`; `crates/crab-cli/src/git/process.rs`; `crates/crab-cli/tests/e2e_add_commit_push.rs` | Extract reusable worktree services and owned subprocess handling |
+| Filters | `crates/crab-cli/src/cmd/init.rs` `DRIVER_CONFIG`; `crates/crab-cli/src/git/worktree_hydration.rs` | Full local mode needs a compatible executable and shared configuration |
 | Managed access | `crates/crab-git/src/url.rs`; `crates/crab-auth-store/src/managed_repository/mod.rs`; `crates/crab-auth/src/managed/client.rs` | Preserve direct/managed classification, grants, prepare/finalize, and lifecycle endpoints |
 | Protected writer | `crates/crab-auth-server/src/receive/workflow.rs` | Final authorization and publication remain server responsibilities |
 | HTTP receive | `crates/crab-server/src/git/receive/publish.rs`; `receive_tests.rs`, `receive_fault_tests.rs` | Share publication mechanics while retaining HTTP policy; current server rejects forced updates |
@@ -432,7 +432,7 @@ The executable must advertise `git-forward`: private child discovery forwards
 to the exact selected Git path without moving installation wrappers. Its
 internal target binding is scoped to child processes, not user configuration.
 
-Extract `crab/src/git/process.rs` into the local feature of `crab-remote`.
+Extract `crates/crab-cli/src/git/process.rs` into the local feature of `crab-remote`.
 Pass argv without a shell, explicitly set repository paths, bound diagnostics,
 own the process tree, and drain it on cancellation. Git filter configuration is
 a command string interpreted by Git: reuse and test the CLI quoting rules,

@@ -12,7 +12,7 @@ async fn fixture() -> (Store, StoreLayout<crab_storage::Store>, RootSnapshot) {
         router.global_prefix().to_owned(),
     );
     let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../crates/crab-metadata/tests/fixtures/capsule-v1/repository");
+        .join("../crab-metadata/tests/fixtures/capsule-v1/repository");
     let mut pending = vec![directory.clone()];
     while let Some(path) = pending.pop() {
         for entry in std::fs::read_dir(path).unwrap() {

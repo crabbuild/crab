@@ -24,7 +24,7 @@ Trace one path: `crates/crab-write/src/generation/mod.rs` → `while_renewing` i
 | Task | Start here | Also inspect |
 | --- | --- | --- |
 | Lease cancellation | `crates/crab-coordination/src/lease_operation.rs` | `crates/crab-write/src/generation/mod.rs` |
-| GC fence lifecycle | `crates/crab-coordination/src/gc_fence/mod.rs` | `crab/src/cmd/gc` |
+| GC fence lifecycle | `crates/crab-coordination/src/gc_fence/mod.rs` | `crates/crab-cli/src/cmd/gc` |
 | Active-active transitions | `crates/crab-coordination/src/write_coordinator.rs` | `crates/crab-coordination/src/active_active_runtime.rs` |
 
 ## Invariants

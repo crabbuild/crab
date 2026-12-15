@@ -9,7 +9,7 @@ should avoid source paths and implementation details.
 | Area | Source | Notes |
 |------|--------|-------|
 | Client HTTP API | `crates/crab-cache/src/cache_client/mod.rs` | Calls `/v1/health`, `/v1/{path}`, and `/v1/dedup/query`. |
-| Client store wrapper | `crab/src/cache/caching_store.rs` | Routes immutable reads through local cache, remote cache service, then origin. |
+| Client store wrapper | `crates/crab-cli/src/cache/caching_store.rs` | Routes immutable reads through local cache, remote cache service, then origin. |
 | Path classification | `crates/crab-cache/src/path_class.rs` | Shared immutable/mutable path contract for client and service. |
 | Active probe | `crates/crab-cache/src/active_probe.rs` | Shared cache-service readiness probe used by `crab doctor` and onboarding. |
 | Server bootstrap | `crates/crab-cache-server/src/server.rs` | Opens the cache database, rebuilds dedup index, starts HTTP server. |
@@ -303,10 +303,10 @@ reading the shared chunk index.
 ## Verification Commands
 
 ```bash
-cargo test -p crab --lib cache_service
+cargo test -p crab-cli --lib cache_service
 cargo test -p crab-cache --lib active_probe::tests
-cargo test -p crab cache:: --lib
-cargo test -p crab --lib cmd::doctor::tests
+cargo test -p crab-cli cache:: --lib
+cargo test -p crab-cli --lib cmd::doctor::tests
 cargo test -p crab-cache-server --lib preflight::tests
 cargo test -p crab-cache-server --test cache_service_integration
 cargo test -p crab-cache-server --test cache_server_preflight_cli

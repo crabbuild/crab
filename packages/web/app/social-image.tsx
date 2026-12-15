@@ -52,10 +52,10 @@ export async function createSocialImage() {
           style={{ display: "flex", flexDirection: "column", maxWidth: 650 }}
         >
           <div style={{ fontSize: 76, fontWeight: 700, letterSpacing: -3 }}>
-            Crab
+            Crab Server
           </div>
           <div style={{ color: "#d4d4d8", fontSize: 38, lineHeight: 1.25 }}>
-            Serverless Git for large files in your cloud storage
+            Git hosting on your own storage
           </div>
         </div>
       </div>

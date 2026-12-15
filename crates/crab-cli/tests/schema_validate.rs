@@ -1,6 +1,6 @@
 //! Per-command schema validation: constructs a minimal valid instance of
 //! each payload type, serializes it to JSON, and validates the result
-//! against the committed JSON schema in `crab/schemas/`.
+//! against the committed JSON schema in `crates/crab-cli/schemas/`.
 //!
 //! This ensures that the Rust types actually produce JSON conforming to
 //! the committed schemas — catching serialization mismatches that the

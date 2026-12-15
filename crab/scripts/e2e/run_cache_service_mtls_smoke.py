@@ -207,7 +207,7 @@ class CacheServiceMtlsSmoke:
 
     def preflight_tools(self) -> None:
         build_hint = (
-            "run: cargo build -p crab --bin crab && "
+            "run: cargo build -p crab-cli --bin crab && "
             "cargo build -p crab-cache-server --bin crab-cache-server"
         )
         self.check("openssl-available", shutil.which("openssl") is not None)

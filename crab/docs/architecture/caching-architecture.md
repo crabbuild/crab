@@ -16,8 +16,8 @@ or normal uploads when the cache is unavailable.
 |------|--------|----------------|
 | Local cache root | `crates/crab-cache/src/root.rs` | Resolves `CRAB_CACHE_DIR` or `~/.cache/crab`. |
 | Local object cache | `crates/crab-cache/src/local_cache/mod.rs` | Stores shards, xorbs, manifests, stage cache entries, and legacy cache directories kept for cleanup/stats. |
-| xet-core chunk cache | `crab/src/cache/xet_chunk_cache.rs` | Shared decompressed chunk cache used by smudge, hydrate, and prefetch. |
-| Store wrapper | `crab/src/cache/caching_store.rs` | Routes immutable reads through local cache, cache service, then origin. |
+| xet-core chunk cache | `crates/crab-cli/src/cache/xet_chunk_cache.rs` | Shared decompressed chunk cache used by smudge, hydrate, and prefetch. |
+| Store wrapper | `crates/crab-cli/src/cache/caching_store.rs` | Routes immutable reads through local cache, cache service, then origin. |
 | Path classifier | `crates/crab-cache/src/path_class.rs` | Shared immutable/mutable path contract for client and server. |
 | HTTP cache client | `crates/crab-cache/src/cache_client/mod.rs` | Calls `/v1/health`, `/v1/{path}`, and `/v1/dedup/query`. |
 | Cache service router | `crates/crab-cache-server/src/state.rs` | Mounts authenticated object/admin/dedup routes plus public health/metrics routes. |

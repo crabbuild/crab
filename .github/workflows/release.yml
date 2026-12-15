@@ -99,18 +99,18 @@ jobs:
             exit 1
           fi
 
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' crab/Cargo.toml | head -1)"
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/crab-cli/Cargo.toml | head -1)"
           if [ -z "$version" ]; then
-            echo "::error::Could not read crab/Cargo.toml package version."
+            echo "::error::Could not read crates/crab-cli/Cargo.toml package version."
             exit 1
           fi
 
           if [ "v${version}" != "$tag" ]; then
-            echo "::error::Release tag $tag does not match crab/Cargo.toml version ${version}."
+            echo "::error::Release tag $tag does not match crates/crab-cli/Cargo.toml version ${version}."
             exit 1
           fi
 
-          for manifest in crab/Cargo.toml crates/crab-auth-server/Cargo.toml crates/crab-cache-server/Cargo.toml packages/desktop/agent/Cargo.toml; do
+          for manifest in crates/crab-cli/Cargo.toml crates/crab-auth-server/Cargo.toml crates/crab-cache-server/Cargo.toml packages/desktop/agent/Cargo.toml; do
             manifest_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$manifest" | head -1)"
             if [ "$manifest_version" != "$version" ]; then
               echo "::error::$manifest has $manifest_version, expected $version."
@@ -118,7 +118,7 @@ jobs:
             fi
           done
 
-          for package in crab crab-auth-server crab-cache-server crab-desktop-agent; do
+          for package in crab-cli crab-auth-server crab-cache-server crab-desktop-agent; do
             lock_version="$(awk -v package="$package" '
               $0 == "name = \"" package "\"" { found = 1; next }
               found && /^version = / { gsub(/^version = \"|\"$/, ""); print; exit }
@@ -221,7 +221,7 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Build release candidate
         run: |
-          cargo build -p crab --release --locked
+          cargo build -p crab-cli --release --locked
           ln -sf crab target/release/git-remote-crab
       - name: Start RustFS
         run: |
@@ -330,13 +330,13 @@ jobs:
         run: make replica-feature-matrix-all-locked
 
       - name: Validate replica evidence schemas
-        run: cargo test --manifest-path crab/Cargo.toml --test schema_validate replica
+        run: cargo test --manifest-path crates/crab-cli/Cargo.toml --test schema_validate replica
 
       - name: Validate retained evidence recorder contracts
         run: |
-          cargo test --manifest-path crab/Cargo.toml --test replica_live_control_plane evidence_recorder
-          cargo test --manifest-path crab/Cargo.toml --test replica_binary_hydrate_live evidence_recorder
-          cargo test --manifest-path crab/Cargo.toml --test replica_live_cross_region evidence_recorder
+          cargo test --manifest-path crates/crab-cli/Cargo.toml --test replica_live_control_plane evidence_recorder
+          cargo test --manifest-path crates/crab-cli/Cargo.toml --test replica_binary_hydrate_live evidence_recorder
+          cargo test --manifest-path crates/crab-cli/Cargo.toml --test replica_live_cross_region evidence_recorder
 
       - name: Download retained enterprise live evidence
         env:
@@ -758,19 +758,19 @@ jobs:
         run: cargo test -p crab-workflow --locked
 
       - name: Run CLI v1 contract tests
-        run: cargo test -p crab --test workflow_v1_contracts --no-default-features --features simd-accel,tier,watch --locked
+        run: cargo test -p crab-cli --test workflow_v1_contracts --no-default-features --features simd-accel,tier,watch --locked
 
       - name: Build and execute the Windows release candidate
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cargo build -p crab --release --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch
+          cargo build -p crab-cli --release --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch
           .\target\release\crab.exe --version
 
       - name: Build and execute the Unix release candidate
         if: runner.os != 'Windows'
         run: |
-          cargo build -p crab --release --locked
+          cargo build -p crab-cli --release --locked
           ./target/release/crab --version
 
       - name: Execute a native workflow stage on Unix
@@ -919,15 +919,15 @@ jobs:
           no_fuse_features="simd-accel,tier,replication-s3-control-plane,replication-gcs-control-plane,replication-azure-control-plane,coordinator-dynamodb,coordinator-spanner,coordinator-cosmosdb,watch,nfs,gix-pathmatch"
           with_fuse_features="${no_fuse_features},fuse"
           if [ "${{ matrix.windows }}" = "true" ]; then
-            cargo build --release --locked --target ${{ matrix.target }} -p crab --bin crab \
+            cargo build --release --locked --target ${{ matrix.target }} -p crab-cli --bin crab \
               --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch
-            cargo build --release --locked --target ${{ matrix.target }} -p crab --bin crab-nfs-mount \
+            cargo build --release --locked --target ${{ matrix.target }} -p crab-cli --bin crab-nfs-mount \
               --no-default-features
           else
-            cargo build --release --locked --target ${{ matrix.target }} -p crab --bin crab \
+            cargo build --release --locked --target ${{ matrix.target }} -p crab-cli --bin crab \
               --no-default-features --features "$with_fuse_features"
             cp target/${{ matrix.target }}/release/crab target/${{ matrix.target }}/release/crab-fuse-mount
-            cargo build --release --locked --target ${{ matrix.target }} -p crab --bin crab \
+            cargo build --release --locked --target ${{ matrix.target }} -p crab-cli --bin crab \
               --no-default-features --features "$no_fuse_features"
             ln -sf crab target/${{ matrix.target }}/release/crab-nfs-mount
           fi

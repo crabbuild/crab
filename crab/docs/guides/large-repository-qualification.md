@@ -65,7 +65,7 @@ workspace volume:
 
 ```bash
 CARGO_TARGET_DIR=/Volumes/Workspace/crabbuild-target/crab-large-repo-qualification \
-  cargo build -p crab --release --locked --features gix-transport
+  cargo build -p crab-cli --release --locked --features gix-transport
 ```
 
 ## Run the qualification

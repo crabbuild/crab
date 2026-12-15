@@ -14,7 +14,7 @@ Owns shared serialized contracts and provider identity; keep runtime, storage tr
 3. `crates/crab-types/src/storage.rs` — `BucketIdentity / StorageScope`: provider aliases, bucket identity, and issued scopes.
 4. `crates/crab-types/src/error.rs` — `ErrorCategory`: cross-crate error categories.
 5. `crates/crab-types/src/pointer_read.rs` — native reader messages consumed by
-   `crab/src/cmd/read_pointer.rs` and the desktop sidecar's owned reader runtime.
+   `crates/crab-cli/src/cmd/read_pointer.rs` and the desktop sidecar's owned reader runtime.
    `file_layout.rs` owns bounded ordered chunk-page data reused by SDK reads.
 
 Trace one path: `crates/crab-git/src/pointer_detect.rs` (`classify`) →

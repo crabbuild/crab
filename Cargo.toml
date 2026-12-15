@@ -8,6 +8,7 @@ members = [
     "crates/crab-cache",
     "crates/crab-cache-store",
     "crates/crab-cache-server",
+    "crates/crab-cli",
     "crates/crab-coordination",
     "crates/crab-diff",
     "crates/crab-git",
@@ -27,7 +28,6 @@ members = [
     "crates/crab-write",
     "crates/crab-xet",
     "crates/crab-xtask",
-    "crab",
     "packages/desktop/agent",
 ]
 [workspace.package]

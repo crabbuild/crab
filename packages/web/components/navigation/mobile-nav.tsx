@@ -3,37 +3,10 @@
 import { useEffect, useRef, useState } from "react"
 import { usePathname } from "next/navigation"
 import Link from "next/link"
-import {
-  Terminal,
-  HardDrive,
-  ShieldCheck,
-  Menu,
-  X,
-  ChevronRight,
-} from "lucide-react"
+import { Menu, X, ChevronRight } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { CrabLogo } from "@/components/crab-logo"
-
-const productNavItems = [
-  {
-    icon: Terminal,
-    name: "CLI",
-    description: "Git remote helper for cloud storage",
-    href: "/cli",
-  },
-  {
-    icon: ShieldCheck,
-    name: "Crab Auth Service",
-    description: "Cloud-native authentication",
-    href: "/auth",
-  },
-  {
-    icon: HardDrive,
-    name: "Crab Cache Service",
-    description: "Local and remote caching layer",
-    href: "/cache",
-  },
-]
+import { productNavItems } from "./mega-menu-products"
 
 const topLevelLinks = [
   { name: "Docs", href: "/docs" },
@@ -114,7 +87,7 @@ export function MobileNav() {
           className={cn(
             "absolute top-0 right-0 bottom-0 w-full max-w-sm bg-background shadow-xl",
             "flex flex-col overflow-y-auto",
-            "transition-transform duration-300 ease-out",
+            "transition-transform duration-300 ease-out motion-reduce:transition-none",
             open ? "translate-x-0" : "translate-x-full"
           )}
         >
@@ -160,8 +133,9 @@ export function MobileNav() {
               </button>
 
               <div
+                inert={!productsExpanded}
                 className={cn(
-                  "overflow-hidden transition-[max-height,opacity] duration-200 ease-out",
+                  "overflow-hidden transition-[max-height,opacity] duration-200 ease-out motion-reduce:transition-none",
                   productsExpanded
                     ? "max-h-[500px] opacity-100"
                     : "max-h-0 opacity-0"
@@ -172,6 +146,7 @@ export function MobileNav() {
                     <li key={item.href}>
                       <Link
                         href={item.href}
+                        onClick={() => setOpen(false)}
                         className="flex min-h-[44px] items-center gap-3 rounded-lg px-3 py-2.5 text-sm hover:bg-muted"
                       >
                         <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-muted">
@@ -198,6 +173,7 @@ export function MobileNav() {
                 <li key={link.href}>
                   <Link
                     href={link.href}
+                    onClick={() => setOpen(false)}
                     className="flex min-h-[44px] items-center rounded-lg px-3 py-3 text-sm font-medium text-foreground hover:bg-muted"
                   >
                     {link.name}

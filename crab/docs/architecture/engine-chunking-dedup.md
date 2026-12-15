@@ -7,7 +7,7 @@ deduplication, xorb packing, and the local staging area. It is the core data
 processing pipeline that transforms file content into deduplicated, compressed
 chunks ready for upload.
 
-Source: `crab/src/engine/`
+Source: `crates/crab-cli/src/engine/`
 
 ## Content-Defined Chunking (CDC)
 
@@ -55,7 +55,7 @@ The `adaptive_threshold` module dynamically adjusts the chunk size threshold
 based on file characteristics. For highly compressible content, larger chunks
 may be preferred; for random binary data, the default is optimal.
 
-Source: `crab/src/engine/adaptive_threshold.rs`
+Source: `crates/crab-cli/src/engine/adaptive_threshold.rs`
 
 ## Three-Tier Dedup Classification
 
@@ -81,7 +81,7 @@ of three tiers:
 The classification cascades: check ChunkIndex first (cheapest), then staging
 index, then classify as new.
 
-Source: `crab/src/engine/dedup.rs`
+Source: `crates/crab-cli/src/engine/dedup.rs`
 
 ## Xorb Packing Strategy
 
@@ -109,7 +109,7 @@ Parameters:
 This ensures that reconstructing a file typically requires fetching only a
 handful of xorbs rather than hundreds.
 
-Source: `crab/src/storage/xorb/builder.rs`, `crab/src/git/xet_publication.rs`
+Source: `crates/crab-cli/src/storage/xorb/builder.rs`, `crates/crab-cli/src/git/xet_publication.rs`
 
 ### Xorb Builder Pipeline
 
@@ -121,7 +121,7 @@ target size:
 File bytes → GearhashChunker → XorbBuilder → Xorb bytes
 ```
 
-Source: `crab/src/storage/xorb/builder.rs`, `crab/src/git/xet_publication.rs`
+Source: `crates/crab-cli/src/storage/xorb/builder.rs`, `crates/crab-cli/src/git/xet_publication.rs`
 
 ## Pointer Format
 
@@ -144,7 +144,7 @@ shard-hint a1b2c3d4...  (optional, for smudge fast path)
 Detection: A blob is a pointer if it's ≤1024 bytes and starts with
 `version https://crab.build/spec/v1`.
 
-Source: `crab/src/engine/pointer.rs`
+Source: `crates/crab-cli/src/engine/pointer.rs`
 
 ## Staging Area
 
@@ -202,7 +202,7 @@ segments(id, status, size_bytes, live_chunk_count)
 because flock is advisory and a PID liveness check ensures only dead holders'
 locks are broken.
 
-Source: `crab/src/engine/staging/`
+Source: `crates/crab-cli/src/engine/staging/`
 
 ## Post-Push Retirement and the Xorb Cache
 
@@ -238,8 +238,8 @@ file*. Fast-pathed pointers (no chunks staged) produce a no-op retirement,
 so the caller iterates uniformly without needing to branch.
 
 Source: `StagingAreaReadOnly::retire_file` in
-`crab/src/engine/staging/mod.rs`; the step-13 caller is
-`PushPipeline::post_success_cleanup` in `crab/src/git/push.rs`.
+`crates/crab-cli/src/engine/staging/mod.rs`; the step-13 caller is
+`PushPipeline::post_success_cleanup` in `crates/crab-cli/src/git/push.rs`.
 
 ### Xorb Cache as Persistent Local Storage
 
@@ -261,4 +261,4 @@ as both the pre-push buffer *and* the post-push local source of truth.
 Staging now only covers the `git add` → `git push` window; the xorb cache
 covers everything after.
 
-Source: `CacheKey::Xorb` in `crab/src/cache/local_cache.rs`.
+Source: `CacheKey::Xorb` in `crates/crab-cli/src/cache/local_cache.rs`.

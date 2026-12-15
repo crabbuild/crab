@@ -5,7 +5,7 @@
 //! Run manually under release mode:
 //!
 //! ```sh
-//! cargo test -p crab --test perf_budgets -- --ignored --release
+//! cargo test -p crab-cli --test perf_budgets -- --ignored --release
 //! ```
 //!
 //! The TOML file at `tests/perf_budgets/storage_economy.toml` is the

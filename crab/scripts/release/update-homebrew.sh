@@ -18,12 +18,12 @@ set -euo pipefail
 export GIT_TERMINAL_PROMPT=0
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-CRAB_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+WORKSPACE_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
 TAP_REPO="${TAP_REPO:-crabbuild/homebrew-tap}"
 RELEASE_REPO="${RELEASE_REPO:-crabbuild/crab}"
 FORMULA_NAME="${FORMULA_NAME:-crab}"
-DIST_DIR="${DIST_DIR:-$CRAB_DIR/dist}"
+DIST_DIR="${DIST_DIR:-$WORKSPACE_DIR/crab/dist}"
 
 DRY_RUN=false
 USE_LOCAL=false
@@ -52,7 +52,7 @@ done
 
 # Resolve version
 if [[ -z "$TAG" ]]; then
-    VERSION="$(grep -m1 '^version' "$CRAB_DIR/Cargo.toml" | sed 's/.*"\(.*\)"/\1/')"
+    VERSION="$(grep -m1 '^version' "$WORKSPACE_DIR/crates/crab-cli/Cargo.toml" | sed 's/.*"\(.*\)"/\1/')"
     TAG="v${VERSION}"
 else
     VERSION="${TAG#v}"
@@ -186,7 +186,7 @@ require_formula_shas
 
 # --- Render formula ---
 
-OUTPUT_DIR="$CRAB_DIR/dist"
+OUTPUT_DIR="$WORKSPACE_DIR/crab/dist"
 mkdir -p "$OUTPUT_DIR"
 FORMULA_PATH="$OUTPUT_DIR/${FORMULA_NAME}.rb"
 

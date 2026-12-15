@@ -327,7 +327,7 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/crab-s3-gateway-publisher-target
         run: |
-          cargo build --release --locked -p crab --bin crab \
+          cargo build --release --locked -p crab-cli --bin crab \
             --no-default-features --features simd-accel,gix-pathmatch
           cargo build --release --locked -p crab-sdk \
             --example s3_gateway_fixture --features local

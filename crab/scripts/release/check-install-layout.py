@@ -98,7 +98,7 @@ def build_crab_binary(cargo: str, root: Path, features: str) -> subprocess.Compl
             cargo,
             "build",
             "-p",
-            "crab",
+            "crab-cli",
             "--bin",
             "crab",
             "--no-default-features",
@@ -115,7 +115,7 @@ def build_crab_nfs_mount_helper(cargo: str, root: Path) -> subprocess.CompletedP
             cargo,
             "build",
             "-p",
-            "crab",
+            "crab-cli",
             "--bin",
             "crab-nfs-mount",
             "--no-default-features",
@@ -152,7 +152,7 @@ def build_debug_binaries(cargo: str, root: Path) -> bool:
         if helper_result.returncode != 0:
             print("error: NFS mount helper debug build failed:", file=sys.stderr)
             print(
-                "cargo build -p crab --bin crab-nfs-mount --no-default-features",
+                "cargo build -p crab-cli --bin crab-nfs-mount --no-default-features",
                 file=sys.stderr,
             )
             print(helper_result.stdout, file=sys.stderr)
@@ -180,7 +180,7 @@ def build_debug_binaries(cargo: str, root: Path) -> bool:
 
 def result_command(binary: str, features: str) -> str:
     return (
-        f"cargo build -p crab --bin {binary} --no-default-features "
+        f"cargo build -p crab-cli --bin {binary} --no-default-features "
         f"--features {features}"
     )
 

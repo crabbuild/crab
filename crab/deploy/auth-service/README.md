@@ -300,7 +300,7 @@ If you already have RustFS or another S3-compatible server running, call the
 lower-level script directly:
 
 ```bash
-cargo build -p crab -p crab-auth-server --bins --no-default-features
+cargo build -p crab-cli -p crab-auth-server --bins --no-default-features
 
 export CRAB_AUTH_RUSTFS_ENDPOINT=http://127.0.0.1:9000
 export CRAB_AUTH_RUSTFS_BUCKET=crab

@@ -44,4 +44,4 @@ args=(
     --expected-run-id "$expected_run_id" \
     --json
 )
-"$CARGO" run --manifest-path crab/Cargo.toml --locked --bin crab -- "${args[@]}" | tee "$output"
+"$CARGO" run --manifest-path crates/crab-cli/Cargo.toml --locked --bin crab -- "${args[@]}" | tee "$output"

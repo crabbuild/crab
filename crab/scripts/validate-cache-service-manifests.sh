@@ -2,9 +2,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CRAB_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-MANIFEST_DIR="$CRAB_DIR/deploy/cache-service/kubernetes"
-GRAFANA_DASHBOARD="$CRAB_DIR/deploy/cache-service/grafana-dashboard.json"
+WORKSPACE_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+MANIFEST_DIR="$WORKSPACE_DIR/crab/deploy/cache-service/kubernetes"
+GRAFANA_DASHBOARD="$WORKSPACE_DIR/crab/deploy/cache-service/grafana-dashboard.json"
 RULES_MANIFEST="$MANIFEST_DIR/prometheus-rules.yaml"
 
 python3 - "$MANIFEST_DIR" "$GRAFANA_DASHBOARD" <<'PY'
@@ -50,8 +50,8 @@ if not parsed.get("panels"):
 PY
 
 cargo test \
-    --manifest-path "$CRAB_DIR/Cargo.toml" \
-    -p crab \
+    --manifest-path "$WORKSPACE_DIR/crates/crab-cli/Cargo.toml" \
+    -p crab-cli \
     --lib cache_service::metrics \
     -- --nocapture
 

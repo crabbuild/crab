@@ -7,7 +7,7 @@ protocol (for push/fetch) and the filter driver protocol (for clean/smudge).
 Everything else — commits, branches, merges, diffs, blame — works natively
 on pointer blobs without crab involvement.
 
-Source: `crab/src/git/`
+Source: `crates/crab-cli/src/git/`
 
 ## Remote Helper Protocol
 
@@ -64,7 +64,7 @@ prior-tip transitions for incremental `want - have` planning. Rewrites and
 missing transition history fall back to bounded traversal; neither path
 weakens hidden-ref authorization.
 
-Source: `crab/src/git/remote_helper.rs`
+Source: `crates/crab-cli/src/git/remote_helper.rs`
 
 Remote ref discovery has no local Git owner requirement. The helper captures a
 shared state root only for an actual push, before opening staging or preparing
@@ -165,7 +165,7 @@ Activated per file pattern in `.gitattributes`:
 *.safetensors filter=crab diff=crab merge=crab -text
 ```
 
-Source: `crab/src/git/filter_process.rs`
+Source: `crates/crab-cli/src/git/filter_process.rs`
 
 ## Clean Path (git add)
 
@@ -200,7 +200,7 @@ Key properties:
 - **Small files pass through.** Files below the chunk threshold (default 1 MiB)
   are not processed by the filter.
 
-Source: `crab/src/git/clean.rs`
+Source: `crates/crab-cli/src/git/clean.rs`
 
 ## Smudge Path (git checkout)
 
@@ -236,7 +236,7 @@ Git "I'm not done yet; give me the next file." This allows crab to queue
 multiple smudge requests and satisfy them in parallel, dramatically speeding
 up checkouts of repos with many large files.
 
-Source: `crab/src/git/smudge.rs`
+Source: `crates/crab-cli/src/git/smudge.rs`
 
 ## Push Pipeline (14 Steps)
 
@@ -287,7 +287,7 @@ backfills the digest-bound proof. A valid legacy object that describes a
 different abandoned ref-only candidate is treated as inapplicable, not as
 damage to the current manifest, so it cannot block that backfill.
 
-Source: `crab/src/git/push.rs`, `crab/src/git/push_manifest.rs`,
+Source: `crates/crab-cli/src/git/push.rs`, `crates/crab-cli/src/git/push_manifest.rs`,
 `crates/crab-git/src/push_state.rs`
 
 ## Fetch Pipeline
@@ -306,7 +306,7 @@ When Git fetches from a crab remote:
 Git then updates local refs and checks out the working tree, triggering
 the smudge filter for changed pointer files.
 
-Source: `crab/src/git/fetch.rs`
+Source: `crates/crab-cli/src/git/fetch.rs`
 
 ## Pack Generation
 
@@ -317,7 +317,7 @@ single push may produce multiple independently usable packs. The configured
 all generated packs enter one manifest generation and ref CAS. A single object
 that cannot fit in the limit remains a `pack-too-large` rejection.
 
-Source: `crab/src/git/pack/mod.rs`
+Source: `crates/crab-cli/src/git/pack/mod.rs`
 
 ## Generation-bound Git Object Catalog
 
@@ -408,14 +408,14 @@ The `walk` module traverses commit and tree objects using gitoxide:
 The `incremental_walk` module optimizes this by using the commit graph
 summary to skip already-processed commits.
 
-Source: `crates/crab-git/src/walk/mod.rs`, `crab/src/git/incremental_walk.rs`
+Source: `crates/crab-git/src/walk/mod.rs`, `crates/crab-cli/src/git/incremental_walk.rs`
 
 ## URL Parsing
 
 The `url` module parses `crab://bucket/repo-path` URLs into structured
 `CrabUrl` types with `bucket` and `repo_path` fields.
 
-Source: `crab/src/git/url.rs`
+Source: `crates/crab-cli/src/git/url.rs`
 
 ## Shallow Clone Support
 
@@ -434,7 +434,7 @@ In the remote helper, identical fresh depth and filtered clones share one
 generated response across processes. `sparse:oid` filters stay with the
 planner, which authorizes their specification blob.
 
-Source: `crab/src/git/shallow.rs`, `crates/crab-read/src/upload_pack.rs`,
+Source: `crates/crab-cli/src/git/shallow.rs`, `crates/crab-read/src/upload_pack.rs`,
 `crates/crab-git/src/repack/mod.rs`
 
 ## Partial Clone Status

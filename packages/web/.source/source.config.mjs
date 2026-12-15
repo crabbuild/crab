@@ -44,6 +44,10 @@ var externalDocsSchema = pageSchema.extend({
     audience: z.string()
   }).optional()
 });
+var serverDocs = defineDocs({
+  dir: "content/docs/server",
+  docs: { schema: externalDocsSchema }
+});
 var cliDocs = defineDocs({
   dir: "content/docs/cli",
   docs: {
@@ -128,5 +132,6 @@ export {
   cliDocs,
   source_config_default as default,
   library,
-  sdkDocs
+  sdkDocs,
+  serverDocs
 };

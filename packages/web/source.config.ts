@@ -29,6 +29,11 @@ const externalDocsSchema = pageSchema.extend({
     .optional(),
 })
 
+export const serverDocs = defineDocs({
+  dir: "content/docs/server",
+  docs: { schema: externalDocsSchema },
+})
+
 export const cliDocs = defineDocs({
   dir: "content/docs/cli",
   docs: {

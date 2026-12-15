@@ -700,7 +700,7 @@ async fn provider_contracts() {
 
     let ok = checks.iter().all(|check| check.ok);
     let mut commands = vec![
-        "cargo test -p crab --test provider_qualification --locked -- --ignored --exact provider_contracts --nocapture".to_owned(),
+        "cargo test -p crab-cli --test provider_qualification --locked -- --ignored --exact provider_contracts --nocapture".to_owned(),
     ];
     if let Ok(command) = env::var("CRAB_PROVIDER_QUALIFICATION_COMMAND") {
         commands.push(command);

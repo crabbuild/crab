@@ -119,7 +119,7 @@ The remote helper advertises three capabilities to Git:
 Git then sends commands like `list`, `fetch {sha} {ref}`, and
 `push {src}:{dst}` which the helper processes and responds to.
 
-**Source:** `crab/src/git/remote_helper.rs`, `crab/src/main.rs`
+**Source:** `crates/crab-cli/src/git/remote_helper.rs`, `crates/crab-cli/src/main.rs`
 
 ### 3.2 Filter Driver (long-running filter process)
 
@@ -149,8 +149,8 @@ And activated per file pattern in `.gitattributes`:
 *.parquet filter=crab
 ```
 
-**Source:** `crab/src/git/filter_process.rs`, `crab/src/git/clean.rs`,
-`crab/src/git/smudge.rs`
+**Source:** `crates/crab-cli/src/git/filter_process.rs`, `crates/crab-cli/src/git/clean.rs`,
+`crates/crab-cli/src/git/smudge.rs`
 
 ### 3.3 What Git Handles Natively (No crab Involvement)
 
@@ -199,7 +199,7 @@ object establishes the repo's format version and settings. The empty manifests
 (`pack-list`, `shard-list`) are needed so the first push's CAS loop has
 something to read-modify-write against.
 
-**Source:** `crab/src/cmd/init.rs`
+**Source:** `crates/crab-cli/src/cmd/init.rs`
 
 ### 4.2 `crab track <glob>`
 
@@ -218,14 +218,14 @@ packs — no chunking, no dedup, no object-storage offloading. The `track`
 command is the user-friendly wrapper that writes the correct `.gitattributes`
 syntax.
 
-**Source:** `crab/src/cmd/track.rs`
+**Source:** `crates/crab-cli/src/cmd/track.rs`
 
 ### 4.3 `crab untrack <glob>`
 
 Removes a glob pattern from `.gitattributes`. Files already committed as
 pointers remain as pointers until re-added without the filter.
 
-**Source:** `crab/src/cmd/track.rs`
+**Source:** `crates/crab-cli/src/cmd/track.rs`
 
 -----
 
@@ -298,8 +298,8 @@ staging area — it is NOT stored in Git's ODB.
 in its pack format, where delta compression works well for text and small
 binaries.
 
-**Source:** `crab/src/git/clean.rs`, `crates/crab-xet/src/chunker.rs`,
-`crab/src/engine/dedup.rs`, `crab/src/engine/staging/`
+**Source:** `crates/crab-cli/src/git/clean.rs`, `crates/crab-xet/src/chunker.rs`,
+`crates/crab-cli/src/engine/dedup.rs`, `crates/crab-cli/src/engine/staging/`
 
 ### 5.2 `git commit` — No crab Involvement
 
@@ -382,8 +382,8 @@ to missing data).
 - Ref updates use the same CAS pattern: read current SHA + ETag → verify
   fast-forward → conditional PUT.
 
-**Source:** `crab/src/git/push.rs`, `crates/crab-coordination/src/push_lock.rs`,
-`crates/crab-storage/src/cas.rs`, `crab/src/git/push_manifest.rs`
+**Source:** `crates/crab-cli/src/git/push.rs`, `crates/crab-coordination/src/push_lock.rs`,
+`crates/crab-storage/src/cas.rs`, `crates/crab-cli/src/git/push_manifest.rs`
 
 ### 5.4 `git clone` / `git pull` / `git fetch` — The Fetch Path
 
@@ -410,7 +410,7 @@ helper → git:  (blank line, signaling completion)
 Git then updates local refs and checks out the working tree, which triggers
 the smudge filter for any changed pointer files.
 
-**Source:** `crab/src/git/fetch.rs`, `crab/src/git/remote_helper.rs`
+**Source:** `crates/crab-cli/src/git/fetch.rs`, `crates/crab-cli/src/git/remote_helper.rs`
 
 ### 5.5 `git checkout` — The Smudge Path
 
@@ -464,7 +464,7 @@ smudging every file on checkout is impractical — it could take hours or days.
 This motivates the lazy checkout and explicit hydration model described in
 §5.6.
 
-**Source:** `crab/src/git/smudge.rs`, `crab/src/engine/pointer.rs`
+**Source:** `crates/crab-cli/src/git/smudge.rs`, `crates/crab-cli/src/engine/pointer.rs`
 
 ### 5.6 Lazy Checkout and Explicit Hydration
 
@@ -633,7 +633,7 @@ requires FUSE support on the OS and has higher per-access latency than
 pre-hydrated files.
 
 **Source (existing infrastructure):** `crates/crab-vfs/src/lib.rs`,
-`crab/src/git/smudge.rs` (`SmudgeQueue`, `FileIndexResolver`,
+`crates/crab-cli/src/git/smudge.rs` (`SmudgeQueue`, `FileIndexResolver`,
 `XorbFetcher` traits)
 
 #### Comparison with Git-LFS
@@ -966,7 +966,7 @@ and after push). SQLite WAL mode gives concurrent readers with a serialized
 writer. Schema mismatches or pre-SQLite cache files are discarded and rebuilt
 from authoritative remote metadata.
 
-**Source:** `crab/src/metadata/persistent_chunk_index.rs`
+**Source:** `crates/crab-cli/src/metadata/persistent_chunk_index.rs`
 
 ### 9.3 Staging Area
 
@@ -987,7 +987,7 @@ Chunks are appended to segment files and indexed in SQLite. The advisory
 flock ensures single-writer access. Crash recovery scans for `.inflight`
 markers on next operation.
 
-**Source:** `crab/src/engine/staging/`
+**Source:** `crates/crab-cli/src/engine/staging/`
 
 -----
 
@@ -1036,7 +1036,7 @@ Additionally, `gix-tempfile` signal handlers are registered for
 non-cooperative tempfile cleanup — if the process is killed between tempfile
 creation and atomic rename, orphan tempfiles are deleted automatically.
 
-**Source:** `crab/src/main.rs` (`spawn_signal_handler`)
+**Source:** `crates/crab-cli/src/main.rs` (`spawn_signal_handler`)
 
 -----
 
@@ -1292,10 +1292,10 @@ FUSE mount).
 
 **Extension points:**
 - `crates/crab-vfs/src/` — shared FUSE/NFS mount, snapshot, overlay, and hydration logic
-- `crab/src/git/smudge.rs` — `SmudgeQueue`, `FileIndexResolver`,
+- `crates/crab-cli/src/git/smudge.rs` — `SmudgeQueue`, `FileIndexResolver`,
   `XorbFetcher` traits for batch reconstruction
-- `crab/src/git/filter_process.rs` — lazy mode flag check in dispatch
-- `crab/src/cmd/hydrate/mod.rs` — new hydrate/dehydrate commands
+- `crates/crab-cli/src/git/filter_process.rs` — lazy mode flag check in dispatch
+- `crates/crab-cli/src/cmd/hydrate/mod.rs` — new hydrate/dehydrate commands
 - `Cmd::Hydrate`, `Cmd::Dehydrate`, `Cmd::Mount` variants in `main.rs`
 
 ### 14.2 Git LFS Compatibility
@@ -1305,7 +1305,7 @@ configured object store, enabling migration from LFS to Crab without rewriting
 history. Standard Git LFS HTTP endpoints remain external to Crab.
 
 **Extension points:**
-- `crab/src/lfs/` — new module for LFS transfer agent
+- `crates/crab-cli/src/lfs/` — new module for LFS transfer agent
 - Pointer parser (`engine/pointer.rs`) — detect LFS pointer format
   (`version https://git-lfs.github.com/spec/v1`) and route to LFS code path
 - Filter process — dispatch to LFS smudge when LFS pointer detected
@@ -1476,7 +1476,7 @@ look up remediation via `crab errors <code>`.
 ## Appendix D: Source Code Map
 
 ```
-crab/src/
+crates/crab-cli/src/
 ├── main.rs              binary entry: git-remote-crab + crab CLI
 ├── cmd/                 subcommands
 │   ├── init.rs          crab init

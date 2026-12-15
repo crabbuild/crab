@@ -64,7 +64,7 @@ export CRAB_PROVIDER_QUALIFICATION_RUN_ID="local-$(date +%Y%m%d%H%M%S)"
 export CRAB_PROVIDER_QUALIFICATION_REPORT=/Volumes/Workspace/CrabBuild/provider-qualification/report.json
 
 CARGO_TARGET_DIR=/Volumes/Workspace/crabbuild-target/crab-main \
-  cargo test -p crab --test provider_qualification --locked -- \
+  cargo test -p crab-cli --test provider_qualification --locked -- \
   --ignored --exact provider_contracts --nocapture
 
 python3 crab/scripts/verify-provider-qualification-report.py \
@@ -1184,7 +1184,7 @@ region = us-east-1
 ```
 
 ```bash
-CARGO_TARGET_DIR="$measurement_cargo_target" cargo build --locked -p crab --example cdn-native-ref
+CARGO_TARGET_DIR="$measurement_cargo_target" cargo build --locked -p crab-cli --example cdn-native-ref
 phase=published
 python3 -B crab/scripts/e2e/collect_cdn_git_native_ref.py "$phase" \
   --fixture "$approved_fixture_json" --configuration-sha256 "$approved_configuration_sha256" \

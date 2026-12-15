@@ -1,15 +1,19 @@
 ---
-title: "What is Crab?"
-description: "Understand how Crab keeps Git history small while storing large-file content in your cloud object storage."
+title: "What is Crab CLI?"
+description: "Understand how the serverless Crab CLI keeps Git history small while storing large-file content in your cloud object storage."
 meta:
   contentType: "Conceptual"
   goal: "Explain Crab's storage model and choose the next setup path."
   audience: "Developers and repository operators evaluating Crab for large files."
 ---
 
-# What is Crab?
+# What is Crab CLI?
 
-Crab extends Git with a separate data path for large files. Git commits small pointer blobs, while Crab stores chunked file content through an object-store adapter.
+Crab CLI is the serverless option. Install the Git remote helper on each machine and connect directly to your object storage with cloud credentials.
+
+If your team has a [Crab Server](/docs/server) URL, [connect with Git and Git LFS](/docs/server/git). You can skip the CLI installation.
+
+Crab CLI gives Git a separate data path for large files. Git commits small pointer blobs, while Crab stores chunked file content through an object-store adapter.
 
 <DocsPathDiagram
   id="getting-started-path"

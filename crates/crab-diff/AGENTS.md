@@ -16,7 +16,7 @@ Owns pure file pairing and chunk/term comparison. Callers gather staging or remo
 5. `crates/crab-diff/src/ordered_match.rs` — shared bounded greedy matching for terms and chunks.
 6. `crates/crab-diff/src/pointer_pairs.rs` — `pair_files`: sorted file pairing.
 
-Trace one path: `crab/src/cmd/diff.rs` → `compare_sequences` in
+Trace one path: `crates/crab-cli/src/cmd/diff.rs` → `compare_sequences` in
 `crates/crab-diff/src/chunk_sequence.rs` → its matching/metric helpers
 (`lcs_matches`, `build_metrics`), then reports from `crates/crab-diff/src/types.rs`.
 
@@ -25,7 +25,7 @@ Trace one path: `crab/src/cmd/diff.rs` → `compare_sequences` in
 | Task | Start here | Also inspect |
 | --- | --- | --- |
 | Ordered chunk diff | `crates/crab-diff/src/chunk_sequence.rs` | `crates/crab-read/src/term_resolver.rs` |
-| File pairing or output shape | `crates/crab-diff/src/pointer_pairs.rs` | `crab/src/cmd/diff.rs` |
+| File pairing or output shape | `crates/crab-diff/src/pointer_pairs.rs` | `crates/crab-cli/src/cmd/diff.rs` |
 
 ## Invariants
 

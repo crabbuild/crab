@@ -114,7 +114,7 @@ apt-get install -y --no-install-recommends \
     >/e2e/logs/apt-install.log
 
 cd /src/crab
-cargo build -p crab --bin crab --no-default-features --features nfs \
+cargo build -p crab-cli --bin crab --no-default-features --features nfs \
     >/e2e/logs/cargo-build-nfs.log 2>&1
 ln -sf crab /src/target/debug/crab-nfs-mount
 

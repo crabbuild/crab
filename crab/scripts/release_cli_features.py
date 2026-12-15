@@ -17,7 +17,7 @@ def packaged_cli_features(target: str) -> str:
     """Resolve the packaged CLI flags into the sorted feature list Cargo embeds."""
     import tomllib
 
-    manifest = Path(__file__).resolve().parents[1] / "Cargo.toml"
+    manifest = Path(__file__).resolve().parents[2] / "crates/crab-cli/Cargo.toml"
     features = tomllib.loads(manifest.read_text(encoding="utf-8"))["features"]
     flags = WINDOWS_CLI_FLAGS if target.endswith("-pc-windows-msvc") else UNIX_CLI_FLAGS
     pending = flags.split(",")

@@ -1,4 +1,4 @@
-import { cliDocs, sdkDocs } from 'collections/server';
+import { cliDocs, sdkDocs, serverDocs } from 'collections/server';
 import { loader } from 'fumadocs-core/source';
 import type * as PageTree from 'fumadocs-core/page-tree';
 import { getSidebarIcon } from '@/components/docs/docs-sidebar-icons';
@@ -68,6 +68,11 @@ function attachIcons(nodes: PageTree.Node[], depth = 0) {
   }
 }
 
+export const serverSource = loader({
+  baseUrl: '/docs/server',
+  source: serverDocs.toFumadocsSource(),
+});
+
 export const cliSource = loader({
   baseUrl: '/docs/cli',
   source: cliDocs.toFumadocsSource(),
@@ -79,3 +84,9 @@ export const sdkSource = loader({
   baseUrl: '/docs/sdk',
   source: sdkDocs.toFumadocsSource(),
 });
+
+export const docPages = [
+  ...serverSource.getPages(),
+  ...cliSource.getPages(),
+  ...sdkSource.getPages(),
+];

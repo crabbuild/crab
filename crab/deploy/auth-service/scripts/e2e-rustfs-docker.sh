@@ -141,7 +141,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     echo "Building crab and crab-auth helper binaries..."
     cargo build \
         --manifest-path "$WORKSPACE_ROOT/Cargo.toml" \
-        -p crab \
+        -p crab-cli \
         -p crab-auth-server \
         --bins \
         --no-default-features

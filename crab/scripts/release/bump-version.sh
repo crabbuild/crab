@@ -16,7 +16,7 @@ CRAB_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 WORKSPACE_DIR="$(cd "$CRAB_DIR/.." && pwd)"
 CARGO_LOCK="$WORKSPACE_DIR/Cargo.lock"
 PRODUCT_MANIFESTS=(
-    "$CRAB_DIR/Cargo.toml"
+    "$WORKSPACE_DIR/crates/crab-cli/Cargo.toml"
     "$WORKSPACE_DIR/crates/crab-auth-server/Cargo.toml"
     "$WORKSPACE_DIR/crates/crab-cache-server/Cargo.toml"
     "$WORKSPACE_DIR/packages/desktop/agent/Cargo.toml"

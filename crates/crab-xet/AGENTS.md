@@ -15,7 +15,7 @@ Owns chunk/hash, Xorb, shard, and reconstruction mechanics. Staging owns local d
 4. `crates/crab-xet/src/reconstruction.rs` — `FileTermBuilder / validate_term_coverage`: ordered recipe occurrences and term coverage.
 5. `crates/crab-xet/src/shard.rs` — `ShardWriter / ShardReader`: file/xorb metadata assembly.
 
-Trace one path: `crab/src/git/push.rs` (`build_file_terms`) → `build_file_terms` in
+Trace one path: `crates/crab-cli/src/git/push.rs` (`build_file_terms`) → `build_file_terms` in
 `crates/crab-xet/src/reconstruction.rs` → `FileTermBuilder::push` and `finish`.
 Use the ordered recipe tests when changing this chain.
 

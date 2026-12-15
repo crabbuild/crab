@@ -26,7 +26,7 @@ import { createPageMetadata } from "@/lib/metadata"
 export const metadata = createPageMetadata({
   title: "Remote Services",
   description:
-    "Crab's remote helper protocol connects Git to cloud object storage. Push and pull repositories to S3, GCS, or Azure with zero infrastructure.",
+    "Crab CLI's serverless remote helper protocol connects Git to cloud object storage. Push and pull repositories to S3, GCS, or Azure with zero infrastructure.",
   path: "/remote-services",
 })
 
@@ -116,14 +116,14 @@ export default function RemoteServicesPage() {
     <MarketingLayout>
       {/* Hero */}
       <HeroSection
-        badge={{ text: "Cloud Storage Protocol", dot: true }}
+        badge={{ text: "Crab CLI", dot: true }}
         headline={
           <>
             Git remote helper for{" "}
             <span className="text-primary">cloud object storage.</span>
           </>
         }
-        subheadline="Crab's remote helper protocol bridges Git and your cloud bucket. Push and pull repositories to S3, GCS, or Azure using standard Git commands — no servers, no endpoints, no infrastructure to manage."
+        subheadline="Crab CLI's serverless remote helper protocol bridges Git and your cloud bucket. Push and pull repositories to S3, GCS, or Azure using standard Git commands — no servers, no endpoints, no infrastructure to manage."
         primaryCTA={{
           label: "Read the Docs",
           href: "/docs/cli",

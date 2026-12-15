@@ -252,11 +252,11 @@ jobs:
 
       - name: Run live control-plane evidence
         if: inputs.suite == 'control-plane' || inputs.suite == 'enterprise'
-        run: cargo test --manifest-path crab/Cargo.toml --test replica_live_control_plane -- --ignored
+        run: cargo test --manifest-path crates/crab-cli/Cargo.toml --test replica_live_control_plane -- --ignored
 
       - name: Run provider-backed hydrate evidence
         if: inputs.suite == 'hydrate' || inputs.suite == 'enterprise'
-        run: cargo test --manifest-path crab/Cargo.toml --test replica_binary_hydrate_live -- --ignored
+        run: cargo test --manifest-path crates/crab-cli/Cargo.toml --test replica_binary_hydrate_live -- --ignored
 
       - name: Run active-active cross-region evidence
         if: inputs.suite == 'cross-region' || inputs.suite == 'enterprise'
@@ -265,7 +265,7 @@ jobs:
       - name: Verify retained evidence
         shell: bash
         run: |
-          cargo run --manifest-path crab/Cargo.toml --bin crab -- \
+          cargo run --manifest-path crates/crab-cli/Cargo.toml --bin crab -- \
             replica evidence verify "$CRAB_REPLICA_LIVE_EVIDENCE_DIR" \
             --profile "${{ inputs.evidence_profile }}" \
             --require-redacted \

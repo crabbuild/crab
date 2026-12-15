@@ -15,7 +15,7 @@ Owns local segment bytes, SQLite locators, durable boundaries, recipes, prepared
 4. `crates/crab-staging/src/recovery.rs` — `recover`: torn-tail and sealed-segment handling.
 5. `crates/crab-staging/src/push_plan.rs` — `FilePushPlan / PreparedXorbCache`: prepared xorb identity and persistence.
 
-Trace one path: `crab/src/cmd/add.rs` (`close_staging_before_indexing`) →
+Trace one path: `crates/crab-cli/src/cmd/add.rs` (`close_staging_before_indexing`) →
 `StagingArea::flush_pending` in `crates/crab-staging/src/lib.rs` →
 `Index::flush_pending` in `crates/crab-staging/src/index.rs`, after segment fsync.
 
@@ -23,7 +23,7 @@ Trace one path: `crab/src/cmd/add.rs` (`close_staging_before_indexing`) →
 
 | Task | Start here | Also inspect |
 | --- | --- | --- |
-| File chunk membership | `crates/crab-staging/src/index.rs` | `crab/src/cmd/add.rs` |
+| File chunk membership | `crates/crab-staging/src/index.rs` | `crates/crab-cli/src/cmd/add.rs` |
 | Crash recovery or flush | `crates/crab-staging/src/recovery.rs` | `crates/crab-staging/src/segment.rs` |
 | Prepared upload/resume | `crates/crab-staging/src/push_plan.rs` | `crates/crab-staging/src/multipart_resume.rs` |
 
@@ -53,8 +53,8 @@ Trace one path: `crab/src/cmd/add.rs` (`close_staging_before_indexing`) →
   Drop releases handles but does not provide the same flush barrier. Inspect
   success/error/cancellation ownership before relying on cleanup.
   Sources: `crates/crab-staging/src/lib.rs`,
-  `crab/src/cmd/add.rs` (`close_staging_before_indexing`), and
-  `crab/src/import/coordinator.rs` (flush before exposing import pointers).
+  `crates/crab-cli/src/cmd/add.rs` (`close_staging_before_indexing`), and
+  `crates/crab-cli/src/import/coordinator.rs` (flush before exposing import pointers).
 
 - Multipart abandonment scans reject unrepresentable clock values; never convert a failed time conversion into an expired-lease cutoff. Provider cleanup still requires claiming the observed row revision.
   Source: `crates/crab-staging/src/multipart_resume.rs`.

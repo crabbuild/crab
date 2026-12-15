@@ -1339,7 +1339,7 @@ optimization changes neither the authenticated object set nor the fail-closed
 connectivity contract; it removes only the extra `git pack-objects` pass and
 the path-name bytes that were never part of the proof.
 
-The patched tree passed `cargo check -p crab --lib --no-default-features
+The patched tree passed `cargo check -p crab-cli --lib --no-default-features
 --locked`, all 139 remote-helper tests, formatting, and `git diff --check`.
 The post-patch large-repository binary could not be linked in this workspace
 because the qualification volume exhausted its remaining capacity during the
@@ -3903,7 +3903,7 @@ interval, the CLI claimed 1,157,197,029 body bytes read while the independent
 proxy recorded only 269,799,447 total response bytes. That was a reporting
 defect, not evidence that the stable pack was reread.
 
-`crab/src/cmd/repack/capsule_tests.rs` adds CLI-level regression
+`crates/crab-cli/src/cmd/repack/capsule_tests.rs` adds CLI-level regression
 fixtures: a nine-source dry-run must preserve the root and report zero body
 I/O, while a three-source roll-up must report only its two small source bodies
 and replacement body, followed by a zero-I/O no-op. The latter derives output

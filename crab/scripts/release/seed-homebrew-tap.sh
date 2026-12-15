@@ -11,8 +11,8 @@ export GIT_TERMINAL_PROMPT=0
 
 TAP_REPO="crabbuild/homebrew-tap"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-CRAB_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-VERSION="$(grep -m1 '^version' "$CRAB_DIR/Cargo.toml" | sed 's/.*"\(.*\)"/\1/')"
+WORKSPACE_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+VERSION="$(grep -m1 '^version' "$WORKSPACE_DIR/crates/crab-cli/Cargo.toml" | sed 's/.*"\(.*\)"/\1/')"
 TAG="v${VERSION}"
 
 TMPDIR="$(mktemp -d)"

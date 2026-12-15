@@ -147,7 +147,7 @@ def main():
                                 raise RuntimeError(f"Results storage readiness timed out: {error}") from None
                             time.sleep(0.5)
                     fixture.aws(env, "s3api", "create-bucket", "--bucket", "results")
-                    run_test(env, output, "journey.log", ["cargo", "test", "-p", "crab", "--locked",
+                    run_test(env, output, "journey.log", ["cargo", "test", "-p", "crab-cli", "--locked",
                         "--no-default-features", "--features", "simd-accel,tier,watch", "--test", "workflow_results",
                         "--", "--ignored", "--nocapture"],
                         "queued_runs_retain_real_results_and_reports_survive_cold_remote_retrieval")
@@ -175,13 +175,13 @@ def main():
                     proof["binaries"]["cli"] = sha(cli)
                     for group, cases in [("workspace", workspace_cases), ("migration", migration_cases)]:
                         for case, capability in cases:
-                            run_test(env, output, f"{capability}.log", ["cargo", "test", "-p", "crab", "--locked",
+                            run_test(env, output, f"{capability}.log", ["cargo", "test", "-p", "crab-cli", "--locked",
                                 "--no-default-features", "--features", "simd-accel,tier,watch", "--test", "workflow_results",
                                 case, "--", "--exact"], case)
                             proof["checks"][capability] = True
                         proof["tests"][group] = len(cases)
                     for package, case, capability in [
-                        ("crab", "cmd::exp::workspace_action::tests::checkpoint_restore_rejects_symlink_parents_without_changing_external_files", "checkpoint_target_boundaries"),
+                        ("crab-cli", "cmd::exp::workspace_action::tests::checkpoint_restore_rejects_symlink_parents_without_changing_external_files", "checkpoint_target_boundaries"),
                         ("crab-workflow", "materialize::tests::streaming_read_failure_preserves_target_and_discards_partial_sidecar", "streaming_restore"),
                     ]:
                         run_test(env, output, f"{capability}.log", ["cargo", "test", "-p", package, "--locked",
@@ -189,7 +189,7 @@ def main():
                         proof["checks"][capability] = True
                     proof["tests"]["restore"] = 2
                     settings_case = "empty_private_settings_allow_reproduction_without_retaining_private_values"
-                    run_test(env, output, "private-settings.log", ["cargo", "test", "-p", "crab", "--locked",
+                    run_test(env, output, "private-settings.log", ["cargo", "test", "-p", "crab-cli", "--locked",
                         "--no-default-features", "--features", "simd-accel,tier,watch", "--test", "workflow_results",
                         settings_case, "--", "--exact"], settings_case)
                     proof["tests"]["settings"] = 1
@@ -198,7 +198,7 @@ def main():
                         ("failure.log", "failed_immediate_and_queued_runs_retain_partial_evidence_after_cleanup", "failed_capture"),
                         ("cancellation.log", "interrupted_queue_run_retains_partial_evidence_and_preserves_completed_runs", "interrupted_capture"),
                     ]:
-                        run_test(env, output, log_name, ["cargo", "test", "-p", "crab", "--locked",
+                        run_test(env, output, log_name, ["cargo", "test", "-p", "crab-cli", "--locked",
                             "--no-default-features", "--features", "simd-accel,tier,watch", "--test", "workflow_results",
                             test_name, "--", "--exact"], test_name)
                         proof["checks"][capability] = True
@@ -211,19 +211,19 @@ def main():
                         ("directory-inputs.log", "reproduction::directory_replay_preserves_deleted_children_and_empty_directories", "directory_inputs_reproduced"),
                     ]
                     for log_name, input_case, capability in input_cases:
-                        run_test(env, output, log_name, ["cargo", "test", "-p", "crab", "--locked",
+                        run_test(env, output, log_name, ["cargo", "test", "-p", "crab-cli", "--locked",
                             "--no-default-features", "--features", "simd-accel,tier,watch", "--test", "workflow_results",
                             input_case, "--", "--exact"], input_case)
                         proof["checks"][capability] = True
                     proof["tests"]["inputs"] = len(input_cases)
                     transport_case = "transport::managed_results_transfers_refuse_before_direct_credentials"
-                    run_test(env, output, "managed-transport.log", ["cargo", "test", "-p", "crab", "--locked",
+                    run_test(env, output, "managed-transport.log", ["cargo", "test", "-p", "crab-cli", "--locked",
                         "--no-default-features", "--features", "simd-accel,tier,watch", "--test", "workflow_results",
                         transport_case, "--", "--exact"], transport_case)
                     proof["checks"]["managed_results_transfer_refusal"] = True
                     proof["tests"]["transport"] = 1
                     discovery_case = "transport::results_schema_is_advertised_by_version"
-                    run_test(env, output, "schema-discovery.log", ["cargo", "test", "-p", "crab", "--locked",
+                    run_test(env, output, "schema-discovery.log", ["cargo", "test", "-p", "crab-cli", "--locked",
                         "--no-default-features", "--features", "simd-accel,tier,watch", "--test", "workflow_results",
                         discovery_case, "--", "--exact"], discovery_case)
                     proof["checks"]["schema_discovery"] = True
@@ -233,7 +233,7 @@ def main():
                         transfer_case, "--", "--exact"], transfer_case)
                     proof["tests"]["transfers"] = 1
                     proof["checks"].update(interrupted_transfers=True, gc_writer_release=True)
-                    run_test(env, output, "checkpoint.log", ["cargo", "test", "-p", "crab", "--locked",
+                    run_test(env, output, "checkpoint.log", ["cargo", "test", "-p", "crab-cli", "--locked",
                         "--no-default-features", "--features", "simd-accel,tier,watch", "--test", "workflow_exp",
                         "checkpoint_lineage_apply_reset_and_resume_preserve_source", "--", "--exact"],
                         "checkpoint_lineage_apply_reset_and_resume_preserve_source")
@@ -302,14 +302,14 @@ def main():
                     authored_case = "plots::authored_plot_failures_keep_real_metrics_and_export_the_retained_sources"
                     for name in ("authored-failures.html", "authored-failures-report.json", "authored-metrics.html"):
                         (output / name).unlink(missing_ok=True)
-                    run_test(env, output, "authored-plots.log", ["cargo", "test", "-p", "crab", "--locked",
+                    run_test(env, output, "authored-plots.log", ["cargo", "test", "-p", "crab-cli", "--locked",
                         "--no-default-features", "--features", "simd-accel,tier,watch", "--test", "workflow_results",
                         authored_case, "--", "--exact"], authored_case)
                     proof["checks"]["authored_plot_capture"] = True
                     partial_cli = "plots::partial_template_reports_keep_verified_curves_after_cold_retrieval"
                     for name in ("partial-template.html", "partial-template-report.json"):
                         (output / name).unlink(missing_ok=True)
-                    run_test(env, output, "partial-template-cli.log", ["cargo", "test", "-p", "crab", "--locked",
+                    run_test(env, output, "partial-template-cli.log", ["cargo", "test", "-p", "crab-cli", "--locked",
                         "--no-default-features", "--features", "simd-accel,tier,watch", "--test", "workflow_results",
                         partial_cli, "--", "--ignored", "--exact"], partial_cli)
                     proof["checks"]["partial_template_evidence"] = True
@@ -332,7 +332,7 @@ def main():
                     proof["tests"]["matrices"] = len(matrix_cases)
                     proof["checks"]["large_matrix_exact_counts"] = True
                     matrix_cli_case = "plots::cli_matrix_export_counts_complete_inputs_and_preserves_tagged_json_rows"
-                    run_test(env, output, "matrix-cli.log", ["cargo", "test", "-p", "crab", "--locked",
+                    run_test(env, output, "matrix-cli.log", ["cargo", "test", "-p", "crab-cli", "--locked",
                         "--no-default-features", "--features", "simd-accel,tier,watch", "--test", "workflow_results",
                         matrix_cli_case, "--", "--exact"], matrix_cli_case)
                     proof["tests"]["matrix_cli"] = 1
