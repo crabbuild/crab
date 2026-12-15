@@ -580,6 +580,17 @@ coordinator and peer RSS peaked at 240 and 144 MiB respectively, excluding
 workers. RustFS grew from a first-minute median of 450 MiB to 561 MiB
 in the last minute. Longer isolated runs are needed to characterize it.
 
+A follow-up paired latency run returned 503 on a partition scan. RustFS
+reported 17 PUTs and one GET still in flight at five seconds. Cellar
+reported ambiguous node lease renewals and fenced the coordinator with
+`NodeLeaseMismatch`. [Crab Server exits on that outcome](../../../crates/crab-server/src/server/mod.rs).
+The logs establish timing, not which operation caused the mismatch.
+After a manual restart the original snapshot and full count and sum
+were intact. A paired repeat passed all 50 timed requests. Median
+latency ranged from 666 ms for the range query to 1,199 ms for grouping.
+Release qualification still needs sustained storage pressure with
+supervised restart and measured recovery time.
+
 #### Measured data and delete requests
 
 The same local run used Spark 4.0.3 and Iceberg Java 1.11.0 to write a
