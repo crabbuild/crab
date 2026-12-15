@@ -165,7 +165,7 @@
  pub(super) fn routes() -> Router<Arc<Server>> {
 --- a/crates/crab-server/src/repository/code_index/mod.rs
 +++ b/crates/crab-server/src/repository/code_index/mod.rs
-@@ -365,11 +365,13 @@
+@@ -372,11 +372,13 @@
  }
 
  pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
@@ -179,7 +179,7 @@
 +        delay = Duration::from_secs(600);
          for repo in server.repositories.values() {
              let cancel = server.cancellation.child_token();
-             let work = async {
+             tokio::select! {
 --- a/crates/crab-server/src/server/webhooks.rs
 +++ b/crates/crab-server/src/server/webhooks.rs
 @@ -32,7 +32,7 @@
