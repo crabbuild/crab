@@ -7,6 +7,7 @@ Telegraph style. Root rules apply throughout the repository. Read the nearest sc
 - [Crab](https://crab.build) hosts Git repositories in object storage. Lead project overviews with Crab Server for managed Git services and enterprise teams. The independent Crab CLI also supports serverless Git remotes that access storage directly.
 - Use only repository-relative references in replies, for example `crates/crab-cli/src/cmd/push.rs:42`.
 - State important assumptions, clarify competing interpretations, and define how to verify the result. Search the repository before assuming functionality is missing.
+- Match neighboring code. Avoid decorative dividers and task IDs in comments.
 - Limit changes to the request. Avoid speculative abstractions. Flag unrelated dead code and leave it in place.
 - Read the nearest README, manifest, tests, and scoped guidance. Read [crates/AGENTS.md](crates/AGENTS.md) before working under `crates/`.
 - When adding an `AGENTS.md`, create a sibling `CLAUDE.md` symlink. Edit only `AGENTS.md`.
@@ -88,7 +89,7 @@ affected feature sets.
 
 - Fix the cause in the owning module. Prefer a bounded refactor that removes duplicate policy, dead branches, and redundant wrappers. Leave unrelated code and formatting alone.
 - Solve observed failures with general product rules. Only hardcode names, IDs, or log phrases when they are part of an explicit contract.
-- Treat behavior as shipped when it is reachable from a release Git tag. Cite the tag and contract when retaining a legacy path. Tests alone do not establish a public contract.
+- Treat behavior as shipped when it is reachable from a release Git tag. Cite the tag and contract when retaining a legacy path.
 - Prefer one implementation. Keep old behavior only for an explicit user requirement, public API, configuration or data contract, tagged upgrade path, security or migration boundary, or dependency contract.
 - Before adding a setting or environment variable, check existing behavior, defaults, and `crab doctor` migration options. Prefer consolidating existing settings.
 - Keep support for retired formats in doctor or migration code. Do not add runtime aliases, shims, or fallback readers for them. For a necessary fallback, name the shipped contract, failure mode, removal plan, and why migration cannot solve it. Ask if the compatibility requirement is unclear.
@@ -247,13 +248,24 @@ npm run check:links
 `aarch64-unknown-linux-gnu`, and `x86_64-pc-windows-gnu`. Linux targets
 need `libfuse3-dev`.
 
-## Code style and patterns
+## Code — General
 
-- Match neighboring code. Use early returns, separate gathering and validation from decisions and I/O, and keep complex decisions out of call arguments.
-- Keep APIs narrow. Return only values callers use. Keep helpers private and avoid adapters that only rename fields.
-- Create helpers or files for real reuse, fewer call paths, or a distinct responsibility. Check whether existing code can own the behavior first.
-- For non-trivial refactors, inspect `git diff --numstat`. Trim unnecessary growth or explain why added production code improves ownership or maintainability.
-- Use one to three lines to explain non-obvious invariants, lifecycle ordering, ownership, cleanup, fallbacks, or intentional differences between callers. Explain what would break if the code changed. Avoid syntax narration, decorative dividers, PR history, and task IDs.
+- Code size matters. Prefer small clear code; maintainability includes not growing LOC without payoff.
+- Prefer early returns over nested condition pyramids. Split code into gather → normalize → decide → act.
+- Calls should be boring: complex decisions happen above; call args/object fields are names, literals, or simple property reads.
+- Keep APIs narrow: export only current caller needs; keep types/helpers local by default.
+- Return the smallest useful shape. Avoid broad result objects, flags, metadata unless callers use them.
+- New helpers/files must pay rent immediately: fewer call paths, fewer concepts, or less repeated logic. No helpers for one-off compat, naming translation, or speculative resilience.
+- Before adding helpers/files, check whether existing code can absorb the behavior with less new surface.
+- Avoid adapter layers that only rename fields. Move real responsibility or leave code local.
+- Refactors should delete about as much local complexity as they add. If LOC grows, the new ownership/API needs to clearly pay for it.
+- For non-trivial refactors, check `git diff --numstat` before closeout. If non-test LOC grew, trim or explicitly justify.
+- Prefer deleting branches, modes, adapters, and tests over preserving them. A refactor that adds a second path has probably failed unless the old path is a cited shipped contract.
+- Tests alone do not make internals contracts. If compat stays, name the contract and migration/removal plan in code, test, or PR.
+- Lean code is a goal. No internal shims, aliases, legacy names, broad fallbacks, or defensive branches just to reduce diff or handle unrealistic edge cases.
+- Inline comments: preserve reviewer context at the code site. Required for non-obvious cross-path invariants, lifecycle ordering, ownership boundaries, cleanup/release coupling, fallback behavior, and intentional caller differences.
+- Comment shape: 1-3 short lines; state why the branch/helper exists, what contract it protects, and the bad outcome if removed. No syntax narration, PR/user-specific lore, or obvious mechanics.
+- Never add `any` or `@ts-nocheck`. Explain any intentional lint suppression.
 
 ## Rust quality and module layout
 
@@ -314,7 +326,6 @@ Components can keep unit tests in `feature/tests.rs` or `feature/tests/mod.rs`. 
 - SVG diagrams as React components in `app/diagrams/`. Use CSS custom properties for colors.
 - Performance: LCP < 2.5s, CLS < 0.1. `loading="lazy"` on below-fold images. Explicit dimensions.
 - Every marketing page needs at least one visual diagram.
-- Never add `any` or `@ts-nocheck`. Explain any intentional lint suppression.
 
 ## Tests
 
