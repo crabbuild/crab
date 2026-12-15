@@ -20,6 +20,8 @@ mod provisioning;
 mod repository_upgrade;
 mod security_audit;
 mod setup;
+#[cfg(unix)]
+mod supervise;
 mod teams;
 mod tenants;
 
@@ -63,6 +65,9 @@ impl Arguments {
 enum Command {
     /// Run the public application and private management listeners.
     Serve,
+    /// Supervise a standalone serving process and replace it after lease fencing.
+    #[cfg(unix)]
+    Supervise,
     /// Check private readiness, or native domain liveness when selected.
     Healthcheck {
         #[arg(long)]
@@ -648,6 +653,8 @@ pub(super) async fn run() -> crab_server::Result<()> {
             }
             crab_server::serve(config).await
         }
+        #[cfg(unix)]
+        Command::Supervise => supervise::run(path, &config).await,
         Command::Healthcheck { liveness } => healthcheck(&config, liveness).await,
         Command::StorageProbe => crab_server::probe_storage(&config).await,
         Command::TeamPreflight => team_preflight(&config).await,

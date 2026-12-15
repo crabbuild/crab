@@ -24,6 +24,7 @@ mod manifest_cache;
 mod metadata;
 mod names;
 mod pagination;
+mod pressure;
 mod preview;
 mod primitive;
 pub(crate) mod query;
@@ -94,6 +95,9 @@ pub(crate) struct State {
     /// One catalog commit at a time per branch, so commits to one branch
     /// queue here instead of racing publication.
     turns: std::sync::Mutex<Turns>,
+    batches: Arc<query::batch::Batches>,
+    pressure: Arc<pressure::Pressure>,
+    retained: snapshot::Claims,
     requests: Arc<Semaphore>,
     previews: Arc<Semaphore>,
     pub(crate) queries: Arc<Semaphore>,
@@ -110,6 +114,9 @@ impl State {
         Self {
             cache: Some(root.join("iceberg-manifests.sqlite")),
             turns: std::sync::Mutex::default(),
+            batches: Default::default(),
+            pressure: Default::default(),
+            retained: Default::default(),
             requests: Arc::new(Semaphore::new(REQUEST_CAPACITY)),
             previews: Arc::new(Semaphore::new(4)),
             queries: Arc::new(Semaphore::new(_capacity.iceberg_slots())),
@@ -471,7 +478,13 @@ impl Catalog {
     }
 
     async fn metadata(&self, pointer: &Pointer) -> Result<TableMetadata, CatalogError> {
-        read_metadata(self.repository.id, &self.repository.layout, pointer).await
+        read_metadata(
+            self.repository.id,
+            &self.repository.layout,
+            pointer,
+            &manifest_cache::Index::default(),
+        )
+        .await
     }
 }
 
@@ -711,6 +724,7 @@ async fn read_metadata(
     repository: Uuid,
     layout: &StoreLayout<Store>,
     pointer: &Pointer,
+    index: &manifest_cache::Index,
 ) -> Result<TableMetadata, CatalogError> {
     let unavailable = |reason: &str| {
         CatalogError::NoSuchTable(format!(
@@ -721,15 +735,19 @@ async fn read_metadata(
     let key = pointer
         .metadata_key(repository)
         .ok_or_else(|| unavailable("it is outside this repository's table storage"))?;
-    let (bytes, _) = layout
-        .store()
-        .get_with_etag_bounded(&layout.table_path(&key), MAX_METADATA_BYTES)
-        .await
-        .map_err(|error| match error {
-            crab_storage::StorageError::NotFound { .. } => unavailable("it does not exist"),
-            error => storage_failure(error),
-        })?;
-    let metadata = TableMetadata::parse(&bytes)?;
+    let (metadata, _, _) = index
+        .load(
+            layout.store(),
+            &layout.table_path(&key),
+            MAX_METADATA_BYTES,
+            ("table-metadata", repository, pointer.table_uuid),
+            |error| match error {
+                crab_storage::StorageError::NotFound { .. } => unavailable("it does not exist"),
+                error => storage_failure(error),
+            },
+            TableMetadata::parse,
+        )
+        .await?;
     if metadata.table_uuid != pointer.table_uuid {
         return Err(unavailable("it belongs to another table"));
     }
@@ -790,7 +808,13 @@ pub(crate) fn publication_observer(
             if verified.insert((oid, false)) {
                 let pointer = Pointer::parse(repository_id, path, data)?;
                 runtime.block_on(async {
-                    let metadata = read_metadata(repository_id, &layout, &pointer).await?;
+                    let metadata = read_metadata(
+                        repository_id,
+                        &layout,
+                        &pointer,
+                        &manifest_cache::Index::default(),
+                    )
+                    .await?;
                     dependencies::verify(repository_id, &layout, &metadata, cache.as_deref()).await
                 })?;
             }

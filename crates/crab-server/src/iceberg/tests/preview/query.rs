@@ -29,6 +29,42 @@ async fn tables(h: Harness) -> (Harness, Listener, Key, String, String) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn concurrent_readers_share_only_the_exact_live_git_view() {
+    let (h, _s3, key, _alice, path) = setup().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let catalog = Catalog {
+        server: h.server.clone(),
+        repository: repo.clone(),
+        principal: crate::auth::Principal::local(),
+        reference: "refs/heads/dev".into(),
+    };
+    let prefix = repo.layout.read_retention_prefix();
+    let claims = || async {
+        let objects = repo.store.list_prefix(&prefix).await.unwrap();
+        crab_remote::repository_gc::reader_claims(&repo.layout, &objects, None)
+            .await
+            .unwrap()
+            .len()
+    };
+    let before = claims().await;
+    let (a, b) = tokio::try_join!(Pinned::open(&catalog), Pinned::open(&catalog)).unwrap();
+    assert_eq!(claims().await, before + 1);
+    a.finish(Ok(())).await.unwrap();
+    let (status, _) = call(&h, &key, Method::DELETE, &format!("{path}/second"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let next = Pinned::open(&catalog).await.unwrap();
+    assert_ne!(b.commit(), next.commit());
+    assert_eq!(claims().await, before + 2);
+    b.finish(Ok(())).await.unwrap();
+    next.finish(Ok(())).await.unwrap();
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn one_retained_view_survives_a_drop_between_table_lookups() {
     let (h, _s3, key, _alice, path) = setup().await;
     let repo = h
@@ -656,6 +692,85 @@ async fn map_barrier_routes_inline_and_chunked_buckets_under_the_winning_lease()
         )
         .unwrap()
         .is_none()
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_pins_survive_a_burst_and_rejected_siblings() {
+    use crate::{
+        app,
+        cells::repository::iceberg_query::{Action, Attempt, Change, Input, Outcome},
+    };
+    let h = Harness::with_ci_key("iceberg-retry").await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let cell = app::repository_cell(&h.server, &repo).unwrap();
+    let send = async |batch| {
+        cell.client
+            .command::<Change>(&cell.target, app::mutation_identity().unwrap(), batch)
+            .await
+            .unwrap()
+            .output
+    };
+    let claim = |attempt, digest: &str, commit: &str| Input {
+        attempt,
+        action: Action::Claim {
+            digest: digest.into(),
+            commit: Some(commit.into()),
+        },
+    };
+    let release = |attempt| Input {
+        attempt,
+        action: Action::Release,
+    };
+    let new_attempt = || Attempt {
+        request: Uuid::now_v7(),
+        lease: Uuid::now_v7(),
+    };
+    let first = new_attempt();
+    for i in 0..33 {
+        let attempts = [
+            if i == 0 { first } else { new_attempt() },
+            new_attempt(),
+            new_attempt(),
+            new_attempt(),
+        ];
+        let claims = attempts.map(|a| claim(a, "query", "original"));
+        let results = send(claims.into()).await;
+        assert!(
+            results
+                .iter()
+                .all(|r| matches!(r,Outcome::Claimed(Some(c)) if c=="original"))
+        );
+        assert!(
+            send(attempts.map(release).into())
+                .await
+                .iter()
+                .all(|r| *r == Outcome::Accepted)
+        );
+    }
+    let retry = Attempt {
+        lease: Uuid::now_v7(),
+        ..first
+    };
+    assert_eq!(
+        send(vec![
+            claim(retry, "other", "new"),
+            claim(retry, "query", "new"),
+            release(first),
+            release(retry)
+        ])
+        .await,
+        [
+            Outcome::Conflict,
+            Outcome::Claimed(Some("original".into())),
+            Outcome::Expired,
+            Outcome::Accepted
+        ]
     );
     h.close().await;
 }

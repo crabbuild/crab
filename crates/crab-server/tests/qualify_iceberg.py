@@ -345,16 +345,15 @@ def native_fleet(spark):
               40 - len(times), "busy, median ms", round(statistics.median(times), 2),
               "p95 ms", round(statistics.quantiles(times, n=20, method="inclusive")[18], 2), flush=True)
 
-    # Keep the working set within the 128 live request bindings. Each retry
-    # still executes SQL, since a normally released request only retains a pin.
-    jobs = [(i, str(new_request_id())) for _ in range(32) for i in range(len(cases))]
+    # Use fresh IDs under sustained load. Replaying a small fixed pool would
+    # mask exhaustion of the repository's retry history.
     admitted = [0] * len(cases)
     waves = 0
     peak = 0
     start = time.monotonic()
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         while time.monotonic() - start < 300:
-            batch = [jobs[(4 * waves + j) % len(jobs)] for j in range(4)]
+            batch = [((4 * waves + j) % len(cases), str(new_request_id())) for j in range(4)]
             wave = list(pool.map(sample, batch))
             assert any(value is not None for value in wave), "mixed load stopped making progress"
             peak = max(peak, sum(value is not None for value in wave))
@@ -362,7 +361,7 @@ def native_fleet(spark):
                 if value is not None:
                     admitted[index] += 1
             waves += 1
-    assert all(admitted) and peak >= 2, (admitted, peak)
+    assert all(admitted) and peak >= 2 and sum(admitted) > 128, (admitted, peak)
     print("Native fleet mixed Spark matched", admitted, "admitted in", waves,
           "waves, peak admitted", peak, "busy", 4 * waves - sum(admitted), "elapsed seconds",
           round(time.monotonic() - start, 2), flush=True)
@@ -392,6 +391,11 @@ def compare_native_queries(spark):
     spark.sql(f"""CREATE TABLE {batches} USING iceberg TBLPROPERTIES (
         'format-version'='3', 'write.parquet.compression-codec'='uncompressed')
         AS SELECT /*+ COALESCE(1) */ id FROM range(250000)""")
+    streamed = "crab.qualification.v3_streamed"
+    spark.sql(f"""CREATE TABLE {streamed} USING iceberg TBLPROPERTIES (
+        'format-version'='3', 'write.parquet.compression-codec'='uncompressed',
+        'write.parquet.row-group-size-bytes'='2097152')
+        AS SELECT /*+ COALESCE(1) */ id FROM range(4500000)""")
     keys = "crab.qualification.v3_keys"
     spark.sql(f"""CREATE TABLE {keys} USING iceberg TBLPROPERTIES ('format-version'='3')
         AS SELECT /*+ COALESCE(1) */ id FROM range(40000,40500)""")
@@ -460,7 +464,7 @@ def compare_native_queries(spark):
     assert 0 < ids["peak_group_bytes"] < ids["read_bytes"] // 4, ids
     assert ids["prefetched_groups"] > 0 and ids["peak_window_bytes"] <= 2 << 20, ids
     # One ordered physical file, with id=2 deleted in its first group.
-    # Reading every label would exceed the transfer budget before LIMIT.
+    # LIMIT should stop the stream before reading the remaining labels.
     limited = compare("SELECT id, label FROM t LIMIT 3")
     assert limited["selected_groups"] == 1 < limited["groups"], limited
     assert limited["reads"] <= 6 and limited["read_bytes"] < 2 << 20, limited
@@ -499,8 +503,7 @@ def compare_native_queries(spark):
         print("Native manifest scan", predicate, metrics, flush=True)
 
     def benchmark(case, sql, reference, **sources):
-        # Repeat one pinned request. Replays execute the query and conserve
-        # the disposable repository's bounded retry ledger.
+        # Repeat one pinned request to measure re-execution at the same commit.
         request_id = new_request_id()
         times = {"crab": [], "spark": []}
         for run in range(4):
@@ -520,6 +523,13 @@ def compare_native_queries(spark):
         return scans
 
     aggregate = "SELECT count(*) AS n, sum(id) AS total FROM t"
+    metrics = {}
+    actual = query(aggregate, metrics=metrics, t=("v3_streamed", None))
+    reference = spark.sql(aggregate.replace("FROM t", f"FROM {streamed}")).collect()
+    assert actual == [row.asDict() for row in reference]
+    assert metrics["selected_rows"] == 4500000 and metrics["read_bytes"] > 32 << 20, metrics
+    assert metrics["peak_window_bytes"] <= max(2 << 20, metrics["peak_group_bytes"]), metrics
+    print("Native streaming aggregate matched Spark", metrics, flush=True)
     scan, = benchmark("aggregate", aggregate, aggregate.replace("FROM t", f"FROM {batches}"),
                       t=("v3_batches", None))
     assert scan["selected_rows"] == 250000, scan

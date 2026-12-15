@@ -15,7 +15,7 @@ mod records;
 pub(crate) mod runtime;
 pub(crate) mod tenant;
 pub(crate) mod xet_index;
-pub(crate) use initializer::with_maintenance;
+pub(crate) use initializer::{wait_for_lease_expiry, with_maintenance};
 pub(crate) mod repository;
 
 pub(crate) use application::MutationIdentity;

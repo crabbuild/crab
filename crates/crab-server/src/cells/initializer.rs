@@ -80,11 +80,11 @@ pub(crate) async fn with_maintenance<T>(
     }
     peer_result??;
     transport_result?;
-    wait_for_initializer_lease(config, &node_name).await?;
+    wait_for_lease_expiry(config, &node_name).await?;
     result
 }
 
-async fn wait_for_initializer_lease(config: &Config, node: &str) -> Result<()> {
+pub(crate) async fn wait_for_lease_expiry(config: &Config, node: &str) -> Result<()> {
     let bucket = super::runtime::bucket(config, "crab-server")?;
     let ownership = cellar::ownership_store::BucketOwnership::new(
         bucket.clone(),
@@ -93,8 +93,8 @@ async fn wait_for_initializer_lease(config: &Config, node: &str) -> Result<()> {
         String::new(),
     );
     let domain = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
-    // Preserve closes the initializer safely without requiring a successor.
-    // Its last lease must expire before the catalog sends serving traffic to it.
+    // Never clear ownership to speed up a restart. A visible lease may
+    // belong to a live replacement, even after a local process has exited.
     let settled = domain
         .run(async {
             tokio::time::timeout(std::time::Duration::from_secs(30), async {

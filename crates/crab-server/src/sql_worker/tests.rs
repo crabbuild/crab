@@ -580,3 +580,49 @@ async fn exchange_colocates_null_groups_and_matches_keys_from_other_mappers() {
         assert_eq!(actual, expected);
     }
 }
+
+#[tokio::test]
+async fn streaming_aggregate_counts_live_rows_across_many_files() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let sql = "select count(*) as n, sum(renamed) as total from t";
+    let mut bytes = input(sql, &vec![Some(2); 65_536], &[0, 8192, 65535]);
+    frame(&mut bytes).unwrap();
+    let mut group = frame(&mut bytes).unwrap();
+    let schema = frame(&mut group).unwrap();
+    let remaining = AtomicUsize::new(0);
+    let fetch: Fetch = Arc::new(move |_, _| {
+        Ok(if remaining.fetch_add(1, Ordering::Relaxed) < 20 {
+            group.clone()
+        } else {
+            Bytes::new()
+        })
+    });
+    let query = prepare(
+        sql,
+        &["t".into()],
+        &[schema],
+        fetch,
+        scan_plan::InputKind::Iceberg,
+    )
+    .await
+    .unwrap();
+    let output = execute(query).await.unwrap();
+    let batch = StreamReader::try_new(output.as_slice(), None)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let count = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .value(0);
+    let total = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!((count, total), (20 * 65_533, 40 * 65_533));
+}

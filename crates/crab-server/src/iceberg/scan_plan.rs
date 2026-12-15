@@ -31,7 +31,9 @@ pub(crate) const FULL_GROUP_BYTES: usize = 128 << 20;
 pub(crate) const BOUNDS: u8 = 4;
 pub(crate) const DONE: u8 = 255;
 pub(crate) const MAX_TRANSFER: usize = 32 << 20;
-pub(crate) const MAX_SCAN_ROWS: usize = 1_000_000;
+// Decimal128 SUM leaves ten digits for accumulation. Streaming removes
+// the memory-based row cap, but a scan must still fit that arithmetic proof.
+pub(crate) const MAX_SUM_ROWS: u64 = 10_000_000_000;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -1,15 +1,22 @@
 //! Local, disposable parsed dependencies. Source bytes and inherited manifest
 //! fields determine the key. Every publication still verifies live objects.
 
+use super::CatalogError;
+use crab_storage::{StorageError, Store};
 use rusqlite::Connection;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
 
+// A suspended S3 bucket can overwrite the object with version "null".
+pub(super) fn immutable(version: &str) -> bool {
+    !version.trim().is_empty() && !version.trim().eq_ignore_ascii_case("null")
+}
+
 pub(super) fn key(bytes: &[u8], context: impl Serialize) -> serde_json::Result<[u8; 32]> {
-    let mut digest = blake3::Hasher::new_derive_key("crab/iceberg/manifest-index/v7");
+    let mut digest = blake3::Hasher::new_derive_key("crab/iceberg/manifest-index/v8");
     digest.update(blake3::hash(bytes).as_bytes());
     digest.update(&serde_json::to_vec(&context)?);
     Ok(*digest.finalize().as_bytes())
@@ -22,6 +29,13 @@ pub(super) struct Index {
     connection: Option<Arc<Mutex<Connection>>>,
     hits: Arc<std::sync::atomic::AtomicU64>,
     avoided: Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Versioned<T> {
+    version: String,
+    size: u64,
+    value: T,
 }
 
 impl Index {
@@ -37,6 +51,68 @@ impl Index {
                 .map(|db| Arc::new(Mutex::new(db))),
             ..Self::default()
         }
+    }
+
+    // A hit still pays for a current HEAD. A suspended bucket, a moved
+    // target or an unversioned store requires fetching and hashing the bytes.
+    pub(super) async fn load<T: Serialize + DeserializeOwned + Send + 'static>(
+        &self,
+        store: &Store,
+        path: &object_store::path::Path,
+        limit: u64,
+        context: impl Serialize + Send + 'static,
+        failure: impl Fn(StorageError) -> CatalogError,
+        parse: impl FnOnce(&[u8]) -> Result<T, CatalogError> + Send + 'static,
+    ) -> Result<(T, u64, bool), CatalogError> {
+        let source = store
+            .read_prefix_target_identity(path)
+            .filter(|_| self.enabled())
+            .and_then(|target| key(path.as_ref().as_bytes(), (target, &context)).ok());
+        if let Some(id) = source
+            && let Ok(Some(hit)) = self.run(move |db| lookup::<Versioned<T>>(db?, &id)).await
+        {
+            let current = store.head(path).await.map_err(&failure)?;
+            if current.version.as_ref() == Some(&hit.version)
+                && current.size == hit.size
+                && hit.size <= limit
+            {
+                return Ok((hit.value, hit.size, true));
+            }
+        }
+        let (bytes, identity) = store
+            .get_with_etag_bounded(path, limit)
+            .await
+            .map_err(failure)?;
+        let size = bytes.len() as u64;
+        let version = identity.version.filter(|v| immutable(v));
+        let value = self
+            .run(move |db| {
+                let Some(db) = db else { return parse(&bytes) };
+                if let Some((id, version)) = source.zip(version) {
+                    let entry = Versioned {
+                        version,
+                        size,
+                        value: parse(&bytes)?,
+                    };
+                    save(db, &id, &entry);
+                    return Ok(entry.value);
+                }
+                let Ok(id) = key(&bytes, context) else {
+                    return parse(&bytes);
+                };
+                if let Some(hit) = lookup(db, &id) {
+                    return Ok(hit);
+                }
+                let value = parse(&bytes)?;
+                save(db, &id, &value);
+                Ok(value)
+            })
+            .await
+            .map_err(|error| {
+                tracing::error!(?error, "Iceberg metadata reader failed");
+                CatalogError::Internal("Iceberg metadata reader failed".into())
+            })??;
+        Ok((value, size, false))
     }
 
     pub(super) fn version_hit(&self, bytes: u64) {

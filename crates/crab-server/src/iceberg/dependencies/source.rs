@@ -10,10 +10,7 @@ use tokio::sync::OnceCell;
 
 use super::{CatalogError, invalid, load_error};
 
-// A suspended S3 bucket can overwrite the object with version "null".
-pub(super) fn immutable(version: &str) -> bool {
-    !version.trim().is_empty() && !version.trim().eq_ignore_ascii_case("null")
-}
+use super::manifest_cache::immutable;
 
 pub(super) struct Source {
     path: Path,

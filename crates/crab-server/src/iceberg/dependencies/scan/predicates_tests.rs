@@ -1,4 +1,5 @@
 use super::*;
+use apache_avro::types::Value as Avro;
 use serde_json::json;
 
 #[test]
@@ -51,15 +52,15 @@ fn comparisons_keep_boundary_values_and_unknown_bounds() {
     }
 }
 
-fn summary(lo: &[u8], hi: &[u8]) -> Avro {
-    Avro::Record(vec![
+fn summary(lo: &[u8], hi: &[u8]) -> Summary {
+    Summary::from(&Avro::Record(vec![
         ("contains_null".into(), Avro::Boolean(false)),
         (
             "lower_bound".into(),
             Avro::Union(1, Box::new(Avro::Bytes(lo.to_vec()))),
         ),
         ("upper_bound".into(), Avro::Bytes(hi.to_vec())),
-    ])
+    ]))
 }
 
 #[test]
@@ -77,7 +78,7 @@ fn manifest_bounds_follow_the_historical_spec_and_preserve_unknowns() {
     assert!(keep(7, range(2, 42)));
     assert!(keep(7, range(41, -6)));
     assert!(keep(7, summary(&[1], &[3])));
-    assert!(keep(7, Avro::Null));
+    assert!(keep(7, Summary::from(&Avro::Null)));
     assert!(keep(8, range(-6, 41)));
     assert!(filter.manifest(&specs, 7, &[range(0, 1)]));
 }
@@ -101,7 +102,7 @@ fn manifest_null_string_and_boolean_bounds_are_typed() {
     assert!(keep(
         "string",
         Predicate::IsNull(true),
-        Avro::Record(vec![])
+        Summary::from(&Avro::Record(vec![]))
     ));
     assert!(!keep(
         "string",

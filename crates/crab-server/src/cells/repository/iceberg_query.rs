@@ -1,4 +1,4 @@
-//! Bounded retry bindings and concurrent, independently fenced SQL attempts.
+//! Time-limited retry bindings and concurrent, independently fenced SQL attempts.
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -10,7 +10,6 @@ use crate::{
 
 const RETRY_MS: i64 = 15 * 60_000;
 const LEASE_MS: i64 = 90_000;
-const CAPACITY: usize = 128;
 pub(crate) const MAX_ACTIVE: usize = 4;
 // Keep each encoded chunk below the 128 KiB Cell document ceiling.
 // Four 256 KiB base64 results and metadata fit one 2 MiB read reply.
@@ -341,9 +340,9 @@ impl Ledger {
     }
 }
 
-// Only admission needs the repository-wide retry window. Task reads and
-// checkpoints address one live attempt, regardless of the number of old pins.
-const BINDINGS: &str = "iceberg-query/bindings";
+// UUIDv7 sorts by issuance, so a bounded prefix read finds the oldest
+// retry pins without loading all unexpired requests on every admission.
+const BINDINGS: &str = "iceberg-query/pin/";
 const LIVE: &str = "iceberg-query/live/";
 
 fn live(request: Uuid) -> String {
@@ -447,20 +446,15 @@ fn claim(
 ) -> Result<MutationResult<Outcome>> {
     let now = cx.now_ms();
     let request = attempt.request;
-    let mut bindings = cx.document::<Vec<Binding>>(BINDINGS)?.unwrap_or_default();
-    bindings.retain(|b| b.expires > now);
-    let previous = bindings.iter().position(|b| b.request == request);
-    if previous.is_none() && bindings.len() >= CAPACITY {
-        return Ok(MutationResult::Rejected(Outcome::Busy));
-    }
-
+    let pin = format!("{BINDINGS}{request}");
+    let previous = cx.document::<Binding>(&pin)?;
     let mut active = cx.documents_after::<Ledger>(LIVE, None, MAX_ACTIVE)?;
     let id = live(request);
     let mut ledger = if let Some(i) = active.iter().position(|(key, _)| *key == id) {
         active.swap_remove(i).1
     } else {
         Ledger {
-            binding: previous.map(|i| bindings[i].clone()),
+            binding: previous.clone(),
             ..Ledger::default()
         }
     };
@@ -480,12 +474,16 @@ fn claim(
         cx.delete_document(old)?;
     }
     let binding = ledger.binding.as_ref().ok_or(Error::Unavailable)?;
-    if previous.is_none_or(|i| bindings[i] != *binding) {
-        if let Some(i) = previous {
-            bindings.swap_remove(i);
+    if previous.as_ref() != Some(binding) {
+        // Every new pin pays down more than one expired entry. Cleanup and
+        // admission are atomic, including when an abandoned job is displaced.
+        for (key, old) in cx.documents_after::<Binding>(BINDINGS, None, MAX_ACTIVE)? {
+            if old.expires > now {
+                break;
+            }
+            cx.delete_document(&key)?;
         }
-        bindings.push(binding.clone());
-        cx.put_document(BINDINGS, &bindings)?;
+        cx.put_document(&pin, binding)?;
     }
     cx.put_document(&id, &ledger)?;
     Ok(MutationResult::Success(outcome))
@@ -494,46 +492,79 @@ fn claim(
 impl Mutation for Change {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 523;
-    type Input = Input;
-    type Output = Outcome;
+    type Input = Vec<Input>;
+    type Output = Vec<Outcome>;
 
-    fn execute(cx: &mut Transaction<'_>, input: Input) -> Result<MutationResult<Outcome>> {
-        let Input { attempt, action } = input;
-        if matches!(action, Action::Claim { .. }) {
-            return claim(cx, attempt, action);
+    fn execute(
+        cx: &mut Transaction<'_>,
+        inputs: Vec<Input>,
+    ) -> Result<MutationResult<Vec<Outcome>>> {
+        if inputs.is_empty() || inputs.len() > MAX_ACTIVE {
+            return Err(Error::Invalid("Invalid query batch size"));
         }
-        let id = live(attempt.request);
-        let Some(mut ledger) = cx.document::<Ledger>(&id)? else {
-            return Ok(MutationResult::Rejected(Outcome::Expired));
-        };
-        let now = cx.now_ms();
-        // Stage cleanup while the slot addresses still exist. Transaction::apply
-        // rolls these deletes back if the lease or recovery fence rejects it.
-        let cleanup = matches!(action, Action::Release)
-            || matches!(action, Action::Defer) && ledger.work.is_none()
-            || matches!(action, Action::Resume) && !ledger.retained(attempt.request, now);
-        if cleanup {
-            ledger.clear_chunks(cx)?;
+        let shared = inputs.len() > 1;
+        let mut outcomes = Vec::with_capacity(inputs.len());
+        let mut accepted = false;
+        for input in inputs {
+            // The command already has a savepoint. A stale release can stage
+            // chunk deletes, so isolate it when siblings share the command.
+            let result = if shared {
+                cx.apply(|cx| change(cx, input))?
+            } else {
+                change(cx, input)?
+            };
+            match result {
+                MutationResult::Success(outcome) => {
+                    accepted = true;
+                    outcomes.push(outcome);
+                }
+                MutationResult::Rejected(outcome) => outcomes.push(outcome),
+            }
         }
-        if let Action::Complete {
-            slot,
-            buckets,
-            metrics,
-        } = action
-        {
-            return ledger.complete(cx, attempt, slot, buckets, metrics);
-        }
-        let outcome = ledger.apply(now, attempt, action);
-        if !matches!(outcome, Outcome::Resumed(_) | Outcome::Accepted) {
-            return Ok(MutationResult::Rejected(outcome));
-        }
-        if cleanup {
-            cx.delete_document(&id)?;
+        Ok(if accepted {
+            MutationResult::Success(outcomes)
         } else {
-            cx.put_document(&id, &ledger)?;
-        }
-        Ok(MutationResult::Success(outcome))
+            MutationResult::Rejected(outcomes)
+        })
     }
+}
+
+fn change(cx: &mut Transaction<'_>, input: Input) -> Result<MutationResult<Outcome>> {
+    let Input { attempt, action } = input;
+    if matches!(action, Action::Claim { .. }) {
+        return claim(cx, attempt, action);
+    }
+    let id = live(attempt.request);
+    let Some(mut ledger) = cx.document::<Ledger>(&id)? else {
+        return Ok(MutationResult::Rejected(Outcome::Expired));
+    };
+    let now = cx.now_ms();
+    // Stage cleanup while the slot addresses still exist. Transaction::apply
+    // rolls these deletes back if the lease or recovery fence rejects it.
+    let cleanup = matches!(action, Action::Release)
+        || matches!(action, Action::Defer) && ledger.work.is_none()
+        || matches!(action, Action::Resume) && !ledger.retained(attempt.request, now);
+    if cleanup {
+        ledger.clear_chunks(cx)?;
+    }
+    if let Action::Complete {
+        slot,
+        buckets,
+        metrics,
+    } = action
+    {
+        return ledger.complete(cx, attempt, slot, buckets, metrics);
+    }
+    let outcome = ledger.apply(now, attempt, action);
+    if !matches!(outcome, Outcome::Resumed(_) | Outcome::Accepted) {
+        return Ok(MutationResult::Rejected(outcome));
+    }
+    if cleanup {
+        cx.delete_document(&id)?;
+    } else {
+        cx.put_document(&id, &ledger)?;
+    }
+    Ok(MutationResult::Success(outcome))
 }
 
 #[cfg(test)]

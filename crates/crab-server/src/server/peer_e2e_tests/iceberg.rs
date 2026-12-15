@@ -38,6 +38,7 @@ const REPOSITORY: &str = "/api/repos/team/private";
 const BEFORE_PUBLISH: u8 = 1;
 const AFTER_PUBLISH: u8 = 2;
 const DURING_SCAN: u8 = 3;
+const STORAGE_UNAVAILABLE: u8 = 4;
 
 struct StorageGate {
     upstream: String,
@@ -47,6 +48,10 @@ struct StorageGate {
 }
 
 async fn proxy(State(gate): State<Arc<StorageGate>>, request: Request) -> Response {
+    if gate.pause.load(Ordering::Acquire) == STORAGE_UNAVAILABLE {
+        gate.hit.notify_one();
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let (parts, body) = request.into_parts();
     let target = parts
         .uri
@@ -385,6 +390,67 @@ async fn rustfs_iceberg_release_gate() {
 #[ignore = "requires an isolated RustFS, PyIceberg and the native query binaries"]
 async fn rustfs_iceberg_query_coordinator_loss() {
     iceberg_gate(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated RustFS and the crab-server binary"]
+async fn supervised_server_rejoins_after_storage_lease_fencing() {
+    let (gate, endpoint, _proxy) = storage_gate().await;
+    let fixture = ProcessFixture::new("supervised-rejoin").await;
+    let replica = &fixture.first;
+    let log_path = fixture.local.path().join("supervised.log");
+    let mut supervisor = fixture
+        .command(replica)
+        .env("AWS_ENDPOINT_URL_S3", endpoint)
+        .arg("supervise")
+        .stderr(std::fs::File::create(&log_path).unwrap())
+        .spawn()
+        .unwrap();
+    let ready = || async {
+        tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                if fixture
+                    .client
+                    .get(format!("{}/api/session", replica.origin))
+                    .send()
+                    .await
+                    .is_ok_and(|response| response.status().is_success())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    ready().await;
+    gate.pause.store(STORAGE_UNAVAILABLE, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(15), gate.hit.notified())
+        .await
+        .unwrap();
+    // Only the child loses authority. Keep storage unavailable until the
+    // supervisor has reaped it and begun waiting for a safe replacement.
+    tokio::time::timeout(Duration::from_secs(140), async {
+        loop {
+            assert!(supervisor.try_wait().unwrap().is_none());
+            let log = std::fs::read_to_string(&log_path).unwrap();
+            if log.contains("waiting to recover fenced Crab Server") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        tokio::net::TcpStream::connect(replica.origin.trim_start_matches("http://"))
+            .await
+            .is_err()
+    );
+    gate.pause.store(0, Ordering::Release);
+    ready().await;
+    stop(supervisor).await;
 }
 
 async fn storage_gate() -> (

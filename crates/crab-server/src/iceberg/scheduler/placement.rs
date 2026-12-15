@@ -39,14 +39,36 @@ impl Workload {
             .unwrap_or(0)
     }
 
+    pub(super) fn prefer_local_join(&self) -> bool {
+        let [a, b] = self.inputs.as_slice() else {
+            return false;
+        };
+        let rows = |input: &Input| {
+            input
+                .files
+                .iter()
+                .map(|(_, n)| u128::from(*n))
+                .sum::<u128>()
+        };
+        let (x, y) = (rows(a), rows(b));
+        // A tiny dimension fits locally and can publish a complete runtime
+        // filter. Shuffling both sides instead copies the entire probe.
+        x <= u128::from(a.row_limit) && y <= u128::from(b.row_limit) && x.min(y) * 32 <= x.max(y)
+    }
+
     pub(super) fn width(&self, available: usize) -> Option<usize> {
-        (2..=available.min(self.files()))
-            .filter_map(|n| {
-                let layout = self.layout(n);
-                layout.fits.then_some((layout.peak, n))
-            })
-            .min()
-            .map(|(_, width)| width)
+        // Each additional peer adds dispatch and checkpoint work. Require
+        // at least a one-eighth reduction in peak estimated scan cost.
+        let mut peak = self.layout(1).peak;
+        let mut width = None;
+        for n in 2..=available.min(self.files()) {
+            let layout = self.layout(n);
+            if layout.fits && layout.peak * 8 <= peak * 7 {
+                width = Some(n);
+                peak = layout.peak;
+            }
+        }
+        width
     }
 
     pub(super) fn assign(&self, prepared: &mut Prepared, index: usize, count: usize) {
@@ -119,6 +141,24 @@ mod tests {
         assert_eq!(plan.slots, [vec![0, 1, 1, 1], vec![1]]);
         assert_eq!(plan.peak, 1034);
         assert_eq!(plan.slots, work.layout(2).slots);
+    }
+
+    #[test]
+    fn skew_avoids_unproductive_peers_and_dimension_shuffles() {
+        let input = |rows: &[u64]| Input {
+            files: rows.iter().map(|n| (8 * n, *n)).collect(),
+            row_limit: 100_000,
+        };
+        let mut work = Workload {
+            inputs: vec![input(&[39_000, 1_000])],
+        };
+        assert_eq!(work.width(4), None);
+        work.inputs.push(input(&[400]));
+        assert!(work.prefer_local_join());
+        work.inputs.reverse();
+        assert!(work.prefer_local_join());
+        work.inputs[0] = input(&[20_000]);
+        assert!(!work.prefer_local_join());
     }
 
     #[test]

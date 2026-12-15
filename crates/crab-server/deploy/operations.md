@@ -27,6 +27,37 @@ bounds Crab staging admission. Put the Cellar cache on a filesystem with an
 appropriate quota; the SDK does not share Crab's staging reservation budget.
 Keep recovery files until the native node has completed shutdown.
 
+## Recover a standalone Unix server after lease fencing
+
+Kubernetes and other process managers should run `serve` directly. A process
+that receives a Cellar `Fenced` outcome exits with status 75. It has lost
+authority and cannot resume serving. The external process manager can
+start a fresh generation after that exit.
+
+For a standalone Unix deployment without a process manager, use the
+[supervisor](../src/cli/supervise.rs) with the existing server config.
+
+```sh
+crab-server --config server.toml supervise
+```
+
+The supervisor waits for the child to exit. After status 75 it sleeps
+for 1, 2, 4, 8, 16 and 32 seconds on successive attempts. Each check waits
+up to 30 seconds for the peer address's serving lease to expire. An
+unreadable or current lease blocks replacement. A replacement always
+performs normal Cellar startup, recovery and readiness checks. The parent
+never deletes lease records or reuses a generation. Six unsuccessful
+checks exhaust the budget. Repeated fences share the same budget until a
+child runs for five minutes. Startup errors and other unexpected exits
+stop the supervisor. Check storage health and peer address uniqueness
+before restarting it.
+
+Send SIGTERM or SIGINT to the supervisor to drain the serving child or
+cancel a pending restart. Keep the config, storage root, peer identity
+and data directory stable for the lifetime of the supervisor. Stop it
+before changing them. Use the application readiness endpoint to decide
+when to route requests. A live supervisor can be waiting for storage.
+
 ## Build one candidate
 
 The Dockerfile serializes Rust compiler processes to avoid overlapping the

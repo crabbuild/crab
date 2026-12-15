@@ -1,12 +1,15 @@
 //! One retained Git view for all the table reads in a request.
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, Weak},
+};
 
 use bytes::Bytes;
 use crab_coordination::read_retention_runtime::{ReadRetentionPin, RetainedRead};
 use crab_metadata::capsule_protocol::MAX_CATALOG_BYTES;
 use crab_remote_git::{OperationKind, Revision};
 use serde_json::Value;
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OnceCell, OwnedSemaphorePermit};
 use uuid::Uuid;
 
 use super::{
@@ -37,14 +40,39 @@ pub(super) fn body(bytes: Vec<u8>, permit: OwnedSemaphorePermit) -> Bytes {
     })
 }
 
+type Claim = OnceCell<RetainedRead>;
+type ViewKey = (Uuid, u32, crab_remote_git::RepositoryIdentity, String);
+
+// Only the immutable retention proof is shared. Every reader still resolves
+// its own ref at origin and authorizes its own caller. Weak entries cannot
+// delay GC, and active generations are bounded by existing read admission.
+#[derive(Default)]
+pub(super) struct Claims(Mutex<HashMap<ViewKey, Weak<Claim>>>);
+
+impl Claims {
+    fn slot(&self, key: ViewKey) -> Result<Arc<Claim>, CatalogError> {
+        let mut slots = self.0.lock().map_err(|_| lost())?;
+        slots.retain(|_, slot| slot.strong_count() != 0);
+        if let Some(slot) = slots.get(&key).and_then(Weak::upgrade)
+            && slot.get().is_none_or(|owner| owner.pin().is_ok())
+        {
+            return Ok(slot);
+        }
+        let slot = Arc::new(OnceCell::new());
+        slots.insert(key, Arc::downgrade(&slot));
+        Ok(slot)
+    }
+}
+
 pub(super) struct Pinned<'a> {
     catalog: &'a Catalog,
     reader: Reader,
     pin: Arc<ReadRetentionPin>,
-    _owner: RetainedRead,
+    _owner: Arc<Claim>,
 }
 
 pub(super) struct Bound {
+    index: super::manifest_cache::Index,
     metadata: TableMetadata,
     requested: Option<i64>,
     schema: Value,
@@ -90,6 +118,15 @@ impl<'a> Pinned<'a> {
     }
 
     pub(super) async fn at(catalog: &'a Catalog, reference: &str) -> Result<Self, CatalogError> {
+        catalog
+            .server
+            .iceberg
+            .pressure
+            .observe(Self::capture(catalog, reference))
+            .await
+    }
+
+    async fn capture(catalog: &'a Catalog, reference: &str) -> Result<Self, CatalogError> {
         let repo = &catalog.repository;
         let server = &catalog.server;
         let revision = Revision::parse(reference).map_err(super::read_failure)?;
@@ -103,14 +140,20 @@ impl<'a> Pinned<'a> {
             .open_capsule_repository(server, server.options, &cancel)
             .await
             .map_err(super::service_failure)?;
-        let lookup = view
-            .pointer_catalog_lookup(&repo.layout, MAX_CATALOG_BYTES)
-            .map_err(|e| super::api_failure(e.into()))?;
-        let owner = capture
-            .retain(&repo.layout, &view, &lookup)
+        let owner = server.iceberg.retained.slot((
+            repo.id,
+            repo.ownership_epoch,
+            repo.identity.clone(),
+            view.state_digest(),
+        ))?;
+        let retained = owner
+            .get_or_try_init(|| async {
+                let lookup = view.pointer_catalog_lookup(&repo.layout, MAX_CATALOG_BYTES)?;
+                capture.retain(&repo.layout, &view, &lookup).await
+            })
             .await
             .map_err(|e| super::api_failure(e.into()))?;
-        let pin = owner.pin().map_err(|_| lost())?;
+        let pin = retained.pin().map_err(|_| lost())?;
         let reader = Reader::open(git, OperationKind::Content, &revision, repo.id, cancel).await?;
         Ok(Self {
             catalog,
@@ -136,10 +179,14 @@ impl<'a> Pinned<'a> {
         requested: Option<i64>,
     ) -> Result<Bound, Failure> {
         let pointer = self.reader.table(table).await?;
-        let metadata = self.catalog.metadata(&pointer).await?;
+        let repo = &self.catalog.repository;
+        let index =
+            super::manifest_cache::Index::open(self.catalog.server.iceberg.cache.as_deref()).await;
+        let metadata = super::read_metadata(repo.id, &repo.layout, &pointer, &index).await?;
         let (_, id) = metadata.select_snapshot(requested)?;
         let schema = projection(&metadata, id)?;
         Ok(Bound {
+            index,
             metadata,
             requested,
             schema,
@@ -189,7 +236,7 @@ impl<'a> Pinned<'a> {
                     snapshot,
                     &bound.schema,
                     plan,
-                    self.catalog.server.iceberg.cache.as_deref(),
+                    &bound.index,
                 )
                 .await?
             }

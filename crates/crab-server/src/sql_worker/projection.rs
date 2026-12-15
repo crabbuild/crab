@@ -28,7 +28,7 @@ use serde_json::Value;
 
 use super::{
     BATCH_SIZE, Fetch, Result, ranges,
-    scan_plan::{InputKind, MAX_SCAN_ROWS, ScanPlan},
+    scan_plan::{InputKind, MAX_SUM_ROWS, ScanPlan},
 };
 
 #[derive(Deserialize)]
@@ -157,8 +157,8 @@ pub(super) fn table(
         bounds,
         schema: schema.clone(),
         row_limit: match kind {
-            InputKind::Iceberg => MAX_SCAN_ROWS as u64,
             _ if plan.is_some_and(|p| p.join) => 100_000,
+            InputKind::Iceberg => MAX_SUM_ROWS,
             InputKind::Dataset => 16 << 20,
             InputKind::FullDataset { rows } => rows,
         },
