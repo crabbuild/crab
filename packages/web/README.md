@@ -169,7 +169,7 @@ The app combines five MDX collections with static data.
 6. `content/library/*.mdx` is loaded as the `library` collection and transformed by `lib/library-guides.ts` for learning paths, reading time, related guides, and required knowledge checks.
 7. `lib/integrations.ts`, `lib/pricing-data.ts`, and `lib/changelog.ts` provide typed, build-time data for their corresponding product pages.
 
-Fumadocs generates collection artifacts under `.source/`. Change the source MDX, schema, or loader instead of editing generated files.
+Fumadocs generates collection artifacts under `.source/`. After changing collections or adding or moving pages, run `npx fumadocs-mdx` and commit the generated files. CI runs `npm run typecheck` before the Next.js build, so it uses the checked-in collections.
 
 ## Author documentation
 
