@@ -7,7 +7,7 @@ metadata (file-index + shards). It produces per-file reports of which chunks
 changed, bytes affected, and reuse ratio — all with zero data transfer. No
 actual file content is downloaded.
 
-Source: `crab/src/diff/`
+Source: `crates/crab-cli/src/diff/`
 
 ## Architecture
 
@@ -193,4 +193,4 @@ canonical chunk-sequence comparator was used. Existing consumers can continue
 reading `added_segments`, `removed_segments`, `delta_bytes`, and
 `changed_byte_ranges`; new consumers should prefer `chunk_metrics`.
 
-Source: `crab/src/cmd/diff_driver.rs`
+Source: `crates/crab-cli/src/cmd/diff_driver.rs`

@@ -315,7 +315,7 @@ Each command's output has an independent version string (`"<major>.<minor>"`).
   changed. Consumers must update.
 
 JSON Schemas (draft-07) for every payload type are committed to
-`crab/schemas/`. They are generated from Rust types via `schemars` — not
+`crates/crab-cli/schemas/`. They are generated from Rust types via `schemars` — not
 hand-written. A CI test asserts that emitted output validates against the
 committed schemas; drift fails the build.
 

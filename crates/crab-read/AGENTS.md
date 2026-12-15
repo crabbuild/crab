@@ -26,9 +26,9 @@ For object download changes continue into `crates/crab-read/src/store_client/mod
 | Task | Start here | Also inspect |
 | --- | --- | --- |
 | Hydration or range integrity | `crates/crab-read/src/hydrator/mod.rs` | `crates/crab-vfs/src/hydration.rs` |
-| Fetch authorization | `crates/crab-read/src/fetch_admission.rs` | `crab/src/git/remote_helper.rs` |
+| Fetch authorization | `crates/crab-read/src/fetch_admission.rs` | `crates/crab-cli/src/git/remote_helper.rs` |
 | Deep dependency proof | `crates/crab-read/src/capsule_protocol/dependency.rs` | CLI metadata diagnosis, historical checkpoint verification, recovery and HTTP integrity |
-| Replica readiness | `crates/crab-read/src/selection.rs` | `crab/src/replication/mod.rs` |
+| Replica readiness | `crates/crab-read/src/selection.rs` | `crates/crab-cli/src/replication/mod.rs` |
 | Term resolution | `crates/crab-read/src/term_resolver.rs` | `crates/crab-metadata/src/file_index_lookup.rs` |
 
 ## Invariants
@@ -61,7 +61,7 @@ For object download changes continue into `crates/crab-read/src/store_client/mod
 - Preserve typed worker join failures through `ReadError::ResolutionTask` and
   consumer conversions. Strict resolution must not stringify away JoinError;
   best-effort batches still log and omit failed files.
-  Sources: `crates/crab-read/src/error.rs`, `crab/src/core/error/mod.rs`.
+  Sources: `crates/crab-read/src/error.rs`, `crates/crab-cli/src/core/error/mod.rs`.
 
 ## Features and platform
 

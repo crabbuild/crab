@@ -20,8 +20,8 @@ durable, deduplicated objects on cloud storage.**
 ## Current publication contract
 
 `crab push` and the Git remote helper publish through
-`crab/src/git/capsule_push/mod.rs`; pointer payload preparation lives in
-`crab/src/git/xet_publication.rs`. Physical Git object history determines pack
+`crates/crab-cli/src/git/capsule_push/mod.rs`; pointer payload preparation lives in
+`crates/crab-cli/src/git/xet_publication.rs`. Physical Git object history determines pack
 contents, visibility and ancestry admission. Captured Capsule roots and exact
 dependency proofs authorize publication, using single-ref CAS or a multi-ref
 transaction. Local push-state and manifest files are not current publication
@@ -29,7 +29,7 @@ authority. See [Git integration](../architecture/git-integration.md) and the
 [Capsule protocol](capsule-publication-protocol.md) for the current contract.
 
 The obsolete Native entry is removed. Follow-tag selection belongs to
-`crab/src/cmd/push.rs`, with shared strict tag peeling in `crab-git`. The sections
+`crates/crab-cli/src/cmd/push.rs`, with shared strict tag peeling in `crab-git`. The sections
 below describe the remaining generic manifest publisher and historical designs;
 they do not document a selectable current CLI mode. Its remaining APIs and test
 callers are still being retired.
@@ -172,7 +172,7 @@ the single most important property of the push pipeline:
 > An interrupted push may leave orphaned xorbs or packs (cleaned up by GC)
 > but never creates dangling references (refs pointing to missing data).
 
-The pipeline is implemented in `PushPipeline` (`crab/src/git/push.rs`).
+The pipeline is implemented in `PushPipeline` (`crates/crab-cli/src/git/push.rs`).
 Pre-push shard sync has been removed from the classify path; chunk dedup
 classification reads the MetaDB-backed `chunk_index_db` instead of downloading
 the remote shard list during push.
@@ -243,7 +243,7 @@ helper → git:  ok refs/heads/main
 - **S3 store creation.** The `Store` is created once from the parsed
   `crab://bucket/repo` URL and reused for all operations.
 
-**Source:** `crab/src/git/remote_helper.rs`
+**Source:** `crates/crab-cli/src/git/remote_helper.rs`
 
 -----
 
@@ -339,7 +339,7 @@ Successful post-push cleanup retires recipe leases and removes a physical
 prepared body only after no recipe, preparation, or push snapshot owns it.
 
 **Source:** `crates/crab-staging/src/lib.rs`,
-`crates/crab-staging/src/index.rs`, `crab/src/git/push.rs`
+`crates/crab-staging/src/index.rs`, `crates/crab-cli/src/git/push.rs`
 
 -----
 
@@ -421,7 +421,7 @@ deep history, this is O(commits × blobs) — the single largest latency
 contributor. See §10 for the incremental walk proposal.
 
 **Source:** `crates/crab-git/src/walk/mod.rs` (`walk_reachable`),
-`crab/src/git/push.rs` (`enumerate_pointers`)
+`crates/crab-cli/src/git/push.rs` (`enumerate_pointers`)
 
 #### Step 2: Staging Lookup
 
@@ -439,7 +439,7 @@ for ptr in pointers:
     if chunks.is_empty(): missing += 1 else: verified += 1
 ```
 
-**Source:** `crab/src/git/push.rs` (`lookup_staging`)
+**Source:** `crates/crab-cli/src/git/push.rs` (`lookup_staging`)
 
 #### Step 3: Classify Chunks
 
@@ -487,8 +487,8 @@ if chunk_index populated or global_hits found:
 **Dedup ratio** is emitted as a structured field:
 `dedup_ratio = (existing + staged) / total_chunks`.
 
-**Source:** `crab/src/git/push.rs` (`classify_chunks`);
-`crab/src/engine/dedup.rs` (`Classifier`, `DedupContext`, `ChunkClass`)
+**Source:** `crates/crab-cli/src/git/push.rs` (`classify_chunks`);
+`crates/crab-cli/src/engine/dedup.rs` (`Classifier`, `DedupContext`, `ChunkClass`)
 
 #### Step 5: Pack Xorbs
 
@@ -560,8 +560,8 @@ chunk_hash → ChunkPlacement {
 This map is consumed by step 8 (shard build) to create reconstruction
 terms.
 
-**Source:** `crab/src/git/push.rs` (`pack_xorbs`),
-`crab/src/storage/xorb/builder.rs` (`XorbBuilder`, `XorbResult`)
+**Source:** `crates/crab-cli/src/git/push.rs` (`pack_xorbs`),
+`crates/crab-cli/src/storage/xorb/builder.rs` (`XorbBuilder`, `XorbResult`)
 
 #### Step 6: HEAD Check for Resume
 
@@ -600,8 +600,8 @@ metrics.head_check_errors += errors
 **Cancel-safe.** In-flight HEAD requests are dropped on cancellation;
 no remote state mutates.
 
-**Source:** `crab/src/git/push.rs` (`head_check_resume`),
-`crab/src/storage/head_batch.rs` (`head_batch`, `HeadBatchConfig`,
+**Source:** `crates/crab-cli/src/git/push.rs` (`head_check_resume`),
+`crates/crab-cli/src/storage/head_batch.rs` (`head_batch`, `HeadBatchConfig`,
 `StoreHeadBatch`)
 
 #### Step 7: Parallel Xorb Uploads
@@ -640,7 +640,7 @@ via the S3 multipart upload API, avoiding single-PUT timeouts.
 `CasConflict` error (xorb already exists) is treated as success. Any
 other error fails the entire push.
 
-**Source:** `crab/src/git/push.rs` (`upload_xorbs`)
+**Source:** `crates/crab-cli/src/git/push.rs` (`upload_xorbs`)
 
 #### Step 8: Build Shard
 
@@ -687,8 +687,8 @@ Reconstruction Terms:
   Concatenate decompressed chunks in order → original file
 ```
 
-**Source:** `crab/src/git/push.rs` (`build_shard`),
-`crab/src/metadata/shard.rs` (`PushShardSession`)
+**Source:** `crates/crab-cli/src/git/push.rs` (`build_shard`),
+`crates/crab-cli/src/metadata/shard.rs` (`PushShardSession`)
 
 #### Step 9: Upload Shards and MetaDB Entries
 
@@ -733,7 +733,7 @@ entry in the `file_shard_index`. Missing entries throw
 `example_chunk_index: u32::MAX` as the sentinel distinguishing this
 defense-in-depth check from an upstream chunk-coverage gap.
 
-**Source:** `crab/src/git/push.rs` (`upload_shard_and_file_index`)
+**Source:** `crates/crab-cli/src/git/push.rs` (`upload_shard_and_file_index`)
 
 #### Step 10: Upload Git Pack
 
@@ -821,8 +821,8 @@ seeing that marker rebuilds the derived rows before advancing coverage. A
 legacy marker-less catalog follows the same one-time repair path. Readers
 never consult this maintenance index.
 
-**Source:** `crab/src/git/push.rs` (`upload_packs`, `compute_remote_objects`),
-`crab/src/git/pack/mod.rs` (`generate_push_pack_files_with_exclusions`,
+**Source:** `crates/crab-cli/src/git/push.rs` (`upload_packs`, `compute_remote_objects`),
+`crates/crab-cli/src/git/pack/mod.rs` (`generate_push_pack_files_with_exclusions`,
 `generate_pack_files_from_object_ids`, `install_pack_file_locally_with_timeout`)
 
 #### Step 11: Build Manifest
@@ -850,7 +850,7 @@ from the current repo state plus the push's new data.
 - `Manifest` — the new manifest pointer (JSON-serializable).
 - `BulkData` — `{ shard_list: (hash, bytes), pack_list: (hash, bytes) }`.
 
-**Source:** `crab/src/git/push.rs` (`build_manifest`)
+**Source:** `crates/crab-cli/src/git/push.rs` (`build_manifest`)
 
 #### Step 12: Unified Manifest CAS
 
@@ -886,8 +886,8 @@ pointer as the single atomic commit point for the entire push.
 - Counter `manifest_cas_failures_total` — incremented on permanent failure
   (ref conflict or max retries exceeded).
 
-**Source:** `crab/src/git/push.rs` (`unified_manifest_cas`),
-`crab/src/metadata/manifest.rs` (`write_manifest_cas`,
+**Source:** `crates/crab-cli/src/git/push.rs` (`unified_manifest_cas`),
+`crates/crab-cli/src/metadata/manifest.rs` (`write_manifest_cas`,
 `upload_bulk_if_absent`)
 
 **Agent integration retry:** `crab push --rebase-on-non-fast-forward` is an
@@ -918,7 +918,7 @@ non-current-branch pushes are not rewritten.
 - Release push lock
 - Leave staging and ChunkIndex unchanged (safe for retry)
 
-**Source:** `crab/src/git/push.rs` (`post_success_cleanup`, `on_failure`)
+**Source:** `crates/crab-cli/src/git/push.rs` (`post_success_cleanup`, `on_failure`)
 
 -----
 
@@ -1536,12 +1536,12 @@ would walk only modified subtrees.
 **Impact:** Secondary; affects repos with wide trees and narrow changes
 (e.g. monorepos with one modified subdirectory per push).
 
-**Source:** `crab/src/git/incremental_walk.rs`,
+**Source:** `crates/crab-cli/src/git/incremental_walk.rs`,
 `crates/crab-git/src/push_state.rs`.
 
 ##### B10: Progress Reporting
 
-**Current state:** `NativePushProgress` (see `crab/src/git/progress.rs`)
+**Current state:** `NativePushProgress` (see `crates/crab-cli/src/git/progress.rs`)
 reports phase transitions and per-file upload progress on stderr. The
 retired Native entry emitted structured progress events.
 
@@ -1551,7 +1551,7 @@ helper sideband to git, so stock `git push` (rather than
 operations. This is a protocol surface issue rather than an instrumentation
 gap.
 
-**Source:** `crab/src/git/progress.rs`,
+**Source:** `crates/crab-cli/src/git/progress.rs`,
 the retired Native owner (historical).
 
 #### Open
@@ -2292,7 +2292,7 @@ chunks (already-compressed formats, encrypted data) go through `BG4`
 (xet-core's bit-grouped passthrough), which avoids the 30% zstd penalty
 on incompressible data. Low-entropy chunks go through zstd-3 as before.
 
-**Source:** `crab/src/storage/xorb/builder.rs`
+**Source:** `crates/crab-cli/src/storage/xorb/builder.rs`
 (`CompressionPolicy`, `FixedCompression`, `AdaptiveCompression`).
 
 ### 20.3 Adaptive Concurrency
@@ -2355,7 +2355,7 @@ returning it as known.
 
 **Source:** `crates/crab-cache-server/src/*`,
 `crates/crab-cache/src/cache_client/mod.rs`,
-`crab/src/git/push.rs` (`classify_chunks`, `upload_shard_and_file_index`).
+`crates/crab-cli/src/git/push.rs` (`classify_chunks`, `upload_shard_and_file_index`).
 
 ### 20.6 Retired Native Push Orchestrator
 
@@ -2384,7 +2384,7 @@ back to the full walk. A failed push leaves the file unchanged, so the
 next retry still uses the previous `last_pushed_sha` as the boundary.
 
 **Source:** `crates/crab-git/src/push_state.rs`,
-`crab/src/git/incremental_walk.rs`.
+`crates/crab-cli/src/git/incremental_walk.rs`.
 
 -----
 

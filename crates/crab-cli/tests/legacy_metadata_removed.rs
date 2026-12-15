@@ -169,7 +169,7 @@ fn scan_file_with_patterns(path: &Path, self_path: &Path, patterns: &[&str]) -> 
 
 #[test]
 fn legacy_metadata_patterns_are_absent_from_shipped_crate() {
-    // `CARGO_MANIFEST_DIR` points at `crab/` during test compilation.
+    // `CARGO_MANIFEST_DIR` points at `crates/crab-cli/` during test compilation.
     let crate_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let self_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")

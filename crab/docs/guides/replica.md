@@ -997,7 +997,7 @@ coordinator variables. This keeps DynamoDB, Spanner, and Cosmos DB smoke runs
 isolated instead of certifying three coordinators against one shared repo
 prefix.
 
-The ignored live test harness in `crab/tests/replica_live_control_plane.rs`
+The ignored live test harness in `crates/crab-cli/tests/replica_live_control_plane.rs`
 compiles in normal test runs and only talks to cloud providers when explicitly
 enabled. Run it first without mutation to prove live status paths:
 
@@ -1008,7 +1008,7 @@ CRAB_REPLICA_LIVE_S3=1 \
 CRAB_REPLICA_LIVE_S3_PRIMARY=s3://source-bucket/repo \
 CRAB_REPLICA_LIVE_S3_REPLICA=s3://dest-bucket/repo \
 CRAB_REPLICA_LIVE_S3_REGION=us-west-2 \
-cargo test --test replica_live_control_plane -- --ignored live_s3
+cargo test -p crab-cli --test replica_live_control_plane -- --ignored live_s3
 ```
 
 Use the matching `CRAB_REPLICA_LIVE_GCS_*` or
@@ -1053,7 +1053,7 @@ AWS_SECRET_ACCESS_KEY=local \
 AWS_DEFAULT_REGION=us-east-1 \
 AWS_EC2_METADATA_DISABLED=true \
 CRAB_DYNAMODB_LOCAL_ENDPOINT=http://127.0.0.1:8000 \
-cargo test -p crab --features coordinator-dynamodb --lib \
+cargo test -p crab-cli --features coordinator-dynamodb --lib \
   active_active_push_materializes_manifest_with_dynamodb_local_coordinator \
   -- --ignored --nocapture
 ```
@@ -1076,7 +1076,7 @@ CRAB_REPLICA_LIVE_S3_HYDRATE=1 \
 CRAB_REPLICA_LIVE_S3_HYDRATE_PRIMARY_BUCKET=source-bucket \
 CRAB_REPLICA_LIVE_S3_HYDRATE_REPLICA_BUCKET=replica-bucket \
 CRAB_REPLICA_LIVE_S3_HYDRATE_REGION=us-east-1 \
-cargo test --test replica_binary_hydrate_live -- --ignored binary_hydrate_uses_selected_s3
+cargo test -p crab-cli --test replica_binary_hydrate_live -- --ignored binary_hydrate_uses_selected_s3
 ```
 
 Set `CRAB_REPLICA_LIVE_S3_HYDRATE_ENDPOINT` for S3-compatible endpoints.
@@ -1106,7 +1106,7 @@ CRAB_REPLICA_LIVE_SMOKE_COORDINATOR_REGION=us-east-1 \
 CRAB_REPLICA_LIVE_SMOKE_COORDINATOR_FAILOVER_REGION=us-west-2 \
 CRAB_REPLICA_LIVE_EVIDENCE_DIR=../replica-live-evidence \
 CRAB_REPLICA_LIVE_EVIDENCE_REDACT=1 \
-cargo test --test replica_live_cross_region -- --ignored
+cargo test -p crab-cli --test replica_live_cross_region -- --ignored
 ```
 
 For enterprise matrix evidence, prefer the matrix runner. It runs the same
@@ -1188,7 +1188,7 @@ CRAB_REPLICA_LIVE_S3=1 \
 CRAB_REPLICA_LIVE_DYNAMODB=1 \
 CRAB_REPLICA_LIVE_EVIDENCE_DIR=../replica-live-evidence-control-plane \
 CRAB_REPLICA_LIVE_EVIDENCE_REDACT=1 \
-cargo test --test replica_live_control_plane -- --ignored
+cargo test -p crab-cli --test replica_live_control_plane -- --ignored
 ```
 
 Set the matching `CRAB_REPLICA_LIVE_GCS`, `CRAB_REPLICA_LIVE_AZURE`,
@@ -1205,8 +1205,8 @@ control-plane health. Retained apply/remove evidence must also include a
 non-empty provider action list so a generic success envelope cannot certify a
 cloud mutation. The retained control-plane and cross-region smoke
 evidence formats are published as
-`crab/schemas/replica.live-control-plane.evidence.json` and
-`crab/schemas/replica.live-smoke.evidence.json`, and are advertised by
+`crates/crab-cli/schemas/replica.live-control-plane.evidence.json` and
+`crates/crab-cli/schemas/replica.live-smoke.evidence.json`, and are advertised by
 `crab version --json`. Live harnesses write artifacts under
 `<evidence-dir>/<run-id>/<harness>/<provider>/` so all-provider enterprise runs
 can execute without filename collisions; the verifier scans recursively.

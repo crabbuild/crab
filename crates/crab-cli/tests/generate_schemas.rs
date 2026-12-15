@@ -1,10 +1,10 @@
 //! Schema generator for structured CLI output types.
 //!
-//! Generates JSON Schema (draft-07) files in `crab/schemas/` from Rust
+//! Generates JSON Schema (draft-07) files in `crates/crab-cli/schemas/` from Rust
 //! types via `schemars::schema_for!()`. Run explicitly with:
 //!
 //! ```sh
-//! cargo test -p crab --test generate_schemas -- --ignored
+//! cargo test -p crab-cli --test generate_schemas -- --ignored
 //! ```
 //!
 //! Marked `#[ignore]` so it doesn't run in normal `cargo test` suites.
@@ -79,7 +79,7 @@ fn schemas_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("schemas")
 }
 
-/// Write a JSON Schema to `crab/schemas/<name>.json`, pretty-printed.
+/// Write a JSON Schema to `crates/crab-cli/schemas/<name>.json`, pretty-printed.
 fn write_schema(name: &str, schema: &schemars::schema::RootSchema) {
     let dir = schemas_dir();
     fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("failed to create {}: {e}", dir.display()));

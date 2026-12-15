@@ -6,8 +6,8 @@ on:
       - ".github/workflows/pb-provider-qualification.yml"
       - ".github/workflows/provider-cdn-transport.yml"
       - ".github/workflows/provider-cdn-qualification.yml"
-      - "crab/tests/provider_qualification.rs"
-      - "crab/Cargo.toml"
+      - "crates/crab-cli/tests/provider_qualification.rs"
+      - "crates/crab-cli/Cargo.toml"
       - "crab/scripts/verify-provider-qualification-report.py"
       - "crab/scripts/cdn_qualification.py"
       - "crab/scripts/release_cli_features.py"
@@ -67,7 +67,7 @@ on:
       - "crates/crab-read/src/store_client/mod.rs"
       - "crates/crab-read/src/store_client/**"
       - "crab/scripts/e2e/collect_cdn_git_native_ref.py"
-      - "crab/examples/cdn-native-ref.rs"
+      - "crates/crab-cli/examples/cdn-native-ref.rs"
       - "crab/scripts/e2e/test_cdn_git_workload_qualification.py"
       - "crab/scripts/e2e/collect_cdn_git_performance.py"
       - "crab/scripts/e2e/test_cdn_git_performance_qualification.py"
@@ -116,8 +116,8 @@ on:
       - ".github/workflows/pb-provider-qualification.yml"
       - ".github/workflows/provider-cdn-transport.yml"
       - ".github/workflows/provider-cdn-qualification.yml"
-      - "crab/tests/provider_qualification.rs"
-      - "crab/Cargo.toml"
+      - "crates/crab-cli/tests/provider_qualification.rs"
+      - "crates/crab-cli/Cargo.toml"
       - "crab/scripts/verify-provider-qualification-report.py"
       - "crab/scripts/cdn_qualification.py"
       - "crab/scripts/release_cli_features.py"
@@ -177,7 +177,7 @@ on:
       - "crates/crab-read/src/store_client/mod.rs"
       - "crates/crab-read/src/store_client/**"
       - "crab/scripts/e2e/collect_cdn_git_native_ref.py"
-      - "crab/examples/cdn-native-ref.rs"
+      - "crates/crab-cli/examples/cdn-native-ref.rs"
       - "crab/scripts/e2e/test_cdn_git_workload_qualification.py"
       - "crab/scripts/e2e/collect_cdn_git_performance.py"
       - "crab/scripts/e2e/test_cdn_git_performance_qualification.py"
@@ -463,11 +463,11 @@ jobs:
 
       - name: Run provider contract
         run: |
-          cargo test -p crab --test provider_qualification --locked \
+          cargo test -p crab-cli --test provider_qualification --locked \
             -- --ignored --exact provider_contracts --nocapture
 
       - name: Build release canary binary
-        run: cargo build -p crab --release --locked
+        run: cargo build -p crab-cli --release --locked
 
       - name: Run canonical v1 cutover and add-push-clone canary
         id: canary
@@ -551,7 +551,7 @@ jobs:
           persist-credentials: false
 
       - name: Build provider contract
-        run: cargo test -p crab --test provider_qualification --locked --no-run
+        run: cargo test -p crab-cli --test provider_qualification --locked --no-run
 
       - name: Request credentials for the qualification bucket
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
@@ -573,7 +573,7 @@ jobs:
             --expected-bucket-owner "$EXPECTED_BUCKET_OWNER" --prefix "$prefix" \
             --cli-input-json '{"MaxKeys":1}' --no-paginate --query KeyCount --output text --no-cli-pager)"
           test "$count" = 0
-          cargo test -p crab --test provider_qualification --locked \
+          cargo test -p crab-cli --test provider_qualification --locked \
             -- --ignored --exact provider_contracts --nocapture
 
       - name: Verify retained evidence
@@ -624,7 +624,7 @@ jobs:
           test -n "$GOOGLE_SERVICE_ACCOUNT_KEY"
           test -n "$CRAB_PROVIDER_QUALIFICATION_BUCKET"
           test -n "$CRAB_PROVIDER_QUALIFICATION_REGION"
-          cargo test -p crab --test provider_qualification --locked \
+          cargo test -p crab-cli --test provider_qualification --locked \
             -- --ignored --exact provider_contracts --nocapture
 
       - name: Verify retained evidence
@@ -678,7 +678,7 @@ jobs:
           test -n "$AZURE_STORAGE_ACCOUNT_KEY"
           test -n "$CRAB_PROVIDER_QUALIFICATION_BUCKET"
           test -n "$CRAB_PROVIDER_QUALIFICATION_REGION"
-          cargo test -p crab --test provider_qualification --locked \
+          cargo test -p crab-cli --test provider_qualification --locked \
             -- --ignored --exact provider_contracts --nocapture
 
       - name: Verify retained evidence

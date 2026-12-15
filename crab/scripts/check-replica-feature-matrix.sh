@@ -10,7 +10,7 @@ export LC_ALL=C
 export LANG=C
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-CRAB_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+WORKSPACE_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 CARGO="${CARGO:-cargo}"
 
 REQUESTED_SLICES=()
@@ -148,7 +148,7 @@ run_slice() {
     if [[ "$kind" == "test" ]]; then
         "$CARGO" test \
             ${cargo_args[@]+"${cargo_args[@]}"} \
-            --manifest-path "$CRAB_DIR/Cargo.toml" \
+            --manifest-path "$WORKSPACE_DIR/crates/crab-cli/Cargo.toml" \
             --no-default-features \
             --lib evidence_verify
         return
@@ -156,7 +156,7 @@ run_slice() {
 
     "$CARGO" check \
         ${cargo_args[@]+"${cargo_args[@]}"} \
-        --manifest-path "$CRAB_DIR/Cargo.toml" \
+        --manifest-path "$WORKSPACE_DIR/crates/crab-cli/Cargo.toml" \
         --no-default-features \
         --features "$features" \
         --lib

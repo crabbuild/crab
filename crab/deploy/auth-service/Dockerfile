@@ -30,7 +30,7 @@ RUN cargo build --release --locked -p crab-auth-server \
     --bin crab-auth-receive \
     --bin crab-auth-view \
     --no-default-features \
-    && cargo build --release --locked -p crab --bin crab --no-default-features
+    && cargo build --release --locked -p crab-cli --bin crab --no-default-features
 
 FROM python:3.12-slim AS base
 

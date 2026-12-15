@@ -1,24 +1,20 @@
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
 fn script() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/check-replica-live-env.sh")
+    repo_root().join("crab/scripts/check-replica-live-env.sh")
 }
 
 fn release_evidence_script() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("scripts/release/verify-replica-release-evidence.sh")
+    repo_root().join("crab/scripts/release/verify-replica-release-evidence.sh")
 }
 
 fn cross_region_matrix_script() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/run-replica-cross-region-matrix.sh")
-}
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crab crate has repository parent")
-        .to_path_buf()
+    repo_root().join("crab/scripts/run-replica-cross-region-matrix.sh")
 }
 
 fn workflow_body(path: &str) -> String {

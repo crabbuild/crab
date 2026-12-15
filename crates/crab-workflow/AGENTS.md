@@ -15,7 +15,7 @@ Owns workflow parsing, DAG planning, stage execution, cache/state persistence, a
 4. `crates/crab-workflow/src/scheduler.rs` — `DagScheduler`: concurrency and dependency admission.
 5. `crates/crab-workflow/src/executor.rs` — `run_local`: one attempt and journal transitions.
 
-Trace one path: `crab/src/cmd/run.rs` → `parse_at` in `crates/crab-workflow/src/yaml.rs`
+Trace one path: `crates/crab-cli/src/cmd/run.rs` → `parse_at` in `crates/crab-workflow/src/yaml.rs`
 → `Graph::build` in `crates/crab-workflow/src/graph.rs` before scheduler
 execution. Parsing and graph construction are sequential caller-owned steps.
 
@@ -23,7 +23,7 @@ execution. Parsing and graph construction are sequential caller-owned steps.
 
 | Task | Start here | Also inspect |
 | --- | --- | --- |
-| Workflow grammar | `crates/crab-workflow/src/yaml.rs` | `crab/src/cmd/run.rs` |
+| Workflow grammar | `crates/crab-workflow/src/yaml.rs` | `crates/crab-cli/src/cmd/run.rs` |
 | Execution ordering | `crates/crab-workflow/src/scheduler.rs` | `crates/crab-workflow/src/executor.rs` |
 | Persisted state/resume | `crates/crab-workflow/src/lockfile.rs` | `crates/crab-workflow/src/resume.rs` |
 
@@ -33,7 +33,7 @@ execution. Parsing and graph construction are sequential caller-owned steps.
   requested ID and canonical hash checks. Storage prefixes remain caller-owned;
   `from_json` owns schema decoding and requested-ID checks. Listings own their
   warning/skip policy; live-set collection must fail on unknown metadata roots.
-  Source: `crates/crab-workflow/src/experiment.rs` and `crab/src/cmd/exp/mod.rs`.
+  Source: `crates/crab-workflow/src/experiment.rs` and `crates/crab-cli/src/cmd/exp/mod.rs`.
 
 - Scheduler contention is fs4's `Ok(false)` outcome, not an I/O failure.
   The guard owns the advisory lock; PID files are only diagnostics.
@@ -50,7 +50,7 @@ execution. Parsing and graph construction are sequential caller-owned steps.
 - Sidecar cleanup requires a valid run UUID and excludes active run IDs. An empty
   active set is safe only when the caller has excluded other schedulers; the CLI
   sweep helper requires a live scheduler guard in inline, YAML, and DAG paths.
-  Source: `crates/crab-workflow/src/resume.rs` and `crab/src/cmd/run.rs`.
+  Source: `crates/crab-workflow/src/resume.rs` and `crates/crab-cli/src/cmd/run.rs`.
 
 - Unknown schema keys must fail visibly; parse/expand before planning so typos cannot silently alter execution.
   Source: `crates/crab-workflow/src/yaml.rs`.
@@ -63,7 +63,7 @@ execution. Parsing and graph construction are sequential caller-owned steps.
   current inputs or execution. `ResultOrigin::ExperimentMetadata` forbids capture
   evidence; ordinary readers remain canonical-only. Create-only installation
   cannot downgrade current roots. Source: `crates/crab-workflow/src/results/migration.rs`, `crates/crab-workflow/src/results/local.rs`
-  and `crab/src/cmd/exp/results_migration.rs`.
+  and `crates/crab-cli/src/cmd/exp/results_migration.rs`.
 - Results source-input capture shares the planner's output ownership. Generated
   inputs from ordinary selected producers are regenerated; dependencies on
   unselected, frozen, conditional or persistent producers remain required bytes.

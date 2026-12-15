@@ -1,7 +1,7 @@
 /**
  * Layered .env credential resolution for Crab Desktop.
  *
- * Mirrors the Rust CLI's `load_env_layered()` in `crab/src/main.rs`.
+ * Mirrors the Rust CLI's `load_env_layered()` in `crates/crab-cli/src/main.rs`.
  * On macOS, GUI apps don't inherit the user's shell environment, so
  * credentials set via `.env` files are invisible to Electron unless
  * we explicitly load them.

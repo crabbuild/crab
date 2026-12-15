@@ -2709,7 +2709,7 @@ are needed.
 - The same integration fixture passed with `--no-default-features --features
   remote`, and the `files` run passed again after adding metadata response-budget
   accounting. Metadata obeys cancellation, deadlines, response and decode limits.
-- `cargo check -p crab-desktop-agent -p crab --locked` passed for the initial
+- `cargo check -p crab-desktop-agent -p crab-cli --locked` passed for the initial
   source/preview wiring; repeat after subsequent edits. Existing warnings remain.
 - Captured local ranges: `cargo test -p crab-desktop-agent --locked
   repository::content -- --nocapture` passed (3 tests): sparse 3 GiB ranges,
@@ -2726,7 +2726,7 @@ are needed.
 - Parser qualification repeated successfully (5 tests), now including invalid
   safetensors shapes, offsets and overflow. Valid headers must cover the logical
   payload exactly; tensor data remains unmaterialized by the parser.
-- Native bridge qualification: `cargo test -p crab --locked --test
+- Native bridge qualification: `cargo test -p crab-cli --locked --test
   e2e_read_pointer -- --nocapture` passed (3 real CLI/filter tests). Staged Crab
   and LFS ranges matched original bytes across boundaries and EOF without
   replacing worktree pointers; corrupt LFS returned no bytes; a changed content
@@ -2794,7 +2794,7 @@ Preview components and dataset metadata panels pass abort signals on replacement
 or unmount. The renderer keeps the native terminal result instead of rejecting
 optimistically; search and timeline callers reject stale results independently.
 
-- `cargo test -p crab --locked --test e2e_read_pointer -- --nocapture`
+- `cargo test -p crab-cli --locked --test e2e_read_pointer -- --nocapture`
   passed (5 tests): repeated Crab/LFS ranges, full LFS integrity rejection,
   captured configuration, cancel/EOF reuse and pin retention through confirmed
   publication retirement plus staging maintenance/compaction.

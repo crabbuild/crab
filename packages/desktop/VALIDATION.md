@@ -16,7 +16,7 @@ Add/push consume the CLI's current JSONL envelope. Storage diagnostics use
 `du` and `metadb diagnose`. Workflow discovery, event schemas, cancellation
 identity, argv boundaries, and shell command lists follow the current core
 contracts. The relevant owners are `crates/crab-sdk/src/builder.rs`,
-`crates/crab-sdk/src/content/crab.rs`, `crab/src/core/output/jsonl.rs`, and
+`crates/crab-sdk/src/content/crab.rs`, `crates/crab-cli/src/core/output/jsonl.rs`, and
 `crates/crab-workflow/src/yaml.rs`.
 
 ## Evidence

@@ -232,10 +232,10 @@ Start with the earliest failed check. Changing the remote helper cannot repair a
 
 | Contract | Implementation |
 | --- | --- |
-| Invocation dispatch | `crab/src/main.rs` |
-| Tracking attributes | `crab/src/cmd/track.rs` |
-| Filter protocol | `crab/src/git/filter_process.rs` |
-| Clean and smudge | `crab/src/git/clean.rs`, `crab/src/git/smudge.rs` |
-| Remote-helper protocol | `crab/src/git/remote_helper.rs` |
+| Invocation dispatch | `crates/crab-cli/src/main.rs` |
+| Tracking attributes | `crates/crab-cli/src/cmd/track.rs` |
+| Filter protocol | `crates/crab-cli/src/git/filter_process.rs` |
+| Clean and smudge | `crates/crab-cli/src/git/clean.rs`, `crates/crab-cli/src/git/smudge.rs` |
+| Remote-helper protocol | `crates/crab-cli/src/git/remote_helper.rs` |
 
 Continue with [How do you work with Crab after the first push?](/library/daily-crab-workflow) to turn these integration points into a repeatable team workflow.

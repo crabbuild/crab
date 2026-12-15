@@ -14,7 +14,7 @@ Owns composition from resolved cloud credentials/managed grants to Store, includ
 3. `crates/crab-auth-store/src/gateway_store.rs` — `GatewayObjectStore`: scoped HTTP object adapter.
 4. `crates/crab-auth-store/src/managed_repository/mod.rs` — `ManagedRepositoryResolver`: managed discovery, grants, and push finalization.
 
-Trace one path: `crab/src/auth/mod.rs` (`build_store_from_credentials`) → same-named
+Trace one path: `crates/crab-cli/src/auth/mod.rs` (`build_store_from_credentials`) → same-named
 function in `crates/crab-auth-store/src/lib.rs` → provider construction in
 `crates/crab-storage/src/provider_store/mod.rs`.
 
@@ -23,7 +23,7 @@ function in `crates/crab-auth-store/src/lib.rs` → provider construction in
 | Task | Start here | Also inspect |
 | --- | --- | --- |
 | Credential conversion | `crates/crab-auth-store/src/lib.rs` | `crates/crab-storage/src/provider_store/mod.rs` |
-| Refresh target safety | `crates/crab-auth-store/src/refreshing_store.rs` | `crab/src/auth/mod.rs` |
+| Refresh target safety | `crates/crab-auth-store/src/refreshing_store.rs` | `crates/crab-cli/src/auth/mod.rs` |
 | Managed grant/gateway | `crates/crab-auth-store/src/gateway_store.rs` | `crates/crab-auth/src/managed` |
 
 ## Invariants

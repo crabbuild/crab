@@ -9,7 +9,6 @@ on:
       - ".github/workflows/release.yml"
       - "Cargo.lock"
       - "Cargo.toml"
-      - "crab/Cargo.toml"
       - "crab/Makefile"
       - "crab/deploy/auth-service/**"
       - "crab/docs/architecture/multi-crate-transition.md"
@@ -51,7 +50,6 @@ on:
       - ".github/workflows/release.yml"
       - "Cargo.lock"
       - "Cargo.toml"
-      - "crab/Cargo.toml"
       - "crab/Makefile"
       - "crab/deploy/auth-service/**"
       - "crab/docs/architecture/multi-crate-transition.md"
@@ -392,7 +390,7 @@ jobs:
           cargo test -p crab-server --locked --lib \
             iceberg::tests::preview::rustfs_scheduled_compaction_rewrites_files_and_preserves_tagged_rows \
             -- --ignored --exact --nocapture 2>&1 | tee -a "$evidence"
-          cargo test -p crab --locked --lib \
+          cargo test -p crab-cli --locked --lib \
             cmd::gc::captured_index_tests::iceberg_tables::rustfs_repository_sweep_preserves_tagged_rows \
             -- --ignored --exact --nocapture 2>&1 | tee -a "$evidence"
           # Keep mutable null versions in the ordinary recovery bucket.

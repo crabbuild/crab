@@ -1,7 +1,7 @@
 /**
  * Static pricing data for the cost calculator.
  *
- * Rates are hand-transcribed from `crab/pricing/data/2026-03-01.yaml` to avoid
+ * Rates are hand-transcribed from `crates/crab-cli/pricing/data/2026-03-01.yaml` to avoid
  * pulling in a YAML parser at build time. Values are USD list prices for the
  * indicated provider/region/storage class combinations.
  *

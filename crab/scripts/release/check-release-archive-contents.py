@@ -14,6 +14,7 @@ from release_cli_features import UNIX_CLI_FLAGS, WINDOWS_CLI_FLAGS  # noqa: E402
 
 
 FORBIDDEN_CLI_ARCHIVE_BINARIES = (
+    "crab-server",
     "crab-cache-server",
     "crab-auth-receive",
     "crab-auth-view",
@@ -162,7 +163,7 @@ def check_release_script(root: Path) -> list[str]:
             errors.append("release.sh: Windows archives must contain crab.exe and crab-nfs-mount.exe only")
 
     for needle in (
-        "-p crab --bin crab",
+        "-p crab-cli --bin crab",
         'TARGET_DIR="${CARGO_TARGET_DIR:-$WORKSPACE_DIR/target}"',
         'local bin_path="$TARGET_DIR/$triple/release/crab"',
         'local fuse_path="$TARGET_DIR/$triple/release/crab-fuse-mount"',
@@ -181,7 +182,7 @@ def check_release_script(root: Path) -> list[str]:
         'cp "$binary_dir/crab" /dist/crab-fuse-mount',
         'cp "$binary_dir/crab" /dist/crab',
         'ln -sf crab "$DIST_DIR/crab-nfs-mount"',
-        "-p crab --bin crab-nfs-mount",
+        "-p crab-cli --bin crab-nfs-mount",
         f"--no-default-features --features {WINDOWS_CLI_FLAGS}",
     ):
         if needle not in text:
@@ -290,7 +291,7 @@ def check_release_workflow(root: Path) -> list[str]:
             f'no_fuse_features="{UNIX_CLI_FLAGS}"',
             f"--no-default-features --features {WINDOWS_CLI_FLAGS}",
             '--no-default-features --features "$no_fuse_features"',
-            "-p crab --bin crab-nfs-mount",
+            "-p crab-cli --bin crab-nfs-mount",
             "ln -sf crab target/${{ matrix.target }}/release/crab-nfs-mount",
             "cargo build --release --locked --target ${{ matrix.target }}",
         ):
@@ -392,7 +393,7 @@ def check_release_workflow(root: Path) -> list[str]:
         "GH_TOKEN: ${{ github.token }}",
         "--verify-tag",
         '--notes-file "$notes_file"',
-        "cargo test -p crab --test workflow_v1_contracts --no-default-features --features simd-accel,tier,watch --locked",
+        "cargo test -p crab-cli --test workflow_v1_contracts --no-default-features --features simd-accel,tier,watch --locked",
         'if ! aws --endpoint-url "${WORKFLOW_RUSTFS_ENDPOINT}" s3api head-bucket --bucket "${WORKFLOW_RUSTFS_BUCKET}" >/dev/null 2>&1; then',
         'aws --endpoint-url "${WORKFLOW_RUSTFS_ENDPOINT}" s3api create-bucket --bucket "${WORKFLOW_RUSTFS_BUCKET}" >/dev/null',
         'aws --endpoint-url "${WORKFLOW_RUSTFS_ENDPOINT}" s3api head-bucket --bucket "${WORKFLOW_RUSTFS_BUCKET}" >/dev/null',
@@ -484,7 +485,7 @@ def checks(root: Path) -> list[TextCheck]:
             root / "crab" / "scripts" / "release" / "bump-version.sh",
             contains=(
                 "PRODUCT_MANIFESTS=(",
-                '"$CRAB_DIR/Cargo.toml"',
+                '"$WORKSPACE_DIR/crates/crab-cli/Cargo.toml"',
                 '"$WORKSPACE_DIR/crates/crab-auth-server/Cargo.toml"',
                 '"$WORKSPACE_DIR/crates/crab-cache-server/Cargo.toml"',
                 "cargo metadata --format-version 1",
@@ -503,7 +504,7 @@ def checks(root: Path) -> list[TextCheck]:
         ),
         TextCheck(
             "self-upgrader uses the public release manifest without the GitHub API",
-            root / "crab" / "src" / "cmd" / "upgrade.rs",
+            root / "crates" / "crab-cli" / "src" / "cmd" / "upgrade.rs",
             contains=(
                 "https://github.com/crabbuild/crab/releases/latest/download/crab-release.json",
                 "https://github.com/crabbuild/crab/releases/download",
@@ -847,7 +848,7 @@ def checks(root: Path) -> list[TextCheck]:
                 "--min-smoke-summaries",
                 "--expected-run-suffix $(NFS_RELEASE_EXPECTED_RUN_SUFFIX)",
                 "--require-all-platforms",
-                "check -p crab --bin crab --no-default-features --features nfs,gix-all",
+                "check -p crab-cli --bin crab --no-default-features --features nfs,gix-all",
                 "test -p crab-vfs --features nfs,gix-facade",
                 "--test prop_coordinator response_contains --features fuse",
                 "scripts/verify-nfs-smoke-report.py self-test",
@@ -1083,7 +1084,7 @@ def checks(root: Path) -> list[TextCheck]:
         ),
         TextCheck(
             "NFS mount doctor exposes machine-readable preflight",
-            root / "crab" / "src" / "cmd" / "mount.rs",
+            root / "crates" / "crab-cli" / "src" / "cmd" / "mount.rs",
             contains=(
                 "MountDoctorNfsPreflight",
                 "MountDoctorAutoDecision",

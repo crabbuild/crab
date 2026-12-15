@@ -19,7 +19,7 @@ migration and VFS pointer publication.
 4. `crates/crab-lfs/src/object_store/origin.rs` — `inspect`: fresh bounded origin verification.
 5. `crates/crab-lfs/src/lock.rs` — `LfsLockManager::unlock_with_id`: holder identity and CAS tombstones.
 
-Trace one transfer path: `crab/src/lfs/transfer_agent.rs` →
+Trace one transfer path: `crates/crab-cli/src/lfs/transfer_agent.rs` →
 `LfsObjectStore::put_stream_with_size` in
 `crates/crab-lfs/src/object_store/mod.rs` → `Store`/multipart transport from
 `crates/crab-storage/src/store/mod.rs`. Trace lock protocol composition separately
@@ -29,10 +29,10 @@ through `crates/crab-server/src/git/lfs/mod.rs`.
 
 | Task | Start here | Also inspect |
 | --- | --- | --- |
-| Transfer integrity | `crates/crab-lfs/src/object_store/mod.rs` | `crab/src/lfs/transfer_agent.rs` |
+| Transfer integrity | `crates/crab-lfs/src/object_store/mod.rs` | `crates/crab-cli/src/lfs/transfer_agent.rs` |
 | Receipt-backed byte ranges | `LfsObjectStore::verified_ranges` in `crates/crab-lfs/src/object_store/mod.rs` | `crates/crab-server/src/api/datasets/sharded/source.rs` |
 | Origin proof | `crates/crab-lfs/src/object_store/origin.rs` | `crates/crab-read/src/dependency_proof.rs` |
-| Lock/unlock races | `crates/crab-lfs/src/lock.rs` | `crab/src/lfs/lock.rs` and `crates/crab-server/src/git/lfs/locking.rs` |
+| Lock/unlock races | `crates/crab-lfs/src/lock.rs` | `crates/crab-cli/src/lfs/lock.rs` and `crates/crab-server/src/git/lfs/locking.rs` |
 
 The CLI and HTTP API use `LfsLockManager`. Keep owner resolution and the
 `LFS_LOCKS_RESOURCE` publication lease in product code. Native CLI commands

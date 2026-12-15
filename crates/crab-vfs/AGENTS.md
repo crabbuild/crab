@@ -154,16 +154,16 @@ mount/control owners consume the pipeline output separately.
   cache lease. Retain the acquired lease through owner-conditional registry
   removal. Single/batch callers propagate live-control errors; only a helper
   confirmed dead before sending may select stale cleanup. Sources: `nfs_control.rs`,
-  `clone_cache.rs`, `mounts_registry.rs`, and `crab/src/cmd/mount.rs`.
+  `clone_cache.rs`, `mounts_registry.rs`, and `crates/crab-cli/src/cmd/mount.rs`.
 - CLI NFS foreground/helper registration belongs to the serving process and uses
   its actual session endpoint. Registration failure drains that session. The
   launcher only attaches logs to the matching owner; cleanup follows native
   detachment and engine drain while cache admission remains held. Sources:
-  `mounts_registry.rs`, `nfs_mount.rs`, and `crab/src/cmd/mount.rs`.
+  `mounts_registry.rs`, `nfs_mount.rs`, and `crates/crab-cli/src/cmd/mount.rs`.
 - Batch controls use strict owner inventory, not optional status enrichment.
   Coordinator discovery failures cannot become an empty list. A listed live
   owner disappearing must fail before stale/PID cleanup. Sources:
-  `mount_control.rs` and `crab/src/cmd/mount.rs`.
+  `mount_control.rs` and `crates/crab-cli/src/cmd/mount.rs`.
 - NFS control deadlines cover connect/write/read on a request-owned socket.
   Timeout closes that socket; it does not roll back a helper mutation. Do not
   retry an uncertain commit. Source: `crates/crab-vfs/src/nfs_control.rs`.
@@ -181,7 +181,7 @@ mount/control owners consume the pipeline output separately.
   IPC owners join accepted handlers and final replies before native teardown;
   drain engine controls while WRITE callbacks remain available. Sources:
   `mount.rs`, `coordinator.rs`, `ipc_server.rs`, `mount_control.rs` and
-  `crab/src/cmd/mount.rs`.
+  `crates/crab-cli/src/cmd/mount.rs`.
 - FUSE IPC exchanges temporarily own their connection. Restore it only after a
   valid response; cancellation or errors must close it so a late response cannot
   satisfy a later request. Source: `crates/crab-vfs/src/ipc_client.rs`.

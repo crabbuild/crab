@@ -41,7 +41,7 @@ fn setup_tracked_dir() -> tempfile::TempDir {
 // The three `parse_gitattributes_*` tests below exercise the
 // legacy line-by-line parser. Under `gix-pathmatch` the
 // consolidated `AttrsReader` replaces it; equivalent coverage
-// lives in `crab/tests/pathmatch_cross_site_parity.rs` and the
+// lives in `crates/crab-cli/tests/pathmatch_cross_site_parity.rs` and the
 // `core::attrs::tests` module.
 #[test]
 #[cfg(not(feature = "gix-pathmatch"))]

@@ -194,7 +194,7 @@ apt-get install -y --no-install-recommends \
     >"$LOG_ROOT/apt-install.log"
 
 cd /src/crab
-cargo build -p crab --bin crab --no-default-features --features nfs \
+cargo build -p crab-cli --bin crab --no-default-features --features nfs \
     >"$LOG_ROOT/cargo-build-nfs.log" 2>&1
 ln -sf crab /src/target/debug/crab-nfs-mount
 ln -sf crab /src/target/debug/git-remote-crab

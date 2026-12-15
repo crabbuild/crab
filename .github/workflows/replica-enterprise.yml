@@ -8,34 +8,34 @@ on:
       - ".github/workflows/replica-live-evidence.yml"
       - "Cargo.lock"
       - "crab/Makefile"
-      - "crab/Cargo.toml"
+      - "crates/crab-cli/Cargo.toml"
       - "crab/docs/guides/gitiox-replica.md"
       - "crab/scripts/check-replica-feature-matrix.sh"
       - "crab/scripts/check-replica-live-env.sh"
-      - "crab/schemas/replica*.json"
-      - "crab/src/cmd/replica.rs"
-      - "crab/src/cmd/push.rs"
-      - "crab/src/coordination/**"
-      - "crab/src/git/**"
-      - "crab/src/replication/**"
-      - "crab/tests/replica*"
+      - "crates/crab-cli/schemas/replica*.json"
+      - "crates/crab-cli/src/cmd/replica.rs"
+      - "crates/crab-cli/src/cmd/push.rs"
+      - "crates/crab-cli/src/coordination/**"
+      - "crates/crab-cli/src/git/**"
+      - "crates/crab-cli/src/replication/**"
+      - "crates/crab-cli/tests/replica*"
   pull_request:
     paths:
       - ".github/workflows/replica-enterprise.yml"
       - ".github/workflows/replica-live-evidence.yml"
       - "Cargo.lock"
       - "crab/Makefile"
-      - "crab/Cargo.toml"
+      - "crates/crab-cli/Cargo.toml"
       - "crab/docs/guides/gitiox-replica.md"
       - "crab/scripts/check-replica-feature-matrix.sh"
       - "crab/scripts/check-replica-live-env.sh"
-      - "crab/schemas/replica*.json"
-      - "crab/src/cmd/replica.rs"
-      - "crab/src/cmd/push.rs"
-      - "crab/src/coordination/**"
-      - "crab/src/git/**"
-      - "crab/src/replication/**"
-      - "crab/tests/replica*"
+      - "crates/crab-cli/schemas/replica*.json"
+      - "crates/crab-cli/src/cmd/replica.rs"
+      - "crates/crab-cli/src/cmd/push.rs"
+      - "crates/crab-cli/src/coordination/**"
+      - "crates/crab-cli/src/git/**"
+      - "crates/crab-cli/src/replication/**"
+      - "crates/crab-cli/tests/replica*"
   workflow_dispatch:
     inputs:
       include_all_cloud:
@@ -90,10 +90,10 @@ jobs:
           fi
 
       - name: Validate replica evidence schemas
-        run: cargo test --manifest-path crab/Cargo.toml --test schema_validate replica
+        run: cargo test --manifest-path crates/crab-cli/Cargo.toml --test schema_validate replica
 
       - name: Validate retained evidence recorder contracts
         run: |
-          cargo test --manifest-path crab/Cargo.toml --test replica_live_control_plane evidence_recorder
-          cargo test --manifest-path crab/Cargo.toml --test replica_binary_hydrate_live evidence_recorder
-          cargo test --manifest-path crab/Cargo.toml --test replica_live_cross_region evidence_recorder
+          cargo test --manifest-path crates/crab-cli/Cargo.toml --test replica_live_control_plane evidence_recorder
+          cargo test --manifest-path crates/crab-cli/Cargo.toml --test replica_binary_hydrate_live evidence_recorder
+          cargo test --manifest-path crates/crab-cli/Cargo.toml --test replica_live_cross_region evidence_recorder

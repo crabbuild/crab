@@ -94,11 +94,11 @@ jobs:
           }
 
           assert_classification 'crab/docs/design/layout.md' 'false false false true'
-          assert_classification 'crab/src/main.rs' 'true false false false'
+          assert_classification 'crates/crab-cli/src/main.rs' 'true false false false'
           assert_classification 'packages/web/content/docs/index.mdx' 'false false true false'
           assert_classification 'packages/web/app/page.tsx' 'false true false false'
           assert_classification 'packages/ui/src/App.tsx' 'true false false false'
-          assert_classification $'crab/docs/design/layout.md\ncrab/src/main.rs' 'true false false true'
+          assert_classification $'crab/docs/design/layout.md\ncrates/crab-cli/src/main.rs' 'true false false true'
           assert_classification $'packages/web/content/docs/index.mdx\npackages/web/app/page.tsx' 'false true true false'
           assert_classification 'README.md' 'true false false false'
 
@@ -188,7 +188,7 @@ jobs:
 
       - name: Run Clippy
         run: >-
-          cargo clippy --package crab --no-deps --locked --
+          cargo clippy --package crab-cli --no-deps --locked --
           -A clippy::style
           -A clippy::complexity
           -A clippy::perf
@@ -214,7 +214,7 @@ jobs:
         run: |
           # Desktop worktree integration tests invoke the real CLI. Cargo's
           # binary test harness is not the executable required by that contract.
-          cargo build -p crab --locked
+          cargo build -p crab-cli --locked
           /usr/bin/time -v cargo test --workspace --exclude crab-vfs --locked --no-fail-fast -- --test-threads=2
 
       - name: Check managed OpenAPI contract

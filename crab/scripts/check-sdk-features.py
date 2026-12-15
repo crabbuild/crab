@@ -26,7 +26,7 @@ HYDRATION = { "crab-lfs", "crab-cache", "crab-cache-store", "xet-data", "xet-cli
 
 
 def violations(profile, features, packages):
-    forbidden = {name for name in packages if name in {"crab", "crab-vfs"}
+    forbidden = {name for name in packages if name in {"crab-cli", "crab-vfs"}
                  or name.startswith("crab-") and name.endswith("-server")}
     required = {"crab-sdk"}
     if "results" in features:

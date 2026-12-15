@@ -6,7 +6,7 @@ Crab uses a four-layer configuration system that merges settings from
 multiple sources with clear precedence rules. Configuration is stored in TOML
 format and resolved at process start.
 
-Source: `crab/src/core/config.rs`
+Source: `crates/crab-cli/src/core/config.rs`
 
 ## Four-Layer Precedence
 
@@ -232,7 +232,7 @@ crab config set checkout.lazy true  # Write a value
 
 For array keys (`include`, `exclude`), `set` appends rather than replaces.
 
-Source: `crab/src/cmd/config.rs`
+Source: `crates/crab-cli/src/cmd/config.rs`
 
 ## Environment Variables
 

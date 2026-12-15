@@ -189,7 +189,7 @@ mkdir -p "$CRAB_CACHE_DIR"
 trap cleanup_mounts EXIT
 
 cd "$CRAB_DIR"
-cargo build -p crab --bin crab --no-default-features --features nfs,gix-all \
+cargo build -p crab-cli --bin crab --no-default-features --features nfs,gix-all \
     >"$LOG_DIR/cargo-build-nfs.log" 2>&1
 cp "$CRAB_EXE" "$HELPER_EXE"
 

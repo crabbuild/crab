@@ -2,8 +2,7 @@
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-crab_dir="$(cd "$script_dir/../.." && pwd)"
-repo_root="$(cd "$crab_dir/.." && pwd)"
+repo_root="$(cd "$script_dir/../../.." && pwd)"
 
 self_test() {
   local tmpdir
@@ -168,7 +167,7 @@ fi
 
 ref="${NFS_RELEASE_EVIDENCE_REF:-}"
 if [ -z "$ref" ]; then
-  version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$crab_dir/Cargo.toml" | head -1)"
+  version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$repo_root/crates/crab-cli/Cargo.toml" | head -1)"
   tag="v${version}"
   if [ -n "$version" ] && git -C "$repo_root" rev-parse --verify --quiet "$tag^{commit}" >/dev/null; then
     ref="$tag"

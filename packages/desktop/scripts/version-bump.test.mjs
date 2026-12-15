@@ -8,7 +8,7 @@ import { test } from 'node:test';
 
 const bumpScript = fileURLToPath(new URL('../../../crab/scripts/release/bump-version.sh', import.meta.url));
 const manifests = [
-  ['crab', 'crab'],
+  ['crates/crab-cli', 'crab-cli'],
   ['crates/crab-auth-server', 'crab-auth-server'],
   ['crates/crab-cache-server', 'crab-cache-server'],
   ['packages/desktop/agent', 'crab-desktop-agent'],
@@ -19,8 +19,9 @@ function fixture(t) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(path.join(root, 'crab/scripts/release'), { recursive: true });
   copyFileSync(bumpScript, path.join(root, 'crab/scripts/release/bump-version.sh'));
-  writeFileSync(path.join(root, 'Cargo.toml'), `[workspace]\nresolver = "3"\nmembers = ${JSON.stringify(manifests.map(([dir]) => dir))}\n\n[workspace.dependencies]\ncrab-auth-server = { version = "=2.0.0", path = "crates/crab-auth-server" }\ncrab-cache-server = { version = "=2.0.0", path = "crates/crab-cache-server" }\n`);
-  for (const [dir, name] of manifests) {
+  const members = [...manifests, ['crates/crab-server', 'crab-server']];
+  writeFileSync(path.join(root, 'Cargo.toml'), `[workspace]\nresolver = "3"\nmembers = ${JSON.stringify(members.map(([dir]) => dir))}\n\n[workspace.dependencies]\ncrab-auth-server = { version = "=2.0.0", path = "crates/crab-auth-server" }\ncrab-cache-server = { version = "=2.0.0", path = "crates/crab-cache-server" }\n`);
+  for (const [dir, name] of members) {
     mkdirSync(path.join(root, dir, 'src'), { recursive: true });
     writeFileSync(path.join(root, dir, 'Cargo.toml'), `[package]\nname = "${name}"\nversion = "2.0.0"\nedition = "2024"\n`);
     writeFileSync(path.join(root, dir, 'src/lib.rs'), '');
@@ -46,7 +47,7 @@ test('keeps Rust and npm versions aligned for an alpha release', { skip: process
   for (const [, name] of manifests) assert.ok(readFileSync(path.join(root, 'Cargo.lock'), 'utf8').includes(`name = "${name}"\nversion = "${version}"`));
 });
 
-test('bumps desktop and core manifests and both lockfiles together', { skip: process.platform === 'win32' }, (t) => {
+test('bumps CLI and desktop versions without bumping the HTTP server', { skip: process.platform === 'win32' }, (t) => {
   const { root, files, bump } = fixture(t);
   const result = bump();
   assert.equal(result.status, 0, result.stderr);
@@ -57,6 +58,7 @@ test('bumps desktop and core manifests and both lockfiles together', { skip: pro
   const lock = JSON.parse(readFileSync(path.join(root, 'packages/desktop/package-lock.json')));
   assert.deepEqual([desktop.version, lock.version, lock.packages[''].version], ['2.0.1', '2.0.1', '2.0.1']);
   const cargoLock = readFileSync(path.join(root, 'Cargo.lock'), 'utf8');
+  assert.ok(cargoLock.includes('name = "crab-server"\nversion = "2.0.0"'));
   for (const [, name] of manifests) assert.match(cargoLock, new RegExp(`name = "${name}"\\nversion = "2\\.0\\.1"`));
 });
 

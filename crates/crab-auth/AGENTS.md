@@ -25,7 +25,7 @@ Store consumers compose those results in `crates/crab-auth-store/src/lib.rs`.
 | Task | Start here | Also inspect |
 | --- | --- | --- |
 | Credential response | `crates/crab-auth/src/credential_response.rs` | `crates/crab-auth-store/src/lib.rs` |
-| Token persistence | `crates/crab-auth/src/token_cache.rs` | `crab/src/cmd/login.rs` |
+| Token persistence | `crates/crab-auth/src/token_cache.rs` | `crates/crab-cli/src/cmd/login.rs` |
 | Managed API contract | `crates/crab-auth/src/managed` | `crates/crab-auth-store/src/managed_repository/mod.rs` |
 
 ## Invariants

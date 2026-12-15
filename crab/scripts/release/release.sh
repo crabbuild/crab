@@ -145,7 +145,7 @@ if [[ "$LIST_TARGETS" == true ]]; then
     exit 0
 fi
 
-VERSION="$(grep -m1 '^version' "$CRAB_DIR/Cargo.toml" | sed 's/.*"\(.*\)"/\1/')"
+VERSION="$(grep -m1 '^version' "$WORKSPACE_DIR/crates/crab-cli/Cargo.toml" | sed 's/.*"\(.*\)"/\1/')"
 TAG="v${VERSION}"
 GIT_SHA="$(git -C "$WORKSPACE_DIR" rev-parse --short HEAD 2>/dev/null || true)"
 export CRAB_BUILD_VERSION="$VERSION"
@@ -371,13 +371,13 @@ build_darwin() {
         PKG_CONFIG_ALLOW_CROSS=1 \
             PKG_CONFIG_PATH="$(darwin_pkg_config_path)" \
             "$CARGO" build --release --locked --target "$triple" \
-            --manifest-path "$CRAB_DIR/Cargo.toml" \
-            -p crab --bin crab \
+            --manifest-path "$WORKSPACE_DIR/crates/crab-cli/Cargo.toml" \
+            -p crab-cli --bin crab \
             --no-default-features --features "$CRAB_CLI_FEATURES_WITH_FUSE"
     else
         "$CARGO" build --release --locked --target "$triple" \
-            --manifest-path "$CRAB_DIR/Cargo.toml" \
-            -p crab --bin crab \
+            --manifest-path "$WORKSPACE_DIR/crates/crab-cli/Cargo.toml" \
+            -p crab-cli --bin crab \
             --no-default-features --features "$CRAB_CLI_FEATURES_WITH_FUSE"
     fi
 
@@ -388,8 +388,8 @@ build_darwin() {
     cp "$bin_path" "$fuse_path"
 
     "$CARGO" build --release --locked --target "$triple" \
-        --manifest-path "$CRAB_DIR/Cargo.toml" \
-        -p crab --bin crab \
+        --manifest-path "$WORKSPACE_DIR/crates/crab-cli/Cargo.toml" \
+        -p crab-cli --bin crab \
         --no-default-features --features "$CRAB_CLI_FEATURES_NO_FUSE"
 
     [[ -f "$bin_path" ]] || die "Binary not found: $bin_path"
@@ -462,9 +462,9 @@ build_linux() {
                 apt-get update
                 apt-get install -y pkg-config libssl-dev cmake libfuse3-dev
             fi
-            cargo build --release --locked "${cargo_target_args[@]}" --manifest-path crab/Cargo.toml -p crab --bin crab --no-default-features --features "$CRAB_CLI_FEATURES_WITH_FUSE"
+            cargo build --release --locked "${cargo_target_args[@]}" --manifest-path crates/crab-cli/Cargo.toml -p crab-cli --bin crab --no-default-features --features "$CRAB_CLI_FEATURES_WITH_FUSE"
             cp "$binary_dir/crab" /dist/crab-fuse-mount
-            cargo build --release --locked "${cargo_target_args[@]}" --manifest-path crab/Cargo.toml -p crab --bin crab --no-default-features --features "$CRAB_CLI_FEATURES_NO_FUSE"
+            cargo build --release --locked "${cargo_target_args[@]}" --manifest-path crates/crab-cli/Cargo.toml -p crab-cli --bin crab --no-default-features --features "$CRAB_CLI_FEATURES_NO_FUSE"
             cp "$binary_dir/crab" /dist/crab
         '
 
@@ -489,13 +489,13 @@ build_windows() {
     fi
 
     PATH="$xwin_env_path" "$CARGO" xwin build --release --locked --target "$triple" \
-        --manifest-path "$CRAB_DIR/Cargo.toml" \
-        -p crab --bin crab \
+        --manifest-path "$WORKSPACE_DIR/crates/crab-cli/Cargo.toml" \
+        -p crab-cli --bin crab \
         --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch
 
     PATH="$xwin_env_path" "$CARGO" xwin build --release --locked --target "$triple" \
-        --manifest-path "$CRAB_DIR/Cargo.toml" \
-        -p crab --bin crab-nfs-mount \
+        --manifest-path "$WORKSPACE_DIR/crates/crab-cli/Cargo.toml" \
+        -p crab-cli --bin crab-nfs-mount \
         --no-default-features
 
     if [[ -n "$wrapper_dir" ]]; then

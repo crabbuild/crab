@@ -90,7 +90,7 @@ def test_terraform_lambda_package_installs_dependencies_before_zip():
     assert "source_hash  = local.lambda_source_hash" in main_tf
     assert "fileset(\"${local.crab_root}/src\", \"**/*.rs\")" in main_tf
     assert "Cargo.lock" in main_tf
-    assert "crab/Cargo.toml" in main_tf
+    assert "crates/crab-cli/Cargo.toml" in main_tf
     assert "./scripts/build-receive-helper.sh ${local.receive_helper_build_arg}" in main_tf
     assert "requirements-lambda.txt" in main_tf
     assert "--platform '${local.lambda_pip_platform}'" in main_tf

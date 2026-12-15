@@ -18,16 +18,16 @@ on:
       - "crates/crab-read/src/upload_pack.rs"
       - "crates/crab-metadata/src/git_object_locator/**"
       - "crates/crab-metadata/src/split_commit_graph/mod.rs"
-      - "crab/src/cmd/metadb.rs"
+      - "crates/crab-cli/src/cmd/metadb.rs"
       - "crates/crab-remote-git/**"
       - "crates/crab-server/**"
       - "crab/docs/architecture/git-integration.md"
       - "crab/docs/architecture/git-protocol-v2.md"
       - "crab/docs/guides/metadb.md"
-      - "crab/src/git/push.rs"
-      - "crab/src/git/fetch.rs"
-      - "crab/src/git/remote_helper.rs"
-      - "crab/src/git/upload_pack_wire.rs"
+      - "crates/crab-cli/src/git/push.rs"
+      - "crates/crab-cli/src/git/fetch.rs"
+      - "crates/crab-cli/src/git/remote_helper.rs"
+      - "crates/crab-cli/src/git/upload_pack_wire.rs"
       - "crab/docs/architecture/caching-architecture.md"
       - "crates/crab-cache/**"
       - "crates/crab-cache-store/**"
@@ -55,16 +55,16 @@ on:
       - "crates/crab-read/src/upload_pack.rs"
       - "crates/crab-metadata/src/git_object_locator/**"
       - "crates/crab-metadata/src/split_commit_graph/mod.rs"
-      - "crab/src/cmd/metadb.rs"
+      - "crates/crab-cli/src/cmd/metadb.rs"
       - "crates/crab-remote-git/**"
       - "crates/crab-server/**"
       - "crab/docs/architecture/git-integration.md"
       - "crab/docs/architecture/git-protocol-v2.md"
       - "crab/docs/guides/metadb.md"
-      - "crab/src/git/push.rs"
-      - "crab/src/git/fetch.rs"
-      - "crab/src/git/remote_helper.rs"
-      - "crab/src/git/upload_pack_wire.rs"
+      - "crates/crab-cli/src/git/push.rs"
+      - "crates/crab-cli/src/git/fetch.rs"
+      - "crates/crab-cli/src/git/remote_helper.rs"
+      - "crates/crab-cli/src/git/upload_pack_wire.rs"
       - "crab/docs/architecture/caching-architecture.md"
       - "crates/crab-cache/**"
       - "crates/crab-cache-store/**"
@@ -150,7 +150,7 @@ jobs:
         run: |
           set -euo pipefail
           GIT_SHA="$(git rev-parse HEAD)" \
-            cargo build -p crab --release --locked --features gix-transport
+            cargo build -p crab-cli --release --locked --features gix-transport
           cargo build -p crab-cache-server --bin crab-cache-server --release --locked
           # A Cargo that ignores CARGO_TARGET_DIR still reports where it put the binaries.
           release_dir="$(cargo metadata --format-version 1 --no-deps \

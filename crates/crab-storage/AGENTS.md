@@ -48,7 +48,7 @@ dependency source before asserting provider behavior.
 - Preserve throttling's optional provider source through product conversions;
   local admission errors use no source. Retry classification uses the hint,
   while read diagnostics retain the original chain rather than cloning errors.
-  Sources: `crates/crab-storage/src/error_map.rs`, `crab/src/core/error/mod.rs`.
+  Sources: `crates/crab-storage/src/error_map.rs`, `crates/crab-cli/src/core/error/mod.rs`.
 - Keep CAS conditional create/update and conflict handling distinct from transport retry. The mutation callback may be evaluated more than once.
   Source: `crates/crab-storage/src/cas.rs`.
 - S3 large create-only writes complete multipart with `If-None-Match: *`.
@@ -80,7 +80,7 @@ dependency source before asserting provider behavior.
   prove both edge reads against a bounded, verified native object before
   checking mutable-root denial with the same viewer. Only the diagnostic
   path sends a mutable GET to the edge and it inspects status.
-  Sources: `crates/crab-storage/src/store/cdn_read.rs`, `crab/src/cmd/doctor/cdn.rs`.
+  Sources: `crates/crab-storage/src/store/cdn_read.rs`, `crates/crab-cli/src/cmd/doctor/cdn.rs`.
 
 - HTTPS public CDN routes pin the operator-approved publication receipt before
   use. Check the selected physical origin, viewer and repository binding, then

@@ -172,7 +172,7 @@ diff checks pass. Evidence: `e60-scoped-final.json`, `e60-native-ssh.json`,
 - [Git worktree restoration and safeguards](https://git-scm.com/docs/git-worktree#_options):
   saved-branch recovery supplies the existing branch without `-b`, `-B`, or
   force. It removes only a matching absent checkout's registration through the
-  Crab CLI; `crab/src/cmd/worktree.rs` delegates removal to Git and scopes Crab
+  Crab CLI; `crates/crab-cli/src/cmd/worktree.rs` delegates removal to Git and scopes Crab
   state cleanup to that worktree. Real Git tests preserve locked, live, and
   unrelated stale registrations.
 

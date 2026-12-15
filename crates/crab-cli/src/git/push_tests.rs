@@ -1112,7 +1112,7 @@ fn is_missing_object_error_rejects_unrelated_stderr() {
 // supplies the bool. There is no in-tree function named
 // `is_fast_forward` that does the ancestor comparison itself;
 // `rg -n 'fn is_fast_forward|merge-base.*is-ancestor'
-//   crab/src` returns no matches.
+//   crates/crab-cli/src` returns no matches.
 //
 // The two tests below mirror the spec-mandated
 // `fast_forward_detects_strict_ancestor` /

@@ -1,9 +1,13 @@
-# System Overview
+# Crab CLI system overview
 
-## What Crab Is
+For managed repositories and team collaboration, start with the
+[Crab Server architecture](../../../crates/crab-server/docs/architecture.md).
+This page describes the independent direct-storage path.
 
-Crab is a single Rust binary that acts as both a Git remote helper and a Git
-filter driver. It enables standard Git commands to work with repositories stored
+## Direct storage
+
+The `crab` binary acts as both a Git remote helper and a Git filter driver.
+It enables standard Git commands to work with repositories stored
 entirely in cloud object storage (S3, GCS, Azure) with no servers, databases, or
 LFS endpoints. Large files are content-defined chunked, deduplicated, and stored
 as compressed xorbs in the object store, while Git sees only lightweight pointer
@@ -58,11 +62,11 @@ GCS, and Azure are unqualified.
 
 ## Module Map
 
-The `crab/src/` directory is organized into eleven top-level modules, each
+The `crates/crab-cli/src/` directory is organized into eleven top-level modules, each
 with a clear responsibility boundary:
 
 ```
-crab/src/
+crates/crab-cli/src/
 ├── main.rs              Binary entry point: CLI dispatch + remote helper detection
 ├── lib.rs               Crate root: re-exports all modules
 │

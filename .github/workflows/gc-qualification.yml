@@ -3,8 +3,8 @@ name: GC qualification
 on:
   pull_request:
     paths:
-      - "crab/src/cmd/gc/**"
-      - "crab/src/maintenance.rs"
+      - "crates/crab-cli/src/cmd/gc/**"
+      - "crates/crab-cli/src/maintenance.rs"
       - "crates/crab-coordination/**"
       - "crates/crab-metadata/src/ref_registry.rs"
       - "crab/scripts/e2e/gc_qualification.py"
@@ -55,7 +55,7 @@ jobs:
       - name: Build crash-qualified Crab
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/crab-gc-qualification-target
-        run: cargo build -p crab --features crash-injection --release --locked
+        run: cargo build -p crab-cli --features crash-injection --release --locked
 
       - name: Start isolated RustFS
         run: |

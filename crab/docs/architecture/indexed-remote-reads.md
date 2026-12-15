@@ -1966,7 +1966,7 @@ retained separately. Git 2.50.1's [add implementation](https://github.com/git/gi
 holds that lock during cleaning, then installs the index after conversion.
 Filter success therefore cannot attest to index publication.
 
-Publication recovery now belongs to `crab/src/git/index.rs`, shared by native
+Publication recovery now belongs to `crates/crab-cli/src/git/index.rs`, shared by native
 add and push. It uses gix-lock 23.0.1's non-writing Marker to acquire the exact
 index lock, reads the index and fresh intent list under that lock, and keeps the
 marker until staging publication/rollback finishes. Lock acquisition fails
@@ -2036,7 +2036,7 @@ with one existing manual RSS test ignored. Packet/push/publication and lint
 receipts remain pending; these local cases do not establish the 10-GiB gate.
 
 CI on `ffcc26edd0d` fails the existing pack-layout architecture assertion in
-`crab/src/read/mod.rs`, requiring the retired direct installer symbol. The failing
+`crates/crab-cli/src/read/mod.rs`, requiring the retired direct installer symbol. The failing
 job is `116161095860` in run `38654549030`. The previously proposed gate update
 remains pending approval; no baseline or gate inventory has been changed.
 
@@ -2102,7 +2102,7 @@ and empty enumeration after the final snapshot release.
 The separate #566 release-artifact 10-GiB qualification completed native add and
 initial push, then Git-clean add and commit. Its next push failed with
 `CRAB-E0080`: the pointer file had no staged chunk recipe in publication assembly
-(`crab/src/git/xet_publication.rs`). The failed fixture retains both delegated
+(`crates/crab-cli/src/git/xet_publication.rs`). The failed fixture retains both delegated
 leases. This maintenance/occurrence slice does not resolve that push blocker;
 full alternating-path and cold-reconstruction qualification remains incomplete.
 
@@ -2120,7 +2120,7 @@ assertion `unaccepted or inconsistent recipe became publishable` in
 `capsule-handoff-negative-r1.log`; its source patch is captured separately.
 
 The follow-up moves the existing published/delegated merge rule into
-`crab/src/git/push_staging.rs`, shared by pipeline admission and capsule assembly.
+`crates/crab-cli/src/git/push_staging.rs`, shared by pipeline admission and capsule assembly.
 Capsule assembly requires a selected verified recipe with the pointer's exact
 size, reads its ordered pages, and batches prepared authority by recipe identity.
 It reads remote authority from that same recipe. Physical xorbs still undergo
@@ -2133,7 +2133,7 @@ existing protected-publication, catalog-integrity, deduplication and concurrency
 cases. Real 10-GiB retry and cold historical reconstruction remain pending.
 The historical catalog scan in `prepare_delta` remains stage 6 work.
 
-The caller audit confirms `crab/src/cmd/push.rs` and the remote helper both use
+The caller audit confirms `crates/crab-cli/src/cmd/push.rs` and the remote helper both use
 `capsule_push::run`. Neither those success paths nor capsule publication currently
 captures or retires staging push snapshots. The legacy pipeline's snapshot tests
 therefore do not qualify capsule lifecycle. A separate follow-up must bind exact

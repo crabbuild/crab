@@ -19,7 +19,7 @@ class BinaryVersionCheck:
 
 
 CHECKS = (
-    BinaryVersionCheck("Crab CLI", "crab", "crab"),
+    BinaryVersionCheck("Crab CLI", "crab-cli", "crab"),
     BinaryVersionCheck("Crab Auth receive helper", "crab-auth-server", "crab-auth-receive"),
     BinaryVersionCheck("Crab Auth view helper", "crab-auth-server", "crab-auth-view"),
     BinaryVersionCheck("Crab cache server", "crab-cache-server", "crab-cache-server"),
@@ -47,9 +47,9 @@ def product_version(root: Path, cargo: str) -> str:
         raise RuntimeError(result.stderr or result.stdout)
     metadata = json.loads(result.stdout)
     for package in metadata["packages"]:
-        if package["name"] == "crab":
+        if package["name"] == "crab-cli":
             return package["version"]
-    raise RuntimeError("cargo metadata did not include crab package")
+    raise RuntimeError("cargo metadata did not include crab-cli package")
 
 
 def check_binary(root: Path, cargo: str, version: str, check: BinaryVersionCheck) -> bool:

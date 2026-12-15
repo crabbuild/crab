@@ -7,23 +7,23 @@ on:
       - ".github/workflows/sdk.yml"
       - "Cargo.lock"
       - "Cargo.toml"
-      - "crab/Cargo.toml"
+      - "crates/crab-cli/Cargo.toml"
       - "crab/scripts/*sdk*"
       - "crab/scripts/tests/test_*sdk*"
       - "crab/docs/architecture/crab-sdk*"
       - "crab/docs/architecture/sdk-*"
-      - "crab/src/cmd/gc/**"
-      - "crab/src/cmd/mirror/**"
-      - "crab/src/cmd/push.rs"
-      - "crab/src/git/push.rs"
-      - "crab/src/git/capsule_push/mod.rs"
-      - "crab/src/git/capsule_push/tests/mod.rs"
-      - "crab/src/git/capsule_push/tests/policy/mod.rs"
-      - "crab/src/cmd/push_followtag_tests.rs"
-      - "crab/src/git/filter_process.rs"
-      - "crab/src/git/prefetch.rs"
-      - "crab/src/cmd/hydrate/mod.rs"
-      - "crab/src/lfs/**"
+      - "crates/crab-cli/src/cmd/gc/**"
+      - "crates/crab-cli/src/cmd/mirror/**"
+      - "crates/crab-cli/src/cmd/push.rs"
+      - "crates/crab-cli/src/git/push.rs"
+      - "crates/crab-cli/src/git/capsule_push/mod.rs"
+      - "crates/crab-cli/src/git/capsule_push/tests/mod.rs"
+      - "crates/crab-cli/src/git/capsule_push/tests/policy/mod.rs"
+      - "crates/crab-cli/src/cmd/push_followtag_tests.rs"
+      - "crates/crab-cli/src/git/filter_process.rs"
+      - "crates/crab-cli/src/git/prefetch.rs"
+      - "crates/crab-cli/src/cmd/hydrate/mod.rs"
+      - "crates/crab-cli/src/lfs/**"
       - "crates/crab-*/**"
       - "packages/web/content/docs/sdk/**"
   pull_request:
@@ -32,23 +32,23 @@ on:
       - ".github/workflows/sdk.yml"
       - "Cargo.lock"
       - "Cargo.toml"
-      - "crab/Cargo.toml"
+      - "crates/crab-cli/Cargo.toml"
       - "crab/scripts/*sdk*"
       - "crab/scripts/tests/test_*sdk*"
       - "crab/docs/architecture/crab-sdk*"
       - "crab/docs/architecture/sdk-*"
-      - "crab/src/cmd/gc/**"
-      - "crab/src/cmd/mirror/**"
-      - "crab/src/cmd/push.rs"
-      - "crab/src/git/push.rs"
-      - "crab/src/git/capsule_push/mod.rs"
-      - "crab/src/git/capsule_push/tests/mod.rs"
-      - "crab/src/git/capsule_push/tests/policy/mod.rs"
-      - "crab/src/cmd/push_followtag_tests.rs"
-      - "crab/src/git/filter_process.rs"
-      - "crab/src/git/prefetch.rs"
-      - "crab/src/cmd/hydrate/mod.rs"
-      - "crab/src/lfs/**"
+      - "crates/crab-cli/src/cmd/gc/**"
+      - "crates/crab-cli/src/cmd/mirror/**"
+      - "crates/crab-cli/src/cmd/push.rs"
+      - "crates/crab-cli/src/git/push.rs"
+      - "crates/crab-cli/src/git/capsule_push/mod.rs"
+      - "crates/crab-cli/src/git/capsule_push/tests/mod.rs"
+      - "crates/crab-cli/src/git/capsule_push/tests/policy/mod.rs"
+      - "crates/crab-cli/src/cmd/push_followtag_tests.rs"
+      - "crates/crab-cli/src/git/filter_process.rs"
+      - "crates/crab-cli/src/git/prefetch.rs"
+      - "crates/crab-cli/src/cmd/hydrate/mod.rs"
+      - "crates/crab-cli/src/lfs/**"
       - "crates/crab-*/**"
       - "packages/web/content/docs/sdk/**"
   schedule:
@@ -239,20 +239,20 @@ jobs:
           git::receive::tests::faults::
       - name: Qualify CLI publication callers
         run: |
-          cargo "+${SDK_MSRV}" test -p crab --locked --lib --no-default-features --features gix-transport cmd::fsck_store::tests::
-          cargo "+${SDK_MSRV}" test -p crab --locked --lib --no-default-features --features gix-transport git::clean::tests::
-          cargo "+${SDK_MSRV}" test -p crab --locked --lib --no-default-features --features gix-transport hydrate::batch::tests::
-          cargo "+${SDK_MSRV}" test -p crab --locked --lib --no-default-features --features gix-transport cmd::hydrate::tests::
-          cargo "+${SDK_MSRV}" test -p crab --locked --lib --no-default-features --features gix-transport git::filter_process::tests::
-          cargo "+${SDK_MSRV}" test -p crab --locked --lib --no-default-features --features gix-transport git::prefetch::tests::
-          cargo "+${SDK_MSRV}" test -p crab --locked --lib --no-default-features --features gix-transport lfs::config::tests::
-          cargo "+${SDK_MSRV}" test -p crab --locked --lib --no-default-features --features gix-transport git::capsule_push::tests::policy::unresolved_plan_blocks_replay_before_ref_admission -- --exact
-          cargo "+${SDK_MSRV}" test -p crab --locked --lib --no-default-features --features gix-transport git::capsule_push::tests::capsule_push_retires_staging_only_after_confirmed_ref_publication -- --exact
+          cargo "+${SDK_MSRV}" test -p crab-cli --locked --lib --no-default-features --features gix-transport cmd::fsck_store::tests::
+          cargo "+${SDK_MSRV}" test -p crab-cli --locked --lib --no-default-features --features gix-transport git::clean::tests::
+          cargo "+${SDK_MSRV}" test -p crab-cli --locked --lib --no-default-features --features gix-transport hydrate::batch::tests::
+          cargo "+${SDK_MSRV}" test -p crab-cli --locked --lib --no-default-features --features gix-transport cmd::hydrate::tests::
+          cargo "+${SDK_MSRV}" test -p crab-cli --locked --lib --no-default-features --features gix-transport git::filter_process::tests::
+          cargo "+${SDK_MSRV}" test -p crab-cli --locked --lib --no-default-features --features gix-transport git::prefetch::tests::
+          cargo "+${SDK_MSRV}" test -p crab-cli --locked --lib --no-default-features --features gix-transport lfs::config::tests::
+          cargo "+${SDK_MSRV}" test -p crab-cli --locked --lib --no-default-features --features gix-transport git::capsule_push::tests::policy::unresolved_plan_blocks_replay_before_ref_admission -- --exact
+          cargo "+${SDK_MSRV}" test -p crab-cli --locked --lib --no-default-features --features gix-transport git::capsule_push::tests::capsule_push_retires_staging_only_after_confirmed_ref_publication -- --exact
           cargo "+${SDK_MSRV}" test -p crab-write --locked --lib capsule_protocol::tests::aborting_a_prepared_attempt_prevents_late_multi_ref_commit -- --exact
           cargo "+${SDK_MSRV}" test -p crab-write --locked --lib capsule_protocol::tests::planned_single_ref_uses_transaction_marker_and_repairs_its_receipt -- --exact
-          cargo "+${SDK_MSRV}" test -p crab --locked --lib --no-default-features --features gix-transport cmd::push::tests::uncertain_commit_does_not_enter_automatic_transient_retry -- --exact
-          cargo "+${SDK_MSRV}" test -p crab --locked --lib --no-default-features --features gix-transport cmd::mirror::reconcile::tests::lost_success_response_recovers_the_plan_receipt_without_another_push -- --exact
-          cargo "+${SDK_MSRV}" test -p crab --locked --lib --no-default-features --features gix-transport cmd::gc::tests::repo_gc_retains_plan_recovery_after_compaction_and_restart -- --exact
+          cargo "+${SDK_MSRV}" test -p crab-cli --locked --lib --no-default-features --features gix-transport cmd::push::tests::uncertain_commit_does_not_enter_automatic_transient_retry -- --exact
+          cargo "+${SDK_MSRV}" test -p crab-cli --locked --lib --no-default-features --features gix-transport cmd::mirror::reconcile::tests::lost_success_response_recovers_the_plan_receipt_without_another_push -- --exact
+          cargo "+${SDK_MSRV}" test -p crab-cli --locked --lib --no-default-features --features gix-transport cmd::gc::tests::repo_gc_retains_plan_recovery_after_compaction_and_restart -- --exact
       - name: Retain metadata recovery evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -300,7 +300,7 @@ jobs:
           key: sdk-${{ matrix.os }}
       - name: Build compatible Crab for native platform workflows
         if: runner.os != 'Linux'
-        run: cargo +${{ env.SDK_MSRV }} build -p crab --locked --no-default-features
+        run: cargo +${{ env.SDK_MSRV }} build -p crab-cli --locked --no-default-features
       - name: Select compatible Crab for Windows local workflows
         if: runner.os == 'Windows'
         shell: pwsh
@@ -398,7 +398,7 @@ jobs:
         run: |
           cargo "+${SDK_MSRV}" build -p crab-sdk --locked --examples \
             --no-default-features --features remote,files
-          cargo "+${SDK_MSRV}" build -p crab --locked --no-default-features \
+          cargo "+${SDK_MSRV}" build -p crab-cli --locked --no-default-features \
             --features simd-accel,tier,watch
           cargo "+${SDK_MSRV}" test -p crab-sdk --locked --no-default-features \
             --features local --test local_round_trip --test http_git --no-run --message-format=json \
@@ -772,7 +772,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build compatible Crab
         run: |
-          cargo "+${SDK_MSRV}" build -p crab --locked --no-default-features \
+          cargo "+${SDK_MSRV}" build -p crab-cli --locked --no-default-features \
             --features simd-accel,tier,watch
           {
             echo "CRAB_SDK_TEST_CRAB_BIN=$CARGO_TARGET_DIR/debug/crab"
@@ -1001,7 +1001,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/sdk-managed-evidence"
       - name: Build compatible Crab
         run: >-
-          cargo "+${SDK_MSRV}" build -p crab --locked --no-default-features
+          cargo "+${SDK_MSRV}" build -p crab-cli --locked --no-default-features
           --features simd-accel,tier,watch
       - name: Qualify managed lifecycle and faults
         shell: bash

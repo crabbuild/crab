@@ -119,7 +119,7 @@ git config --global user.name 'Crab Daemon NFS Smoke'
 if [ "${CRAB_DAEMON_NFS_SMOKE_SKIP_BUILD:-0}" != 1 ]; then
     (
         cd "$CRAB_DIR"
-        cargo build -p crab --bin crab
+        cargo build -p crab-cli --bin crab
     ) >"$LOG_DIR/cargo-build.log" 2>&1
 fi
 [ -x "$CRAB_EXE" ] || die "crab binary is not executable: $CRAB_EXE"

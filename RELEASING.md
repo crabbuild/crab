@@ -1,13 +1,22 @@
 # Releasing Crab
 
-Crab releases are built and published by `.github/workflows/release.yml`. The
-workflow is the only release publisher. A stable annotated tag reachable from
-`main` starts the pipeline; local release tooling only builds artifacts.
+The CLI and repository HTTP server have separate release workflows.
 
-## Release contract
+- `.github/workflows/release.yml` publishes CLI archives from `v*` tags.
+  The `crab-cli` package builds `crab`, which also runs as `git-remote-crab`.
+  The archives include mount helpers. They do not include the HTTP server.
+- `.github/workflows/http-server-release.yml` handles `crab-server-v*` tags.
+  Server image publication is disabled pending [native Cellar qualification](crates/crab-server/CELLAR.md).
+  A CLI release does not require a server tag or a server version bump.
 
-- Stable tags use `vMAJOR.MINOR.PATCH` and are annotated.
-- The CLI, auth-server, and cache-server manifests, their `Cargo.lock` entries,
+The steps below apply to the CLI. Local release tooling only builds artifacts.
+
+## CLI release contract
+
+- Use an annotated tag reachable from `main`. Stable tags use `vMAJOR.MINOR.PATCH`.
+  Prereleases add a suffix such as `-alpha.1`, `-beta.1`, or `-rc.1`.
+- The `crab-cli`, auth-server, cache-server, and desktop agent manifests,
+  their `Cargo.lock` entries, the desktop npm package and lockfile,
   the tag, and the dated `CHANGELOG.md` section carry the same version.
 - The release workflow builds six native archives: ARM64 and x86_64 for macOS,
   Linux, and Windows. It executes the packaged CLI, validates archive layouts,

@@ -7,7 +7,7 @@ The coordination module implements distributed locking, compare-and-swap (CAS)
 loops, heartbeat renewal, and pipelined commit — all using only S3 conditional
 write primitives.
 
-Source: `crab/src/coordination/`
+Source: `crates/crab-cli/src/coordination/`
 
 ## Design Principle: Immutable Data, Mutable Pointers
 
@@ -100,7 +100,7 @@ The heartbeat interval is computed as a fraction of the lock TTL:
 - Maximum: TTL / 3
 - If TTL is too short for meaningful heartbeat → no heartbeat (rely on TTL)
 
-Source: `crab/src/coordination/heartbeat.rs`
+Source: `crates/crab-cli/src/coordination/heartbeat.rs`
 
 ## CAS (Compare-and-Swap) Loop
 
@@ -131,7 +131,7 @@ After MAX_ATTEMPTS → return CasConflict error
 | Max delay | 500ms | Backoff cap |
 | Jitter | Random | Prevents thundering herd |
 
-Source: `crab/src/coordination/cas.rs`
+Source: `crates/crab-cli/src/coordination/cas.rs`
 
 ## Pipelined Commit
 
@@ -160,7 +160,7 @@ are serialized per ref via the push lock.
 | Crash after manifest update, before ref update | Orphaned manifest entries (harmless, cleaned by GC) |
 | Crash after ref update | Success (data is durable) |
 
-Source: `crab/src/coordination/pipelined_commit.rs`
+Source: `crates/crab-cli/src/coordination/pipelined_commit.rs`
 
 ## Concurrency Scenarios
 

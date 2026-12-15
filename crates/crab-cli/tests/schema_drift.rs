@@ -1,11 +1,11 @@
-//! CI drift test: asserts that committed JSON schemas in `crab/schemas/`
+//! CI drift test: asserts that committed JSON schemas in `crates/crab-cli/schemas/`
 //! match the schemas generated from Rust types via `schemars::schema_for!()`.
 //!
 //! This test runs in normal `cargo test` (NOT `#[ignore]`). If it fails,
 //! regenerate schemas with:
 //!
 //! ```sh
-//! cargo test -p crab --test generate_schemas -- --ignored
+//! cargo test -p crab-cli --test generate_schemas -- --ignored
 //! ```
 
 use std::fs;
@@ -240,7 +240,7 @@ fn schemas_up_to_date() {
         panic!(
             "Schema drift detected! The following schemas are out of date:\n  \
              - {list}\n\n\
-             Run `cargo test -p crab --test generate_schemas -- --ignored` to regenerate schemas."
+             Run `cargo test -p crab-cli --test generate_schemas -- --ignored` to regenerate schemas."
         );
     }
 }

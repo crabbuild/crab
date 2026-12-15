@@ -30,7 +30,7 @@ INTEGRATION_TESTS = (
         (
             "test",
             "-p",
-            "crab",
+            "crab-cli",
             "--test",
             "integration",
             "happy_path_init_track_clean_pointer_roundtrip",

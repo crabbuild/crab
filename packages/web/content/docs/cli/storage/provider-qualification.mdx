@@ -55,13 +55,13 @@ Run the opt-in interruption checks only against disposable scratch buckets:
 CRAB_MULTIPART_LIVE_S3=1 \
 CRAB_MULTIPART_LIVE_S3_BUCKET=crab-scratch-bucket \
 CARGO_TARGET_DIR=$HOME/Workspace/crabbuild-target/crab-qualification \
-cargo test -p crab --test multipart_resume_live \
+cargo test -p crab-cli --test multipart_resume_live \
   live_s3_interrupted_multipart_resumes_and_verifies -- --ignored
 
 CRAB_MULTIPART_LIVE_GCS=1 \
 CRAB_MULTIPART_LIVE_GCS_BUCKET=crab-scratch-bucket \
 CARGO_TARGET_DIR=$HOME/Workspace/crabbuild-target/crab-qualification \
-cargo test -p crab --test multipart_resume_live \
+cargo test -p crab-cli --test multipart_resume_live \
   live_gcs_interrupted_multipart_resumes_and_verifies -- --ignored
 ```
 

@@ -8,33 +8,33 @@ on:
       - ".github/workflows/release.yml"
       - "Cargo.toml"
       - "Cargo.lock"
-      - "crab/Cargo.toml"
-      - "crab/src/git/**"
-      - "crab/src/engine/pointer.rs"
-      - "crab/src/cmd/hydrate/mod.rs"
-      - "crab/src/cmd/hydrate/**"
-      - "crab/src/cmd/lfs/**"
-      - "crab/src/cmd/mirror/mod.rs"
-      - "crab/src/cmd/mirror/**"
-      - "crab/src/cmd/pull/mod.rs"
-      - "crab/src/cmd/pull/**"
-      - "crab/src/cmd/cache.rs"
-      - "crab/src/main.rs"
+      - "crates/crab-cli/Cargo.toml"
+      - "crates/crab-cli/src/git/**"
+      - "crates/crab-cli/src/engine/pointer.rs"
+      - "crates/crab-cli/src/cmd/hydrate/mod.rs"
+      - "crates/crab-cli/src/cmd/hydrate/**"
+      - "crates/crab-cli/src/cmd/lfs/**"
+      - "crates/crab-cli/src/cmd/mirror/mod.rs"
+      - "crates/crab-cli/src/cmd/mirror/**"
+      - "crates/crab-cli/src/cmd/pull/mod.rs"
+      - "crates/crab-cli/src/cmd/pull/**"
+      - "crates/crab-cli/src/cmd/cache.rs"
+      - "crates/crab-cli/src/main.rs"
       - "crates/crab-cache/**"
-      - "crab/src/lfs/**"
-      - "crab/src/core/error/mod.rs"
-      - "crab/src/core/config.rs"
-      - "crab/src/cmd/fsck*.rs"
-      - "crab/src/cmd/history_recovery/mod.rs"
-      - "crab/src/cmd/metadb.rs"
-      - "crab/src/cmd/push.rs"
-      - "crab/src/cmd/repack.rs"
-      - "crab/src/cmd/gc/**"
-      - "crab/src/replication/**"
-      - "crab/src/metadata/**"
-      - "crab/src/coordination/**"
+      - "crates/crab-cli/src/lfs/**"
+      - "crates/crab-cli/src/core/error/mod.rs"
+      - "crates/crab-cli/src/core/config.rs"
+      - "crates/crab-cli/src/cmd/fsck*.rs"
+      - "crates/crab-cli/src/cmd/history_recovery/mod.rs"
+      - "crates/crab-cli/src/cmd/metadb.rs"
+      - "crates/crab-cli/src/cmd/push.rs"
+      - "crates/crab-cli/src/cmd/repack.rs"
+      - "crates/crab-cli/src/cmd/gc/**"
+      - "crates/crab-cli/src/replication/**"
+      - "crates/crab-cli/src/metadata/**"
+      - "crates/crab-cli/src/coordination/**"
       - "crates/crab-coordination/**"
-      - "crab/src/storage/**"
+      - "crates/crab-cli/src/storage/**"
       - "crab/scripts/e2e/run_concurrent_push_smoke.py"
       - "crab/scripts/e2e/test_run_concurrent_push_smoke.py"
       - "crab/scripts/e2e/run_existing_ref_push_rustfs.py"
@@ -53,7 +53,7 @@ on:
       - "crab/scripts/verify_git_capability_matrix.py"
       - "crab/scripts/tests/test_verify_git_capability_matrix.py"
       - "crab/scripts/tests/test_protocol_qualification_logs.py"
-      - "crab/tests/**"
+      - "crates/crab-cli/tests/**"
       - "crates/crab-git/**"
       - "crates/crab-auth-server/**"
       - "crates/crab-auth/**"
@@ -75,33 +75,33 @@ on:
       - ".github/workflows/release.yml"
       - "Cargo.toml"
       - "Cargo.lock"
-      - "crab/Cargo.toml"
-      - "crab/src/git/**"
-      - "crab/src/engine/pointer.rs"
-      - "crab/src/cmd/hydrate/mod.rs"
-      - "crab/src/cmd/hydrate/**"
-      - "crab/src/cmd/lfs/**"
-      - "crab/src/cmd/mirror/mod.rs"
-      - "crab/src/cmd/mirror/**"
-      - "crab/src/cmd/pull/mod.rs"
-      - "crab/src/cmd/pull/**"
-      - "crab/src/cmd/cache.rs"
-      - "crab/src/main.rs"
+      - "crates/crab-cli/Cargo.toml"
+      - "crates/crab-cli/src/git/**"
+      - "crates/crab-cli/src/engine/pointer.rs"
+      - "crates/crab-cli/src/cmd/hydrate/mod.rs"
+      - "crates/crab-cli/src/cmd/hydrate/**"
+      - "crates/crab-cli/src/cmd/lfs/**"
+      - "crates/crab-cli/src/cmd/mirror/mod.rs"
+      - "crates/crab-cli/src/cmd/mirror/**"
+      - "crates/crab-cli/src/cmd/pull/mod.rs"
+      - "crates/crab-cli/src/cmd/pull/**"
+      - "crates/crab-cli/src/cmd/cache.rs"
+      - "crates/crab-cli/src/main.rs"
       - "crates/crab-cache/**"
-      - "crab/src/lfs/**"
-      - "crab/src/core/error/mod.rs"
-      - "crab/src/core/config.rs"
-      - "crab/src/cmd/fsck*.rs"
-      - "crab/src/cmd/history_recovery/mod.rs"
-      - "crab/src/cmd/metadb.rs"
-      - "crab/src/cmd/push.rs"
-      - "crab/src/cmd/repack.rs"
-      - "crab/src/cmd/gc/**"
-      - "crab/src/replication/**"
-      - "crab/src/metadata/**"
-      - "crab/src/coordination/**"
+      - "crates/crab-cli/src/lfs/**"
+      - "crates/crab-cli/src/core/error/mod.rs"
+      - "crates/crab-cli/src/core/config.rs"
+      - "crates/crab-cli/src/cmd/fsck*.rs"
+      - "crates/crab-cli/src/cmd/history_recovery/mod.rs"
+      - "crates/crab-cli/src/cmd/metadb.rs"
+      - "crates/crab-cli/src/cmd/push.rs"
+      - "crates/crab-cli/src/cmd/repack.rs"
+      - "crates/crab-cli/src/cmd/gc/**"
+      - "crates/crab-cli/src/replication/**"
+      - "crates/crab-cli/src/metadata/**"
+      - "crates/crab-cli/src/coordination/**"
       - "crates/crab-coordination/**"
-      - "crab/src/storage/**"
+      - "crates/crab-cli/src/storage/**"
       - "crab/scripts/e2e/run_concurrent_push_smoke.py"
       - "crab/scripts/e2e/test_run_concurrent_push_smoke.py"
       - "crab/scripts/e2e/run_existing_ref_push_rustfs.py"
@@ -120,7 +120,7 @@ on:
       - "crab/scripts/verify_git_capability_matrix.py"
       - "crab/scripts/tests/test_verify_git_capability_matrix.py"
       - "crab/scripts/tests/test_protocol_qualification_logs.py"
-      - "crab/tests/**"
+      - "crates/crab-cli/tests/**"
       - "crates/crab-git/**"
       - "crates/crab-auth-server/**"
       - "crates/crab-auth/**"
@@ -210,39 +210,39 @@ jobs:
           # becoming a stack-overflow false negative.
           RUST_MIN_STACK: "8388608"
         run: |
-          cargo test -p crab --lib cmd::mirror --locked --features gix-transport,testing
-          cargo test -p crab --lib git::process::tests --locked --features gix-transport
-          cargo test -p crab --lib git::connectivity::tests --locked --features gix-transport
-          cargo test -p crab --lib git::pack::install::tests --locked --features gix-transport
-          cargo test -p crab --lib lfs::publication::tests --locked --features gix-transport
-          cargo test -p crab --lib lfs::coordinator::tests --locked --features gix-transport
-          cargo test -p crab --lib lfs::discovery::tests --locked --features gix-transport
-          cargo test -p crab --lib lfs::recent::tests --locked --features gix-transport
-          cargo test -p crab --lib lfs::prune::tests --locked --features gix-transport
-          cargo test -p crab --lib lfs::batch::tests --locked --features gix-transport
-          cargo test -p crab --lib lfs::fetch_filter::tests --locked --features gix-transport
-          cargo test -p crab --lib lfs::transfer_agent::tests --locked --features gix-transport
-          cargo test -p crab --lib cmd::install::tests --locked --features gix-transport
-          cargo test -p crab --lib cmd::lfs::install::tests --locked --features gix-transport
-          cargo test -p crab --lib cmd::lfs::push::tests --locked --features gix-transport
-          cargo test -p crab --lib cmd::lfs::fetch::tests --locked --features gix-transport
-          cargo test -p crab --lib cmd::lfs::clone::tests --locked --features gix-transport
-          cargo test -p crab --lib cmd::clone::tests::clone_project_remote --locked --features gix-transport
-          cargo test -p crab --lib cmd::hydrate::tests --locked --features gix-transport
-          cargo test -p crab --lib engine::pointer::tests --locked --features gix-transport
-          cargo test -p crab --lib cmd::pull:: --locked --features gix-transport
-          cargo test -p crab --bin crab pull_machine_errors_keep_the_selected_mode_and_schema --locked --features gix-transport
-          cargo test -p crab --lib cmd::push::followtag_tests --locked --features gix-transport
-          cargo test -p crab --lib git::push_staging::tests --locked --features gix-transport
-          cargo test -p crab --lib git::index::tests --locked --features gix-transport
-          cargo test -p crab --lib publication_recovery --locked --features gix-transport
-          cargo test -p crab --lib git::capsule_push::tests --locked --features gix-transport -- --nocapture
-          cargo test -p crab --lib git::remote_helper::tests::list_session_does_not_open_a_damaged_staging_index --locked --features gix-transport
-          cargo test -p crab --lib git::remote_helper::tests::capsule_promisor_fetch_ --locked --features gix-transport
-          cargo test -p crab --lib cmd::gc::journal::tests --locked --features gix-transport
-          cargo test -p crab --bin crab gc_fence_migration_requires_explicit --locked --features gix-transport
-          cargo test -p crab --lib coordination::heartbeat::tests --locked --features gix-transport
-          cargo test -p crab --locked --features gix-transport \
+          cargo test -p crab-cli --lib cmd::mirror --locked --features gix-transport,testing
+          cargo test -p crab-cli --lib git::process::tests --locked --features gix-transport
+          cargo test -p crab-cli --lib git::connectivity::tests --locked --features gix-transport
+          cargo test -p crab-cli --lib git::pack::install::tests --locked --features gix-transport
+          cargo test -p crab-cli --lib lfs::publication::tests --locked --features gix-transport
+          cargo test -p crab-cli --lib lfs::coordinator::tests --locked --features gix-transport
+          cargo test -p crab-cli --lib lfs::discovery::tests --locked --features gix-transport
+          cargo test -p crab-cli --lib lfs::recent::tests --locked --features gix-transport
+          cargo test -p crab-cli --lib lfs::prune::tests --locked --features gix-transport
+          cargo test -p crab-cli --lib lfs::batch::tests --locked --features gix-transport
+          cargo test -p crab-cli --lib lfs::fetch_filter::tests --locked --features gix-transport
+          cargo test -p crab-cli --lib lfs::transfer_agent::tests --locked --features gix-transport
+          cargo test -p crab-cli --lib cmd::install::tests --locked --features gix-transport
+          cargo test -p crab-cli --lib cmd::lfs::install::tests --locked --features gix-transport
+          cargo test -p crab-cli --lib cmd::lfs::push::tests --locked --features gix-transport
+          cargo test -p crab-cli --lib cmd::lfs::fetch::tests --locked --features gix-transport
+          cargo test -p crab-cli --lib cmd::lfs::clone::tests --locked --features gix-transport
+          cargo test -p crab-cli --lib cmd::clone::tests::clone_project_remote --locked --features gix-transport
+          cargo test -p crab-cli --lib cmd::hydrate::tests --locked --features gix-transport
+          cargo test -p crab-cli --lib engine::pointer::tests --locked --features gix-transport
+          cargo test -p crab-cli --lib cmd::pull:: --locked --features gix-transport
+          cargo test -p crab-cli --bin crab pull_machine_errors_keep_the_selected_mode_and_schema --locked --features gix-transport
+          cargo test -p crab-cli --lib cmd::push::followtag_tests --locked --features gix-transport
+          cargo test -p crab-cli --lib git::push_staging::tests --locked --features gix-transport
+          cargo test -p crab-cli --lib git::index::tests --locked --features gix-transport
+          cargo test -p crab-cli --lib publication_recovery --locked --features gix-transport
+          cargo test -p crab-cli --lib git::capsule_push::tests --locked --features gix-transport -- --nocapture
+          cargo test -p crab-cli --lib git::remote_helper::tests::list_session_does_not_open_a_damaged_staging_index --locked --features gix-transport
+          cargo test -p crab-cli --lib git::remote_helper::tests::capsule_promisor_fetch_ --locked --features gix-transport
+          cargo test -p crab-cli --lib cmd::gc::journal::tests --locked --features gix-transport
+          cargo test -p crab-cli --bin crab gc_fence_migration_requires_explicit --locked --features gix-transport
+          cargo test -p crab-cli --lib coordination::heartbeat::tests --locked --features gix-transport
+          cargo test -p crab-cli --locked --features gix-transport \
             --test v2_fetch_transport --test remote_helper_transcript --test pre_push_input
 
       - name: Verify executable compatibility matrix
@@ -259,8 +259,8 @@ jobs:
       - name: Check protocol formatting
         run: |
           rustfmt --edition 2024 --check \
-            crab/src/git/remote_helper.rs \
-            crab/src/git/upload_pack_wire.rs \
+            crates/crab-cli/src/git/remote_helper.rs \
+            crates/crab-cli/src/git/upload_pack_wire.rs \
             crates/crab-git/src/walk/mod.rs \
             crates/crab-metadata/src/git_visibility/mod.rs \
             crates/crab-read/src/upload_pack.rs \
@@ -347,7 +347,7 @@ jobs:
         env:
           RUST_MIN_STACK: "8388608"
         run: >-
-          cargo test -p crab --lib cmd::mirror --locked --no-default-features
+          cargo test -p crab-cli --lib cmd::mirror --locked --no-default-features
           --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport,testing
 
       - name: Run complete pre-push batch decoder contracts
@@ -364,52 +364,52 @@ jobs:
       - name: Run lease renewal contracts
         run: |
           cargo test -p crab-coordination --lib push_lock::tests --locked --features object-store-lock
-          cargo test -p crab --lib coordination::heartbeat::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib coordination::heartbeat::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
 
       - name: Run hook composition and frozen-ref discovery contracts
         run: |
-          cargo test -p crab --lib git::pack::install::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib cmd::install::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib cmd::lfs::install::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib cmd::push::followtag_tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib git::capsule_push::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport -- --nocapture
-          cargo test -p crab --lib git::push_staging::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib git::pack::install::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib cmd::install::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib cmd::lfs::install::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib cmd::push::followtag_tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib git::capsule_push::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport -- --nocapture
+          cargo test -p crab-cli --lib git::push_staging::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
           cargo test -p crab-staging --locked --test push_snapshot_guard --test publication_history_recovery
           cargo test -p crab-auth --lib protected_push --locked --features crab-auth-client
-          cargo test -p crab --lib git::index::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib publication_recovery --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib capsule_push_retires_staging_only_after_confirmed_ref_publication --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib git::remote_helper::tests::list_session_does_not_open_a_damaged_staging_index --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib git::index::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib publication_recovery --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib capsule_push_retires_staging_only_after_confirmed_ref_publication --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib git::remote_helper::tests::list_session_does_not_open_a_damaged_staging_index --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
 
       - name: Run LFS pre-push contracts
         run: >-
-          cargo test -p crab --lib cmd::lfs::push::tests --locked --no-default-features
+          cargo test -p crab-cli --lib cmd::lfs::push::tests --locked --no-default-features
           --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
 
       - name: Run shared subprocess and LFS publication contracts
         run: |
-          cargo test -p crab --lib cmd::mirror::process::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib git::process::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib git::connectivity::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib lfs::publication::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib lfs::coordinator::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib lfs::discovery::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib lfs::recent::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib lfs::prune::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib lfs::batch::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib lfs::fetch_filter::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib lfs::transfer_agent::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib cmd::lfs::fetch::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib cmd::lfs::clone::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib cmd::clone::tests::clone_project_remote --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib cmd::hydrate::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib engine::pointer::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --lib cmd::pull:: --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
-          cargo test -p crab --bin crab pull_machine_errors_keep_the_selected_mode_and_schema --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib cmd::mirror::process::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib git::process::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib git::connectivity::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib lfs::publication::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib lfs::coordinator::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib lfs::discovery::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib lfs::recent::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib lfs::prune::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib lfs::batch::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib lfs::fetch_filter::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib lfs::transfer_agent::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib cmd::lfs::fetch::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib cmd::lfs::clone::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib cmd::clone::tests::clone_project_remote --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib cmd::hydrate::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib engine::pointer::tests --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --lib cmd::pull:: --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
+          cargo test -p crab-cli --bin crab pull_machine_errors_keep_the_selected_mode_and_schema --locked --no-default-features --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
 
       - name: Run protocol and transcript contracts
         run: >-
-          cargo test -p crab --locked --no-default-features
+          cargo test -p crab-cli --locked --no-default-features
           --features simd-accel,tier,watch,nfs,gix-pathmatch,gix-transport
           --test v2_fetch_transport --test remote_helper_transcript --test pre_push_input
 
@@ -433,7 +433,7 @@ jobs:
       - name: Build release artifact with source provenance
         run: |
           GIT_SHA="$(git rev-parse HEAD)" \
-            cargo build -p crab --release --locked --features gix-transport
+            cargo build -p crab-cli --release --locked --features gix-transport
           test -x "${CARGO_TARGET_DIR}/release/crab"
           python3 - <<'PY'
           import hashlib, json, os, subprocess
