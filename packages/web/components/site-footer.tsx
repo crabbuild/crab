@@ -7,7 +7,8 @@ const footerGroups = [
   {
     title: "Product",
     links: [
-      { label: "CLI", href: "/cli" },
+      { label: "Crab Server", href: "/" },
+      { label: "Crab CLI", href: "/cli" },
       { label: "Crab Auth Service", href: "/auth" },
       { label: "Crab Cache Service", href: "/cache" },
     ],
@@ -15,6 +16,7 @@ const footerGroups = [
   {
     title: "Resources",
     links: [
+      { label: "Server docs", href: "/docs/server" },
       { label: "CLI docs", href: "/docs/cli" },
       { label: "Learning Library", href: "/library" },
       { label: "Blog", href: "/blog" },
@@ -60,12 +62,9 @@ function SiteFooter() {
               Crab
             </Link>
             <p className="mt-4 text-sm leading-6 text-muted-foreground">
-              Serverless Git for large repositories, backed by the cloud object
-              storage your team already controls.
+              Host Git repositories on your object storage with Crab Server,
+              or connect directly with the serverless Crab CLI.
             </p>
-            <div className="mt-5 inline-flex rounded-md border bg-background px-3 py-2 text-xs font-medium text-muted-foreground">
-              CLI-first. Bucket-owned. Git-shaped.
-            </div>
           </div>
 
           <nav

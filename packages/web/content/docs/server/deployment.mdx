@@ -1,0 +1,28 @@
+---
+title: "Team deployment"
+description: "Plan storage, sign-in and repository access for self-hosted Crab Server and managed Git services."
+---
+
+# Team deployment
+
+Crab Server combines the repository UI, Git transport and APIs in one Rust binary. For a shared service, the operator runs the server, connects storage and configures sign-in. Repository owners manage access for their teams.
+
+**Release status.** Server image publication is pending [native Cellar qualification](https://github.com/crabbuild/crab/blob/main/crates/crab-server/CELLAR.md). Use the [source-based quickstart](/docs/server/quickstart) for local evaluation. Keep its trusted loopback configuration private.
+
+## Plan the service
+
+| Decision | Operator responsibility |
+| --- | --- |
+| Public endpoint | Choose a canonical HTTPS origin for browser sign-in, Git and API clients. Keep management endpoints private. |
+| Storage | Configure Amazon S3, Google Cloud Storage or Azure Blob Storage for repository data. Give storage credentials to the server. |
+| Identity | Configure OIDC or GitHub OAuth and register callback URLs for the chosen origin. |
+| Repository access | Assign organization roles, grant team access and set rules for protected branches. |
+| Recovery | Plan persistence and recovery for both repository objects and the collaboration state managed by Cellar. |
+
+Follow the [deployment runbook](https://github.com/crabbuild/crab/blob/main/crates/crab-server/deploy/README.md) for the server configuration and the [sign-in reference](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/sign-in.md) for identity provider setup.
+
+## Verify access before onboarding a team
+
+Sign in as a team member, open a repository and [clone over HTTPS](/docs/server/git). Confirm a reader can fetch and a writer can push a feature branch. Review the change from a second account in the browser or with [GitHub CLI](/docs/server/github-cli).
+
+Users only need the service URL and an account. Reserve the [serverless Crab CLI](/docs/cli/getting-started) for workflows where clients are meant to access storage directly.

@@ -65,7 +65,7 @@ export function InstallTabs({ tabs, defaultValue, className }: InstallTabsProps)
        */}
       <TabsList
         aria-label="Choose your platform"
-        className="h-auto! w-full justify-start gap-1 rounded-none border-b border-border bg-muted/40 p-1.5"
+        className="h-auto! w-full flex-wrap justify-start gap-1 rounded-none border-b border-border bg-muted/40 p-1.5"
       >
         {tabs.map((tab) => (
           <TabsTrigger

@@ -2,8 +2,9 @@ import type { Metadata } from "next"
 
 export const SITE_URL = "https://crab.build"
 export const SITE_NAME = "Crab"
+export const SITE_TITLE = "Crab Server — Git hosting on your own storage"
 export const SITE_DESCRIPTION =
-  "Git remote helper for cloud object storage. No servers, no LFS endpoints."
+  "Host code, models and datasets on your object storage with Crab Server. Connect with Git, Git LFS or GitHub CLI. Use Crab CLI for serverless Git."
 export const CRAB_LOGO_PATH = "/crab.optimized.svg"
 
 interface PageMetadataOptions {
@@ -43,9 +44,7 @@ export function createPageMetadata({
         url: image?.openGraph ?? "/opengraph-image",
         width: 1200,
         height: 630,
-        alt:
-          image?.alt ??
-          "Crab — serverless Git for large files in cloud object storage",
+        alt: image?.alt ?? SITE_TITLE,
       },
     ],
   }
@@ -71,9 +70,7 @@ export function createPageMetadata({
       images: [
         {
           url: image?.twitter ?? "/twitter-image",
-          alt:
-            image?.alt ??
-            "Crab — serverless Git for large files in cloud object storage",
+          alt: image?.alt ?? SITE_TITLE,
         },
       ],
     },

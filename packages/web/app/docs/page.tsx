@@ -2,6 +2,10 @@ import {
   ArrowRight,
   BookOpen,
   Bug,
+  Server,
+  GitBranch,
+  Database,
+  GitPullRequest,
   CloudCog,
   FolderSync,
   Rocket,
@@ -12,43 +16,85 @@ import {
 import Link from "next/link"
 
 import { MarketingLayout } from "@/components/marketing-layout"
-import { HeroSection } from "@/components/marketing/hero-section"
-import { Reveal } from "@/components/marketing/reveal"
 import { DocsCategoryCard } from "@/components/docs/docs-category-card"
 import { createPageMetadata } from "@/lib/metadata"
 
 export const metadata = createPageMetadata({
   title: "Documentation",
   description:
-    "Explore Crab documentation — CLI guides, workflows, architecture, and more.",
+    "Get started with Crab Server, use Crab CLI for serverless Git or build with the Rust SDK.",
   path: "/docs",
 })
 
-/* ─── CLI doc categories ─── */
+const serverCategories = [
+  {
+    icon: BookOpen,
+    name: "Crab Server overview",
+    description: "Choose a client or plan how to host your own repositories.",
+    href: "/docs/server",
+  },
+  {
+    icon: Rocket,
+    name: "Local quickstart",
+    description:
+      "Start Crab Server with Docker Compose and push your first commit.",
+    href: "/docs/server/quickstart",
+  },
+  {
+    icon: GitBranch,
+    name: "Git and Git LFS",
+    description:
+      "Connect to your team’s server and push large files over HTTPS.",
+    href: "/docs/server/git",
+  },
+  {
+    icon: GitPullRequest,
+    name: "GitHub CLI",
+    description: "Sign in with gh and manage issues and pull requests.",
+    href: "/docs/server/github-cli",
+  },
+  {
+    icon: Database,
+    name: "Data Studio and Hugging Face",
+    description:
+      "Connect with hf and query a pinned commit with SQL in Data Studio.",
+    href: "/docs/server/datasets",
+  },
+  {
+    icon: CloudCog,
+    name: "Team deployment",
+    description:
+      "Plan storage, sign-in and permissions for a shared Git service.",
+    href: "/docs/server/deployment",
+  },
+]
 
 const cliCategories = [
   {
     icon: Rocket,
     name: "Getting Started",
-    description: "Install Crab, create your first repository, and push to cloud storage.",
+    description:
+      "Install Crab CLI, create your first repository, and push to cloud storage.",
     href: "/docs/cli/getting-started",
   },
   {
     icon: FolderSync,
     name: "Daily Workflow",
-    description: "Add, push, hydrate, dehydrate — the commands you use every day.",
+    description:
+      "Add, push, hydrate, dehydrate — the commands you use every day.",
     href: "/docs/cli/daily-workflow",
   },
   {
     icon: BookOpen,
     name: "Guides",
-    description: "Migrate from LFS/DVC, CI/CD integration, and sharing repositories.",
+    description:
+      "Migrate from LFS/DVC, CI/CD integration, and sharing repositories.",
     href: "/docs/cli/guides",
   },
   {
     icon: CloudCog,
-    name: "Managed Service",
-    description: "Hosted repositories, access management, migration, and service APIs.",
+    name: "Managed Service Preview",
+    description: "Preview the planned hosted repository workflow for Crab CLI.",
     href: "/docs/cli/managed-service",
   },
   {
@@ -60,7 +106,8 @@ const cliCategories = [
   {
     icon: Bug,
     name: "Diagnostics",
-    description: "Health checks, troubleshooting, and debugging Crab operations.",
+    description:
+      "Health checks, troubleshooting, and debugging Crab operations.",
     href: "/docs/cli/diagnostics",
   },
 ]
@@ -75,82 +122,74 @@ const sdkCategories = [
   {
     icon: FolderSync,
     name: "Local workflows",
-    description: "Clone, edit, integrate, and publish from a working directory.",
+    description:
+      "Clone, edit, integrate, and publish from a working directory.",
     href: "/docs/sdk/local-workflows",
   },
   {
     icon: Workflow,
     name: "Recovery",
-    description: "Persist mutation identities and reconcile uncertain outcomes.",
+    description:
+      "Persist mutation identities and reconcile uncertain outcomes.",
     href: "/docs/sdk/recovery",
+  },
+]
+
+const products = [
+  {
+    icon: Server,
+    name: "Crab Server",
+    href: "/docs/server",
+    categories: serverCategories,
+  },
+  {
+    icon: Terminal,
+    name: "Crab CLI",
+    href: "/docs/cli/getting-started",
+    categories: cliCategories,
+  },
+  {
+    icon: Braces,
+    name: "Rust SDK",
+    href: "/docs/sdk/getting-started",
+    categories: sdkCategories,
   },
 ]
 
 export default function DocsLandingPage() {
   return (
     <MarketingLayout>
-      <HeroSection
-        headline="Documentation"
-        subheadline="Everything you need to get started with Crab — the serverless git remote for large files in cloud object storage."
-      />
-
-      <section className="mx-auto max-w-6xl px-6 pb-24">
-        {/* CLI Section */}
-        <Reveal>
-          <div className="mb-16">
-            <div className="mb-6 flex items-center gap-3">
-              <Terminal className="size-5 text-primary" />
-              <h2 className="text-2xl font-semibold text-foreground">Crab CLI</h2>
+      <div className="mx-auto max-w-6xl space-y-16 px-6 py-16 md:py-24">
+        <header>
+          <h1 className="text-4xl font-bold tracking-tight md:text-5xl">
+            Crab documentation
+          </h1>
+          <p className="mt-4 max-w-2xl text-lg leading-8 text-muted-foreground">
+            Use Crab Server to host Git repositories for your team. Choose Crab
+            CLI for serverless Git with direct bucket access, or integrate
+            repository workflows with the Rust SDK.
+          </p>
+        </header>
+        {products.map(({ name, icon: Icon, href, categories }) => (
+          <section key={name}>
+            <h2 className="mb-6 text-2xl font-semibold tracking-tight">
               <Link
-                href="/docs/cli/getting-started"
-                className="ml-auto flex items-center gap-1 text-sm text-muted-foreground transition-colors hover:text-primary"
+                href={href}
+                className="inline-flex items-center gap-3 hover:text-primary"
               >
-                View all CLI docs
-                <ArrowRight className="size-3.5" />
+                <Icon className="size-6 text-primary" />
+                {name}
+                <ArrowRight className="size-5" />
               </Link>
-            </div>
-            <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
-              {cliCategories.map((category) => (
-                <DocsCategoryCard
-                  key={category.name}
-                  icon={category.icon}
-                  name={category.name}
-                  description={category.description}
-                  href={category.href}
-                />
+            </h2>
+            <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+              {categories.map((category) => (
+                <DocsCategoryCard key={category.href} {...category} />
               ))}
             </div>
-          </div>
-        </Reveal>
-
-        <Reveal>
-          <div className="mb-16">
-            <div className="mb-6 flex items-center gap-3">
-              <Braces className="size-5 text-primary" />
-              <h2 className="text-2xl font-semibold text-foreground">Rust SDK</h2>
-              <Link
-                href="/docs/sdk/getting-started"
-                className="ml-auto flex items-center gap-1 text-sm text-muted-foreground transition-colors hover:text-primary"
-              >
-                View all SDK docs
-                <ArrowRight className="size-3.5" />
-              </Link>
-            </div>
-            <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
-              {sdkCategories.map((category) => (
-                <DocsCategoryCard
-                  key={category.name}
-                  icon={category.icon}
-                  name={category.name}
-                  description={category.description}
-                  href={category.href}
-                />
-              ))}
-            </div>
-          </div>
-        </Reveal>
-
-      </section>
+          </section>
+        ))}
+      </div>
     </MarketingLayout>
   )
 }

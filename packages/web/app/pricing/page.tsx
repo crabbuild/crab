@@ -1,9 +1,10 @@
+import Link from "next/link"
 import { Fragment } from "react"
 import {
   ArrowRight,
   Bell,
   Check,
-  Download,
+  Server,
   GitBranch,
   Minus,
 } from "lucide-react"
@@ -30,7 +31,7 @@ import { createPageMetadata } from "@/lib/metadata"
 export const metadata = createPageMetadata({
   title: "Pricing",
   description:
-    "Crab is free for developers. Enterprise auth, managed caching, audit logs, and priority support are coming soon.",
+    "Run Crab Server on your infrastructure or use the free serverless Crab CLI. Managed enterprise services are coming soon.",
   path: "/pricing",
 })
 
@@ -188,7 +189,7 @@ const faqItems: FAQItem[] = [
   {
     question: "Can my team use Crab today?",
     answer:
-      "Yes. Teams can use the free CLI today with their existing cloud IAM and bucket policies. Enterprise will add managed identity, caching, coordination, and support when it launches.",
+      "Yes. Teams can run Crab Server for shared repositories or use the free CLI with existing cloud IAM and bucket policies. Enterprise will add managed identity, caching, coordination, and support when it launches.",
   },
 ]
 
@@ -306,13 +307,12 @@ export default function PricingPage() {
               Simple, transparent pricing
             </Badge>
             <h1 className="text-heading-hero font-bold tracking-tight text-foreground">
-              One free CLI.
-              <br />
-              Enterprise is on the way.
+              Run Crab on your infrastructure.
             </h1>
             <p className="mx-auto mt-5 max-w-2xl text-lg leading-relaxed text-muted-foreground">
-              Crab is free forever. Bring your own cloud bucket and pay your
-              provider directly. Managed services for teams are coming soon.
+              <Link className="underline underline-offset-4" href="/docs/server/deployment">Self-host Crab Server</Link>{" "}
+              for your team or use the free serverless Crab CLI. You pay your
+              provider for infrastructure. Managed enterprise services are coming soon.
             </p>
 
             <div className="mx-auto mt-10 max-w-2xl rounded-(--card-radius) border border-border bg-card/90 p-5 text-left shadow-card backdrop-blur sm:p-6">
@@ -360,11 +360,11 @@ export default function PricingPage() {
               Plans
             </p>
             <h2 className="mt-3 text-heading-lg font-bold tracking-tight text-foreground">
-              Start today. Scale when you need to.
+              Serverless CLI and managed services
             </h2>
             <p className="mt-3 text-muted-foreground">
-              The Developer plan is the full Crab CLI, not a limited trial.
-              Enterprise adds the managed layer teams need at scale.
+              The Developer plan includes the full serverless Crab CLI.
+              The planned Enterprise service will build on Crab Server.
             </p>
           </div>
 
@@ -639,12 +639,12 @@ export default function PricingPage() {
       </section>
 
       <CTASection
-        headline="Start free. Stay in the loop."
-        description="Install the complete CLI today, or join the Enterprise waitlist for launch updates."
+        headline="Try Crab Server locally"
+        description="Build the demo from source or join the Enterprise waitlist for managed service updates."
         primaryCTA={{
-          label: "Download CLI",
-          href: "/docs/cli/getting-started/installation",
-          icon: Download,
+          label: "Server quickstart",
+          href: "/docs/server/quickstart",
+          icon: Server,
         }}
         secondaryCTA={{
           label: "Join the Waitlist",

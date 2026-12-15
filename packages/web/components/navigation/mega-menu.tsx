@@ -3,7 +3,6 @@
 import Link from "next/link"
 import {
   NavigationMenu,
-  NavigationMenuContent,
   NavigationMenuItem,
   NavigationMenuList,
   NavigationMenuTrigger,
@@ -17,9 +16,7 @@ export function MegaMenu() {
         <NavigationMenuList>
           <NavigationMenuItem value="products">
             <NavigationMenuTrigger>Products</NavigationMenuTrigger>
-            <NavigationMenuContent>
-              <MegaMenuProducts />
-            </NavigationMenuContent>
+            <MegaMenuProducts />
           </NavigationMenuItem>
           <NavigationMenuItem>
             <Link

@@ -1,5 +1,5 @@
 import Link from "next/link"
-import { Terminal, HardDrive, ShieldCheck } from "lucide-react"
+import { Server, Terminal, HardDrive, ShieldCheck } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
 
 import {
@@ -41,11 +41,17 @@ export function MegaMenuGroup({ items }: MegaMenuGroupProps) {
   )
 }
 
-const productNavItems: MegaMenuGroupProps["items"] = [
+export const productNavItems: MegaMenuGroupProps["items"] = [
+  {
+    icon: Server,
+    name: "Crab Server",
+    description: "Git hosting for teams on your object storage",
+    href: "/",
+  },
   {
     icon: Terminal,
-    name: "CLI",
-    description: "Git remote helper for cloud storage",
+    name: "Crab CLI",
+    description: "Serverless Git with direct bucket access",
     href: "/cli",
   },
   {

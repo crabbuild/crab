@@ -1,0 +1,35 @@
+---
+title: "Crab Server"
+description: "Host Git repositories for code, models and datasets on object storage. Connect with Git, Git LFS, GitHub CLI or a browser."
+---
+
+# Crab Server
+
+Crab Server is the flagship product for enterprise teams and managed Git services. It hosts repositories, handles sign-in and permissions, and serves the web interface and APIs. Your team can push code, review changes and query datasets without installing Crab CLI or getting bucket credentials.
+
+<DocsPathDiagram
+  id="server-access"
+  title="How a repository request reaches storage"
+  caption="The operator connects Crab Server to storage once. Each developer signs in to the server."
+  steps={[
+    { label: "Clients", detail: "Git, LFS, gh, browser", tone: "control" },
+    { label: "Crab Server", detail: "access and policy", tone: "safe" },
+    { label: "Object storage", detail: "S3, GCS or Azure Blob", tone: "store" },
+  ]}
+/>
+
+## Connect to an existing server
+
+Ask your team for the server URL and sign in through your browser. Open a repository to browse files, compare commits or review a pull request.
+
+- [Git and Git LFS](/docs/server/git) — clone a repository and push a large file.
+- [GitHub CLI](/docs/server/github-cli) — use `gh` for supported issue and pull request workflows.
+- [Hugging Face CLI and Data Studio](/docs/server/datasets) — upload or download files with `hf` on servers with the Hub listener enabled and query a specific commit in the browser.
+
+## Run your own server
+
+[Try the local demo](/docs/server/quickstart) to create a repository with Docker Compose. For shared access, [plan a team deployment](/docs/server/deployment) with your own domain, identity provider and object storage.
+
+## When to use Crab CLI
+
+Choose [Crab CLI](/docs/cli/getting-started) for serverless Git when each machine can access the bucket directly. The CLI and Server have independent releases. Direct access to Crab Server from `crab` is planned.

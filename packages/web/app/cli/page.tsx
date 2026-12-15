@@ -13,6 +13,7 @@ import {
   UploadCloud,
   GitMerge,
   MailIcon,
+  Server,
 } from "lucide-react"
 
 import { MarketingLayout } from "@/components/marketing-layout"
@@ -36,9 +37,9 @@ import { InteractiveCliSandbox } from "@/components/marketing/interactive-cli-sa
 import { createPageMetadata } from "@/lib/metadata"
 
 export const metadata = createPageMetadata({
-  title: "Crab CLI",
+  title: "Crab CLI — Serverless Git",
   description:
-    "A single Rust binary that acts as a Git remote helper and filter driver for cloud object storage. Push and pull large files to S3, GCS, or Azure with standard Git commands.",
+    "Serverless Git with a single Rust binary that acts as a Git remote helper and filter driver for cloud object storage. Push and pull large files to S3, GCS, or Azure with standard Git commands.",
   path: "/cli",
 })
 
@@ -261,7 +262,7 @@ function PipelineStepsGrid({ steps }: { steps: PipelineStep[] }) {
         role="list"
       >
         {steps.map((step, index) => (
-          <li key={step.id} className="relative">
+          <li key={step.id} className="group/step relative">
             <PipelineStepCard step={step} index={index} />
             {/* Directional connector to the next step — visible only on
                 medium+ viewports where the steps lay out horizontally. */}
@@ -335,6 +336,7 @@ function PipelineStepCard({
         role="tooltip"
         className={cn(
           "pointer-events-none absolute left-1/2 top-full z-10 mt-2 w-64 -translate-x-1/2 rounded-card border border-border bg-popover p-3 text-xs text-popover-foreground shadow-card-hover",
+          "md:group-first/step:left-0 md:group-first/step:translate-x-0 md:group-last/step:right-0 md:group-last/step:left-auto md:group-last/step:translate-x-0",
           "opacity-0 translate-y-1 transition-[opacity,transform] duration-(--duration-fast) ease-(--ease-out-app)",
           "group-hover:opacity-100 group-hover:translate-y-0 group-focus-within:opacity-100 group-focus-within:translate-y-0",
         )}
@@ -400,7 +402,7 @@ const comparisonData: {
   headers: string[]
   rows: Array<{ label: string; values: Array<boolean | string> }>
 } = {
-  headers: ["Crab", "Git LFS", "DVC"],
+  headers: ["Crab CLI", "Git LFS", "DVC"],
   rows: [
     {
       label: "No server required",
@@ -446,25 +448,24 @@ export default function CliPage() {
     <MarketingLayout>
       {/* Hero */}
       <HeroSection
-        badge={{ text: "Serverless Git Remote", dot: true }}
+        badge={{ text: "Crab CLI", dot: true }}
         headline={
           <>
-            One binary.{" "}
-            <span className="text-primary">Zero servers.</span>
+            <span className="text-primary">Serverless Git</span>
             <br />
-            Git for cloud object storage.
+            for cloud object storage.
           </>
         }
-        subheadline="A single Rust binary that acts as both a Git remote helper and a filter driver. Push and pull repositories backed by S3, GCS, or Azure with standard Git commands — no servers, no LFS endpoints, no infrastructure to manage."
+        subheadline="Crab CLI connects Git directly to S3, Google Cloud Storage or Azure Blob Storage. Use your cloud credentials to push and pull large files without running a server."
         primaryCTA={{
-          label: "Read the Docs",
-          href: "/docs/cli",
+          label: "Get started with Crab CLI",
+          href: "/docs/cli/getting-started",
           icon: BookOpen,
         }}
         secondaryCTA={{
-          label: "Contact Us",
-          href: "https://docs.google.com/forms/d/e/1FAIpQLScK1w9hzDAZwOaMl7YxJY4tq-izcP0O7tfSncqac1VBzcv3Cw/viewform?usp=dialog",
-          icon: MailIcon,
+          label: "Explore Crab Server",
+          href: "/",
+          icon: Server,
         }}
         animatedBackground="particles"
         headlineEffect="shimmer"
@@ -618,7 +619,7 @@ export default function CliPage() {
         <Reveal>
           <div className="mb-3 text-center">
             <span className="font-mono text-xs uppercase tracking-[0.18em] text-primary">
-              Crab vs. Alternatives
+              Crab CLI vs. Alternatives
             </span>
           </div>
           <div className="text-center mb-12">
@@ -626,7 +627,7 @@ export default function CliPage() {
               id="comparison-heading"
               className="text-3xl font-bold tracking-tight text-foreground"
             >
-              How Crab Compares to Git LFS and DVC
+              How Crab CLI Compares to Git LFS and DVC
             </h2>
             <p className="mt-3 text-lg text-muted-foreground">
               Eight feature dimensions, side by side.
@@ -686,7 +687,7 @@ export default function CliPage() {
               id="installation-heading"
               className="text-3xl font-bold tracking-tight text-foreground"
             >
-              Install Crab on Your Platform
+              Install Crab CLI on Your Platform
             </h2>
             <p className="mt-3 text-lg text-muted-foreground">
               One binary, copy-paste install. Pick your platform below.
@@ -703,7 +704,7 @@ export default function CliPage() {
       {/* CTA */}
       <Reveal>
         <CTASection
-          headline="Ready to ditch your LFS server?"
+          headline="Ready to use serverless Git?"
           description="Start pushing large files to cloud storage with standard Git commands. No infrastructure required."
           primaryCTA={{
             label: "Read the Documentation",

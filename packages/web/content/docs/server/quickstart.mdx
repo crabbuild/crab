@@ -1,0 +1,48 @@
+---
+title: "Try Crab Server locally"
+description: "Build Crab Server with Docker Compose, clone the demo repository and see your first commit in the browser."
+---
+
+# Try Crab Server locally
+
+You need Git with a configured author identity and Docker Compose v2. The demo includes a private RustFS object store. You can leave your cloud account and Crab CLI out of this setup.
+
+**Keep this demo on your machine.** It trusts local requests. Use the [team deployment guide](/docs/server/deployment) before giving other people access.
+
+## Start the demo
+
+Run these commands in a new working directory. If you already have the source, run just the Compose command from the repository root.
+
+```sh
+git clone https://github.com/crabbuild/crab.git
+cd crab
+docker compose --file crates/crab-server/deploy/compose.yaml up --detach --build --wait
+```
+
+The first run builds the server from source, starts storage and creates the `crab/hello` repository. Open [crab/hello](http://127.0.0.1:8788/crab/hello) to see the repository. If port 8788 is busy, set `CRAB_SERVER_PORT` to a free port before starting Compose and substitute it in both URLs.
+
+## Publish your first commit
+
+From the same directory, clone with Git and push a README. An empty repository warning is expected on the first clone.
+
+```sh
+git -c protocol.version=2 clone http://127.0.0.1:8788/git/crab/hello.git
+cd hello
+echo 'Hello from Crab Server' > README.md
+git add README.md
+git commit -m "Add a README"
+git push origin HEAD:refs/heads/main
+cd ..
+```
+
+Refresh the repository in the browser. Select `main` and open `README.md`. You should see **Hello from Crab Server** and the commit you just pushed.
+
+## Stop the demo
+
+Run this from the Crab source root. Compose keeps the volumes so your commit is still there the next time you start the stack.
+
+```sh
+docker compose --file crates/crab-server/deploy/compose.yaml down
+```
+
+See the [Compose guide](https://github.com/crabbuild/crab/blob/main/crates/crab-server/deploy/README.md#start-locally-with-docker-compose) for repository management and configuration.

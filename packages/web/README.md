@@ -1,19 +1,20 @@
 # Web
 
-`packages/web` is Crab’s public website and documentation app. It serves the marketing site at [crab.build](https://crab.build), the Crab CLI documentation, technical blog, changelog, pricing calculator, integration pages, and public CLI installer scripts.
+`packages/web` is Crab’s public website and documentation app. It serves the marketing site at [crab.build](https://crab.build), the Crab Server, CLI and Rust SDK documentation, technical blog, changelog, pricing calculator, integration pages, and public CLI installer scripts.
 
-This package contains the web experience and its content pipeline. The Crab CLI and Git remote helper live in [`crab/`](../../crab/), while shared Rust libraries live in [`crates/`](../../crates/).
+This package contains the web experience and its content pipeline. [Crab Server](../../crates/crab-server/) is the flagship product. The [serverless CLI and Git remote helper](../../crates/crab-cli/) ship independently.
 
 ## What this app contains
 
 The site combines several content and product surfaces:
 
 - **Marketing pages**: Product overviews, use cases, pricing, integrations, remote services, authentication, and cache service pages
+- **Server documentation**: Local demo, Git and Git LFS, GitHub CLI, datasets and team deployment
 - **CLI documentation**: Fumadocs-powered MDX guides, workflows, command reference, diagnostics, automation, storage, and authentication content
 - **Technical blog**: MDX articles with learning paths, categories, tags, diagrams, and related-post navigation
 - **Release communication**: A source-backed changelog rendered from typed data in `lib/changelog.ts`
 - **Public installers**: Shell and PowerShell scripts in `public/`, exposed through `/install.sh` and `/install.ps1`
-- **Search and discovery**: CLI documentation search, canonical metadata, social cards, JSON-LD for articles and breadcrumbs, and a generated sitemap at `/sitemap.xml`
+- **Search and discovery**: Server, CLI and SDK documentation search, canonical metadata, social cards, JSON-LD for articles and breadcrumbs, and a generated sitemap at `/sitemap.xml`
 
 The app renders content through Next.js App Router routes. Most pages are server components. Client components are reserved for browser interactions such as animations, filters, theme switching, and interactive demos.
 
@@ -23,9 +24,11 @@ The main routes are implemented under `app/`:
 
 | Route               | Purpose                                                                            |
 | ------------------- | ---------------------------------------------------------------------------------- |
-| `/`                 | Crab product landing page                                                          |
-| `/cli`              | Crab CLI product page with installation examples and the push pipeline walkthrough |
+| `/`                 | Crab Server landing page                                                          |
+| `/cli`              | Serverless Crab CLI installation examples and push pipeline walkthrough           |
 | `/docs`             | Documentation landing page                                                         |
+| `/docs/server/...`  | Crab Server overview, quickstart, clients and deployment                          |
+| `/docs/sdk/...`     | Rust SDK documentation                                                            |
 | `/docs/cli/...`     | Fumadocs-rendered CLI documentation                                                |
 | `/blog`             | Editorial dashboard generated from the blog MDX collection                         |
 | `/blog/[slug]`      | Individual metadata-rich blog articles                                             |
@@ -41,10 +44,10 @@ The main routes are implemented under `app/`:
 | `/about-us`         | Company information                                                                |
 | `/privacy`          | Privacy policy                                                                     |
 | `/terms-of-service` | Terms of service                                                                   |
-| `/api/search`       | Fumadocs search endpoint for CLI docs                                              |
+| `/api/search`       | Fumadocs search endpoint for all three documentation collections                  |
 | `/api/install`      | Returns the shell installer from `public/install.sh`                               |
 | `/api/install-ps1`  | Returns the PowerShell installer from `public/install.ps1`                         |
-| `/sitemap.xml`      | Generated sitemap for static pages, blog posts, library guides, and CLI docs       |
+| `/sitemap.xml`      | Generated sitemap for static pages, blog posts, library guides, and docs          |
 
 `next.config.mjs` also owns canonical redirects for older company, installer, and documentation URLs. Update those redirects when moving a public route so existing links continue to resolve.
 
@@ -140,6 +143,8 @@ Run `npm run format` before handing off TypeScript or TSX changes. It does not f
 | `components/docs/`        | Documentation layout, code blocks, callouts, sidebar icons, and copy controls                       |
 | `components/navigation/`  | Header, footer, menus, skip links, and navigation behavior                                          |
 | `components/ui/`          | shadcn/ui primitives and small reusable interface components                                        |
+| `content/docs/server/`    | Crab Server documentation written in MDX                                                           |
+| `content/docs/sdk/`       | Rust SDK documentation written in MDX                                                              |
 | `content/docs/cli/`       | CLI documentation written in MDX, organized by category                                             |
 | `content/blog/`           | Editorial posts written in MDX                                                                      |
 | `content/library/`        | Ordered learning guides with required knowledge checks                                              |
@@ -154,21 +159,21 @@ Run `npm run format` before handing off TypeScript or TSX changes. It does not f
 
 ## How content becomes a page
 
-The app has three MDX collections and one static-data layer:
+The app combines five MDX collections with static data.
 
-1. `content/docs/cli/**/*.mdx` is loaded by `source.config.ts` as the `cliDocs` collection.
-2. `lib/source.ts` creates the `/docs/cli` loader, attaches sidebar icons, and removes internal `design` content from the public sidebar.
-3. `app/docs/cli/[[...slug]]/page.tsx` resolves a documentation slug and renders its MDX body through `mdx-components.tsx`.
-4. `app/api/search/route.ts` builds a Fumadocs search index from the same CLI page source.
+1. `source.config.ts` loads the `server`, `cli` and `sdk` directories under `content/docs/` as separate Fumadocs collections.
+2. `lib/source.ts` creates each product loader and customizes the CLI sidebar.
+3. Each route under `app/docs/` resolves its own documentation slugs and renders MDX through `mdx-components.tsx`.
+4. `app/api/search/route.ts` and `app/sitemap.ts` use the combined page list.
 5. `content/blog/*.mdx` is loaded as the `blog` collection; `lib/blog-posts.ts` supplies dashboard metadata and `app/blog/[slug]/page.tsx` renders each article.
 6. `content/library/*.mdx` is loaded as the `library` collection and transformed by `lib/library-guides.ts` for learning paths, reading time, related guides, and required knowledge checks.
 7. `lib/integrations.ts`, `lib/pricing-data.ts`, and `lib/changelog.ts` provide typed, build-time data for their corresponding product pages.
 
 Fumadocs generates collection artifacts under `.source/`. Change the source MDX, schema, or loader instead of editing generated files.
 
-## Author CLI documentation
+## Author documentation
 
-CLI documentation lives under `content/docs/cli/`. Each document uses MDX and normally starts with `title` and `description` frontmatter:
+Add pages to the appropriate product directory under `content/docs/` and update its `meta.json`. Each document uses MDX and normally starts with `title` and `description` frontmatter:
 
 ```mdx
 ---
@@ -185,13 +190,13 @@ Follow these conventions:
 
 - **Use the existing category**: Put the file in the directory that matches its task, such as `getting-started`, `daily-workflow`, `authentication`, `storage`, or `reference`
 - **Register navigation order**: Add the filename to the nearest `meta.json`; the metadata tree controls the sidebar order and grouping
-- **Use canonical links**: Link to `/docs/cli/...` paths rather than legacy command URLs, which exist only as redirects
+- **Use canonical links**: Link to `/docs/server`, `/docs/cli/...` or `/docs/sdk/...` paths rather than legacy command URLs, which exist only as redirects
 - **Explain commands in context**: Introduce each code block, state prerequisites, and describe the expected result
 - **Use shared MDX components**: `Callout`, `Steps`, `Step`, `Tabs`, `Tab`, `Accordion`, `Accordions`, `Card`, `Cards`, and `Mermaid` are available through `mdx-components.tsx`
 - **Use Mermaid for diagrams**: Fence a diagram as `mermaid`; `source.config.ts` and the custom MDX renderer convert it to the site’s Mermaid component
 - **Escape prose syntax when needed**: Angle brackets and curly braces can be interpreted by MDX, so escape them when they are literal text
 
-The top-level order is defined in `content/docs/cli/meta.json`. When you add a new top-level category, update that file and add a matching icon in `components/docs/docs-sidebar-icons.tsx` if the section needs a custom sidebar icon.
+The CLI’s top-level order is defined in `content/docs/cli/meta.json`. When you add a new top-level category, update that file and add a matching icon in `components/docs/docs-sidebar-icons.tsx` if the section needs a custom sidebar icon.
 
 ## Author blog posts
 
@@ -334,7 +339,7 @@ Run `npm run build` first. `npm run start` requires a completed `.next/` product
 
 ### A documentation page is missing from the sidebar
 
-Check that the MDX file is under `content/docs/cli/` and that its filename appears in the nearest `meta.json`. Check the generated URL against the folder structure and use `/docs/cli/getting-started` as the canonical starting route.
+Check that the MDX file is under the right product in `content/docs/` and that its filename appears in the nearest `meta.json`. Check the generated URL against the folder structure and use `/docs` to find the canonical starting route for each product.
 
 ### MDX syntax fails during a build
 
@@ -351,6 +356,7 @@ Add its slug to `components/docs/docs-sidebar-icons.tsx`. The loader attaches ic
 ## Related resources
 
 - [Crab repository overview](../README.md)
+- [Crab Server documentation](https://crab.build/docs/server)
 - [Crab CLI documentation](https://crab.build/docs/cli/getting-started)
 - [Crab website](https://crab.build)
 - [Crab GitHub repository](https://github.com/crabbuild/crab)

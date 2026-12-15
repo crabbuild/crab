@@ -1,10 +1,10 @@
 import type { MetadataRoute } from "next"
 
-import { CRAB_LOGO_PATH, SITE_DESCRIPTION, SITE_NAME } from "@/lib/metadata"
+import { CRAB_LOGO_PATH, SITE_DESCRIPTION, SITE_NAME, SITE_TITLE } from "@/lib/metadata"
 
 export default function manifest(): MetadataRoute.Manifest {
   return {
-    name: `${SITE_NAME} — Serverless Git Remote`,
+    name: SITE_TITLE,
     short_name: SITE_NAME,
     description: SITE_DESCRIPTION,
     start_url: "/",
