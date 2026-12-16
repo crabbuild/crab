@@ -99,6 +99,38 @@ fn basic(secret: &str) -> String {
     format!("Basic {}", STANDARD.encode(format!("crab:{secret}")))
 }
 
+async fn send(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    secret: &str,
+    body: impl Into<Body>,
+) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("host", "localhost:8788")
+                .header(header::AUTHORIZATION, bearer(secret))
+                .header("content-type", "application/json")
+                .body(body.into())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+fn cargo_publish_body(meta: &Value, payload: &[u8]) -> Vec<u8> {
+    let meta = meta.to_string();
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+    wire.extend_from_slice(meta.as_bytes());
+    wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    wire.extend_from_slice(payload);
+    wire
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn protocols_pypi_xet_simple_api_yank_and_management() {
     let mut server = fixture().await;
@@ -420,14 +452,9 @@ async fn protocols_npm_cargo_maven_and_generic_roundtrip() {
         "features": { "default": [] },
         "license": "Apache-2.0",
         "description": "Core Rust crate"
-    })
-    .to_string();
+    });
     let crate_payload = b"crate-tar-bytes";
-    let mut cargo_wire = Vec::new();
-    cargo_wire.extend_from_slice(&(crate_meta.len() as u32).to_le_bytes());
-    cargo_wire.extend_from_slice(crate_meta.as_bytes());
-    cargo_wire.extend_from_slice(&(crate_payload.len() as u32).to_le_bytes());
-    cargo_wire.extend_from_slice(crate_payload);
+    let cargo_wire = cargo_publish_body(&crate_meta, crate_payload);
 
     let cargo_put = app
         .clone()
@@ -610,5 +637,341 @@ async fn protocols_npm_cargo_maven_and_generic_roundtrip() {
         .unwrap();
     assert_eq!(rest_ver.status(), StatusCode::OK);
 
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn npm_packument_times_parse_as_dates() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let reg = create_registry(&app, "acme", "js", "npm", RegistryVisibility::Private).await;
+    let tok = create_token(&app, reg.id, "npm-ci", TokenScope::Write).await;
+    let tgz = b"\x1f\x8b\x08\x00time-demo";
+    let publish = json!({
+        "name": "hello",
+        "versions": { "1.0.0": { "name": "hello", "version": "1.0.0" } },
+        "_attachments": {
+            "hello-1.0.0.tgz": { "data": STANDARD.encode(tgz), "length": tgz.len() }
+        }
+    });
+    let put = send(
+        &app,
+        "PUT",
+        "/pkg/acme/js/npm/hello",
+        &tok.secret,
+        publish.to_string(),
+    )
+    .await;
+    assert_eq!(put.status(), StatusCode::CREATED);
+
+    let packument = json_body(
+        send(
+            &app,
+            "GET",
+            "/pkg/acme/js/npm/hello",
+            &tok.secret,
+            Body::empty(),
+        )
+        .await,
+    )
+    .await;
+    // npm drops every version whose time fails Date.parse, then fails install.
+    let dated: Vec<&str> = packument["time"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, at)| {
+            at.as_str().is_some_and(|at| {
+                time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)
+                    .is_ok()
+            })
+        })
+        .map(|(key, _)| key.as_str())
+        .collect();
+    assert_eq!(dated, ["1.0.0", "created", "modified"]);
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cargo_index_serves_dependencies_in_index_format() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let reg = create_registry(&app, "acme", "crates", "cargo", RegistryVisibility::Private).await;
+    let tok = create_token(&app, reg.id, "cargo-ci", TokenScope::Write).await;
+    let dependency = |package: &str, rename: Value, kind: &str| {
+        json!({
+            "name": package, "version_req": "^0.1", "features": ["extra"], "optional": false,
+            "default_features": true, "target": null, "kind": kind, "registry": null,
+            "explicit_name_in_toml": rename,
+        })
+    };
+    let meta = json!({
+        "name": "app",
+        "vers": "0.1.0",
+        "rust_version": "1.80",
+        "features": {},
+        "deps": [dependency("base-impl", json!("base"), "normal"), dependency("util", Value::Null, "dev")],
+    });
+    let put = send(
+        &app,
+        "PUT",
+        "/pkg/acme/crates/cargo/api/v1/crates/new",
+        &tok.secret,
+        cargo_publish_body(&meta, b"crate-bytes"),
+    )
+    .await;
+    assert_eq!(put.status(), StatusCode::OK);
+
+    let index = send(
+        &app,
+        "GET",
+        "/pkg/acme/crates/cargo/index/3/a/app",
+        &tok.secret,
+        Body::empty(),
+    )
+    .await;
+    let line: Value = serde_json::from_slice(&bytes_body(index).await).unwrap();
+    let indexed = |name: &str, package: Value, kind: &str| {
+        json!({
+            "name": name, "package": package, "req": "^0.1", "features": ["extra"],
+            "optional": false, "default_features": true, "target": null, "kind": kind,
+            "registry": null,
+        })
+    };
+    assert_eq!(
+        (line["deps"].clone(), line["rust_version"].clone()),
+        (
+            json!([
+                indexed("base", json!("base-impl"), "normal"),
+                indexed("util", Value::Null, "dev")
+            ]),
+            json!("1.80"),
+        )
+    );
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn maven_snapshot_metadata_names_newest_build() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let reg = create_registry(&app, "acme", "java", "maven", RegistryVisibility::Private).await;
+    let tok = create_token(&app, reg.id, "deploy", TokenScope::Write).await;
+    let dir = "/pkg/acme/java/maven/com/acme/hello/1.1.0-SNAPSHOT";
+    for file in [
+        "hello-1.1.0-20261215.010203-1.jar",
+        "hello-1.1.0-20261215.020304-2.jar",
+        "hello-1.1.0-20261215.020304-2-sources.jar",
+    ] {
+        let put = send(
+            &app,
+            "PUT",
+            &format!("{dir}/{file}"),
+            &tok.secret,
+            file.to_owned(),
+        )
+        .await;
+        assert_eq!(put.status(), StatusCode::CREATED);
+    }
+
+    let metadata = send(
+        &app,
+        "GET",
+        &format!("{dir}/maven-metadata.xml"),
+        &tok.secret,
+        Body::empty(),
+    )
+    .await;
+    let xml = String::from_utf8(bytes_body(metadata).await).unwrap();
+    assert!(
+        xml.contains("<timestamp>20261215.020304</timestamp>\n      <buildNumber>2</buildNumber>"),
+        "{xml}"
+    );
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn maven_release_metadata_skips_snapshots() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let reg = create_registry(&app, "acme", "java", "maven", RegistryVisibility::Private).await;
+    let tok = create_token(&app, reg.id, "deploy", TokenScope::Write).await;
+    for path in [
+        "1.0.0/hello-1.0.0.jar",
+        "1.1.0-SNAPSHOT/hello-1.1.0-20261215.010203-1.jar",
+    ] {
+        let uri = format!("/pkg/acme/java/maven/com/acme/hello/{path}");
+        assert_eq!(
+            send(&app, "PUT", &uri, &tok.secret, path.to_owned())
+                .await
+                .status(),
+            StatusCode::CREATED
+        );
+    }
+
+    let metadata = send(
+        &app,
+        "GET",
+        "/pkg/acme/java/maven/com/acme/hello/maven-metadata.xml",
+        &tok.secret,
+        Body::empty(),
+    )
+    .await;
+    let xml = String::from_utf8(bytes_body(metadata).await).unwrap();
+    assert!(
+        xml.contains("<latest>1.1.0-SNAPSHOT</latest>\n    <release>1.0.0</release>"),
+        "{xml}"
+    );
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn maven_serves_sha512_checksums() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let reg = create_registry(&app, "acme", "java", "maven", RegistryVisibility::Private).await;
+    let tok = create_token(&app, reg.id, "deploy", TokenScope::Write).await;
+    let jar = "/pkg/acme/java/maven/com/acme/hello/1.0.0/hello-1.0.0.jar";
+    assert_eq!(
+        send(&app, "PUT", jar, &tok.secret, "jar-bytes")
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+
+    let checksum = send(
+        &app,
+        "GET",
+        &format!("{jar}.sha512"),
+        &tok.secret,
+        Body::empty(),
+    )
+    .await;
+    let expected =
+        crate::packages::storage::hex_lower(&<sha2::Sha512 as sha2::Digest>::digest(b"jar-bytes"));
+    assert_eq!(
+        String::from_utf8(bytes_body(checksum).await).unwrap(),
+        expected
+    );
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn identical_uploads_keep_one_stored_object() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let reg = create_registry(
+        &app,
+        "acme",
+        "files",
+        "generic",
+        RegistryVisibility::Private,
+    )
+    .await;
+    let tok = create_token(&app, reg.id, "ci", TokenScope::Write).await;
+    // A retried upload and the same bytes under a new version both reuse the first object.
+    for version in ["1.0.0", "1.0.0", "1.0.1"] {
+        let uri = format!("/pkg/acme/files/generic/tool/{version}/tool.bin");
+        assert_eq!(
+            send(&app, "PUT", &uri, &tok.secret, "tool-bytes")
+                .await
+                .status(),
+            StatusCode::CREATED
+        );
+    }
+
+    let storage = server.package_storage.as_ref().unwrap();
+    let registry_root = object_store::path::Path::from(format!(
+        "{}/.crab/packages/{}",
+        storage.prefix,
+        reg.id.simple()
+    ));
+    assert_eq!(
+        storage
+            .store
+            .list_prefix(&registry_root)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn npm_deprecate_marks_and_clears_versions() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let reg = create_registry(&app, "acme", "js", "npm", RegistryVisibility::Private).await;
+    let tok = create_token(&app, reg.id, "npm-ci", TokenScope::Write).await;
+    let tgz = STANDARD.encode(b"\x1f\x8b\x08\x00deprecate-demo");
+    let publish = json!({
+        "name": "hello",
+        "versions": { "1.0.0": { "name": "hello", "version": "1.0.0" } },
+        "_attachments": { "hello-1.0.0.tgz": { "data": tgz } }
+    });
+    let put = send(
+        &app,
+        "PUT",
+        "/pkg/acme/js/npm/hello",
+        &tok.secret,
+        publish.to_string(),
+    )
+    .await;
+    assert_eq!(put.status(), StatusCode::CREATED);
+
+    // `npm deprecate` re-sends the packument without attachments; "" undoes it.
+    let mut deprecated = Vec::new();
+    for message in ["use 2.x", ""] {
+        let packument = json!({
+            "name": "hello",
+            "versions": { "1.0.0": { "name": "hello", "version": "1.0.0", "deprecated": message } }
+        });
+        let put = send(
+            &app,
+            "PUT",
+            "/pkg/acme/js/npm/hello",
+            &tok.secret,
+            packument.to_string(),
+        )
+        .await;
+        assert_eq!(put.status(), StatusCode::OK);
+        let read = json_body(
+            send(
+                &app,
+                "GET",
+                "/pkg/acme/js/npm/hello",
+                &tok.secret,
+                Body::empty(),
+            )
+            .await,
+        )
+        .await;
+        deprecated.push(read["versions"]["1.0.0"]["deprecated"].clone());
+    }
+    assert_eq!(deprecated, [json!("use 2.x"), Value::Null]);
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn npm_publish_without_tarball_is_rejected() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let reg = create_registry(&app, "acme", "js", "npm", RegistryVisibility::Private).await;
+    let tok = create_token(&app, reg.id, "npm-ci", TokenScope::Write).await;
+    let packument = json!({
+        "name": "hello",
+        "versions": { "1.0.0": { "name": "hello", "version": "1.0.0" } }
+    });
+
+    let put = send(
+        &app,
+        "PUT",
+        "/pkg/acme/js/npm/hello",
+        &tok.secret,
+        packument.to_string(),
+    )
+    .await;
+    assert_eq!(put.status(), StatusCode::BAD_REQUEST);
     close(&server).await;
 }

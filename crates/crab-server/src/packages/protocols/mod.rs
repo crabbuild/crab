@@ -369,6 +369,14 @@ pub(crate) struct AssetDigests {
     pub md5: String,
 }
 
+/// Hashes on the blocking pool: four digests over an upload of up to 256 MiB
+/// would otherwise stall a runtime worker. `None` means the task did not finish.
+pub(crate) async fn asset_digests(bytes: Bytes) -> Option<AssetDigests> {
+    tokio::task::spawn_blocking(move || compute_asset_digests(&bytes))
+        .await
+        .ok()
+}
+
 pub(crate) fn compute_asset_digests(bytes: &[u8]) -> AssetDigests {
     let sha256_bytes = Sha256::digest(bytes);
     let sha512_bytes = Sha512::digest(bytes);
@@ -413,7 +421,9 @@ pub(crate) async fn stage_and_commit_asset(
     bytes: Bytes,
     params: CommitAssetParams,
 ) -> Result<(PublishPackageOutcome, AssetDigests, u64), ProtocolError> {
-    let digests = compute_asset_digests(&bytes);
+    let digests = asset_digests(bytes.clone())
+        .await
+        .ok_or_else(|| ProtocolError::unavailable("failed to hash package asset"))?;
     let size = bytes.len() as u64;
     let storage = package_storage(server)?;
     let staged = storage
@@ -461,47 +471,33 @@ pub(crate) async fn stage_and_commit_asset(
         .await?
         .output;
 
-    match &outcome {
+    if !matches!(
+        outcome,
+        PublishPackageOutcome::Published {
+            discard_staged_blob: false,
+            ..
+        }
+    ) {
+        storage
+            .delete_blob_best_effort(
+                auth.registry.id,
+                auth.registry.storage_generation,
+                staged.locator_id,
+                staged.storage_kind,
+            )
+            .await;
+    }
+    match outcome {
         PublishPackageOutcome::Published { .. } => Ok((outcome, digests, size)),
-        PublishPackageOutcome::VersionExists => {
-            storage
-                .delete_blob_best_effort(
-                    auth.registry.id,
-                    auth.registry.storage_generation,
-                    staged.locator_id,
-                    staged.storage_kind,
-                )
-                .await;
-            Err(ProtocolError::conflict(
-                "package version already exists and cannot be overwritten",
-            ))
-        }
-        PublishPackageOutcome::AssetConflict => {
-            storage
-                .delete_blob_best_effort(
-                    auth.registry.id,
-                    auth.registry.storage_generation,
-                    staged.locator_id,
-                    staged.storage_kind,
-                )
-                .await;
-            Err(ProtocolError::conflict(
-                "asset filename already published with different content",
-            ))
-        }
-        PublishPackageOutcome::VersionDeleted => {
-            storage
-                .delete_blob_best_effort(
-                    auth.registry.id,
-                    auth.registry.storage_generation,
-                    staged.locator_id,
-                    staged.storage_kind,
-                )
-                .await;
-            Err(ProtocolError::conflict(
-                "package version is soft-deleted; restore or use a new version",
-            ))
-        }
+        PublishPackageOutcome::VersionExists => Err(ProtocolError::conflict(
+            "package version already exists and cannot be overwritten",
+        )),
+        PublishPackageOutcome::AssetConflict => Err(ProtocolError::conflict(
+            "asset filename already published with different content",
+        )),
+        PublishPackageOutcome::VersionDeleted => Err(ProtocolError::conflict(
+            "package version is soft-deleted; restore or use a new version",
+        )),
     }
 }
 

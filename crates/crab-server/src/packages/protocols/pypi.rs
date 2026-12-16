@@ -351,7 +351,9 @@ async fn handle_twine_upload(
         return Err(ProtocolError::bad_request("invalid PyPI filename"));
     }
 
-    let digests = super::compute_asset_digests(&file_bytes);
+    let digests = super::asset_digests(file_bytes.clone())
+        .await
+        .ok_or_else(|| ProtocolError::unavailable("failed to hash PyPI distribution"))?;
     if let Some(declared_sha) = form.first_text("sha256_digest").filter(|s| !s.is_empty()) {
         let normalized_sha = format!("sha256:{}", declared_sha.to_ascii_lowercase());
         if normalized_sha != digests.sha256 {

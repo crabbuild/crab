@@ -12,15 +12,16 @@ use bytes::Bytes;
 use serde_json::{Map, Value, json};
 
 use super::{
-    CommitAssetParams, ProtocolAction, ProtocolError, authorize_protocol, public_base_url,
-    stage_and_commit_asset, stream_blob_response,
+    AuthorizedProtocol, CommitAssetParams, ProtocolAction, ProtocolError, authorize_protocol,
+    public_base_url, stage_and_commit_asset, stream_blob_response,
 };
 use crate::{
     cells::{
         Address,
         package_registry::artifacts::{
             DeletePackageTag, DeletePackageTagInput, ListActivePackageVersions, PackageDetail,
-            ResolvePackageAsset, ResolvePackageAssetInput, SetPackageTag, SetPackageTagInput,
+            PackageVersionRecord, ResolvePackageAsset, ResolvePackageAssetInput, SetPackageTag,
+            SetPackageTagInput, SetPackageYank, SetPackageYankInput,
         },
     },
     packages::{ECOSYSTEM_NPM, cell_identity, cells},
@@ -296,10 +297,13 @@ async fn handle_npm_publish(
         .get("versions")
         .and_then(Value::as_object)
         .ok_or_else(|| ProtocolError::bad_request("missing npm versions map"))?;
-    let attachments = payload
+    let Some(attachments) = payload
         .get("_attachments")
         .and_then(Value::as_object)
-        .ok_or_else(|| ProtocolError::bad_request("missing npm _attachments map"))?;
+        .filter(|attachments| !attachments.is_empty())
+    else {
+        return set_npm_deprecations(server, &auth, package, versions).await;
+    };
 
     let dist_tags = payload
         .get("dist-tags")
@@ -401,6 +405,56 @@ async fn handle_npm_publish(
     Ok((StatusCode::CREATED, Json(json!({ "ok": true }))).into_response())
 }
 
+/// Applies `npm deprecate`, which re-sends the packument without attachments
+/// and sets `deprecated` (empty to undo) on the versions it changes. The message
+/// is the version's yank reason, which packuments serve as `deprecated`.
+async fn set_npm_deprecations(
+    server: &Server,
+    auth: &AuthorizedProtocol,
+    package: &str,
+    versions: &Map<String, Value>,
+) -> Result<Response, ProtocolError> {
+    let current = load_npm_detail(server, auth.registry.id, package)
+        .await?
+        .map(|detail| detail.versions)
+        .unwrap_or_default();
+    // A publish that lost its tarball must still fail rather than look applied.
+    if versions
+        .keys()
+        .any(|version| !current.iter().any(|v| &v.record.version == version))
+    {
+        return Err(ProtocolError::bad_request("missing npm _attachments map"));
+    }
+    for ver in &current {
+        let Some(message) = versions
+            .get(&ver.record.version)
+            .and_then(|meta| meta.get("deprecated"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let reason = (!message.is_empty()).then(|| message.to_owned());
+        // Clients echo every served message; only changed ones are edits.
+        if reason == deprecation(&ver.record) {
+            continue;
+        }
+        cells(server)?
+            .command::<SetPackageYank>(
+                Address::PackageRegistry(auth.registry.id),
+                cell_identity()?,
+                SetPackageYankInput {
+                    package: package.to_owned(),
+                    version: ver.record.version.clone(),
+                    yanked: reason.is_some(),
+                    reason,
+                    actor: auth.actor.clone(),
+                },
+            )
+            .await?;
+    }
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
 async fn load_npm_detail(
     server: &Server,
     registry_id: uuid::Uuid,
@@ -451,12 +505,7 @@ fn build_packument(
 
         ver_obj.insert("name".into(), Value::String(detail.package.clone()));
         ver_obj.insert("version".into(), Value::String(ver.record.version.clone()));
-        if ver.record.yanked {
-            let reason = ver
-                .record
-                .yank_reason
-                .clone()
-                .unwrap_or_else(|| "This version has been deprecated".to_owned());
+        if let Some(reason) = deprecation(&ver.record) {
             ver_obj.insert("deprecated".into(), Value::String(reason));
         }
 
@@ -504,13 +553,25 @@ fn build_packument(
 
         time_map.insert(
             ver.record.version.clone(),
-            Value::String(ver.record.created_at_ms.to_string()),
+            npm_time(ver.record.created_at_ms),
         );
     }
+    let modified = detail
+        .versions
+        .iter()
+        .map(|v| v.record.updated_at_ms)
+        .chain(detail.tags.iter().map(|t| t.updated_at_ms))
+        .max()
+        .map_or(Value::Null, npm_time);
+    if let Some(created) = detail.versions.iter().map(|v| v.record.created_at_ms).min() {
+        time_map.insert("created".into(), npm_time(created));
+    }
+    time_map.insert("modified".into(), modified.clone());
 
     if abbreviated {
         json!({
             "name": detail.package,
+            "modified": modified,
             "dist-tags": dist_tags,
             "versions": versions_map,
         })
@@ -529,6 +590,28 @@ fn build_packument(
             "readme": readme,
         })
     }
+}
+
+/// The `deprecated` message npm clients see for a version; yanks are deprecations.
+fn deprecation(record: &PackageVersionRecord) -> Option<String> {
+    record.yanked.then(|| {
+        record
+            .yank_reason
+            .clone()
+            .unwrap_or_else(|| "This version has been deprecated".to_owned())
+    })
+}
+
+/// npm clients `Date.parse` packument times and drop every version whose time is
+/// not a date, so install fails with ENOVERSIONS unless these are ISO 8601.
+fn npm_time(ms: u64) -> Value {
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .ok()
+        .and_then(|at| {
+            at.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .map_or(Value::Null, Value::String)
 }
 
 pub(crate) fn normalize_npm_name(raw: &str) -> Result<String, ProtocolError> {

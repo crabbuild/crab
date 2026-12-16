@@ -34,6 +34,9 @@ use crate::{
 };
 
 const JWT_TTL_SECS: u64 = 300;
+// Each scope costs a catalog lookup, even for anonymous callers. Clients send the
+// target plus one scope per cross-repository mount source, well under this bound.
+const MAX_TOKEN_SCOPES: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OciAction {
@@ -48,15 +51,6 @@ impl OciAction {
             Self::Pull => "pull",
             Self::Push => "push",
             Self::Delete => "delete",
-        }
-    }
-
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "pull" => Some(Self::Pull),
-            "push" => Some(Self::Push),
-            "delete" => Some(Self::Delete),
-            _ => None,
         }
     }
 }
@@ -89,7 +83,7 @@ struct OciTokenClaims {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     token_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pat_user: Option<IdentityKey>,
+    pat_id: Option<Uuid>,
     #[serde(default)]
     anonymous: bool,
     #[serde(default)]
@@ -170,6 +164,14 @@ pub(crate) async fn token_endpoint(
         }
     }
 
+    scopes.sort_unstable();
+    scopes.dedup();
+    if scopes.len() > MAX_TOKEN_SCOPES {
+        return Err(OciError::new(
+            OciErrorCode::Denied,
+            "too many scopes requested",
+        ));
+    }
     let service = service.unwrap_or_else(|| host.clone());
     let cred = if headers.contains_key(header::AUTHORIZATION) {
         parse_basic_credentials(&server, &headers).await
@@ -188,7 +190,7 @@ pub(crate) async fn token_endpoint(
     let mut bound_registry_id = None;
     let mut bound_token_id = None;
     let mut bound_token_digest = None;
-    let mut pat_user = None;
+    let mut pat_id = None;
     let mut anonymous = false;
 
     match &cred {
@@ -230,14 +232,12 @@ pub(crate) async fn token_endpoint(
             }
         }
         BasicCred::PersonalToken(principal) => {
-            let Some(identity) = principal.identity() else {
+            let (Some(identity), Some(token)) = (principal.identity(), principal.personal_token())
+            else {
                 return Err(OciError::unauthorized(None));
             };
             subject = format!("{}:{}", identity.issuer, identity.subject);
-            pat_user = Some(IdentityKey {
-                issuer: identity.issuer.clone(),
-                subject: identity.subject.clone(),
-            });
+            pat_id = Some(token.grant_identity().0);
             for scope_str in &scopes {
                 let Some((repo, actions)) = parse_scope(scope_str) else {
                     continue;
@@ -293,7 +293,7 @@ pub(crate) async fn token_endpoint(
         registry_id: bound_registry_id,
         token_id: bound_token_id,
         token_digest: bound_token_digest,
-        pat_user,
+        pat_id,
         anonymous,
         access: granted_access,
     };
@@ -437,8 +437,26 @@ pub(crate) async fn authorize_repo(
             if !scope_allows_action(verified.scope, action) {
                 return Err(OciError::denied("insufficient token scope"));
             }
-        } else if let Some(pat_user) = claims.pat_user {
-            if !pat_identity_allows(server, &pat_user, &registry, action).await? {
+        } else if let Some(pat_id) = claims.pat_id {
+            // Like registry and Xet tokens, recheck the issuing PAT on every request
+            // so revocation, expiry and scope loss apply before this token expires.
+            let principal = match &server.auth {
+                Some(auth) => auth.personal_token_grant(pat_id).await.map_err(|_| {
+                    OciError::new(OciErrorCode::Unavailable, "credential state unavailable")
+                })?,
+                None => None,
+            };
+            let Some(principal) = principal else {
+                return Err(OciError::unauthorized(Some(bearer_challenge(
+                    server,
+                    headers,
+                    Some(&scope_hint),
+                ))));
+            };
+            if pat_allowed_actions(server, &principal, &registry, &[action])
+                .await?
+                .is_empty()
+            {
                 return Err(OciError::denied("insufficient permissions for registry"));
             }
         } else {
@@ -710,19 +728,6 @@ async fn pat_allowed_actions(
     Ok(allowed)
 }
 
-async fn pat_identity_allows(
-    server: &Server,
-    identity: &IdentityKey,
-    registry: &RegistryRecord,
-    action: OciAction,
-) -> Result<bool, OciError> {
-    let is_member = identity_belongs_to_owner(server, identity, &registry.owner).await?;
-    Ok(match action {
-        OciAction::Pull => registry.visibility == RegistryVisibility::Public || is_member,
-        OciAction::Push | OciAction::Delete => is_member,
-    })
-}
-
 async fn identity_is_any_org_member(
     server: &Server,
     identity: &IdentityKey,
@@ -816,9 +821,12 @@ fn parse_scope(raw: &str) -> Option<(OciRepoName, Vec<OciAction>)> {
     let rest = raw.strip_prefix("repository:")?;
     let (repo_part, actions_part) = rest.rsplit_once(':')?;
     let repo = OciRepoName::parse_repository_scope(repo_part).ok()?;
-    let actions: Vec<OciAction> = actions_part
-        .split(',')
-        .filter_map(|part| OciAction::parse(part.trim()))
+    let requested: Vec<&str> = actions_part.split(',').map(str::trim).collect();
+    let actions: Vec<OciAction> = [OciAction::Pull, OciAction::Push, OciAction::Delete]
+        .into_iter()
+        // Distribution and Quay read "*" as every action the caller holds;
+        // containers/image (skopeo, podman) requests it to delete images.
+        .filter(|action| requested.iter().any(|r| *r == "*" || *r == action.as_str()))
         .collect();
     if actions.is_empty() {
         return None;

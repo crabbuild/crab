@@ -201,6 +201,9 @@ pub(crate) enum PublishPackageOutcome {
         publication_id: Uuid,
         created_version: bool,
         created_asset: bool,
+        /// The digest was already stored under another locator, so nothing
+        /// references the caller's staged object and it must be deleted.
+        discard_staged_blob: bool,
     },
     VersionExists,
     AssetConflict,
@@ -309,7 +312,7 @@ impl Mutation for PublishPackageAsset {
             }
         };
 
-        upsert_registry_blob(
+        let (blob, _) = upsert_registry_blob(
             context,
             &input.digest,
             input.size,
@@ -390,6 +393,7 @@ impl Mutation for PublishPackageAsset {
             publication_id,
             created_version,
             created_asset,
+            discard_staged_blob: blob.locator_id != input.locator_id,
         }))
     }
 }
