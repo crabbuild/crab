@@ -1,7 +1,7 @@
 use super::*;
 
 /// Durable import-job authority scope, independent of a mutable account handle.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Hash, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum JobScope {
     Account { digest: String },
@@ -9,7 +9,7 @@ pub enum JobScope {
 }
 
 /// Exact durable import identity within its original authority scope.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Hash, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobKey {
     pub scope: JobScope,

@@ -147,3 +147,57 @@ fn profile_validation_preserves_unicode_names_and_rejects_ambiguous_or_unbounded
     assert!(validate_profile(&"a".repeat(40), "Alice").is_err());
     assert!(validate_profile("alice", &"🦀".repeat(101)).is_err());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn actor_by_handle_resolves_current_handle_and_follows_renames() {
+    let server = fixtures::fixture().await;
+    let client = server.cells().unwrap();
+    client.initialize(Address::Directory).await.unwrap();
+    assert_eq!(
+        client
+            .query::<GetActorByHandle>(Address::Directory, None, "alice".into())
+            .await
+            .unwrap()
+            .output,
+        None
+    );
+    let input = create("alice", "alice");
+    let created = saved(write::<CreateProfile>(&client, input.clone()).await);
+    assert_eq!(
+        client
+            .query::<GetActorByHandle>(Address::Directory, None, "alice".into())
+            .await
+            .unwrap()
+            .output,
+        Some(created.clone())
+    );
+    let renamed = saved(
+        write::<EditProfile>(
+            &client,
+            EditProfileInput {
+                identity: input.identity,
+                version: 1,
+                handle: "alice-renamed".into(),
+                name: "Alice".into(),
+            },
+        )
+        .await,
+    );
+    assert_eq!(
+        client
+            .query::<GetActorByHandle>(Address::Directory, None, "alice".into())
+            .await
+            .unwrap()
+            .output,
+        None
+    );
+    assert_eq!(
+        client
+            .query::<GetActorByHandle>(Address::Directory, None, "alice-renamed".into())
+            .await
+            .unwrap()
+            .output,
+        Some(renamed)
+    );
+    fixtures::close(&server).await;
+}

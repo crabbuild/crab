@@ -36,6 +36,11 @@
   --ring: hsl(0 0% 40%);
   --radius: 0.5rem;
   --overlay: rgb(0 0 0 / 20%);
+  --contrib-0: hsl(210 20% 94%);
+  --contrib-1: hsl(136 62% 77%);
+  --contrib-2: hsl(137 58% 54%);
+  --contrib-3: hsl(136 56% 42%);
+  --contrib-4: hsl(137 61% 27%);
 }
 
 .dark,
@@ -67,6 +72,11 @@
   --ring: hsl(0 0% 63%);
   --shadow-overlay: 0 8px 24px rgb(0 0 0 / 40%), 0 0 0 1px var(--border);
   --overlay: rgb(0 0 0 / 60%);
+  --contrib-0: hsl(215 19% 13%);
+  --contrib-1: hsl(146 66% 18%);
+  --contrib-2: hsl(145 90% 25%);
+  --contrib-3: hsl(138 66% 40%);
+  --contrib-4: hsl(135 68% 56%);
 }
 
 :root {

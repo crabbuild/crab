@@ -18,7 +18,8 @@ use crate::{
         Address,
         directory::{
             self, ActorProfile, CreateProfile, CreateProfileInput, EditProfile, EditProfileInput,
-            GetActor, GetOwnProfile, IdentityKey, LookupIdentities, ProfileOutcome,
+            GetActor, GetActorByHandle, GetOwnProfile, IdentityKey, LookupIdentities,
+            ProfileOutcome,
             avatar::{AvatarConfig, GetOwnAvatar, SetAvatarInput, SetOwnAvatar},
         },
     },
@@ -58,6 +59,7 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
         .route("/api/profile", get(own).post(create).patch(edit))
         .route("/api/profile/avatar", get(get_avatar).put(put_avatar))
         .route("/api/actors/{id}", get(actor))
+        .route("/api/actors/by-handle/{handle}", get(actor_by_handle))
         .route("/api/actors/{id}/repositories", get(repositories))
         .route(
             "/api/profile/review-availability",
@@ -163,6 +165,27 @@ async fn actor(
     let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
     let profile = app::query_output(cells.query::<GetActor>(Address::Directory, None, id).await)?
         .ok_or(app::Error::NotFound)?;
+    app::account(&principal)?;
+    Ok(Json(profile))
+}
+
+async fn actor_by_handle(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(handle): Path<String>,
+) -> Result<Json<ActorProfile>> {
+    app::account(&principal)?;
+    let handle = handle.trim().to_ascii_lowercase();
+    if directory::validate_handle(&handle).is_err() {
+        return Err(app::Error::NotFound);
+    }
+    let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
+    let profile = app::query_output(
+        cells
+            .query::<GetActorByHandle>(Address::Directory, None, handle)
+            .await,
+    )?
+    .ok_or(app::Error::NotFound)?;
     app::account(&principal)?;
     Ok(Json(profile))
 }

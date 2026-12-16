@@ -316,6 +316,8 @@ async function fixture(page: Page) {
         },
       });
     }
+    if (path.startsWith("/api/actors/by-handle/") || path === "/api/profile")
+      return route.fulfill({ status: 404 });
     throw new Error(`Unexpected request: ${method} ${path}`);
   });
   return state;
@@ -920,6 +922,8 @@ test("organization owners delete and restore repositories", async ({
       return route.fulfill({ json: { version: 0, enabled: ["merge_commit"] } });
     if (pathname.endsWith("/pulls/recent-pushes"))
       return route.fulfill({ json: { items: [] } });
+    if (pathname.endsWith("/releases"))
+      return route.fulfill({ json: { items: [], next: null } });
     if (pathname === deletion) {
       if (request.method() === "GET")
         return route.fulfill({

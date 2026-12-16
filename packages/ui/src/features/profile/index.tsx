@@ -14,7 +14,6 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import type { Theme } from "@/app/theme/control";
-import { timestamp } from "@/components/discussion/time";
 import { Link } from "@/components/navigation/link";
 import {
   SettingsNav,
@@ -33,7 +32,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import type { OrganizationMembershipEntry } from "@/features/organizations/choices";
 import { useOrganizationDirectory } from "@/features/organizations/directory";
-import { BrowseRepositories } from "@/features/repository/catalog-browse";
+export { UserProfile } from "./user-home";
 import { useRequest } from "@/lib/api";
 import type { CodeTheme } from "@/lib/code-theme";
 import type {
@@ -42,7 +41,7 @@ import type {
   OwnProfile,
   Session,
 } from "@/lib/contracts";
-import { organizationHref } from "@/lib/organization-route";
+import { organizationHref, profileHref } from "@/lib/organization-route";
 import { ProfileAvatarPicker } from "./avatar-picker";
 import { ProfileForm } from "./form";
 import { PersonalAccessTokensSettingsPanel } from "./personal-access-tokens";
@@ -306,7 +305,7 @@ export function ProfileSettings({
 
           {activeProfile && (
             <Button asChild variant="outline" size="sm">
-              <Link href={`/-/users/${encodeURIComponent(activeProfile.id)}`}>
+              <Link href={profileHref(activeProfile)}>
                 Go to your personal profile
                 <ExternalLinkIcon data-icon="inline-end" aria-hidden="true" />
               </Link>
@@ -423,81 +422,6 @@ function PublicProfileSettings({
           onSaved={onAvatarSaved}
         />
       </div>
-    </section>
-  );
-}
-
-export function UserProfile({
-  id,
-  repositories,
-  url,
-}: {
-  id: string;
-  repositories: boolean;
-  url: URL;
-}) {
-  const href = `/-/users/${encodeURIComponent(id)}`;
-  const actor = useRequest<ActorProfile>(
-    `/api/actors/${encodeURIComponent(id)}`,
-  );
-  return (
-    <section className="account-profile">
-      <Result state={actor} timingLabel="Actor profile">
-        {(profile) => (
-          <>
-            <header className="mb-5 flex min-w-0 items-center gap-4">
-              <UserAvatar
-                name={profile.handle || profile.name}
-                avatar={profile.avatar}
-                size={64}
-                className="border-2 border-border shadow-xs"
-              />
-              <div className="min-w-0 wrap-anywhere">
-                <h1
-                  dir="auto"
-                  className="m-0 text-2xl font-semibold tracking-tight"
-                >
-                  {profile.name}
-                </h1>
-                <p className="mt-1 text-sm text-muted-foreground">
-                  @{profile.handle}
-                </p>
-              </div>
-            </header>
-            <nav
-              aria-label="User profile"
-              className="mb-5 flex flex-wrap gap-2 border-b pb-3"
-            >
-              <Button asChild variant={repositories ? "ghost" : "secondary"}>
-                <Link
-                  href={href}
-                  aria-current={repositories ? undefined : "page"}
-                >
-                  Overview
-                </Link>
-              </Button>
-              <Button asChild variant={repositories ? "secondary" : "ghost"}>
-                <Link
-                  href={`${href}/repositories`}
-                  aria-current={repositories ? "page" : undefined}
-                >
-                  Repositories
-                </Link>
-              </Button>
-            </nav>
-            {repositories ? (
-              <BrowseRepositories
-                url={url}
-                scope={{ kind: "profile", actor: id }}
-              />
-            ) : (
-              <p className="text-sm text-muted-foreground">
-                Joined {timestamp(profile.created_at_ms)}
-              </p>
-            )}
-          </>
-        )}
-      </Result>
     </section>
   );
 }

@@ -227,6 +227,14 @@ test("publishes and browses GitHub-style releases and source tags", async ({
   await expect(
     page.getByRole("heading", { name: "Release list" }),
   ).toBeVisible();
+  await page.getByRole("button", { name: "Collapse sidebar" }).click();
+  await expect(page.getByRole("heading", { name: "Release list" })).toHaveCount(
+    0,
+  );
+  await page.getByRole("button", { name: "Expand sidebar" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Release list" }),
+  ).toBeVisible();
   await expect(page.getByText("Browse code without cloning.")).toBeVisible();
   await expect(page.getByText("Pre-release")).toBeVisible();
   await expect(
@@ -256,6 +264,12 @@ test("publishes and browses GitHub-style releases and source tags", async ({
   await page.getByRole("link", { name: "Draft a new release" }).click();
   await expect(
     page.getByRole("heading", { name: "New release" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Tagging suggestions" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Semantic versioning" }),
   ).toBeVisible();
   await page.getByLabel("Tag name").fill("v1.0.0");
   await chooseSelectOption(page.getByLabel("Target"), "refs/heads/main");
@@ -319,10 +333,17 @@ test("publishes and browses GitHub-style releases and source tags", async ({
   await page.getByRole("button", { name: "Edit Crab 1.0 final" }).click();
   await page.getByRole("button", { name: "Publish release" }).click();
   await expect(page.getByText("Draft", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Latest", { exact: true })).toBeVisible();
   await expect(
     page.getByRole("link", { name: "Source code (zip)" }),
   ).toBeVisible();
   expect(publishedTag).toEqual({ name: "refs/tags/v1.0.0", oid: main });
+
+  await page.goto("/team/project/releases/latest");
+  await expect(
+    page.getByRole("heading", { name: "Crab 1.0 final" }),
+  ).toBeVisible();
+  await expect(page.getByText("Latest", { exact: true })).toBeVisible();
 
   await page.getByRole("button", { name: "Edit Crab 1.0 final" }).click();
   await page.getByLabel("Release title").fill("Crab 1.0 patched");
@@ -349,4 +370,194 @@ test("publishes and browses GitHub-style releases and source tags", async ({
   ).toHaveCount(0);
   await page.getByRole("link", { name: "Tags", exact: true }).click();
   await expect(page.getByRole("link", { name: "v1.0.0" })).toBeVisible();
+});
+
+test("attaches binaries from New release and shows Latest release on repository overview", async ({
+  page,
+}) => {
+  const release = {
+    number: 1,
+    tag_name: "v2.0.0",
+    tag_oid: main as string | null,
+    target_oid: main,
+    title: "Crab 2.0",
+    body: "## Highlights\n\n- Attached release binary.",
+    prerelease: false,
+    draft: false,
+    version: 1,
+    assets: [] as Array<{
+      id: string;
+      name: string;
+      content_type: string;
+      size: number;
+      digest: string;
+      uploader: string;
+      created_at: number;
+    }>,
+    pending_assets: [],
+    author: "Alice",
+    created_at: Date.now() - 3_600_000,
+    published_at: (Date.now() - 3_600_000) as number | null,
+    updated_at: Date.now() - 3_600_000,
+  };
+  let created = false;
+  let uploadedAsset = false;
+
+  await page.route("**/api/**", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.pathname === "/api/session")
+      return route.fulfill({
+        json: {
+          authenticated: true,
+          mode: "oidc",
+          sign_in_id: "00000000-0000-4000-8000-000000000001",
+          csrf: "fixture-csrf",
+          user: {
+            issuer: "https://identity.example",
+            subject: "alice",
+            name: "Alice",
+          },
+        },
+      });
+    if (url.pathname === "/api/repos")
+      return route.fulfill({
+        json: {
+          repositories: [
+            {
+              id: "00000000-0000-4000-8000-000000000099",
+              owner: "team",
+              name: "project",
+              description: "A repository for our team.",
+              access: "write",
+              can_admin: true,
+              archive_version: 0,
+              archived: false,
+              protection_version: 0,
+              protected_branches: [],
+            },
+          ],
+        },
+      });
+    if (url.pathname.endsWith("/refs"))
+      return route.fulfill({
+        json: {
+          head: { name: "refs/heads/main", oid: main },
+          unborn_head: null,
+          refs: [{ name: "refs/heads/main", oid: main }],
+          generation: 1,
+        },
+      });
+    if (url.pathname.endsWith("/tree"))
+      return route.fulfill({
+        json: {
+          items: [],
+          next: null,
+          commit: main,
+          directory_oid: oldTag,
+          generation: 1,
+        },
+      });
+    if (url.pathname.endsWith("/tree-attribution"))
+      return route.fulfill({
+        json: {
+          state: "ready",
+          items: [],
+          commit: main,
+          directory_oid: oldTag,
+          generation: 1,
+        },
+      });
+    if (url.pathname.endsWith("/commit"))
+      return route.fulfill({
+        json: {
+          oid: main,
+          tree: oldTag,
+          parents: [],
+          author: "Alice",
+          author_seconds: 1_710_000_000,
+          message: "Initial commit",
+        },
+      });
+    if (url.pathname.endsWith("/commits"))
+      return route.fulfill({
+        json: {
+          items: [
+            {
+              oid: main,
+              tree: oldTag,
+              parents: [],
+              author: "Alice",
+              author_seconds: 1_710_000_000,
+              message: "Initial commit",
+            },
+          ],
+          next: null,
+        },
+      });
+    if (url.pathname.endsWith("/releases") && request.method() === "POST") {
+      created = true;
+      return route.fulfill({ status: 201, json: release });
+    }
+    if (
+      url.pathname.endsWith("/releases/1/assets") &&
+      request.method() === "POST"
+    ) {
+      uploadedAsset = true;
+      const name = url.searchParams.get("name") ?? "app.tar.gz";
+      release.assets.push({
+        id: url.searchParams.get("request_id") ?? "asset-1",
+        name,
+        content_type: "application/gzip",
+        size: Number(url.searchParams.get("size") ?? 12),
+        digest: `sha256:${url.searchParams.get("sha256")}`,
+        uploader: "Alice",
+        created_at: Date.now(),
+      });
+      release.version += 1;
+      return route.fulfill({ json: release });
+    }
+    if (url.pathname.endsWith("/pulls/recent-pushes"))
+      return route.fulfill({
+        json: { base_ref: "refs/heads/main", items: [] },
+      });
+    if (url.pathname.endsWith("/releases"))
+      return route.fulfill({
+        json: { items: created ? [release] : [], next: null },
+      });
+    if (url.pathname.endsWith("/releases/tag/v2.0.0"))
+      return route.fulfill({ json: release });
+    return route.fulfill({ status: 404, json: { error: "not found" } });
+  });
+
+  await page.goto("/team/project/releases/new");
+  await page.getByLabel("Tag name").fill("v2.0.0");
+  await page.getByLabel("Release title").fill("Crab 2.0");
+  await page
+    .getByRole("textbox", { name: "Release notes", exact: true })
+    .fill("## Highlights\n\n- Attached release binary.");
+  await page.locator('.release-dropzone input[type="file"]').setInputFiles({
+    name: "crab-linux-arm64.tar.gz",
+    mimeType: "application/gzip",
+    buffer: Buffer.from("binary-bytes"),
+  });
+  await expect(page.getByText("crab-linux-arm64.tar.gz")).toBeVisible();
+  await page.getByRole("button", { name: "Publish release" }).click();
+
+  await expect(page).toHaveURL(/\/releases\/tag\/v2\.0\.0$/);
+  expect(uploadedAsset).toBe(true);
+  await expect(
+    page.getByRole("link", { name: /crab-linux-arm64\.tar\.gz/ }),
+  ).toBeVisible();
+  await expect(page.getByText("Latest", { exact: true })).toBeVisible();
+
+  await page.goto("/team/project");
+  const aboutSidebar = page.getByRole("complementary", {
+    name: "About this repository",
+  });
+  await expect(
+    aboutSidebar.getByRole("link", { name: "Releases" }),
+  ).toBeVisible();
+  await expect(aboutSidebar.getByText("Crab 2.0")).toBeVisible();
+  await expect(aboutSidebar.getByText("Latest", { exact: true })).toBeVisible();
 });

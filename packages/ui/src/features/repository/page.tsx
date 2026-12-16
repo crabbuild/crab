@@ -10,6 +10,8 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { DiscussionWorkspace } from "@/components/discussion/workspace";
 import type { OrganizationView, Session } from "@/lib/contracts";
+import type { Release, ReleasePage } from "@/features/releases/api";
+import { relativeDate } from "@/lib/format";
 import { GitImport } from "@/features/imports";
 import {
   displayHex,
@@ -204,6 +206,12 @@ export function RepositoryPage({
       view === "forks"
       ? null
       : endpoint(repo, "refs"),
+  );
+  const overviewReleases = useRequest<ReleasePage>(
+    view === "code" && !route?.path && !publicReader
+      ? endpoint(repo, "releases", { limit: "20" })
+      : null,
+    repo.id,
   );
   const [createdRefs, setCreatedRefs] = useState<Ref[]>([]);
   const [deletedRefs, setDeletedRefs] = useState<string[]>([]);
@@ -1413,16 +1421,16 @@ export function RepositoryPage({
                                       >
                                         <IssueOpenedIcon /> Issues
                                       </Link>
-                                      <Link
-                                        href={repoHref(repo, {
-                                          view: "releases",
-                                        })}
-                                      >
-                                        <TagIcon /> Releases
-                                      </Link>
                                     </>
                                   )}
                                 </div>
+                              )}
+                              {!publicReader && (
+                                <OverviewReleasesSection
+                                  repo={repo}
+                                  page={overviewReleases.data}
+                                  canWrite={canWrite}
+                                />
                               )}
                               {data.refs.some((ref) =>
                                 ref.name.startsWith("refs/heads/"),
@@ -1462,5 +1470,94 @@ export function RepositoryPage({
         )}
       </div>
     </>
+  );
+}
+
+function OverviewReleasesSection({
+  repo,
+  page,
+  canWrite,
+}: {
+  repo: Repository;
+  page?: ReleasePage;
+  canWrite: boolean;
+}) {
+  const items = page?.items ?? [];
+  const latestPublished = items.find((item) => !item.draft && !item.prerelease);
+  const featured: Release | undefined =
+    latestPublished ?? items.find((item) => !item.draft) ?? items[0];
+  const isLatest = Boolean(
+    featured && latestPublished && featured.number === latestPublished.number,
+  );
+  const occurredAt = featured
+    ? featured.draft
+      ? featured.updated_at
+      : (featured.published_at ?? featured.created_at)
+    : 0;
+  const remaining = featured ? Math.max(0, items.length - 1) : 0;
+
+  return (
+    <div className="about-section repo-about-releases">
+      <h3 className="flex items-center gap-2">
+        <Link href={repoHref(repo, { view: "releases" })}>Releases</Link>
+        {items.length > 0 && (
+          <span className="repo-about-count">
+            {items.length}
+            {page?.next ? "+" : ""}
+          </span>
+        )}
+      </h3>
+      {featured ? (
+        <div className="grid gap-1.5 text-sm">
+          <Link
+            href={repoHref(repo, {
+              view: "releases",
+              release: featured.tag_name,
+            })}
+            className="flex items-start gap-2 font-medium text-foreground hover:text-primary"
+          >
+            <TagIcon className="mt-0.5 shrink-0 text-muted-foreground" />
+            <span className="min-w-0 flex-1">
+              <span className="flex flex-wrap items-center gap-1.5">
+                <span className="truncate">
+                  {featured.title || featured.tag_name}
+                </span>
+                {featured.draft ? (
+                  <Badge variant="secondary">Draft</Badge>
+                ) : isLatest ? (
+                  <Badge className="release-badge-latest">Latest</Badge>
+                ) : featured.prerelease ? (
+                  <Badge variant="warning">Pre-release</Badge>
+                ) : null}
+              </span>
+              <span className="block text-xs font-normal text-muted-foreground">
+                {relativeDate(Math.floor(occurredAt / 1000))}
+              </span>
+            </span>
+          </Link>
+          {remaining > 0 && (
+            <Link
+              href={repoHref(repo, { view: "releases" })}
+              className="text-xs text-muted-foreground hover:text-foreground"
+            >
+              + {remaining} release{remaining === 1 ? "" : "s"}
+              {page?.next ? "+" : ""}
+            </Link>
+          )}
+        </div>
+      ) : (
+        <div className="grid gap-1 text-xs text-muted-foreground">
+          <span>No releases published</span>
+          {canWrite && (
+            <Link
+              href={repoHref(repo, { view: "releases", action: "new" })}
+              className="text-info hover:underline"
+            >
+              Create a new release
+            </Link>
+          )}
+        </div>
+      )}
+    </div>
   );
 }

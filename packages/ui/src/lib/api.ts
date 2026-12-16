@@ -197,6 +197,7 @@ export interface Timing {
 export interface Loaded<T> {
   data?: T;
   error?: string;
+  status?: number;
   unavailable?: boolean;
   loading: boolean;
   timing?: Timing;
@@ -494,13 +495,30 @@ export function resumeGitImport(
   );
 }
 
+export function cancelGitImport(
+  lifetime: RequestLifetime,
+  id: string,
+  csrf: string,
+  signal: AbortSignal,
+  organization?: string,
+): Promise<GitImportJob> {
+  return postGitImport(
+    lifetime,
+    `${gitImportPath(organization)}/${encodeURIComponent(id)}/cancel`,
+    {},
+    csrf,
+    signal,
+  );
+}
+
 async function postGitImport(
   lifetime: RequestLifetime,
   path: string,
   input:
     | GitImportInput
     | { token?: string }
-    | { request_id: string; name: string },
+    | { request_id: string; name: string }
+    | Record<string, never>,
   csrf: string,
   signal: AbortSignal,
   repository?: string,
@@ -669,6 +687,7 @@ export function useRequest<T>(
           setState({
             loading: false,
             error: error instanceof Error ? error.message : "Request failed",
+            status: error instanceof RequestFailure ? error.status : undefined,
             unavailable: denied,
             url: address,
             repositoryId,

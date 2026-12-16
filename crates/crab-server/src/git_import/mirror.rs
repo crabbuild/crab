@@ -473,6 +473,23 @@ fn credential_path(root: &StorageRoot, repository: Uuid) -> object_store::path::
     mirror_path(root, repository, "credential.json")
 }
 
+/// Delete stored mirror credentials and status for a cancelled import.
+pub(super) async fn remove_artifacts(
+    root: &StorageRoot,
+    repository: Uuid,
+) -> Result<(), ImportError> {
+    for path in [
+        credential_path(root, repository),
+        status_path(root, repository),
+    ] {
+        match root.store.delete(&path).await {
+            Ok(()) | Err(crab_storage::StorageError::NotFound { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 async fn read_status(
     root: &StorageRoot,
     path: &object_store::path::Path,

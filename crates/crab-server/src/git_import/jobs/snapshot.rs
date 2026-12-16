@@ -255,12 +255,7 @@ impl Writer {
     }
 
     fn snapshot_path(&self, descriptor: &SnapshotDescriptor) -> object_store::path::Path {
-        self.root.path(&format!(
-            ".crab/http-server/v1/git-imports/{}/{}/snapshots/{}.json",
-            self.key.scope_path(),
-            self.key.id,
-            descriptor.body_blake3
-        ))
+        descriptor_path(&self.root, &self.key, descriptor)
     }
 
     pub(in crate::git_import) async fn pin(&self, snapshot: &Snapshot) -> Result<(), ImportError> {
@@ -325,6 +320,30 @@ impl Writer {
         }
         Ok(())
     }
+}
+
+pub(in crate::git_import) fn snapshots_prefix(
+    root: &StorageRoot,
+    key: &JobKey,
+) -> object_store::path::Path {
+    root.path(&format!(
+        ".crab/http-server/v1/git-imports/{}/{}/snapshots",
+        key.scope_path(),
+        key.id
+    ))
+}
+
+pub(in crate::git_import) fn descriptor_path(
+    root: &StorageRoot,
+    key: &JobKey,
+    descriptor: &SnapshotDescriptor,
+) -> object_store::path::Path {
+    root.path(&format!(
+        ".crab/http-server/v1/git-imports/{}/{}/snapshots/{}.json",
+        key.scope_path(),
+        key.id,
+        descriptor.body_blake3
+    ))
 }
 
 #[cfg(test)]

@@ -38,16 +38,16 @@ pub(super) async fn run_import(
     request: ValidatedImport,
     account: ImportAccount,
     id: Uuid,
+    cancellation: CancellationToken,
 ) {
     let finished = CancellationToken::new();
-    let cancellation = server.cancellation.child_token();
     let run = async {
         let result = async {
             job.update(jobs::State::Running, "Checking import progress")
                 .await?;
             let catalog = server.catalog().ok_or(ImportError::Unavailable)?;
             let repository_id = account.jobs(&catalog).repository_id(id)?;
-            import_repository(
+            Box::pin(import_repository(
                 &server,
                 &context,
                 &job,
@@ -55,7 +55,7 @@ pub(super) async fn run_import(
                 &account,
                 repository_id,
                 &cancellation,
-            )
+            ))
             .await
         }
         .await;

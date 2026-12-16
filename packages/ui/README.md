@@ -70,7 +70,9 @@ original request export and status link. They require offline operator inspectio
 a Git-format upgrade cannot recreate a missing original ref map. Only an
 authoritative `abandoned` job permits **Review a new import**. That explicit action
 preserves one abandoned nonsecret submission in the existing recovery envelope,
-then opens an editable fresh form. Submit allocates a distinct UUID. A timeout,
+then opens an editable fresh form. Non-legacy queued, running, interrupted, or
+failed imports can be cancelled interactively to abandon the job, clean up server
+artifacts, and unlock the form. Submit allocates a distinct UUID. A timeout,
 denial or unknown status never replaces the original intent.
 
 The format-2 local envelope has one current slot and one abandoned slot, bounded
