@@ -1,6 +1,8 @@
-//! Synchronous, authorized execution of retained table scans and native SQL.
+//! Authorized foreground and background execution of retained table scans and native SQL.
 pub(super) mod access;
+pub(super) mod admission;
 pub(super) mod batch;
+pub(super) mod history;
 
 use std::{process::Stdio, sync::Arc, time::Duration};
 
@@ -90,10 +92,17 @@ pub(super) fn busy() -> CatalogError {
     CatalogError::Unavailable("Table query capacity is unavailable".into())
 }
 
+#[derive(Deserialize, Default)]
+pub(super) struct Options {
+    #[serde(default)]
+    background: bool,
+}
+
 pub(super) async fn execute(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path(address): Path<(String, String)>,
+    axum::extract::Query(Options { background }): axum::extract::Query<Options>,
     Json(request): Json<Request>,
 ) -> Result<Response, CatalogError> {
     let repository = app::repository(&server, &principal, &address).map_err(super::app_failure)?;
@@ -119,6 +128,12 @@ pub(super) async fn execute(
         ));
     }
     request.tables()?;
+    let account = blake3::hash(&super::tree::canonical(&(&actor.issuer, &actor.subject))?);
+    let submission = crate::cells::repository::iceberg_history::Submission {
+        owner: history::owner(&repository, &actor)?,
+        statement_hash: blake3::hash(request.sql.as_bytes()).to_hex().to_string(),
+        background,
+    };
     let digest = blake3::hash(&super::tree::canonical(&(
         repository.ownership_epoch,
         repository.identity.placement_generation(),
@@ -128,6 +143,11 @@ pub(super) async fn execute(
     ))?)
     .to_hex()
     .to_string();
+    let digest = if background {
+        format!("background/{digest}")
+    } else {
+        digest
+    };
     let lease = Attempt {
         request: request.request_id,
         lease: Uuid::now_v7(),
@@ -137,9 +157,20 @@ pub(super) async fn execute(
     if server.iceberg.pressure.stalled() || !server.accepts_query_work() {
         return Err(busy());
     }
-    let permit = Arc::clone(&server.iceberg.queries)
-        .try_acquire_owned()
-        .map_err(|_| busy())?;
+    let ticket = server
+        .iceberg
+        .coordinators
+        .enter(account, repository.organization)?;
+    let permit = tokio::time::timeout(
+        Duration::from_secs(2),
+        server.iceberg.queries.clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| busy())?
+    .map_err(|_| busy())?;
+    if server.iceberg.pressure.stalled() || !server.accepts_query_work() {
+        return Err(busy());
+    }
     let bulk = read_admission::acquire_bulk(&server).map_err(|_| busy())?;
     let catalog = Catalog {
         server: Arc::clone(&server),
@@ -148,96 +179,120 @@ pub(super) async fn execute(
         reference,
     };
     let cancel = server.cancellation.child_token();
-    let _disconnect = cancel.clone().drop_guard();
+    let _disconnect = (!background).then(|| cancel.clone().drop_guard());
+    let (ack, accepted) = tokio::sync::oneshot::channel();
     // Keep cleanup tracked after a client disconnect. The Cell lease bounds
     // recovery if the process dies before it can release its attempt.
-    server
-        .receives
-        .spawn(async move {
-            let _bulk = bulk;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-            let candidate = tokio::select! {
-                _ = cancel.cancelled() => return Err(busy()),
-                _ = tokio::time::sleep_until(deadline) => return Err(busy()),
-                opened = Pinned::open(&catalog) => opened,
-            };
-            // Resolve first so admission and commit binding share one Cell
-            // transaction. No table lookup can precede the winning binding.
-            let commit = candidate.as_ref().ok().map(Pinned::commit);
-            let claimed = change(
-                &catalog.server,
-                &catalog.repository,
-                lease,
-                Action::Claim { digest, commit },
-            )
-            .await;
-            let (bound, resume) = match claimed {
-                Ok(Outcome::Claimed(commit)) => (commit, None),
-                Ok(Outcome::Resumed(job)) => (Some(job.commit.clone()), Some(job)),
-                other => {
-                    if let Ok(reader) = candidate {
-                        reader.finish(Ok(())).await?;
-                    }
-                    return Err(other.err().unwrap_or_else(busy));
+    let task = server.receives.spawn(async move {
+        let _ticket = ticket;
+        let _bulk = bulk;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        let candidate = tokio::select! {
+            _ = cancel.cancelled() => return Err(busy()),
+            _ = tokio::time::sleep_until(deadline) => return Err(busy()),
+            opened = Pinned::open(&catalog) => opened,
+        };
+        // Resolve first so admission and commit binding share one Cell
+        // transaction. No table lookup can precede the winning binding.
+        let commit = candidate.as_ref().ok().map(Pinned::commit);
+        let claimed = change(
+            &catalog.server,
+            &catalog.repository,
+            lease,
+            Action::Begin {
+                digest,
+                commit,
+                submission,
+            },
+        )
+        .await;
+        let (bound, resume) = match claimed {
+            Ok(Outcome::Unresolved) => return Err(candidate.err().unwrap_or_else(busy)),
+            Ok(Outcome::Claimed(commit)) => (commit, None),
+            Ok(Outcome::Resumed(job)) => (Some(job.commit.clone()), Some(job)),
+            other => {
+                if let Ok(reader) = candidate {
+                    reader.finish(Ok(())).await?;
                 }
-            };
-            let result = async {
-                let reader = match bound {
-                    Some(commit)
-                        if !candidate.as_ref().is_ok_and(|view| view.commit() == commit) =>
-                    {
-                        if let Ok(current) = candidate {
-                            current.finish(Ok(())).await?;
-                        }
-                        tokio::select! {
-                            _ = cancel.cancelled() => return Err(busy()),
-                            _ = tokio::time::sleep_until(deadline) => return Err(busy()),
-                            reader = Pinned::at(&catalog, &commit) => reader?,
-                        }
-                    }
-                    _ => candidate?,
-                };
-                run(&catalog, reader, &request, &cancel, deadline, lease, resume).await
+                if let Ok(Outcome::Existing(id)) = other {
+                    let _ = ack.send(id);
+                    return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
+                }
+                return Err(other.err().unwrap_or_else(busy));
             }
-            .await;
-            let result = async {
-                // Preserve a distributed job on transient storage or capacity
-                // failures. Explicit disconnects still discard the attempt.
-                let action = if !cancel.is_cancelled()
-                    && matches!(result, Err(CatalogError::Unavailable(_)))
-                {
-                    Action::Defer
-                } else {
-                    Action::Release
-                };
-                if change(&catalog.server, &catalog.repository, lease, action).await?
-                    != Outcome::Accepted
-                {
-                    return Err(busy());
+        };
+        // A 202 is safe only after the Cell has atomically pinned the
+        // revision and recorded this actor's run. Lost replies reuse its ID.
+        let _ = ack.send(lease.lease);
+        let result = async {
+            let reader = match bound {
+                Some(commit) if !candidate.as_ref().is_ok_and(|view| view.commit() == commit) => {
+                    if let Ok(current) = candidate {
+                        current.finish(Ok(())).await?;
+                    }
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(busy()),
+                        _ = tokio::time::sleep_until(deadline) => return Err(busy()),
+                        reader = Pinned::at(&catalog, &commit) => reader?,
+                    }
                 }
-                let output = result?;
+                _ => candidate?,
+            };
+            run(&catalog, reader, &request, &cancel, deadline, lease, resume).await
+        }
+        .await;
+        let result = async {
+            // Preserve a distributed job on transient storage or capacity
+            // failures. Explicit disconnects still discard the attempt.
+            let result = match result {
+                Ok(output) if background => authorize(&catalog).await.map(|()| output),
+                other => other,
+            };
+            let defer = !background
+                && !cancel.is_cancelled()
+                && matches!(result, Err(CatalogError::Unavailable(_)));
+            let done = history::completion(&result, background, cancel.is_cancelled());
+            let action = Action::Finish { done, defer };
+            if change(&catalog.server, &catalog.repository, lease, action).await?
+                != Outcome::Accepted
+            {
+                return Err(busy());
+            }
+            let output = result?;
+            if !background {
                 authorize(&catalog).await?;
-                Ok(output)
             }
-            .await;
-            catalog.audit("query", None, result.is_ok());
-            let (commit, inputs, bytes) = result?;
-            Ok((
-                [
-                    (header::CACHE_CONTROL.as_str(), "no-store"),
-                    (
-                        header::CONTENT_TYPE.as_str(),
-                        "application/vnd.apache.arrow.stream",
-                    ),
-                    ("x-crab-commit", commit.as_str()),
-                    ("x-crab-table-inputs", inputs.as_str()),
-                ],
-                super::snapshot::body(bytes, permit),
-            )
-                .into_response())
-        })
-        .await
-        .map_err(|_| busy())?
+            Ok(output)
+        }
+        .await;
+        catalog.audit("query", None, result.is_ok());
+        let (commit, inputs, bytes) = result?;
+        if background {
+            return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
+        }
+        Ok((
+            [
+                (header::CACHE_CONTROL.as_str(), "no-store"),
+                (
+                    header::CONTENT_TYPE.as_str(),
+                    "application/vnd.apache.arrow.stream",
+                ),
+                ("x-crab-commit", commit.as_str()),
+                ("x-crab-table-inputs", inputs.as_str()),
+            ],
+            super::snapshot::body(bytes, permit),
+        )
+            .into_response())
+    });
+    if background && let Ok(id) = accepted.await {
+        return Ok((
+            axum::http::StatusCode::ACCEPTED,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({"id":id})),
+        )
+            .into_response());
+    }
+    task.await.map_err(|_| busy())?
 }
 
 pub(super) async fn authorize(catalog: &Catalog) -> Result<(), CatalogError> {
@@ -360,14 +415,16 @@ pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, reques
         request,
         lease: Uuid::now_v7(),
     };
-    let Ok(Outcome::Resumed(job)) = change(server, repo, lease, Action::Resume).await else {
-        return;
+    let (job, background) = match change(server, repo, lease, Action::Resume).await {
+        Ok(Outcome::Resumed(job)) => (job, false),
+        Ok(Outcome::RecoverBackground(job)) => (job, true),
+        _ => return,
     };
     let result = async {
         let (catalog, request) = persisted(server, repo, &job).await?;
         let reader = Pinned::open(&catalog).await?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-        run(
+        let output = run(
             &catalog,
             reader,
             &request,
@@ -377,12 +434,17 @@ pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, reques
             Some(job),
         )
         .await?;
-        authorize(&catalog).await
+        authorize(&catalog).await?;
+        Ok(output)
     }
     .await;
-    let action = match result {
-        Ok(()) => Action::Seal,
+    let action = match &result {
         Err(CatalogError::Unavailable(_)) => Action::Defer,
+        _ if background => Action::Finish {
+            done: history::completion(&result, true, false),
+            defer: false,
+        },
+        Ok(_) => Action::Seal,
         Err(_) => Action::Release,
     };
     let finished = change(server, repo, lease, action).await;
@@ -408,7 +470,7 @@ impl Logical {
         reader: &Pinned<'_>,
         request: &Request,
     ) -> Result<(Self, Vec<Bound>), Failure> {
-        let mut worker = Worker::spawn(None)?;
+        let mut worker = Worker::iceberg(&catalog.server).await?;
         let mut bindings = Vec::new();
         for (table, snapshot) in request.tables()? {
             bindings.push(reader.bind(&table, snapshot).await?);
@@ -485,12 +547,25 @@ pub(crate) struct Worker {
     child: Child,
     stdin: ChildStdin,
     stdout: ChildStdout,
+    // Retain the private spill directory and its budget through child exit.
+    _scratch: Option<crate::local_disk::StagingDirectory>,
 }
 
 const MAX_RESULT: u64 = 4 << 20;
 
 impl Worker {
-    pub(crate) fn spawn(scratch: Option<&std::path::Path>) -> Result<Self, CatalogError> {
+    pub(super) async fn iceberg(server: &Server) -> Result<Self, CatalogError> {
+        let scratch = server
+            .local_staging
+            .create(super::scan_plan::SPILL_BYTES, &server.cancellation)
+            .await
+            .map_err(|_| busy())?;
+        Self::spawn(Some(scratch))
+    }
+
+    pub(crate) fn spawn(
+        scratch: Option<crate::local_disk::StagingDirectory>,
+    ) -> Result<Self, CatalogError> {
         #[cfg(test)]
         let exe = std::env::var_os("CRAB_HTTP_CELL_TEST_BINARY")
             .map(std::path::PathBuf::from)
@@ -502,8 +577,8 @@ impl Worker {
         #[cfg(not(test))]
         let exe = std::env::current_exe().map_err(|_| busy())?;
         let mut command = Command::new(exe);
-        if let Some(path) = scratch {
-            command.current_dir(path);
+        if let Some(directory) = &scratch {
+            command.current_dir(directory.path());
         }
         let mut child = command
             .arg("--sql-worker")
@@ -523,6 +598,7 @@ impl Worker {
             child,
             stdin,
             stdout,
+            _scratch: scratch,
         })
     }
 

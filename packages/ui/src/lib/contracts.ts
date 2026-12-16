@@ -56,6 +56,12 @@ export type Session = { sign_in_id: string | null, authenticated: boolean, mode:
 export type IcebergCompute = { revision: string, subjects: Array<string>, };
 
 // prettier-ignore
+export type IcebergRunState = "running" | "completed" | "failed" | "cancelled" | "interrupted" | "result_too_large";
+
+// prettier-ignore
+export type IcebergRun = { id: string, request_id: string, commit: string | null, started_ms: number, finished_ms: number | null, state: IcebergRunState, background: boolean, statement_hash: string, inputs: string | null, result_bytes: number, };
+
+// prettier-ignore
 export type IcebergSource = { alias: string, namespace: Array<string>, table: string, snapshot: string | null, };
 
 // prettier-ignore

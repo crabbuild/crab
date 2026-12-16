@@ -306,7 +306,7 @@ async fn scan(
     } else {
         None
     };
-    let mut worker = Worker::spawn(scratch.as_ref().map(|s| s.path())).map_err(worker_error)?;
+    let mut worker = Worker::spawn(scratch).map_err(worker_error)?;
     let plan = bind(&mut worker, sql, &root.schema, kind).await?;
     if task.is_some_and(|t| {
         root.rows != t.plan.rows

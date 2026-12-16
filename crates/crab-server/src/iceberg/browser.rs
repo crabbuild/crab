@@ -44,6 +44,10 @@ pub(crate) fn routes() -> Router<Arc<Server>> {
         "/api/repos/{owner}/{name}/tables/compute",
         get(super::query::access::manage).put(super::query::access::manage),
     );
+    let routes = routes.route(
+        "/api/repos/{owner}/{name}/tables/queries",
+        get(super::query::history::read),
+    );
     routes.layer(DefaultBodyLimit::max(64 * 1024))
 }
 

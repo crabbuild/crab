@@ -338,6 +338,13 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
   manifests, files, row groups, physical rows and storage reads. Elapsed time
   includes network transfer and decoding. Chart the result or export CSV or
   JSON. **Stop query** aborts the request. A retry starts a fresh execution.
+- **Run in background** submits the same pinned inputs. You can leave the
+  page after acknowledgement. Open **Query history** and choose **Refresh
+  history** to see status, commit, input snapshots, scan bytes and retained
+  size. **View result** opens a completed background result up to 64 KiB.
+  Reduce larger outputs or run them interactively. History shows your own
+  runs from the repository's 24-entry window. Active runs keep their slots.
+  Keep SQL separately if you need to rerun it.
 - Copy **Pinned revision** to share the commit and table selections. The link
   excludes SQL and results. A historical selection keeps its snapshot ID and
   recorded schema. The default selection uses the current schema and snapshot

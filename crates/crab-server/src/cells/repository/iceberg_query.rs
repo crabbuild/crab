@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{CLASS, Mutation, MutationResult, Read, Transaction};
+use super::{CLASS, Mutation, MutationResult, Read, Transaction, iceberg_history as history};
 use crate::{
     auth::Identity,
     cells::{Error, Result},
@@ -62,6 +62,15 @@ struct Work {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Action {
+    Begin {
+        digest: String,
+        commit: Option<String>,
+        submission: history::Submission,
+    },
+    Finish {
+        done: history::Completion,
+        defer: bool,
+    },
     Claim {
         digest: String,
         commit: Option<String>,
@@ -86,8 +95,11 @@ pub(crate) struct Input {
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Outcome {
+    Existing(Uuid),
+    Unresolved,
     Claimed(Option<String>),
     Resumed(Job),
+    RecoverBackground(Job),
     Accepted,
     Conflict,
     Expired,
@@ -100,6 +112,7 @@ struct Binding {
     digest: String,
     commit: Option<String>,
     expires: i64,
+    background: Option<Uuid>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -183,6 +196,7 @@ impl Ledger {
                     digest,
                     commit: commit.clone(),
                     expires: issued + RETRY_MS,
+                    background: None,
                 });
                 commit
             };
@@ -448,6 +462,32 @@ fn claim(
     let request = attempt.request;
     let pin = format!("{BINDINGS}{request}");
     let previous = cx.document::<Binding>(&pin)?;
+    let (action, submission) = if let Action::Begin {
+        digest,
+        commit,
+        submission,
+    } = action
+    {
+        if let Some(old) = &previous
+            && let Some(id) = old.background
+        {
+            // A lost acknowledgement must never create a second background run,
+            // including after the bounded result history has rolled over.
+            return Ok(MutationResult::Rejected(if old.expires <= now {
+                Outcome::Expired
+            } else if old.digest == digest && submission.background {
+                Outcome::Existing(id)
+            } else {
+                Outcome::Conflict
+            }));
+        }
+        if submission.background && commit.is_none() {
+            return Ok(MutationResult::Rejected(Outcome::Unresolved));
+        }
+        (Action::Claim { digest, commit }, Some(submission))
+    } else {
+        (action, None)
+    };
     let mut active = cx.documents_after::<Ledger>(LIVE, None, MAX_ACTIVE)?;
     let id = live(request);
     let mut ledger = if let Some(i) = active.iter().position(|(key, _)| *key == id) {
@@ -473,8 +513,20 @@ fn claim(
         stale.clear_chunks(cx)?;
         cx.delete_document(old)?;
     }
-    let binding = ledger.binding.as_ref().ok_or(Error::Unavailable)?;
-    if previous.as_ref() != Some(binding) {
+    let binding = ledger.binding.as_mut().ok_or(Error::Unavailable)?;
+    if let Some(submission) = submission {
+        if submission.background {
+            binding.background = Some(attempt.lease);
+        }
+        history::begin(
+            cx,
+            attempt,
+            submission,
+            binding.commit.clone(),
+            now + LEASE_MS,
+        )?;
+    }
+    if previous.as_ref() != Some(&*binding) {
         // Every new pin pays down more than one expired entry. Cleanup and
         // admission are atomic, including when an abandoned job is displaced.
         for (key, old) in cx.documents_after::<Binding>(BINDINGS, None, MAX_ACTIVE)? {
@@ -531,7 +583,7 @@ impl Mutation for Change {
 
 fn change(cx: &mut Transaction<'_>, input: Input) -> Result<MutationResult<Outcome>> {
     let Input { attempt, action } = input;
-    if matches!(action, Action::Claim { .. }) {
+    if matches!(action, Action::Claim { .. } | Action::Begin { .. }) {
         return claim(cx, attempt, action);
     }
     let id = live(attempt.request);
@@ -539,6 +591,18 @@ fn change(cx: &mut Transaction<'_>, input: Input) -> Result<MutationResult<Outco
         return Ok(MutationResult::Rejected(Outcome::Expired));
     };
     let now = cx.now_ms();
+    let (action, completion) = if let Action::Finish { done, defer } = action {
+        (
+            if defer {
+                Action::Defer
+            } else {
+                Action::Release
+            },
+            Some(done),
+        )
+    } else {
+        (action, None)
+    };
     // Stage cleanup while the slot addresses still exist. Transaction::apply
     // rolls these deletes back if the lease or recovery fence rejects it.
     let cleanup = matches!(action, Action::Release)
@@ -555,9 +619,32 @@ fn change(cx: &mut Transaction<'_>, input: Input) -> Result<MutationResult<Outco
     {
         return ledger.complete(cx, attempt, slot, buckets, metrics);
     }
+    let registering = matches!(action, Action::Start(_));
     let outcome = ledger.apply(now, attempt, action);
     if !matches!(outcome, Outcome::Resumed(_) | Outcome::Accepted) {
         return Ok(MutationResult::Rejected(outcome));
+    }
+    let background = ledger.binding.as_ref().and_then(|b| b.background);
+    if registering
+        && let Some(binding) = &ledger.binding
+        && let Some(run) = background
+    {
+        // Keep the receipt through the last lease that can start inside the
+        // retry window. An abandoned local attempt still expires in 90 s.
+        history::retain_for_recovery(cx, run, binding.expires + LEASE_MS)?;
+    }
+    let outcome = match outcome {
+        Outcome::Resumed(job) if background.is_some() => Outcome::RecoverBackground(job),
+        other => other,
+    };
+    if let Some(done) = completion {
+        // The ledger has fenced the writer. A replacement coordinator delivers
+        // to the original run ID even though it owns a different lease.
+        let original = Attempt {
+            lease: background.unwrap_or(attempt.lease),
+            ..attempt
+        };
+        history::finish(cx, original, done)?;
     }
     if cleanup {
         cx.delete_document(&id)?;

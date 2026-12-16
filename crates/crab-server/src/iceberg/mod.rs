@@ -96,6 +96,7 @@ pub(crate) struct State {
     /// queue here instead of racing publication.
     turns: std::sync::Mutex<Turns>,
     batches: Arc<query::batch::Batches>,
+    coordinators: Arc<query::admission::Queue>,
     pressure: Arc<pressure::Pressure>,
     retained: snapshot::Claims,
     requests: Arc<Semaphore>,
@@ -115,6 +116,7 @@ impl State {
             cache: Some(root.join("iceberg-manifests.sqlite")),
             turns: std::sync::Mutex::default(),
             batches: Default::default(),
+            coordinators: Default::default(),
             pressure: Default::default(),
             retained: Default::default(),
             requests: Arc::new(Semaphore::new(REQUEST_CAPACITY)),
