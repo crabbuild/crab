@@ -144,6 +144,34 @@ describe("packages helpers", () => {
     );
   });
 
+  it("puts PyPI credentials in an index URL on the endpoint's scheme", () => {
+    const pypi = buildEcosystemSnippets({
+      ecosystem: "pypi",
+      host: "localhost:8788",
+      owner: "acme",
+      registrySlug: "wheels",
+      packageName: "acme-sdk",
+      version: "1.0.0",
+    });
+    expect(pypi.tabs[0].blocks[0].code).toBe(
+      "pip install --index-url http://crab:<CRAB_PKG_TOKEN>@localhost:8788/pkg/acme/wheels/pypi/simple/ acme-sdk==1.0.0",
+    );
+  });
+
+  it("configures the Cargo credential provider private registries need", () => {
+    const cargo = buildEcosystemSnippets({
+      ecosystem: "cargo",
+      host: "localhost:8788",
+      owner: "acme",
+      registrySlug: "crates",
+      packageName: "acme-core",
+      version: "0.1.0",
+    });
+    expect(cargo.tabs[0].blocks[0].code).toBe(
+      '[registries.crab-crates]\nindex = "sparse+http://localhost:8788/pkg/acme/crates/cargo/index/"\ncredential-provider = "cargo:token"',
+    );
+  });
+
   it("formats short digests cleanly", () => {
     expect(
       shortDigest(
