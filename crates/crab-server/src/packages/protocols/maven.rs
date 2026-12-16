@@ -16,7 +16,7 @@ use crate::{
     cells::{
         Address,
         package_registry::artifacts::{
-            ListActivePackageVersions, PackageAssetRecord, ResolvePackageAsset,
+            ListActivePackageVersions, PackageAssetRecord, PackageDetail, ResolvePackageAsset,
             ResolvePackageAssetInput,
         },
     },
@@ -243,22 +243,11 @@ async fn build_maven_metadata_xml(
     trimmed: &str,
 ) -> Result<String, ProtocolError> {
     let prefix = trimmed.trim_end_matches("/maven-metadata.xml");
-    let mut segments: Vec<&str> = prefix.split('/').collect();
-    // Resolvers read `{group}/{artifact}/{version}-SNAPSHOT/maven-metadata.xml`
-    // to find the timestamped file names of the newest snapshot build.
-    let snapshot = segments
-        .last()
-        .filter(|last| segments.len() >= 3 && last.ends_with("-SNAPSHOT"))
-        .copied();
-    if snapshot.is_some() {
-        segments.pop();
-    }
-    if segments.len() < 2 {
+    let segments: Vec<&str> = prefix.split('/').collect();
+    let Some((&artifact, group)) = segments.split_last().filter(|(_, group)| !group.is_empty())
+    else {
         return Err(ProtocolError::bad_request("invalid Maven metadata path"));
-    }
-    let artifact = segments[segments.len() - 1];
-    let group = segments[..segments.len() - 1].join(".");
-    let package = format!("{group}:{artifact}");
+    };
     let auth = authorize_protocol(
         server,
         headers,
@@ -268,33 +257,42 @@ async fn build_maven_metadata_xml(
         ProtocolAction::Read,
     )
     .await?;
-    let Some(detail) = cells(server)
-        .map_err(ProtocolError::from)?
-        .query::<ListActivePackageVersions>(
-            Address::PackageRegistry(auth.registry.id),
-            None,
-            package,
-        )
-        .await?
-        .output
+    // Resolvers read `{group}/{artifact}/{version}-SNAPSHOT/maven-metadata.xml`
+    // to find the newest snapshot build. An artifact ID may also end in
+    // `-SNAPSHOT`, so only a stored version makes the path a snapshot's.
+    if let [snapshot_group @ .., snapshot_artifact, version] = segments.as_slice()
+        && !snapshot_group.is_empty()
+        && version.ends_with("-SNAPSHOT")
+    {
+        let snapshot_group = snapshot_group.join(".");
+        let package = format!("{snapshot_group}:{snapshot_artifact}");
+        if let Some(stored) = active_versions(server, auth.registry.id, package)
+            .await?
+            .and_then(|detail| {
+                detail
+                    .versions
+                    .into_iter()
+                    .find(|v| v.record.version == *version)
+            })
+        {
+            let (timestamp, build) =
+                latest_snapshot_build(snapshot_artifact, version, &stored.assets)
+                    .ok_or_else(|| ProtocolError::not_found("Maven snapshot metadata not found"))?;
+            return Ok(format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata modelVersion=\"1.1.0\">\n  <groupId>{}</groupId>\n  <artifactId>{}</artifactId>\n  <version>{}</version>\n  <versioning>\n    <snapshot>\n      <timestamp>{timestamp}</timestamp>\n      <buildNumber>{build}</buildNumber>\n    </snapshot>\n    <lastUpdated>{}</lastUpdated>\n  </versioning>\n</metadata>\n",
+                escape_xml(&snapshot_group),
+                escape_xml(snapshot_artifact),
+                escape_xml(version),
+                timestamp.replace('.', ""),
+            ));
+        }
+    }
+    let group = group.join(".");
+    let Some(detail) =
+        active_versions(server, auth.registry.id, format!("{group}:{artifact}")).await?
     else {
         return Err(ProtocolError::not_found("Maven metadata not found"));
     };
-
-    if let Some(version) = snapshot {
-        let (timestamp, build) = detail
-            .versions
-            .iter()
-            .find(|v| v.record.version == version)
-            .and_then(|v| latest_snapshot_build(artifact, version, &v.assets))
-            .ok_or_else(|| ProtocolError::not_found("Maven snapshot metadata not found"))?;
-        let (group, artifact) = (escape_xml(&group), escape_xml(artifact));
-        return Ok(format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata modelVersion=\"1.1.0\">\n  <groupId>{group}</groupId>\n  <artifactId>{artifact}</artifactId>\n  <version>{}</version>\n  <versioning>\n    <snapshot>\n      <timestamp>{timestamp}</timestamp>\n      <buildNumber>{build}</buildNumber>\n    </snapshot>\n    <lastUpdated>{}</lastUpdated>\n  </versioning>\n</metadata>\n",
-            escape_xml(version),
-            timestamp.replace('.', ""),
-        ));
-    }
 
     // Versions arrive newest first; `release` must never name a snapshot.
     let latest = detail.versions.first().map(|v| v.record.version.as_str());
@@ -325,6 +323,17 @@ async fn build_maven_metadata_xml(
         tag("latest", latest),
         tag("release", release),
     ))
+}
+
+async fn active_versions(
+    server: &Server,
+    registry_id: uuid::Uuid,
+    package: String,
+) -> Result<Option<PackageDetail>, ProtocolError> {
+    Ok(cells(server)?
+        .query::<ListActivePackageVersions>(Address::PackageRegistry(registry_id), None, package)
+        .await?
+        .output)
 }
 
 /// Newest `(timestamp, buildNumber)` among a snapshot's deployed files, which
