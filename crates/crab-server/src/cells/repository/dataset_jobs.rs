@@ -254,6 +254,8 @@ pub(crate) struct Work {
     pub target: Target,
     pub offer: Option<Offer>,
     pub query: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<Uuid>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -608,6 +610,9 @@ impl Read for Due {
 
     fn execute(context: &mut Transaction<'_>, scope: Scope) -> Result<Self::Output> {
         scope.validate(context)?;
+        if let Some(work) = super::dataset_exports::pending(context, scope)? {
+            return Ok(Some(work));
+        }
         let prefix = format!("{}/due/", scope.namespace());
         let Some((due_key, key)) = context.documents_after::<String>(&prefix, None, 1)?.pop()
         else {
@@ -647,6 +652,7 @@ impl Read for Due {
             target: job.target,
             offer,
             query: None,
+            export: None,
         }))
     }
 }

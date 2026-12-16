@@ -29,6 +29,7 @@ mod columnar;
 mod convert;
 pub(super) use columnar::sql;
 mod db;
+pub(super) use db::scalar;
 mod profile;
 mod stats;
 mod worker;
@@ -159,6 +160,7 @@ impl Artifact {
 
 pub(crate) struct IndexService {
     pub(super) distributed: bool,
+    pub(crate) compute: Arc<tokio::sync::Semaphore>,
     worker: uuid::Uuid,
     wake: Notify,
     cache: Mutex<VecDeque<(Key, Arc<StagingDirectory>)>>,
@@ -168,9 +170,10 @@ pub(crate) struct IndexService {
 }
 
 impl IndexService {
-    pub(crate) fn new(metrics: crate::metrics::Metrics, distributed: bool) -> Self {
+    pub(crate) fn new(metrics: crate::metrics::Metrics, distributed: bool, slots: usize) -> Self {
         Self {
             distributed,
+            compute: Arc::new(tokio::sync::Semaphore::new(slots)),
             worker: uuid::Uuid::now_v7(),
             wake: Notify::new(),
             cache: Default::default(),
@@ -546,10 +549,10 @@ pub(super) async fn download(
 
 pub(super) async fn page(
     reader: &sharded::Reader<'_>,
-    key: Key,
+    key: &Key,
     selection: rows::Selection,
     query: sharded::Query,
-) -> Result<Response, Problem> {
+) -> Result<rows::Page, Problem> {
     let sharded::Reader {
         server,
         repo,
@@ -557,26 +560,28 @@ pub(super) async fn page(
         ..
     } = *reader;
     let index_timing = Phase::Index.start(reader.timing);
-    let staging = if let Some(staging) = server.dataset_indexes.cached(&key).await {
+    let staging = if let Some(staging) = server.dataset_indexes.cached(key).await {
         staging
     } else {
-        match observe(server, repo, &key).await? {
+        match observe(server, repo, key).await? {
             Some(Status::Complete(Receipt::Ready { index, .. })) => {
                 server
                     .dataset_indexes
-                    .load(server, repo, &key, &index, cancel)
+                    .load(server, repo, key, &index, cancel)
                     .await?
             }
             Some(Status::Complete(Receipt::Columnar { root, .. })) => {
                 drop(index_timing);
-                return columnar::page(reader, &key, &root, selection, query).await;
+                return columnar::page(reader, &root, selection, query).await;
             }
             Some(Status::Complete(Receipt::Sharded { root, .. })) => {
                 drop(index_timing);
-                return sharded::read(reader, &key, &root, selection, query).await;
+                return sharded::read(reader, key, &root, selection, query).await;
             }
-            Some(Status::Complete(Receipt::Failed { message })) => return Ok(failed(message)),
-            waiting => return Ok(pending(waiting)),
+            Some(Status::Complete(Receipt::Failed { message })) => {
+                return Ok(rows::Page::Pending(failed(message)));
+            }
+            waiting => return Ok(rows::Page::Pending(pending(waiting))),
         }
     };
     drop(index_timing);
@@ -599,10 +604,11 @@ pub(super) async fn page(
         })
         .await
         .map_err(Error::from)??;
-    Ok(no_store(Json(json!({
-        "commit": key.commit.to_string(), "config": key.config, "split": key.split,
-        "rows": rows, "next_offset": next_offset,
-    }))))
+    Ok(rows::Page::Ready {
+        rows,
+        next_offset,
+        next_cursor: None,
+    })
 }
 
 async fn copy_source(
@@ -812,9 +818,18 @@ async fn prepare(
         Err(Problem::Index(Error::Input(message))) => message,
         Err(Problem::Manifest(_)) => "Dataset schema or shard inventory is invalid",
         Err(Problem::Budget) => "A Parquet shard exceeds the dataset preparation limits",
-        Err(Problem::Index(
-            Error::Json(_) | Error::Csv(_) | Error::Parquet(_) | Error::Arrow(_),
-        )) => "Dataset source could not be read or converted",
+        Err(Problem::Index(Error::Json(_))) => {
+            "Invalid JSON. Use an array of objects or one object per line in JSON Lines."
+        }
+        Err(Problem::Index(Error::Csv(_))) => {
+            "Could not read delimited rows. Check the header, delimiters and field counts."
+        }
+        Err(Problem::Index(Error::Parquet(_))) => {
+            "Could not decode Parquet. Check the shard format and schema at this commit."
+        }
+        Err(Problem::Index(Error::Arrow(_))) => {
+            "Could not convert the columns. Check field types and use consistent scalar values across shards."
+        }
         Err(problem) if missing_manifest(&problem) => "A file in this dataset split is missing",
         Err(error) => return Err(error),
     };

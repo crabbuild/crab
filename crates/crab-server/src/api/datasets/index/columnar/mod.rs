@@ -11,7 +11,9 @@ use super::*;
 use crate::api::datasets::sharded::store;
 use dataset_jobs::{CheckpointPage, Progress, Update};
 
+mod hints;
 mod query;
+use hints::Hints;
 
 pub(super) use query::page;
 pub(in crate::api::datasets) use query::sql;
@@ -39,6 +41,8 @@ struct FileIndex {
 
 #[derive(Serialize, Deserialize)]
 struct Block {
+    #[serde(default, skip_serializing_if = "Hints::empty")]
+    hints: Hints,
     end: u64,
     data: Artifact,
     bounds: BTreeMap<String, (i64, i64)>,
@@ -79,6 +83,7 @@ pub(super) fn needs_index(inputs: &[PathBuf]) -> Result<bool, Error> {
 }
 
 struct Encoded {
+    hints: Hints,
     body: Bytes,
     rows: u64,
     bounds: BTreeMap<String, (i64, i64)>,
@@ -167,6 +172,7 @@ fn encode_batch(
     }
     let bounds = stats.observe(batch)?;
     send.blocking_send(Encoded {
+        hints: Hints::build(batch),
         body: Bytes::from(body),
         rows: batch.num_rows() as u64,
         bounds,
@@ -195,18 +201,30 @@ async fn normalize(
     })
     .map(|encoded| async move {
         let data = store::publish(cache, repo, encoded.body, BLOCK_BYTES).await?;
-        Ok::<_, Error>((encoded.rows, encoded.bounds, data))
+        Ok::<_, Error>((encoded.rows, encoded.bounds, encoded.hints, data))
     })
     .buffered(3);
     tokio::pin!(uploads);
     let mut end = 0;
     let mut blocks = Vec::new();
-    while let Some((count, bounds, data)) = uploads.try_next().await? {
+    let mut remaining = 1usize << 20;
+    while let Some((count, bounds, mut hints, data)) = uploads.try_next().await? {
         if blocks.len() >= MAX_BLOCKS {
             return Err(Error::Input("Too many blocks in a Parquet file"));
         }
         end += count;
-        blocks.push(Block { end, data, bounds });
+        let bytes = serde_json::to_vec(&hints)?.len() + 10;
+        if bytes > remaining {
+            hints = Hints::default();
+        } else {
+            remaining -= bytes;
+        }
+        blocks.push(Block {
+            end,
+            data,
+            bounds,
+            hints,
+        });
     }
     let stats = worker.await??;
     if stats.rows != end {
@@ -275,7 +293,7 @@ pub(super) async fn build(
             .ok_or(Error::Input(
                 "Columnar preparation requires regular Parquet files up to 512 MiB each",
             ))?;
-        let mut hash = blake3::Hasher::new_derive_key("Crab normalized Parquet v1");
+        let mut hash = blake3::Hasher::new_derive_key("Crab normalized Parquet v2");
         hash.update(meta.oid.as_bytes());
         hash.update(&size.to_be_bytes());
         let identity = hash.finalize();

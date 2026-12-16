@@ -2,46 +2,61 @@ use super::*;
 use arrow_json::writer::{JsonArray, WriterBuilder};
 use arrow_schema::DataType;
 use parquet::arrow::{ProjectionMask, arrow_reader::RowSelection};
-use rows::{Operator, Row, Selection};
+use rows::{Operator, Predicate, Row, Selection};
 
 const MAX_PAGE_BYTES: usize = (4 << 20) - 1024;
 const SCAN_BYTES: u64 = 32 << 20;
 const SCAN_BLOCKS: usize = 16;
 
 fn possible(block: &Block, selection: &Selection) -> bool {
-    let Selection::Filter { column, op, value } = selection else {
+    if !block.hints.possible(selection) {
+        return false;
+    }
+    let Selection::Filter { predicates, .. } = selection else {
         return true;
     };
-    let (Some(&(lo, hi)), Some(n)) = (block.bounds.get(column), value.as_i64()) else {
-        return true;
-    };
-    op.intersects(lo, hi, n)
+    predicates
+        .iter()
+        .all(|p| match (block.bounds.get(&p.column), p.value.as_i64()) {
+            (Some(&(lo, hi)), Some(n)) => p.op.intersects(lo, hi, n),
+            _ => true,
+        })
+}
+
+fn root_field(column: &str, field: &str) -> bool {
+    column == field
+        || column
+            .strip_prefix('/')
+            .and_then(|path| path.split('/').next())
+            .is_some_and(|root| root.replace("~1", "/").replace("~0", "~") == field)
+}
+
+fn contains(value: &Value, term: &str) -> bool {
+    match value {
+        Value::String(v) => v.to_lowercase().contains(term),
+        Value::Object(map) => map.values().any(|v| contains(v, term)),
+        Value::Array(list) => list.iter().any(|v| contains(v, term)),
+        _ => false,
+    }
 }
 
 fn matches_row(row: &Value, selection: &Selection) -> bool {
     match selection {
         Selection::Rows => true,
-        Selection::Search { term, column } => row.as_object().is_some_and(|fields| {
-            fields.iter().any(|(name, v)| {
-                column.as_ref().is_none_or(|c| c == name)
-                    && v.as_str().is_some_and(|s| s.to_lowercase().contains(term))
+        Selection::Search { term, column } => column.as_ref().map_or_else(
+            || contains(row, term),
+            |name| {
+                row.get(name)
+                    .or_else(|| row.pointer(name))
+                    .is_some_and(|v| contains(v, term))
+            },
+        ),
+        Selection::Filter { predicates, .. } => {
+            predicates.iter().all(|Predicate { column, op, value }| {
+                row.get(column)
+                    .or_else(|| row.pointer(column))
+                    .is_some_and(|actual| op.matches(actual, value))
             })
-        }),
-        Selection::Filter { column, op, value } => {
-            let (Some((kind, key)), Some((target, needle))) =
-                (row.get(column).and_then(db::scalar), db::scalar(value))
-            else {
-                return false;
-            };
-            kind == target
-                && match op {
-                    Operator::Eq => key == needle,
-                    Operator::Ne => key != needle,
-                    Operator::Lt => key < needle,
-                    Operator::Le => key <= needle,
-                    Operator::Gt => key > needle,
-                    Operator::Ge => key >= needle,
-                }
         }
     }
 }
@@ -87,7 +102,9 @@ impl Scan {
             .filter_map(|(i, field)| {
                 let keep = match &self.selection {
                     Selection::Search { column, .. } => {
-                        column.as_ref().is_none_or(|name| name == field.name())
+                        column
+                            .as_ref()
+                            .is_none_or(|name| root_field(name, field.name()))
                             && matches!(
                                 field.data_type(),
                                 DataType::Timestamp(..)
@@ -95,9 +112,15 @@ impl Scan {
                                     | DataType::Date64
                                     | DataType::Utf8
                                     | DataType::LargeUtf8
+                                    | DataType::Struct(_)
+                                    | DataType::List(_)
+                                    | DataType::LargeList(_)
+                                    | DataType::FixedSizeList(..)
                             )
                     }
-                    Selection::Filter { column, .. } => column == field.name(),
+                    Selection::Filter { predicates, .. } => predicates
+                        .iter()
+                        .any(|p| root_field(&p.column, field.name())),
                     Selection::Rows => true,
                 };
                 keep.then_some(i)
@@ -119,7 +142,10 @@ impl Scan {
                 return Err(Error::Cancelled);
             }
             let batch = batch?;
-            if let Selection::Filter { op, value, .. } = &self.selection
+            if let Selection::Filter { predicates, .. } = &self.selection
+                && let [Predicate { op, value, .. }] = predicates.as_slice()
+                && batch.num_columns() == 1
+                && !predicates[0].column.starts_with('/')
                 && let Some(target) = value.as_i64()
                 && let Some(values) = batch
                     .column(0)
@@ -215,12 +241,14 @@ impl Scan {
 
 pub(in crate::api::datasets::index) async fn page(
     reader: &sharded::Reader<'_>,
-    key: &Key,
     artifact: &Artifact,
     selection: Selection,
     query: sharded::Query,
-) -> Result<Response, Problem> {
-    if query.cursor.is_some() || query.columns.is_some() {
+) -> Result<rows::Page, Problem> {
+    if query.cursor.is_some()
+        || query.columns.is_some()
+        || matches!(selection, Selection::Filter { sort: Some(_), .. })
+    {
         return Err(Problem::Capability);
     }
     let root = load(reader.server, reader.repo, artifact).await?;
@@ -285,9 +313,11 @@ pub(in crate::api::datasets::index) async fn page(
         .datasets()
         .block_bytes
         .increment(bytes);
-    Ok(no_store(Json(
-        json!({"commit":key.commit.to_string(),"split":key.split,"config":key.config,"rows":scan.rows,"next_offset":next}),
-    )))
+    Ok(rows::Page::Ready {
+        rows: scan.rows,
+        next_offset: next,
+        next_cursor: None,
+    })
 }
 
 #[derive(Deserialize)]

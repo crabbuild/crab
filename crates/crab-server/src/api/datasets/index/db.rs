@@ -12,7 +12,11 @@ const ROW_BYTES: usize = 1024 * 1024;
 const RESULT_BYTES: usize = 4 * 1024 * 1024;
 const GROUP_BYTES: i64 = 128 * 1024 * 1024;
 
-pub(super) fn scalar(value: &Value) -> Option<(i64, Vec<u8>)> {
+fn escape(name: &str) -> String {
+    name.replace('~', "~0").replace('/', "~1")
+}
+
+pub(in crate::api::datasets) fn scalar(value: &Value) -> Option<(i64, Vec<u8>)> {
     Some(match value {
         Value::Null => (0, Vec::new()),
         Value::Bool(value) => (1, vec![u8::from(*value)]),
@@ -86,7 +90,35 @@ pub(super) fn build(
                 return Err(Error::Input("A dataset row exceeds the indexing limit"));
             }
             rows.execute(params![ordinal, json])?;
+            let mut stack = Vec::new();
             for (name, value) in fields {
+                stack.push((name.clone(), value, 0));
+            }
+            let mut visited = 0;
+            while let Some((name, value, depth)) = stack.pop() {
+                visited += 1;
+                if visited > 1024 {
+                    return Err(Error::Input("Too many nested fields in a dataset row"));
+                }
+                if let Value::Object(children) = value
+                    && depth < 8
+                {
+                    let parent = if depth == 0 {
+                        format!("/{}", escape(&name))
+                    } else {
+                        name.clone()
+                    };
+                    if children.len() + stack.len() + visited > 1024 {
+                        return Err(Error::Input("Too many nested fields in a dataset row"));
+                    }
+                    for (key, item) in children {
+                        let path = format!("{parent}/{}", escape(key));
+                        if path.len() <= 256 && !fields.contains_key(&path) {
+                            stack.push((path, item, depth + 1));
+                        }
+                    }
+                }
+                let name = name.as_str();
                 let key = scalar(value);
                 profiles.observe(name, value, key.as_ref().map(|(_, value)| value.as_slice()));
                 if let Some((kind, key)) = key {
@@ -151,6 +183,7 @@ pub(super) fn page(
     db.pragma_update(None, "trusted_schema", false)?;
     db.progress_handler(20_000, Some(move || cancel.is_cancelled()))?;
     let limit = (length + 1) as i64;
+    let mut sorted = false;
     let statement;
     let bindings: Vec<rusqlite::types::Value>;
     match selection {
@@ -177,31 +210,52 @@ pub(super) fn page(
                 limit.into(),
             ];
         }
-        Selection::Filter { column, op, value } => {
-            let (kind, key) =
-                scalar(&value).ok_or(Error::Input("Only scalar filters are supported"))?;
-            let comparison = match op {
-                Operator::Eq => "value = ?3",
-                Operator::Ne => "(value < ?3 OR value > ?3)",
-                Operator::Lt => "value < ?3",
-                Operator::Le => "value <= ?3",
-                Operator::Gt => "value > ?3",
-                Operator::Ge => "value >= ?3",
-            };
-            statement = format!(
-                "SELECT r.ordinal, r.json FROM (
-                SELECT ordinal FROM scalar
-                WHERE column_name = ?1 AND kind = ?2 AND {comparison} AND ordinal >= ?4
-                ORDER BY ordinal LIMIT ?5
-            ) h JOIN rows r ON r.ordinal = h.ordinal ORDER BY r.ordinal"
-            );
-            bindings = vec![
-                column.into(),
-                kind.into(),
-                key.into(),
-                offset.into(),
-                limit.into(),
-            ];
+        Selection::Filter { predicates, sort } => {
+            let mut values = Vec::<rusqlite::types::Value>::new();
+            let mut conditions = Vec::new();
+            for predicate in predicates {
+                let (kind, key) = scalar(&predicate.value)
+                    .ok_or(Error::Input("Only scalar filters are supported"))?;
+                let op = match predicate.op {
+                    Operator::Eq => "=",
+                    Operator::Ne => "<>",
+                    Operator::Lt => "<",
+                    Operator::Le => "<=",
+                    Operator::Gt => ">",
+                    Operator::Ge => ">=",
+                };
+                conditions.push(format!("ordinal IN (SELECT ordinal FROM scalar WHERE column_name = ? AND kind = ? AND value {op} ?)"));
+                values.extend([predicate.column.into(), kind.into(), key.into()]);
+            }
+            if let Some((column, descending)) = sort {
+                sorted = true;
+                let direction = if descending { "DESC" } else { "ASC" };
+                let clause = if conditions.is_empty() {
+                    String::new()
+                } else {
+                    format!("WHERE {}", conditions.join(" AND "))
+                };
+                // Sort keys only, then fetch the winning rows. Ordinals break ties
+                // and identify source rows even though pagination now uses rank.
+                let order = format!("kind IS NULL, kind {direction}, value {direction}, ordinal");
+                statement = format!("WITH keys AS MATERIALIZED (
+                    SELECT ordinal, kind, value FROM scalar WHERE column_name = ?
+                ), ranked AS (
+                    SELECT ordinal, kind, value FROM keys
+                    UNION ALL SELECT ordinal, NULL, NULL FROM rows WHERE ordinal NOT IN (SELECT ordinal FROM keys)
+                ), winners AS MATERIALIZED (
+                    SELECT ordinal, kind, value FROM ranked {clause} ORDER BY {order} LIMIT ? OFFSET ?
+                ) SELECT winners.ordinal, rows.json FROM winners JOIN rows USING(ordinal) ORDER BY {order}");
+                values.insert(0, column.into());
+                values.extend([limit.into(), offset.into()]);
+            } else {
+                let clause = conditions.join(" AND ");
+                statement = format!(
+                    "SELECT ordinal, json FROM rows WHERE {clause} AND ordinal >= ? ORDER BY ordinal LIMIT ?"
+                );
+                values.extend([offset.into(), limit.into()]);
+            }
+            bindings = values;
         }
     }
     let mut query = db.prepare(&statement)?;
@@ -213,7 +267,12 @@ pub(super) fn page(
         let json: String = record.get(1)?;
         bytes += json.len() + 64;
         if page.len() == length || bytes > RESULT_BYTES {
-            return Ok((page, Some(ordinal)));
+            let next = if sorted {
+                offset as u64 + page.len() as u64
+            } else {
+                ordinal
+            };
+            return Ok((page, Some(next)));
         }
         page.push(Row {
             row_idx: ordinal,

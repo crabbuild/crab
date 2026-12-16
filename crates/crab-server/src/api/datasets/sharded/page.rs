@@ -81,7 +81,8 @@ impl ReadBudget {
 struct Projection {
     selected: Vec<usize>,
     read: Vec<usize>,
-    predicate: Option<(usize, rows::Operator, i64)>,
+    predicate: Vec<parquet::FieldFilter>,
+    equality: Option<usize>,
 }
 
 impl Projection {
@@ -111,39 +112,67 @@ impl Projection {
         if selected.iter().collect::<HashSet<_>>().len() != selected.len() {
             return Err(input("Projection contains duplicate dataset field IDs"));
         }
-        let predicate = match selection {
-            rows::Selection::Rows => None,
-            rows::Selection::Filter { column, op, value } => {
-                let field = schema
-                    .fields
-                    .iter()
-                    .position(|field| Some(field.id) == schema.equality && field.name == column)
-                    .ok_or(Problem::Capability)?;
-                let value = match value {
-                    Value::String(value) => value.parse::<i64>().ok(),
-                    value => value.as_i64(),
-                }
-                .ok_or_else(|| input("The indexed field requires a signed 64-bit integer"))?;
-                Some((field, op, value))
-            }
+        let equality = schema
+            .fields
+            .iter()
+            .position(|f| Some(f.id) == schema.equality);
+        let mut read = selected.clone();
+        let tests = match selection {
+            rows::Selection::Rows => Vec::new(),
+            rows::Selection::Filter {
+                predicates,
+                sort: None,
+            } => predicates,
             _ => return Err(Problem::Capability),
         };
-        let mut read = selected.clone();
-        if let Some((field, _, _)) = predicate
-            && !read.contains(&field)
-        {
-            read.push(field);
+        let mut predicate = Vec::new();
+        for p in tests {
+            let field = schema
+                .fields
+                .iter()
+                .position(|f| {
+                    f.name == p.column
+                        && (Some(f.id) == schema.equality || schema.profile.contains(&f.id))
+                })
+                .ok_or(Problem::Capability)?;
+            let value = if matches!(schema.fields[field].kind, inventory::Logical::Int64)
+                && !p.value.is_null()
+            {
+                let number = p
+                    .value
+                    .as_i64()
+                    .or_else(|| p.value.as_str()?.parse().ok())
+                    .ok_or_else(|| input("The indexed field requires a signed 64-bit integer"))?;
+                Value::from(number)
+            } else {
+                p.value
+            };
+            if !read.contains(&field) {
+                read.push(field);
+            }
+            predicate.push(parquet::FieldFilter {
+                field,
+                op: p.op,
+                value,
+            });
         }
         Ok(Self {
             selected,
             read,
             predicate,
+            equality,
         })
     }
 
     fn accepts(&self, bounds: Option<Bounds>) -> bool {
-        self.predicate
-            .is_none_or(|(_, op, value)| bounds.is_some_and(|bounds| bounds.includes(op, value)))
+        self.predicate.iter().all(|test| {
+            if Some(test.field) != self.equality {
+                return true;
+            }
+            test.value
+                .as_i64()
+                .is_none_or(|n| bounds.is_some_and(|b| b.includes(test.op, n)))
+        })
     }
 
     fn digest(
@@ -152,7 +181,7 @@ impl Projection {
         key: &index::Key,
         artifact: &Artifact,
     ) -> Result<[u8; 32], Error> {
-        let parts = (&key.config, &key.split, &self.selected, self.predicate);
+        let parts = (&key.config, &key.split, &self.selected, &self.predicate);
         let mut hash = blake3::Hasher::new();
         hash.update(repo.id.as_bytes());
         hash.update(&repo.ownership_epoch.to_be_bytes());
@@ -215,7 +244,7 @@ pub(in crate::api::datasets) async fn read(
     artifact: &Artifact,
     selection: rows::Selection,
     query: Query,
-) -> Result<Response, Problem> {
+) -> Result<rows::Page, Problem> {
     let source::Reader { server, repo, .. } = *reader;
     let cache = &server.dataset_indexes.sharded;
     let index_timing = Phase::Index.start(reader.timing);
@@ -260,10 +289,11 @@ pub(in crate::api::datasets) async fn read(
         .next
         .map(|offset| cursor_token(&server.cursor_key, digest, offset))
         .transpose()?;
-    Ok(no_store(Json(json!({
-        "commit": key.commit.to_string(), "config": key.config, "split": key.split,
-        "rows": result.rows, "next_offset": result.next, "next_cursor": cursor,
-    }))))
+    Ok(rows::Page::Ready {
+        rows: result.rows,
+        next_offset: result.next,
+        next_cursor: Some(cursor),
+    })
 }
 
 pub(super) fn check_pages(root: &Root) -> Result<(), Error> {
@@ -339,7 +369,14 @@ async fn read_pages(
         let first_shard = shards.partition_point(|shard| shard.end <= offset);
         for shard in &shards[first_shard..] {
             result.scanned = offset.max(shard.start);
-            if !projection.accepts(shard.bounds) {
+            if !projection.accepts(shard.bounds)
+                || shard.stats.as_ref().is_some_and(|stats| {
+                    projection
+                        .predicate
+                        .iter()
+                        .any(|p| !stats.possible(&root.schema.fields[p.field].name, p.op, &p.value))
+                })
+            {
                 continue;
             }
             load_shard(
@@ -356,7 +393,7 @@ async fn read_pages(
             if result.next.is_some() {
                 return Ok(());
             }
-            if projection.predicate.is_none()
+            if projection.predicate.is_empty()
                 && result.rows.len() == length
                 && shard.end < root.rows
             {
@@ -459,7 +496,7 @@ async fn load_shard(
         let query = GroupQuery {
             offset,
             base,
-            predicate: projection.predicate,
+            predicate: projection.predicate.clone(),
             project: projection.selected.clone(),
             length: length - result.rows.len(),
             bytes: result.bytes,
@@ -480,7 +517,7 @@ async fn load_shard(
             result.next = Some(next);
             return Ok(());
         }
-        if projection.predicate.is_none()
+        if projection.predicate.is_empty()
             && result.rows.len() == length
             && shard.start + end < shard.end
         {

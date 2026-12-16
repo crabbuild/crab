@@ -17,12 +17,22 @@ pub(super) struct Field {
     numbers: u64,
     booleans: u64,
     texts: u64,
+    #[serde(default, skip_serializing_if = "zero")]
+    arrays: u64,
+    #[serde(default, skip_serializing_if = "zero")]
+    objects: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    categories: Option<BTreeMap<String, u64>>,
     // Exact frequencies for small integer domains only. Dropping the entire
     // vector on overflow prevents a partial distribution being reported as exact.
     pub(super) counts: Option<Vec<u64>>,
     range: Option<(f64, f64)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     exact: Option<(i64, i64)>,
+}
+
+fn zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Default for Field {
@@ -32,6 +42,9 @@ impl Default for Field {
             numbers: 0,
             booleans: 0,
             texts: 0,
+            arrays: 0,
+            objects: 0,
+            categories: Some(BTreeMap::new()),
             counts: Some(Vec::new()),
             range: None,
             exact: None,
@@ -40,6 +53,30 @@ impl Default for Field {
 }
 
 impl Field {
+    fn category(&mut self, value: &str, count: u64) {
+        let Some(map) = &mut self.categories else {
+            return;
+        };
+        // A missing map means "unknown". Never prune from a partial dictionary.
+        if value.len() > 64 || (map.len() >= 16 && !map.contains_key(value)) {
+            self.categories = None;
+        } else {
+            *map.entry(value.to_owned()).or_default() += count;
+        }
+    }
+
+    fn top(&self) -> Vec<Value> {
+        let mut entries: Vec<_> = self.categories.iter().flatten().collect();
+        entries.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+        entries
+            .into_iter()
+            .take(10)
+            .filter_map(|(v, n)| {
+                Some(json!({"value":serde_json::from_str::<Value>(v).ok()?,"count":n}))
+            })
+            .collect()
+    }
+
     fn expand(&mut self, lo: f64, hi: f64) {
         self.range = Some(self.range.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
     }
@@ -89,7 +126,9 @@ impl Field {
     }
 
     pub(super) fn absent(&self, rows: u64) -> u64 {
-        rows.saturating_sub(self.numbers + self.booleans + self.texts + self.nulls)
+        rows.saturating_sub(
+            self.numbers + self.booleans + self.texts + self.nulls + self.arrays + self.objects,
+        )
     }
 
     fn numeric(&self) -> Option<Value> {
@@ -113,24 +152,51 @@ impl Field {
 }
 
 impl Stats {
-    pub(in crate::api::datasets) fn indexed_integer(
+    pub(in crate::api::datasets) fn remap(
         &mut self,
-        name: String,
+        names: &[(String, String)],
         rows: u64,
+        equality: Option<&str>,
     ) -> Result<Option<(i64, i64)>, Error> {
-        // A missing optional field contributes absent rows without fabricating nulls.
-        let field = self
-            .fields
-            .pop_first()
-            .map(|(_, field)| field)
-            .unwrap_or_default();
-        if !self.fields.is_empty() || field.numbers + field.nulls != self.rows {
+        let mut physical = std::mem::take(&mut self.fields);
+        for (source, name) in names {
+            let field = physical.remove(source).unwrap_or_default();
+            self.fields.insert(name.clone(), field);
+        }
+        if !physical.is_empty() {
             return Err(Error::Invalid);
         }
         self.rows = rows;
-        let range = field.exact;
-        self.fields.insert(name, field);
-        Ok(range)
+        Ok(equality
+            .and_then(|name| self.fields.get(name))
+            .and_then(|f| f.exact))
+    }
+
+    pub(in crate::api::datasets) fn possible(
+        &self,
+        name: &str,
+        op: rows::Operator,
+        value: &Value,
+    ) -> bool {
+        use rows::Operator;
+        let Some(f) = self.fields.get(name) else {
+            return true;
+        };
+        if value.is_null() {
+            return !matches!(op, Operator::Eq) || f.nulls > 0;
+        }
+        if let Some(n) = value.as_i64()
+            && let Some((min, max)) = f.exact
+        {
+            return op.intersects(min, max, n);
+        }
+        if (value.is_boolean() || value.is_string())
+            && matches!(op, Operator::Eq)
+            && let Some(map) = &f.categories
+        {
+            return map.contains_key(&value.to_string());
+        }
+        true
     }
 
     pub(in crate::api::datasets) fn count_only(rows: u64) -> Self {
@@ -166,12 +232,54 @@ impl Stats {
             } else {
                 summary.counts = None;
                 match array.data_type() {
-                    DataType::Timestamp(..)
-                    | DataType::Date32
-                    | DataType::Date64
-                    | DataType::Utf8
-                    | DataType::LargeUtf8 => summary.texts += n,
-                    DataType::Boolean => summary.booleans += n,
+                    DataType::Timestamp(..) | DataType::Date32 | DataType::Date64 => {
+                        summary.texts += n;
+                        summary.categories = None;
+                    }
+                    DataType::Utf8 | DataType::LargeUtf8 => {
+                        use arrow_array::cast::AsArray;
+                        summary.texts += n;
+                        if summary.categories.is_some() {
+                            let values = array.as_string_opt::<i32>();
+                            let large = array.as_string_opt::<i64>();
+                            for row in 0..array.len() {
+                                if array.is_null(row) {
+                                    continue;
+                                }
+                                let value = if let Some(values) = values {
+                                    values.value(row)
+                                } else {
+                                    large.ok_or(Error::Invalid)?.value(row)
+                                };
+                                if value.len() > 64 {
+                                    summary.categories = None;
+                                    break;
+                                }
+                                summary.category(&serde_json::to_string(value)?, 1);
+                                if summary.categories.is_none() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    DataType::Boolean => {
+                        summary.booleans += n;
+                        let yes = array
+                            .as_any()
+                            .downcast_ref::<arrow_array::BooleanArray>()
+                            .ok_or(Error::Invalid)?
+                            .true_count() as u64;
+                        if yes > 0 {
+                            summary.category("true", yes);
+                        }
+                        if yes < n {
+                            summary.category("false", n - yes);
+                        }
+                    }
+                    DataType::Struct(_) => summary.objects += n,
+                    DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) => {
+                        summary.arrays += n
+                    }
                     DataType::Float64 => {
                         summary.numbers += n;
                         summary.floats(
@@ -221,6 +329,15 @@ impl Stats {
             entry.numbers += field.numbers;
             entry.booleans += field.booleans;
             entry.texts += field.texts;
+            entry.objects += field.objects;
+            entry.arrays += field.arrays;
+            if let Some(items) = field.categories {
+                for (key, n) in items {
+                    entry.category(&key, n);
+                }
+            } else {
+                entry.categories = None;
+            }
             if let Some((lo, hi)) = field.range {
                 entry.expand(lo, hi);
             }
@@ -242,8 +359,8 @@ impl Stats {
     pub(in crate::api::datasets::index) fn profile(&self) -> Vec<Value> {
         self.fields.iter().map(|(name,field)|json!({
             "name":name,"absent":field.absent(self.rows),"nulls":field.nulls,
-            "types":{"boolean":field.booleans,"number":field.numbers,"text":field.texts,"array":0,"object":0},
-            "numeric":field.numeric(),"categories":[],
+            "types":{"boolean":field.booleans,"number":field.numbers,"text":field.texts,"array":field.arrays,"object":field.objects},
+            "numeric":field.numeric(),"categories":field.top(),
         })).collect()
     }
 }

@@ -33,6 +33,7 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == deploy_tokens::Acknowledge::ID
         || matches!(id, dataset_jobs::Admit::ID | dataset_jobs::Claim::ID | dataset_jobs::Advance::ID | dataset_jobs::Control::ID | dataset_jobs::FenceTicket::ID)
         || matches!(id, iceberg_maintenance::Configure::ID | iceberg_maintenance::Claim::ID | iceberg_maintenance::Finish::ID)
+        || id == dataset_exports::Change::ID
         || id == dataset_sql::Change::ID || id == iceberg_query::Change::ID
         || id == file_commands::Prepare::ID
         || id == file_commands::Reserve::ID
@@ -322,6 +323,7 @@ pub(in crate::cells) fn dispatch_mutation(
         pending_reviews::Submit::ID => invoke_mutation::<pending_reviews::Submit>(context, input),
         #[cfg(test)]
         file_commands::Unprepare::ID => invoke_mutation::<file_commands::Unprepare>(context, input),
+        dataset_exports::Change::ID => invoke_mutation::<dataset_exports::Change>(context, input),
         dataset_sql::Change::ID => invoke_mutation::<dataset_sql::Change>(context, input),
         iceberg_query::Change::ID => invoke_mutation::<iceberg_query::Change>(context, input),
         iceberg_maintenance::Configure::ID => {
@@ -699,6 +701,7 @@ pub(in crate::cells) fn dispatch_read(
         }
         viewed::GetViewedFiles::ID => invoke_read::<viewed::GetViewedFiles>(context, input),
         pending_reviews::Get::ID => invoke_read::<pending_reviews::Get>(context, input),
+        dataset_exports::Inspect::ID => invoke_read::<dataset_exports::Inspect>(context, input),
         dataset_sql::Inspect::ID => invoke_read::<dataset_sql::Inspect>(context, input),
         iceberg_query::Inspect::ID => invoke_read::<iceberg_query::Inspect>(context, input),
         iceberg_maintenance::Status::ID => {

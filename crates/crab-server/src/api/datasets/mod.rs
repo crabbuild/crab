@@ -18,6 +18,8 @@ use tokio_util::sync::CancellationToken;
 use super::{ApiError, catalog, query, read_admission, representation, revalidation};
 use crate::{app, auth::Principal, repository::Repository, server::Server};
 
+mod discovery;
+mod exports;
 mod external;
 mod index;
 pub(super) mod jobs;
@@ -34,8 +36,19 @@ const MANIFEST: &str = "crab-datasets.json";
 const DISCOVERY_WINDOW: usize = 16;
 const DEADLINE: Duration = Duration::from_secs(25);
 
+#[derive(Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Definition {
+    #[default]
+    Manifest,
+    Readme,
+    Layout,
+}
+
 #[derive(Deserialize)]
 struct Manifest {
+    #[serde(skip)]
+    definition: Definition,
     version: u64,
     card: Option<String>,
     configurations: Vec<Configuration>,
@@ -74,6 +87,10 @@ enum Problem {
     Access(#[from] app::Error),
     #[error("Dataset manifest is invalid")]
     Manifest(#[source] Option<serde_json::Error>),
+    #[error("Invalid README.md configs. Use config_name and data_files with split and path.")]
+    Card(#[source] serde_yaml::Error),
+    #[error("{0}")]
+    Layout(&'static str),
     #[error("Dataset read timed out")]
     Timeout,
     #[error("Dataset page capacity is busy")]
@@ -118,7 +135,9 @@ impl IntoResponse for Problem {
             Self::Api(error) => return (*error).into_response(),
             Self::Access(error) => return error.into_response(),
             Self::Busy => return read_admission::busy().into_response(),
-            Self::Manifest(_) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_dataset_manifest"),
+            Self::Manifest(_) | Self::Layout(_) | Self::Card(_) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "invalid_dataset_manifest")
+            }
             Self::Unsupported => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "unsupported_dataset_format",
@@ -186,6 +205,11 @@ impl Manifest {
     fn parse(text: &str) -> Result<Self, Problem> {
         let manifest: Self =
             serde_json::from_str(text).map_err(|error| Problem::Manifest(Some(error)))?;
+        manifest.validate()
+    }
+
+    fn validate(self) -> Result<Self, Problem> {
+        let manifest = self;
         if !matches!(manifest.version, 1 | 2)
             || !names(
                 manifest
@@ -293,18 +317,7 @@ async fn open_snapshot(
     let operation = git.operation(OperationKind::Content, cancel).await?;
     let load = async {
         let snapshot = git.snapshot(&revision, &operation).await?;
-        let metadata = snapshot
-            .blob_metadata(&dataset_path(MANIFEST)?, &operation)
-            .await?;
-        if metadata.kind != EntryKind::Blob
-            || metadata.classification != ContentClassification::OrdinaryGit
-            || metadata.git_size > representation::MAX_INLINE_TEXT_BYTES as u64
-        {
-            return Err(Problem::Manifest(None));
-        }
-        let object = operation.read_object(metadata.oid).await?;
-        let text = std::str::from_utf8(&object.data).map_err(|_| Problem::Manifest(None))?;
-        Ok((Manifest::parse(text)?, snapshot))
+        Ok((discovery::resolve(&snapshot, &operation).await?, snapshot))
     }
     .await;
     match load {
@@ -353,6 +366,7 @@ pub(super) fn routes() -> Router<Arc<Server>> {
         ))
         .merge(jobs::routes())
         .merge(queries::routes())
+        .merge(exports::routes())
         .merge(external::routes())
         .route("/api/datasets", get(discover))
         .route("/api/repos/{owner}/{name}/datasets/splits", get(splits))
@@ -387,11 +401,18 @@ async fn splits(
     let _guard = cancel.clone().drop_guard();
     let response = tokio::time::timeout(DEADLINE, async {
         let data = open(&server, &repo, Some(revision), &cancel).await?;
+        let provenance = data
+            .snapshot
+            .entry(&dataset_path("huggingface-source.json")?, &data.operation)
+            .await;
         data.operation.finish(Ok(())).await?;
+        let imported = provenance?.is_some_and(|file| file.kind == EntryKind::Blob);
         app::membership(&server, &principal, &repo).await?;
         Ok::<_, Problem>(no_store(Json(json!({
             "commit": data.snapshot.commit_oid().to_string(),
             "card": data.manifest.card,
+            "definition": data.manifest.definition,
+            "imported": imported,
             "splits": data.manifest.splits().collect::<Vec<_>>(),
         }))))
     })

@@ -33,6 +33,8 @@ pub struct Config {
     pub s3_gateway: Option<PathBuf>,
     pub s3: Option<S3Config>,
     pub huggingface: Option<HuggingFaceConfig>,
+    /// Per-replica background dataset slots. Zero leaves all dataset work to peers.
+    pub dataset_workers: Option<usize>,
     pub billing: Option<crate::BillingConfig>,
 }
 
@@ -467,6 +469,14 @@ impl Config {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
+        if self.dataset_workers.is_some_and(|n| n > 4)
+            || (self.dataset_workers == Some(0)
+                && self.cells.durability != crate::CellDurabilityMode::Fleet)
+        {
+            return Err(Error::Config(
+                "dataset_workers accepts 1–4 slots, or 0 on a fleet replica",
+            ));
+        }
         if !self.outbound_webhooks.is_empty() {
             let mut receivers = HashSet::new();
             let mut counts = HashMap::new();

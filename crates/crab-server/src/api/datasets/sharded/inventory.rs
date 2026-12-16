@@ -99,6 +99,8 @@ pub(super) struct Schema {
     version: u32,
     pub(super) fields: Vec<Field>,
     pub(super) equality: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) profile: Vec<u32>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -151,6 +153,17 @@ impl Schema {
             {
                 return Err(Problem::Manifest(None));
             }
+        }
+        if self.profile.len() > 3
+            || self.profile.iter().collect::<HashSet<_>>().len() != self.profile.len()
+            || self
+                .profile
+                .iter()
+                .any(|&id| Some(id) == self.equality || !self.fields.iter().any(|f| f.id == id))
+        {
+            return Err(Problem::Layout(
+                "Use up to three distinct profile field IDs in addition to the equality field.",
+            ));
         }
         if self.equality.is_some_and(|id| {
             !self

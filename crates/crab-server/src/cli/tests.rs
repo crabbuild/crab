@@ -391,6 +391,7 @@ fn healthcheck_uses_the_stable_tls_name_against_the_local_listener() {
         s3_gateway: None,
         s3: None,
         huggingface: None,
+        dataset_workers: None,
         billing: None,
     };
 

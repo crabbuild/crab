@@ -60,7 +60,7 @@ async fn discover_head(server: &Server, repo: &Repository) {
 fn without_manifest(problem: &Problem) -> bool {
     use crab_remote_git::{Error, RevisionError};
     match problem {
-        Problem::Manifest(_) => true,
+        Problem::Manifest(_) | Problem::Card(_) | Problem::Layout(_) => true,
         Problem::Api(error) => matches!(
             **error,
             ApiError::Remote(
@@ -212,6 +212,7 @@ async fn advance(
 
 struct DuePreparation {
     query: Option<uuid::Uuid>,
+    export: Option<uuid::Uuid>,
     offer: Option<dataset_jobs::Offer>,
     cell: RepositoryCell,
     target: dataset_jobs::Target,
@@ -229,6 +230,7 @@ async fn due(server: &Server, repo: &Repository) -> Result<Option<DuePreparation
         target: work.target,
         offer: work.offer,
         query: work.query,
+        export: work.export,
     }))
 }
 
@@ -240,7 +242,7 @@ pub(in crate::api::datasets) async fn prepare_due(
     let Some(due) = due(server, repo).await? else {
         return Ok(false);
     };
-    let Ok(permit) = server.maintenance_admission.clone().try_acquire_owned() else {
+    let Ok(permit) = server.dataset_indexes.compute.clone().try_acquire_owned() else {
         return Ok(false);
     };
     prepare_target(server, repo, &due, permit).await
@@ -252,11 +254,15 @@ async fn prepare_target(
     due: &DuePreparation,
     _permit: OwnedSemaphorePermit,
 ) -> Result<bool, Problem> {
+    if let Some(id) = due.export {
+        return exports::run(server, repo, id).await;
+    }
     if let Some(id) = due.query {
         return queries::run(server, repo, id).await;
     }
     let DuePreparation {
         query: _,
+        export: _,
         cell,
         target,
         offer,
@@ -627,9 +633,10 @@ async fn dispatch(server: &Server, mut queue: mpsc::Receiver<QueuedPreparation<'
     stream::poll_fn(|cx| queue.poll_recv(cx))
         .then(|job| async move {
             // Wait at the head of the queue so a later tenant cannot take
-            // a newly available maintenance permit ahead of this one.
+            // a newly available dataset permit ahead of this one.
             let permit = server
-                .maintenance_admission
+                .dataset_indexes
+                .compute
                 .clone()
                 .acquire_owned()
                 .await

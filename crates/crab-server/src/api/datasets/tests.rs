@@ -392,12 +392,23 @@ async fn dispatcher_serves_another_organization_before_returning_to_a_backlog() 
     let first_job = submit_managed(&h, first, &cookie, "alpha").await;
     let backlog = submit_managed(&h, first, &cookie, "beta").await;
     let other = submit_managed(&h, second, &cookie, "solo").await;
-    let maintenance = &h.server.maintenance_admission;
+    let _foreground = h
+        .server
+        .dataset_requests
+        .try_acquire_many(h.server.dataset_requests.available_permits() as u32)
+        .unwrap();
+    let _other_work = h
+        .server
+        .maintenance_admission
+        .try_acquire_many(h.server.maintenance_admission.available_permits() as u32)
+        .unwrap();
+    let maintenance = &h.server.dataset_indexes.compute;
     assert_eq!(maintenance.available_permits(), 2);
     // Use one execution slot so reads expose dispatch order without relying
     // on the wall-clock duration of any repository's preparation work.
     let spare = maintenance.acquire().await.unwrap();
     counter.reset();
+    let started = std::time::Instant::now();
     let worker = tokio::spawn(super::run(Arc::clone(&h.server)));
     tokio::time::timeout(Duration::from_secs(30), async {
         for job in [&first_job, &backlog, &other] {
@@ -415,6 +426,15 @@ async fn dispatcher_serves_another_organization_before_returning_to_a_backlog() 
     })
     .await
     .unwrap();
+    eprintln!(
+        "Two tenants, three jobs: {:?}, {:?}, {} PUTs, {} response bytes",
+        started.elapsed(),
+        counter.counts(),
+        counter.put_requests(),
+        counter.response_bytes()
+    );
+    drop(_foreground);
+    drop(_other_work);
     let requests = counter.requests();
     let first_body = |job: &ManagedPreparation| {
         requests
@@ -1182,6 +1202,20 @@ async fn sharded_viewer_reuses_native_ranges_and_binds_continuations_to_revision
     for object in &native_objects {
         counter.unblock_body_reads_for(object);
     }
+    let range = encoded_conditions(json!([
+        {"column":"key","op":"ge","value":10},
+        {"column":"key","op":"lt","value":"9007199254740993"},
+    ]));
+    let matching = h
+        .json(
+            &format!("{root}/filter?{selectors}&{range}&columns=2"),
+            &cookie,
+        )
+        .await;
+    assert_eq!(
+        matching["rows"],
+        json!([{"row_idx":2,"row":{"label":"before"}}])
+    );
     let deep = h
         .json(
             &format!("{root}/rows?{selectors}&offset=2&columns=2,3"),
@@ -1478,6 +1512,32 @@ async fn columnar_lfs_serves_boundaries_profiles_filters_and_exact_counts_withou
         .sharded
         .evict_for_qualification()
         .await;
+    let missing = h
+        .json(
+            &format!("{root}/filter?{query}&column=label&op=eq&value=%22absent%22"),
+            &cookie,
+        )
+        .await;
+    assert_eq!(missing["rows"], json!([]));
+    // The two identical files share one index. Negative category evidence
+    // should require exactly the root and file index on a cold cache.
+    let reads = counter
+        .requests()
+        .iter()
+        .filter(|r| r.location.contains("dataset-shards-v1/"))
+        .count();
+    assert_eq!(reads, 2);
+    eprintln!(
+        "Pruned columnar filter: {reads} derived reads, {:?}, {} bytes",
+        counter.counts(),
+        counter.response_bytes()
+    );
+    h.server
+        .dataset_indexes
+        .sharded
+        .evict_for_qualification()
+        .await;
+    counter.reset();
     let boundary = h
         .json(
             &format!("{root}/rows?{query}&offset=100001&length=2"),
@@ -1515,6 +1575,17 @@ async fn columnar_lfs_serves_boundaries_profiles_filters_and_exact_counts_withou
         filter["rows"][0]["row"]["pickup"],
         "1970-01-01T00:00:00.065536"
     );
+    let and = encoded_conditions(json!([
+        {"column":"payment_type","op":"eq","value":0},
+        {"column":"label","op":"eq","value":"Café"},
+    ]));
+    let matching = h
+        .json(
+            &format!("{root}/filter?{query}&{and}&offset=65535&length=1"),
+            &cookie,
+        )
+        .await;
+    assert_eq!(matching["rows"][0]["row_idx"], 65536);
     let search = h
         .json(
             &format!("{root}/search?{query}&query=CAF%C3%89&offset=65534&length=1"),
@@ -2271,4 +2342,311 @@ async fn replica_fixture(query_worker: bool) {
         }
     }
     h.close().await;
+}
+
+fn encoded_conditions(conditions: Value) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("conditions", &conditions.to_string())
+        .finish()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn imported_manifest_takes_priority_over_upstream_readme_mappings() {
+    let h = Harness::new(false).await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let history = git::history_with_entries(&[
+        (super::MANIFEST, 0o100644, MANIFEST),
+        (
+            "README.md",
+            0o100644,
+            b"---\nconfigs:\n- config_name: upstream\n  data_files: original/*.parquet\n---\n",
+        ),
+        (
+            "huggingface-source.json",
+            0o100644,
+            br#"{"dataset":"team/reviews"}"#,
+        ),
+    ]);
+    let commit = publish_history(
+        &repo.layout,
+        "refs/heads/main",
+        history,
+        PointerCatalog::new(),
+    )
+    .await;
+    let cookie = h.login().await;
+    let splits = h
+        .json(
+            &format!("/api/repos/team/private/datasets/splits?rev={commit}"),
+            &cookie,
+        )
+        .await;
+    assert_eq!(splits["definition"], "manifest");
+    assert_eq!(splits["imported"], true);
+    assert_eq!(splits["splits"][0]["config"], "default");
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn layout_prepares_without_a_manifest_and_sorts_filtered_source_ordinals() {
+    let h = Harness::new(false).await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let history = git::history_with_entries(&[
+        (
+            "train-00001-of-00002.parquet",
+            0o100644,
+            &parquet(&[(8, "A"), (10, "B")]),
+        ),
+        (
+            "train-00000-of-00002.parquet",
+            0o100644,
+            &parquet(&[(2, "A"), (9, "A")]),
+        ),
+        ("dev.jsonl", 0o100644, b"{\"id\":1}\n"),
+        ("package.json", 0o100644, b"{}"),
+        ("unrelated.parquet", 0o100644, b"unrelated"),
+    ]);
+    let commit = publish_history(
+        &repo.layout,
+        "refs/heads/main",
+        history,
+        PointerCatalog::new(),
+    )
+    .await;
+    let cookie = h.login().await;
+    let root = "/api/repos/team/private/datasets";
+    let data = h
+        .json(&format!("{root}/splits?rev={commit}"), &cookie)
+        .await;
+    assert_eq!(data["definition"], "layout");
+    assert_eq!(
+        data["splits"][0]["files"],
+        json!([
+            "train-00000-of-00002.parquet",
+            "train-00001-of-00002.parquet"
+        ])
+    );
+    assert_eq!(data["splits"][1]["split"], "validation");
+    let worker = tokio::spawn(super::run(h.server.clone()));
+    let params = format!("rev={commit}&config=default&split=train");
+    ready(&h, root, &params, &cookie).await;
+    let conditions = json!([
+        {"column":"id","op":"ge","value":3},
+        {"column":"text","op":"eq","value":"A"},
+    ]);
+    let encoded = encoded_conditions(conditions);
+    let filter = format!("{root}/filter?{params}&{encoded}&sort=id&descending=false&length=1");
+    let first = h.json(&filter, &cookie).await;
+    assert_eq!(
+        first["rows"],
+        json!([{"row_idx":2,"row":{"id":8,"text":"A"}}])
+    );
+    assert_eq!(first["next_offset"], 1);
+    let second = h.json(&format!("{filter}&offset=1"), &cookie).await;
+    assert_eq!(second["rows"][0]["row_idx"], 1);
+    assert_eq!(second["next_offset"], Value::Null);
+    worker.abort();
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_fields_export_source_rows_and_revocation_blocks_downloads() {
+    use crab_storage::test_support::CountingObjectStore;
+    use reqwest::{Method, StatusCode};
+    let counter = Arc::new(CountingObjectStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let h = Harness::new_with_store(false, false, crab_storage::Store::new(counter.clone())).await;
+    h.initialize_directory().await;
+    let cookie = h.login().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let body = b"{\"meta\":{\"lang\":\"en\"}}\n{\"meta\":{\"lang\":\"fr\"}}\n";
+    let commit = publish_history(
+        &repo.layout,
+        "refs/heads/main",
+        git::history_with_entries(&[("train.jsonl", 0o100644, body)]),
+        PointerCatalog::new(),
+    )
+    .await;
+    let root = "/api/repos/team/private/datasets";
+    let params = format!("rev={commit}&config=default&split=train");
+    let worker = tokio::spawn(super::run(h.server.clone()));
+    ready(&h, root, &params, &cookie).await;
+    let rows = h
+        .json(
+            &format!("{root}/filter?{params}&column=%2Fmeta%2Flang&op=eq&value=%22fr%22"),
+            &cookie,
+        )
+        .await;
+    assert_eq!(
+        rows["rows"],
+        json!([{"row_idx":1,"row":{"meta":{"lang":"fr"}}}])
+    );
+    let request = json!({"request_id":uuid::Uuid::now_v7(),"rev":commit,"config":"default","split":"train","offset":1,"count":1});
+    let exports = format!("{root}/exports");
+    counter.reset();
+    let res = h
+        .write(Method::POST, &exports, &cookie, request.clone())
+        .await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    let id = res.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let download = format!("{exports}/{id}");
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let response = h.json(&exports, &cookie).await;
+            match response["items"][0]["state"].as_str() {
+                Some("ready") => break,
+                Some("queued" | "running") => {
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await
+                }
+                _ => panic!("unexpected export state: {response}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        h.write(Method::POST, &exports, &cookie, request)
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let response = h.write(Method::POST, &download, &cookie, json!({})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.text().await.unwrap(),
+        "{\"meta\":{\"lang\":\"fr\"}}\n"
+    );
+    assert_eq!(h.json(&exports, &cookie).await["items"][0]["releases"], 1);
+    assert_eq!(
+        counter
+            .requests()
+            .iter()
+            .filter(|r| r.location.contains("dataset-exports-v1/"))
+            .count(),
+        1
+    );
+    eprintln!(
+        "One export: {:?}, {} PUTs, {} response bytes",
+        counter.counts(),
+        counter.put_requests(),
+        counter.response_bytes()
+    );
+    assert_eq!(
+        h.write(Method::DELETE, &download, &cookie, json!({}))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        h.write(Method::POST, &download, &cookie, json!({}))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    h.close().await;
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn selected_shard_categories_skip_unrelated_shards_and_keep_display_names() {
+    use crab_storage::test_support::CountingObjectStore;
+    let counter = Arc::new(CountingObjectStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let h = Harness::new_with_store(false, false, crab_storage::Store::new(counter.clone())).await;
+    h.initialize_directory().await;
+    let cookie = h.login().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let mut schema = serde_json::from_slice::<Value>(SHARDED_SCHEMA).unwrap();
+    schema["profile"] = json!([2]);
+    let entries = git::history_with_entries(&[
+        (super::MANIFEST, 0o100644, SHARDED_MANIFEST),
+        (
+            "schema.json",
+            0o100644,
+            &serde_json::to_vec(&schema).unwrap(),
+        ),
+        (
+            "inventory.json",
+            0o100644,
+            br#"{"version":1,"pages":["page.json"]}"#,
+        ),
+        (
+            "page.json",
+            0o100644,
+            br#"{"version":1,"shards":[{"path":"a.parquet"},{"path":"b.parquet"}]}"#,
+        ),
+        ("a.parquet", 0o100644, &parquet(&[(1, "A"), (2, "A")])),
+        ("b.parquet", 0o100644, &parquet(&[(3, "B")])),
+    ]);
+    let commit = publish_history(
+        &repo.layout,
+        "refs/heads/main",
+        entries,
+        PointerCatalog::new(),
+    )
+    .await;
+    let root = "/api/repos/team/private/datasets";
+    let params = format!("rev={commit}&config=default&split=train");
+    let worker = tokio::spawn(super::run(h.server.clone()));
+    let status = ready(&h, root, &params, &cookie).await;
+    assert_eq!(status["columns"][1]["indexed"], true);
+    let profile = h.json(&format!("{root}/profile?{params}"), &cookie).await;
+    assert_eq!(
+        profile["columns"][1]["categories"][0],
+        json!({"value":"A","count":2})
+    );
+    h.server
+        .dataset_indexes
+        .sharded
+        .evict_for_qualification()
+        .await;
+    counter.reset();
+    let empty = h
+        .json(
+            &format!("{root}/filter?{params}&column=label&op=eq&value=%22Z%22&columns=1"),
+            &cookie,
+        )
+        .await;
+    assert_eq!(empty["rows"], json!([]));
+    let requests = counter
+        .requests()
+        .iter()
+        .filter(|r| r.location.contains("dataset-shards-v1/"))
+        .count();
+    eprintln!(
+        "Pruned sharded filter: {requests} derived reads, {:?}, {} bytes",
+        counter.counts(),
+        counter.response_bytes()
+    );
+    assert_eq!(requests, 2);
+    let matched = h
+        .json(
+            &format!("{root}/filter?{params}&column=label&op=eq&value=%22B%22&columns=1"),
+            &cookie,
+        )
+        .await;
+    assert_eq!(matched["rows"], json!([{"row_idx":2,"row":{"key":"3"}}]));
+    h.close().await;
+    worker.await.unwrap().unwrap();
 }

@@ -247,6 +247,7 @@ pub(super) fn pending(cx: &Transaction<'_>, scope: Scope) -> Result<Option<Work>
             target: job.plan.target,
             offer: None,
             query: Some(job.id),
+            export: None,
         }),
     )
 }

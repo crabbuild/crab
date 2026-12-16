@@ -385,7 +385,8 @@ impl LoadedGroup {
 
     pub(super) fn summarize(
         self,
-        name: String,
+        names: &[(String, String)],
+        equality: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<(Option<Bounds>, index::Stats), Error> {
         let rows = self.metadata.row_group(self.group).num_rows() as u64;
@@ -397,7 +398,7 @@ impl LoadedGroup {
                     return Err(Error::Cancelled);
                 }
                 let batch = batch?;
-                if batch.num_columns() != 1 {
+                if batch.num_columns() > names.len() {
                     return Err(Error::Invalid);
                 }
                 stats.observe(&batch)?;
@@ -407,7 +408,7 @@ impl LoadedGroup {
             }
         }
         let bounds = stats
-            .indexed_integer(name, rows)?
+            .remap(names, rows, equality)?
             .map(|(min, max)| Bounds { min, max });
         Ok((bounds, stats))
     }
@@ -426,14 +427,13 @@ impl LoadedGroup {
         let expected = self.metadata.row_group(self.group).num_rows() as u64;
         let mut row = query.offset.saturating_sub(query.base);
         let (fields, reader) = self.batches(row)?;
-        let predicate = if let Some((field, op, value)) = query.predicate {
-            let Some(slot) = fields.iter().position(|&f| f == field) else {
+        let mut predicates = Vec::new();
+        for test in &query.predicate {
+            let Some(slot) = fields.iter().position(|&f| f == test.field) else {
                 return Ok(page);
             };
-            Some((slot, op, value))
-        } else {
-            None
-        };
+            predicates.push((slot, test));
+        }
         for batch in reader {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
@@ -445,10 +445,21 @@ impl LoadedGroup {
             for i in 0..batch.num_rows() {
                 let ordinal = query.base.checked_add(row).ok_or(Error::Invalid)?;
                 row += 1;
-                if let Some((slot, op, expected)) = predicate
-                    && !signed(batch.column(slot).as_ref(), i)?
-                        .is_some_and(|n| op.intersects(n, n, expected))
-                {
+                let mut matches = true;
+                for &(slot, test) in &predicates {
+                    let array = batch.column(slot).as_ref();
+                    let field = &schema.fields[test.field];
+                    let actual = if matches!(field.kind, Logical::Int64) {
+                        signed(array, i)?.map_or(Value::Null, Value::from)
+                    } else {
+                        cell(array, i, field)?
+                    };
+                    if !test.op.matches(&actual, &test.value) {
+                        matches = false;
+                        break;
+                    }
+                }
+                if !matches {
                     continue;
                 }
                 if page.rows.len() == query.length {
@@ -487,10 +498,17 @@ impl LoadedGroup {
     }
 }
 
+#[derive(Clone, serde::Serialize)]
+pub(super) struct FieldFilter {
+    pub(super) field: usize,
+    pub(super) op: rows::Operator,
+    pub(super) value: Value,
+}
+
 pub(super) struct GroupQuery {
     pub(super) offset: u64,
     pub(super) base: u64,
-    pub(super) predicate: Option<(usize, rows::Operator, i64)>,
+    pub(super) predicate: Vec<FieldFilter>,
     pub(super) project: Vec<usize>,
     pub(super) length: usize,
     pub(super) bytes: usize,
