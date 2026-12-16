@@ -813,6 +813,9 @@ pub async fn serve(config: Config) -> Result<()> {
                   if server.huggingface.is_some() {
                       background.spawn(crate::huggingface::sweep(server.clone()));
                   }
+                  if server.package_storage.is_some() {
+                      background.spawn(crate::packages::retention::run(server.clone()));
+                  }
                   huggingface = huggingface_listener.take().zip(huggingface_app.clone()).map(|(listener, app)| {
                       tokio_util::task::AbortOnDropHandle::new(tokio::spawn(crate::huggingface::serve(
                           app,

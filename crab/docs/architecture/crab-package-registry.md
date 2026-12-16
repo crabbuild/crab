@@ -196,6 +196,15 @@ when it cannot. A failed build leaves the previous generation readable.
   complete graph is still retained. Retagging alone keeps the old digest
   addressable until its retention policy permits removal. Unlisting or yanking
   uses ecosystem semantics where clients distinguish it from deletion.
+- Retention rules remove package versions through that same tombstone, so a
+  removed version stays restorable for the restore window. A registry's rules
+  keep each package's newest N versions, ranking yanked versions last, and
+  every tagged version. They remove the rest once they are at least D days old.
+  Saving rules first enrolls the registry in the registry catalog. A sweep
+  claims due registries there once a day, so replicas never repeat a registry,
+  and an idle fleet costs one catalog read an hour. Container image registries
+  take no rules yet. Until registry GC lands, tombstones are not purged and
+  their bytes are not reclaimed.
 - Own registry GC separately from Git repo GC and bucket lifecycle rules.
   Retain live versions, recently finalized OCI blobs, image indexes and child
   manifests, attachments and referrers, restore windows, active uploads, copy

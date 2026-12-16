@@ -331,6 +331,10 @@ impl Mutation for FinishRetireRegistry {
                 SqlValue::Blob(input.registry_id.as_bytes().to_vec()),
             ],
         )?;
+        context.query(
+            "DELETE FROM package_registry_retention WHERE registry_id = ?",
+            &[SqlValue::Blob(input.registry_id.as_bytes().to_vec())],
+        )?;
         advance(context)?;
         Ok(MutationResult::Success(RouteTransitionOutcome::Updated(
             RegistryRoute {
@@ -451,6 +455,111 @@ impl Read for ListOwnerRegistries {
     }
 }
 
+/// Registries with retention rules and when the sweep next applies them.
+/// Saving rules enrolls a registry before storing them, so every registry
+/// with rules is enrolled; enrollment ends only when the registry retires.
+const RETENTION_TABLE_SQL: &str = "
+CREATE TABLE IF NOT EXISTS package_registry_retention (
+    registry_id BLOB PRIMARY KEY CHECK (length(registry_id) = 16),
+    due_at_ms INTEGER NOT NULL CHECK (due_at_ms >= 0)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS package_registry_retention_due
+ON package_registry_retention(due_at_ms);
+";
+const RETENTION_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Enrolls a registry for retention, due at the next sweep.
+pub(crate) struct ScheduleRetention;
+
+impl Mutation for ScheduleRetention {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 8;
+    type Input = Uuid;
+    type Output = ();
+
+    fn execute(context: &mut Transaction<'_>, registry_id: Uuid) -> Result<MutationResult<()>> {
+        if registry_id.is_nil() {
+            return Err(Error::Invalid("package registry ID is invalid"));
+        }
+        let now = now_u64(context.now_ms())?;
+        context.query(
+            "INSERT INTO package_registry_retention(registry_id, due_at_ms) VALUES (?, ?)
+             ON CONFLICT(registry_id) DO UPDATE SET due_at_ms = excluded.due_at_ms",
+            &[
+                SqlValue::Blob(registry_id.as_bytes().to_vec()),
+                SqlValue::Integer(now as i64),
+            ],
+        )?;
+        advance(context)?;
+        Ok(MutationResult::Success(()))
+    }
+}
+
+/// Hands out registries whose retention is due and moves each one's next
+/// run a day ahead, so replicas sweeping together never repeat a registry.
+pub(crate) struct ClaimDueRetention;
+
+impl Mutation for ClaimDueRetention {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 9;
+    type Input = usize;
+    type Output = Vec<Uuid>;
+
+    fn execute(context: &mut Transaction<'_>, limit: usize) -> Result<MutationResult<Vec<Uuid>>> {
+        let now = now_u64(context.now_ms())?;
+        let rows = context.query(
+            "SELECT registry_id FROM package_registry_retention
+             WHERE due_at_ms <= ?
+             ORDER BY due_at_ms ASC, registry_id ASC
+             LIMIT ?",
+            &[
+                SqlValue::Integer(now as i64),
+                SqlValue::Integer(limit.clamp(1, 100) as i64),
+            ],
+        )?;
+        let mut claimed = Vec::with_capacity(rows.rows.len());
+        for row in rows.rows {
+            let [SqlValue::Blob(id)] = row.as_slice() else {
+                return Err(Error::Invalid("package registry retention row is invalid"));
+            };
+            context.query(
+                "UPDATE package_registry_retention SET due_at_ms = ? WHERE registry_id = ?",
+                &[
+                    SqlValue::Integer((now + RETENTION_INTERVAL_MS) as i64),
+                    SqlValue::Blob(id.clone()),
+                ],
+            )?;
+            claimed.push(
+                Uuid::from_slice(id)
+                    .map_err(|_| Error::Invalid("package registry retention row is invalid"))?,
+            );
+        }
+        if !claimed.is_empty() {
+            advance(context)?;
+        }
+        Ok(MutationResult::Success(claimed))
+    }
+}
+
+/// When the earliest enrolled registry falls due, if any is enrolled.
+pub(crate) struct NextRetentionDue;
+
+impl Read for NextRetentionDue {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 10;
+    type Input = ();
+    type Output = Option<u64>;
+
+    fn execute(context: &mut Transaction<'_>, (): ()) -> Result<Option<u64>> {
+        let rows = context.query("SELECT MIN(due_at_ms) FROM package_registry_retention", &[])?;
+        match rows.rows.first().map(Vec::as_slice) {
+            Some([SqlValue::Integer(due)]) => Ok(Some(now_u64(*due)?)),
+            _ => Ok(None),
+        }
+    }
+}
+
 pub(in crate::cells) fn initialize(context: &Transaction<'_>, create: bool) -> Result<()> {
     let tables = context.query(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'package_registry_catalog_identity'",
@@ -472,11 +581,21 @@ pub(in crate::cells) fn initialize(context: &Transaction<'_>, create: bool) -> R
         &[],
     )?;
     match rows.rows.first().map(Vec::as_slice) {
-        Some([SqlValue::Integer(format)]) if *format == SCHEMA_FORMAT => Ok(()),
-        _ => Err(Error::Invalid(
-            "package registry catalog identity disagrees with expected schema",
-        )),
+        Some([SqlValue::Integer(format)]) if *format == SCHEMA_FORMAT => {}
+        _ => {
+            return Err(Error::Invalid(
+                "package registry catalog identity disagrees with expected schema",
+            ));
+        }
     }
+    let retention_table = context.query(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'package_registry_retention'",
+        &[],
+    )?;
+    if retention_table.rows.is_empty() {
+        context.install_schema(RETENTION_TABLE_SQL)?;
+    }
+    Ok(())
 }
 
 pub(in crate::cells) fn dispatch_read(
@@ -488,6 +607,7 @@ pub(in crate::cells) fn dispatch_read(
         ResolveRegistry::ID => invoke_read::<ResolveRegistry>(context, input),
         GetRegistryRoute::ID => invoke_read::<GetRegistryRoute>(context, input),
         ListOwnerRegistries::ID => invoke_read::<ListOwnerRegistries>(context, input),
+        NextRetentionDue::ID => invoke_read::<NextRetentionDue>(context, input),
         _ => Err(Error::Invalid("unknown package registry catalog query")),
     }
 }
@@ -502,6 +622,8 @@ pub(in crate::cells) fn dispatch_mutation(
         ActivateRegistry::ID => invoke_mutation::<ActivateRegistry>(context, input),
         BeginRetireRegistry::ID => invoke_mutation::<BeginRetireRegistry>(context, input),
         FinishRetireRegistry::ID => invoke_mutation::<FinishRetireRegistry>(context, input),
+        ScheduleRetention::ID => invoke_mutation::<ScheduleRetention>(context, input),
+        ClaimDueRetention::ID => invoke_mutation::<ClaimDueRetention>(context, input),
         _ => Err(Error::Invalid("unknown package registry catalog command")),
     }
 }

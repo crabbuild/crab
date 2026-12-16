@@ -25,6 +25,51 @@ export interface RegistryRecord {
   retired: boolean;
   created_at_ms: number;
   updated_at_ms: number;
+  retention: RetentionPolicy | null;
+}
+
+/** Keeps each package's newest `keep_latest` versions and removes older ones
+ * published at least `delete_after_days` days ago (0 means any age). */
+export interface RetentionPolicy {
+  delete_after_days: number;
+  keep_latest: number;
+}
+
+export interface RetentionCandidate {
+  package: string;
+  version: string;
+  created_at_ms: number;
+  size: number;
+}
+
+export interface RetentionPreview {
+  policy: RetentionPolicy | null;
+  versions: RetentionCandidate[];
+  total: number;
+  total_size: number;
+  truncated: boolean;
+}
+
+export interface RetentionApplied {
+  removed: number;
+  more: boolean;
+}
+
+/** Parses the retention form, or returns null when a field is out of the
+ * range the server accepts. */
+export function retentionRules(
+  days: string,
+  keep: string,
+): RetentionPolicy | null {
+  const whole = (value: string, min: number, max: number) => {
+    const parsed = /^\d+$/.test(value.trim()) ? Number(value) : NaN;
+    return parsed >= min && parsed <= max ? parsed : null;
+  };
+  const delete_after_days = whole(days, 0, 3650);
+  const keep_latest = whole(keep, 1, 1000);
+  return delete_after_days === null || keep_latest === null
+    ? null
+    : { delete_after_days, keep_latest };
 }
 
 export interface RegistrySampleItem {

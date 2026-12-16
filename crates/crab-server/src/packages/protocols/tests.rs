@@ -1364,3 +1364,168 @@ async fn uploads_declaring_more_than_the_limit_are_refused_unread() {
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     close(&server).await;
 }
+
+async fn manage(app: &Router, method: &str, uri: &str, body: Body) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("host", "localhost:8788")
+                .header("content-type", "application/json")
+                .body(body)
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+/// A generic registry holding versions 1.0.0, 2.0.0 and 3.0.0 of `tool`, and
+/// a read token for downloading them.
+async fn three_generic_versions(app: &Router) -> (RegistryRecord, String) {
+    let reg = create_registry(app, "acme", "files", "generic", RegistryVisibility::Private).await;
+    let tok = create_token(app, reg.id, "ci", TokenScope::Write).await;
+    for version in ["1.0.0", "2.0.0", "3.0.0"] {
+        let uri = format!("/pkg/acme/files/generic/tool/{version}/tool.bin");
+        assert_eq!(
+            send(app, "PUT", &uri, &tok.secret, version).await.status(),
+            StatusCode::CREATED
+        );
+    }
+    (reg, tok.secret)
+}
+
+async fn save_retention(app: &Router, reg: &RegistryRecord, retention: Value) -> StatusCode {
+    manage(
+        app,
+        "PUT",
+        &format!("/api/package-registries/{}/retention", reg.id),
+        Body::from(
+            json!({
+                "expected_policy_revision": reg.policy_revision,
+                "retention": retention,
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .status()
+}
+
+async fn download_statuses(app: &Router, secret: &str) -> Vec<StatusCode> {
+    let mut statuses = Vec::new();
+    for version in ["1.0.0", "2.0.0", "3.0.0"] {
+        let uri = format!("/pkg/acme/files/generic/tool/{version}/tool.bin");
+        statuses.push(send(app, "GET", &uri, secret, Body::empty()).await.status());
+    }
+    statuses
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_preview_lists_what_rules_would_remove() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let (reg, _) = three_generic_versions(&app).await;
+
+    let preview = json_body(
+        manage(
+            &app,
+            "GET",
+            &format!(
+                "/api/package-registries/{}/retention/preview?delete_after_days=0&keep_latest=1",
+                reg.id
+            ),
+            Body::empty(),
+        )
+        .await,
+    )
+    .await;
+
+    let versions: Vec<&Value> = preview["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|candidate| &candidate["version"])
+        .collect();
+    assert_eq!(versions, [&json!("1.0.0"), &json!("2.0.0")]);
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn applying_retention_removes_versions_beyond_the_kept_count() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let (reg, secret) = three_generic_versions(&app).await;
+    let rules = json!({ "delete_after_days": 0, "keep_latest": 1 });
+    assert_eq!(save_retention(&app, &reg, rules).await, StatusCode::OK);
+
+    let applied = manage(
+        &app,
+        "POST",
+        &format!("/api/package-registries/{}/retention/apply", reg.id),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(applied.status(), StatusCode::OK);
+
+    assert_eq!(
+        download_statuses(&app, &secret).await,
+        [StatusCode::NOT_FOUND, StatusCode::NOT_FOUND, StatusCode::OK]
+    );
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sweep_applies_saved_retention_rules() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let (reg, secret) = three_generic_versions(&app).await;
+    let rules = json!({ "delete_after_days": 0, "keep_latest": 2 });
+    assert_eq!(save_retention(&app, &reg, rules).await, StatusCode::OK);
+
+    crate::packages::retention::sweep(&server).await.unwrap();
+
+    assert_eq!(
+        download_statuses(&app, &secret).await,
+        [StatusCode::NOT_FOUND, StatusCode::OK, StatusCode::OK]
+    );
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_retention_rules_requires_the_current_policy_revision() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let (reg, _) = three_generic_versions(&app).await;
+    let stale = RegistryRecord {
+        policy_revision: reg.policy_revision + 1,
+        ..reg
+    };
+
+    let status = save_retention(
+        &app,
+        &stale,
+        json!({ "delete_after_days": 30, "keep_latest": 5 }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::CONFLICT);
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_rules_are_refused_for_container_registries() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let reg = create_registry(&app, "acme", "images", "oci", RegistryVisibility::Private).await;
+
+    let status = save_retention(
+        &app,
+        &reg,
+        json!({ "delete_after_days": 30, "keep_latest": 5 }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    close(&server).await;
+}

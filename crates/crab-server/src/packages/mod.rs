@@ -1,5 +1,6 @@
 pub(crate) mod oci;
 pub(crate) mod protocols;
+pub(crate) mod retention;
 pub(crate) mod storage;
 pub(crate) mod xet;
 
