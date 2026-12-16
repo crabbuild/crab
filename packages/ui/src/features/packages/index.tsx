@@ -48,6 +48,7 @@ import {
   buildIntegrationSnippets,
   ecosystemEndpointDisplay,
   ecosystemInfo,
+  isHelmChart,
   mutatePackage,
   packagesHref,
   parsePackagesRouteState,
@@ -207,7 +208,16 @@ function ImageCatalog({
                 <TableBody>
                   {filtered.map((item) => {
                     const defaultRef = defaultImageReference(item);
-                    const pullCmd = `docker pull ${host}/${organization.handle}/${registry.slug}/${item.image}${defaultRef.startsWith("sha256:") ? `@${defaultRef}` : `:${defaultRef}`}`;
+                    const pull = buildIntegrationSnippets({
+                      host,
+                      owner: organization.handle,
+                      registrySlug: registry.slug,
+                      image: item.image,
+                      reference: defaultRef,
+                    });
+                    const pullCmd = isHelmChart(item.latest_manifest)
+                      ? pull.helmPull
+                      : pull.dockerPull;
                     return (
                       <TableRow key={item.image}>
                         <TableCell>

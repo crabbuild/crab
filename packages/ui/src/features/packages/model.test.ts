@@ -5,6 +5,7 @@ import {
   buildIntegrationSnippets,
   ecosystemEndpointDisplay,
   ecosystemInfo,
+  isHelmChart,
   normalizeDockerInstruction,
   packagesHref,
   parsePackagesRouteState,
@@ -12,6 +13,7 @@ import {
   shortDigest,
   summarizeXetLayers,
   type InspectLayerView,
+  type ManifestRecord,
 } from "./api";
 import { ecosystemProfile } from "./ecosystem-meta";
 import type { Organization } from "@/lib/contracts";
@@ -318,6 +320,43 @@ describe("packages helpers", () => {
     expect(digestSnippets.imageRef).toBe(
       "registry.crab.build/acme/containers/api@sha256:deadbeef",
     );
+  });
+
+  it("gives Helm charts commands on the repository above the chart", () => {
+    const snippets = buildIntegrationSnippets({
+      host: "registry.crab.build",
+      owner: "acme",
+      registrySlug: "charts",
+      image: "platform/crab-app",
+      reference: "0.3.0_build.7",
+    });
+    expect([snippets.helmPush, snippets.helmInstall]).toEqual([
+      "helm package ./crab-app\nhelm push crab-app-0.3.0+build.7.tgz oci://registry.crab.build/acme/charts/platform",
+      "helm install crab-app oci://registry.crab.build/acme/charts/platform/crab-app --version 0.3.0+build.7",
+    ]);
+  });
+
+  it("pulls local charts by digest over plain HTTP", () => {
+    const snippets = buildIntegrationSnippets({
+      host: "localhost:8788",
+      owner: "acme",
+      registrySlug: "charts",
+      image: "crab-app",
+      reference: "sha256:deadbeef",
+    });
+    expect(snippets.helmPull).toBe(
+      "helm pull oci://localhost:8788/acme/charts/crab-app@sha256:deadbeef --plain-http",
+    );
+  });
+
+  it("recognizes Helm charts by their config media type", () => {
+    const manifest = (artifact_type: string | null) =>
+      ({ artifact_type }) as ManifestRecord;
+    expect([
+      isHelmChart(manifest("application/vnd.cncf.helm.config.v1+json")),
+      isHelmChart(manifest(null)),
+      isHelmChart(null),
+    ]).toEqual([true, false, false]);
   });
 
   it("accepts only whole retention values the server accepts", () => {

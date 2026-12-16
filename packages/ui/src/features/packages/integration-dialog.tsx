@@ -53,6 +53,7 @@ export function IntegrationDialog({
   reference = "latest",
   packageName,
   version = "1.0.0",
+  helmChart = false,
   onManageTokens,
 }: {
   open: boolean;
@@ -64,6 +65,8 @@ export function IntegrationDialog({
   reference?: string;
   packageName?: string;
   version?: string;
+  /** Opens on the Helm commands for a chart rather than Docker's. */
+  helmChart?: boolean;
   onManageTokens?: () => void;
 }) {
   const host = registryHostFromLocation();
@@ -177,10 +180,11 @@ export function IntegrationDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <Tabs defaultValue="docker" className="min-w-0">
+        <Tabs defaultValue={helmChart ? "helm" : "docker"} className="min-w-0">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <TabsList>
               <TabsTrigger value="docker">Docker CLI</TabsTrigger>
+              <TabsTrigger value="helm">Helm</TabsTrigger>
               <TabsTrigger value="gha">GitHub Actions</TabsTrigger>
               <TabsTrigger value="k8s">Kubernetes</TabsTrigger>
               <TabsTrigger value="tools">Skopeo / ORAS</TabsTrigger>
@@ -213,6 +217,23 @@ export function IntegrationDialog({
               code={snippets.dockerBuildPush}
             />
             <CommandBlock title="3. Pull Image" code={snippets.dockerPull} />
+          </TabsContent>
+
+          <TabsContent value="helm" className="mt-3 grid gap-3">
+            <CommandBlock
+              title="1. Authenticate Helm"
+              description="Requires read token for pull and install, or write token for push."
+              code={snippets.helmLogin}
+            />
+            <CommandBlock
+              title="2. Package & Push a Chart"
+              description="Charts may depend on other oci:// charts in this registry."
+              code={snippets.helmPush}
+            />
+            <CommandBlock
+              title="3. Install the Chart"
+              code={snippets.helmInstall}
+            />
           </TabsContent>
 
           <TabsContent value="gha" className="mt-3 grid gap-3">
