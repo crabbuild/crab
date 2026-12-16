@@ -359,6 +359,14 @@ impl Ledger {
 const BINDINGS: &str = "iceberg-query/pin/";
 const LIVE: &str = "iceberg-query/live/";
 
+// The SDK uses an exclusive key bound. All UUIDv7 suffixes at the
+// expiry millisecond sort before the first ID of the next millisecond.
+fn pin_sweep_end(now: i64) -> String {
+    let first_live = (now - RETRY_MS + 1).max(0) as u64;
+    let id = uuid::Builder::from_unix_timestamp_millis(first_live, &[0; 10]).into_uuid();
+    format!("{BINDINGS}{id}")
+}
+
 fn live(request: Uuid) -> String {
     format!("{LIVE}{request}")
 }
@@ -544,7 +552,9 @@ fn claim(
         // One bounded sweep per command. Cell time is fixed throughout
         // the transaction and a newly admitted UUID cannot be expired.
         if batch.prune > 0 {
-            for (key, old) in cx.documents_after::<Binding>(BINDINGS, None, batch.prune)? {
+            for (key, old) in
+                cx.oldest_before::<Binding>(BINDINGS, pin_sweep_end(now), batch.prune)?
+            {
                 if old.expires > now {
                     break;
                 }
@@ -693,6 +703,18 @@ fn change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pin_sweep_excludes_the_first_live_millisecond() {
+        let issued = 1_800_000_000_000;
+        let end = pin_sweep_end(issued + RETRY_MS);
+        let key = |ms, suffix| {
+            let id = uuid::Builder::from_unix_timestamp_millis(ms, &[suffix; 10]).into_uuid();
+            format!("{BINDINGS}{id}")
+        };
+        assert!(key(issued as u64, 255) < end);
+        assert_eq!(key(issued as u64 + 1, 0), end);
+    }
 
     fn job() -> Job {
         Job {

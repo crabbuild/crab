@@ -123,8 +123,11 @@ on the deployment and compaction schedule.
   Consecutive accepted claims in one command reuse the live scan,
   updated in input order. A rejection or any other action invalidates it.
   The first pin write sweeps expired pins once in issuance order, up to
-  four per input in the command (16 maximum). Retained storage scales with admissions in the retry window. Idle repositories
-  retain expired pins until new admissions. Checkpoints address the
+  four per input in the command (16 maximum). The range stops before
+  the first live UUIDv7 millisecond so an empty sweep skips decoding
+  live pins. The transaction still checks each stored expiry before deletion.
+  Retained storage scales with admissions in the retry window. Idle
+  repositories retain expired pins until new admissions. Checkpoints address the
   request ID directly and verify the active lease. Live and recoverable
   attempts cannot be displaced by unrelated requests. The server captures a candidate Git
   view first. One claim transaction records the actor, placement, ownership
@@ -146,10 +149,11 @@ on the deployment and compaction schedule.
   Fresh claims admitted together share one [release window](../../../crates/crab-server/src/iceberg/query/batch.rs).
   The first successful release flushes as soon as the queue reaches the
   number of fresh claims. For fast Cell writes it waits at most one eighth
-  of the admission round trip. If subtracting 30 ms from that round trip
-  gives a longer window, use that instead. This allows for the observed
-  spread of mixed scans when a second write would be expensive.
-  The cap is 20 ms per fresh claim, at most 80 ms for four.
+  of the admission round trip. For slower writes, use twice the time
+  above 30 ms when that gives a longer window. This lets mixed scans
+  finish together when a second serialized write would be expensive.
+  The cap is one admission round trip or 20 ms per fresh claim,
+  whichever is shorter. Four claims can wait at most 80 ms.
   The deadline starts at submission. Joining an in-flight command
   consumes the window too, so a late sibling cannot restart the timer.
   Delays below 1 ms are skipped. Isolated requests, errors and recovery
@@ -229,7 +233,10 @@ are included.
 | `retain` | Establishing or waiting for a GC claim and acquiring a pin |
 | `claim_queue`, `release_queue` | Time after submission collecting siblings until the target or deadline, whichever comes first |
 | `claim_dispatch`, `release_dispatch` | Remaining wait to start the command, including a prior in-flight batch and dispatcher scheduling |
-| `claim_cell`, `release_cell` | Repository Cell command through the durable reply, including ingress, routing, retries, transaction and output gate |
+| `claim_ingress`, `release_ingress` | Final local attempt from SDK ingress through owner dispatch, decoding and transaction setup |
+| `claim_transaction`, `release_transaction` | Synchronous owner transaction, including replay lookup, domain work and receipt |
+| `claim_gate`, `release_gate` | Prepared owner response until Cellar returns the gated answer to the namespace caller |
+| `claim_transport`, `release_transport` | Remaining command time, including encoding, SDK return, decoding and earlier attempts |
 | `claim_handoff`, `release_handoff` | Coordinator preparation before submission and resumption after the command returns |
 | `bind` | Resolving source tables, metadata and schemas |
 | `plan` | Worker launch and waiting for DataFusion plans after binding |
@@ -239,13 +246,21 @@ are included.
 | `finish` | Finishing the Git read, checking the pin and encoding input metrics |
 | `authorize` | Coordinator access checks after binding, scan preparation and release |
 
-Sum the four `claim_*` intervals **per request** to recover Cell
+Sum the seven `claim_*` intervals **per request** to recover Cell
 admission time. Sum `release_*` the same way for fenced release.
 Only a caller present during collection accrues queue time. A second
 wave behind an earlier command counts that wait as dispatch. Every
-sibling reports the shared command duration once. The Cell interval
-measures the wait for a committed reply, including any identical retry.
-It cannot isolate the object store PUT inside Cellar.
+sibling reports the shared command duration once. The four command
+intervals add up to the former Cell round trip.
+
+The [private timing marks](../../../crates/crab-server/src/cells/timing.rs)
+are local to one process. A command answered by another process after
+an ownership change reports its entire round trip in `*_transport`.
+A retried command attributes only its final successful attempt to
+ingress, transaction and gate. The gate interval includes SDK scheduling
+and delivery around the proof. It cannot isolate a single object PUT.
+Cellar still runs its ordinary output gate. No additional synchronization
+request or timing data enters the durable receipt.
 
 The worker can start while the server binds tables. Peer work can overlap
 local reads. Treat `execute` as elapsed time outside those local intervals.

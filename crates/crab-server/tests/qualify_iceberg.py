@@ -238,13 +238,14 @@ def timed_query(response, start, received):
     phases = {name.strip(): float(value) for name, value in
               (part.split(";dur=") for part in parts)}
     assert len(parts) == len(phases) and phases.keys() == {
-        "admit", "view", "retain", "claim_queue", "claim_dispatch", "claim_cell", "claim_handoff",
+        "admit", "view", "retain", "claim_queue", "claim_dispatch", "claim_ingress", "claim_transaction", "claim_gate", "claim_transport", "claim_handoff",
         "bind", "plan", "manifests", "read", "execute", "finish",
-        "release_queue", "release_dispatch", "release_cell", "release_handoff", "authorize",
+        "release_queue", "release_dispatch", "release_ingress", "release_transaction", "release_gate", "release_transport", "release_handoff", "authorize",
         "http_auth", "http_policy", "http_owner", "http_archive", "http_extract", "http_response",
     }, phases
     assert all(value >= 0 for value in phases.values()), phases
-    assert phases["claim_cell"] > 0 and phases["release_cell"] > 0, phases
+    for stage in ("claim", "release"):
+        assert sum(phases[f"{stage}_{part}"] for part in ("ingress", "transaction", "gate", "transport")) > 0, phases
     # The HTTP library buffers the full body before returning. Keep client
     # decoding and result checks out of the transport and outer dispatch gap.
     http = (received - start) * 1000
@@ -258,8 +259,7 @@ def timed_query(response, start, received):
 def report_tail(label, samples):
     times = [elapsed for elapsed, _ in samples]
     p95 = statistics.quantiles(times, n=20, method="inclusive")[18]
-    # Compute each request's total first so the stage p95 remains comparable
-    # across the change from two composite intervals to eight disjoint ones.
+    # Each stage percentile must use the sum for each individual request.
     for stage in ("claim", "release"):
         totals = [sum(value for name, value in row.items() if name.startswith(stage + "_"))
                   for _, row in samples]

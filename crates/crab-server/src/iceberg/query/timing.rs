@@ -1,5 +1,6 @@
 //! Wall time in the tracked coordinator task. Parallel branches must mark
 //! the end of their join once, never add overlapping child durations.
+use super::batch::Command;
 use std::{cell::Cell, fmt::Write as _, time::Duration};
 
 use tokio::time::Instant;
@@ -19,7 +20,10 @@ pub(in crate::iceberg) enum Phase {
     Retain,
     ClaimQueue,
     ClaimDispatch,
-    ClaimCell,
+    ClaimIngress,
+    ClaimTransaction,
+    ClaimGate,
+    ClaimTransport,
     ClaimHandoff,
     Bind,
     Plan,
@@ -29,18 +33,24 @@ pub(in crate::iceberg) enum Phase {
     Finish,
     ReleaseQueue,
     ReleaseDispatch,
-    ReleaseCell,
+    ReleaseIngress,
+    ReleaseTransaction,
+    ReleaseGate,
+    ReleaseTransport,
     ReleaseHandoff,
     Authorize,
 }
 
-const NAMES: [&str; 18] = [
+const NAMES: [&str; 24] = [
     "admit",
     "view",
     "retain",
     "claim_queue",
     "claim_dispatch",
-    "claim_cell",
+    "claim_ingress",
+    "claim_transaction",
+    "claim_gate",
+    "claim_transport",
     "claim_handoff",
     "bind",
     "plan",
@@ -50,7 +60,10 @@ const NAMES: [&str; 18] = [
     "finish",
     "release_queue",
     "release_dispatch",
-    "release_cell",
+    "release_ingress",
+    "release_transaction",
+    "release_gate",
+    "release_transport",
     "release_handoff",
     "authorize",
 ];
@@ -69,16 +82,27 @@ pub(super) enum Batch {
 }
 
 impl Batch {
-    pub(super) fn end(
-        self,
-        submitted: Instant,
-        collected: Option<Instant>,
-        command: std::ops::Range<Instant>,
-    ) {
+    pub(super) fn end(self, submitted: Instant, collected: Option<Instant>, command: Command) {
         use Phase::*;
-        let (queue, dispatch, cell, handoff) = match self {
-            Self::Claim => (ClaimQueue, ClaimDispatch, ClaimCell, ClaimHandoff),
-            Self::Release => (ReleaseQueue, ReleaseDispatch, ReleaseCell, ReleaseHandoff),
+        let (queue, dispatch, ingress, transaction, gate, transport, handoff) = match self {
+            Self::Claim => (
+                ClaimQueue,
+                ClaimDispatch,
+                ClaimIngress,
+                ClaimTransaction,
+                ClaimGate,
+                ClaimTransport,
+                ClaimHandoff,
+            ),
+            Self::Release => (
+                ReleaseQueue,
+                ReleaseDispatch,
+                ReleaseIngress,
+                ReleaseTransaction,
+                ReleaseGate,
+                ReleaseTransport,
+                ReleaseHandoff,
+            ),
         };
         // The dispatcher runs outside CLOCK. Each caller owns only the
         // portion of collection after arrival. A queued second wave waits
@@ -92,7 +116,15 @@ impl Batch {
             clock.elapsed[queue as usize].set(queued);
             clock.elapsed[dispatch as usize]
                 .set((command.start - submitted).saturating_sub(queued));
-            clock.elapsed[cell as usize].set(command.end - command.start);
+            let timing = command.timing;
+            clock.elapsed[ingress as usize].set(timing.ingress);
+            clock.elapsed[transaction as usize].set(timing.transaction);
+            clock.elapsed[gate as usize].set(timing.gate);
+            // Include serialization and retry work. Remote owners do not
+            // share this clock, so their entire round trip stays here.
+            let measured = timing.ingress + timing.transaction + timing.gate;
+            clock.elapsed[transport as usize]
+                .set((command.end - command.start).saturating_sub(measured));
             clock.elapsed[handoff as usize].set((submitted - previous) + (now - command.end));
         });
     }
@@ -139,8 +171,13 @@ mod tests {
         scope(start, async {
             let at = |ms| start + Duration::from_millis(ms);
             tokio::time::advance(Duration::from_millis(11)).await;
-            Batch::Release.end(at(1), None, at(5)..at(9));
-            assert!(header().contains("release_queue;dur=0.000, release_dispatch;dur=4.000, release_cell;dur=4.000, release_handoff;dur=3.000"));
+            let timing = crate::cells::CommandTiming {
+                ingress: Duration::from_millis(1),
+                transaction: Duration::from_millis(1),
+                gate: Duration::from_millis(2),
+            };
+            Batch::Release.end(at(1), None, Command { start: at(5), end: at(9), timing });
+            assert!(header().contains("release_queue;dur=0.000, release_dispatch;dur=4.000, release_ingress;dur=1.000, release_transaction;dur=1.000, release_gate;dur=2.000, release_transport;dur=0.000, release_handoff;dur=3.000"));
             assert_eq!(finished(), at(11).into_std());
         }).await;
     }
@@ -162,15 +199,19 @@ mod tests {
             Batch::Claim.end(
                 started,
                 Some(started + Duration::from_millis(1)),
-                started + Duration::from_millis(2)..Instant::now(),
+                Command {
+                    start: started + Duration::from_millis(2),
+                    end: Instant::now(),
+                    timing: Default::default(),
+                },
             );
             header()
         });
         let (a, b) = tokio::join!(a, b);
         assert!(a.contains("read;dur=5.000, execute;dur=4.000"));
-        assert!(a.contains("claim_cell;dur=0.000"));
+        assert!(a.contains("claim_transport;dur=0.000"));
         assert!(
-            b.contains("claim_queue;dur=1.000, claim_dispatch;dur=1.000, claim_cell;dur=3.000")
+            b.contains("claim_queue;dur=1.000, claim_dispatch;dur=1.000, claim_ingress;dur=0.000, claim_transaction;dur=0.000, claim_gate;dur=0.000, claim_transport;dur=3.000")
         );
         assert!(b.contains("read;dur=0.000, execute;dur=0.000"));
     }

@@ -100,7 +100,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | Owner path | Owns |
 | --- | --- |
 | `src/cells/runtime.rs` | Native runtime. |
-| `src/cells/client.rs` | Authority-checked `CellClient` and target-bound read receipts. |
+| `src/cells/client.rs` | Authority-checked `CellClient` and target-bound read receipts. `src/cells/timing.rs` measures local SQL command phases outside durable receipts. |
 | `src/cells/application/mod.rs` | Shared `Transaction`, replay dispatch, and the output gate. |
 | `src/cells/address.rs` | Identifies Repository, Directory and Organization targets. Commands and reads declare their native class. |
 | `src/cells/repository/schema.rs` | Repository initialization, using the canonical `src/cells/schema.sql`. |
