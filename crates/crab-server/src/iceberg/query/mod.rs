@@ -3,6 +3,7 @@ pub(super) mod access;
 pub(super) mod admission;
 pub(super) mod batch;
 pub(super) mod history;
+pub(super) mod timing;
 
 use std::{process::Stdio, sync::Arc, time::Duration};
 
@@ -13,6 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
+use timing::Phase;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -105,6 +107,7 @@ pub(super) async fn execute(
     axum::extract::Query(Options { background }): axum::extract::Query<Options>,
     Json(request): Json<Request>,
 ) -> Result<Response, CatalogError> {
+    let started = tokio::time::Instant::now();
     let repository = app::repository(&server, &principal, &address).map_err(super::app_failure)?;
     let principal = access::require(&server, &repository, &principal).await?;
     let actor = app::actor(&principal).map_err(super::app_failure)?;
@@ -172,6 +175,7 @@ pub(super) async fn execute(
         return Err(busy());
     }
     let bulk = read_admission::acquire_bulk(&server).map_err(|_| busy())?;
+    ticket.opening(repository.id)?;
     let catalog = Catalog {
         server: Arc::clone(&server),
         repository,
@@ -183,8 +187,8 @@ pub(super) async fn execute(
     let (ack, accepted) = tokio::sync::oneshot::channel();
     // Keep cleanup tracked after a client disconnect. The Cell lease bounds
     // recovery if the process dies before it can release its attempt.
-    let task = server.receives.spawn(async move {
-        let _ticket = ticket;
+    let task = server.receives.spawn(timing::scope(started, async move {
+        Phase::Admit.end();
         let _bulk = bulk;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
         let candidate = tokio::select! {
@@ -195,26 +199,36 @@ pub(super) async fn execute(
         // Resolve first so admission and commit binding share one Cell
         // transaction. No table lookup can precede the winning binding.
         let commit = candidate.as_ref().ok().map(Pinned::commit);
-        let claimed = change(
-            &catalog.server,
-            &catalog.repository,
-            lease,
-            Action::Begin {
+        let input = Input {
+            attempt: lease,
+            action: Action::Begin {
                 digest,
                 commit,
                 submission,
             },
-        )
+        };
+        let shared = candidate.as_ref().is_ok_and(Pinned::shared);
+        let claimed = batch::submit(&catalog.server, &catalog.repository, input, || {
+            Ok(batch::Window::claim(
+                &catalog.server,
+                shared,
+                ticket.submitting()?,
+            ))
+        })
         .await;
-        let (bound, resume) = match claimed {
-            Ok(Outcome::Unresolved) => return Err(candidate.err().unwrap_or_else(busy)),
-            Ok(Outcome::Claimed(commit)) => (commit, None),
-            Ok(Outcome::Resumed(job)) => (Some(job.commit.clone()), Some(job)),
+        let (bound, resume, window) = match claimed {
+            Ok((Outcome::Unresolved, _)) => return Err(candidate.err().unwrap_or_else(busy)),
+            Ok((Outcome::Claimed(commit), window)) => (commit, None, window),
+            Ok((Outcome::Resumed(job), _)) => (
+                Some(job.commit.clone()),
+                Some(job),
+                batch::Window::default(),
+            ),
             other => {
                 if let Ok(reader) = candidate {
                     reader.finish(Ok(())).await?;
                 }
-                if let Ok(Outcome::Existing(id)) = other {
+                if let Ok((Outcome::Existing(id), _)) = other {
                     let _ = ack.send(id);
                     return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
                 }
@@ -252,15 +266,24 @@ pub(super) async fn execute(
                 && !cancel.is_cancelled()
                 && matches!(result, Err(CatalogError::Unavailable(_)));
             let done = history::completion(&result, background, cancel.is_cancelled());
-            let action = Action::Finish { done, defer };
-            if change(&catalog.server, &catalog.repository, lease, action).await?
-                != Outcome::Accepted
-            {
+            let input = Input {
+                attempt: lease,
+                action: Action::Finish { done, defer },
+            };
+            let window = if result.is_ok() {
+                window
+            } else {
+                batch::Window::default()
+            };
+            let (outcome, _) =
+                batch::submit(&catalog.server, &catalog.repository, input, || Ok(window)).await?;
+            if outcome != Outcome::Accepted {
                 return Err(busy());
             }
             let output = result?;
             if !background {
                 authorize(&catalog).await?;
+                Phase::Authorize.end();
             }
             Ok(output)
         }
@@ -270,8 +293,14 @@ pub(super) async fn execute(
         if background {
             return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
         }
+        let timing = timing::header();
         Ok((
+            Extension(crate::server::http::HandlerTiming {
+                started: started.into_std(),
+                finished: timing::finished(),
+            }),
             [
+                ("server-timing", timing.as_str()),
                 (header::CACHE_CONTROL.as_str(), "no-store"),
                 (
                     header::CONTENT_TYPE.as_str(),
@@ -283,7 +312,7 @@ pub(super) async fn execute(
             super::snapshot::body(bytes, permit),
         )
             .into_response())
-    });
+    }));
     if background && let Ok(id) = accepted.await {
         return Ok((
             axum::http::StatusCode::ACCEPTED,
@@ -315,7 +344,15 @@ pub(super) async fn change(
     attempt: Attempt,
     action: Action,
 ) -> Result<Outcome, CatalogError> {
-    match batch::submit(server, repo, Input { attempt, action }).await? {
+    let (outcome, _) = batch::submit(server, repo, Input { attempt, action }, || {
+        Ok(batch::Window::default())
+    })
+    .await?;
+    Ok(outcome)
+}
+
+fn accepted(outcome: Outcome) -> Result<Outcome, CatalogError> {
+    match outcome {
         Outcome::Busy => Err(busy()),
         Outcome::Conflict => Err(CatalogError::CommitFailed(
             "Query ID already bound to different inputs".into(),
@@ -343,14 +380,15 @@ async fn run(
         _ = tokio::time::sleep_until(deadline) => Err(Failure::Catalog(busy())),
         error = reader.expired() => Err(error.into()),
         result = async {
-            let prepared=Prepared::open(catalog,&reader,request).await?;
-            let inputs=prepared.inputs.iter().map(|i|(i.table,i.schema,i.snapshot)).collect::<Vec<_>>();
-            let (metrics,bytes)=scheduler::execute(catalog, &reader, request, lease, resume, prepared).await?;
-            Ok::<_,Failure>((inputs.into_iter().zip(metrics).collect::<Vec<_>>(),bytes))
-        }=>result,
+            let prepared = Prepared::open(catalog, &reader, request).await?;
+            let inputs = prepared.inputs.iter().map(|i| (i.table, i.schema, i.snapshot)).collect::<Vec<_>>();
+            let (metrics, bytes) = scheduler::execute(catalog, &reader, request, lease, resume, prepared).await?;
+            Phase::Execute.end();
+            Ok::<_, Failure>((inputs.into_iter().zip(metrics).collect::<Vec<_>>(), bytes))
+        } => result,
     };
-    // A decoder may pull another group until the worker finishes. End the
-    // retention claim only after the worker exits or is cancelled.
+    // A decoder may pull another group until the worker finishes. Drop
+    // the read pin only after the worker exits or is cancelled.
     let (rows, bytes) = reader.finish(result).await?;
     let inputs = request
         .inputs
@@ -367,6 +405,7 @@ async fn run(
         )
         .collect::<Vec<_>>();
     let inputs = serde_json::to_string(&inputs).map_err(|_| busy())?;
+    Phase::Finish.end();
     Ok((commit, inputs, bytes))
 }
 
@@ -470,12 +509,16 @@ impl Logical {
         reader: &Pinned<'_>,
         request: &Request,
     ) -> Result<(Self, Vec<Bound>), Failure> {
+        Phase::Execute.end();
         let mut worker = Worker::iceberg(&catalog.server).await?;
+        Phase::Plan.end();
         let mut bindings = Vec::new();
         for (table, snapshot) in request.tables()? {
             bindings.push(reader.bind(&table, snapshot).await?);
         }
+        Phase::Bind.end();
         authorize(catalog).await?;
+        Phase::Authorize.end();
         let aliases = request.inputs.iter().map(|s| &s.alias).collect::<Vec<_>>();
         let statement =
             super::tree::canonical(&(&request.sql, aliases, super::scan_plan::InputKind::Iceberg))?;
@@ -484,6 +527,7 @@ impl Logical {
             .map(|b| b.schema_bytes())
             .collect::<Result<Vec<_>, _>>()?;
         let plans = worker.prepare(&statement, &schemas).await?;
+        Phase::Plan.end();
         Ok((
             Self {
                 worker,
@@ -521,7 +565,9 @@ impl Prepared {
                 .map(|(bound, scan)| reader.scan(bound, scan)),
         )
         .await?;
+        Phase::Manifests.end();
         authorize(catalog).await?;
+        Phase::Authorize.end();
         Ok(Self { plan, inputs })
     }
 
@@ -690,10 +736,12 @@ impl Worker {
                     input.scan.restrict(lower, upper)?;
                 }
             }
+            Phase::Execute.end();
             let bytes = input
                 .scan
                 .next(store, usize::from((request & !BOUNDS) >> 1))
                 .await?;
+            Phase::Read.end();
             self.send(&bytes).await?;
         }
         self.output().await

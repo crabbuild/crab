@@ -73,81 +73,114 @@ fn receipts(cx: &Transaction<'_>) -> Result<Vec<Receipt>> {
     Ok(entries)
 }
 
-pub(super) fn begin(
-    cx: &Transaction<'_>,
-    attempt: Attempt,
-    submission: Submission,
-    commit: Option<String>,
-    until: i64,
-) -> Result<()> {
-    let mut entries = receipts(cx)?;
-    if entries.len() == LIMIT {
-        // Bursts of short queries cannot evict an active attempt.
-        let index = entries
-            .iter()
-            .position(|e| e.run.state != State::Running)
+// Only accepted actions edit this page, in command order. A domain
+// rejection cannot leave a pending edit and storage errors abort the
+// entire transaction, including result blobs and the lease changes.
+#[derive(Default)]
+pub(super) struct Page(Option<Vec<Receipt>>);
+
+impl Page {
+    fn entries(&mut self, cx: &Transaction<'_>) -> Result<&mut Vec<Receipt>> {
+        match &mut self.0 {
+            Some(entries) => Ok(entries),
+            slot @ None => Ok(slot.insert(receipts(cx)?)),
+        }
+    }
+
+    pub(super) fn flush(self, cx: &Transaction<'_>) -> Result<()> {
+        if let Some(entries) = self.0 {
+            cx.put_document(KEY, &entries)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn begin(
+        &mut self,
+        cx: &Transaction<'_>,
+        attempt: Attempt,
+        submission: Submission,
+        commit: Option<String>,
+        until: i64,
+    ) -> Result<()> {
+        let entries = self.entries(cx)?;
+        if entries.len() == LIMIT {
+            // Bursts of short queries cannot evict an active attempt.
+            let index = entries
+                .iter()
+                .position(|e| e.run.state != State::Running)
+                .ok_or(Error::Unavailable)?;
+            let old = entries.remove(index).run;
+            if old.background && old.state == State::Completed {
+                cx.delete_document(&result_key(old.id))?;
+            }
+        }
+        entries.push(Receipt {
+            owner: submission.owner,
+            until,
+            run: IcebergRun {
+                id: attempt.lease,
+                request_id: attempt.request,
+                commit,
+                started_ms: cx.now_ms(),
+                finished_ms: None,
+                state: State::Running,
+                background: submission.background,
+                statement_hash: submission.statement_hash,
+                inputs: None,
+                result_bytes: 0,
+            },
+        });
+        Ok(())
+    }
+
+    pub(super) fn retain_for_recovery(
+        &mut self,
+        cx: &Transaction<'_>,
+        run: Uuid,
+        until: i64,
+    ) -> Result<()> {
+        let entries = self.entries(cx)?;
+        let receipt = entries
+            .iter_mut()
+            .find(|e| e.run.id == run && e.run.state == State::Running)
             .ok_or(Error::Unavailable)?;
-        let old = entries.remove(index).run;
-        if old.background && old.state == State::Completed {
-            cx.delete_document(&result_key(old.id))?;
-        }
+        receipt.until = until;
+        Ok(())
     }
-    entries.push(Receipt {
-        owner: submission.owner,
-        until,
-        run: IcebergRun {
-            id: attempt.lease,
-            request_id: attempt.request,
-            commit,
-            started_ms: cx.now_ms(),
-            finished_ms: None,
-            state: State::Running,
-            background: submission.background,
-            statement_hash: submission.statement_hash,
-            inputs: None,
-            result_bytes: 0,
-        },
-    });
-    cx.put_document(KEY, &entries)
-}
 
-pub(super) fn retain_for_recovery(cx: &Transaction<'_>, run: Uuid, until: i64) -> Result<()> {
-    let mut entries = receipts(cx)?;
-    let receipt = entries
-        .iter_mut()
-        .find(|e| e.run.id == run && e.run.state == State::Running)
-        .ok_or(Error::Unavailable)?;
-    receipt.until = until;
-    cx.put_document(KEY, &entries)
-}
-
-pub(super) fn finish(cx: &Transaction<'_>, attempt: Attempt, done: Completion) -> Result<()> {
-    let mut entries = receipts(cx)?;
-    let entry = entries
-        .iter_mut()
-        .find(|e| {
-            e.run.id == attempt.lease
-                && e.run.request_id == attempt.request
-                && e.run.state == State::Running
-        })
-        .ok_or(Error::Unavailable)?;
-    let run = &mut entry.run;
-    if (run.background && done.state == State::Completed) != done.ipc.is_some() {
-        return Err(Error::Invalid("Invalid query result state"));
-    }
-    if let Some(ipc) = done.ipc {
-        if done.result_bytes > MAX_BACKGROUND_BYTES
-            || ipc.len() != done.result_bytes.div_ceil(3) * 4
-        {
-            return Err(Error::Invalid("Invalid background query result size"));
+    pub(super) fn finish(
+        &mut self,
+        cx: &Transaction<'_>,
+        attempt: Attempt,
+        done: Completion,
+    ) -> Result<()> {
+        let entries = self.entries(cx)?;
+        let entry = entries
+            .iter_mut()
+            .find(|e| {
+                e.run.id == attempt.lease
+                    && e.run.request_id == attempt.request
+                    && e.run.state == State::Running
+            })
+            .ok_or(Error::Unavailable)?;
+        let run = &mut entry.run;
+        if (run.background && done.state == State::Completed) != done.ipc.is_some() {
+            return Err(Error::Invalid("Invalid query result state"));
         }
-        cx.put_document(&result_key(run.id), &ipc)?;
+        if let Some(ipc) = done.ipc {
+            if done.result_bytes > MAX_BACKGROUND_BYTES
+                || ipc.len() != done.result_bytes.div_ceil(3) * 4
+            {
+                return Err(Error::Invalid("Invalid background query result size"));
+            }
+            cx.put_document(&result_key(run.id), &ipc)?;
+        }
+        run.state = done.state;
+        run.finished_ms = Some(cx.now_ms());
+        run.inputs = done.inputs;
+        run.result_bytes = done.result_bytes;
+        Ok(())
     }
-    run.state = done.state;
-    run.finished_ms = Some(cx.now_ms());
-    run.inputs = done.inputs;
-    run.result_bytes = done.result_bytes;
-    cx.put_document(KEY, &entries)
 }
 
 pub(crate) struct History;

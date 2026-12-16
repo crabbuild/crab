@@ -1,7 +1,11 @@
 //! One retained Git view for all the table reads in a request.
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -9,9 +13,10 @@ use crab_coordination::read_retention_runtime::{ReadRetentionPin, RetainedRead};
 use crab_metadata::capsule_protocol::MAX_CATALOG_BYTES;
 use crab_remote_git::{OperationKind, Revision};
 use serde_json::Value;
-use tokio::sync::{OnceCell, OwnedSemaphorePermit};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
+use super::query::timing::Phase;
 use super::{
     Catalog, CatalogError, Failure, Reader, TableMetadata, TableName, dependencies,
     preview::unsupported, tree,
@@ -40,25 +45,40 @@ pub(super) fn body(bytes: Vec<u8>, permit: OwnedSemaphorePermit) -> Bytes {
     })
 }
 
-type Claim = OnceCell<RetainedRead>;
+#[derive(Default)]
+struct Claim {
+    retained: OnceCell<RetainedRead>,
+    warm: AtomicBool,
+}
+
 type ViewKey = (Uuid, u32, crab_remote_git::RepositoryIdentity, String);
 
-// Only the immutable retention proof is shared. Every reader still resolves
-// its own ref at origin and authorizes its own caller. Weak entries cannot
-// delay GC, and active generations are bounded by existing read admission.
-#[derive(Default)]
-pub(super) struct Claims(Mutex<HashMap<ViewKey, Weak<Claim>>>);
+// Every reader still resolves its own ref at origin and authorizes its
+// own caller. Idle SQL claims own no reader, data, credentials or pins.
+pub(super) struct Claims {
+    slots: Mutex<HashMap<ViewKey, Weak<Claim>>>,
+    idle: Arc<Semaphore>,
+}
+
+impl Default for Claims {
+    fn default() -> Self {
+        Self {
+            slots: Mutex::default(),
+            idle: Arc::new(Semaphore::new(8)),
+        }
+    }
+}
 
 impl Claims {
     fn slot(&self, key: ViewKey) -> Result<Arc<Claim>, CatalogError> {
-        let mut slots = self.0.lock().map_err(|_| lost())?;
+        let mut slots = self.slots.lock().map_err(|_| lost())?;
         slots.retain(|_, slot| slot.strong_count() != 0);
         if let Some(slot) = slots.get(&key).and_then(Weak::upgrade)
-            && slot.get().is_none_or(|owner| owner.pin().is_ok())
+            && slot.retained.get().is_none_or(|owner| owner.pin().is_ok())
         {
             return Ok(slot);
         }
-        let slot = Arc::new(OnceCell::new());
+        let slot = Arc::new(Claim::default());
         slots.insert(key, Arc::downgrade(&slot));
         Ok(slot)
     }
@@ -68,7 +88,7 @@ pub(super) struct Pinned<'a> {
     catalog: &'a Catalog,
     reader: Reader,
     pin: Arc<ReadRetentionPin>,
-    _owner: Arc<Claim>,
+    owner: Arc<Claim>,
 }
 
 pub(super) struct Bound {
@@ -118,12 +138,14 @@ impl<'a> Pinned<'a> {
     }
 
     pub(super) async fn at(catalog: &'a Catalog, reference: &str) -> Result<Self, CatalogError> {
-        catalog
+        let result = catalog
             .server
             .iceberg
             .pressure
             .observe(Self::capture(catalog, reference))
-            .await
+            .await;
+        Phase::View.end();
+        result
     }
 
     async fn capture(catalog: &'a Catalog, reference: &str) -> Result<Self, CatalogError> {
@@ -140,6 +162,7 @@ impl<'a> Pinned<'a> {
             .open_capsule_repository(server, server.options, &cancel)
             .await
             .map_err(super::service_failure)?;
+        Phase::View.end();
         let owner = server.iceberg.retained.slot((
             repo.id,
             repo.ownership_epoch,
@@ -147,6 +170,7 @@ impl<'a> Pinned<'a> {
             view.state_digest(),
         ))?;
         let retained = owner
+            .retained
             .get_or_try_init(|| async {
                 let lookup = view.pointer_catalog_lookup(&repo.layout, MAX_CATALOG_BYTES)?;
                 capture.retain(&repo.layout, &view, &lookup).await
@@ -154,13 +178,46 @@ impl<'a> Pinned<'a> {
             .await
             .map_err(|e| super::api_failure(e.into()))?;
         let pin = retained.pin().map_err(|_| lost())?;
+        Phase::Retain.end();
         let reader = Reader::open(git, OperationKind::Content, &revision, repo.id, cancel).await?;
         Ok(Self {
             catalog,
             reader,
             pin,
-            _owner: owner,
+            owner,
         })
+    }
+
+    pub(super) fn shared(&self) -> bool {
+        // A warm claim lets the first reader bypass the retention write
+        // before siblings finish opening Git. Only wait if another SQL
+        // slot is occupied. The Cell still decides admission per attempt.
+        let server = &self.catalog.server;
+        Arc::strong_count(&self.owner) > 1
+            && server.iceberg.queries.available_permits() + 1 < server.cell_capacity.iceberg_slots()
+    }
+
+    pub(super) fn keep_warm(&self) {
+        let server = &self.catalog.server;
+        let Ok(permit) = server.iceberg.retained.idle.clone().try_acquire_owned() else {
+            return;
+        };
+        if self.owner.warm.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        // Bridge short gaps between SQL waves. Never extend an existing
+        // timer or wait for idle capacity. Active pins survive timer expiry.
+        let owner = self.owner.clone();
+        let stop = server.cancellation.clone();
+        let expires = tokio::time::Instant::now() + Duration::from_secs(3);
+        server.receives.spawn(async move {
+            tokio::select! {
+                () = stop.cancelled() => {},
+                () = tokio::time::sleep_until(expires) => {},
+            }
+            owner.warm.store(false, Ordering::Relaxed);
+            drop((owner, permit));
+        });
     }
 
     pub(super) fn commit(&self) -> String {

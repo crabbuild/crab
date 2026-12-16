@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::json;
-use std::{net::IpAddr, sync::Arc, time::Instant};
+use std::{fmt::Write as _, net::IpAddr, sync::Arc, time::Instant};
 use tracing::Instrument;
 use uuid::Uuid;
 
@@ -110,7 +110,16 @@ pub(super) async fn protect(
     .await
 }
 
+// Handlers opt in through a response extension. A forwarded response
+// carries the owner's header but cannot carry this process-local marker.
+#[derive(Clone, Copy)]
+pub(crate) struct HandlerTiming {
+    pub started: Instant,
+    pub finished: Instant,
+}
+
 async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next) -> Response {
+    let entered = Instant::now();
     let observe_payload = if server.billing.is_some()
         && !super::owner::is_forwarded(&request)
         && request
@@ -222,6 +231,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
             None => Principal::local(),
         }
     };
+    let authenticated = Instant::now();
     tracing::debug!(
         target: "crab_server::action",
         event = "http_authentication_completed",
@@ -516,6 +526,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     {
         return crate::billing::http::repository_rejection(error);
     }
+    let routing = Instant::now();
     if !bad_credentials
         && authentication_refusal.is_none()
         && !denied
@@ -568,6 +579,10 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         elapsed_us = archive_check_started.elapsed().as_micros(),
     );
     request.extensions_mut().insert(principal.clone());
+    let dispatch = Instant::now();
+    // SQL uses POST for the request body. Its private retry ledger cannot
+    // enqueue a webhook, so waking the sender only writes an empty claim.
+    let wake_webhooks = unsafe_method && !crate::iceberg::browser::is_query(&request);
     let mut response = if bad_credentials {
         crate::github::bad_credentials()
     } else if let Some(response) = authentication_refusal {
@@ -595,7 +610,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     } else {
         next.run(request).await
     };
-    if unsafe_method
+    if wake_webhooks
         && response.status().is_success()
         && let Some(repo_id) = resolved_repository_id
         && let Some(sender) = &server.webhook_sender
@@ -631,14 +646,38 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     response
         .headers_mut()
         .insert("content-security-policy", response_policy);
-    (
+    let mut response = (
         [
             ("x-content-type-options", "nosniff"),
             ("referrer-policy", "same-origin"),
         ],
         observe_delivery(&server, delivery, response, forwarded).await,
     )
-        .into_response()
+        .into_response();
+    if let Some(handler) = response.extensions_mut().remove::<HandlerTiming>()
+        && let Some(header) = response.headers_mut().get_mut("server-timing")
+        && let Ok(existing) = header.to_str()
+    {
+        let mut value = existing.to_owned();
+        for (name, duration) in [
+            ("http_auth", authenticated - authentication_started),
+            (
+                "http_policy",
+                (authentication_started - entered) + (routing - authenticated),
+            ),
+            ("http_owner", archive_check_started - routing),
+            ("http_archive", dispatch - archive_check_started),
+            ("http_extract", handler.started - dispatch),
+            ("http_response", handler.finished.elapsed()),
+        ] {
+            let ms = duration.as_secs_f64() * 1000.0;
+            let _ = write!(value, ", {name};dur={ms:.3}");
+        }
+        if let Ok(value) = value.parse() {
+            *header = value;
+        }
+    }
+    response
 }
 
 async fn observe_delivery(

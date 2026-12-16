@@ -29,6 +29,49 @@ async fn tables(h: Harness) -> (Harness, Listener, Key, String, String) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn sql_reuses_a_claim_between_reads_and_expires_without_another_request() {
+    let (h, _s3, _key, _alice, _path) = setup().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let catalog = Catalog {
+        server: h.server.clone(),
+        repository: repo.clone(),
+        principal: crate::auth::Principal::local(),
+        reference: "refs/heads/dev".into(),
+    };
+    let prefix = repo.layout.read_retention_prefix();
+    let claims = || async {
+        let objects = repo.store.list_prefix(&prefix).await.unwrap();
+        crab_remote::repository_gc::reader_claims(&repo.layout, &objects, None)
+            .await
+            .unwrap()
+            .into_keys()
+            .collect::<Vec<_>>()
+    };
+    let before = claims().await;
+    let first = Pinned::open(&catalog).await.unwrap();
+    first.keep_warm();
+    first.finish(Ok(())).await.unwrap();
+    let warm = claims().await;
+    assert_eq!(warm.len(), before.len() + 1);
+    let next = Pinned::open(&catalog).await.unwrap();
+    assert!(!next.shared());
+    assert_eq!(claims().await, warm);
+    next.finish(Ok(())).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        while claims().await != before {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn concurrent_readers_share_only_the_exact_live_git_view() {
     let (h, _s3, key, _alice, path) = setup().await;
     let repo = h
@@ -644,6 +687,44 @@ async fn map_barrier_routes_inline_and_chunked_buckets_under_the_winning_lease()
             .is_err()
     );
     let cell = app::repository_cell(&h.server, &repo).unwrap();
+    // A successful sibling commits the outer command. A stale cleanup
+    // must still leave all the winning attempt's chunks readable below.
+    use crate::cells::repository::iceberg_query::{Change, Input, Outcome};
+    let sibling = Attempt {
+        request: Uuid::now_v7(),
+        lease: Uuid::now_v7(),
+    };
+    let batch = vec![
+        Input {
+            attempt: stale,
+            action: Action::Release,
+        },
+        Input {
+            attempt: sibling,
+            action: Action::Claim {
+                digest: "other".into(),
+                commit: Some("pin".into()),
+            },
+        },
+        Input {
+            attempt: sibling,
+            action: Action::Release,
+        },
+    ];
+    let outcomes = cell
+        .client
+        .command::<Change>(&cell.target, app::mutation_identity().unwrap(), batch)
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(
+        outcomes,
+        [
+            Outcome::Expired,
+            Outcome::Claimed(Some("pin".into())),
+            Outcome::Accepted
+        ]
+    );
     let read = async |select| {
         app::query_output(
             cell.client
@@ -772,6 +853,45 @@ async fn retry_pins_survive_a_burst_and_rejected_siblings() {
             Outcome::Accepted
         ]
     );
+    // Mixed batches must invalidate the live scan at a release and
+    // preserve an accepted attempt across a rejected duplicate.
+    let a = new_attempt();
+    let b = new_attempt();
+    let next = Attempt {
+        lease: Uuid::now_v7(),
+        ..a
+    };
+    assert_eq!(
+        send(vec![
+            claim(a, "a", "one"),
+            claim(a, "a", "one"),
+            claim(b, "b", "two"),
+            release(a)
+        ])
+        .await,
+        [
+            Outcome::Claimed(Some("one".into())),
+            Outcome::Busy,
+            Outcome::Claimed(Some("two".into())),
+            Outcome::Accepted
+        ]
+    );
+    assert_eq!(
+        send(vec![
+            claim(next, "a", "moved"),
+            release(b),
+            release(next),
+            claim(a, "a", "moved")
+        ])
+        .await,
+        [
+            Outcome::Claimed(Some("one".into())),
+            Outcome::Accepted,
+            Outcome::Accepted,
+            Outcome::Claimed(Some("one".into()))
+        ]
+    );
+    assert_eq!(send(vec![release(a)]).await, [Outcome::Accepted]);
     h.close().await;
 }
 
@@ -1136,5 +1256,85 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
     .unwrap();
     assert_eq!(runs.len(), 1);
     assert_eq!(bytes.as_deref(), Some("Yg=="));
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mixed_history_writes_keep_accepted_siblings_and_fence_stale_finishes() {
+    use crate::{
+        app,
+        cells::repository::{
+            iceberg_history::{Completion, History, State, Submission},
+            iceberg_query::{Action, Attempt, Change, Input, Outcome},
+        },
+    };
+    let h = Harness::with_ci_key("iceberg-history-batch").await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let cell = app::repository_cell(&h.server, &repo).unwrap();
+    let new_attempt = || Attempt {
+        request: Uuid::now_v7(),
+        lease: Uuid::now_v7(),
+    };
+    let (a, b) = (new_attempt(), new_attempt());
+    let begin = |attempt| Input {
+        attempt,
+        action: Action::Begin {
+            digest: "digest".into(),
+            commit: Some("pin".into()),
+            submission: Submission {
+                owner: "actor".into(),
+                background: false,
+                statement_hash: "hash".into(),
+            },
+        },
+    };
+    let finish = |attempt| Input {
+        attempt,
+        action: Action::Finish {
+            defer: false,
+            done: Completion {
+                state: State::Completed,
+                inputs: None,
+                result_bytes: 0,
+                ipc: None,
+            },
+        },
+    };
+    let stale = Attempt {
+        lease: Uuid::now_v7(),
+        ..a
+    };
+    let outcomes = cell
+        .client
+        .command::<Change>(
+            &cell.target,
+            app::mutation_identity().unwrap(),
+            vec![begin(a), finish(stale), begin(b), finish(a)],
+        )
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(
+        outcomes,
+        [
+            Outcome::Claimed(Some("pin".into())),
+            Outcome::Expired,
+            Outcome::Claimed(Some("pin".into())),
+            Outcome::Accepted,
+        ]
+    );
+    let (runs, _) = cell
+        .client
+        .query::<History>(&cell.target, None, ("actor".into(), None))
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(runs.len(), 2);
+    assert!(runs[0].id == b.lease && runs[0].state == State::Running);
+    assert!(runs[1].id == a.lease && runs[1].state == State::Completed);
     h.close().await;
 }

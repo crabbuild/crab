@@ -27,6 +27,27 @@ fn pointer(index: usize) -> CapsulePointer {
     .unwrap()
 }
 
+#[tokio::test(start_paused = true)]
+async fn descriptor_and_head_share_a_write_round_before_the_claim_can_open() {
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    use std::time::Duration;
+
+    let (_, owner, root) = fixture();
+    let origin = ThrottledStore::new(
+        object_store::memory::InMemory::new(),
+        ThrottleConfig {
+            wait_put_per_call: Duration::from_secs(1),
+            ..Default::default()
+        },
+    );
+    let layout = StoreLayout::new(Store::new(Arc::new(origin)), "repo".to_owned());
+    let catalog = PointerCatalogLookup::empty(super::super::MAX_CATALOG_BYTES);
+    let started = tokio::time::Instant::now();
+    let mut capture = open_capture(&layout, &owner, &root, &[pointer(1)], &catalog).await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(capture.next_runs().await.unwrap().unwrap(), [pointer(1)]);
+}
+
 #[tokio::test]
 async fn capture_pages_preserve_exact_sources_without_reading_payloads() {
     let (layout, owner, root) = fixture();

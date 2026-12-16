@@ -453,7 +453,14 @@ impl Read for Inspect {
 
 pub(crate) struct Change;
 
+struct Batch {
+    history: history::Page,
+    active: Option<Vec<(String, Ledger)>>,
+    prune: usize,
+}
+
 fn claim(
+    batch: &mut Batch,
     cx: &Transaction<'_>,
     attempt: Attempt,
     action: Action,
@@ -488,10 +495,15 @@ fn claim(
     } else {
         (action, None)
     };
-    let mut active = cx.documents_after::<Ledger>(LIVE, None, MAX_ACTIVE)?;
+    // Reuse only the preceding accepted claim's exact transaction view.
+    // A rejection drops the scratch copy, including any tentative edits.
+    let mut active = match batch.active.take() {
+        Some(active) => active,
+        None => cx.documents_after::<Ledger>(LIVE, None, MAX_ACTIVE)?,
+    };
     let id = live(request);
     let mut ledger = if let Some(i) = active.iter().position(|(key, _)| *key == id) {
-        active.swap_remove(i).1
+        active.remove(i).1
     } else {
         Ledger {
             binding: previous.clone(),
@@ -503,22 +515,24 @@ fn claim(
         return Ok(MutationResult::Rejected(outcome));
     }
     if active.len() == MAX_ACTIVE {
-        let Some((old, stale)) = active
+        let Some((index, _)) = active
             .iter()
-            .filter(|(_, l)| l.available(now))
-            .min_by_key(|(_, l)| l.work.is_some())
+            .enumerate()
+            .filter(|(_, (_, l))| l.available(now))
+            .min_by_key(|(_, (_, l))| l.work.is_some())
         else {
             return Ok(MutationResult::Rejected(Outcome::Busy));
         };
+        let (old, stale) = active.remove(index);
         stale.clear_chunks(cx)?;
-        cx.delete_document(old)?;
+        cx.delete_document(&old)?;
     }
     let binding = ledger.binding.as_mut().ok_or(Error::Unavailable)?;
     if let Some(submission) = submission {
         if submission.background {
             binding.background = Some(attempt.lease);
         }
-        history::begin(
+        batch.history.begin(
             cx,
             attempt,
             submission,
@@ -527,17 +541,23 @@ fn claim(
         )?;
     }
     if previous.as_ref() != Some(&*binding) {
-        // Every new pin pays down more than one expired entry. Cleanup and
-        // admission are atomic, including when an abandoned job is displaced.
-        for (key, old) in cx.documents_after::<Binding>(BINDINGS, None, MAX_ACTIVE)? {
-            if old.expires > now {
-                break;
+        // One bounded sweep per command. Cell time is fixed throughout
+        // the transaction and a newly admitted UUID cannot be expired.
+        if batch.prune > 0 {
+            for (key, old) in cx.documents_after::<Binding>(BINDINGS, None, batch.prune)? {
+                if old.expires > now {
+                    break;
+                }
+                cx.delete_document(&key)?;
             }
-            cx.delete_document(&key)?;
+            batch.prune = 0;
         }
         cx.put_document(&pin, binding)?;
     }
     cx.put_document(&id, &ledger)?;
+    let index = active.partition_point(|(key, _)| key < &id);
+    active.insert(index, (id, ledger));
+    batch.active = Some(active);
     Ok(MutationResult::Success(outcome))
 }
 
@@ -555,15 +575,19 @@ impl Mutation for Change {
             return Err(Error::Invalid("Invalid query batch size"));
         }
         let shared = inputs.len() > 1;
+        let mut batch = Batch {
+            history: history::Page::default(),
+            active: None,
+            prune: MAX_ACTIVE * inputs.len(),
+        };
         let mut outcomes = Vec::with_capacity(inputs.len());
         let mut accepted = false;
         for input in inputs {
-            // The command already has a savepoint. A stale release can stage
-            // chunk deletes, so isolate it when siblings share the command.
-            let result = if shared {
-                cx.apply(|cx| change(cx, input))?
+            let result = if matches!(input.action, Action::Claim { .. } | Action::Begin { .. }) {
+                claim(&mut batch, cx, input.attempt, input.action)?
             } else {
-                change(cx, input)?
+                batch.active = None;
+                change(cx, input, shared, &mut batch.history)?
             };
             match result {
                 MutationResult::Success(outcome) => {
@@ -574,6 +598,7 @@ impl Mutation for Change {
             }
         }
         Ok(if accepted {
+            batch.history.flush(cx)?;
             MutationResult::Success(outcomes)
         } else {
             MutationResult::Rejected(outcomes)
@@ -581,11 +606,13 @@ impl Mutation for Change {
     }
 }
 
-fn change(cx: &mut Transaction<'_>, input: Input) -> Result<MutationResult<Outcome>> {
+fn change(
+    cx: &mut Transaction<'_>,
+    input: Input,
+    shared: bool,
+    history: &mut history::Page,
+) -> Result<MutationResult<Outcome>> {
     let Input { attempt, action } = input;
-    if matches!(action, Action::Claim { .. } | Action::Begin { .. }) {
-        return claim(cx, attempt, action);
-    }
     let id = live(attempt.request);
     let Some(mut ledger) = cx.document::<Ledger>(&id)? else {
         return Ok(MutationResult::Rejected(Outcome::Expired));
@@ -603,14 +630,9 @@ fn change(cx: &mut Transaction<'_>, input: Input) -> Result<MutationResult<Outco
     } else {
         (action, None)
     };
-    // Stage cleanup while the slot addresses still exist. Transaction::apply
-    // rolls these deletes back if the lease or recovery fence rejects it.
     let cleanup = matches!(action, Action::Release)
         || matches!(action, Action::Defer) && ledger.work.is_none()
         || matches!(action, Action::Resume) && !ledger.retained(attempt.request, now);
-    if cleanup {
-        ledger.clear_chunks(cx)?;
-    }
     if let Action::Complete {
         slot,
         buckets,
@@ -619,39 +641,53 @@ fn change(cx: &mut Transaction<'_>, input: Input) -> Result<MutationResult<Outco
     {
         return ledger.complete(cx, attempt, slot, buckets, metrics);
     }
-    let registering = matches!(action, Action::Start(_));
-    let outcome = ledger.apply(now, attempt, action);
-    if !matches!(outcome, Outcome::Resumed(_) | Outcome::Accepted) {
-        return Ok(MutationResult::Rejected(outcome));
-    }
-    let background = ledger.binding.as_ref().and_then(|b| b.background);
-    if registering
-        && let Some(binding) = &ledger.binding
-        && let Some(run) = background
-    {
-        // Keep the receipt through the last lease that can start inside the
-        // retry window. An abandoned local attempt still expires in 90 s.
-        history::retain_for_recovery(cx, run, binding.expires + LEASE_MS)?;
-    }
-    let outcome = match outcome {
-        Outcome::Resumed(job) if background.is_some() => Outcome::RecoverBackground(job),
-        other => other,
-    };
-    if let Some(done) = completion {
-        // The ledger has fenced the writer. A replacement coordinator delivers
-        // to the original run ID even though it owns a different lease.
-        let original = Attempt {
-            lease: background.unwrap_or(attempt.lease),
-            ..attempt
+    // Only distributed cleanup can stage writes before a domain rejection.
+    // Keep its savepoint so a stale lease cannot delete a sibling's chunks.
+    // Storage errors still abort the entire command.
+    let isolate = shared && cleanup && ledger.work.is_some();
+    let update = |cx: &Transaction<'_>| {
+        if cleanup {
+            ledger.clear_chunks(cx)?;
+        }
+        let registering = matches!(action, Action::Start(_));
+        let outcome = ledger.apply(now, attempt, action);
+        if !matches!(outcome, Outcome::Resumed(_) | Outcome::Accepted) {
+            return Ok(MutationResult::Rejected(outcome));
+        }
+        let background = ledger.binding.as_ref().and_then(|b| b.background);
+        if registering
+            && let Some(binding) = &ledger.binding
+            && let Some(run) = background
+        {
+            // Keep the receipt through the last lease that can start inside the
+            // retry window. An abandoned local attempt still expires in 90 s.
+            history.retain_for_recovery(cx, run, binding.expires + LEASE_MS)?;
+        }
+        let outcome = match outcome {
+            Outcome::Resumed(job) if background.is_some() => Outcome::RecoverBackground(job),
+            other => other,
         };
-        history::finish(cx, original, done)?;
-    }
-    if cleanup {
-        cx.delete_document(&id)?;
+        if let Some(done) = completion {
+            // The ledger has fenced the writer. A replacement coordinator delivers
+            // to the original run ID even though it owns a different lease.
+            let original = Attempt {
+                lease: background.unwrap_or(attempt.lease),
+                ..attempt
+            };
+            history.finish(cx, original, done)?;
+        }
+        if cleanup {
+            cx.delete_document(&id)?;
+        } else {
+            cx.put_document(&id, &ledger)?;
+        }
+        Ok(MutationResult::Success(outcome))
+    };
+    if isolate {
+        cx.apply(|cx| update(cx))
     } else {
-        cx.put_document(&id, &ledger)?;
+        update(cx)
     }
-    Ok(MutationResult::Success(outcome))
 }
 
 #[cfg(test)]
