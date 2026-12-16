@@ -4,8 +4,8 @@ pub(crate) use recovery::{LegacyPublication, legacy_publication, recovery_job};
 mod snapshot;
 use identity::lower_hex;
 pub use identity::{JobKey, JobScope};
-pub(super) use snapshot::Snapshot;
 use snapshot::StoredSnapshot;
+pub(super) use snapshot::{Snapshot, snapshots_prefix};
 
 use super::{ImportError, ValidatedImport, source};
 use crate::{
@@ -509,6 +509,97 @@ impl Jobs {
             Err(error) => Err(error.into()),
         }
     }
+
+    pub(super) async fn abandon(&self, id: Uuid) -> Result<AbandonedJob, ImportError> {
+        const MAX_CAS_ATTEMPTS: usize = 8;
+        for _ in 0..MAX_CAS_ATTEMPTS {
+            let (mut document, etag) = self.document(id).await?.ok_or(ImportError::NotFound)?;
+            let key = self.key(id);
+            let repository_id = key.repository_id()?;
+            let (catalog, _) = self.catalog.load().await.map_err(ImportError::Catalog)?;
+            if catalog.retired_import(&key).is_some() {
+                return Ok(AbandonedJob {
+                    status: self.projected(document).await?,
+                    cleanup: None,
+                });
+            }
+            if catalog.repositories.iter().any(|record| {
+                record.id == repository_id
+                    && record.application == crate::catalog::RepositoryApplicationState::CellReady
+            }) {
+                return Err(ImportError::AlreadySucceeded);
+            }
+            let projected = self.projected(document.clone()).await?;
+            if projected.state == State::Succeeded {
+                return Err(ImportError::AlreadySucceeded);
+            }
+            if document.capture_format == 1 && projected.recovery.is_some() {
+                return Err(ImportError::LegacySnapshotUnavailable);
+            }
+            let snapshot_path = match &document.snapshot {
+                Some(StoredSnapshot::Full(descriptor)) => {
+                    Some(snapshot::descriptor_path(&self.root, &key, descriptor))
+                }
+                _ => None,
+            };
+            if document.status.state == State::Abandoned {
+                return Ok(AbandonedJob {
+                    status: projected,
+                    cleanup: Some(CleanupTarget {
+                        key,
+                        repository_id,
+                        mirror: document.status.mirror,
+                        snapshot_path,
+                    }),
+                });
+            }
+            let mirror = document.status.mirror;
+            document.lease = Uuid::now_v7();
+            document.expires_at_ms = 0;
+            document.status.state = State::Abandoned;
+            document.status.resumable = false;
+            document.status.recovery = None;
+            document.status.legacy_publication = None;
+            document.status.repository = None;
+            document.status.message = "Import cancelled; temporary artifacts cleaned up.".into();
+            document.snapshot = None;
+            let body = encode_bounded(&document, MAX_JOB_BYTES as usize)?;
+            match self
+                .root
+                .store
+                .update(&self.path(id), Bytes::from(body), etag)
+                .await
+            {
+                Ok(_) => {
+                    return Ok(AbandonedJob {
+                        status: document.visible()?,
+                        cleanup: Some(CleanupTarget {
+                            key,
+                            repository_id,
+                            mirror,
+                            snapshot_path,
+                        }),
+                    });
+                }
+                Err(StorageError::StateConflict { .. }) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(ImportError::LeaseLost)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct CleanupTarget {
+    pub(super) key: JobKey,
+    pub(super) repository_id: Uuid,
+    pub(super) mirror: bool,
+    pub(super) snapshot_path: Option<object_store::path::Path>,
+}
+
+pub(super) struct AbandonedJob {
+    pub(super) status: Status,
+    pub(super) cleanup: Option<CleanupTarget>,
 }
 
 pub(super) struct Writer {
@@ -539,6 +630,10 @@ impl Writer {
             lease: document.lease,
             document: tokio::sync::Mutex::new((document, etag)),
         }
+    }
+
+    pub(super) fn key(&self) -> &JobKey {
+        &self.key
     }
 
     pub(super) async fn queued(&self) -> Status {

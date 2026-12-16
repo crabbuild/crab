@@ -12,6 +12,7 @@ use crate::{
 use std::sync::atomic::Ordering;
 use tokio_util::sync::CancellationToken;
 
+mod cancel;
 mod members;
 mod mirror;
 mod native;

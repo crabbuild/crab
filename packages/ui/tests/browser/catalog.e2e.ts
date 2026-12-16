@@ -421,6 +421,188 @@ test("a reloaded public import keeps its visibility and takes a fresh source tok
   await expect(page.locator(".global-repository h1")).toContainText("repo");
 });
 
+test("cancelling a failed personal import clears local recovery, unlocks fields, and allows a fresh import", async ({
+  page,
+}) => {
+  await session(page);
+  let state: "failed" | "abandoned" | "succeeded" = "failed";
+  const submitted: Array<{
+    request_id: string;
+    source: string;
+    owner: string;
+    name: string;
+    visibility: string;
+  }> = [];
+  const cancelledIds: string[] = [];
+  await page.route("**/api/organizations", (route) =>
+    route.fulfill({ json: { items: [], next: null } }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos",
+    (route) =>
+      route.fulfill({
+        json: {
+          repositories:
+            submitted.length > 1 && state === "succeeded"
+              ? [
+                  {
+                    id: "01900000-0000-7000-8000-000000000777",
+                    owner,
+                    name: submitted[1]!.name,
+                    description: "",
+                    default_branch: "main",
+                    visibility: submitted[1]!.visibility,
+                    mirror: null,
+                  },
+                ]
+              : [],
+        },
+      }),
+  );
+  await page.route("**/api/repos/creation", (route) =>
+    route.fulfill({
+      json: {
+        owner,
+        default_branch: "main",
+        visibilities: ["private", "public"],
+      },
+    }),
+  );
+  await page.route(`**/api/repos/${owner}/*/refs`, (route) =>
+    route.fulfill({ json: { head: null, default_branch: "main", refs: [] } }),
+  );
+  await page.route("**/api/imports/git", (route) => {
+    const input = route.request().postDataJSON();
+    submitted.push(input);
+    const jobState = submitted.length === 1 ? "failed" : "succeeded";
+    state = jobState;
+    return route.fulfill({
+      status: 202,
+      json: {
+        id: input.request_id,
+        source: input.source,
+        owner: input.owner,
+        name: input.name,
+        visibility: input.visibility,
+        state: jobState,
+        resumable: jobState === "failed",
+        repository:
+          jobState === "succeeded"
+            ? { owner: input.owner, name: input.name }
+            : undefined,
+        message:
+          jobState === "failed"
+            ? "The Git source could not be cloned or published; verify the URL, access, token, and server capacity"
+            : "Repository imported",
+      },
+    });
+  });
+  await page.route("**/api/imports/git/*/cancel", (route) => {
+    expect(route.request().headers()["x-csrf-token"]).toBe("fixture-csrf");
+    const first = submitted[0]!;
+    expect(route.request().url()).toContain(`/${first.request_id}/cancel`);
+    cancelledIds.push(first.request_id);
+    state = "abandoned";
+    return route.fulfill({
+      json: {
+        id: first.request_id,
+        source: first.source,
+        owner: first.owner,
+        name: first.name,
+        visibility: first.visibility,
+        state: "abandoned",
+        resumable: false,
+        message: "Import cancelled; temporary artifacts cleaned up.",
+      },
+    });
+  });
+  await page.route(
+    (url) =>
+      /^\/api\/imports\/git\/[^/]+$/.test(url.pathname) &&
+      !url.pathname.endsWith("/cancel"),
+    (route) => {
+      const current = submitted[submitted.length - 1]!;
+      return route.fulfill({
+        json: {
+          id: current.request_id,
+          source: current.source,
+          owner: current.owner,
+          name: current.name,
+          visibility: current.visibility,
+          state,
+          resumable: state === "failed",
+          repository:
+            state === "succeeded"
+              ? { owner: current.owner, name: current.name }
+              : undefined,
+          message:
+            state === "failed"
+              ? "The Git source could not be cloned or published; verify the URL, access, token, and server capacity"
+              : "Repository imported",
+        },
+      });
+    },
+  );
+
+  await page.goto("/-/repositories/import");
+  await page
+    .getByLabel("Git source")
+    .fill("https://github.com/crabbuild/fern.git");
+  await page.getByRole("button", { name: "Start import", exact: true }).click();
+  await expect(
+    page.getByText(
+      "The Git source could not be cloned or published; verify the URL, access, token, and server capacity",
+    ),
+  ).toBeVisible();
+  await expect(page.getByLabel("Git source")).not.toBeEditable();
+  await expect(
+    page.getByRole("button", { name: "Cancel import", exact: true }),
+  ).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+  await selectTheme(page, "dark");
+  await expectNoAccessibilityViolations(page);
+  await selectTheme(page, "light");
+
+  await page
+    .getByRole("button", { name: "Cancel import", exact: true })
+    .click();
+  expect(cancelledIds).toEqual([submitted[0]!.request_id]);
+  await expect(page.getByRole("status")).toContainText(
+    "Import cancelled; temporary artifacts cleaned up.",
+  );
+  await expect(page.getByLabel("Git source")).toBeEditable();
+  await expect(page.getByLabel("Git source")).toHaveValue("");
+  await expect(page.getByLabel("Repository name")).toBeEditable();
+  await expect(page.getByLabel("Repository name")).toHaveValue("");
+  const intentKey =
+    'crab:git-import:personal:["https://accounts.example","alice"]:intent';
+  const storageKey =
+    'crab:git-import:personal:["https://accounts.example","alice"]';
+  expect(
+    await page.evaluate(
+      ({ storageKey, intentKey }) => ({
+        jobId: sessionStorage.getItem(storageKey),
+        intent: sessionStorage.getItem(intentKey),
+      }),
+      { storageKey, intentKey },
+    ),
+  ).toEqual({
+    jobId: null,
+    intent: JSON.stringify({ format: 2, current: null, abandoned: null }),
+  });
+
+  await page.reload();
+  await expect(page.getByLabel("Git source")).toBeEditable();
+
+  await page
+    .getByLabel("Git source")
+    .fill("https://github.com/crabbuild/fresh.git");
+  await page.getByRole("button", { name: "Start import", exact: true }).click();
+  await expect(page).toHaveURL(`/${owner}/fresh`);
+  expect(submitted).toHaveLength(2);
+  expect(submitted[1]!.request_id).not.toBe(submitted[0]!.request_id);
+});
+
 test("repository creation and import alias routes render standalone pages", async ({
   page,
 }) => {

@@ -1,4 +1,5 @@
 mod authority;
+pub(crate) mod cleanup;
 mod git;
 pub(crate) mod jobs;
 mod lfs;
@@ -15,7 +16,11 @@ use workflow::run_import;
 use std::{
     collections::{BTreeMap, HashMap},
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use axum::{
@@ -28,6 +33,8 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
@@ -43,6 +50,37 @@ pub(crate) struct ImportContext {
     allowed_hosts: Arc<[String]>,
     admission: jobs::Admission,
     importing: Arc<Mutex<HashMap<blake3::Hash, InternalGit>>>,
+    active_jobs: Arc<Mutex<HashMap<jobs::JobKey, Arc<ActiveImport>>>>,
+}
+
+struct ActiveImport {
+    cancel: CancellationToken,
+    done: Notify,
+    finished: AtomicBool,
+}
+
+struct ActiveJobGuard {
+    active_jobs: Arc<Mutex<HashMap<jobs::JobKey, Arc<ActiveImport>>>>,
+    key: jobs::JobKey,
+    entry: Arc<ActiveImport>,
+}
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .active_jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.entry))
+        {
+            guard.remove(&self.key);
+        }
+        drop(guard);
+        self.entry.finished.store(true, Ordering::Release);
+        self.entry.done.notify_waiters();
+    }
 }
 
 impl ImportContext {
@@ -71,6 +109,41 @@ impl ImportContext {
             allowed_hosts,
             admission: jobs::Admission::default(),
             importing: Arc::default(),
+            active_jobs: Arc::default(),
+        }
+    }
+
+    fn track_job(&self, key: jobs::JobKey, cancel: CancellationToken) -> ActiveJobGuard {
+        let entry = Arc::new(ActiveImport {
+            cancel,
+            done: Notify::new(),
+            finished: AtomicBool::new(false),
+        });
+        self.active_jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.clone(), Arc::clone(&entry));
+        ActiveJobGuard {
+            active_jobs: Arc::clone(&self.active_jobs),
+            key,
+            entry,
+        }
+    }
+
+    async fn cancel_local(&self, key: &jobs::JobKey, wait: Duration) {
+        let entry = self
+            .active_jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .cloned();
+        let Some(entry) = entry else {
+            return;
+        };
+        entry.cancel.cancel();
+        let notified = entry.done.notified();
+        if !entry.finished.load(Ordering::Acquire) {
+            let _ = tokio::time::timeout(wait, notified).await;
         }
     }
 
@@ -418,6 +491,8 @@ pub(crate) enum ImportError {
     JobEncoding(#[from] serde_json::Error),
     #[error("the import was cancelled")]
     Cancelled,
+    #[error("the import has already succeeded and cannot be cancelled")]
+    AlreadySucceeded,
     #[error("the import timed out")]
     Timeout,
     #[error("git command failed: {0}")]
@@ -543,6 +618,11 @@ impl IntoResponse for ImportError {
                 "import_conflict",
                 "The import no longer matches the current job state",
             ),
+            Self::AlreadySucceeded => (
+                StatusCode::CONFLICT,
+                "import_already_succeeded",
+                "This import has already finished and cannot be cancelled",
+            ),
             Self::JobStorage(_) | Self::JobEncoding(_) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "import_status_unavailable",
@@ -597,6 +677,7 @@ impl IntoResponse for ImportError {
                 | Self::NotFound
                 | Self::Busy
                 | Self::Conflict
+                | Self::AlreadySucceeded
                 | Self::Ruleset
                 | Self::CreationRestricted
                 | Self::ForkingDisabled
@@ -633,6 +714,7 @@ pub(crate) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
             axum::routing::put(mirror::set_credential).delete(mirror::remove_credential),
         )
         .route("/api/imports/git/{id}/resume", post(resume))
+        .route("/api/imports/git/{id}/cancel", post(cancel))
         .route(
             "/api/organizations/{organization}/repositories/imports/git",
             post(start).layer(axum::extract::DefaultBodyLimit::max(128 * 1024)),
@@ -644,6 +726,10 @@ pub(crate) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
         .route(
             "/api/organizations/{organization}/repositories/imports/git/{id}/resume",
             post(resume),
+        )
+        .route(
+            "/api/organizations/{organization}/repositories/imports/git/{id}/cancel",
+            post(cancel),
         )
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
         .route_layer(middleware::from_fn_with_state(server, app::admit))
@@ -900,8 +986,11 @@ async fn spawn_import(
     slot: jobs::Slot,
 ) -> jobs::Status {
     let status = writer.queued().await;
+    let cancellation = server.cancellation.child_token();
+    let key = writer.key().clone();
     let worker_server = Arc::clone(&server);
     server.receives.spawn(async move {
+        let _active = context.track_job(key, cancellation.clone());
         let _slot = slot;
         run_import(
             worker_server,
@@ -910,10 +999,35 @@ async fn spawn_import(
             request,
             account,
             status.id,
+            cancellation,
         )
         .await;
     });
     status
+}
+
+async fn cancel(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    AxumPath(path): AxumPath<ImportPath>,
+) -> Result<Json<jobs::Status>, ImportError> {
+    let context = server.git_import.as_ref().ok_or(ImportError::Unavailable)?;
+    let catalog = server.catalog().ok_or(ImportError::Unavailable)?;
+    let account = ImportAccount::resolve(&server, &principal, path.organization).await?;
+    let id = path.id.ok_or(ImportError::NotFound)?;
+    let jobs = account.jobs(&catalog);
+    let current = jobs.status(id).await?;
+    account.check_viewer(&server).await?;
+    require_job_source(&server, &account, &current).await?;
+    app::account(&principal).map_err(|_| ImportError::NotFound)?;
+    let abandoned = jobs.abandon(id).await?;
+    if let Some(target) = abandoned.cleanup {
+        context
+            .cancel_local(&target.key, Duration::from_secs(5))
+            .await;
+        cleanup::cleanup_cancelled(&catalog, &target).await?;
+    }
+    Ok(Json(abandoned.status))
 }
 
 async fn status(

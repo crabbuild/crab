@@ -1460,6 +1460,45 @@ impl CatalogStore {
         .await
     }
 
+    pub(crate) async fn cancel_git_import(
+        &self,
+        repository: Uuid,
+    ) -> Result<Option<CatalogRecord>, CatalogError> {
+        for _ in 0..MAX_CAS_ATTEMPTS {
+            let (mut document, etag) = self.load_for_mutation().await?;
+            if document
+                .retired_imports
+                .iter()
+                .any(|entry| entry.repository.id == repository)
+            {
+                return Ok(None);
+            }
+            let Some(index) = document
+                .repositories
+                .iter()
+                .position(|record| record.id == repository)
+            else {
+                return Ok(None);
+            };
+            let record = &document.repositories[index];
+            if record.application != RepositoryApplicationState::GitImportPending
+                || record.prefix != format!("git-imports/{repository}")
+            {
+                return Err(CatalogError::Conflict);
+            }
+            let removed = document.repositories.remove(index);
+            document.version = document
+                .version
+                .checked_add(1)
+                .ok_or(CatalogError::Invalid("catalog version overflowed"))?;
+            document.validate(&self.root)?;
+            if self.write_document(&document, etag).await? {
+                return Ok(Some(removed));
+            }
+        }
+        Err(CatalogError::Conflict)
+    }
+
     pub(crate) async fn initialize_git(
         &self,
         record: &CatalogRecord,

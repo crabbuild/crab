@@ -49,6 +49,8 @@ import {
   XIcon,
 } from "@primer/octicons-react";
 import {
+  RequestFailure,
+  cancelGitImport,
   gitImportStatus,
   navigate,
   resumeGitImport,
@@ -295,7 +297,9 @@ export function GitImport({
     ? visibility
     : visibilities[0];
   const [error, setError] = useState<string | undefined>(loadedIntent.error);
+  const [notice, setNotice] = useState<string>();
   const [submitting, setSubmitting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [statusCheck, setStatusCheck] = useState(0);
   const notifiedJob = useRef<string | undefined>(undefined);
   const captureOwner = useRequestLifetime({
@@ -303,6 +307,7 @@ export function GitImport({
     route: true,
     reset: () => {
       setSubmitting(false);
+      setCancelling(false);
       setToken("");
       setShowToken(false);
     },
@@ -322,6 +327,7 @@ export function GitImport({
     if (
       !jobId ||
       submitting ||
+      cancelling ||
       (job && job.state !== "queued" && job.state !== "running")
     )
       return;
@@ -366,7 +372,15 @@ export function GitImport({
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [job, jobId, operation, jobOrganization, statusCheck, submitting]);
+  }, [
+    cancelling,
+    job,
+    jobId,
+    operation,
+    jobOrganization,
+    statusCheck,
+    submitting,
+  ]);
 
   useEffect(() => {
     if (
@@ -389,6 +403,42 @@ export function GitImport({
       onImported(job.repository);
     }
   }, [job, onImported, storageKey]);
+
+  function clearForm(original: ImportIntent | null = null) {
+    if (requestedJob) {
+      if (standalone)
+        navigate(
+          organizationId
+            ? `/-/repositories/import?${new URLSearchParams({ organization: organizationId })}`
+            : "/-/repositories/import",
+        );
+      else if (organizationPage) navigate(organizationPage);
+    }
+    setFrozen(null);
+    setSource(original?.kind === "git" ? original.body.source : "");
+    setOwner(
+      original?.kind === "git"
+        ? (original.body.owner ?? defaultOwner)
+        : defaultOwner,
+    );
+    setName(original?.body.name ?? defaultName);
+    setDescription(original?.body.description ?? "");
+    setDefaultBranchOnly(
+      original?.kind === "fork" ? original.body.default_branch_only : true,
+    );
+    setMirror(original?.kind === "git" && !!original.body.mirror);
+    setVisibility(
+      original?.kind === "git" ? original.body.visibility : "private",
+    );
+    setProperties(structuredClone(original?.body.properties ?? {}));
+    setToken("");
+    setShowToken(false);
+    setNameEdited(false);
+    setJob(undefined);
+    setError(undefined);
+    setNotice(undefined);
+    setSubmitting(false);
+  }
 
   function reset() {
     if (!canStart) {
@@ -423,45 +473,67 @@ export function GitImport({
       );
       return;
     }
-    if (requestedJob) {
-      if (standalone)
-        navigate(
-          organizationId
-            ? `/-/repositories/import?${new URLSearchParams({ organization: organizationId })}`
-            : "/-/repositories/import",
-        );
-      else if (organizationPage) navigate(organizationPage);
-    }
-    setFrozen(null);
-    setSource(original?.kind === "git" ? original.body.source : "");
-    setOwner(
-      original?.kind === "git"
-        ? (original.body.owner ?? defaultOwner)
-        : defaultOwner,
-    );
-    setName(original?.body.name ?? defaultName);
-    setDescription(original?.body.description ?? "");
-    setDefaultBranchOnly(
-      original?.kind === "fork" ? original.body.default_branch_only : true,
-    );
-    setMirror(original?.kind === "git" && !!original.body.mirror);
-    setVisibility(
-      original?.kind === "git" ? original.body.visibility : "private",
-    );
-    setProperties(structuredClone(original?.body.properties ?? {}));
-    setToken("");
-    setShowToken(false);
-    setNameEdited(false);
-    setJob(undefined);
+    clearForm(original);
+  }
+
+  const canCancel =
+    canStart &&
+    !!job &&
+    job.state !== "succeeded" &&
+    job.state !== "abandoned" &&
+    !job.recovery;
+
+  async function cancelImport() {
+    if (!canCancel || !job || cancelling) return;
+    const requestOwner = captureOwner();
+    setCancelling(true);
     setError(undefined);
-    setSubmitting(false);
+    setNotice(undefined);
+    try {
+      const cancelled = await cancelGitImport(
+        requestOwner,
+        job.id,
+        csrf,
+        lifetime.current.signal,
+        jobOrganization,
+      );
+      requestOwner.check();
+      if (
+        cancelled.state !== "abandoned" ||
+        cancelled.resumable ||
+        cancelled.id !== job.id
+      ) {
+        setJob(cancelled);
+        return;
+      }
+      clearImportIntent(intentKey, account, cancelled.id, fork?.id);
+      remember("");
+      clearForm();
+      setNotice(
+        cancelled.message ||
+          "Import cancelled; temporary artifacts cleaned up.",
+      );
+    } catch (failure) {
+      if (isStaleRequest(failure) || !requestOwner.current()) return;
+      setError(
+        failure instanceof Error
+          ? failure.message
+          : `Could not cancel ${operation}`,
+      );
+      if (failure instanceof RequestFailure && failure.status === 409) {
+        setStatusCheck((value) => value + 1);
+      }
+    } finally {
+      if (requestOwner.current()) setCancelling(false);
+    }
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const requestOwner = captureOwner();
+    setNotice(undefined);
     if (job?.resumable) {
-      if (!canStart) return;
+      if (!canStart || cancelling) return;
       setSubmitting(true);
       setError(undefined);
       try {
@@ -631,6 +703,20 @@ export function GitImport({
       setJob(next);
     } catch (failure) {
       if (isStaleRequest(failure) || !requestOwner.current()) return;
+      if (
+        failure instanceof RequestFailure &&
+        (failure.status === 400 ||
+          failure.status === 403 ||
+          failure.status === 422)
+      ) {
+        try {
+          clearImportIntent(intentKey, account, request_id, fork?.id);
+          remember("");
+          setFrozen(null);
+        } catch {
+          // Retain the recovery checkpoint if browser storage fails.
+        }
+      }
       setError(
         failure instanceof Error
           ? failure.message
@@ -679,7 +765,8 @@ export function GitImport({
   const importedHref = job?.repository
     ? `/${encodeURIComponent(job.repository.owner)}/${encodeURIComponent(job.repository.name)}`
     : undefined;
-  const fixedDestination = !!job || !!frozen || running || submitting;
+  const fixedDestination =
+    !!job || !!frozen || running || submitting || cancelling;
   const savedProperties = definitions.flatMap(({ id, name }) => {
     const value = job?.properties?.[id];
     return value === undefined ? [] : [{ id, name, value }];
@@ -693,6 +780,7 @@ export function GitImport({
         <Button
           type="button"
           variant="outline"
+          disabled={cancelling}
           onClick={() => {
             setJob(undefined);
             setError(undefined);
@@ -708,6 +796,7 @@ export function GitImport({
           disabled={
             running ||
             submitting ||
+            cancelling ||
             (!!jobId && !job && !frozen) ||
             (!!jobOrganization &&
               !job &&
@@ -731,6 +820,22 @@ export function GitImport({
                   : "Start import"}
         </Button>
       )}
+      {canCancel && (
+        <Button
+          type="button"
+          variant="outline"
+          onClick={() => void cancelImport()}
+          disabled={cancelling}
+        >
+          {cancelling
+            ? forkJob
+              ? "Cancelling fork…"
+              : "Cancelling import…"
+            : forkJob
+              ? "Cancel fork"
+              : "Cancel import"}
+        </Button>
+      )}
       {(job?.state === "succeeded" ||
         job?.state === "abandoned" ||
         !canStart) &&
@@ -739,7 +844,7 @@ export function GitImport({
             variant="outline"
             type="button"
             onClick={reset}
-            disabled={submitting}
+            disabled={submitting || cancelling}
           >
             {!canStart
               ? "Back to repositories"
@@ -887,7 +992,7 @@ export function GitImport({
                       onChange={(event) => setToken(event.target.value)}
                       placeholder="Personal access token"
                       autoComplete="new-password"
-                      disabled={running || submitting}
+                      disabled={running || submitting || cancelling}
                       aria-describedby="git-import-token-help"
                     />
                     <InputGroupAddon align="inline-end">
@@ -898,7 +1003,7 @@ export function GitImport({
                           showToken ? "Hide source token" : "Show source token"
                         }
                         aria-pressed={showToken}
-                        disabled={running || submitting}
+                        disabled={running || submitting || cancelling}
                         onClick={() => setShowToken((value) => !value)}
                       >
                         {showToken ? (
@@ -1274,6 +1379,12 @@ export function GitImport({
           <div className="git-import-feedback error" role="alert">
             <AlertIcon aria-hidden="true" />
             <span className="wrap-anywhere">{error}</span>
+          </div>
+        )}
+        {notice && !job && !error && (
+          <div className="git-import-feedback" role="status">
+            <CheckCircleFillIcon aria-hidden="true" />
+            <span className="wrap-anywhere">{notice}</span>
           </div>
         )}
         {!!jobId && !job && !error && (

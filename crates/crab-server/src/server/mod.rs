@@ -846,6 +846,7 @@ pub async fn serve(config: Config) -> Result<()> {
                   // Repository outboxes remain deliverable with sign-in disabled.
                   background.spawn(background::sweep_account_audit(server.clone(), discovery));
                   background.spawn(crate::git_import::mirror::run(server.clone()));
+                  background.spawn(crate::git_import::cleanup::run(server.clone()));
                   if server.email.is_some() {
                       background.spawn(email::run(server.clone()));
                   }
