@@ -458,6 +458,25 @@ requests per drill. Compare each measurement with the deployment's latency
 budget before allowing more capacity. These probes exclude push latency
 and do not simulate a provider outage.
 
+A 15 December 2026 local debug run used the account limit of two
+coordinators with four fresh requests per wave. Across 252 waves in
+300.61 seconds, 504 admitted queries matched Spark (166 scalar, 165
+grouped, 173 joined) and 504 received HTTP 503. The 216,000-row check
+exchanged 2,615,304 bytes and checkpointed 879,958 bytes. After shutdown
+the fixture reported 4,407 retention objects, 4,518,644 bytes and no
+active reader claims.
+
+| Local read path | Idle p95 | Mixed SQL p95 | Increase |
+| --- | ---: | ---: | ---: |
+| Git history | 2.15 ms | 5.13 ms | 2.98 ms |
+| Tables catalog | 2.54 ms | 4.63 ms | 2.09 ms |
+
+An earlier attempt during competing Rust builds returned matching rows
+but used zero remote tasks on a scan requiring two peers. The fleet check
+failed that attempt. The repeat passed after those builds finished.
+These runs share one Mac and memory-backed storage. They show contention
+and provide no cross-host availability or isolation guarantee.
+
 On a shared Mac, the debug build matched Spark 4.0.3 and Iceberg Java
 1.11.0 on a 108,000-row grouped scan. Three mappers exchanged 1,310,856
 bytes, exceeding their former combined 786,432-byte limit. Each reducer
@@ -739,6 +758,16 @@ read per object plus version listing, inventories and tags. Only run against
 disposable fixtures. Add `--crash` for the longer two-process coordinator
 kill test. Copy integrity does not prove that a restored service can reopen
 the tables. The full release gate separately starts a fresh server.
+
+Two local passes on 15 December 2026 ran all 11 checks each time with
+RustFS 1.0.0-rc.1. The first verified 778 current objects (1,847,927 bytes)
+and the second verified 758 (1,819,946 bytes). Each used a fresh prefix.
+The checks include tag survival through compaction and repository GC,
+concurrent keyed publication, private result delivery, stale writer
+rejection, and resumption after real lease expiry. A separate process
+drill killed both coordinators in succession and verified the scalar and
+grouped results, then copied 857 objects (2,466,672 bytes). This local
+evidence covers the tested fault points and object copies only.
 
 #### Measured data and delete requests
 
