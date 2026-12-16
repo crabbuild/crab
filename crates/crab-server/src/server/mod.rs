@@ -153,7 +153,7 @@ impl Server {
             options: RepositoryOptions::default(),
             cursor_key: [0; 32],
             code_indexes: Default::default(),
-            dataset_indexes: crate::api::datasets::IndexService::new(metrics.clone(), true),
+            dataset_indexes: crate::api::datasets::IndexService::new(metrics.clone(), true, 2),
             admission: Arc::new(Semaphore::new(READ_ADMISSION_CAPACITY)),
             bulk_reads: Arc::new(Semaphore::new(BULK_READ_CAPACITY)),
             dataset_reads: Arc::new(Semaphore::new(DATASET_READ_CAPACITY)),
@@ -655,6 +655,7 @@ pub async fn serve(config: Config) -> Result<()> {
         dataset_indexes: crate::api::datasets::IndexService::new(
             metrics.clone(),
             config.cells.durability == crate::CellDurabilityMode::Fleet,
+            config.dataset_workers.unwrap_or(2),
         ),
         cursor_key: auth
             .as_ref()
@@ -816,7 +817,9 @@ pub async fn serve(config: Config) -> Result<()> {
                   let projection = server.clone();
                   background.spawn(async move { background::sweep_projections(projection).await });
                   background.spawn(crate::repository::code_index::run(server.clone()));
-                  background.spawn(crate::api::datasets::run(server.clone()));
+                  if server.dataset_indexes.compute.available_permits() > 0 {
+                      background.spawn(crate::api::datasets::run(server.clone()));
+                  }
                   background.spawn(crate::api::auto_merge::run(server.clone()));
                   if server.auth.as_ref().and_then(|auth| auth.webhook_key()).is_some() {
                       background.spawn(crate::api::pipelines::run(server.clone()));

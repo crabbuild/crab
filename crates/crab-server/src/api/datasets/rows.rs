@@ -18,6 +18,9 @@ pub(super) struct Parameters {
     column: Option<String>,
     op: Option<Operator>,
     value: Option<String>,
+    conditions: Option<String>,
+    sort: Option<String>,
+    descending: Option<bool>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -32,6 +35,23 @@ pub(super) enum Operator {
 }
 
 impl Operator {
+    pub(super) fn matches(self, left: &Value, right: &Value) -> bool {
+        let (Some((kind, key)), Some((target, needle))) =
+            (index::scalar(left), index::scalar(right))
+        else {
+            return false;
+        };
+        kind == target
+            && match self {
+                Self::Eq => key == needle,
+                Self::Ne => key != needle,
+                Self::Lt => key < needle,
+                Self::Le => key <= needle,
+                Self::Gt => key > needle,
+                Self::Ge => key >= needle,
+            }
+    }
+
     pub(super) fn intersects(self, lo: i64, hi: i64, n: i64) -> bool {
         match self {
             Self::Eq => lo <= n && n <= hi,
@@ -44,6 +64,14 @@ impl Operator {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Predicate {
+    pub(super) column: String,
+    pub(super) op: Operator,
+    pub(super) value: Value,
+}
+
 pub(super) enum Selection {
     Rows,
     Search {
@@ -51,9 +79,8 @@ pub(super) enum Selection {
         column: Option<String>,
     },
     Filter {
-        column: String,
-        op: Operator,
-        value: Value,
+        predicates: Vec<Predicate>,
+        sort: Option<(String, bool)>,
     },
 }
 
@@ -67,6 +94,9 @@ pub(super) async fn read(
         || params.column.is_some()
         || params.op.is_some()
         || params.value.is_some()
+        || params.conditions.is_some()
+        || params.sort.is_some()
+        || params.descending.is_some()
     {
         return Err(input(
             "Use the dataset search or filter endpoint for predicates",
@@ -95,6 +125,9 @@ pub(super) async fn search(
         || term.chars().any(char::is_control)
         || params.op.is_some()
         || params.value.is_some()
+        || params.conditions.is_some()
+        || params.sort.is_some()
+        || params.descending.is_some()
         || params
             .column
             .as_deref()
@@ -117,34 +150,50 @@ pub(super) async fn filter(
     Path(key): Path<(String, String)>,
     Query(mut params): Query<Parameters>,
 ) -> Result<Response, Problem> {
-    let column = params
-        .column
-        .take()
-        .filter(|column| valid_column(column))
-        .ok_or_else(|| input("Pass a column name"))?;
-    let op = params
-        .op
-        .ok_or_else(|| input("Pass an op of eq, ne, lt, le, gt, or ge"))?;
-    let value = params
-        .value
-        .take()
-        .filter(|value| value.len() <= 4096)
-        .ok_or_else(|| input("Pass a JSON scalar value"))?;
-    let value: Value =
-        serde_json::from_str(&value).map_err(|_| input("Pass a JSON scalar value"))?;
+    let invalid = || input("Pass up to eight typed comparisons and an optional sort column");
+    let predicates = match (
+        params.conditions.take(),
+        params.column.take(),
+        params.op,
+        params.value.take(),
+    ) {
+        (Some(raw), None, None, None) if raw.len() <= 4096 => {
+            serde_json::from_str::<Vec<Predicate>>(&raw).map_err(|_| invalid())?
+        }
+        (None, Some(column), Some(op), Some(raw)) if raw.len() <= 4096 => {
+            vec![Predicate {
+                column,
+                op,
+                value: serde_json::from_str(&raw).map_err(|_| invalid())?,
+            }]
+        }
+        (None, None, None, None) => Vec::new(),
+        _ => return Err(invalid()),
+    };
     if params.query.is_some()
-        || value.is_array()
-        || value.is_object()
-        || (value.is_null() || value.is_boolean()) && !matches!(op, Operator::Eq | Operator::Ne)
+        || predicates.len() > 8
+        || (params.sort.is_none() && (predicates.is_empty() || params.descending.is_some()))
+        || params.sort.as_deref().is_some_and(|c| !valid_column(c))
+        || predicates.iter().any(|p| {
+            !valid_column(&p.column)
+                || p.value.is_array()
+                || p.value.is_object()
+                || ((p.value.is_null() || p.value.is_boolean())
+                    && !matches!(p.op, Operator::Eq | Operator::Ne))
+        })
     {
-        return Err(input("Invalid dataset row filter"));
+        return Err(invalid());
     }
+    let sort = params
+        .sort
+        .take()
+        .map(|column| (column, params.descending.unwrap_or(false)));
     page(
         server,
         principal,
         key,
         params,
-        Selection::Filter { column, op, value },
+        Selection::Filter { predicates, sort },
     )
     .await
 }
@@ -153,6 +202,15 @@ pub(super) async fn filter(
 pub(super) struct Row {
     pub(super) row_idx: u64,
     pub(super) row: Value,
+}
+
+pub(super) enum Page {
+    Ready {
+        rows: Vec<Row>,
+        next_offset: Option<u64>,
+        next_cursor: Option<Option<String>>,
+    },
+    Pending(Response),
 }
 
 pub(super) struct PageAdmission<'a> {
@@ -235,7 +293,7 @@ async fn page(
             );
             index::page(
                 &reader,
-                key,
+                &key,
                 selection,
                 sharded::Query {
                     offset: params.offset,
@@ -250,7 +308,24 @@ async fn page(
         Phase::Finish
             .measure(measured, data.operation.finish(Ok(())))
             .await?;
-        let response = result?;
+        let response = match result? {
+            Page::Pending(response) => response,
+            Page::Ready {
+                rows,
+                next_offset,
+                next_cursor,
+            } => {
+                let mut data = json!({
+                    "commit": key.commit.to_string(), "config": key.config, "split": key.split,
+                    "rows": rows, "next_offset": next_offset,
+                });
+                // Sharded pages always expose next_cursor, including null on the last page.
+                if let Some(cursor) = next_cursor {
+                    data["next_cursor"] = json!(cursor);
+                }
+                no_store(Json(data))
+            }
+        };
         Phase::Grant
             .measure(measured, app::membership(&server, &principal, &repo))
             .await?;

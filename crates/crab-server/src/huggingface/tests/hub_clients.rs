@@ -17,11 +17,12 @@ use std::{
     },
 };
 
-use axum::http::Method;
+use axum::http::{Method, StatusCode};
+use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use super::{Listener, alice};
+use super::{Listener, alice, personal_token, serve};
 use crate::tests::{git, http::Harness};
 
 /// Xet CAS requests the listener served, by route.
@@ -408,5 +409,88 @@ async fn stock_xet_upload_reuses_authorized_chunks_across_private_repositories()
     eprintln!(
         "cross-repository reuse staged {target_bytes} bytes against {source_bytes} seed bytes"
     );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Playwright Chromium and python3 with datasets, huggingface_hub and hf_xet"]
+async fn stock_dataset_push_prepares_private_splits_and_streams_the_viewed_commit() {
+    let h = Harness::with_ci_key("huggingface").await;
+    let cookie = h.login().await;
+    h.choose_username(&cookie, "alice").await;
+    let token = personal_token(&h, &cookie).await;
+    let listener = serve(&h).await;
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("hub_clients.py"), r#"
+import sys
+from pathlib import Path
+from datasets import Dataset, DatasetDict, load_dataset
+
+name = "alice/reviews"
+commit = Path(sys.argv[2]) / "revision"
+if sys.argv[1] == "push":
+    result = DatasetDict({
+        "train": Dataset.from_dict({"id": [1, 2]}),
+        "test": Dataset.from_dict({"id": [3, 4]}),
+    }).push_to_hub(name, private=True)
+    commit.write_text(result.oid)
+    from huggingface_hub import HfApi
+    api = HfApi()
+    api.create_repo("alice/edits", repo_type="dataset", private=True)
+    api.upload_file(repo_id="alice/edits", repo_type="dataset", path_in_repo="train.jsonl",
+                    path_or_fileobj=b'{"label":"before","id":9007199254740993}\n')
+else:
+    data = load_dataset(name, name="default", split="test", revision=commit.read_text(), streaming=True)
+    assert list(data) == [{"id": 3}, {"id": 4}]
+"#).unwrap();
+    phase("push", work.path(), &listener.endpoint, &token).await;
+    let rev = std::fs::read_to_string(work.path().join("revision")).unwrap();
+    let base = "/api/repos/alice/reviews/datasets";
+    let splits = h.json(&format!("{base}/splits?rev={rev}"), &cookie).await;
+    assert_eq!(splits["definition"], "readme");
+    assert_eq!(splits["splits"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        h.json("/api/datasets?q=reviews", &cookie).await["items"][0]["commit"],
+        rev
+    );
+    let worker = tokio::spawn(crate::api::datasets::run(h.server.clone()));
+    let rows = tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        loop {
+            let response = h
+                .http
+                .get(format!(
+                    "{}{base}/rows?rev={rev}&config=default&split=test",
+                    h.origin
+                ))
+                .header("cookie", &cookie)
+                .send()
+                .await
+                .unwrap();
+            if response.status() != StatusCode::ACCEPTED {
+                return response.json::<Value>().await.unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(rows["commit"], rev, "{rows}");
+    assert_eq!(rows["rows"][0]["row"]["id"], 3);
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/ui/tests/qualification/huggingface-dataset.mjs");
+    let status = tokio::process::Command::new("node")
+        .arg(script)
+        .arg(&h.origin)
+        .arg(&rev)
+        .env("CRAB_TEST_SESSION", &cookie)
+        .status()
+        .await
+        .unwrap();
+    assert!(
+        status.success(),
+        "Data Studio did not show the pushed split"
+    );
+    phase("stream", work.path(), &listener.endpoint, &token).await;
+    worker.abort();
     h.close().await;
 }

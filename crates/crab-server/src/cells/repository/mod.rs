@@ -26,6 +26,7 @@ pub(crate) use checks::{
     CreateCheckRunOutcome, GetCheckCreateSubmission, GetCheckRun, GetCheckUpdateSubmission,
     ListCheckRuns, ListCheckRunsInput, UpdateCheckRun, UpdateCheckRunInput, UpdateCheckRunOutcome,
 };
+pub(crate) mod dataset_exports;
 pub(crate) mod dataset_jobs;
 pub(crate) mod dataset_sql;
 pub(crate) mod deploy_tokens;

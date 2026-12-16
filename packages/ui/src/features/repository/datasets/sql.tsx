@@ -1,0 +1,476 @@
+import { lazy, Suspense, useCallback, useMemo, useState } from "react";
+import { useMutation } from "@/components/discussion/mutations";
+import { Result } from "@/components/request/result";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Spinner } from "@/components/ui/spinner";
+import {
+  displayHex,
+  endpoint,
+  request,
+  useRequest,
+  type Repository,
+} from "@/lib/api";
+import type { FilePreview } from "@/lib/contracts";
+import { formatBytes } from "@/lib/format";
+import { storedContent } from "../files/content";
+import { MAX_PREVIEW_BYTES } from "../files/previews/model";
+import { queryFormat } from "../files/previews/data/query";
+import type { Index } from "./indexed-rows";
+import { ViewTools, type StudioView } from "./views";
+
+const DataWorkbench = lazy(() =>
+  import("../files/previews/data/workbench").then((module) => ({
+    default: module.DataWorkbench,
+  })),
+);
+export function DatasetWorkbench({
+  repo,
+  rev,
+  files,
+  name,
+  historyId,
+  view,
+  initialSql,
+}: { repo: Repository; rev: string } & {
+  files: string[];
+  name: string;
+  historyId: string;
+  view?: StudioView;
+  initialSql?: string;
+}) {
+  const urls = useMemo(
+    () =>
+      files.map((path_hex) =>
+        endpoint(repo, "file-preview", { rev, path_hex }),
+      ),
+    [files, repo, rev],
+  );
+  const load = useCallback(
+    async (
+      ...[address, ...requestOptions]: Parameters<typeof request<FilePreview>>
+    ) => {
+      const start = performance.now();
+      const entries = [];
+      // Keep per-split metadata fan-out bounded before the engine opens ranges.
+      for (let offset = 0; offset < urls.length; offset += 8) {
+        entries.push(
+          ...(await Promise.all(
+            urls
+              .slice(offset, offset + 8)
+              .map((url) => request<FilePreview>(url, ...requestOptions)),
+          )),
+        );
+      }
+      return {
+        data: entries.map(({ data }, index) => {
+          const path = files[index];
+          const file = displayHex(path);
+          if (data.commit !== rev || !/^100(644|755)$/.test(data.mode))
+            throw new Error(`${file} must be a regular file at this commit.`);
+          const stored = storedContent(data.classification);
+          const size = stored ? data.stored_size : data.size;
+          if (!Number.isSafeInteger(size) || size === undefined || size < 0)
+            throw new Error(`The stored size of ${file} is unavailable.`);
+          return {
+            size,
+            url: endpoint(repo, stored?.route ?? "blob", {
+              rev,
+              path_hex: path,
+            }),
+          };
+        }),
+        timing: {
+          url: address,
+          roundtrip: performance.now() - start,
+          server: null,
+        },
+      };
+    },
+    [files, repo, rev, urls],
+  );
+  const format = queryFormat(displayHex(files[0]));
+  const state = useRequest(format ? urls[0] : null, repo.id, load);
+  const source = useMemo(() => {
+    if (!state.data) return;
+    return {
+      url: state.data[0].url,
+      size: state.data.reduce((total, file) => total + file.size, 0),
+      shardUrls:
+        state.data.length > 1 ? state.data.map((file) => file.url) : undefined,
+    };
+  }, [state.data]);
+  if (!format) return <p className="notice">Choose a supported data file.</p>;
+  return (
+    <Result state={state} timingLabel="Dataset files">
+      {() =>
+        source &&
+        (["sqlite", "arrow"].includes(format) &&
+        source.size > MAX_PREVIEW_BYTES ? (
+          <div className="notice" role="status">
+            <p>
+              Interactive {format === "sqlite" ? "SQLite" : "Arrow"} previews
+              are limited to {formatBytes(MAX_PREVIEW_BYTES)}. This file is{" "}
+              {formatBytes(source.size)}.
+            </p>
+            <a className="underline" href={source.url}>
+              Download file
+            </a>
+          </div>
+        ) : (
+          <div className="overflow-hidden rounded-lg border">
+            <Suspense
+              fallback={
+                <div className="notice" role="status">
+                  <Spinner /> Loading workbench…
+                </div>
+              }
+            >
+              <DataWorkbench
+                {...source}
+                format={format}
+                name={name}
+                historyId={historyId}
+                initialSql={initialSql}
+                queryTools={
+                  view
+                    ? (sql) => (
+                        <ViewTools
+                          view={view}
+                          params={{ panel: "sql", engine: "browser", sql }}
+                        />
+                      )
+                    : undefined
+                }
+              />
+            </Suspense>
+          </div>
+        ))
+      }
+    </Result>
+  );
+}
+
+export function SplitSql({
+  view,
+  files,
+  sharded,
+  params,
+  csrf,
+  historyId,
+  viewer,
+}: {
+  view: StudioView;
+  files: string[];
+  sharded?: boolean;
+  params: URLSearchParams;
+  csrf: string;
+  historyId: string;
+  viewer: boolean;
+}) {
+  const { repo, rev, config, split } = view;
+  const { data } = useRequest<Index>(
+    viewer && !sharded
+      ? endpoint(repo, "datasets/index", { rev, config, split })
+      : null,
+    repo.id,
+  );
+  const canServer =
+    sharded ||
+    (data?.state === "ready" && data.commit === rev && data.columnar);
+  const [server, setServer] = useState(
+    sharded || params.get("engine") === "server",
+  );
+  const initialSql = params.get("sql") ?? undefined;
+  return (
+    <section className="min-w-0 space-y-2" aria-label="SQL workbench">
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        {!sharded && (
+          <Button
+            size="sm"
+            variant="outline"
+            aria-pressed={!server}
+            onClick={() => setServer(false)}
+          >
+            Browser SQL
+          </Button>
+        )}
+        {canServer && (
+          <Button
+            size="sm"
+            variant="outline"
+            aria-pressed={server}
+            onClick={() => setServer(true)}
+          >
+            Server SQL
+          </Button>
+        )}
+        <span className="text-muted-foreground">
+          {server
+            ? sharded
+              ? "Interactive or full split scan"
+              : "Full split summaries"
+            : "Full source · up to 1,000 result rows"}
+        </span>
+      </div>
+      {initialSql && (
+        <p className="text-xs">
+          Review the shared SQL draft before running it.
+        </p>
+      )}
+      {server ? (
+        canServer ? (
+          <ServerSql
+            {...view}
+            csrf={csrf}
+            sharded={sharded}
+            expanded
+            initialSql={initialSql}
+            initialFull={params.get("scan") === "full"}
+          />
+        ) : (
+          <p role="status">
+            Server SQL requires a prepared columnar or sharded split.
+          </p>
+        )
+      ) : (
+        <DatasetWorkbench
+          repo={repo}
+          rev={rev}
+          files={files}
+          name={config + " / " + split}
+          historyId={historyId}
+          view={view}
+          initialSql={initialSql}
+        />
+      )}
+    </section>
+  );
+}
+
+export function ServerSql({
+  account,
+  initialSql,
+  expanded,
+  initialFull,
+  repo,
+  rev,
+  config,
+  split,
+  sharded,
+  csrf,
+}: StudioView & {
+  sharded?: boolean;
+  csrf: string;
+  initialSql?: string;
+  expanded?: boolean;
+  initialFull?: boolean;
+}) {
+  const [sql, setSql] = useState(
+    initialSql ?? "SELECT count(*) AS rows FROM data",
+  );
+  const [full, setFull] = useState(initialFull ?? false);
+  const mutation = useMutation(csrf, repo);
+  const background = sharded && repo.can_admin && !repo.archived;
+  const key = JSON.stringify(["dataset-sql", repo.id, rev, config, split]);
+  const [job, setJob] = useState<string | null>(() => {
+    if (!background || initialSql !== undefined) return null;
+    try {
+      return sessionStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  });
+  const remember = (id: string | null) => {
+    setJob(id);
+    try {
+      if (id) sessionStorage.setItem(key, id);
+      else sessionStorage.removeItem(key);
+    } catch {
+      /* Status remains available while this view is open. */
+    }
+  };
+  const [request, setRequest] = useState<{ query: string; scan?: string }>();
+  const state = useRequest<{
+    commit: string;
+    source_rows: number;
+    state?: "running" | "failed" | "cancelled" | "complete";
+    error?: string;
+    checkpoints?: number;
+    rows: Record<string, string | boolean | number | null>[] | null;
+  }>(
+    job
+      ? endpoint(repo, `datasets/queries/${encodeURIComponent(job)}`)
+      : request
+        ? endpoint(repo, "datasets/sql", { rev, config, split, ...request })
+        : null,
+    repo.id,
+    undefined,
+    { interval: (result) => (result.state === "running" ? 5000 : null) },
+  );
+  const data = state.data?.commit === rev ? state.data : undefined;
+  const names = Object.keys(data?.rows?.[0] ?? {});
+  const running = data?.state === "running";
+  return (
+    <details open={expanded} className="min-w-0 border-b px-3 py-2 text-sm">
+      <summary className="cursor-pointer font-medium">
+        Server SQL · Whole-split counts
+      </summary>
+      <p className="mt-2 text-xs text-muted-foreground">
+        {sharded
+          ? "Count all rows or group by the indexed field. Select columns from data, filter, aggregate and sort. Use WHERE on the indexed field and LIMIT to keep scans small."
+          : "Count all rows or use COUNT, MIN, MAX or SUM on one integer column with values from 0 to 511. You can filter that column with WHERE. For other queries, open the browser SQL workbench."}
+      </p>
+      <form
+        className="mt-2 flex flex-wrap items-center gap-2"
+        onSubmit={async (event) => {
+          event.preventDefault();
+          const form = new FormData(
+            event.currentTarget,
+            (event.nativeEvent as SubmitEvent).submitter,
+          );
+          const query = String(form.get("query") ?? "").trim();
+          if (!query) return;
+          if (form.has("background")) {
+            const result = await mutation.run<{ id: string }>(
+              endpoint(repo, "datasets/queries"),
+              "POST",
+              {
+                request_id: crypto.randomUUID(),
+                rev,
+                config,
+                split,
+                query,
+              },
+            );
+            if (result) {
+              setRequest(undefined);
+              remember(result.id);
+            }
+            return;
+          }
+          mutation.reset();
+          remember(null);
+          const scan = form.has("full") ? "full" : undefined;
+          if (query === request?.query && scan === request.scan) state.retry();
+          else setRequest({ query, scan });
+        }}
+      >
+        <Input
+          name="query"
+          aria-label="Server SQL"
+          required
+          maxLength={2048}
+          className="font-mono"
+          value={sql}
+          onChange={(event) => setSql(event.target.value)}
+        />
+        {sharded && (
+          <label className="flex items-center gap-2 py-2 text-xs">
+            <input
+              type="checkbox"
+              name="full"
+              checked={full}
+              onChange={(e) => setFull(e.target.checked)}
+            />
+            Scan entire split (may read all matching files and take up to 5
+            minutes)
+          </label>
+        )}
+        <Button size="sm" type="submit" disabled={running || mutation.pending}>
+          Run on server
+        </Button>
+        {background && (
+          <Button
+            size="sm"
+            variant="outline"
+            name="background"
+            type="submit"
+            disabled={running || mutation.pending}
+          >
+            Run in background
+          </Button>
+        )}
+      </form>
+      <ViewTools
+        view={{ repo, rev, config, split, account }}
+        params={{
+          panel: "sql",
+          engine: "server",
+          sql,
+          scan: full ? "full" : undefined,
+        }}
+      />
+      {background && (
+        <p className="mt-2 text-xs text-muted-foreground">
+          Background queries scan the full split and resume after interruption.
+          Use COUNT or integer SUM, MIN or MAX with optional filters and no
+          grouping.
+        </p>
+      )}
+      {mutation.error && <p role="alert">{mutation.error}</p>}
+      {(request || job) && (
+        <Result state={state} timingLabel="Server SQL">
+          {() =>
+            running && job ? (
+              <div role="status">
+                Query running · {data?.checkpoints} checkpoints
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={mutation.pending}
+                  onClick={async () => {
+                    await mutation.run(
+                      endpoint(
+                        repo,
+                        `datasets/queries/${encodeURIComponent(job)}`,
+                      ),
+                      "DELETE",
+                      {},
+                    );
+                    state.retry();
+                  }}
+                >
+                  Cancel query
+                </Button>
+              </div>
+            ) : data?.error ? (
+              <p role="alert">{data.error}</p>
+            ) : data?.rows ? (
+              <div className="mt-2 max-h-64 overflow-auto">
+                <table className="w-full text-right tabular-nums">
+                  <caption className="py-1 text-left text-xs text-muted-foreground">
+                    {data.source_rows.toLocaleString()} source rows · Crab
+                    Server
+                  </caption>
+                  <thead>
+                    <tr>
+                      {names.map((name) => (
+                        <th className="p-1" key={name}>
+                          {name}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.rows.map((row, i) => (
+                      <tr key={i} className="border-t">
+                        {names.map((name) => (
+                          <td className="p-1" key={name}>
+                            {row[name]?.toLocaleString() ?? "null"}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <p role="alert">The index changed. Refresh the split.</p>
+            )
+          }
+        </Result>
+      )}
+    </details>
+  );
+}

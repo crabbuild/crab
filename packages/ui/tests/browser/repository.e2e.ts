@@ -4933,9 +4933,7 @@ test("format-aware previews explore data, office files, media, and databases loc
   await expect(page.getByText(/00000000\s+08 03 12 00 ff 00/)).toBeVisible();
 });
 
-test("audio previews play and pause using the shared media controls", async ({
-  page,
-}) => {
+function sampleWav() {
   const rate = 8000;
   const audio = Buffer.alloc(44 + 4 * rate, 128);
   audio.write("RIFF", 0);
@@ -4950,7 +4948,15 @@ test("audio previews play and pause using the shared media controls", async ({
   audio.writeUInt16LE(8, 34);
   audio.write("data", 36);
   audio.writeUInt32LE(audio.length - 44, 40);
-  await routePreviewFiles(page, { "sample.wav": { text: null, bytes: audio } });
+  return audio;
+}
+
+test("audio previews play and pause using the shared media controls", async ({
+  page,
+}) => {
+  await routePreviewFiles(page, {
+    "sample.wav": { text: null, bytes: sampleWav() },
+  });
 
   await page.goto("/team/project/blob/main/sample.wav");
   const player = page.getByRole("region", {
@@ -8501,4 +8507,425 @@ test("Data Studio seeks by row and runs revision-pinned server counts on a colum
   await page.getByText("Server SQL · Whole-split counts").click();
   await page.getByRole("button", { name: "Run on server" }).click();
   await expect(page.getByRole("cell", { name: "432,101,963" })).toBeVisible();
+});
+
+test("Data Studio shares a filtered view, a source row and a pinned Hub example", async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const address = { commit: oid, config: "english", split: "test" };
+  await page.route("**/api/repos/team/project/file-preview?*", (route) =>
+    route.fulfill({
+      json: {
+        commit: oid,
+        mode: "100644",
+        preview: {
+          state: "inline",
+          text: "---\nconfigs: []\n---\n# Review scores\n\nHoldout examples.",
+        },
+      },
+    }),
+  );
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const url = new URL(route.request().url());
+    expect(url.searchParams.get("rev")).toBe(oid);
+    const action = url.pathname.split("/").at(-1);
+    if (action === "splits")
+      return route.fulfill({
+        json: {
+          commit: oid,
+          definition: "readme",
+          card: "README.md",
+          splits: [
+            {
+              config: "english",
+              split: "test",
+              viewer: true,
+              files: ["data/test.parquet"],
+            },
+          ],
+        },
+      });
+    if (action === "index")
+      return route.fulfill({
+        json: { ...address, state: "ready", rows: 3, converted_parquet: false },
+      });
+    if (action === "profile")
+      return route.fulfill({
+        json: {
+          ...address,
+          state: "ready",
+          rows: 3,
+          columns: [
+            {
+              name: "score",
+              types: { number: 3 },
+              nulls: 0,
+              absent: 0,
+              categories: [],
+              numeric: {
+                min: "1",
+                max: "4",
+                bins: [
+                  { lower: 1, upper: 3, count: 2 },
+                  { lower: 3, upper: 4, count: 1 },
+                ],
+              },
+            },
+          ],
+        },
+      });
+    const filtered = action === "filter";
+    if (filtered)
+      expect(JSON.parse(url.searchParams.get("conditions") ?? "null")).toEqual([
+        { column: "score", op: "ge", value: 1 },
+        { column: "score", op: "lt", value: 3 },
+      ]);
+    const offset = Number(url.searchParams.get("offset"));
+    return route.fulfill({
+      json: {
+        ...address,
+        next_offset: null,
+        rows: [1, 2, 4]
+          .map((score, row_idx) => ({ row_idx, row: { score } }))
+          .slice(offset, filtered ? 2 : 3),
+      },
+    });
+  });
+  await page.goto(`/team/project/datasets/${oid}?scenario=huggingface`);
+  const studio = page.getByRole("region", { name: "Data Studio" });
+  await studio.getByRole("link", { name: "Dataset card" }).click();
+  await expect(
+    studio.getByRole("heading", { name: "Review scores" }),
+  ).toBeVisible();
+  await expect(studio).not.toContainText("configs:");
+  await studio.getByRole("link", { name: "Rows", exact: true }).click();
+  await studio.getByRole("button", { name: "Use with…" }).click();
+  await page.getByRole("menuitem", { name: "Hugging Face Datasets" }).click();
+  await page.getByRole("button", { name: "Copy Python" }).click();
+  const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
+  const code = await clipboard();
+  expect(code).toContain('name="english"');
+  expect(code).toContain(`revision="${oid}", split="test"`);
+  expect(code).toContain("streaming=True");
+  await page.keyboard.press("Escape");
+  await studio.getByRole("button", { name: /Filter 1 ≤ score/ }).click();
+  await expect(
+    studio.getByRole("cell", { name: "4", exact: true }),
+  ).toHaveCount(0);
+  await studio.getByRole("button", { name: "Sort score ascending" }).click();
+  await studio.getByRole("button", { name: "Copy view" }).click();
+  const href = await clipboard();
+  expect(new URL(href).searchParams.get("sort")).toBe("score");
+  await page.goto(href);
+  await expect(
+    studio.getByText("Sorted by score", { exact: false }),
+  ).toBeVisible();
+  await studio.getByRole("button", { name: "Views", exact: true }).click();
+  await page.getByLabel("View name").fill("Holdout");
+  await page.getByRole("button", { name: "Save view" }).click();
+  await expect(page.getByRole("link", { name: "Holdout" })).toHaveAttribute(
+    "href",
+    new URL(href).pathname + new URL(href).search,
+  );
+  await page.keyboard.press("Escape");
+  await studio
+    .getByRole("button", { name: "Inspect row 1", exact: true })
+    .click();
+  await studio.getByRole("button", { name: "Next row" }).click();
+  await studio.getByRole("button", { name: "Copy row link" }).click();
+  const row = await clipboard();
+  expect(new URL(row).searchParams.get("row")).toBe("2");
+  await page.goto(row);
+  await expect(studio.getByRole("dialog", { name: "Row 2" })).toBeVisible();
+});
+
+test("Data Studio opens a shared large-split sort as a draft until explicitly run", async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  let scans = 0;
+  const address = { commit: oid, config: "default", split: "train" };
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const url = new URL(route.request().url());
+    expect(url.searchParams.get("rev")).toBe(oid);
+    const action = url.pathname.split("/").at(-1);
+    if (action === "splits")
+      return route.fulfill({
+        json: {
+          commit: oid,
+          definition: "manifest",
+          card: null,
+          splits: [
+            {
+              config: "default",
+              split: "train",
+              viewer: true,
+              sharded: true,
+              files: [],
+            },
+          ],
+        },
+      });
+    if (action === "sql") {
+      scans++;
+      expect(url.searchParams.get("query")).toBe(
+        'SELECT * FROM data ORDER BY "score" DESC LIMIT 100',
+      );
+      return route.fulfill({
+        json: { ...address, rows: [{ score: 12 }], source_rows: 5000 },
+      });
+    }
+    if (action === "index")
+      return route.fulfill({
+        json: {
+          ...address,
+          state: "ready",
+          rows: 5000,
+          sharded: true,
+          columns: [{ id: 1, name: "score", type: "int64" }],
+        },
+      });
+    if (action === "profile")
+      return route.fulfill({
+        json: { ...address, state: "ready", rows: 5000, columns: [] },
+      });
+    return route.fulfill({
+      json: {
+        ...address,
+        next_offset: null,
+        rows: [{ row_idx: 0, row: { score: "3" } }],
+      },
+    });
+  });
+  await page.goto(`/team/project/datasets/${oid}`);
+  await page
+    .getByRole("link", { name: "Sort score descending in SQL" })
+    .click();
+  const panel = page.getByRole("region", { name: "SQL workbench" });
+  await expect(panel.getByRole("textbox", { name: "Server SQL" })).toHaveValue(
+    'SELECT * FROM data ORDER BY "score" DESC LIMIT 100',
+  );
+  await panel.getByRole("button", { name: "Copy view" }).click();
+  const link = await page.evaluate(() => navigator.clipboard.readText());
+  expect(new URL(link).searchParams.get("engine")).toBe("server");
+  await page.goto(link);
+  await expect(panel.getByText(/Review the shared SQL draft/)).toBeVisible();
+  expect(scans).toBe(0);
+  await panel.getByRole("button", { name: "Run on server" }).click();
+  await expect(
+    panel.getByRole("cell", { name: "12", exact: true }),
+  ).toBeVisible();
+  expect(scans).toBe(1);
+});
+
+test("Data Studio compares commits, previews pinned media and proposes a JSONL cell change", async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const row = {
+    label: "good",
+    photo: "img.png",
+    messages: [{ role: "assistant", content: "Hello" }],
+    trace: [{ name: "lookup", status: "ok" }],
+  };
+  const text = JSON.stringify(row) + "\r\n";
+  const split = { config: "default", split: "train" };
+  await page.route("**/api/repos/team/project/refs*", (route) =>
+    route.fulfill({
+      json: {
+        head: { name: "refs/heads/main", oid },
+        refs: [
+          { name: "refs/heads/main", oid },
+          { name: "refs/heads/previous", oid: pathParent },
+        ],
+        generation: 1,
+      },
+    }),
+  );
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const url = new URL(route.request().url());
+    const commit = url.searchParams.get("rev");
+    const address = { commit, ...split };
+    switch (url.pathname.split("/").at(-1)) {
+      case "splits":
+        return route.fulfill({
+          json: {
+            commit,
+            definition: "layout",
+            splits: [{ ...split, viewer: true, files: ["train.jsonl"] }],
+          },
+        });
+      case "profile":
+        return route.fulfill({
+          json: {
+            ...address,
+            state: "ready",
+            rows: 1,
+            columns: [
+              {
+                name: "label",
+                types: commit === oid ? { text: 1 } : { number: 1 },
+                absent: 0,
+                nulls: 0,
+                categories: commit === oid ? [{ value: "good", count: 1 }] : [],
+                numeric: null,
+              },
+            ],
+          },
+        });
+      case "index":
+        return route.fulfill({ json: { ...address, state: "ready", rows: 1 } });
+      default:
+        return route.fulfill({
+          json: { ...address, next_offset: null, rows: [{ row_idx: 0, row }] },
+        });
+    }
+  });
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  await page.route("**/api/repos/team/project/file-preview?*", (route) =>
+    route.fulfill({
+      json: {
+        oid: pathOid,
+        commit: oid,
+        mode: "100644",
+        size: png.length,
+        classification: "OrdinaryGit",
+        preview: { state: "inline", text },
+      },
+    }),
+  );
+  await page.route("**/api/repos/team/project/blob?*", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    expect(params.get("rev")).toBe(oid);
+    expect(params.get("path_hex")).toBe(pathHex("img.png"));
+    return route.fulfill({
+      contentType: "application/octet-stream",
+      body: png,
+    });
+  });
+  await page.route("**/api/repos/team/project/contents*", (route) => {
+    expect(route.request().method()).toBe("PATCH");
+    expect(route.request().postDataJSON()).toMatchObject({
+      expected_head: oid,
+      expected_blob: pathOid,
+      path_hex: pathHex("train.jsonl"),
+      new_branch: "data/fix",
+      content: text.replace("good", "better"),
+    });
+    return route.fulfill({
+      status: 409,
+      json: { error: { message: "Branch already exists" } },
+    });
+  });
+  await page.goto("/team/project/datasets/main");
+  await page.getByText("Lineage, quality and releases").click();
+  await page.getByLabel("Compare with revision").selectOption(pathParent);
+  await expect(page.getByText("Type changed")).toBeVisible();
+  await page.getByRole("button", { name: "Copy training reference" }).click();
+  expect(
+    JSON.parse(await page.evaluate(() => navigator.clipboard.readText())),
+  ).toMatchObject({ commit: oid, ...split, files: ["train.jsonl"] });
+  await page
+    .getByRole("button", { name: "Inspect row 1", exact: true })
+    .click();
+  await expect(page.getByLabel("messages timeline")).toContainText("Hello");
+  await expect(page.getByLabel("trace timeline")).toContainText("lookup");
+  await page.getByText("Preview image").click();
+  await expect(page.getByRole("img", { name: "img.png" })).toBeVisible();
+  await page.getByText("Edit a cell on a new branch").click();
+  await page.getByLabel("JSON value").fill('"better"');
+  await page.getByLabel("New branch", { exact: true }).fill("data/fix");
+  await page.getByRole("button", { name: "Commit and review" }).click();
+  await expect(
+    page.getByText("Branch already exists", { exact: false }).first(),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Draft dataset release tag" }).click();
+  await expect(
+    page.getByRole("heading", { name: "New release" }),
+  ).toBeVisible();
+  await expect(
+    page.locator('input[value="Dataset default / train"]'),
+  ).toBeVisible();
+});
+
+test("Data Studio plays repository audio and video after switching splits on mobile", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const webm = await readFile("../desktop/tests/fixtures/media/seek.webm");
+  await routePreviewFiles(page, {
+    "clip.webm": { text: null, bytes: webm, storage: "LfsPointer" },
+    "sample.wav": { text: null, bytes: sampleWav(), storage: "CrabPointer" },
+  });
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const url = new URL(route.request().url());
+    const config = "default";
+    const split = url.searchParams.get("split");
+    if (url.pathname.endsWith("splits"))
+      return route.fulfill({
+        json: {
+          commit: oid,
+          definition: "layout",
+          splits: ["train", "test"].map((split) => ({
+            config,
+            split,
+            files: [split + ".jsonl"],
+            viewer: true,
+          })),
+        },
+      });
+    const address = { commit: oid, split, config };
+    if (url.pathname.endsWith("index"))
+      return route.fulfill({ json: { ...address, state: "ready", rows: 1 } });
+    if (url.pathname.endsWith("profile"))
+      return route.fulfill({
+        json: { ...address, state: "ready", rows: 1, columns: [] },
+      });
+    const row = {
+      split,
+      video: { path: "clip.webm" },
+      audio: "sample.wav",
+      remote: "https://example.org/private.wav",
+    };
+    return route.fulfill({
+      json: { ...address, next_offset: null, rows: [{ row_idx: 0, row }] },
+    });
+  });
+  await page.goto("/team/project/datasets/main");
+  const studio = page.getByRole("region", { name: "Data Studio" });
+  await expect(
+    studio.getByRole("cell", { name: "train", exact: true }),
+  ).toBeVisible();
+  await studio.getByRole("combobox", { name: "Split", exact: true }).click();
+  await page.getByRole("option", { name: "test", exact: true }).click();
+  await expect(
+    studio.getByRole("cell", { name: "test", exact: true }),
+  ).toBeVisible();
+  await expect(studio.getByText("Lineage, quality and releases")).toHaveCount(
+    1,
+  );
+  await studio
+    .getByRole("button", { name: "Inspect row 1", exact: true })
+    .click();
+  for (const [kind, name] of [
+    ["audio", "Audio preview of sample.wav"],
+    ["video", "Video preview of clip.webm"],
+  ]) {
+    await studio.getByText("Preview " + kind, { exact: true }).click();
+    const player = studio.getByRole("region", { name });
+    await player.getByRole("button", { name: "Play", exact: true }).click();
+    await expect
+      .poll(() =>
+        player.locator(kind).evaluate((el: HTMLMediaElement) => el.currentTime),
+      )
+      .toBeGreaterThan(0);
+    await player.getByRole("button", { name: "Pause", exact: true }).click();
+  }
 });

@@ -109,6 +109,7 @@ impl Host {
             s3_gateway: None,
             s3: None,
             huggingface: None,
+            dataset_workers: None,
             billing: None,
         };
         let transport = crate::peer::PeerTransport::start(&tls).await.unwrap();

@@ -89,6 +89,9 @@ struct VerifiedShard {
 
 #[derive(Serialize)]
 pub(super) struct Column {
+    #[serde(rename = "type")]
+    kind: inventory::Logical,
+    indexed: bool,
     id: u32,
     name: String,
 }
@@ -104,6 +107,9 @@ pub(super) async fn columns(
         .fields
         .into_iter()
         .map(|field| Column {
+            kind: field.kind,
+            indexed: Some(field.id) == root.schema.equality
+                || root.schema.profile.contains(&field.id),
             id: field.id,
             name: field.name,
         })
@@ -276,7 +282,7 @@ pub(super) async fn build(
     let (schema, input_pages) = declaration.resolve(data).await?;
     let paths = inventory::shard_paths(data, &schema, &input_pages).await?;
     let mut progress = Progress::new(paths.len() as u32).map_err(app::Error::Cell)?;
-    let mut stats = schema.equality.map(|_| Stats::default());
+    let mut stats = (schema.equality.is_some() || !schema.profile.is_empty()).then(Stats::default);
     let mut pages = restore_pages(cache, repo, lease, &paths, &mut progress, &mut stats).await?;
     let schema_hash = shard_identity(&schema)?;
     let reader = Reader::new(server, &internal, repo, data, cancel, &projection, None);
@@ -298,7 +304,8 @@ pub(super) async fn build(
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled.into());
             }
-            bytes += serde_json::to_vec(path).map_err(Error::from)?.len() + 10 * 1024;
+            bytes += serde_json::to_vec(path).map_err(Error::from)?.len()
+                + (1 + schema.profile.len()) * 10 * 1024;
             if bytes > PAGE_BYTES as usize {
                 break;
             }
@@ -534,18 +541,35 @@ async fn prepare(
     let mut groups = Vec::with_capacity(footer.groups().len());
     let mut end = 0u64;
     let mut stats = Stats::default();
+    let selected: Vec<_> = schema
+        .fields
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, f)| {
+            (Some(idx) == equality || schema.profile.contains(&f.id)).then_some(idx)
+        })
+        .collect();
+    let names: Vec<_> = selected
+        .iter()
+        .map(|&idx| {
+            let f = &schema.fields[idx];
+            (f.source[0].clone(), f.name.clone())
+        })
+        .collect();
     for (index, group) in footer.groups().iter().enumerate() {
-        let bounds = if let Some(field) = equality {
+        let bounds = if !selected.is_empty() {
             let mut bytes_left = MAX_INDEX_COLUMN_BYTES;
             let loaded = footer
-                .read(reader, source, index, &[field], &mut bytes_left)
+                .read(reader, source, index, &selected, &mut bytes_left)
                 .await?;
             let cancel_decode = cancel.clone();
-            let name = schema.fields[field].name.clone();
-            let (range, summary) =
-                tokio::task::spawn_blocking(move || loaded.summarize(name, &cancel_decode))
-                    .await
-                    .map_err(Error::from)??;
+            let name = equality.map(|field| schema.fields[field].name.clone());
+            let names = names.clone();
+            let (range, summary) = tokio::task::spawn_blocking(move || {
+                loaded.summarize(&names, name.as_deref(), &cancel_decode)
+            })
+            .await
+            .map_err(Error::from)??;
             stats.merge(summary)?;
             range
         } else {
@@ -558,7 +582,7 @@ async fn prepare(
     }
     let footer = store::publish(cache, reader.repo, bytes, parquet::MAX_FOOTER).await?;
     let verified = VerifiedShard {
-        stats: equality.map(|_| stats),
+        stats: (!selected.is_empty()).then_some(stats),
         identity: *identity.as_bytes(),
         size: source.size,
         footer,

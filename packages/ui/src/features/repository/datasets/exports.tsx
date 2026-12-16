@@ -1,0 +1,243 @@
+import { useState } from "react";
+import { useMutation } from "@/components/discussion/mutations";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { endpoint, useRequest } from "@/lib/api";
+import { formatBytes, short } from "@/lib/format";
+import { useRequestLifetime } from "@/lib/request-lifetime";
+import type { StudioView } from "./views";
+
+type Job = {
+  id: string;
+  source: { commit: string; config: string; split: string };
+  state: string;
+  offset: number;
+  count: number;
+  bytes: number | null;
+  blake3: string | null;
+  created: number;
+  expires: number;
+  releases: number;
+  last_release: number | null;
+  revoked: number | null;
+  attempts: number;
+};
+
+export function Exports({
+  view,
+  rows,
+  csrf,
+}: {
+  view: StudioView;
+  rows: number;
+  csrf: string;
+}) {
+  const { repo, rev, config, split } = view;
+  const [open, setOpen] = useState(false);
+  const [first, setFirst] = useState(1);
+  const [count, setCount] = useState(Math.min(rows, 1000));
+  const [downloading, setDownloading] = useState(false);
+  const [error, setError] = useState("");
+  const capture = useRequestLifetime({ scope: repo.id, route: true });
+  const mutation = useMutation(csrf, repo);
+  const url = endpoint(repo, "datasets/exports");
+  const history = useRequest<{ items: Job[] }>(
+    open ? url : null,
+    repo.id,
+    undefined,
+    {
+      interval: ({ items }) =>
+        items.some(({ state }) => ["queued", "running"].includes(state))
+          ? 5000
+          : null,
+    },
+  );
+  const [requestId, setRequestId] = useState(() => crypto.randomUUID());
+  async function download(id: string) {
+    const lifetime = capture();
+    setDownloading(true);
+    setError("");
+    try {
+      const response = await lifetime.fetch(
+        endpoint(repo, "datasets/exports/" + id),
+        {
+          method: "POST",
+          headers: {
+            "X-CSRF-Token": csrf,
+            "X-Crab-Repository-Id": repo.id,
+            "Content-Type": "application/json",
+          },
+          body: "{}",
+          signal: AbortSignal.timeout(35000),
+        },
+      );
+      if (
+        !response.ok ||
+        !response.headers
+          .get("content-type")
+          ?.startsWith("application/x-ndjson")
+      )
+        throw new Error();
+      const blob = await lifetime.read(() => response.blob());
+      lifetime.check();
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = "dataset-" + id + ".jsonl";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+    } catch {
+      if (lifetime.current())
+        setError(
+          "Download unavailable. Check export expiry and repository access.",
+        );
+    } finally {
+      if (lifetime.current()) {
+        setDownloading(false);
+        history.retry();
+      }
+    }
+  }
+  return (
+    <details
+      className="border-b px-3 py-2 text-sm"
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      <summary className="cursor-pointer font-medium">
+        Export source rows · JSONL
+      </summary>
+      <p className="my-2 text-xs text-muted-foreground">
+        In source order, ignoring filters and sorting. Up to 10,000 rows and 16
+        MiB. Only you can download with current admin access for 24 hours.
+      </p>
+      <form
+        className="flex flex-wrap items-end gap-2"
+        onChange={() => setRequestId(crypto.randomUUID())}
+        onSubmit={async (event) => {
+          event.preventDefault();
+          const result = await mutation.run<{ id: string }>(url, "POST", {
+            rev,
+            config,
+            split,
+            offset: first - 1,
+            count,
+            request_id: requestId,
+          });
+          if (result) {
+            setRequestId(crypto.randomUUID());
+            history.retry();
+          }
+        }}
+      >
+        <label>
+          First row
+          <Input
+            type="number"
+            required
+            min={1}
+            max={rows}
+            value={first || ""}
+            onChange={(e) => setFirst(e.target.valueAsNumber)}
+          />
+        </label>
+        <label>
+          Row count
+          <Input
+            type="number"
+            required
+            min={1}
+            max={Math.min(10000, rows - first + 1)}
+            value={count || ""}
+            onChange={(e) => setCount(e.target.valueAsNumber)}
+          />
+        </label>
+        <Button type="submit" size="sm" disabled={!rows || mutation.pending}>
+          Queue export
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          onClick={() => history.retry()}
+        >
+          Refresh history
+        </Button>
+      </form>
+      {(error || mutation.error || history.error) && (
+        <p role="alert">
+          {error || mutation.error || "Could not read export history."}
+        </p>
+      )}
+      <h3 className="mt-3 font-medium">
+        Your recent exports in this repository
+      </h3>
+      <ul className="divide-y" aria-live="polite">
+        {history.data?.items.map((job) => (
+          <li key={job.id} className="flex flex-wrap items-center gap-2 py-2">
+            <div className="min-w-0 flex-1 basis-56 break-words">
+              <strong>
+                {job.source.config} / {job.source.split}
+              </strong>{" "}
+              ·{" "}
+              <code title={job.source.commit}>{short(job.source.commit)}</code>{" "}
+              · rows {job.offset + 1}–{job.offset + job.count} · {job.state}
+              {job.bytes !== null && " · " + formatBytes(job.bytes)}
+              <div className="text-xs text-muted-foreground">
+                Created {new Date(job.created).toLocaleString()} ·{" "}
+                {job.revoked
+                  ? "Revoked " + new Date(job.revoked).toLocaleString()
+                  : "Expiry " + new Date(job.expires).toLocaleString()}{" "}
+                · {job.attempts} {job.attempts === 1 ? "attempt" : "attempts"} ·{" "}
+                {job.releases} download{" "}
+                {job.releases === 1 ? "authorization" : "authorizations"}
+                {job.last_release
+                  ? " · Last " + new Date(job.last_release).toLocaleString()
+                  : ""}
+              </div>
+              {job.blake3 && (
+                <code className="block break-all text-xs">
+                  BLAKE3 {job.blake3}
+                </code>
+              )}
+              {(job.state === "failed" ||
+                (job.state === "removed" &&
+                  !job.revoked &&
+                  !job.bytes &&
+                  job.attempts > 0)) && (
+                <p>
+                  Export failed. Check source availability and try a smaller
+                  range.
+                </p>
+              )}
+            </div>
+            {job.state === "ready" && (
+              <Button
+                size="sm"
+                disabled={downloading}
+                onClick={() => download(job.id)}
+              >
+                Download JSONL
+              </Button>
+            )}
+            {["ready", "queued", "running"].includes(job.state) && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={mutation.pending}
+                onClick={async () => {
+                  await mutation.run(
+                    endpoint(repo, "datasets/exports/" + job.id),
+                    "DELETE",
+                    {},
+                  );
+                  history.retry();
+                }}
+              >
+                Revoke
+              </Button>
+            )}
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}

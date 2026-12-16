@@ -109,6 +109,14 @@ export function IndexPreparing({
                       ? "Prepare this split to browse its indexed data."
                       : "A repository writer can prepare this split.")}
         </p>
+        {current?.state === "failed" && (
+          <p className="text-sm">
+            Check the column types and shard paths at this commit. For large
+            Parquet files use a version-2 inventory with scalar columns. Commit
+            corrections on a branch, or retry here after a temporary storage
+            error.
+          </p>
+        )}
         {progress && (
           <p className="text-sm tabular-nums text-muted-foreground">
             {progress.completed_shards.toLocaleString()} of{" "}

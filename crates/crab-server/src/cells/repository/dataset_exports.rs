@@ -1,0 +1,269 @@
+//! Bounded per-repository export ledger. Data stays outside the Cell.
+//! Revocation takes effect before the worker removes the object.
+use super::{
+    CLASS, Mutation, MutationResult, Read, Transaction,
+    dataset_jobs::{Artifact, Scope, Target, Work},
+};
+use crate::{
+    auth::Identity,
+    cells::{Error, Result},
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+const KEY: &str = "dataset-exports/v1";
+const RETENTION_MS: i64 = 86_400_000;
+const LEASE_MS: i64 = 180_000;
+pub(crate) const MAX_BYTES: u64 = 16 << 20;
+pub(crate) const MAX_ROWS: usize = 10_000;
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct Plan {
+    pub target: Target,
+    pub actor: Identity,
+    pub local: bool,
+    pub offset: u64,
+    pub count: usize,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum State {
+    Queued,
+    Running,
+    Ready,
+    Failed,
+    Revoked,
+    Expired,
+    Removed,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Job {
+    pub id: Uuid,
+    pub object: Uuid,
+    pub plan: Plan,
+    pub created: i64,
+    pub expires: i64,
+    pub state: State,
+    pub artifact: Option<Artifact>,
+    pub attempts: u8,
+    pub releases: u32,
+    pub last_release: Option<i64>,
+    pub revoked: Option<i64>,
+    lease: Option<(Uuid, i64)>,
+}
+
+impl Job {
+    fn due(&self, now: i64) -> bool {
+        self.state != State::Removed
+            && self.lease.is_none_or(|(_, until)| until <= now)
+            && (self.expires <= now || !matches!(self.state, State::Ready))
+    }
+
+    fn owned(&self, actor: &Identity) -> bool {
+        actor.subject == self.plan.actor.subject && actor.issuer == self.plan.actor.issuer
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Action {
+    Submit(Plan, Uuid),
+    Claim(Uuid),
+    Finish(Uuid, Option<Artifact>),
+    Remove(Uuid),
+    Release(Identity),
+    Revoke(Identity),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Outcome {
+    Accepted,
+    Conflict,
+    Unavailable,
+    Task(Box<Job>),
+    Busy,
+}
+
+pub(super) fn pending(cx: &Transaction<'_>, scope: Scope) -> Result<Option<Work>> {
+    let jobs = cx.document::<Vec<Job>>(KEY)?.unwrap_or_default();
+    Ok(jobs
+        .into_iter()
+        .find(|j| {
+            j.due(cx.now_ms())
+                || (j.plan.target.scope != scope
+                    && j.state != State::Removed
+                    && j.lease.is_none_or(|(_, end)| end <= cx.now_ms()))
+        })
+        .map(|j| Work {
+            target: Target {
+                scope,
+                split: j.plan.target.split,
+            },
+            query: None,
+            offer: None,
+            export: Some(j.id),
+        }))
+}
+
+pub(crate) struct Inspect;
+
+impl Read for Inspect {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 512;
+    type Input = (Scope, Identity);
+    type Output = Vec<Job>;
+
+    fn execute(cx: &mut Transaction<'_>, (scope, actor): Self::Input) -> Result<Self::Output> {
+        scope.validate(cx)?;
+        let mut jobs = cx.document::<Vec<Job>>(KEY)?.unwrap_or_default();
+        jobs.retain(|j| j.plan.target.scope == scope && j.owned(&actor));
+        for j in &mut jobs {
+            if j.expires <= cx.now_ms() && !matches!(j.state, State::Removed | State::Revoked) {
+                j.state = State::Expired;
+            }
+        }
+        Ok(jobs)
+    }
+}
+
+pub(crate) struct Change;
+
+impl Mutation for Change {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 512;
+    type Input = (Scope, Uuid, Action);
+    type Output = Outcome;
+
+    fn execute(
+        cx: &mut Transaction<'_>,
+        (scope, id, action): Self::Input,
+    ) -> Result<MutationResult<Outcome>> {
+        scope.validate(cx)?;
+        let now = cx.now_ms();
+        let mut jobs = cx.document::<Vec<Job>>(KEY)?.unwrap_or_default();
+        let reject = |o| Ok(MutationResult::Rejected(o));
+        let outcome = if let Action::Submit(plan, object) = action {
+            plan.target.key()?;
+            if plan.target.scope != scope
+                || !(1..=MAX_ROWS).contains(&plan.count)
+                || serde_json::to_vec(&plan)?.len() > 4096
+            {
+                return Err(Error::Invalid("Invalid dataset export"));
+            }
+            if let Some(old) = jobs.iter().find(|j| j.id == id) {
+                return reject(if old.plan == plan {
+                    Outcome::Accepted
+                } else {
+                    Outcome::Conflict
+                });
+            }
+            if jobs.iter().filter(|j| j.state != State::Removed).count() >= 4
+                || jobs
+                    .iter()
+                    .any(|j| matches!(j.state, State::Queued | State::Running))
+            {
+                return reject(Outcome::Busy);
+            }
+            if jobs.len() >= 16 {
+                let Some(pos) = jobs.iter().position(|j| j.state == State::Removed) else {
+                    return reject(Outcome::Busy);
+                };
+                jobs.remove(pos);
+            }
+            jobs.push(Job {
+                id,
+                object,
+                plan,
+                created: now,
+                expires: now + RETENTION_MS,
+                state: State::Queued,
+                artifact: None,
+                attempts: 0,
+                releases: 0,
+                last_release: None,
+                revoked: None,
+                lease: None,
+            });
+            Outcome::Accepted
+        } else {
+            let Some(job) = jobs.iter_mut().find(|j| j.id == id) else {
+                return reject(Outcome::Unavailable);
+            };
+            let current = job.plan.target.scope == scope;
+            let leased = |lease| {
+                job.lease
+                    .is_some_and(|(key, until)| key == lease && now < until)
+            };
+            match action {
+                Action::Claim(lease)
+                    if job.due(now)
+                        || (!current
+                            && job.state != State::Removed
+                            && job.lease.is_none_or(|(_, end)| end <= now)) =>
+                {
+                    if !current || job.expires <= now {
+                        job.state = State::Expired;
+                    }
+                    if matches!(job.state, State::Queued | State::Running) {
+                        if job.attempts >= 3 {
+                            job.state = State::Failed;
+                        } else {
+                            job.attempts += 1;
+                            job.state = State::Running;
+                        }
+                    }
+                    job.lease = Some((lease, now + LEASE_MS));
+                    Outcome::Task(Box::new(job.clone()))
+                }
+                Action::Finish(lease, artifact)
+                    if current
+                        && leased(lease)
+                        && job.state == State::Running
+                        && now < job.expires =>
+                {
+                    job.lease = None;
+                    job.state = if artifact.is_some() {
+                        State::Ready
+                    } else {
+                        State::Failed
+                    };
+                    job.artifact = artifact;
+                    Outcome::Accepted
+                }
+                Action::Remove(lease)
+                    if leased(lease)
+                        && matches!(job.state, State::Expired | State::Failed | State::Revoked) =>
+                {
+                    job.lease = None;
+                    job.state = State::Removed;
+                    Outcome::Accepted
+                }
+                Action::Release(actor)
+                    if current
+                        && job.owned(&actor)
+                        && job.state == State::Ready
+                        && now < job.expires =>
+                {
+                    job.releases = job.releases.saturating_add(1);
+                    job.last_release = Some(now);
+                    Outcome::Accepted
+                }
+                Action::Revoke(actor)
+                    if current && job.owned(&actor) && job.state != State::Removed =>
+                {
+                    job.revoked = Some(now);
+                    job.state = State::Revoked;
+                    Outcome::Accepted
+                }
+                _ => return reject(Outcome::Unavailable),
+            }
+        };
+        cx.put_document(KEY, &jobs)?;
+        Ok(MutationResult::Success(outcome))
+    }
+}
+
+#[cfg(test)]
+#[path = "dataset_exports_tests.rs"]
+mod tests;

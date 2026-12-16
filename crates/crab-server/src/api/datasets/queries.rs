@@ -29,13 +29,20 @@ struct Submission {
     query: String,
 }
 
-async fn actor(
+pub(super) async fn actor(
     server: &Server,
     repo: &Repository,
     principal: &Principal,
 ) -> Result<Identity, Problem> {
     let current = app::membership(server, principal, repo).await?;
-    if !current.principal.can_admin(repo.id) {
+    // The persisted worker credential is capped at Write. Recheck its
+    // durable admin role without accepting write-scoped HTTP tokens.
+    let allowed = if principal.is_persisted_actor() {
+        current.principal.write_role(repo.id) == Some(crate::RepositoryAccess::Admin)
+    } else {
+        current.principal.can_admin(repo.id)
+    };
+    if !allowed {
         return Err(app::Error::Forbidden.into());
     }
     Ok(app::actor(&current.principal)?)
@@ -150,23 +157,15 @@ async fn cancel(
 }
 
 pub(super) async fn run(server: &Server, repo: &Repository, id: Uuid) -> Result<bool, Problem> {
-    let Ok(_request) = server.dataset_requests.try_acquire() else {
-        return Ok(false);
-    };
-    // Capacity contention must not burn an attempt or strand a lease.
-    let timing = crate::api::dataset_timing::ReadTiming::default();
-    let admission = rows::PageAdmission::new(&timing);
-    admission.acquire(server).await?;
-    let Ok(_slot) = server.iceberg.queries.try_acquire() else {
-        return Ok(false);
-    };
+    // The dispatcher already owns a dataset compute slot. Never borrow a
+    // foreground page or interactive Iceberg query permit for a partition.
     let lease = Uuid::now_v7();
     let Outcome::Claimed(task) = change(server, repo, id, Action::Claim { lease }).await? else {
         return Ok(false);
     };
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
-    let execute = execute(server, repo, &task, &cancel, &admission);
+    let execute = execute(server, repo, &task, &cancel);
     let action = match tokio::time::timeout(Duration::from_secs(150), execute).await {
         Ok(Ok((next, values))) => Action::Complete {
             lease,
@@ -190,7 +189,6 @@ async fn execute(
     repo: &Repository,
     task: &Task,
     cancel: &CancellationToken,
-    admission: &rows::PageAdmission<'_>,
 ) -> Result<(Option<Position>, Vec<Option<String>>), Problem> {
     // Re-resolve account suspension and current repository grants on each
     // replica. A local job cannot cross into an authenticated deployment.
@@ -218,7 +216,7 @@ async fn execute(
             &data,
             cancel,
             &server.dataset_indexes.projections,
-            Some(admission),
+            None,
         );
         sharded::sql::partition(&reader, task).await
     }

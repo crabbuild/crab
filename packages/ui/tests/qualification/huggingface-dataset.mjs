@@ -1,0 +1,129 @@
+#!/usr/bin/env node
+// The HTTP harness created this private repository through DatasetDict.push_to_hub.
+import assert from "node:assert/strict";
+import { chromium, expect } from "@playwright/test";
+
+const [base, revision] = process.argv.slice(2);
+const origin = new URL(base);
+assert.equal(origin.hostname, "127.0.0.1");
+const browser = await chromium.launch();
+try {
+  const page = await browser.newPage({ baseURL: origin.origin });
+  const cookie = process.env.CRAB_TEST_SESSION;
+  const separator = cookie.indexOf("=");
+  assert(separator > 0);
+  await page.context().addCookies([
+    {
+      name: cookie.slice(0, separator),
+      value: cookie.slice(separator + 1),
+      url: origin.origin,
+      httpOnly: true,
+      sameSite: "Lax",
+    },
+  ]);
+  await page.goto(`/alice/reviews/datasets/${revision}`);
+  const studio = page.getByRole("region", { name: "Data Studio" });
+  const select = studio.getByRole("combobox", { name: "Split", exact: true });
+  for (const split of ["train", "test"]) {
+    await select.click();
+    await page.getByRole("option", { name: split, exact: true }).click();
+    await expect(
+      studio.getByRole("cell", {
+        name: split === "train" ? "1" : "3",
+        exact: true,
+      }),
+    ).toBeVisible({ timeout: 45000 });
+  }
+  await studio
+    .getByRole("button", { name: "Inspect row 2", exact: true })
+    .click();
+  await expect(studio.getByLabel("Row JSON")).toContainText('"id": 4');
+  await studio.getByText("Lineage, quality and releases").click();
+  await expect(
+    studio.getByRole("table", { name: "Schema and distribution comparison" }),
+  ).toContainText("number");
+  await studio.getByText("Export source rows · JSONL").click();
+  await studio.getByRole("button", { name: "Queue export" }).click();
+  const download = page.waitForEvent("download", { timeout: 45000 });
+  await studio
+    .getByRole("button", { name: "Download JSONL" })
+    .click({ timeout: 40000 });
+  const { readFile } = await import("node:fs/promises");
+  assert.equal(
+    await readFile(await (await download).path(), "utf8"),
+    '{"id":3}\n{"id":4}\n',
+  );
+  await expect(studio.getByText(/1 download authorization/)).toBeVisible();
+  await studio.getByRole("button", { name: "Revoke", exact: true }).click();
+  await expect(
+    studio.getByRole("button", { name: "Download JSONL" }),
+  ).toHaveCount(0);
+  assert(new URL(page.url()).pathname.endsWith("/datasets/" + revision));
+
+  // Use a second private fixture for Git writes, keeping the streamed source
+  // unchanged. Check the original large integer directly in the committed bytes.
+  await page.goto("/alice/edits/datasets/main");
+  await studio
+    .getByRole("button", { name: "Inspect row 1", exact: true })
+    .click({ timeout: 45000 });
+  await studio.getByText("Edit a cell on a new branch").click();
+  await expect(studio.getByRole("dialog", { name: "Row 1" })).toContainText(
+    "JSON value",
+  );
+  await studio
+    .getByRole("combobox", { name: "Field", exact: true })
+    .selectOption("label");
+  await studio.getByLabel("JSON value").fill('"after"');
+  await studio.getByLabel("New branch", { exact: true }).fill("data/review");
+  const write = page.waitForResponse(
+    (r) =>
+      r.request().method() === "PATCH" &&
+      new URL(r.url()).pathname.endsWith("/edits/contents"),
+  );
+  await studio.getByRole("button", { name: "Commit and review" }).click();
+  const response = await write;
+  assert(response.ok(), "Cell commit returned " + response.status());
+  const edit = await response.json();
+  assert.equal(edit.branch, "refs/heads/data/review");
+  const path = Buffer.from("train.jsonl").toString("hex");
+  const blob = await page.request.get(
+    "/api/repos/alice/edits/blob?rev=" + edit.commit + "&path_hex=" + path,
+  );
+  assert.equal(await blob.text(), '{"label":"after","id":9007199254740993}\n');
+  await expect(page).toHaveURL(/\/compare\//);
+  await page
+    .getByRole("button", { name: "Create pull request", exact: true })
+    .click();
+  await expect(page).toHaveURL(/\/pull\/\d+/);
+  await page.getByText("Dataset changes", { exact: true }).click();
+  await expect(
+    page
+      .getByRole("link", { name: /Selected / })
+      .filter({ hasText: edit.commit.slice(0, 7) }),
+  ).toBeVisible();
+  await page.goto("/alice/edits/datasets/main");
+  await studio.getByText("Lineage, quality and releases").click();
+  await studio
+    .getByRole("button", { name: "Draft dataset release tag" })
+    .click();
+  await page.getByLabel("Tag name").fill("dataset-v1");
+  const publish = page.waitForResponse(
+    (r) =>
+      r.request().method() === "POST" &&
+      new URL(r.url()).pathname.endsWith("/edits/releases"),
+  );
+  await page
+    .getByRole("button", { name: "Publish release", exact: true })
+    .click();
+  const published = await publish;
+  assert(published.ok(), "Dataset release returned " + published.status());
+  const release = await published.json();
+  assert.equal(release.tag_name, "dataset-v1");
+  assert.equal(
+    release.target_oid,
+    response.request().postDataJSON().expected_head,
+  );
+  assert(release.body.includes(release.target_oid));
+} finally {
+  await browser.close();
+}

@@ -435,6 +435,7 @@ async fn start_test_node(
         s3_gateway: None,
         s3: None,
         huggingface: None,
+        dataset_workers: None,
         billing: None,
     };
     let bucket = Bucket::open_dev(&directory.join("objects.sqlite")).unwrap();
