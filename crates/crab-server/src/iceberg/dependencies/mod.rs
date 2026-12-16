@@ -686,7 +686,7 @@ fn insert(files: &mut Files, path: String, size: u64) -> Result<(), CatalogError
     Ok(())
 }
 
-fn key(
+pub(super) fn key(
     repository: Uuid,
     layout: &StoreLayout<Store>,
     root: &str,
@@ -748,7 +748,7 @@ fn invalid(location: &str, reason: &str) -> CatalogError {
     CatalogError::BadRequest(format!("{reason}: {location}"))
 }
 
-fn load_error(location: &str, error: StorageError) -> CatalogError {
+pub(super) fn load_error(location: &str, error: StorageError) -> CatalogError {
     match error {
         StorageError::NotFound { .. } => {
             invalid(location, "Iceberg file is missing, upload it first")
