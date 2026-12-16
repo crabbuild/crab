@@ -885,3 +885,114 @@ test("admins grant and revoke compute independently of membership", async ({
   await expect(grant).toBeVisible();
   expect(revision).toBe(2);
 });
+
+test("background history separates pinned results and never polls while closed", async ({
+  page,
+}) => {
+  const { lifecycle } = await mockPullRequest(page);
+  const { tableFromArrays, tableToIPC } = await import("apache-arrow");
+  const body = Buffer.from(tableToIPC(tableFromArrays({ orders: [42] })));
+  const id = "019a4aad-1d00-70a0-99b9-955beb9d40e7";
+  const inputs = JSON.stringify([
+    {
+      alias: "data",
+      uuid: "events",
+      snapshot: "712",
+      schema: 2,
+      scan: { read_bytes: 2048 },
+    },
+  ]);
+  const run = {
+    id,
+    request_id: id,
+    commit: lifecycle.head,
+    started_ms: 1700000000000,
+    finished_ms: 1700000000501,
+    background: true,
+    state: "completed",
+    inputs,
+    result_bytes: body.byteLength,
+    statement_hash: "fingerprint",
+  };
+  let lists = 0;
+  let downloads = 0;
+  let submitted = 0;
+  await page.route(
+    (url) => url.pathname.endsWith("/tables"),
+    (route) =>
+      route.fulfill({
+        json: {
+          connection: {
+            warehouse: "team/project/main",
+            reference: "refs/heads/main",
+            region: "us-east-1",
+          },
+          commit: lifecycle.head,
+          can_compute: true,
+          namespaces: [],
+          tables: [],
+          table: {
+            name: "analytics.events",
+            schema: previewSchema,
+            location: "s3://fixture--tables/events",
+            current_snapshot: "712",
+            snapshots: [],
+            snapshot_count: 0,
+          },
+        },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/tables/query"),
+    (route) => {
+      submitted++;
+      expect(
+        new URL(route.request().url()).searchParams.get("background"),
+      ).toBe("true");
+      expect(route.request().postDataJSON().rev).toBe(lifecycle.head);
+      return route.fulfill({ status: 202, json: { id } });
+    },
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/tables/queries"),
+    (route) => {
+      const result = new URL(route.request().url()).searchParams.get("result");
+      if (result) {
+        downloads++;
+        expect(result).toBe(id);
+        return route.fulfill({
+          contentType: "application/vnd.apache.arrow.stream",
+          headers: {
+            "X-Crab-Commit": lifecycle.head,
+            "X-Crab-Table-Inputs": inputs,
+          },
+          body,
+        });
+      }
+      lists++;
+      return route.fulfill({
+        json: [
+          lists === 1
+            ? { ...run, state: "running", finished_ms: null, inputs: null }
+            : run,
+        ],
+      });
+    },
+  );
+  await page.goto("/team/project/tables/main?namespace=analytics&table=events");
+  const bench = page.getByRole("region", { name: "SQL workbench" });
+  const submit = bench.getByRole("button", { name: "Run in background" });
+  await expect(submit).toBeVisible();
+  expect(lists).toBe(0);
+  await submit.click();
+  await expect(bench.getByText("running", { exact: true })).toBeVisible();
+  await bench.getByRole("button", { name: "Refresh history" }).click();
+  await expect(bench.getByText(/schema 2 · snapshot 712/)).toBeVisible();
+  expect(downloads).toBe(0);
+  await bench.getByRole("button", { name: "View result" }).click();
+  await expect(
+    bench.getByRole("cell", { name: "42", exact: true }),
+  ).toBeVisible();
+  expect(downloads).toBe(1);
+  expect(submitted).toBe(1);
+});

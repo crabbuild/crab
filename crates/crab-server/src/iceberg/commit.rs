@@ -516,6 +516,12 @@ impl Catalog {
             } => {
                 let mut expired = 0_u64;
                 let mut compacted = 0_u64;
+                let index = super::manifest_cache::Index::open(if *compact {
+                    self.server.iceberg.cache.as_deref()
+                } else {
+                    None
+                })
+                .await;
                 for table in super::maintenance::tables(reader).await? {
                     if retention.is_none() && compacted > 0 {
                         break;
@@ -534,6 +540,7 @@ impl Catalog {
                     if *compact
                         && compacted == 0
                         && let Some((rewrite, count)) = super::maintenance::compact::updates(
+                            &index,
                             &self.repository,
                             &metadata,
                             now_ms,

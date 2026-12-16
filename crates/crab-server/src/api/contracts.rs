@@ -33,6 +33,8 @@ fn typescript() -> String {
         SessionMode::decl(&config),
         SessionResponse::decl(&config),
         crate::cells::repository::iceberg_compute::IcebergCompute::decl(&config),
+        crate::cells::repository::iceberg_history::State::decl(&config),
+        crate::cells::repository::iceberg_history::IcebergRun::decl(&config),
         crate::iceberg::query::Source::decl(&config),
         crate::iceberg::query::Request::decl(&config),
         crate::iceberg::query::Metrics::decl(&config),

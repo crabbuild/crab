@@ -525,8 +525,24 @@ async fn idempotency_replays_the_published_response_after_the_branch_advances() 
         )
     };
     let body = br#"{"namespace":["initial"]}"#;
-    let first = text(request(body)).await;
+    let (a, b) = tokio::join!(text(request(body)), text(request(body)));
+    let (first, concurrent) = if a.0 == StatusCode::OK {
+        (a, b)
+    } else {
+        (b, a)
+    };
     assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+    if concurrent.0.is_success() {
+        assert_eq!(first, concurrent);
+    } else {
+        assert!(
+            matches!(
+                concurrent.0,
+                StatusCode::CONFLICT | StatusCode::SERVICE_UNAVAILABLE
+            ),
+            "{concurrent:?}"
+        );
+    }
     let (status, next) = call(
         &h,
         &key,

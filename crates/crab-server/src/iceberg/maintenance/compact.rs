@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use super::super::{
     CatalogError, TableMetadata, dependencies,
+    manifest_cache::Index,
     metadata::{RefKind, Snapshot, Update},
     storage_failure, tree,
 };
@@ -55,6 +56,7 @@ const MANIFEST: &str = r#"{"type":"record","name":"manifest_entry","fields":[
   ]}}
 ]}"#;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct File {
     path: String,
     size: i64,
@@ -83,50 +85,42 @@ fn integer(record: &[(String, Value)], name: &str) -> Option<i64> {
     }
 }
 
-async fn records(bytes: Bytes) -> Result<Option<Vec<Vec<(String, Value)>>>, CatalogError> {
-    tokio::task::spawn_blocking(move || {
-        let mut records = Vec::new();
-        let mut exceeded = false;
-        iceberg_avro::visit(&bytes, MANIFEST_LIMIT as usize, |value| {
-            let Value::Record(fields) = value else {
-                return Err("Invalid manifest entry".into());
-            };
-            if records.len() == MAX_FILES {
-                exceeded = true;
-                return Ok(());
-            }
-            records.push(fields);
-            Ok(())
-        })
-        .map_err(invalid)?;
-        Ok((!exceeded).then_some(records))
+type AvroRecord = Vec<(String, Value)>;
+
+fn records(bytes: &[u8]) -> Result<Option<Vec<AvroRecord>>, CatalogError> {
+    let mut records = Vec::new();
+    let mut exceeded = false;
+    iceberg_avro::visit(bytes, MANIFEST_LIMIT as usize, |value| {
+        let Value::Record(fields) = value else {
+            return Err("Invalid manifest entry".into());
+        };
+        if records.len() == MAX_FILES {
+            exceeded = true;
+            return Ok(());
+        }
+        records.push(fields);
+        Ok(())
     })
-    .await
-    .map_err(|error| CatalogError::Internal(error.to_string()))?
+    .map_err(invalid)?;
+    Ok((!exceeded).then_some(records))
 }
 
-async fn plan(
-    repository: &Repository,
-    table: &TableMetadata,
-    snapshot: &Snapshot,
-) -> Result<Option<Vec<File>>, CatalogError> {
-    let lists = dependencies::read(
-        repository.id,
-        &repository.layout,
-        &table.location,
-        &snapshot.manifest_list,
-        None,
-        MANIFEST_LIMIT,
-    )
-    .await?;
-    let mut files = BTreeMap::new();
-    let mut bytes = 0u64;
-    let Some(manifests) = records(lists).await? else {
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Manifest {
+    path: String,
+    length: u64,
+    sequence: i64,
+}
+
+fn descriptors(bytes: &[u8], spec: i32) -> Result<Option<Vec<Manifest>>, CatalogError> {
+    let Some(manifests) = records(bytes)? else {
         return Ok(None);
     };
+    let mut plan = Vec::new();
+    let mut remaining = MANIFEST_LIMIT;
     for manifest in manifests {
         if integer(&manifest, "content") != Some(0)
-            || integer(&manifest, "partition_spec_id") != Some(i64::from(table.default_spec_id))
+            || integer(&manifest, "partition_spec_id") != Some(i64::from(spec))
             || field(&manifest, "key_metadata").is_some()
         {
             return Ok(None);
@@ -141,68 +135,123 @@ async fn plan(
         };
         let manifest_sequence = integer(&manifest, "sequence_number")
             .ok_or_else(|| invalid("Missing manifest sequence"))?;
-        let content = dependencies::read(
-            repository.id,
-            &repository.layout,
-            &table.location,
-            path,
-            Some(length),
-            MANIFEST_LIMIT,
-        )
-        .await?;
-        let Some(entries) = records(content).await? else {
+        // Preflight the entire group before opening the first manifest. A
+        // delete manifest or excessive metadata at the end rules out packing.
+        let Some(next) = remaining.checked_sub(length) else {
             return Ok(None);
         };
-        for entry in entries {
-            let status = integer(&entry, "status");
-            if status == Some(2) {
-                continue;
-            }
-            let Some(Value::Record(data)) = field(&entry, "data_file") else {
-                return Err(invalid("Missing manifest data file"));
-            };
-            if !matches!(status, Some(0 | 1))
-                || integer(data, "content") != Some(0)
-                || !matches!(field(data, "file_format"), Some(Value::String(format)) if format.eq_ignore_ascii_case("parquet"))
-                || !matches!(field(data, "partition"), Some(Value::Record(fields)) if fields.is_empty())
-                || field(data, "key_metadata").is_some()
-                || integer(data, "sort_order_id").is_some_and(|order| order != 0)
-            {
-                return Ok(None);
-            }
-            let Some(Value::String(path)) = field(data, "file_path") else {
-                return Err(invalid("Missing compaction data file path"));
-            };
-            let size = integer(data, "file_size_in_bytes")
-                .filter(|size| *size > 0)
-                .ok_or_else(|| invalid("Invalid compaction data file size"))?;
-            let rows = integer(data, "record_count")
-                .filter(|rows| *rows > 0)
-                .ok_or_else(|| invalid("Invalid compaction data file row count"))?;
-            let inherited = (status == Some(1)).then_some(manifest_sequence);
-            let Some(sequence) = integer(&entry, "sequence_number").or(inherited) else {
-                return Ok(None);
-            };
-            let Some(file_sequence) = integer(&entry, "file_sequence_number").or(inherited) else {
-                return Ok(None);
-            };
-            bytes = bytes.saturating_add(size as u64);
+        remaining = next;
+        plan.push(Manifest {
+            path: path.clone(),
+            length,
+            sequence: manifest_sequence,
+        });
+    }
+    Ok(Some(plan))
+}
+
+fn projection(bytes: &[u8], manifest_sequence: i64) -> Result<Option<Vec<File>>, CatalogError> {
+    let Some(entries) = records(bytes)? else {
+        return Ok(None);
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let status = integer(&entry, "status");
+        if status == Some(2) {
+            continue;
+        }
+        let Some(Value::Record(data)) = field(&entry, "data_file") else {
+            return Err(invalid("Missing manifest data file"));
+        };
+        if !matches!(status, Some(0 | 1))
+            || integer(data, "content") != Some(0)
+            || !matches!(field(data, "file_format"), Some(Value::String(format)) if format.eq_ignore_ascii_case("parquet"))
+            || !matches!(field(data, "partition"), Some(Value::Record(fields)) if fields.is_empty())
+            || field(data, "key_metadata").is_some()
+            || integer(data, "sort_order_id").is_some_and(|order| order != 0)
+        {
+            return Ok(None);
+        }
+        let Some(Value::String(path)) = field(data, "file_path") else {
+            return Err(invalid("Missing compaction data file path"));
+        };
+        let size = integer(data, "file_size_in_bytes")
+            .filter(|size| *size > 0)
+            .ok_or_else(|| invalid("Invalid compaction data file size"))?;
+        let rows = integer(data, "record_count")
+            .filter(|rows| *rows > 0)
+            .ok_or_else(|| invalid("Invalid compaction data file row count"))?;
+        let inherited = (status == Some(1)).then_some(manifest_sequence);
+        let Some(sequence) = integer(&entry, "sequence_number").or(inherited) else {
+            return Ok(None);
+        };
+        let Some(file_sequence) = integer(&entry, "file_sequence_number").or(inherited) else {
+            return Ok(None);
+        };
+        files.push(File {
+            path: path.clone(),
+            size,
+            rows,
+            sequence,
+            file_sequence,
+        });
+    }
+    Ok(Some(files))
+}
+
+async fn plan(
+    index: &Index,
+    repository: &Repository,
+    table: &TableMetadata,
+    snapshot: &Snapshot,
+) -> Result<Option<Vec<File>>, CatalogError> {
+    let key = |location: &str| {
+        dependencies::key(repository.id, &repository.layout, &table.location, location)
+    };
+    let spec = table.default_spec_id;
+    let (lists, _, _) = index
+        .load(
+            repository.layout.store(),
+            &key(&snapshot.manifest_list)?,
+            MANIFEST_LIMIT,
+            ("compact-list-v1", spec),
+            |error| dependencies::load_error(&snapshot.manifest_list, error),
+            move |bytes| descriptors(bytes, spec),
+        )
+        .await?;
+    let Some(manifests) = lists else {
+        return Ok(None);
+    };
+    let mut files = BTreeMap::new();
+    let mut bytes = 0u64;
+    for Manifest {
+        path,
+        length,
+        sequence,
+    } in manifests
+    {
+        let (entries, size, _) = index
+            .load(
+                repository.layout.store(),
+                &key(&path)?,
+                length,
+                ("compact-files-v1", sequence),
+                |error| dependencies::load_error(&path, error),
+                move |bytes| projection(bytes, sequence),
+            )
+            .await?;
+        if size != length {
+            return Err(invalid("Invalid compaction manifest length"));
+        }
+        let Some(entries) = entries else {
+            return Ok(None);
+        };
+        for file in entries {
+            bytes = bytes.saturating_add(file.size as u64);
             if bytes > MAX_BYTES || files.len() == MAX_FILES {
                 return Ok(None);
             }
-            if files
-                .insert(
-                    path.clone(),
-                    File {
-                        path: path.clone(),
-                        size,
-                        rows,
-                        sequence,
-                        file_sequence,
-                    },
-                )
-                .is_some()
-            {
+            if files.insert(file.path.clone(), file).is_some() {
                 return Err(invalid("Repeated compaction data file"));
             }
         }
@@ -394,6 +443,7 @@ fn list(
 }
 
 pub(in crate::iceberg) async fn updates(
+    index: &Index,
     repository: &Repository,
     table: &TableMetadata,
     now: i64,
@@ -426,7 +476,7 @@ pub(in crate::iceberg) async fn updates(
         .iter()
         .find(|schema| schema["schema-id"].as_i64() == Some(i64::from(table.current_schema_id)))
         .ok_or_else(|| invalid("Missing current schema"))?;
-    let Some(files) = plan(repository, table, parent).await? else {
+    let Some(files) = plan(index, repository, table, parent).await? else {
         return Ok(None);
     };
     let mut inputs = Vec::with_capacity(files.len());
@@ -544,4 +594,19 @@ pub(in crate::iceberg) async fn updates(
         ],
         files.len() as u64,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compaction_preflights_manifest_size_and_partition_spec_before_file_reads() {
+        let plan = |length| list(7, 2, 2, 1, "manifest".into(), length, 8, 2).unwrap();
+        let large = plan(MANIFEST_LIMIT as i64 + 1);
+        assert!(descriptors(&large, 7).unwrap().is_none());
+        let small = plan(100);
+        assert!(descriptors(&small, 8).unwrap().is_none());
+        assert_eq!(descriptors(&small, 7).unwrap().unwrap()[0].length, 100);
+    }
 }

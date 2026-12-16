@@ -902,6 +902,239 @@ async fn browser_queries_pinned_rows_with_a_compute_grant() {
             r#"document.querySelector('[aria-label="SQL workbench"] a[title^="Open or copy"]').href.match(/tables\/[a-f0-9]{40}\?/) && !performance.getEntriesByType('resource').some(r => r.name.includes('/tables/rows'))"#,
         ])
         .await;
+    browser
+        .run(&[
+            "find",
+            "role",
+            "button",
+            "click",
+            "--name",
+            "Run in background",
+            "--exact",
+        ])
+        .await;
+    browser.run(&["wait", "--text", "Submitted."]).await;
+    // Refresh only after a running receipt arrives. The workbench deliberately
+    // has no automatic polling after a background submission.
+    browser
+        .run(&[
+            "wait",
+            "--fn",
+            r#"(() => {
+        const buttons = [...document.querySelectorAll("button")];
+        if (buttons.some(b => b.textContent.trim() === "View result")) return true;
+        if (document.querySelector("details li strong")?.textContent === "running")
+            buttons.find(b => b.textContent.trim() === "Refresh history")?.click();
+        return false;
+    })()"#,
+        ])
+        .await;
+    browser
+        .run(&[
+            "find",
+            "role",
+            "button",
+            "click",
+            "--name",
+            "View result",
+            "--exact",
+        ])
+        .await;
+    browser.run(&["wait","--fn",r#"Array.from(document.querySelectorAll('details .data-grid tbody tr'), r => r.cells[1].textContent).sort().join(',') === '41,42,43'"#]).await;
     drop(browser);
+    h.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the native SQL worker"]
+async fn background_retries_keep_one_private_result_and_recheck_access() {
+    use datafusion::arrow::{array::Int64Array, ipc::reader::StreamReader};
+    let (h, s3, key, alice, path) = setup().await;
+    populate(&h, &s3, &key, &path, "first", &[[2, 3, 5]]).await;
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    let root = "/api/repos/team/private/tables";
+    let access = format!("{root}/compute");
+    let policy = h.json(&access, &alice).await;
+    let grant: Value = h
+        .write(
+            Method::PUT,
+            &access,
+            &alice,
+            json!({"revision":policy["revision"],"subject":"bob-id","grant":true}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let history = format!("{root}/queries");
+    let url = format!("{root}/query?background=true");
+    let body = json!({"request_id":Uuid::now_v7(),"rev":"dev","inputs":[{"alias":"data","namespace":["analytics"],"table":"first"}],"sql":"SELECT count(*) FROM data"});
+    let first = h.write(Method::POST, &url, &bob, body.clone()).await;
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    let ack: Value = first.json().await.unwrap();
+    let id = ack["id"].as_str().unwrap();
+    let rows = tokio::time::timeout(std::time::Duration::from_secs(50), async {
+        loop {
+            let runs = h.json(&history, &bob).await;
+            assert_eq!(runs[0]["id"], id);
+            if runs[0]["state"] != "running" {
+                break runs;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(rows[0]["state"], "completed", "{rows}");
+    assert!(!rows.to_string().contains("SELECT"));
+    let result_url = format!("{}{history}?result={id}", h.origin);
+    let download = |cookie: &str| h.http.get(&result_url).header("cookie", cookie).send();
+    let response = download(&bob).await.unwrap().error_for_status().unwrap();
+    assert_eq!(
+        response.headers()["x-crab-commit"],
+        rows[0]["commit"].as_str().unwrap()
+    );
+    let metrics: Value =
+        serde_json::from_slice(response.headers()["x-crab-table-inputs"].as_bytes()).unwrap();
+    assert!(metrics[0]["scan"]["reads"].as_u64().unwrap() <= 8);
+    let bytes = response.bytes().await.unwrap();
+    let batch = StreamReader::try_new(bytes.as_ref(), None)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        3
+    );
+    let retry: Value = h
+        .write(Method::POST, &url, &bob, body.clone())
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(retry, ack);
+    assert_eq!(h.json(&history, &bob).await, rows);
+    assert_eq!(h.json(&history, &alice).await, json!([]));
+    assert_eq!(
+        download(&alice).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let mut changed = body;
+    changed["sql"] = json!("SELECT id FROM data");
+    assert_eq!(
+        h.write(Method::POST, &url, &bob, changed).await.status(),
+        StatusCode::CONFLICT
+    );
+    h.write(
+        Method::PUT,
+        &access,
+        &alice,
+        json!({"revision":grant["revision"],"subject":"bob-id","grant":false}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    assert_eq!(
+        download(&bob).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replacement_coordinator_publishes_once_to_the_original_background_run() {
+    use crate::{
+        app,
+        auth::Identity,
+        cells::repository::{
+            iceberg_history::{Completion, History, State, Submission},
+            iceberg_query::{Action, Attempt, Job, Outcome},
+        },
+        iceberg::query::change,
+    };
+    let h = Harness::with_ci_key("iceberg-background").await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let original = Attempt {
+        request: Uuid::now_v7(),
+        lease: Uuid::now_v7(),
+    };
+    let successor = Attempt {
+        lease: Uuid::now_v7(),
+        ..original
+    };
+    let submit = |owner, action| change(&h.server, &repo, owner, action);
+    submit(
+        original,
+        Action::Begin {
+            digest: "digest".into(),
+            commit: Some("pin".into()),
+            submission: Submission {
+                background: true,
+                owner: "actor".into(),
+                statement_hash: "hash".into(),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    submit(
+        original,
+        Action::Start(Job {
+            actor: Identity {
+                issuer: "test".into(),
+                subject: "actor".into(),
+                name: "Actor".into(),
+            },
+            ownership: 1,
+            placement: 1,
+            request: "{}".into(),
+            commit: "pin".into(),
+            partitions: 2,
+            exchange: None,
+            fingerprint: "a".repeat(64),
+        }),
+    )
+    .await
+    .unwrap();
+    submit(original, Action::Defer).await.unwrap();
+    assert!(matches!(
+        submit(successor, Action::Resume).await.unwrap(),
+        Outcome::RecoverBackground(_)
+    ));
+    let publish = |ipc: &str| Action::Finish {
+        defer: false,
+        done: Completion {
+            state: State::Completed,
+            inputs: Some("[]".into()),
+            result_bytes: 1,
+            ipc: Some(ipc.into()),
+        },
+    };
+    assert!(submit(original, publish("YQ==")).await.is_err());
+    submit(successor, publish("Yg==")).await.unwrap();
+    assert!(submit(successor, publish("YQ==")).await.is_err());
+    let cell = app::repository_cell(&h.server, &repo).unwrap();
+    let (runs, bytes) = app::query_output(
+        cell.client
+            .query::<History>(&cell.target, None, ("actor".into(), Some(original.lease)))
+            .await,
+    )
+    .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(bytes.as_deref(), Some("Yg=="));
     h.close().await;
 }

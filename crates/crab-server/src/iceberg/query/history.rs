@@ -1,0 +1,117 @@
+use super::*;
+use crate::cells::repository::iceberg_history::{
+    Completion, History, MAX_BACKGROUND_BYTES, State as RunState,
+};
+use axum::extract::Query;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+pub(super) fn owner(
+    repo: &Repository,
+    actor: &crate::auth::Identity,
+) -> Result<String, CatalogError> {
+    let scope = (
+        repo.id,
+        repo.ownership_epoch,
+        repo.identity.placement_generation(),
+        &actor.issuer,
+        &actor.subject,
+    );
+    Ok(blake3::hash(&super::super::tree::canonical(&scope)?)
+        .to_hex()
+        .to_string())
+}
+
+pub(super) fn completion(
+    result: &Result<(String, String, Vec<u8>), CatalogError>,
+    background: bool,
+    cancelled: bool,
+) -> Completion {
+    if let Ok((_, inputs, bytes)) = result
+        && !cancelled
+    {
+        let large = background && bytes.len() > MAX_BACKGROUND_BYTES;
+        return Completion {
+            state: if large {
+                RunState::ResultTooLarge
+            } else {
+                RunState::Completed
+            },
+            inputs: Some(inputs.clone()),
+            result_bytes: bytes.len(),
+            ipc: (background && !large).then(|| STANDARD.encode(bytes)),
+        };
+    }
+    Completion {
+        state: if cancelled {
+            RunState::Cancelled
+        } else {
+            RunState::Failed
+        },
+        inputs: None,
+        result_bytes: 0,
+        ipc: None,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::iceberg) struct Selection {
+    result: Option<Uuid>,
+}
+
+pub(in crate::iceberg) async fn read(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(address): Path<(String, String)>,
+    Query(selection): Query<Selection>,
+) -> Result<Response, CatalogError> {
+    let repo = app::repository(&server, &principal, &address).map_err(super::super::app_failure)?;
+    let principal = access::require(&server, &repo, &principal).await?;
+    let actor = app::actor(&principal).map_err(super::super::app_failure)?;
+    let key = owner(&repo, &actor)?;
+    let _permit = read_admission::acquire_bulk(&server).map_err(|_| busy())?;
+    let cell = app::repository_cell(&server, &repo).map_err(super::super::app_failure)?;
+    let (runs, ipc) = app::query_output(
+        cell.client
+            .query::<History>(&cell.target, None, (key, selection.result))
+            .await,
+    )
+    .map_err(super::super::app_failure)?;
+    authorize(&Catalog {
+        server,
+        repository: repo,
+        principal,
+        reference: String::new(),
+    })
+    .await?;
+    let no_store = (header::CACHE_CONTROL, "no-store");
+    if selection.result.is_none() {
+        return Ok(([no_store], Json(runs)).into_response());
+    }
+    let missing = || {
+        CatalogError::NotFound("No completed background result is retained for this account".into())
+    };
+    let bytes = STANDARD
+        .decode(ipc.ok_or_else(missing)?)
+        .map_err(|_| busy())?;
+    let run = runs.first().ok_or_else(missing)?;
+    if bytes.len() != run.result_bytes {
+        return Err(busy());
+    }
+    Ok((
+        [
+            (header::CACHE_CONTROL.as_str(), "no-store"),
+            (
+                header::CONTENT_TYPE.as_str(),
+                "application/vnd.apache.arrow.stream",
+            ),
+            ("x-crab-commit", run.commit.as_deref().ok_or_else(busy)?),
+            (
+                "x-crab-table-inputs",
+                run.inputs.as_deref().ok_or_else(busy)?,
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}

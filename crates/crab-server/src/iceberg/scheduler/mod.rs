@@ -615,7 +615,7 @@ impl Assignment<'_, '_> {
         if !has_capacity(&self.catalog.server) {
             return Err(busy().into());
         }
-        let mut worker = Worker::spawn(None)?;
+        let mut worker = Worker::iceberg(&self.catalog.server).await?;
         worker.prepare(&statement, &schemas).await?;
         Ok((
             metrics,
@@ -637,7 +637,7 @@ impl Assignment<'_, '_> {
         maps: &[Part],
     ) -> Result<Vec<u8>, CatalogError> {
         let bucket = task.slot - self.job.partitions;
-        let mut worker = Worker::spawn(None)?;
+        let mut worker = Worker::iceberg(&self.catalog.server).await?;
         worker.prepare(statement, schemas).await?;
         let partitions = self.job.partitions;
         worker

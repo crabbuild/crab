@@ -18,7 +18,10 @@ pub(super) async fn submit(
 ) -> Result<Outcome, CatalogError> {
     let pressure = server.iceberg.pressure.clone();
     let cell = app::repository_cell(server, repo).map_err(super::super::app_failure)?;
-    if !matches!(input.action, Action::Claim { .. } | Action::Release) {
+    if !matches!(
+        input.action,
+        Action::Claim { .. } | Action::Release | Action::Begin { .. } | Action::Finish { .. }
+    ) {
         return pressure
             .observe(send(&cell, vec![input]))
             .await?

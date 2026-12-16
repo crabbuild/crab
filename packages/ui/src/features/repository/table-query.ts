@@ -2,6 +2,7 @@ import { tableFromIPC } from "apache-arrow";
 import { endpoint, type Repository } from "@/lib/api";
 import type { RequestLifetime } from "@/lib/request-lifetime";
 import type {
+  IcebergRun,
   IcebergQuery,
   IcebergQueryInput,
   IcebergSource,
@@ -89,6 +90,7 @@ export async function runQuery(
   sql: string,
   signal: AbortSignal,
   lifetime: RequestLifetime,
+  background: boolean,
 ) {
   if (new TextEncoder().encode(sql).length > 8192)
     throw new Error("Shorten the query to 8 KiB or less.");
@@ -104,29 +106,72 @@ export async function runQuery(
     })),
   };
   const start = performance.now();
-  const response = await lifetime.fetch(endpoint(repo, "tables/query"), {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-CSRF-Token": csrf,
-      "X-Crab-Repository-Id": repo.id,
+  const response = await lifetime.fetch(
+    endpoint(repo, "tables/query", {
+      background: background ? "true" : undefined,
+    }),
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRF-Token": csrf,
+        "X-Crab-Repository-Id": repo.id,
+      },
+      body: JSON.stringify(request),
+      signal,
     },
-    body: JSON.stringify(request),
-    signal,
-  });
+  );
   if (!response.ok) throw await failure(response);
+  if (background) {
+    const receipt = await lifetime.read(() => response.json());
+    if (response.status !== 202 || typeof receipt?.id !== "string")
+      throw new Error(
+        "Submission could not be verified. Check query history before retrying.",
+      );
+    return { id: receipt.id as string };
+  }
   const bound = readInputs(response, commit, inputs);
   const bytes = await lifetime.read(() => response.arrayBuffer());
   signal.throwIfAborted();
-  const table = tableFromIPC(new Uint8Array(bytes));
-  const columns = table.schema.fields.map((field) => field.name);
-  const data = batchesToTableData(table.batches, columns, table.numRows);
   return {
     sql,
-    data,
+    data: decode(bytes),
     bound,
     elapsed: performance.now() - start,
   };
 }
 
-export type Execution = Awaited<ReturnType<typeof runQuery>>;
+function decode(bytes: ArrayBuffer) {
+  const table = tableFromIPC(new Uint8Array(bytes));
+  const columns = table.schema.fields.map((field) => field.name);
+  return batchesToTableData(table.batches, columns, table.numRows);
+}
+
+export async function resultData(
+  repo: Repository,
+  run: IcebergRun,
+  lifetime: RequestLifetime,
+  signal: AbortSignal,
+) {
+  const response = await lifetime.fetch(
+    endpoint(repo, "tables/queries", { result: run.id }),
+    { signal, headers: { "X-Crab-Repository-Id": repo.id } },
+  );
+  if (!response.ok) throw await failure(response);
+  if (
+    !run.commit ||
+    !run.inputs ||
+    response.headers.get("X-Crab-Commit") !== run.commit ||
+    response.headers.get("X-Crab-Table-Inputs") !== run.inputs
+  )
+    throw new Error("Result revision changed. Refresh query history.");
+  const bytes = await lifetime.read(() => response.arrayBuffer());
+  if (bytes.byteLength !== run.result_bytes)
+    throw new Error("Incomplete result. Retry the download.");
+  return decode(bytes);
+}
+
+export type Execution = Extract<
+  Awaited<ReturnType<typeof runQuery>>,
+  { sql: string }
+>;

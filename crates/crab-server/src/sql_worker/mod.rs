@@ -160,7 +160,7 @@ async fn prepare(
     fetch: Fetch,
     kind: InputKind,
 ) -> Result<Query> {
-    let disk = if matches!(kind, InputKind::FullDataset { .. }) {
+    let disk = if matches!(kind, InputKind::FullDataset { .. } | InputKind::Iceberg) {
         DiskManagerBuilder::default()
             .with_mode(DiskManagerMode::Directories(vec![std::env::current_dir()?]))
             .with_max_temp_directory_size(scan_plan::SPILL_BYTES)

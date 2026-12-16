@@ -31,6 +31,7 @@ import {
 } from "./files/previews/data/query";
 import { QueryResults, Schema } from "./files/previews/data/workbench";
 import { topLevelColumns, type TableRows } from "./table-rows";
+import { QueryHistory } from "./table-history";
 import { runQuery, type Execution, type Input as Source } from "./table-query";
 
 type Props = ComponentProps<typeof TableRows>;
@@ -253,6 +254,8 @@ export default function ServerSQL(props: Props) {
   const next = useRef(2);
   const tab = tabs.find((t) => t.id === active)!;
   const [view, setView] = useState<"table" | "chart">("table");
+  const [submitted, setSubmitted] = useState<string>();
+  const [submitting, setSubmitting] = useState(false);
   const [running, setRunning] = useState<number>();
   const controller = useRef<AbortController | null>(null);
   const editor = useRef<SqlEditorHandle>(null);
@@ -298,7 +301,7 @@ export default function ServerSQL(props: Props) {
     setRunning(undefined);
     change({ notice: "Query cancelled." });
   }
-  async function execute() {
+  async function execute(background = false) {
     if (!ready || controller.current || !tab.sql.trim()) return;
     const request = new AbortController();
     controller.current = request;
@@ -320,6 +323,7 @@ export default function ServerSQL(props: Props) {
         snapshot: null,
         current: joined.current_snapshot,
       });
+    setSubmitting(background);
     setRunning(active);
     setView("table");
     change({ result: undefined, error: undefined, notice: undefined });
@@ -332,8 +336,15 @@ export default function ServerSQL(props: Props) {
         tab.sql,
         request.signal,
         lifetime,
+        background,
       );
-      if (lifetime.current()) change({ result });
+      if (!lifetime.current()) return;
+      if (result.id) {
+        setSubmitted(result.id);
+        change({
+          notice: "Submitted. Check query history for the background result.",
+        });
+      } else if (result.sql !== undefined) change({ result });
     } catch (reason) {
       if (lifetime.current())
         change({
@@ -543,10 +554,20 @@ export default function ServerSQL(props: Props) {
               Count rows
             </Button>
           </div>
+          {!busy && (
+            <Button
+              variant="outline"
+              title="Run after leaving this page. Results up to 64 KiB are retained."
+              disabled={!ready || !!running || !tab.sql.trim()}
+              onClick={() => void execute(true)}
+            >
+              Run in background
+            </Button>
+          )}
           {busy ? (
-            <Button variant="destructive" onClick={stop}>
+            <Button variant="destructive" disabled={submitting} onClick={stop}>
               <StopIcon />
-              Stop query
+              {submitting ? "Submitting…" : "Stop query"}
             </Button>
           ) : (
             <Button
@@ -598,6 +619,7 @@ export default function ServerSQL(props: Props) {
           SQL stays in this browser.
         </p>
       </div>
+      <QueryHistory repo={repo} submitted={submitted} />
       {tab.error && (
         <div className="data-query-error" role="alert">
           {tab.error}

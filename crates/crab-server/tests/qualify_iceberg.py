@@ -137,6 +137,9 @@ def spark_gate(root, *, native_query=False, distributed=False, fleet=False):
         if fleet:
             return native_fleet(spark)
         assert spark.sql("SELECT count(*) FROM crab.qualification.events").first()[0] == 4
+        first = lambda sql: spark.sql(sql).first()
+        assert iceberg_jobs.check("SELECT id FROM crab.qualification.events WHERE id IS NULL", "spark", first) == 0
+        assert iceberg_jobs.check("SELECT id FROM crab.qualification.events WHERE id = 0", "spark", first) == 2
         table = "crab.qualification.spark_rows"
         spark.sql(f"CREATE TABLE {table} USING iceberg TBLPROPERTIES "
                   "('format-version'='2','write.delete.mode'='merge-on-read') AS SELECT id FROM range(4)")
@@ -345,22 +348,49 @@ def native_fleet(spark):
               40 - len(times), "busy, median ms", round(statistics.median(times), 2),
               "p95 ms", round(statistics.quantiles(times, n=20, method="inclusive")[18], 2), flush=True)
 
+    # Bound probes independently of SQL throughput. Verify the actual branch
+    # head so a quick error or stale reply cannot count as good latency.
+    def probe():
+        times = []
+        for route, params in (("commits", {"rev": "refs/heads/dev", "limit": 1}),
+                              ("tables", {"rev": "dev"})):
+            begin = time.monotonic()
+            response = requests.get(f"{SERVER}/api/repos/team/private/{route}", params=params,
+                                    cookies=session.cookies, timeout=20)
+            response.raise_for_status()
+            page = response.json()
+            observed = page["items"][0]["oid"] if route == "commits" else page["commit"]
+            assert observed == commit, (route, observed, commit)
+            times.append((time.monotonic() - begin) * 1000)
+        return times
+
+    baseline = [probe() for _ in range(20)]
+    loaded = []
     # Use fresh IDs under sustained load. Replaying a small fixed pool would
     # mask exhaustion of the repository's retry history.
     admitted = [0] * len(cases)
     waves = 0
     peak = 0
     start = time.monotonic()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
         while time.monotonic() - start < 300:
             batch = [((4 * waves + j) % len(cases), str(new_request_id())) for j in range(4)]
-            wave = list(pool.map(sample, batch))
+            tasks = [pool.submit(sample, job) for job in batch]
+            measurement = pool.submit(probe) if len(loaded) < 20 else None
+            wave = [task.result() for task in tasks]
+            if measurement is not None:
+                loaded.append(measurement.result())
             assert any(value is not None for value in wave), "mixed load stopped making progress"
             peak = max(peak, sum(value is not None for value in wave))
             for (index, _), value in zip(batch, wave, strict=True):
                 if value is not None:
                     admitted[index] += 1
             waves += 1
+    assert len(loaded) == len(baseline)
+    for column, route in enumerate(("Git history", "Tables catalog")):
+        idle, busy = (statistics.quantiles([row[column] for row in samples], n=20,
+                                           method="inclusive")[18] for samples in (baseline, loaded))
+        print(route, "p95 ms idle", round(idle, 2), "with SQL", round(busy, 2), flush=True)
     assert all(admitted) and peak >= 2 and sum(admitted) > 128, (admitted, peak)
     print("Native fleet mixed Spark matched", admitted, "admitted in", waves,
           "waves, peak admitted", peak, "busy", 4 * waves - sum(admitted), "elapsed seconds",
@@ -1230,6 +1260,7 @@ def duckdb_gate():
 
 def trino_gate(root):
     from trino.dbapi import connect
+    import iceberg_jobs
 
     catalog_dir = root / "trino"
     catalog_dir.mkdir()
@@ -1278,6 +1309,8 @@ s3.aws-secret-key={SECRET}
         else:
             raise RuntimeError("Trino never became ready")
         cursor = connect(host="127.0.0.1", port=port, user="crab", catalog="crab", schema="qualification").cursor()
+        assert iceberg_jobs.check_cursor("SELECT id FROM events WHERE id IS NULL", cursor) == 0
+        assert iceberg_jobs.check_cursor("SELECT id FROM events WHERE id = 0", cursor) == 2
         cursor.execute("SELECT id FROM events ORDER BY id")
         assert cursor.fetchall() == [[0], [1], [2], [3]]
         cursor.execute("SELECT id FROM equality ORDER BY id")
