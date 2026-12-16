@@ -225,6 +225,41 @@ function useObjectUrl(bytes: Uint8Array, mime: string) {
     : undefined;
 }
 
+export function InlineMedia({
+  url,
+  size,
+  descriptor,
+  name,
+}: {
+  url: string;
+  size: number;
+  descriptor: PreviewDescriptor;
+  name: string;
+}) {
+  const { bytes, error } = useBinary(url, size);
+  const src = useObjectUrl(
+    bytes ?? EMPTY_BYTES,
+    descriptor.mime ?? "application/octet-stream",
+  );
+  if (error) return <p role="alert">{error}</p>;
+  if (!bytes || !src) return <p role="status">Loading preview…</p>;
+  return descriptor.kind === "image" ? (
+    <img
+      src={src}
+      className="max-h-48 max-w-full rounded object-contain"
+      alt={name}
+    />
+  ) : (
+    <MediaPlayer
+      key={src}
+      name={name}
+      src={src}
+      video={descriptor.kind === "video"}
+    />
+  );
+}
+const EMPTY_BYTES = new Uint8Array();
+
 function MediaPreview({
   descriptor,
   bytes,

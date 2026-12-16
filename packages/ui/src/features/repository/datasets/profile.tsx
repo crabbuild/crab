@@ -32,7 +32,7 @@ const TYPES = {
 } as const;
 
 type Kind = keyof typeof TYPES;
-type Column = {
+export type Column = {
   name: string;
   absent: number;
   nulls: number;
@@ -44,7 +44,7 @@ type Column = {
   } | null;
   categories: { value: string | boolean; count: number }[];
 };
-type Ready = {
+export type Ready = {
   state: "ready";
   commit: string;
   config: string;
@@ -57,7 +57,7 @@ type Ready = {
 };
 type Profile = PendingPreparation | Ready;
 
-function columnTypes(column: Column) {
+export function columnTypes(column: Column) {
   return (Object.keys(TYPES) as Kind[]).filter(
     (kind) => column.types[kind] > 0,
   );
@@ -240,13 +240,14 @@ function ProfileView({
         {data.sharded && (
           <p className="text-xs text-muted-foreground">
             The row count covers every shard. Column statistics are available
-            for the indexed integer field when prepared.
+            for the fields selected in the shard schema.
           </p>
         )}
         {data.columnar && (
           <p className="text-xs text-muted-foreground">
             Counts and ranges cover all files. Histograms are available for
-            small integer domains. Top text values are omitted.
+            small integer domains. Top values are available for small
+            categories.
           </p>
         )}
         {data.truncated && (

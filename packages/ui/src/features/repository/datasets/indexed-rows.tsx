@@ -1,36 +1,35 @@
-import { useMutation } from "@/components/discussion/mutations";
+import { Exports } from "./exports";
+import type { EditTarget } from "./edit";
+import { FilterForm, IntegerFilterForm } from "./filter-form";
+import { ServerSql } from "./sql";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
+import { RowsTable } from "./grid";
 import {
-  Dialog,
-  DialogContent,
-  DialogTitle,
-  DialogTrigger,
-} from "@/components/ui/dialog";
+  OPERATORS,
+  restored,
+  rowRequest,
+  sortedSql,
+  type Condition,
+  type Selection,
+  type Sort,
+} from "./filters";
+import { pinned, ViewTools, type StudioView } from "./views";
+import type { Ready } from "./profile";
 import { Input } from "@/components/ui/input";
 import {
   Popover,
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { endpoint, useRequest, type Repository } from "@/lib/api";
+import { endpoint, useRequest } from "@/lib/api";
 import {
-  CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   ColumnsIcon,
   DownloadIcon,
-  EyeIcon,
   FilterIcon,
   GraphIcon,
   SearchIcon,
@@ -38,7 +37,6 @@ import {
   XIcon,
 } from "@primer/octicons-react";
 import { lazy, Suspense, useId, useMemo, useState } from "react";
-import { displayCell } from "../files/previews/model";
 import type { ChartSelection, DatasetRow } from "./chart-data";
 import type { FilterSeed } from "./model";
 import {
@@ -49,13 +47,8 @@ import {
 
 const DatasetCharts = lazy(() => import("./charts"));
 
-type Address = {
-  repo: Repository;
-  rev: string;
-  config: string;
-  split: string;
-};
-type Index =
+type Address = StudioView & { edit?: EditTarget; params: URLSearchParams };
+export type Index =
   | PendingPreparation
   | {
       state: "ready";
@@ -65,7 +58,12 @@ type Index =
       sharded?: boolean;
       columnar?: boolean;
       equality_field?: number | null;
-      columns?: { id: number; name: string }[];
+      columns?: {
+        id: number;
+        name: string;
+        indexed?: boolean;
+        type?: string;
+      }[];
     };
 type Page =
   | PendingPreparation
@@ -77,11 +75,6 @@ type Page =
       next_offset: number | null;
       next_cursor?: string | null;
     };
-type Selection =
-  | { action: "rows" }
-  | { action: "search"; query: string }
-  | { action: "filter"; column: string; op: string; value: string };
-
 const PAGE_SIZE = "25";
 const MAX_COLUMNS = 40;
 type Position = { offset: string } | { cursor: string };
@@ -90,551 +83,10 @@ const POLL = {
   interval: (data: Index | Page) =>
     "state" in data && data.state === "pending" ? preparationPoll(data) : null,
 };
-const OPERATORS = [
-  ["eq", "Equals"],
-  ["ne", "Does not equal"],
-  ["lt", "Less than"],
-  ["le", "At most"],
-  ["gt", "Greater than"],
-  ["ge", "At least"],
-];
-
-function Comparison({
-  op,
-  setOp,
-  scalar = false,
-}: {
-  op: string;
-  setOp: (op: string) => void;
-  scalar?: boolean;
-}) {
-  const id = useId();
-  return (
-    <div className="grid min-w-28 flex-1 gap-1.5">
-      <label htmlFor={id} className="text-xs font-medium">
-        Comparison
-      </label>
-      <Select
-        value={op}
-        onValueChange={(next) => {
-          if (next) setOp(next);
-        }}
-      >
-        <SelectTrigger id={id} className="w-full">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent
-          position="popper"
-          align="start"
-          className="border border-border"
-        >
-          <SelectGroup>
-            {OPERATORS.slice(0, scalar ? 2 : undefined).map(
-              ([value, label]) => (
-                <SelectItem key={value} value={value}>
-                  {label}
-                </SelectItem>
-              ),
-            )}
-          </SelectGroup>
-        </SelectContent>
-      </Select>
-    </div>
-  );
-}
-
-function FilterForm({
-  columns,
-  onApply,
-  seed,
-}: {
-  columns: string[];
-  onApply: (selection: Selection) => void;
-  seed?: FilterSeed;
-}) {
-  const list = useId();
-  const filterId = useId();
-  const [kind, setKind] = useState<string>(seed?.kind ?? "text");
-  const [op, setOp] = useState("eq");
-  const [boolValue, setBoolValue] = useState("true");
-  const [error, setError] = useState("");
-  const scalar = kind === "boolean" || kind === "null";
-  return (
-    <form
-      aria-label="Filter dataset rows"
-      className="flex flex-wrap items-end gap-2 border-b bg-muted/30 px-3 py-3"
-      onSubmit={(event) => {
-        event.preventDefault();
-        const values = new FormData(event.currentTarget);
-        const column = String(values.get("column") ?? "");
-        const input =
-          kind === "boolean" ? boolValue : String(values.get("value") ?? "");
-        const value =
-          kind === "text"
-            ? JSON.stringify(input)
-            : kind === "null"
-              ? "null"
-              : input.trim();
-        if (
-          kind === "number" &&
-          !/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(value)
-        ) {
-          setError("Enter a number, such as 42 or 0.5.");
-          return;
-        }
-        setError("");
-        onApply({ action: "filter", column, op, value });
-      }}
-    >
-      <label className="grid min-w-28 flex-1 gap-1.5 text-xs font-medium">
-        Column
-        <Input
-          name="column"
-          list={list}
-          required
-          maxLength={256}
-          placeholder="Column name"
-          defaultValue={seed?.column}
-        />
-        <datalist id={list}>
-          {columns.map((column) => (
-            <option key={column} value={column} />
-          ))}
-        </datalist>
-      </label>
-      <div className="grid min-w-28 flex-1 gap-1.5">
-        <label htmlFor={`${filterId}-type`} className="text-xs font-medium">
-          Type
-        </label>
-        <Select
-          value={kind}
-          onValueChange={(type) => {
-            if (!type) return;
-            setKind(type);
-            setError("");
-            if (
-              (type === "boolean" || type === "null") &&
-              !["eq", "ne"].includes(op)
-            )
-              setOp("eq");
-          }}
-        >
-          <SelectTrigger id={`${filterId}-type`} className="w-full">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent
-            position="popper"
-            align="start"
-            className="border border-border"
-          >
-            <SelectGroup>
-              <SelectItem value="text">Text</SelectItem>
-              <SelectItem value="number">Number</SelectItem>
-              <SelectItem value="boolean">Boolean</SelectItem>
-              <SelectItem value="null">Null</SelectItem>
-            </SelectGroup>
-          </SelectContent>
-        </Select>
-      </div>
-      <Comparison op={op} setOp={setOp} scalar={scalar} />
-      {kind !== "null" &&
-        (kind === "boolean" ? (
-          <div className="grid min-w-28 flex-1 gap-1.5">
-            <label htmlFor={`${filterId}-bool`} className="text-xs font-medium">
-              Value
-            </label>
-            <Select
-              value={boolValue}
-              onValueChange={(next) => {
-                if (next) setBoolValue(next);
-              }}
-            >
-              <SelectTrigger id={`${filterId}-bool`} className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent
-                position="popper"
-                align="start"
-                className="border border-border"
-              >
-                <SelectGroup>
-                  <SelectItem value="true">True</SelectItem>
-                  <SelectItem value="false">False</SelectItem>
-                </SelectGroup>
-              </SelectContent>
-            </Select>
-          </div>
-        ) : (
-          <label className="grid min-w-28 flex-1 gap-1.5 text-xs font-medium">
-            Value
-            <Input
-              key={kind}
-              name="value"
-              maxLength={4094}
-              inputMode={kind === "number" ? "decimal" : undefined}
-              required={kind === "number"}
-              aria-invalid={!!error}
-            />
-          </label>
-        ))}
-      <Button type="submit" size="sm" variant="secondary">
-        <CheckIcon /> Apply filter
-      </Button>
-      {error && (
-        <p role="alert" className="w-full text-sm text-destructive">
-          {error}
-        </p>
-      )}
-    </form>
-  );
-}
-
-function RowJson({ row }: { row: DatasetRow["row"] }) {
-  return (
-    <pre
-      className="max-h-[65vh] overflow-auto rounded-md border bg-muted/40 p-3 text-xs"
-      tabIndex={0}
-      aria-label="Row JSON"
-    >
-      {JSON.stringify(row, null, 2)}
-    </pre>
-  );
-}
-
-function IntegerFilterForm({
-  column,
-  onApply,
-}: {
-  column: string;
-  onApply: (selection: Selection) => void;
-}) {
-  const [error, setError] = useState("");
-  const errorId = useId();
-  const [op, setOp] = useState("eq");
-  return (
-    <form
-      aria-label="Filter dataset rows"
-      className="flex flex-wrap items-end gap-2 border-b bg-muted/30 px-3 py-3"
-      onSubmit={(event) => {
-        event.preventDefault();
-        const value = String(
-          new FormData(event.currentTarget).get("value") ?? "",
-        ).trim();
-        if (
-          !/^-?\d{1,19}$/.test(value) ||
-          BigInt.asIntN(64, BigInt(value)) !== BigInt(value)
-        ) {
-          setError("Enter a signed 64-bit integer.");
-          return;
-        }
-        setError("");
-        onApply({
-          action: "filter",
-          column,
-          op,
-          value: JSON.stringify(value),
-        });
-      }}
-    >
-      <Comparison op={op} setOp={setOp} />
-      <label className="grid min-w-44 gap-1.5 text-xs font-medium">
-        {column} {OPERATORS.find(([value]) => value === op)?.[1].toLowerCase()}
-        <Input
-          name="value"
-          inputMode="text"
-          maxLength={20}
-          required
-          aria-invalid={!!error}
-          aria-describedby={error ? errorId : undefined}
-          onChange={() => setError("")}
-        />
-      </label>
-      <Button type="submit" size="sm" variant="secondary">
-        <CheckIcon /> Apply filter
-      </Button>
-      {error && (
-        <p
-          id={errorId}
-          role="alert"
-          className="w-full text-sm text-destructive"
-        >
-          {error}
-        </p>
-      )}
-    </form>
-  );
-}
-
-function RowsTable({
-  rows,
-  columns,
-}: {
-  rows: DatasetRow[];
-  columns: string[];
-}) {
-  return (
-    <div
-      className="data-grid-scroll"
-      role="region"
-      aria-label="Dataset table"
-      tabIndex={0}
-    >
-      <table className="data-grid">
-        <caption className="sr-only">Dataset rows</caption>
-        <thead>
-          <tr>
-            <th className="data-row-number" scope="col">
-              Row
-            </th>
-            {columns.map((column) => (
-              <th key={column} scope="col" title={column}>
-                {column}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map(({ row_idx, row }) => (
-            <tr key={row_idx}>
-              <th className="data-row-number" scope="row">
-                <Dialog>
-                  <DialogTrigger asChild>
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      aria-label={`Inspect row ${(row_idx + 1).toLocaleString()}`}
-                    >
-                      {(row_idx + 1).toLocaleString()}
-                      <EyeIcon className="text-muted-foreground" />
-                    </Button>
-                  </DialogTrigger>
-                  <DialogContent
-                    className="sm:max-w-2xl"
-                    aria-describedby={undefined}
-                  >
-                    <DialogTitle>
-                      Row {(row_idx + 1).toLocaleString()}
-                    </DialogTitle>
-                    <RowJson row={row} />
-                  </DialogContent>
-                </Dialog>
-              </th>
-              {columns.map((column) => (
-                <td key={column}>
-                  {!Object.hasOwn(row, column)
-                    ? "—"
-                    : row[column] === null
-                      ? "NULL"
-                      : displayCell(row[column])}
-                </td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
-function ServerCounts({
-  repo,
-  rev,
-  config,
-  split,
-  sharded,
-  csrf,
-}: Address & { sharded?: boolean; csrf: string }) {
-  const mutation = useMutation(csrf, repo);
-  const background = sharded && repo.can_admin && !repo.archived;
-  const key = JSON.stringify(["dataset-sql", repo.id, rev, config, split]);
-  const [job, setJob] = useState<string | null>(() => {
-    if (!background) return null;
-    try {
-      return sessionStorage.getItem(key);
-    } catch {
-      return null;
-    }
-  });
-  const remember = (id: string | null) => {
-    setJob(id);
-    try {
-      if (id) sessionStorage.setItem(key, id);
-      else sessionStorage.removeItem(key);
-    } catch {
-      /* Status remains available while this view is open. */
-    }
-  };
-  const [request, setRequest] = useState<{ query: string; scan?: string }>();
-  const state = useRequest<{
-    commit: string;
-    source_rows: number;
-    state?: "running" | "failed" | "cancelled" | "complete";
-    error?: string;
-    checkpoints?: number;
-    rows: Record<string, string | boolean | number | null>[] | null;
-  }>(
-    job
-      ? endpoint(repo, `datasets/queries/${encodeURIComponent(job)}`)
-      : request
-        ? endpoint(repo, "datasets/sql", { rev, config, split, ...request })
-        : null,
-    repo.id,
-    undefined,
-    { interval: (result) => (result.state === "running" ? 5000 : null) },
-  );
-  const data = state.data?.commit === rev ? state.data : undefined;
-  const names = Object.keys(data?.rows?.[0] ?? {});
-  const running = data?.state === "running";
-  return (
-    <details className="border-b px-3 py-2 text-sm">
-      <summary className="cursor-pointer font-medium">
-        Server SQL · Whole-split counts
-      </summary>
-      <p className="mt-2 text-xs text-muted-foreground">
-        {sharded
-          ? "Count all rows or group by the indexed field. Select columns from data, filter, aggregate and sort. Use WHERE on the indexed field and LIMIT to keep scans small."
-          : "Count all rows or use COUNT, MIN, MAX or SUM on one integer column with values from 0 to 511. You can filter that column with WHERE. For other queries, open the browser SQL workbench."}
-      </p>
-      <form
-        className="mt-2 flex flex-wrap items-center gap-2"
-        onSubmit={async (event) => {
-          event.preventDefault();
-          const form = new FormData(
-            event.currentTarget,
-            (event.nativeEvent as SubmitEvent).submitter,
-          );
-          const query = String(form.get("query") ?? "").trim();
-          if (!query) return;
-          if (form.has("background")) {
-            const result = await mutation.run<{ id: string }>(
-              endpoint(repo, "datasets/queries"),
-              "POST",
-              {
-                request_id: crypto.randomUUID(),
-                rev,
-                config,
-                split,
-                query,
-              },
-            );
-            if (result) {
-              setRequest(undefined);
-              remember(result.id);
-            }
-            return;
-          }
-          mutation.reset();
-          remember(null);
-          const scan = form.has("full") ? "full" : undefined;
-          if (query === request?.query && scan === request.scan) state.retry();
-          else setRequest({ query, scan });
-        }}
-      >
-        <Input
-          name="query"
-          aria-label="Server SQL"
-          required
-          maxLength={2048}
-          className="font-mono"
-          defaultValue="SELECT count(*) AS rows FROM data"
-        />
-        {sharded && (
-          <label className="flex items-center gap-2 py-2 text-xs">
-            <input type="checkbox" name="full" />
-            Scan entire split (may read all matching files and take up to 5
-            minutes)
-          </label>
-        )}
-        <Button size="sm" type="submit" disabled={running || mutation.pending}>
-          Run on server
-        </Button>
-        {background && (
-          <Button
-            size="sm"
-            variant="outline"
-            name="background"
-            type="submit"
-            disabled={running || mutation.pending}
-          >
-            Run in background
-          </Button>
-        )}
-      </form>
-      {background && (
-        <p className="mt-2 text-xs text-muted-foreground">
-          Background queries scan the full split and resume after interruption.
-          Use COUNT or integer SUM, MIN or MAX with optional filters and no
-          grouping.
-        </p>
-      )}
-      {mutation.error && <p role="alert">{mutation.error}</p>}
-      {(request || job) && (
-        <Result state={state} timingLabel="Server SQL">
-          {() =>
-            running && job ? (
-              <div role="status">
-                Query running · {data?.checkpoints} checkpoints
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={mutation.pending}
-                  onClick={async () => {
-                    await mutation.run(
-                      endpoint(
-                        repo,
-                        `datasets/queries/${encodeURIComponent(job)}`,
-                      ),
-                      "DELETE",
-                      {},
-                    );
-                    state.retry();
-                  }}
-                >
-                  Cancel query
-                </Button>
-              </div>
-            ) : data?.error ? (
-              <p role="alert">{data.error}</p>
-            ) : data?.rows ? (
-              <div className="mt-2 max-h-64 overflow-auto">
-                <table className="w-full text-right tabular-nums">
-                  <caption className="py-1 text-left text-xs text-muted-foreground">
-                    {data.source_rows.toLocaleString()} source rows · Crab
-                    Server
-                  </caption>
-                  <thead>
-                    <tr>
-                      {names.map((name) => (
-                        <th className="p-1" key={name}>
-                          {name}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {data.rows.map((row, i) => (
-                      <tr key={i} className="border-t">
-                        {names.map((name) => (
-                          <td className="p-1" key={name}>
-                            {row[name]?.toLocaleString() ?? "null"}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            ) : (
-              <p role="alert">The index changed. Refresh the split.</p>
-            )
-          }
-        </Result>
-      )}
-    </details>
-  );
-}
-
 function RowBrowser({
+  initialSelection,
+  account,
+  params,
   repo,
   rev,
   config,
@@ -642,25 +94,65 @@ function RowBrowser({
   index,
   csrf,
   seed,
+  edit,
 }: Address & {
+  initialSelection: Selection;
   index: Extract<Index, { state: "ready" }>;
   csrf: string;
   seed?: FilterSeed;
 }) {
-  const [selection, setSelection] = useState<Selection>({ action: "rows" });
-  const [offsets, setOffsets] = useState(FIRST_PAGE);
-  const [projected, setProjected] = useState(
-    () => index.columns?.slice(0, 4).map(({ id }) => id) ?? [],
+  const studio = { repo, rev, config, split, account };
+  const [selection, setSelection] = useState<Selection>(initialSelection);
+  const order = initialSelection.action !== "search" && params.get("sort");
+  const [sort, setSort] = useState<Sort | undefined>(
+    order
+      ? { column: order, descending: params.get("desc") === "1" }
+      : undefined,
   );
-  const [query, setQuery] = useState("");
+  const [adding, setAdding] = useState(false);
+  const [initial, setInitial] = useState(() => {
+    const row = Number(params.get("row"));
+    return Number.isSafeInteger(row) && row > 0 && row <= index.rows
+      ? row - 1
+      : undefined;
+  });
+  const [offsets, setOffsets] = useState<Position[]>(
+    initial === undefined ? FIRST_PAGE : [{ offset: String(initial) }],
+  );
+  const [projected, setProjected] = useState(() => {
+    const ids = params.get("columns")?.split(",").map(Number);
+    if (
+      ids?.length &&
+      ids.every((id) => index.columns?.some((c) => c.id === id))
+    )
+      return ids;
+    return index.columns?.slice(0, 4).map(({ id }) => id) ?? [];
+  });
+  const [query, setQuery] = useState(
+    selection.action === "search" ? selection.query : "",
+  );
   const [searchError, setSearchError] = useState("");
   const [filterOpen, setFilterOpen] = useState(!!seed);
   const [view, setView] = useState<"table" | "charts">("table");
   const [chart, setChart] = useState<ChartSelection>({});
   const searchHelp = useId();
   const filterControls = useId();
-  const { action, ...predicate } = selection;
+  const { action, ...predicate } = rowRequest(selection, sort);
   const selectors = { rev, config, split };
+  const { data: summary } = useRequest<Ready | PendingPreparation>(
+    endpoint(repo, "datasets/profile", selectors),
+    repo.id,
+  );
+  const profile =
+    summary?.state === "ready" &&
+    summary.commit === rev &&
+    summary.config === config &&
+    summary.split === split
+      ? summary
+      : undefined;
+  const projection = projected.length ? projected.join(",") : undefined;
+  const indexed =
+    index.columns?.filter((c) => c.indexed).map((c) => c.name) ?? [];
   const equality = index.columns?.find(({ id }) => id === index.equality_field);
   const state = useRequest<Page>(
     endpoint(repo, `datasets/${action}`, {
@@ -707,10 +199,37 @@ function RowBrowser({
       offsets.length === 1
     )
       state.retry();
+    if (next.action === "search") setSort(undefined);
+    setInitial(undefined);
+    setAdding(false);
     setSelection(next);
     setOffsets(FIRST_PAGE);
   };
 
+  function filter(conditions: Condition[]) {
+    const prior =
+      selection.action === "filter" && adding ? selection.conditions : [];
+    if (prior.length + conditions.length > 8) {
+      setSearchError("Use up to eight conditions.");
+      return;
+    }
+    setQuery("");
+    setSearchError("");
+    apply({ action: "filter", conditions: [...prior, ...conditions] });
+  }
+  const onApply = (next: Selection) => {
+    if (next.action === "filter") filter(next.conditions);
+  };
+  const viewParams = {
+    criteria:
+      selection.action === "filter"
+        ? JSON.stringify(selection.conditions)
+        : undefined,
+    search: selection.action === "search" ? selection.query : undefined,
+    sort: sort?.column,
+    desc: sort?.descending ? "1" : undefined,
+    columns: projection,
+  };
   return (
     <section className="min-w-0 rounded-lg border" aria-label="Indexed rows">
       <header className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
@@ -834,7 +353,7 @@ function RowBrowser({
               </PopoverContent>
             </Popover>
           )}
-          {(!index.sharded || equality) && (
+          {(!index.sharded || equality || indexed.length > 0) && (
             <Button
               size="sm"
               variant={filterOpen ? "secondary" : "outline"}
@@ -845,6 +364,7 @@ function RowBrowser({
               <FilterIcon /> Filter
             </Button>
           )}
+          <ViewTools view={studio} params={viewParams} />
           {index.converted_parquet && (
             <Button asChild size="sm" variant="outline">
               <a
@@ -858,7 +378,8 @@ function RowBrowser({
         </div>
       </header>
       {(index.columnar || index.sharded) && (
-        <ServerCounts
+        <ServerSql
+          account={account}
           key={JSON.stringify([repo.id, rev, config, split])}
           csrf={csrf}
           sharded={index.sharded}
@@ -867,6 +388,9 @@ function RowBrowser({
           config={config}
           split={split}
         />
+      )}
+      {repo.can_admin && !repo.archived && (
+        <Exports view={studio} rows={index.rows} csrf={csrf} />
       )}
       {searchError && (
         <p
@@ -878,41 +402,115 @@ function RowBrowser({
         </p>
       )}
       <div id={filterControls} hidden={!filterOpen}>
-        {equality ? (
-          <IntegerFilterForm column={equality.name} onApply={apply} />
+        {equality && indexed.length <= 1 ? (
+          <IntegerFilterForm column={equality.name} onApply={onApply} />
         ) : (
-          !index.sharded && (
-            <FilterForm
-              columns={visibleColumns}
-              seed={seed}
-              onApply={(next) => {
-                setQuery("");
-                setSearchError("");
-                apply(next);
-              }}
-            />
+          (!index.sharded || indexed.length > 0) && (
+            <>
+              {!index.sharded && (
+                <p className="px-3 pt-2 text-xs text-muted-foreground">
+                  Use a JSON pointer for nested fields, such as
+                  /metadata/language.
+                </p>
+              )}
+              <FilterForm
+                columns={
+                  index.sharded
+                    ? indexed
+                    : Array.from(
+                        new Set([
+                          ...visibleColumns,
+                          ...(profile?.columns.map((c) => c.name) ?? []),
+                        ]),
+                      )
+                }
+                seed={seed}
+                onApply={onApply}
+              />
+            </>
           )
         )}
       </div>
-      {selection.action !== "rows" && (
+      {(selection.action !== "rows" || sort) && (
         <div className="flex flex-wrap items-center gap-2 border-b bg-muted/30 px-3 py-2 text-sm">
-          <span className="min-w-0 break-all">
-            {selection.action === "search"
-              ? `Search results for “${selection.query}”`
-              : `${selection.column} ${OPERATORS.find(([operator]) => operator === selection.op)?.[1].toLowerCase()} ${selection.value}`}
-          </span>
+          {selection.action === "search" && (
+            <span className="break-all">
+              Search results for “{selection.query}” · Clear search to sort
+            </span>
+          )}
+          {selection.action === "filter" && (
+            <>
+              {selection.conditions.map((c, i) => (
+                <span
+                  key={i}
+                  className="min-w-0 break-all rounded border px-2 py-1"
+                >
+                  {i > 0 && "AND "}
+                  {c.column}{" "}
+                  {OPERATORS.find(
+                    ([operator]) => operator === c.op,
+                  )?.[1].toLowerCase()}{" "}
+                  {c.value}
+                  <Button
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label={`Remove condition ${i + 1}`}
+                    onClick={() => {
+                      const conditions = selection.conditions.filter(
+                        (_, j) => i !== j,
+                      );
+                      apply(
+                        conditions.length
+                          ? { action: "filter", conditions }
+                          : { action: "rows" },
+                      );
+                    }}
+                  >
+                    <XIcon />
+                  </Button>
+                </span>
+              ))}
+              {selection.conditions.length < 8 && (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  aria-pressed={adding}
+                  onClick={() => {
+                    setAdding(!adding);
+                    setFilterOpen(true);
+                  }}
+                >
+                  {adding ? "Adding AND condition" : "Add condition"}
+                </Button>
+              )}
+            </>
+          )}
+          {sort && (
+            <span>
+              Sorted by {sort.column} {sort.descending ? "↓" : "↑"}
+            </span>
+          )}
           <Button
             size="xs"
             variant="ghost"
             onClick={() => {
               setQuery("");
               setSearchError("");
+              setSort(undefined);
               apply({ action: "rows" });
             }}
           >
-            <XIcon /> Clear
+            <XIcon />
+            Clear
           </Button>
         </div>
+      )}
+      {profile && view === "table" && (
+        <p className="border-b px-3 py-1 text-xs text-muted-foreground">
+          Column summaries · full split
+          {index.sharded ? " · indexed fields only" : ""}
+          {index.sharded || index.columnar ? " · sort opens a SQL draft" : ""}
+        </p>
       )}
       <Result state={state} timingLabel="Dataset rows">
         {() =>
@@ -938,7 +536,41 @@ function RowBrowser({
                     />
                   </Suspense>
                 ) : (
-                  <RowsTable rows={page.rows} columns={visibleColumns} />
+                  <RowsTable
+                    edit={edit}
+                    rows={page.rows}
+                    columns={visibleColumns}
+                    view={studio}
+                    profile={profile}
+                    initial={initial}
+                    projection={projection}
+                    sort={sort}
+                    filter={filter}
+                    declared={index.columns}
+                    onSort={
+                      selection.action === "search"
+                        ? undefined
+                        : (next) => {
+                            setSort(next);
+                            apply(selection);
+                          }
+                    }
+                    sqlSort={
+                      index.columnar || index.sharded
+                        ? (name, desc) =>
+                            pinned(studio, {
+                              panel: "sql",
+                              engine: index.sharded ? "server" : "browser",
+                              sql: sortedSql(
+                                selection,
+                                name,
+                                desc,
+                                !!index.sharded,
+                              ),
+                            })
+                        : undefined
+                    }
+                  />
                 )
               ) : (
                 <p
@@ -982,38 +614,33 @@ function RowBrowser({
               ` · First ${MAX_COLUMNS} columns shown.`}
           </p>
           <nav aria-label="Dataset row pages" className="flex flex-wrap gap-2">
-            {selection.action === "rows" &&
-              (index.columnar || index.sharded) && (
-                <form
-                  className="flex items-center gap-1"
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    const row = Number(
-                      new FormData(event.currentTarget).get("row"),
-                    );
-                    if (
-                      Number.isSafeInteger(row) &&
-                      row > 0 &&
-                      row <= index.rows
-                    )
-                      setOffsets([{ offset: String(row - 1) }]);
-                  }}
-                >
-                  <Input
-                    aria-label="Row number"
-                    name="row"
-                    type="number"
-                    min={1}
-                    max={index.rows}
-                    required
-                    placeholder="Row"
-                    className="h-8 w-32"
-                  />
-                  <Button size="sm" variant="outline" type="submit">
-                    Go to row
-                  </Button>
-                </form>
-              )}
+            {selection.action === "rows" && !sort && (
+              <form
+                className="flex items-center gap-1"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  const row = Number(
+                    new FormData(event.currentTarget).get("row"),
+                  );
+                  if (Number.isSafeInteger(row) && row > 0 && row <= index.rows)
+                    setOffsets([{ offset: String(row - 1) }]);
+                }}
+              >
+                <Input
+                  aria-label="Row number"
+                  name="row"
+                  type="number"
+                  min={1}
+                  max={index.rows}
+                  required
+                  placeholder="Row"
+                  className="h-8 w-32"
+                />
+                <Button size="sm" variant="outline" type="submit">
+                  Go to row
+                </Button>
+              </form>
+            )}
             <Button
               variant="outline"
               size="sm"
@@ -1044,12 +671,15 @@ function RowBrowser({
 }
 
 export function IndexedRows({
+  account,
+  params,
   repo,
   rev,
   config,
   split,
   csrf,
   seed,
+  edit,
 }: Address & { csrf: string; seed?: FilterSeed }) {
   const state = useRequest<Index>(
     endpoint(repo, "datasets/index", { rev, config, split }),
@@ -1057,6 +687,16 @@ export function IndexedRows({
     undefined,
     POLL,
   );
+  let initialSelection: Selection;
+  try {
+    initialSelection = restored(params);
+  } catch {
+    return (
+      <p className="notice" role="alert">
+        Invalid saved filters. Open Rows to reset the selection.
+      </p>
+    );
+  }
   if (state.loading)
     return (
       <Skeleton
@@ -1080,6 +720,10 @@ export function IndexedRows({
           />
         ) : index.commit === rev ? (
           <RowBrowser
+            edit={edit}
+            initialSelection={initialSelection}
+            account={account}
+            params={params}
             repo={repo}
             rev={rev}
             config={config}

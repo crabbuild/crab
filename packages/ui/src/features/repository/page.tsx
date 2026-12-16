@@ -990,6 +990,9 @@ export function RepositoryPage({
                   fallback={<div className="notice">Loading Data Studio…</div>}
                 >
                   <RepositoryDatasets
+                    theme={theme}
+                    codeThemes={codeThemes}
+                    account={account}
                     key={`${repo.id}:${rev ?? ""}`}
                     repo={repo}
                     refs={data}

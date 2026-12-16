@@ -82,6 +82,7 @@ type Library = (typeof libraries)[number];
 type Selection = {
   repo: Pick<Repository, "id" | "owner" | "name" | "visibility">;
   rev: string;
+  hub?: string;
   config: string;
   split: string;
 };
@@ -182,16 +183,18 @@ export function UseDatasetWith({
   const browserExample =
     library && "browser" in library ? browserExamples[library.browser] : null;
   const openingExample = useRef(false);
-  const { repo, rev, config, split } = selection;
+  const { repo, rev, config, split, hub } = selection;
+  const hubClient = library?.name === "Hugging Face Datasets" && hub;
   const source = new URL(endpoint(repo, "datasets"), window.location.origin);
   source.search = "";
   const privateRepo = repo.visibility === "private";
+  const destination = hubClient ? new URL(hubClient) : source;
   const insecure =
     privateRepo &&
-    source.protocol !== "https:" &&
-    !["localhost", "127.0.0.1", "[::1]"].includes(source.hostname);
+    destination.protocol !== "https:" &&
+    !["localhost", "127.0.0.1", "[::1]"].includes(destination.hostname);
   const files = useRequest<SourcePage>(
-    library && !insecure
+    library && !insecure && !hubClient
       ? endpoint(repo, "datasets/source", { rev, config, split })
       : null,
     repo.id,
@@ -199,9 +202,25 @@ export function UseDatasetWith({
   const page = files.data;
   const invalid = page && (page.commit !== rev || !page.files.length);
   const code =
-    library && page && !invalid && !insecure
-      ? snippet(selection, library, source, page)
-      : "";
+    hubClient && !insecure
+      ? [
+          "import os",
+          `os.environ["HF_ENDPOINT"] = ${JSON.stringify(hub)}`,
+          "from datasets import load_dataset",
+          "",
+          "data = load_dataset(",
+          `    ${JSON.stringify(repo.owner + "/" + repo.name)}, name=${JSON.stringify(config)},`,
+          `    revision=${JSON.stringify(rev)}, split=${JSON.stringify(split)},`,
+          privateRepo
+            ? '    token=os.environ["HF_TOKEN"], streaming=True,'
+            : "    token=False, streaming=True,",
+          ")",
+          "for row in data.take(5):",
+          "    print(row)",
+        ].join("\n")
+      : library && page && !invalid && !insecure
+        ? snippet(selection, library, source, page)
+        : "";
   return (
     <>
       <DropdownMenu modal={false}>
@@ -245,11 +264,23 @@ export function UseDatasetWith({
           <DialogHeader>
             <DialogTitle>Use with {library?.name}</DialogTitle>
             <DialogDescription>
-              Paste and run this block in a local Python virtual environment or
-              an external notebook. It installs dependencies and loads this
-              split.
-              {privateRepo &&
-                " Enter a read token from Git access when prompted."}
+              {hubClient ? (
+                <>
+                  Install <code>datasets</code> and run in a fresh Python
+                  process.{" "}
+                  {privateRepo &&
+                    "Set HF_TOKEN to a Crab personal access token with repo scope. "}
+                  Streams the selected split at commit {rev.slice(0, 10)}.
+                </>
+              ) : (
+                <>
+                  Paste and run this block in a local Python virtual environment
+                  or an external notebook. It installs dependencies and loads
+                  this split.
+                  {privateRepo &&
+                    " Enter a read token from Git access when prompted."}
+                </>
+              )}
             </DialogDescription>
           </DialogHeader>
           {browserExample && (

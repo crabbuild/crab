@@ -48,6 +48,7 @@ import { PanelRightCloseIcon, PanelRightOpenIcon } from "lucide-react";
 
 import { mergeStatusSummary, type MergeStatusIcon } from "./merge";
 
+import { PullDatasets } from "../repository/datasets/comparison";
 import { PullCommits } from "./commits";
 import { PullCodeOwners } from "./codeowners";
 import { PullConversation } from "./conversation";
@@ -538,6 +539,13 @@ export function PullDetail({
               </Link>
             </nav>
           </div>
+          {tab !== "checks" && data.branches_available && (
+            <PullDatasets
+              key={data.base_oid + data.head_oid}
+              before={{ repo, rev: data.base_oid }}
+              after={{ repo: data.head_repository ?? repo, rev: data.head_oid }}
+            />
+          )}
           {tab !== "checks" && !data.branches_available && (
             <div className="notice error">
               {publicReader

@@ -1,3 +1,5 @@
+import type { CodeThemes } from "@/lib/code-theme";
+import { RepositoryMarkdown } from "../files/markdown";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
@@ -7,8 +9,6 @@ import {
   endpoint,
   navigate,
   parentHex,
-  request,
-  RequestFailure,
   useRequest,
   type Entry,
   type Page,
@@ -37,7 +37,6 @@ import {
 import {
   lazy,
   Suspense,
-  useCallback,
   useId,
   useMemo,
   useRef,
@@ -52,11 +51,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { storedContent } from "../files/content";
-import { MAX_PREVIEW_BYTES } from "../files/previews/model";
 import { queryFormat } from "../files/previews/data/query";
 import { RevisionPicker } from "../refs/picker";
+import { Lineage } from "./lineage";
+import { loadManifest } from "./manifest";
 import { IndexedRows } from "./indexed-rows";
+import { DatasetWorkbench, SplitSql } from "./sql";
 import { SplitProfile } from "./profile";
 import type { ProjectFile } from "./python-project";
 import { UseDatasetWith } from "./use-with";
@@ -68,150 +68,11 @@ import {
   pathHex,
 } from "./model";
 
-const DataWorkbench = lazy(() =>
-  import("../files/previews/data/workbench").then((module) => ({
-    default: module.DataWorkbench,
-  })),
-);
 const PythonWorkbench = lazy(() => import("./python-workbench"));
 const MANIFEST_HEX = pathHex(MANIFEST_PATH);
 
 type Address = { repo: Repository; rev: string };
 type StudioLink = (selection?: Record<string, string | undefined>) => string;
-
-async function loadManifest(
-  ...args: Parameters<typeof request<DatasetManifest>>
-) {
-  const start = performance.now();
-  try {
-    const { data, timing } = await request<DatasetManifest>(...args);
-    const revision = new URLSearchParams(args[0].split("?")[1]).get("rev");
-    if (data.commit !== revision)
-      throw new Error(
-        "The split list changed revisions. Try loading it again.",
-      );
-    return { data, timing };
-  } catch (error) {
-    if (error instanceof RequestFailure && error.status === 404)
-      return {
-        data: null,
-        timing: {
-          url: args[0],
-          roundtrip: performance.now() - start,
-          server: null,
-        },
-      };
-    throw error;
-  }
-}
-
-function DatasetWorkbench({
-  repo,
-  rev,
-  files,
-  name,
-  historyId,
-}: Address & { files: string[]; name: string; historyId: string }) {
-  const urls = useMemo(
-    () =>
-      files.map((path_hex) =>
-        endpoint(repo, "file-preview", { rev, path_hex }),
-      ),
-    [files, repo, rev],
-  );
-  const load = useCallback(
-    async (
-      ...[address, ...requestOptions]: Parameters<typeof request<FilePreview>>
-    ) => {
-      const start = performance.now();
-      const entries = [];
-      // Keep per-split metadata fan-out bounded before the engine opens ranges.
-      for (let offset = 0; offset < urls.length; offset += 8) {
-        entries.push(
-          ...(await Promise.all(
-            urls
-              .slice(offset, offset + 8)
-              .map((url) => request<FilePreview>(url, ...requestOptions)),
-          )),
-        );
-      }
-      return {
-        data: entries.map(({ data }, index) => {
-          const path = files[index];
-          const file = displayHex(path);
-          if (data.commit !== rev || !/^100(644|755)$/.test(data.mode))
-            throw new Error(`${file} must be a regular file at this commit.`);
-          const stored = storedContent(data.classification);
-          const size = stored ? data.stored_size : data.size;
-          if (!Number.isSafeInteger(size) || size === undefined || size < 0)
-            throw new Error(`The stored size of ${file} is unavailable.`);
-          return {
-            size,
-            url: endpoint(repo, stored?.route ?? "blob", {
-              rev,
-              path_hex: path,
-            }),
-          };
-        }),
-        timing: {
-          url: address,
-          roundtrip: performance.now() - start,
-          server: null,
-        },
-      };
-    },
-    [files, repo, rev, urls],
-  );
-  const format = queryFormat(displayHex(files[0]));
-  const state = useRequest(format ? urls[0] : null, repo.id, load);
-  const source = useMemo(() => {
-    if (!state.data) return;
-    return {
-      url: state.data[0].url,
-      size: state.data.reduce((total, file) => total + file.size, 0),
-      shardUrls:
-        state.data.length > 1 ? state.data.map((file) => file.url) : undefined,
-    };
-  }, [state.data]);
-  if (!format) return <p className="notice">Choose a supported data file.</p>;
-  return (
-    <Result state={state} timingLabel="Dataset files">
-      {() =>
-        source &&
-        (["sqlite", "arrow"].includes(format) &&
-        source.size > MAX_PREVIEW_BYTES ? (
-          <div className="notice" role="status">
-            <p>
-              Interactive {format === "sqlite" ? "SQLite" : "Arrow"} previews
-              are limited to {formatBytes(MAX_PREVIEW_BYTES)}. This file is{" "}
-              {formatBytes(source.size)}.
-            </p>
-            <a className="underline" href={source.url}>
-              Download file
-            </a>
-          </div>
-        ) : (
-          <div className="overflow-hidden rounded-lg border">
-            <Suspense
-              fallback={
-                <div className="notice" role="status">
-                  <Spinner /> Loading workbench…
-                </div>
-              }
-            >
-              <DataWorkbench
-                {...source}
-                format={format}
-                name={name}
-                historyId={historyId}
-              />
-            </Suspense>
-          </div>
-        ))
-      }
-    </Result>
-  );
-}
 
 function DatasetFiles({
   repo,
@@ -345,7 +206,64 @@ function DatasetFiles({
   );
 }
 
+function DatasetCard({
+  repo,
+  rev,
+  path,
+  theme,
+  codeThemes,
+}: Address & {
+  path: string;
+  theme: "light" | "dark";
+  codeThemes: CodeThemes;
+}) {
+  const path_hex = pathHex(path);
+  const state = useRequest<FilePreview>(
+    endpoint(repo, "file-preview", { rev, path_hex }),
+    repo.id,
+  );
+  return (
+    <section
+      className="min-w-0 rounded-lg border p-4"
+      aria-label="Dataset card"
+    >
+      <Result state={state} timingLabel="Dataset card">
+        {(file) =>
+          file.commit === rev && file.preview.state === "inline" ? (
+            <RepositoryMarkdown
+              repo={repo}
+              revision={rev}
+              rev={rev}
+              directory={parentHex(path_hex)}
+              theme={theme}
+              codeThemes={codeThemes}
+            >
+              {file.preview.text
+                .replace(
+                  /^\uFEFF?---[ \t]*\r?\n[\s\S]*?\n---[ \t]*(?:\r?\n|$)/,
+                  "",
+                )
+                .trim() || "No description in this dataset card."}
+            </RepositoryMarkdown>
+          ) : (
+            <p>This card has no inline text preview.</p>
+          )
+        }
+      </Result>
+      <Link
+        className="text-xs underline"
+        href={repoHref(repo, { rev, path: path_hex, kind: "Blob" })}
+      >
+        Open card source
+      </Link>
+    </section>
+  );
+}
+
 function DatasetSplits({
+  theme,
+  codeThemes,
+  account,
   repo,
   rev,
   manifest,
@@ -353,13 +271,18 @@ function DatasetSplits({
   href,
   csrf,
   revisionControls,
+  refs,
   branch,
 }: Address & {
   manifest: DatasetManifest;
+  theme: "light" | "dark";
+  codeThemes: CodeThemes;
+  account: string | null;
   params: URLSearchParams;
   href: StudioLink;
   csrf: string;
   revisionControls: ReactNode;
+  refs: Refs;
   branch?: string;
 }) {
   const controlId = useId();
@@ -383,8 +306,9 @@ function DatasetSplits({
   const panel =
     requestedPanel === "python" && split?.viewer
       ? "python"
-      : (requestedPanel === "sql" && !split?.sharded) ||
-          requestedPanel === "profile"
+      : requestedPanel === "sql" ||
+          requestedPanel === "profile" ||
+          (requestedPanel === "card" && manifest.card)
         ? requestedPanel
         : undefined;
   const showingSql = panel === "sql" || !split?.viewer;
@@ -399,7 +323,7 @@ function DatasetSplits({
       filterType === "null")
       ? { column: filterColumn, kind: filterType }
       : undefined;
-  const key = JSON.stringify([repo.id, rev, config, split?.split]);
+  const key = JSON.stringify([repo.id, rev, config, split?.split, account]);
   function closeControls() {
     if (controlsOpen) controlsTrigger.current?.focus();
     setControlsOpen(false);
@@ -579,20 +503,18 @@ function DatasetSplits({
                   <GraphIcon /> Profile
                 </Link>
               </Button>
-              {!split.sharded && (
-                <Button
-                  asChild
-                  size="sm"
-                  variant={showingSql ? "secondary" : "outline"}
+              <Button
+                asChild
+                size="sm"
+                variant={showingSql ? "secondary" : "outline"}
+              >
+                <Link
+                  href={href({ config, split: split.split, panel: "sql" })}
+                  aria-current={showingSql ? "page" : undefined}
                 >
-                  <Link
-                    href={href({ config, split: split.split, panel: "sql" })}
-                    aria-current={showingSql ? "page" : undefined}
-                  >
-                    <CodeIcon /> SQL workbench
-                  </Link>
-                </Button>
-              )}
+                  <CodeIcon /> SQL workbench
+                </Link>
+              </Button>
               <Button asChild size="sm" variant="outline">
                 <Link
                   href={href({ config, split: split.split, panel: "python" })}
@@ -606,25 +528,52 @@ function DatasetSplits({
             {manifest.card && (
               <Button asChild variant="ghost" size="sm">
                 <Link
-                  href={repoHref(repo, {
-                    rev,
-                    path: pathHex(manifest.card),
-                    kind: "Blob",
-                  })}
+                  href={href({ config, split: split?.split, panel: "card" })}
+                  aria-current={panel === "card" ? "page" : undefined}
                 >
                   <BookIcon /> Dataset card
                 </Link>
               </Button>
             )}
-            <Button asChild variant="ghost" size="sm">
-              <Link
-                href={repoHref(repo, { rev, path: MANIFEST_HEX, kind: "Blob" })}
-              >
-                Manifest
-              </Link>
-            </Button>
+            {manifest.imported && (
+              <Button asChild variant="ghost" size="sm">
+                <Link
+                  href={repoHref(repo, {
+                    rev,
+                    path: pathHex("huggingface-source.json"),
+                    kind: "Blob",
+                  })}
+                >
+                  Import provenance
+                </Link>
+              </Button>
+            )}
+            {manifest.definition === "manifest" ? (
+              <Button asChild variant="ghost" size="sm">
+                <Link
+                  href={repoHref(repo, {
+                    rev,
+                    path: MANIFEST_HEX,
+                    kind: "Blob",
+                  })}
+                >
+                  Manifest
+                </Link>
+              </Button>
+            ) : (
+              <span className="text-xs text-muted-foreground">
+                {manifest.definition === "readme"
+                  ? "From README"
+                  : "Detected from files"}
+              </span>
+            )}
             {split?.viewer && (
               <UseDatasetWith
+                hub={
+                  manifest.definition === "readme"
+                    ? repo.huggingface_endpoint
+                    : undefined
+                }
                 key={key}
                 repo={repo}
                 rev={rev}
@@ -651,7 +600,25 @@ function DatasetSplits({
       )}
       {split ? (
         <>
-          {panel === "python" ? (
+          {panel !== "python" && split.viewer && (
+            <Lineage
+              key={"lineage:" + key}
+              repo={repo}
+              refs={refs}
+              branch={branch}
+              manifest={manifest}
+              split={split}
+            />
+          )}
+          {panel === "card" && manifest.card ? (
+            <DatasetCard
+              repo={repo}
+              rev={rev}
+              path={manifest.card}
+              theme={theme}
+              codeThemes={codeThemes}
+            />
+          ) : panel === "python" ? (
             <Suspense
               fallback={
                 <div className="notice" role="status">
@@ -671,12 +638,14 @@ function DatasetSplits({
               />
             </Suspense>
           ) : showingSql ? (
-            <DatasetWorkbench
-              key={key}
-              repo={repo}
-              rev={rev}
+            <SplitSql
+              key={key + params.toString()}
+              view={{ repo, rev, config, split: split.split, account }}
               files={files}
-              name={`${config} / ${split.split}`}
+              sharded={split.sharded}
+              viewer={split.viewer}
+              params={params}
+              csrf={csrf}
               historyId={key}
             />
           ) : showingProfile ? (
@@ -707,7 +676,18 @@ function DatasetSplits({
             />
           ) : (
             <IndexedRows
-              key={key}
+              edit={
+                branch &&
+                repo.access === "write" &&
+                !repo.archived &&
+                split.files.length === 1 &&
+                /\.(jsonl|ndjson)$/i.test(split.files[0])
+                  ? { branch, path_hex: files[0] }
+                  : undefined
+              }
+              key={key + params.toString()}
+              params={params}
+              account={account}
               repo={repo}
               rev={rev}
               config={config}
@@ -727,6 +707,9 @@ function DatasetSplits({
 }
 
 export default function RepositoryDatasets({
+  theme,
+  codeThemes,
+  account,
   repo,
   refs,
   revision,
@@ -736,6 +719,9 @@ export default function RepositoryDatasets({
 }: {
   repo: Repository;
   refs: Refs;
+  theme: "light" | "dark";
+  codeThemes: CodeThemes;
+  account: string | null;
   revision?: string;
   rev?: string;
   url: URL;
@@ -798,6 +784,15 @@ export default function RepositoryDatasets({
           "column",
           "filter_column",
           "filter_type",
+          "criteria",
+          "sort",
+          "desc",
+          "columns",
+          "search",
+          "row",
+          "sql",
+          "engine",
+          "scan",
         ].map((key) => [key, params.get(key) ?? undefined]),
       ),
       repository_id: repo.id,
@@ -903,6 +898,9 @@ export default function RepositoryDatasets({
               {(data) =>
                 data && (
                   <DatasetSplits
+                    theme={theme}
+                    codeThemes={codeThemes}
+                    account={account}
                     repo={repo}
                     rev={commit}
                     manifest={data}
@@ -910,6 +908,7 @@ export default function RepositoryDatasets({
                     href={href}
                     csrf={csrf}
                     branch={branch}
+                    refs={refs}
                     revisionControls={revisionControls}
                   />
                 )

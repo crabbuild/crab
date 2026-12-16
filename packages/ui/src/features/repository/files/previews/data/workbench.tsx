@@ -48,7 +48,11 @@ import { SqlEditor, type SqlEditorHandle } from "./editor";
 
 const DataCharts = lazy(() => import("../../../datasets/charts"));
 
-type Props = QuerySource & { historyId?: string };
+type Props = QuerySource & {
+  historyId?: string;
+  initialSql?: string;
+  queryTools?: (sql: string) => React.ReactNode;
+};
 
 type RunMode = "query" | "explain";
 type EnginePhase = "starting" | "ready" | "running" | "cancelling" | "failed";
@@ -271,6 +275,8 @@ function queryError(reason: unknown, summary: string): WorkbenchError {
 }
 
 export function DataWorkbench({
+  initialSql,
+  queryTools,
   bytes,
   format,
   historyId,
@@ -282,7 +288,7 @@ export function DataWorkbench({
   const historyKey = `crab:data-workbench:${historyId ?? url}`;
   const [generation, setGeneration] = useState(0);
   const [session, setSession] = useState<QuerySession>();
-  const [queryDraft, setQueryDraft] = useState<string>();
+  const [queryDraft, setQueryDraft] = useState<string | undefined>(initialSql);
   const query = queryDraft ?? session?.defaultQuery ?? defaultDataQuery();
   const [result, setResult] = useState<QueryResult & { mode: RunMode }>();
   const [error, setError] = useState<WorkbenchError>();
@@ -345,11 +351,13 @@ export function DataWorkbench({
         if (!value) return;
         opened = value;
         if (!active) return value.close();
-        const initial = await value.query(value.defaultQuery);
+        const initial = initialSql
+          ? undefined
+          : await value.query(value.defaultQuery);
         if (active && id === request.current) {
           setSession(value);
           setRelationName(value.relations[0]?.name);
-          setResult({ ...initial, mode: "query" });
+          if (initial) setResult({ ...initial, mode: "query" });
           setPhase("ready");
           if (restarting.current) {
             restarting.current = false;
@@ -496,6 +504,7 @@ export function DataWorkbench({
             <span>Local only</span>
           </div>
         </div>
+        {queryTools?.(query)}
         <SqlEditor
           ref={editor}
           defaultRelation={selectedRelation?.name}
