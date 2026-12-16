@@ -1079,6 +1079,63 @@ worker readiness and stopped once at account provisioning with HTTP 409.
 An unchanged run with a fresh prefix recovered two tasks per retry and
 matched the original commit for both scalar and grouped queries.
 
+#### Build-free mixed SQL on local RustFS
+
+The earlier 413 to 497 ms admission comparison included concurrent
+builds. Each comparison below used a fresh control. Two clients on one
+account repeated the [undelayed workload](#undelayed-mixed-releases-on-local-rustfs)
+in 12 pairs of trials, six in each order. Each trial used one warm-up
+wave and 40 timed waves. The client verified the Arrow rows, Git commit,
+local execution and response timing. Stage percentiles use per-request
+totals. Native receipts counted the accepted claims and releases.
+A process sampler checked for Cargo, Rust compilers, Clippy and other
+build tools roughly every quarter second. Detecting a build disqualified
+both halves of the pair. Interrupted pairs were repeated in full.
+This does not control other host activity or storage latency.
+
+The first comparison used `660eac942eb` and the instrumented server
+`2d7b321f129` before rebasing. All 1,920 queries matched across 1,595
+build checks. Admission p95 rose from 308 to 353 ms and release p95
+from 372 to 400 ms. Fourteen of 480 revised waves split the claim.
+Nine hit the 12 ms deadline and five reported zero collection time.
+An opener could stop counting as a sibling before taking the queue
+lock, allowing another opener to dispatch alone.
+
+The follow-up `b59b1cc2a7a` closes that gap and allows up to 32 ms
+for a known sibling, or 40 ms on a full node. Against `660eac942eb`,
+all 1,920 queries matched with 1,278 build checks. All 480 waves shared
+one admission on the revised server, up from 477. Release commands
+rose from 716 to 738. The control predates the package registry changes
+on `0232b943c7f`. To isolate the enqueue change, the last comparison
+used `b2c38150827` as its control on that same base.
+
+| Comparison | Admission p95 (ms) | Release p95 (ms) | End-to-end p95 (ms) |
+| --- | ---: | ---: | ---: |
+| Original control → follow-up | 192.58 → 216.75 | 217.30 → 227.15 | 496.94 → 528.56 |
+| Same base, before → after enqueue fix | 190.94 → 179.01 | 221.73 → 212.88 | 458.09 → 456.81 |
+
+All 1,920 queries matched in the same-base comparison, with 1,238 build
+checks. Every revised wave shared admission, up from 476 of 480. Release
+commands rose from 722 to 746. Admission p95 fell in six of twelve pairs
+and release p95 in five. Omitting one pair at a time moved the admission
+change between an 8.2% decrease and a 0.8% increase. The 6.2% pooled
+admission improvement in this comparison does not establish a consistent
+improvement over the original control. Across the three comparisons,
+ten interrupted pairs were rescheduled.
+
+The following means cover the slowest 5% of each stage separately on
+the revised server in the same-base comparison. Each row uses the same
+requests for all four components.
+
+| Stage | Collection (ms) | Dispatch (ms) | Cell command (ms) | Handoff (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Admission | 0.09 | 0.01 | 210.82 | 0.04 |
+| Release | 10.64 | 43.00 | 252.36 | 0.04 |
+
+The Cell command dominated both tails. The next measurement should
+separate ingress, transaction execution and Cellar's durability gate
+inside that call. More collection time cannot remove those costs.
+
 #### Local recovery drill
 
 Use a mounted scratch directory for `TMPDIR`. Install RustFS and the AWS
