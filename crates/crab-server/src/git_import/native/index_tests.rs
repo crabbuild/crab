@@ -144,3 +144,17 @@ async fn failed_stream_drains_admission_and_never_enters_origin_completion() {
         assert_eq!(completed.load(Ordering::SeqCst), 0);
     }
 }
+
+#[test]
+fn resident_ranges_cross_upload_parts_without_read_windows() {
+    use crab_git::pack_stream::EntrySource;
+    let mut pack = Resident {
+        parts: vec![
+            Bytes::from_static(b"abc"),
+            Bytes::from_static(b"def"),
+            Bytes::from_static(b"gh"),
+        ],
+    };
+    assert_eq!(pack.read(2, 7).unwrap(), b"cdefg");
+    assert_eq!(pack.read(3, 6).unwrap(), b"def");
+}

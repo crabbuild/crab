@@ -645,6 +645,8 @@ namespaces, such as provider pull-request refs (`refs/pull/*`) and notes, are
 not imported, and history reachable only from them is never fetched. Git LFS
 payloads named by imported pointer files are copied from the source's LFS batch
 API and verified by SHA-256 and size before any ref becomes visible.
+Crab checks up to 16 distinct LFS object IDs concurrently for existing payloads
+and downloads up to four missing payloads at a time.
 
 External imports inspect committed Git filter intent across the complete imported
 history. Ordinary pointer-shaped reports retain their exact Git bytes and an
@@ -656,12 +658,14 @@ An import never clones to local disk. Crab fetches one pack over Git protocol v2
 smart HTTP and streams it into a staging object under
 `.crab/http-server/v1/git-imports/staging/` while it verifies every pack frame.
 A pack smaller than the 16 MiB multipart part size is staged in one write.
-The worker reuses those resident bytes for object verification and publication,
-and can verify objects while acquiring publication leases. Larger packs stream
-from staging. Both paths apply the same object rules as a push and publish the
-pack with its deltas intact. A resumed new-format job loads its original saved snapshot before contacting
-the source, reuses a complete staged pack without rediscovering refs, and a
-published import deletes that staging pack. The immutable snapshot contains the
+For packs up to 256 MiB, the worker reuses the upload buffers for verification
+and publication. It can verify these bytes while acquiring publication leases.
+Larger packs stream from staging. Both paths apply the same object rules as a
+push and publish the pack with its deltas intact. A resumed new-format job
+verifies its saved snapshot once before contacting the source and reuses a
+complete staged pack without rediscovering refs. The same 256 MiB limit applies
+when retaining bytes from the recovery scan. A published import deletes the
+staging pack. The immutable snapshot contains the
 complete selected branch/tag map, default branch and peeled tag targets; its
 hash/length descriptor is pinned by the leased job CAS before destination
 reservation or staging. It is limited to 100,000 refs and 32 MiB encoded bytes;
@@ -674,7 +678,7 @@ Stock-Git forks rebuild only these saved refs and HEAD in their isolated bare
 mirror. Initial pull mirrors use the same recovery contract; later syncs continue
 following the upstream's new refs. An import accepts packs up to
 64 GiB with at most 10 million objects of up to 256 MiB each, and holds at most
-about 1 GiB of delta bases and read windows while it reconstructs objects.
+about 1 GiB of cached delta bases and pack bytes while it reconstructs objects.
 
 | Endpoint | Contract |
 | --- | --- |

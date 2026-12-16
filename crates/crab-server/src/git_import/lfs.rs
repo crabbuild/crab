@@ -19,6 +19,7 @@ use crate::repository::Repository;
 
 const MEDIA_TYPE: &str = "application/vnd.git-lfs+json";
 const BATCH_OBJECTS: usize = 100;
+const PARALLEL_HEADS: usize = 16;
 const PARALLEL_DOWNLOADS: usize = 4;
 const MAX_BATCH_RESPONSE: usize = 16 * 1024 * 1024;
 
@@ -96,7 +97,7 @@ pub(super) async fn copy(
             .await
             .map_err(|error| ImportError::Setup(crate::Error::Billing(Box::new(error))))?;
     }
-    let copied = download_missing(source, token, repository, &wanted, cancel).await?;
+    let copied = download_missing(source, token, repository, wanted, cancel).await?;
     crab_read::dependency_proof::verify_capsule_dependencies_except_prepared(
         &repository.layout,
         &crab_metadata::capsule_protocol::PointerCatalog::new(),
@@ -138,19 +139,33 @@ async fn download_missing(
     source: &str,
     token: Option<&str>,
     repository: &Repository,
-    wanted: &BTreeMap<[u8; 32], u64>,
+    wanted: BTreeMap<[u8; 32], u64>,
     cancel: &CancellationToken,
 ) -> Result<BTreeSet<[u8; 32]>, ImportError> {
     let store = crab_lfs::LfsObjectStore::new(
         repository.layout.store().clone(),
         repository.layout.repo_prefix(),
     );
+    // Check each distinct OID once. Preserve the sorted batch order while
+    // overlapping metadata latency independently of the payload memory limit.
+    let checks = futures_util::stream::iter(wanted.into_iter().map(|(oid, size)| {
+        let store = &store;
+        async move {
+            if cancel.is_cancelled() {
+                return Err(ImportError::Cancelled);
+            }
+            let exists = store.exists(&oid).await.map_err(lfs)?;
+            Ok((oid, size, exists))
+        }
+    }))
+    .buffered(PARALLEL_HEADS);
+    tokio::pin!(checks);
     let mut missing = Vec::new();
-    for (oid, size) in wanted {
-        if !store.exists(oid).await.map_err(lfs)? {
+    while let Some((oid, size, exists)) = checks.try_next().await? {
+        if !exists {
             missing.push(BatchObject {
-                oid: hex(oid),
-                size: *size,
+                oid: hex(&oid),
+                size,
             });
         }
     }
