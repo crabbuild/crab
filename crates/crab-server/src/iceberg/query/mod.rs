@@ -212,7 +212,7 @@ pub(super) async fn execute(
             &catalog.server,
             &catalog.repository,
             input,
-            batch::Window::claim(shared),
+            batch::Window::claim(&catalog.server, shared),
         )
         .await;
         Phase::Claim.end();

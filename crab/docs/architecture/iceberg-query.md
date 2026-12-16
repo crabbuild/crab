@@ -133,12 +133,20 @@ on the deployment and compaction schedule.
   Each replica collects overlapping claims and releases while a commit
   is in flight for that repository. With multiple occupied query slots,
   a claim sharing a live or warm view can wait up to four milliseconds
-  for readers still opening Git. Scheduling can take longer. If the Cell admits several fresh claims in one transaction,
-  the first successful release can wait for that many queued requests.
-  The wait ends when the queue reaches that size or after one quarter of
-  the measured admission round trip, capped at 40 ms. Delays below 1 ms
-  are skipped. Isolated requests, errors and recovery never start a
-  release timer. Each caller waits for its own fenced outcome before
+  for readers still opening Git. If all local SQL slots are occupied,
+  the limit rises to 20 ms to avoid a second claim blocking releases.
+  Reaching the number of occupied slots at submission flushes the queue. Scheduling can take longer.
+  Fresh claims admitted together share one [release window](../../../crates/crab-server/src/iceberg/query/batch.rs).
+  The first successful release flushes as soon as the queue reaches the
+  number of fresh claims. For fast Cell writes it waits at most one eighth
+  of the admission round trip. If subtracting 30 ms from that round trip
+  gives a longer window, use that instead. This allows for the observed
+  spread of mixed scans when a second write would be expensive.
+  The cap is 20 ms per fresh claim, at most 80 ms for four.
+  The deadline starts at submission. Joining an in-flight command
+  consumes the window too, so a late sibling cannot restart the timer.
+  Delays below 1 ms are skipped. Isolated requests, errors and recovery
+  never start a release timer. Each caller waits for its own fenced outcome before
   receiving rows. Up to four requests share a mutation. Claims and
   local releases validate before writing. Distributed cleanup retains a
   separate savepoint because it can stage chunk deletes before a stale
@@ -193,7 +201,7 @@ on the deployment and compaction schedule.
 
 ### Diagnosing slow SQL
 
-Successful responses include [Server-Timing](../../../crates/crab-server/src/iceberg/query/timing.rs)
+Successful foreground SQL responses include [Server-Timing](../../../crates/crab-server/src/iceberg/query/timing.rs)
 durations in milliseconds. The [HTTP boundary](../../../crates/crab-server/src/server/http/boundary.rs)
 measures the local owner's middleware around the query handler. The
 coordinator tracks successive intervals from handler entry through the
@@ -209,10 +217,10 @@ are included.
 | `http_archive` | Archive check and principal handoff |
 | `http_extract` | Route dispatch and request extraction including JSON |
 | `http_response` | Audit, task handoff and response preparation after the last access check |
-| `admit` | Repository access, request validation and coordinator scheduling |
+| `admit` | Repository and compute access, request validation, coordinator admission and slot wait |
 | `view` | GC barriers, opening the Git view and resolving a revision, including a pinned retry |
 | `retain` | Establishing or waiting for a GC claim and acquiring a pin |
-| `claim`, `release` | Repository Cell admission and fenced release, including batch queues |
+| `claim`, `release` | Repository Cell admission and fenced release, including batch queues and run history writes |
 | `bind` | Resolving source tables, metadata and schemas |
 | `plan` | Worker launch and waiting for DataFusion plans after binding |
 | `manifests` | Preparing input scans, including manifest pruning and delete preparation |
