@@ -78,6 +78,48 @@ without the `repo` scope, or no token, reads public repositories only. A
 repository the token cannot read answers `RepoNotFound`, as a missing one
 does. Revisions are branch names, tags, and full commit IDs.
 
+## Push and stream a dataset
+
+Set `HF_ENDPOINT` and `HF_TOKEN` as above before importing any Hub libraries.
+In a Python environment with `datasets`, replace the repository name with
+one you can create.
+
+```python
+from datasets import Dataset, DatasetDict, load_dataset
+
+repo = "alice/reviews"
+revision = DatasetDict({
+    "train": Dataset.from_dict({"id": [1, 2]}),
+    "test": Dataset.from_dict({"id": [3, 4]}),
+}).push_to_hub(repo, private=True).oid
+
+rows = load_dataset(repo, name="default", split="test",
+                    revision=revision, streaming=True)
+print(next(iter(rows)))
+```
+
+Open **Datasets** in the browser and select **test**. The worker prepares
+the default branch from the committed README and Parquet shards.
+With a configured Hub URL, **Use with… → Hugging Face Datasets** copies
+a streaming example pinned to the displayed commit. See
+[Data Studio](browser.md#data-studio) for supported layouts and controls.
+
+### Check the private dataset flow locally
+
+Build the embedded UI, install Playwright Chromium for `packages/ui`, and
+put a Python environment with `datasets==5.2.0`, `huggingface_hub==2.6.0`
+and `hf_xet==1.8.2` on `PATH`. Run from the repository root.
+
+```sh
+RUST_MIN_STACK=8388608 cargo test -p crab-server --lib --locked stock_dataset_push -- --ignored --nocapture
+```
+
+The loopback test pushes a private dataset, inspects both splits in
+Chromium, downloads and revokes a JSONL export, and streams the exact
+commit back through Python. A second private repository exercises a
+branch edit, a pull request preview and a release tag. The test verifies
+that editing a label preserves a 64-bit identifier in the source file.
+
 ## Know how files map
 
 | Stored in Git as | Clients see | Download path |

@@ -28,7 +28,7 @@ authenticated object-store sources and objects use verified bounded range reads.
 Code search and dataset discovery skip completed work when the last verified
 source still matches. On a cold or invalidated reader, each worker checks the
 source as part of its own read. Code search revalidates after admission.
-Dataset discovery records the source it used to read the manifest.
+Dataset discovery records the source it used to resolve the splits.
 
 Only the current repository Cell owner starts a missing default-branch code
 search index. Other nodes retry on later passes and can reuse the published
@@ -331,9 +331,18 @@ to discover datasets across repositories you can read. Search by repository
 name or description. Results point to the commit discovered on each
 repository's default branch.
 
-Browse files directly, or commit a root `crab-datasets.json` to organize the
-repository into configurations and splits. The optional `card` links to a
-committed file such as the source dataset's README.
+A [Hugging Face push](huggingface.md#push-and-stream-a-dataset) can supply
+configurations and splits through the YAML header in `README.md`. Crab resolves
+them at the selected commit and automatically queues eligible default-branch
+splits. Open **Dataset card** for the rendered description. **Import provenance**
+opens the committed `huggingface-source.json` when present. Its upstream
+revisions can differ from the local Git commit.
+
+Without README mappings, Crab recognizes conventional names such as
+`data/train-00000-of-00002.parquet`, `validation.jsonl`, and `test/data.csv`.
+If no split names match, loose Parquet files form a single train split.
+Use the file browser for individual files. To override discovery, commit a
+root `crab-datasets.json`. Its optional `card` names a committed file.
 
 ```json
 {
@@ -361,16 +370,56 @@ the selected commit.
 
 For larger collections, use a [version-2 inventory](repository-apis.md#browse-sharded-parquet).
 It accepts up to 16,384 native or Git LFS Parquet shards. In **Rows**, project
-columns, jump to a one-based row number or filter on the indexed integer.
+columns, jump to a one-based row number or filter on the indexed integer and selected profile fields.
 **Profile** shows the total row count and available indexed-field statistics.
 **Server SQL** can count the split or group by the indexed field when its
 values are in 0–511. The browser SQL workbench requires a version-1 split.
 
 **Rows** opens by default for indexable splits. For version-1 splits, search text across the split,
-or filter one column by a text, number, boolean, or null value. Results retain
-their original row numbers. Select a row number to inspect all its fields.
+or filter by text, number, boolean, or null. Use **Add condition** to combine up
+to eight comparisons with AND. Select a histogram bar or category in a column
+header to filter by that interval or value. Distributions summarize the full
+split even when the table is filtered. Select a column heading to cycle through
+ascending, descending and source order on SQLite indexes. For larger indexes,
+sort arrows open a SQL draft. Review the scan and run it explicitly.
+
+Select a source row number for a side inspector with previous and next controls,
+JSON and **Copy row link**. On small screens it opens above the table.
+**Copy view** shares filters, projection or SQL at the pinned commit. Links
+include literal filter values and query text. Keep secrets out of both.
+**Views** saves named links in this browser for the current account and
+repository. Recipients need repository access and run shared SQL themselves.
 **Download Parquet** appears when Crab has published a conversion. While the
 index builds, **SQL workbench** is available for querying the committed files.
+
+**Lineage, quality and releases** shows a copyable training reference. It
+pins repository ID, commit, configuration, split and source paths, including
+the upstream record path for imports. Compare a branch or tag to see full
+split row counts, observed types, missing values, ranges and top categories.
+Checks highlight empty splits, mixed types, missing values and increases in
+the missing rate. They are advisory and cover profiled fields only.
+**Dataset changes** on a pull request loads both commits on demand. Open a
+profile in Data Studio to prepare an unindexed revision. On a writable
+branch, **Draft dataset release tag** opens the existing release form with
+the selected commit and training reference. Review the tag and publish there.
+
+For version-1 splits use a JSON pointer such as `/metadata/language` for
+nested object fields. In the row inspector, expand an image, audio or video
+path to load that file at the same commit. Use a repository-relative path
+or an object with a `path` field. Media previews use the file viewer's
+50 MiB limit. Conversation messages and named trace events show up to
+100 entries alongside the original JSON. Writers viewing a branch can edit
+one top-level scalar in a single inline Git JSON Lines file. Enter a JSON
+literal and a new branch name. Crab checks the original commit and blob
+before opening the pull request form.
+
+Administrators can queue **Export source rows** for a contiguous range of
+up to 10,000 rows and 16 MiB of JSON Lines. This uses original row order
+and all fields regardless of projection, filtering or sort. The requesting
+admin can download, inspect download authorization counts and revoke the
+export. Access ends after 24 hours. Revocation cannot recall downloaded copies.
+The export controls apply only to this background operation. They do not
+restrict Git clones, direct downloads, SQL or the regular read APIs.
 
 Switch from **Table** to **Charts** to choose a histogram, line chart, scatter
 plot, category count, or missing-values chart. Charts use the current page of
@@ -502,9 +551,12 @@ For explicit rich output, pass a MIME bundle such as
 
 Select a configuration and split in Data Studio. Open **Use with…**, choose
 Hugging Face Datasets, pandas, Polars, PyArrow, NumPy, PyTorch, TensorFlow, JAX,
-or Spark, then select **Copy Python**. Paste the entire block into a notebook
-cell or run it in a Python virtual environment. It installs the dependencies
-and loads the selected split.
+or Spark, then select **Copy Python**. For a README configuration on a server
+with a configured Hub URL, the Hugging Face example uses the repository ID,
+configuration, split and full commit hash. Install `datasets` first and run in
+a fresh Python process. Supply a Crab personal access token through `HF_TOKEN`
+for private data. The other examples install dependencies and load Parquet
+from the pinned source API.
 
 Hugging Face Datasets, pandas, Polars, PyArrow, and NumPy also offer
 **Open in Python workbench**. This opens an example that uses the current

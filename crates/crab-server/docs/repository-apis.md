@@ -1076,13 +1076,25 @@ head through the upstream's configured connection.
 
 `GET /api/datasets?q=reviews` searches repositories the caller can currently
 read by case-insensitive repository address or description. Repositories with a
-valid `crab-datasets.json` at their default branch appear in `items`. Each item
+valid dataset descriptor on their default branch appear in `items`. Each item
 contains repository `id`, `owner`, `name`, `description`, the exact `commit`, and counts for
 `configurations` and `splits`. Discovery checks a window of up to 16 matching
 repositories in address order. Pass the returned `next` as `after` until it is
 null, including through empty pages. `unavailable` counts candidates whose
 manifests could not be checked. Refresh the page to retry them. Signed-out
 requests see public datasets.
+
+At each immutable commit, Crab first reads a root `crab-datasets.json`. Otherwise
+it derives a version-1 descriptor from `README.md` front matter or conventional
+split layouts. No file or commit is written. A declared mapping error stops
+discovery. The `configs` list accepts `config_name`, optional `default`,
+`data_dir` and `data_files`. Files can be paths, a path list for train, or
+a list of `split` and `path` pairs. A path can use repository-relative globs.
+Matches are sorted within each declared pattern. Implicit discovery checks
+the root, data and split directories. It recognizes train/training,
+validation/valid/val/dev and test/testing/eval/evaluation. Discovery is
+bounded to 32 directories, 5,000 entries, 64 configurations and 256 patterns.
+Use an explicit inventory above 128 Parquet files per split.
 
 Viewer routes share the base `/api/repos/{owner}/{name}/datasets` and require
 `rev` to be a full reachable Git commit ID. Use the commit from discovery or
@@ -1091,15 +1103,25 @@ every request. The endpoints use Crab's HTTP API and query parameters.
 
 | Endpoint | Additional query parameters | Result |
 | --- | --- | --- |
-| `GET /splits` | None | Commit, optional card path, and splits with `config`, `split`, ordered `files`, and `viewer` indicating indexing support |
+| `GET /splits` | None | Commit, `definition` (manifest, readme or layout), `imported` indicating a provenance file, optional card path, and splits with `config`, `split`, ordered `files`, and `viewer` indicating indexing support |
 | `GET /index` | `config`, `split` | Index readiness, exact commit, indexed row count, and whether a converted Parquet file is available |
 | `GET /profile` | `config`, `split` | Whole-split column summaries for the exact commit |
 | `GET /rows` | `config`, `split`, optional `offset` and `length` | Rows in manifest shard order |
-| `GET /search` | Same as rows plus `query` and optional `column` | Indexed case-insensitive substring matches of at least three characters in top-level string values |
-| `GET /filter` | Same as rows plus `column`, `op`, and `value` | One comparison against a JSON scalar. Operators are `eq`, `ne`, `lt`, `le`, `gt`, and `ge` |
+| `GET /search` | Same as rows plus `query` and optional `column` | Indexed case-insensitive substring matches of at least three characters in indexed string values |
+| `GET /filter` | Same as rows plus `column`, `op`, and `value` or `conditions`, optional `sort` and `descending` | Typed scalar comparisons. Operators are `eq`, `ne`, `lt`, `le`, `gt`, and `ge` |
 | `GET /parquet` | `config`, `split` | Download the converted Parquet file, with HTTP byte ranges. Existing Parquet shards keep their repository file URLs |
 
-`offset` is a zero-based source row ordinal. Each response contains `commit`,
+Pass `conditions` as a URL-encoded JSON array of up to eight comparisons
+(4,096 bytes decoded), for example
+`[{"column":"id","op":"ge","value":3},{"column":"active","op":"eq","value":true}]`.
+All comparisons must match. Version-2 filters apply to the indexed integer
+field. For SQLite indexes, pass `sort` with a column name and optionally
+`descending=true`. Sorting works with or without predicates. Missing and
+non-scalar keys come last. Source ordinals break ties. Sorted offsets count
+matching rows in sort order, while `row_idx` remains the source ordinal.
+For columnar or version-2 sorting use the SQL workbench.
+
+Otherwise `offset` is a zero-based source row ordinal. Each response contains `commit`,
 `config`, `split`, `rows` with `row_idx` and a JSON object in `row`, and
 `next_offset`. Use `next_offset` for the next request with the same query
 and commit. For SQLite indexes it points to the next matching source row if one exists. For columnar indexes it points to the next unexamined source row. A null
@@ -1111,6 +1133,11 @@ mismatches match no rows. Null and boolean filters support equality operations.
 4 MiB of row data per page. Rows come from the published index. For SQLite indexes, text search
 uses a trigram index and scalar predicates use an ordered index. The server
 verifies and caches the immutable index locally when it is first opened.
+Address nested object keys with JSON pointers, escaping `~` as `~0` and
+`/` as `~1`. Literal top-level keys take precedence. The SQLite index
+visits up to eight object levels and 1,024 fields per row. Nested paths
+over 256 bytes are skipped. Columnar Parquet projects the containing
+column and evaluates the pointer on decoded rows, including list indexes.
 
 `/profile` reads a separate summary published with the index. Each column has
 observed type counts, separate counts of nulls and absent fields, numeric
@@ -1119,6 +1146,54 @@ and boolean columns, it also returns the ten most frequent eligible values.
 Text values longer than 128 UTF-8 bytes are excluded from the category list.
 Profiles cover up to 256 column names of up to 256 UTF-8 bytes and set
 `truncated` if any are omitted. Counts cover every row in the split.
+
+#### Worker capacity and background exports
+
+The optional top-level server setting `dataset_workers` sets the number of
+concurrent preparation, helper, background SQL and export jobs on one
+replica. The default is 2. Set 1–4 slots per compute replica. In fleet
+mode only, set 0 on HTTP replicas and keep at least one worker replica
+running against the same Cells and storage. Keep dedicated compute replicas
+outside public ingress. The executable still serves HTTP. Foreground
+requests and repository maintenance use separate admission. Memory, CPU
+and storage bandwidth remain shared. The dispatcher offers one job per
+tenant at a time on each replica.
+
+* Send `POST /datasets/exports` with `request_id` (UUID), `rev`, `config`,
+  `split`, zero-based `offset` and `count` (1–10,000). The entire interval must
+  fit a prepared split. The 202 response contains `id`. Retry the same
+  request ID and payload on a lost response while the record exists.
+* `GET /datasets/exports` returns the caller's recent jobs in `items`, with
+  source, range, state, attempt count, dates in epoch milliseconds, byte
+  count, BLAKE3, release authorization count and latest authorization.
+* `POST /datasets/exports/{id}` downloads verified JSONL in source order.
+  Each release is authorized and recorded before returning bytes. Only the
+  creating administrator with current access can download or revoke it.
+  Workers recheck account suspension and durable admin membership. A
+  grant available only through the submitting session’s provider groups
+  cannot authorize a background job.
+  `DELETE /datasets/exports/{id}` blocks further authorizations immediately.
+  The existing CSRF and repository ID headers apply to writes.
+
+One active export and four retained jobs per repository bound stored data
+to 64 MiB. Each job gets up to three 180-second leases and a 150-second
+execution deadline per attempt. Expiry blocks downloads 24 hours after
+submission, even when workers are offline. A worker deletes the object
+after revocation, expiry or failure once active leases end. Physical
+deletion depends on running workers and storage availability. The Cell
+retains the latest 16 records across actors, evicting removed jobs first.
+This operational history counts authorizations, not completed transfers.
+It provides neither immutable compliance logs nor legal holds.
+
+The existing 15-second reconciliation loop reads one extra bounded Cell
+document per idle repository check. It adds no object-store enumeration.
+An export uses prepared page reads (up to 1,000 rows per page), one
+conditional PUT of at most 16 MiB, one bounded GET per download and one
+DELETE on cleanup. An ambiguous PUT can add a verification GET per retry.
+No artifact HEAD or LIST is needed. The history panel polls every five
+seconds only while open with queued or running jobs.
+
+#### Prepare a split
 
 The background worker prepares eligible default-branch splits. Dataset reads
 and polling leave preparation state unchanged. To prepare another reachable
@@ -1195,7 +1270,13 @@ A ready response from `GET /index` includes `columnar: true`. The Rows panel
 accepts one-based row numbers. API offsets remain zero-based. On a cold cache,
 one direct seek within a block reads the split root, one file index and one
 block, in addition to repository and access checks. Filtering can skip blocks
-using integer bounds, then projects the predicate and decodes matching rows.
+using integer bounds, complete text or boolean dictionaries and a sparse
+2,048-bit trigram filter for substring search. Each block has at most
+1 KiB of dictionaries and the file has a 1 MiB hint budget. Saturation,
+unsupported types or budget exhaustion disable the affected optimization.
+Decoding always checks remaining candidates. The hints are in the file
+index, so require no extra object lookups. Changed files rebuild their
+indexes. Unchanged files reuse the verified artifacts within a repository.
 A request examines at most eight file indexes and reads at most 16 blocks
 or 32 MiB of compressed block data. Even an empty page can have a non-null
 `next_offset`. Follow it until null. The counters
@@ -1288,7 +1369,7 @@ reader skips to the requested offset within the selected group, then
 decodes Arrow batches of up to 8,192 rows, or 32 when reading strings.
 
 Commit these four JSON files alongside the referenced Parquet files. To
-prepare only metadata, omit `equality` from the schema.
+prepare only metadata, omit `equality` and `profile` from the schema.
 
 `crab-datasets.json`
 
@@ -1336,8 +1417,15 @@ inaccurate min/max in a producer footer cannot silently drop matches.
 Sharded splits set `sharded: true` on `/splits` and return declared `columns`
 and `equality_field` from the ready `/index` response. `/rows` and `/filter`
 accept `columns`, a comma-separated sequence of field IDs. `/filter` accepts
-`op` values `eq`, `ne`, `lt`, `le`, `gt` or `ge`, the indexed field's
-logical name as `column`, and a JSON integer or decimal string as `value`.
+`op` values `eq`, `ne`, `lt`, `le`, `gt` or `ge`, an indexed field's
+logical name as `column` and a JSON scalar as `value`. Signed integers
+can also use decimal strings. Use `conditions` to combine predicates with
+AND. Set `"profile":[2,3]` in the schema to select up to three distinct
+additional field IDs for statistics and filtering. Check `columns[].indexed`
+for eligibility. Preparation reads those columns at each row group in the
+same pass as the equality field. Shards with impossible integer ranges,
+null counts or complete categorical dictionaries are skipped. SQL planning
+still uses the designated equality field.
 Pass `next_cursor` as `cursor` with the same
 revision, projection, and predicate. The token expires after 15 minutes.
 Use `offset` for a direct seek. Send only one of `offset` and `cursor`.
@@ -1398,7 +1486,7 @@ batch and offers the remaining two through the Repository Cell. Together
 the offers contain at most 21 paths and 32 KiB of encoded names. The
 existing 15-second dispatcher checks for work, so a short job may finish
 locally. The coordinator withdraws unclaimed work when its batch finishes.
-Each helper takes a local maintenance permit and can claim only one slot
+Each helper takes a local dataset compute permit and can claim only one slot
 for the current attempt and page before opening the exact Git commit. Its 20-second deadline
 includes claim latency and must fit inside the coordinator lease. No new
 organization ticket is issued. A stale completion cannot advance a page.
@@ -1427,9 +1515,10 @@ budget interrupts a scan. Follow the cursor even after an empty page.
 A group that cannot fit on a fresh page returns HTTP 422 with
 `dataset_query_budget_exceeded`. Select fewer columns or use smaller groups.
 
-The profile reports the whole split row count. With an equality field, new
-shard indexes also accumulate that field's range, nulls, absent values and
-bounded integer histogram during the verification pass. The server answers
+The profile reports the whole split row count. The verification pass
+collects ranges, nulls, absent values and bounded integer histograms for
+indexed fields. Up to ten categories are shown for boolean and text
+columns with at most 16 distinct values of up to 64 encoded bytes each. The server answers
 `SELECT count(*) FROM data` directly. The summary queries above require
 a complete histogram for the indexed field in 0–511 when they reference
 a column. Row filters accept the full signed 64-bit range.
@@ -1651,6 +1740,36 @@ The taxi index read the header, footer and one payment column. Its five
 payment counts matched DuckDB. The repeated-object test read two source
 ranges and passed through 16 worker claims. This test includes fixture
 generation, the HTTP server and in-memory storage in one process.
+
+#### Check tenant fairness and pruning costs
+
+After building the embedded UI, run the server tests against the local
+object-store counter. No cloud credentials or external data are required.
+
+```sh
+RUST_MIN_STACK=8388608 cargo test --locked -p crab-server --lib -- --nocapture --test-threads=1 \
+  dispatcher_serves_another_organization selected_shard_categories \
+  columnar_lfs_serves_boundaries nested_fields_export export_ledger_is_private
+```
+
+The dispatcher test holds all foreground dataset request and maintenance
+permits and leaves one background compute slot available. Two organizations
+submit three jobs across three repositories. The second organization must
+start between the two jobs from the first. Five local runs completed in
+4.53–8.33 seconds each including test setup and shutdown. From dispatch
+through readiness, the in-memory store saw 24–33 HEADs, 35–48 full GETs,
+no ranges, 6–7 PUTs and 12,223–15,984 response bytes per run. Counts
+include concurrent discovery and status reads. A busier concurrent
+suite run took 2.84 seconds from dispatch through readiness with 105 HEADs,
+130 full GETs, 8 PUTs and 39,306 response bytes. Polling volume varies with
+elapsed time. The cold negative category tests each read two derived objects
+(root and page or file index) without opening data blocks. With repository
+lookups included each used three HEADs and five GETs (~2.6 KiB). Queuing,
+polling, replaying and downloading one JSONL row used 24 HEADs, 33 full GETs,
+one PUT and 8,243 response bytes including repository reads. Only one GET
+read the export itself. These checks cover dispatch order and
+bounded I/O. They do not establish latency percentiles, sustained
+throughput or isolation under mixed production traffic.
 
 #### Verify the original 48 monthly files
 
