@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::{
     Json,
     body::Body,
-    extract::{Path, State},
+    extract::{Path, RawQuery, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -12,14 +12,14 @@ use serde_json::{Value, json};
 
 use super::{
     CommitAssetParams, ProtocolAction, ProtocolError, authorize_protocol, public_base_url,
-    stage_and_commit_asset, stream_blob_response,
+    read_upload, stage_and_commit_asset, stream_blob_response,
 };
 use crate::{
     cells::{
         Address,
         package_registry::artifacts::{
-            ListActivePackageVersions, ResolvePackageAsset, ResolvePackageAssetInput,
-            SetPackageYank, SetPackageYankInput,
+            ListActivePackageVersions, ListPackageSummaries, ResolvePackageAsset,
+            ResolvePackageAssetInput, SetPackageYank, SetPackageYankInput,
         },
     },
     packages::{ECOSYSTEM_CARGO, cell_identity, cells},
@@ -31,6 +31,7 @@ const MAX_CARGO_PUBLISH_BYTES: usize = 64 * 1024 * 1024;
 pub(super) async fn dispatch(
     State(server): State<Arc<Server>>,
     Path((owner, registry, tail)): Path<(String, String, String)>,
+    RawQuery(query): RawQuery,
     method: Method,
     headers: HeaderMap,
     body: Body,
@@ -78,6 +79,13 @@ pub(super) async fn dispatch(
             return Err(ProtocolError::method_not_allowed());
         }
         return handle_cargo_publish(&server, &headers, &owner, &registry, body).await;
+    }
+
+    if trimmed == "api/v1/crates" {
+        if method != Method::GET {
+            return Err(ProtocolError::method_not_allowed());
+        }
+        return handle_cargo_search(&server, &headers, &owner, &registry, query.as_deref()).await;
     }
 
     if let Some(rest) = trimmed.strip_prefix("api/v1/crates/") {
@@ -190,6 +198,51 @@ pub(super) async fn dispatch(
     Err(ProtocolError::not_found("unknown Cargo registry endpoint"))
 }
 
+/// Answers `cargo search` the way crates.io does: crates whose name contains
+/// the query, limited to `per_page`, with the total number of matches.
+async fn handle_cargo_search(
+    server: &Server,
+    headers: &HeaderMap,
+    owner: &str,
+    registry: &str,
+    query: Option<&str>,
+) -> Result<Response, ProtocolError> {
+    let auth = authorize_protocol(
+        server,
+        headers,
+        owner,
+        registry,
+        ECOSYSTEM_CARGO,
+        ProtocolAction::Read,
+    )
+    .await?;
+    let mut text = String::new();
+    let mut per_page = 10;
+    for (key, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+        match key.as_ref() {
+            "q" => text = value.trim().to_ascii_lowercase().replace('_', "-"),
+            "per_page" => per_page = value.parse().unwrap_or(per_page).clamp(1, 100),
+            _ => {}
+        }
+    }
+    let matches = cells(server)?
+        .query::<ListPackageSummaries>(Address::PackageRegistry(auth.registry.id), None, text)
+        .await?
+        .output;
+    let crates: Vec<Value> = matches
+        .iter()
+        .take(per_page)
+        .map(|summary| {
+            json!({
+                "name": summary.display_name,
+                "max_version": summary.latest_version.clone().unwrap_or_default(),
+                "description": summary.summary,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "crates": crates, "meta": { "total": matches.len() } })).into_response())
+}
+
 async fn handle_sparse_index(
     server: &Server,
     headers: &HeaderMap,
@@ -289,9 +342,7 @@ async fn handle_cargo_publish(
         ProtocolAction::Write,
     )
     .await?;
-    let raw = axum::body::to_bytes(body, MAX_CARGO_PUBLISH_BYTES)
-        .await
-        .map_err(|_| ProtocolError::bad_request("Cargo publish payload exceeds limit"))?;
+    let (_reservation, raw) = read_upload(server, headers, body, MAX_CARGO_PUBLISH_BYTES).await?;
     if raw.len() < 8 {
         return Err(ProtocolError::bad_request("truncated Cargo publish body"));
     }

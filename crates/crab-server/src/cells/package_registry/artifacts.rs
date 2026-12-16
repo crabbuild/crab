@@ -782,15 +782,16 @@ impl Mutation for RestorePackageVersion {
     }
 }
 
+/// Lists packages whose name contains the input text; empty text lists all.
 pub(crate) struct ListPackageSummaries;
 
 impl Read for ListPackageSummaries {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 47;
-    type Input = ();
+    type Input = String;
     type Output = Vec<PackageSummary>;
 
-    fn execute(context: &mut Transaction<'_>, _: ()) -> Result<Self::Output> {
+    fn execute(context: &mut Transaction<'_>, name_contains: String) -> Result<Self::Output> {
         let Some(metadata) = super::load_metadata(context)? else {
             return Ok(Vec::new());
         };
@@ -800,10 +801,10 @@ impl Read for ListPackageSummaries {
         let pkg_rows = context.query(
             "SELECT DISTINCT package
              FROM pkg_versions
-             WHERE deleted_at_ms IS NULL
+             WHERE deleted_at_ms IS NULL AND instr(package, ?) > 0
              ORDER BY package ASC
              LIMIT 500",
-            &[],
+            &[SqlValue::Text(name_contains)],
         )?;
         let mut summaries = Vec::with_capacity(pkg_rows.rows.len());
         for row in pkg_rows.rows {

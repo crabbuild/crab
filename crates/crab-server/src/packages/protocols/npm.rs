@@ -13,15 +13,16 @@ use serde_json::{Map, Value, json};
 
 use super::{
     AuthorizedProtocol, CommitAssetParams, ProtocolAction, ProtocolError, authorize_protocol,
-    public_base_url, stage_and_commit_asset, stream_blob_response,
+    public_base_url, read_upload, stage_and_commit_asset, stream_blob_response,
 };
 use crate::{
     cells::{
         Address,
         package_registry::artifacts::{
             DeletePackageTag, DeletePackageTagInput, ListActivePackageVersions, PackageDetail,
-            PackageVersionRecord, ResolvePackageAsset, ResolvePackageAssetInput, SetPackageTag,
-            SetPackageTagInput, SetPackageYank, SetPackageYankInput,
+            PackageVersionActionInput, PackageVersionRecord, ResolvePackageAsset,
+            ResolvePackageAssetInput, SetPackageTag, SetPackageTagInput, SetPackageYank,
+            SetPackageYankInput, SoftDeletePackageVersion,
         },
     },
     packages::{ECOSYSTEM_NPM, cell_identity, cells},
@@ -95,6 +96,11 @@ pub(super) async fn dispatch(
             )
             .await;
         }
+    }
+
+    if let Some((target, _revision)) = trimmed.rsplit_once("/-rev/") {
+        return handle_npm_unpublish(&server, &headers, &owner, &registry, target, method, body)
+            .await;
     }
 
     if let Some((raw_pkg, filename)) = trimmed.rsplit_once("/-/") {
@@ -243,13 +249,14 @@ async fn handle_dist_tag(
             }
         }
         Method::DELETE => {
+            // Removing a tag moves a pointer, like adding one; content is untouched.
             let auth = authorize_protocol(
                 server,
                 headers,
                 owner,
                 registry,
                 ECOSYSTEM_NPM,
-                ProtocolAction::Delete,
+                ProtocolAction::Write,
             )
             .await?;
             cells(server)
@@ -287,9 +294,7 @@ async fn handle_npm_publish(
         ProtocolAction::Write,
     )
     .await?;
-    let raw = axum::body::to_bytes(body, MAX_NPM_PUBLISH_BYTES)
-        .await
-        .map_err(|_| ProtocolError::bad_request("npm publish payload exceeds limit"))?;
+    let (_reservation, raw) = read_upload(server, headers, body, MAX_NPM_PUBLISH_BYTES).await?;
     let payload: Value = serde_json::from_slice(&raw)
         .map_err(|_| ProtocolError::bad_request("invalid npm publish JSON"))?;
 
@@ -453,6 +458,129 @@ async fn set_npm_deprecations(
             .await?;
     }
     Ok(Json(json!({ "ok": true })).into_response())
+}
+
+/// Applies `npm unpublish`. npm removes versions by writing the packument back
+/// without them (`PUT {pkg}/-rev/{rev}`) and then deleting their tarballs, or
+/// removes a whole package with `DELETE {pkg}/-rev/{rev}`. Each removal is the
+/// registry's soft delete, which owners can restore within its window.
+async fn handle_npm_unpublish(
+    server: &Server,
+    headers: &HeaderMap,
+    owner: &str,
+    registry: &str,
+    target: &str,
+    method: Method,
+    body: Body,
+) -> Result<Response, ProtocolError> {
+    let auth = authorize_protocol(
+        server,
+        headers,
+        owner,
+        registry,
+        ECOSYSTEM_NPM,
+        ProtocolAction::Delete,
+    )
+    .await?;
+    let (package, removed, retag) = match (method, target.rsplit_once("/-/")) {
+        (Method::DELETE, Some((path, filename))) => {
+            let package = tarball_package(path)?;
+            let unscoped = package.rsplit('/').next().unwrap_or(&package);
+            let Some(version) = filename
+                .strip_prefix(unscoped)
+                .and_then(|rest| rest.strip_prefix('-'))
+                .and_then(|rest| rest.strip_suffix(".tgz"))
+                .map(ToOwned::to_owned)
+            else {
+                return Err(ProtocolError::not_found("npm tarball not found"));
+            };
+            (package, vec![version], Vec::new())
+        }
+        (Method::DELETE, None) => {
+            let package = normalize_npm_name(target)?;
+            let Some(detail) = load_npm_detail(server, auth.registry.id, &package).await? else {
+                return Err(ProtocolError::not_found("npm package not found"));
+            };
+            let removed = detail.versions.into_iter().map(|v| v.record.version);
+            (package, removed.collect(), Vec::new())
+        }
+        (Method::PUT, None) => {
+            let package = normalize_npm_name(target)?;
+            let (_reservation, raw) =
+                read_upload(server, headers, body, MAX_NPM_PUBLISH_BYTES).await?;
+            let payload: Value = serde_json::from_slice(&raw)
+                .map_err(|_| ProtocolError::bad_request("invalid npm packument JSON"))?;
+            let kept = payload
+                .get("versions")
+                .and_then(Value::as_object)
+                .ok_or_else(|| ProtocolError::bad_request("missing npm versions map"))?;
+            let Some(detail) = load_npm_detail(server, auth.registry.id, &package).await? else {
+                return Err(ProtocolError::not_found("npm package not found"));
+            };
+            let (remaining, removed): (Vec<String>, Vec<String>) = detail
+                .versions
+                .into_iter()
+                .map(|v| v.record.version)
+                .partition(|version| kept.contains_key(version));
+            // Deleting a version drops its tags. Keep those the client moved to a
+            // remaining version, as npm does for `latest`.
+            let retag = detail
+                .tags
+                .into_iter()
+                .filter(|tag| removed.contains(&tag.version))
+                .filter_map(|tag| {
+                    let moved = payload.get("dist-tags")?.get(&tag.tag)?.as_str()?;
+                    remaining
+                        .iter()
+                        .any(|version| version == moved)
+                        .then(|| (tag.tag, moved.to_owned()))
+                })
+                .collect();
+            (package, removed, retag)
+        }
+        _ => return Err(ProtocolError::method_not_allowed()),
+    };
+    for version in removed {
+        cells(server)?
+            .command::<SoftDeletePackageVersion>(
+                Address::PackageRegistry(auth.registry.id),
+                cell_identity()?,
+                PackageVersionActionInput {
+                    package: package.clone(),
+                    version,
+                    actor: auth.actor.clone(),
+                },
+            )
+            .await?;
+    }
+    for (tag, target_version) in retag {
+        cells(server)?
+            .command::<SetPackageTag>(
+                Address::PackageRegistry(auth.registry.id),
+                cell_identity()?,
+                SetPackageTagInput {
+                    package: package.clone(),
+                    tag,
+                    target_version,
+                    expected_revision: None,
+                    actor: auth.actor.clone(),
+                },
+            )
+            .await?;
+    }
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+/// npm deletes a tarball at its URL path joined onto the registry URL, which
+/// repeats the registry prefix, so the package is the path's last one or two
+/// (scoped) segments.
+fn tarball_package(path: &str) -> Result<String, ProtocolError> {
+    let mut segments = path.rsplit('/');
+    let name = segments.next().unwrap_or_default();
+    match segments.next().filter(|scope| scope.starts_with('@')) {
+        Some(scope) => normalize_npm_name(&format!("{scope}/{name}")),
+        None => normalize_npm_name(name),
+    }
 }
 
 async fn load_npm_detail(

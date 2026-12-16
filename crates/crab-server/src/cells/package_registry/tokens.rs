@@ -44,8 +44,9 @@ impl TokenScope {
         matches!(self, Self::Write | Self::Admin)
     }
 
+    /// Deleting is administration, separate from publishing.
     pub(crate) fn allows_delete(self) -> bool {
-        matches!(self, Self::Write | Self::Admin)
+        self == Self::Admin
     }
 }
 

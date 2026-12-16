@@ -51,7 +51,7 @@ mod xet;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use admission::WriteAdmission;
+pub(crate) use admission::{WriteAdmission, WriteRefusal};
 pub(crate) use staging::sweep;
 #[cfg(all(test, unix))]
 pub(crate) use staging::{has_staged_xorb, staged_xorb_bytes};

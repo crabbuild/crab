@@ -738,6 +738,7 @@ These are the cross-path rules. Read them before changing any owner above.
 - S3 content replacing a Crab file is prepared as Xet artifacts. `receive::publish_objects` attaches them to the capsule.
 - `src/huggingface/` admits through `app::membership`, creates repositories and branches through native dispatch, and writes only through `receive::publish_objects`. Keep Hub policy out of it.
 - Buffered Hub writes reserve process capacity before reading the request body. The tracked commit owns that reservation and its scratch files through publication, including after disconnect.
+- Package registry uploads reserve the same budget through `WriteAdmission::read_body` before reading the request body. A spent budget answers 503 at once rather than queueing.
 - A Hub commit never trusts uploaded shards: it rebuilds each file from staged xorbs, checks its SHA-256, and prepares Crab artifacts with `prepare_native_content`.
 - A Xet reconstruction retains what its chunk URLs name until they expire. Chunk URLs serve only xorbs a signed reconstruction named.
 - `github/native.rs` keeps repository admission, grants, archive checks, and Cell transactions with their native owners. Never add repository policy in `github/`.

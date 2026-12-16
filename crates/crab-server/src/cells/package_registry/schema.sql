@@ -64,6 +64,9 @@ CREATE TABLE oci_uploads (
     expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms >= created_at_ms)
 ) STRICT, WITHOUT ROWID;
 
+CREATE INDEX oci_uploads_expiring
+ON oci_uploads(expires_at_ms) WHERE state = 'active';
+
 CREATE TABLE oci_upload_parts (
     upload_id BLOB NOT NULL REFERENCES oci_uploads(upload_id) ON DELETE CASCADE,
     part_seq INTEGER NOT NULL CHECK (part_seq >= 0),

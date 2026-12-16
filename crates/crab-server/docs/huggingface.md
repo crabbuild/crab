@@ -258,6 +258,8 @@ is a third of effective process memory, capped at 4 GiB. A request that
 exceeds the node's available per-request limit receives HTTP 413. A busy
 node returns HTTP 503 and `Retry-After`. Commits hold their reservation and
 staging through publication, including after the client disconnects.
+Package registry uploads reserve from the same budget and are refused the
+same way.
 
 Xet reads stream verified frame ranges. The v2 reconstruction response groups
 disjoint ranges from one xorb and supports single-range and multipart fetches.

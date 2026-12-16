@@ -731,6 +731,7 @@ export function buildEcosystemSnippets({
 
   if (ecosystem === "pypi") {
     const pkg = packageName || "acme-sdk";
+    const index = `${origin.replace("://", `://crab:${tokenPlaceholder}@`)}/pkg/${owner}/${registrySlug}/pypi/simple/`;
     return {
       endpointUrl: `${base}/simple/`,
       tabs: [
@@ -742,11 +743,11 @@ export function buildEcosystemSnippets({
               title: "Install with pip",
               description:
                 "Use a read-scoped token or anonymous access if public.",
-              code: `pip install --index-url https://crab:${tokenPlaceholder}@${host}/pkg/${owner}/${registrySlug}/pypi/simple/ ${pkg}==${version}`,
+              code: `pip install --index-url ${index} ${pkg}==${version}`,
             },
             {
               title: "Install with uv",
-              code: `uv pip install --default-index https://crab:${tokenPlaceholder}@${host}/pkg/${owner}/${registrySlug}/pypi/simple/ ${pkg}`,
+              code: `uv pip install --default-index ${index} ${pkg}`,
             },
           ],
         },
@@ -833,7 +834,9 @@ export function buildEcosystemSnippets({
           blocks: [
             {
               title: "Add Registry to .cargo/config.toml",
-              code: `[registries.crab-${registrySlug}]\nindex = "sparse+${base}/index/"`,
+              // Cargo sends tokens to a registry that requires authentication
+              // only through an explicitly configured credential provider.
+              code: `[registries.crab-${registrySlug}]\nindex = "sparse+${base}/index/"\ncredential-provider = "cargo:token"`,
             },
             {
               title: "Login, Publish & Add Dependency",

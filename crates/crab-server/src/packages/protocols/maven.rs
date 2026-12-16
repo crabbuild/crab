@@ -9,8 +9,8 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 use super::{
-    CommitAssetParams, ProtocolAction, ProtocolError, authorize_protocol, stage_and_commit_asset,
-    stream_blob_response,
+    AuthorizedProtocol, CommitAssetParams, ProtocolAction, ProtocolError, authorize_protocol,
+    stage_and_commit_asset, stream_blob_response,
 };
 use crate::{
     cells::{
@@ -47,7 +47,7 @@ pub(super) async fn dispatch(
 
     if let Some((base_tail, checksum_ext)) = split_checksum_suffix(trimmed) {
         if method == Method::PUT {
-            let _auth = authorize_protocol(
+            let auth = authorize_protocol(
                 &server,
                 &headers,
                 &owner,
@@ -56,6 +56,25 @@ pub(super) async fn dispatch(
                 ProtocolAction::Write,
             )
             .await?;
+            // Clients upload each file's checksums after it, so a mismatch means
+            // the stored bytes differ from what the client built: fail the deploy.
+            // The registry generates metadata itself, so client metadata
+            // checksums describe nothing stored.
+            if !base_tail.ends_with("/maven-metadata.xml") {
+                let raw = axum::body::to_bytes(body, 1024)
+                    .await
+                    .map_err(|_| ProtocolError::bad_request("invalid Maven checksum"))?;
+                let uploaded = std::str::from_utf8(&raw)
+                    .ok()
+                    .and_then(|text| text.split_whitespace().next())
+                    .unwrap_or_default();
+                let stored = asset_checksum(&server, &auth, base_tail, checksum_ext).await?;
+                if uploaded.is_empty() || !uploaded.eq_ignore_ascii_case(&stored) {
+                    return Err(ProtocolError::bad_request(
+                        "Maven checksum does not match the stored file",
+                    ));
+                }
+            }
             return Ok(StatusCode::CREATED.into_response());
         }
         if !matches!(method, Method::GET | Method::HEAD) {
@@ -119,9 +138,8 @@ pub(super) async fn dispatch(
                 ProtocolAction::Write,
             )
             .await?;
-            let bytes = axum::body::to_bytes(body, MAX_MAVEN_UPLOAD_BYTES)
-                .await
-                .map_err(|_| ProtocolError::bad_request("Maven artifact exceeds size limit"))?;
+            let (_reservation, bytes) =
+                super::read_upload(&server, &headers, body, MAX_MAVEN_UPLOAD_BYTES).await?;
 
             let mut summary = String::new();
             let mut license = None;
@@ -362,15 +380,6 @@ async fn serve_checksum_or_metadata_checksum(
         );
         return text_response("text/plain; charset=utf-8", val.into_bytes(), head_only);
     }
-    let segments: Vec<&str> = base_tail.split('/').collect();
-    if segments.len() < 4 {
-        return Err(ProtocolError::not_found("checksum target not found"));
-    }
-    let filename = segments[segments.len() - 1];
-    let version = segments[segments.len() - 2];
-    let artifact = segments[segments.len() - 3];
-    let group = segments[..segments.len() - 3].join(".");
-    let package = format!("{group}:{artifact}");
     let auth = authorize_protocol(
         server,
         headers,
@@ -380,6 +389,26 @@ async fn serve_checksum_or_metadata_checksum(
         ProtocolAction::Read,
     )
     .await?;
+    let val = asset_checksum(server, &auth, base_tail, ext).await?;
+    text_response("text/plain; charset=utf-8", val.into_bytes(), head_only)
+}
+
+/// The stored file's checksum in the hex form of `ext`.
+async fn asset_checksum(
+    server: &Server,
+    auth: &AuthorizedProtocol,
+    base_tail: &str,
+    ext: &str,
+) -> Result<String, ProtocolError> {
+    let segments: Vec<&str> = base_tail.split('/').collect();
+    if segments.len() < 4 {
+        return Err(ProtocolError::not_found("checksum target not found"));
+    }
+    let filename = segments[segments.len() - 1];
+    let version = segments[segments.len() - 2];
+    let artifact = segments[segments.len() - 3];
+    let group = segments[..segments.len() - 3].join(".");
+    let package = format!("{group}:{artifact}");
     let Some(resolved) = cells(server)
         .map_err(ProtocolError::from)?
         .query::<ResolvePackageAsset>(
@@ -396,14 +425,13 @@ async fn serve_checksum_or_metadata_checksum(
     else {
         return Err(ProtocolError::not_found("Maven asset not found"));
     };
-    let val = select_checksum(
+    Ok(select_checksum(
         &resolved.asset.digest,
         resolved.asset.sha1.as_deref(),
         resolved.asset.sha512_sri.as_deref(),
         resolved.asset.md5.as_deref(),
         ext,
-    );
-    text_response("text/plain; charset=utf-8", val.into_bytes(), head_only)
+    ))
 }
 
 fn select_checksum(
