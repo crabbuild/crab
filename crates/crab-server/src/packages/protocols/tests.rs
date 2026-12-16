@@ -826,6 +826,40 @@ async fn maven_release_metadata_skips_snapshots() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn maven_artifact_ids_ending_in_snapshot_keep_artifact_metadata() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let reg = create_registry(&app, "acme", "java", "maven", RegistryVisibility::Private).await;
+    let tok = create_token(&app, reg.id, "deploy", TokenScope::Write).await;
+    let base = "/pkg/acme/java/maven/com/acme/hello-SNAPSHOT";
+    let put = send(
+        &app,
+        "PUT",
+        &format!("{base}/1.0.0/hello-SNAPSHOT-1.0.0.jar"),
+        &tok.secret,
+        "jar",
+    )
+    .await;
+    assert_eq!(put.status(), StatusCode::CREATED);
+
+    let metadata = send(
+        &app,
+        "GET",
+        &format!("{base}/maven-metadata.xml"),
+        &tok.secret,
+        Body::empty(),
+    )
+    .await;
+    let xml = String::from_utf8(bytes_body(metadata).await).unwrap();
+    assert!(
+        xml.contains("<artifactId>hello-SNAPSHOT</artifactId>")
+            && xml.contains("<release>1.0.0</release>"),
+        "{xml}"
+    );
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn maven_serves_sha512_checksums() {
     let server = fixture().await;
     let app = http::router(Arc::clone(&server));

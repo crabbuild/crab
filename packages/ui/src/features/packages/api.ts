@@ -884,6 +884,10 @@ export function buildEcosystemSnippets({
               code: `<server>\n  <id>crab-${registrySlug}</id>\n  <username>crab</username>\n  <password>${tokenPlaceholder}</password>\n</server>`,
             },
             {
+              title: "pom.xml Repository & Dependency",
+              code: `<repositories>\n  <repository>\n    <id>crab-${registrySlug}</id>\n    <url>${base}</url>\n  </repository>\n</repositories>\n\n<dependencies>\n  <dependency>\n    <groupId>${group}</groupId>\n    <artifactId>${artifact}</artifactId>\n    <version>${version}</version>\n  </dependency>\n</dependencies>`,
+            },
+            {
               title: "pom.xml Distribution Management",
               code: `<distributionManagement>\n  <repository>\n    <id>crab-${registrySlug}</id>\n    <url>${base}</url>\n  </repository>\n</distributionManagement>`,
             },
