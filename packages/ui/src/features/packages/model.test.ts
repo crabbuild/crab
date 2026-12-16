@@ -172,6 +172,20 @@ describe("packages helpers", () => {
     );
   });
 
+  it("shows Maven consumers the repository and dependency to declare", () => {
+    const maven = buildEcosystemSnippets({
+      ecosystem: "maven",
+      host: "localhost:8788",
+      owner: "acme",
+      registrySlug: "java",
+      packageName: "com.acme:sdk-core",
+      version: "1.2.0",
+    });
+    expect(maven.tabs[1].blocks[1].code).toBe(
+      "<repositories>\n  <repository>\n    <id>crab-java</id>\n    <url>http://localhost:8788/pkg/acme/java/maven</url>\n  </repository>\n</repositories>\n\n<dependencies>\n  <dependency>\n    <groupId>com.acme</groupId>\n    <artifactId>sdk-core</artifactId>\n    <version>1.2.0</version>\n  </dependency>\n</dependencies>",
+    );
+  });
+
   it("formats short digests cleanly", () => {
     expect(
       shortDigest(
