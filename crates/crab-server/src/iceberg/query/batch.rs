@@ -38,7 +38,7 @@ impl Window {
         let full = server.iceberg.queries.available_permits() == 0;
         Self {
             target: siblings + 1,
-            wait: Duration::from_millis(if full { 20 } else { 12 }),
+            wait: Duration::from_millis(if full { 40 } else { 32 }),
             release_started: None,
         }
     }
@@ -110,7 +110,7 @@ pub(super) async fn submit(
     server: &Server,
     repo: &Repository,
     input: Input,
-    window: Window,
+    window: impl FnOnce() -> Result<Window, CatalogError>,
 ) -> Result<(Outcome, Window), CatalogError> {
     let pressure = server.iceberg.pressure.clone();
     let cell = app::repository_cell(server, repo).map_err(super::super::app_failure)?;
@@ -141,9 +141,12 @@ pub(super) async fn submit(
     };
     let (tx, rx) = oneshot::channel();
     let mut pending = Some((input, tx));
-    let deadline = submitted + window.wait;
-    let (first, ready) = {
+    let (first, ready, deadline) = {
         let mut batches = server.iceberg.batches.0.lock().map_err(|_| busy())?;
+        // Retire the opening ticket and enqueue under the same lock. Otherwise
+        // the last opener can overtake the first and dispatch a singleton.
+        let window = window()?;
+        let deadline = submitted + window.wait;
         let first = !batches.contains_key(&repo.id);
         let queue = batches.entry(repo.id).or_default();
         if queue.pending.len() < MAX_ACTIVE
@@ -156,7 +159,7 @@ pub(super) async fn submit(
         } else {
             None
         };
-        (first, ready)
+        (first, ready, deadline)
     };
     if let Some((input, _)) = pending {
         return finish(immediate(input).await?);
@@ -263,6 +266,23 @@ mod tests {
         assert_eq!(ready.try_recv(), Err(oneshot::error::TryRecvError::Empty));
         queue.push(release());
         assert!(ready.try_recv().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn staggered_git_opens_flush_on_arrival_without_waiting_for_idle_slots() {
+        let server = crate::tests::server::fixture_without_cells().await;
+        let window = Window::claim(&server, true, 1);
+        let deadline = Instant::now() + window.wait;
+        let mut queue = Queue::default();
+        queue.push(release());
+        let ready = queue.collect_until(window).unwrap();
+        let (end, arrival) = tokio::join!(collection_end(deadline, ready), async {
+            tokio::time::sleep(Duration::from_millis(26)).await;
+            queue.push(release());
+            Instant::now()
+        });
+        assert_eq!(end, arrival);
+        assert!(end < deadline);
     }
 
     #[tokio::test]

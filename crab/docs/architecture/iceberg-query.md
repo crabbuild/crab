@@ -135,8 +135,11 @@ on the deployment and compaction schedule.
   The history, background results and lease changes commit atomically.
   Each replica collects overlapping claims and releases while a command
   is in flight for that repository. For a shared live or warm view, the
-  first claim can wait up to 12 ms for other coordinators opening Git
-  on this repository, or 20 ms if the node is full. The queue flushes
+  first claim can wait up to 32 ms for other coordinators opening Git
+  on this repository, or 40 ms if the node is full. The coordinator
+  stops counting as an opener under the same lock that enqueues its
+  claim, so two simultaneous arrivals cannot overtake each other between
+  counting and enqueueing. The queue flushes
   when it reaches the count of those opens plus the submitting claim.
   Other repositories, slot waiters, peer scans and executing queries
   cannot increase the target. Scheduling can take longer.

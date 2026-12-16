@@ -207,14 +207,14 @@ pub(super) async fn execute(
                 submission,
             },
         };
-        let siblings = ticket.submitting()?;
         let shared = candidate.as_ref().is_ok_and(Pinned::shared);
-        let claimed = batch::submit(
-            &catalog.server,
-            &catalog.repository,
-            input,
-            batch::Window::claim(&catalog.server, shared, siblings),
-        )
+        let claimed = batch::submit(&catalog.server, &catalog.repository, input, || {
+            Ok(batch::Window::claim(
+                &catalog.server,
+                shared,
+                ticket.submitting()?,
+            ))
+        })
         .await;
         let (bound, resume, window) = match claimed {
             Ok((Outcome::Unresolved, _)) => return Err(candidate.err().unwrap_or_else(busy)),
@@ -276,7 +276,7 @@ pub(super) async fn execute(
                 batch::Window::default()
             };
             let (outcome, _) =
-                batch::submit(&catalog.server, &catalog.repository, input, window).await?;
+                batch::submit(&catalog.server, &catalog.repository, input, || Ok(window)).await?;
             if outcome != Outcome::Accepted {
                 return Err(busy());
             }
@@ -344,12 +344,9 @@ pub(super) async fn change(
     attempt: Attempt,
     action: Action,
 ) -> Result<Outcome, CatalogError> {
-    let (outcome, _) = batch::submit(
-        server,
-        repo,
-        Input { attempt, action },
-        batch::Window::default(),
-    )
+    let (outcome, _) = batch::submit(server, repo, Input { attempt, action }, || {
+        Ok(batch::Window::default())
+    })
     .await?;
     Ok(outcome)
 }
